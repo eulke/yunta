@@ -1,6 +1,6 @@
-//! The walk: from the application as it opens, and as it opens on each step the
-//! recordings answer the opening of ([`Recordings::opened_on`]), every stroke, what a terminal
-//! of a few rows laid out of the screen, each page
+//! The walk: from the application as it opens in one place ([`OpenedIn`]), and as it opens
+//! there on each step the recordings answer the opening of ([`Recordings::opened_on`]), every
+//! stroke, what a terminal of a few rows laid out of the screen, each page
 //! a surface could not show, every recorded piece of news and answer of each piece of work a
 //! state waits on, and every recorded piece of what it follows ([`Recordings::followed`]),
 //! applied to every state it reaches. Each state is walked once, kept by its screen, the
@@ -8,6 +8,16 @@
 //! page of its numbers stands and whether the last layout left it anything to scroll, the
 //! stages it has yet to open and what it follows. Its clock stands still at one instant: what
 //! time changes on a screen is each stage's own tests'.
+//!
+//! Where the application opens is told by the one reading it asks as it opens, of the
+//! repository it works in, which nothing asks again: the recordings a walk is answered from are
+//! made for one place and hold that reading as it reads there alone ([`Recordings::made`]), so
+//! a repository set up and the places nothing is set up in are walked apart, each a walk of its
+//! own held to the bound alone. A step the application is opened on opens in either place as
+//! that reading answers it, over the field or the first request in a repository set up, over
+//! the setup or the signpost elsewhere. What stands before that reading is answered, both walks
+//! reach, and so is what a setup written where nothing was set up leads on to: its first
+//! request, and the field once it holds a run, as in a repository set up.
 //!
 //! The palette and help are opened over each state too, and a box the walk has not met yet is
 //! kept as a state of its own, which every check holds as it holds any: kept by the box, the
@@ -27,12 +37,13 @@
 //! that every piece of work a state asks for, and everything it asks to follow, is one
 //! the recordings answer. What else every state it reaches holds is a [`Checks`]: the
 //! interface's rules, the same on every surface, stand beside the walk ([`interface`]);
-//! a terminal's layout is its test's, which hands one walk both, so every state is reached
-//! once for all of them. Each holds the states on a thread of its own, in the order the
-//! walk reached them, while the cores expand the states after them (`checking`). A state
-//! that breaks one is named with the inputs that reach it ([`Reached`]). What it reached is
-//! counted by class as it keeps each state ([`classes`]). How it tells a state apart is
-//! `seen`'s, and the moves it makes on one, a palette's rows among them, `moves`'.
+//! a terminal's layout is its tests', each of which hands its walk both, so every state a
+//! walk reaches is reached once for all of them. Each holds the states on a thread of its own,
+//! in the order the walk reached them, while the cores expand the states after them
+//! (`checking`). A state that breaks one is named with the inputs that reach it
+//! ([`Reached`]). What it reached is counted by class as it keeps each state ([`classes`]).
+//! How it tells a state apart is `seen`'s, and the moves it makes on one, a palette's rows
+//! among them, `moves`'.
 
 mod checking;
 pub mod classes;
@@ -58,11 +69,12 @@ use moves::{Move, OPENS_HELP, OPENS_THE_PALETTE};
 use seen::{opens_a_box, Seen};
 use strokes::strokes;
 
-/// The most states the walk visits before it calls the application endless: near a third
-/// past the some 97,600 its openings reach, the runs whose scenes it opens among them, each
-/// told apart by what it follows and by the frame a run's screen draws of the field under
-/// it, and counted in states rather than seconds so the bound holds alike on a fast machine
-/// and on a slow runner beside the rest of the suite.
+/// The most states a walk visits before it calls the application endless, each walk held to
+/// it alone: over a quarter past the some 101,700 the larger reaches, the walk where nothing
+/// is set up, the runs whose scenes it opens among them, each told apart by what it follows
+/// and by the frame a run's screen draws of the field under it, and counted in states rather
+/// than seconds so the bound holds alike on a fast machine and on a slow runner beside the
+/// rest of the suite.
 const MOST_STATES: usize = 130_000;
 
 /// The states the walk expands at once for each of the machine's cores: enough that every
@@ -75,6 +87,20 @@ const EXPANDED_PER_CORE: usize = 8;
 /// asking more beside it, which a state waiting on one already meets. A state waiting
 /// on more is answered until it waits on one.
 const STROKED_WHILE_WAITING: usize = 1;
+
+/// Where a walk opens the application: the place the reading of the repository it works in
+/// says it stands in, which the recordings it is answered from are made for. Not one of the
+/// home's places, where a recording was made: what any other reading made in one of them
+/// found answers any state that asks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenedIn {
+    /// A repository Yunta was set up in: its field, or its first request where it holds no
+    /// run.
+    SetUp,
+    /// A repository Yunta was never set up in, at its setup, or no repository, at the
+    /// signpost.
+    NotSetUp,
+}
 
 /// What a reader of the walk holds of what it reaches, on a thread of its own: the
 /// interface's rules, or a surface's. Not the walk's own rules, which every walk holds.
@@ -159,8 +185,9 @@ struct Came {
     next: Option<State>,
 }
 
-/// The walk over what `recordings` answer. Not the states it reaches: it keeps a
-/// fingerprint of each, the step that first reached it and its class.
+/// The walk over what `recordings` answer, of the application opened in the place they were
+/// made for. Not the states it reaches: it keeps a fingerprint of each, the step that first
+/// reached it and its class.
 pub struct Walk<'r> {
     recordings: &'r Recordings,
     fingerprints: HashSet<u64>,
@@ -183,13 +210,13 @@ impl<'r> Walk<'r> {
         }
     }
 
-    /// Every state reachable from the application as it opens, then from it opened on
-    /// each step the recordings name, each state held by every one of `checks` as it is
-    /// reached and as an input is handed to it; what it reached, how many states and how many
-    /// of them in each class. Each opening is walked whole before the next: a state is kept
-    /// by what shows, so walking them side by side would let an opening on a step reach first
-    /// a screen the opening reaches, with other stages under it, and leave unwalked what only
-    /// the opening's way on from it reaches.
+    /// Every state reachable from the application as it opens in the place the recordings were
+    /// made for, then from it opened there on each step they name, each state held by every one
+    /// of `checks` as it is reached and as an input is handed to it; what it reached, how many
+    /// states and how many of them in each class. Each opening is walked whole before the
+    /// next: a state is kept by what shows, so walking them side by side would let an opening
+    /// on a step reach first a screen the opening reaches, with other stages under it, and
+    /// leave unwalked what only the opening's way on from it reaches.
     pub fn walked(mut self, checks: &mut [&mut dyn Checks]) -> Walked {
         let opened_on = self.recordings.opened_on().iter().map(|step| {
             let opened = State::opened_on(now(), step).expect("a stage takes the step");
@@ -376,10 +403,10 @@ impl<'r> Walk<'r> {
     /// Every input `state` can be handed: each stroke while it waits on few enough pieces
     /// of work ([`STROKED_WHILE_WAITING`]), what the walk's terminal laid out of its
     /// screen, each page written that a surface could not show, each recorded piece of
-    /// news and answer of each piece of work it waits on, and each recorded piece of what
-    /// it follows. With a field open nothing is typed, and a list is narrowed by one
-    /// character at most: what a typed line or a list's filter makes of more is its own
-    /// tests', and words typed on would never end.
+    /// news and answer of each piece of work it waits on, and each recorded piece of what it
+    /// follows. With a field open nothing is typed, and a list is narrowed by one character at
+    /// most: what a typed line or a list's filter makes of more is its own tests', and words
+    /// typed on would never end.
     fn inputs(&self, state: &State) -> Vec<Input> {
         let waiting = state.waiting_on();
         let typing = state.typing() || filtered(state);

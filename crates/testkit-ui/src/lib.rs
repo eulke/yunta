@@ -13,10 +13,10 @@
 //!   each make.
 //! - [`recorded`]: each kind of work the application asks for, performed once where it
 //!   reads something different, and what it found and came to.
-//! - [`walk`]: every state the application reaches, answered from the recordings, each
-//!   held by [`walk::Checks`]: the interface's rules, which stand here
-//!   ([`walk::interface`]), and a surface's own; `terminal` is the terminal of a few rows
-//!   it lays each screen out on, so every page scrolls.
+//! - [`walk`]: every state the application reaches, one walk for each place it opens in,
+//!   answered from the recordings, each held by [`walk::Checks`]: the interface's rules,
+//!   which stand here ([`walk::interface`]), and a surface's own; `terminal` is the terminal
+//!   of a few rows it lays each screen out on, so every page scrolls.
 //! - [`screens`]: the states the terminal application's target frames show, the same on
 //!   every machine.
 //! - [`designed`]: the design's own run, recorded and kept, which the targets' runs are

@@ -1,10 +1,15 @@
-//! The walk, held whole: every state `yunta_testkit_ui`'s walk reaches, reached once and
-//! held to the interface's rules and to a terminal's layout alike. The interface's are the
-//! test kit's ([`InterfaceChecks`]): no work that stops, closes, removes or spends is asked
-//! but on its confirmation, every screen draws on Markdown and HTML, a trail that names a run
-//! names the one the state follows, every row of a palette and every help hold as every
-//! input does, a remark asks nothing, and every screen, page and command the walk must meet
-//! is met. The layout's are stated here.
+//! The walk, held whole: every state `yunta_testkit_ui`'s walk of the application opened in
+//! one place reaches, reached once and held to the interface's rules and to a terminal's
+//! layout alike. Each place is walked by a test of its own, which names this module and hands
+//! it the place: `walk_set_up`, a repository set up, and `walk_not_set_up`, a repository
+//! never set up and no repository at all, each with the bound's room to itself. The two never
+//! run at once, as a walk takes every core: they are two test targets, and cargo runs one
+//! target after another. The interface's rules are the test kit's ([`InterfaceChecks`]): no
+//! work that stops, closes, removes or spends is asked but on its confirmation, every screen
+//! draws on Markdown and HTML, a trail that names a run names the one the state follows,
+//! every row of a palette and every help hold as every input does, a remark asks nothing,
+//! and every screen, page and command the walk of the place must meet is met. The layout's
+//! are stated here.
 //!
 //! Every state is drawn with [`yunta_tui::drawn`] on Ratatui's test backend at the design's
 //! own size, 120×36, in ASCII, where a side region stands beside the main one, and at the
@@ -35,11 +40,9 @@
 //! The layout's rules are stated here apart from the crate's `layout`, as the target frames
 //! state them: what each row holds is Surco's, where it stands is checked.
 //!
-//! Where a person names a file for the walk's table ([`classes::TABLE`]), its totals and its
-//! states by class are written there.
+//! Where a person names a directory for the walks' tables ([`classes::TABLES`]), each walk's
+//! totals and states by class are written there, in a file named for its place.
 
-mod covered;
-#[path = "walk/cursor.rs"]
 mod cursor;
 
 use std::collections::HashSet;
@@ -64,6 +67,8 @@ use yunta_testkit_ui::recorded::Recordings;
 use yunta_testkit_ui::walk::interface::InterfaceChecks;
 use yunta_testkit_ui::walk::{classes, Checks, Reached, Walk};
 use yunta_ui::{Input, Request, State};
+
+use crate::covered;
 
 /// The cells a margin takes at each side of the terminal, but on the rule's row.
 const MARGIN: u16 = 1;
@@ -198,52 +203,48 @@ impl Checks for OnATerminal {
     fn handed(&mut self, _from: &State, _input: &Input, _asked: &[Request], _: &Reached<'_>) {}
 }
 
-/// On a deep stack: the recordings run the repository's cases, each driving a run whole
-/// inside the test, which a debug build's futures make deeper than a test thread's stack.
-/// The interface's rules and each terminal's layout hold the walk's states each on a thread
-/// of its own.
-#[test]
-fn every_state_the_application_reaches_holds_and_lays_out_at_both_sizes() {
-    yunta_testkit::on_a_deep_stack(|| async {
-        let home = Home::built().await;
-        let recordings = Recordings::made(&home).await;
-        let started = Instant::now();
-        let mut interface = InterfaceChecks::new(&recordings, home.runs());
-        let mut terminals = [
-            OnATerminal::new("ascii-120", Glyphs::Ascii, 120, 36),
-            OnATerminal::new("unicode-60", Glyphs::Unicode, 60, 14),
-        ];
-        let [ascii_120, unicode_60] = &mut terminals;
-        let mut checks: [&mut dyn Checks; 3] = [&mut interface, ascii_120, unicode_60];
-        let walked = Walk::over(&recordings).walked(&mut checks);
-        let states = walked.states();
-        let drawn: Vec<String> = terminals
-            .iter()
-            .map(|terminal| format!("{} screens at {}", terminal.drawn.len(), terminal.name))
-            .collect();
-        eprintln!(
-            "the walk reached {states} states, took {} palettes row by row, opened {} helps \
-             and drew {}, in {:?}",
+/// Every state the walk of the application opened in the place `recordings` were made for
+/// reaches, its work answered from them, made in `home`, held to the interface's rules and laid
+/// out at both sizes, each on a thread of its own; how many states it reached and what it drew,
+/// said; and its table written where a person names a directory for it.
+pub fn held_and_laid_out(home: &Home, recordings: &Recordings) {
+    let opened_in = recordings.opened_in();
+    let started = Instant::now();
+    let mut interface = InterfaceChecks::new(recordings, home.runs());
+    let mut terminals = [
+        OnATerminal::new("ascii-120", Glyphs::Ascii, 120, 36),
+        OnATerminal::new("unicode-60", Glyphs::Unicode, 60, 14),
+    ];
+    let [ascii_120, unicode_60] = &mut terminals;
+    let mut checks: [&mut dyn Checks; 3] = [&mut interface, ascii_120, unicode_60];
+    let walked = Walk::over(recordings).walked(&mut checks);
+    let states = walked.states();
+    let drawn: Vec<String> = terminals
+        .iter()
+        .map(|terminal| format!("{} screens at {}", terminal.drawn.len(), terminal.name))
+        .collect();
+    eprintln!(
+        "the walk opened {opened_in:?} reached {states} states, took {} palettes row by row, \
+         opened {} helps and drew {}, in {:?}",
+        interface.palettes_taken(),
+        interface.helps_opened(),
+        drawn.join(" and "),
+        started.elapsed()
+    );
+    if let Some(table) = classes::asked(opened_in) {
+        let mut screens: Vec<usize> = terminals.iter().map(|on| on.drawn.len()).collect();
+        screens.dedup();
+        let screens: Vec<String> = screens.iter().map(usize::to_string).collect();
+        let totals = format!(
+            "states {states}  palettes {}  helps {}  screens {}",
             interface.palettes_taken(),
             interface.helps_opened(),
-            drawn.join(" and "),
-            started.elapsed()
+            screens.join("/")
         );
-        if let Some(table) = classes::asked() {
-            let mut screens: Vec<usize> = terminals.iter().map(|on| on.drawn.len()).collect();
-            screens.dedup();
-            let screens: Vec<String> = screens.iter().map(usize::to_string).collect();
-            let totals = format!(
-                "states {states}  palettes {}  helps {}  screens {}",
-                interface.palettes_taken(),
-                interface.helps_opened(),
-                screens.join("/")
-            );
-            std::fs::write(&table, format!("{totals}\n{}", walked.by_class()))
-                .unwrap_or_else(|error| panic!("the walk's table at {table:?}: {error}"));
-        }
-        interface.met_all_it_must();
-    });
+        std::fs::write(&table, format!("{totals}\n{}", walked.by_class()))
+            .unwrap_or_else(|error| panic!("the walk's table at {table:?}: {error}"));
+    }
+    interface.met_all_it_must();
 }
 
 /// The first of the layout's rules `frame`, drawn of `screen` in `look` with the cursor at

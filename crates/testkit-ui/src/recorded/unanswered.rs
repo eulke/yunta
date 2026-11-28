@@ -1,40 +1,60 @@
 //! See [`super`]. Each kind of work a person waits on to act, and of act a person takes, that
-//! the walk's bound has room for, answered refused and failed below Yunta beside what it came
-//! to where it was performed.
+//! a walk's bound and time have room for, answered refused and failed below Yunta beside what
+//! it came to where it was performed.
 
-use yunta_core::NodeId;
+use yunta_core::{NodeId, OptionId};
 use yunta_render::refusal::Refused;
 use yunta_ui::{Operation, Outcome};
 
 use super::Recordings;
 use crate::home::Home;
+use crate::walk::OpenedIn;
 
 /// What failed below Yunta where the walk answers a piece of work as failed, in the words a
 /// failure is handed back in.
 const UNANSWERED: &str = "the disk is full: no space left on device";
 
 impl Recordings {
-    /// Each kind of act a person takes, and of work a person waits on to take one, that the
-    /// walk's bound has room for, answered as refused and as failed below Yunta: answering a
-    /// run's round, resuming and closing a run, a setup's write, as `write` asked it, its
-    /// detection, and a pack's install, as `install` asked it. A close's come inside what
-    /// closing came to, as the performer hands them. Deciding, stopping, the workflows read,
-    /// doctor's checks and collecting what runs left are not: each alone adds from three
-    /// thousand states to more than twenty thousand, past what the bound leaves the walk.
+    /// Each kind of act a person takes, and of work a person waits on to take one, that a
+    /// walk's bound and time have room for, answered as refused and as failed below Yunta:
+    /// in either place, answering a run's round, resuming and closing a run, a setup's write,
+    /// as `write` asked it, its detection, and a pack's install, as `install` asked it; in a
+    /// repository set up, deciding a run's gate, stopping a run, reading the workflows and
+    /// collecting what runs left too. A close's come inside what closing came to, as the
+    /// performer hands them. The walk where nothing is set up asks those four as well, over a
+    /// setup or the signpost and on the field a setup written leads to, but answered so there
+    /// they take it past the time a walk is held to; doctor's checks answered so take either
+    /// walk past its bound.
     pub(super) fn unanswered(&mut self, home: &Home, write: Operation, install: Operation) {
         let run = home.parked.clone();
-        let kinds = [
+        let in_either = [
             Operation::Answer {
                 run: run.clone(),
                 node: NodeId::from("ask"),
                 answers: Vec::new(),
             },
             Operation::Resume { run: run.clone() },
-            Operation::Close { runs: vec![run] },
+            Operation::Close {
+                runs: vec![run.clone()],
+            },
             write,
             Operation::DetectProject,
             install,
         ];
+        let set_up = [
+            Operation::Decide {
+                run: home.deciding.run_id.clone(),
+                option: OptionId::from("go"),
+                words: None,
+            },
+            Operation::Cancel { run },
+            Operation::ReadCatalog,
+            Operation::Collect { dry_run: false },
+        ];
+        let kinds: Vec<Operation> = match self.opened_in {
+            OpenedIn::SetUp => set_up.into_iter().chain(in_either).collect(),
+            OpenedIn::NotSetUp => in_either.into_iter().collect(),
+        };
         let refusal = || Refused::NoRunHere;
         let failure = || UNANSWERED.to_string();
         for operation in kinds {

@@ -8,17 +8,18 @@
 //! opened over each legend it meets, holding the same (`dialogs`); and where nothing is typed
 //! and no prompt stands, `n` opens a new run and `q` goes down to the field (`everywhere`);
 //! and a screen that shows work under way waits on that work (`under_way`).
-//! Once the walk ends it has shown every screen `MUST_REACH` names, scrolled every page
-//! `MUST_SCROLL` names and met a palette offering every command `MUST_OFFER` names. A state
-//! that breaks one is named with the inputs that reach it. Among the inputs is what a
+//! Once the walk ends it has shown every screen, scrolled every page and met a palette
+//! offering every command required of the place it opens the application in (`required`). A
+//! state that breaks one is named with the inputs that reach it. Among the inputs is what a
 //! terminal of a few rows laid out of the state's screen, so every page a stage shows
 //! scrolls.
 //!
-//! The rules stand here, beside the walk, and not in a test of `yunta-ui`: the test that
+//! The rules stand here, beside the walk, and not in a test of `yunta-ui`: each test that
 //! walks holds them beside a terminal's layout, so the states are reached once for both.
 
 pub(crate) mod dialogs;
 mod everywhere;
+mod required;
 mod under_way;
 
 use std::collections::HashSet;
@@ -31,233 +32,10 @@ use yunta_ui::{Input, ItsRun, Request, State};
 
 use super::{Checks, Reached};
 use crate::recorded::Recordings;
-use dialogs::{nothing_unconfirmed, MUST_OFFER};
+use dialogs::nothing_unconfirmed;
 use everywhere::keys_everywhere_hold;
+use required::{MUST_OFFER, MUST_REACH, MUST_SCROLL};
 use under_way::under_way_waited_on;
-
-/// What a screen the walk must reach shows, and what that screen is: every screen of the
-/// application, and every scene of a run's screen, as the log of a run of the walk's home
-/// stands at it.
-const MUST_REACH: [(&str, &str); 97] = [
-    ("not in a repository", "the signpost"),
-    ("choose a shape", "a new workflow's shapes"),
-    ("what this repository is", "a setup"),
-    ("to install as a pack", "a setup whose pack is in reach"),
-    ("out of reach: fatal:", "a setup whose pack is out of reach"),
-    (
-        "`enter` change it",
-        "a setup's row that changes, pointed at",
-    ),
-    ("`type` the name", "a setup's name typed in place"),
-    ("`type` the base", "a setup's base typed in place"),
-    (
-        "`←→` adapter",
-        "a setup's role, its adapter chosen in place",
-    ),
-    (
-        "`type` the model",
-        "a setup's role, its model typed in place",
-    ),
-    ("for this repo's CLAUDE.md", "a setup written"),
-    (
-        "› set up › yunta/fragua",
-        "a setup's pack audited before it is installed",
-    ),
-    (
-        "`esc` write without it",
-        "a setup's pack, its install confirmed",
-    ),
-    (
-        "Nothing outside .yunta/ was touched",
-        "a setup written, what it touched noted",
-    ),
-    // The field: its first row with nothing under it but its keys, read with no run in sight,
-    // so a new run and quitting alone; its trail naming the repository by its path, or this
-    // machine.
-    (
-        "· **n**\n\n`n` new run · `q` quit",
-        "a field read with no run in sight",
-    ),
-    ("**yunta** › /", "the field of this repository"),
-    ("**yunta** › this machine", "the field of this machine"),
-    ("## closed\n", "the field with its closed runs"),
-    (
-        "needs you, oldest first",
-        "the field's runs that need you, a group",
-    ),
-    ("what you can do", "the glance at the run pointed at"),
-    ("It closes as cancelled, by you", "a run's close asked"),
-    (
-        " is not closed: ",
-        "a close that names a run it leaves open",
-    ),
-    (
-        "Nothing to resume: this one waits on a decision.",
-        "`r` on a run of the field that waits on a decision",
-    ),
-    (
-        "It stops now, with every session under it",
-        "a run's stop asked",
-    ),
-    ("`j k` node", "a run"),
-    ("Go on?", "a decision"),
-    (
-        "`↑↓` scroll · `esc` leave it waiting",
-        "the plan's desk review opens on the run's screen",
-    ),
-    (
-        "› REV1EW\n",
-        "the run's screen review opens, before its run is read",
-    ),
-    (
-        "`p` proof · `esc` go back",
-        "a plan read from its card in place",
-    ),
-    ("What changed?", "a round"),
-    ("what you want to build", "the first run"),
-    ("as the runners in config.yaml say", "a new run"),
-    ("what runs", "a new run's panel"),
-    (
-        "input `ask` is required and has no default",
-        "a new run's start refused of an input it names, said under that input's row",
-    ),
-    ("the workflows you can run", "the catalog"),
-    ("can run here", "a workflow checked"),
-    ("What is the new workflow called?", "a new workflow named"),
-    ("fresh.yaml", "a new workflow written"),
-    ("1 case, 0 failed", "the cases run"),
-    ("stopped before every case ran", "the cases stopped"),
-    ("acme/demo", "the packs listed"),
-    ("none installed", "no pack installed"),
-    ("demo-says", "a pack audited"),
-    ("## remove acme/demo?\n", "a pack's removal asked"),
-    ("What is the new pack called?", "a new pack named"),
-    ("acme/fresh", "a new pack written"),
-    ("Where is the pack?", "a pack's source asked"),
-    ("ships executors it runs", "a pack's executors confirmed"),
-    ("acme/tools · installed", "a pack installed"),
-    ("receipt of done", "a run's receipt"),
-    ("intact:", "a run's evidence verified"),
-    ("page.html", "a run's page for a browser"),
-    ("nothing here could open it", "a page not shown"),
-    ("000000 stats", "a run's stats"),
-    ("● done · the nodes it runs, in order", "a run's graph"),
-    ("per verified task, oldest", "a workflow's past runs"),
-    ("no runs of workflow", "a workflow that never ran"),
-    ("as written", "a workflow's graph"),
-    ("this machine · ", "the machine's findings"),
-    ("It spends a prompt each", "a session per binding asked"),
-    (
-        "stopped before every session ended",
-        "doctor's sessions stopped",
-    ),
-    ("would reclaim no run", "what collecting would reclaim"),
-    ("removed for good", "a collection asked"),
-    ("no run to reclaim", "a collection"),
-    ("Which document's shape?", "the documents' shapes"),
-    ("the keys a workflow reads", "a document's shape"),
-    // A run's scenes, each as the log says it.
-    (
-        "◌ tasks  not yet",
-        "a session at work, what it hands over not yet handed",
-    ),
-    (
-        "`test -f fixed.txt`\n\n### what it is doing · 0 calls\n\n**running: attempt 1**",
-        "a command at work",
-    ),
-    (
-        "● **global-pack-install**  Add explicit global pack install target",
-        "a loop at work",
-    ),
-    ("## findings · 0 of 4 answered", "the findings"),
-    (
-        "- ◆ **Which release train carries it?**\n  - ▸ **this week**",
-        "a round of choices",
-    ),
-    (
-        "answers were refused: answers.yaml",
-        "a round whose answers were refused",
-    ),
-    ("◆ **Publish them?**", "a gate's card, with no plan"),
-    ("◆ **`tests` failed. What now?**", "a failure's card"),
-    (
-        "◆ **It asks to touch crates/cli/src/commands/pack_audit.rs**",
-        "a scope's card",
-    ),
-    ("### the session says instead", "a departure's card"),
-    (
-        "◆ **run `T0KENS` exhausted its token budget**",
-        "a token cap's card",
-    ),
-    (
-        "needs another iteration and its cap is spent",
-        "a loop cap's card",
-    ),
-    (
-        "the run goes on when an engine takes it up",
-        "an answer recorded, its resume not yet on the log",
-    ),
-    (
-        "## implement · loop · executor on mock/gpt-6-luna\n\n▲ **global-pack-install**",
-        "a pause on the log, what it asks not yet read",
-    ),
-    (
-        "the document does not parse at `specs`",
-        "a decision whose document cannot be read",
-    ),
-    (
-        "no option answers it here: settle it where it was raised",
-        "a pause whose escalation carries no menu",
-    ),
-    ("it goes on alone at", "a run that wakes alone"),
-    (
-        "waiting on its review",
-        "a pull request read from its forge",
-    ),
-    (
-        "a child of PARENT, opened by its node `feat`",
-        "a child in its parent's place",
-    ),
-    ("needed  9000 TB", "a run with no room"),
-    ("### left half done", "a run left half done"),
-    ("interrupted by a person", "a run a person stopped"),
-    (
-        "no process is driving it: the engine that ran it is gone",
-        "a stalled run",
-    ),
-    (
-        "nothing here answers it: answer it there",
-        "a question asked at another terminal",
-    ),
-    ("# ● two-steps (default) · created", "a run created"),
-    ("pull request: #31", "the design's receipt"),
-    ("## the findings that block", "a report's receipt"),
-    ("fixed.txt is missing", "a failed run's end"),
-    ("### its successor", "a promoted run's end"),
-    ("### where its log stops making sense", "a broken log's end"),
-    (
-        "The mode `alpha` leaves it out.",
-        "a node the mode leaves out",
-    ),
-];
-
-/// What each page a stage shows is, by where it stands on the trail, which the walk must
-/// scroll: a run's page stands as its handle, which the runs the walk's home made itself
-/// end their ids with, and a page about a run or a workflow by its word after the handle or
-/// the name. A run's numbers scroll on the design's run, which spent and found enough for
-/// them to pass a screen.
-const MUST_SCROLL: [(&str, &str); 10] = [
-    ("000000", "a run's page, its nodes beside it"),
-    ("receipt", "a run's receipt"),
-    ("stats", "a run's stats"),
-    ("history", "a workflow's past runs"),
-    ("graph", "a graph"),
-    ("machine", "the machine's findings"),
-    ("upkeep", "what collecting would reclaim"),
-    ("workflow", "a document's shape"),
-    ("acme/demo", "a pack's audit"),
-    ("yunta/fragua", "the audit of the pack a setup installs"),
-];
 
 /// What every piece of work under way remarks, in the walk.
 const REMARKED: &str = "the work under way remarks this as it works";
@@ -265,7 +43,7 @@ const REMARKED: &str = "the work under way remarks this as it works";
 /// What the interface holds over the walk, and the screens it has yet to show: the
 /// recordings its work is answered from, the runs of the walk's home, which a trail names
 /// by their handles, each palette taken row by row by its rows, and each help opened
-/// by the keys it lists. Not a terminal's layout, which the test that walks holds beside it.
+/// by the keys it lists. Not a terminal's layout, which each test that walks holds beside it.
 pub struct InterfaceChecks<'r> {
     recordings: &'r Recordings,
     runs: Vec<RunId>,
@@ -277,18 +55,19 @@ pub struct InterfaceChecks<'r> {
 }
 
 impl<'r> InterfaceChecks<'r> {
-    /// Checks that have met nothing, with every screen the walk must reach yet to show,
-    /// every page it must scroll yet to scroll and every command a palette must offer yet
-    /// to be offered, over `runs`, the runs of the walk's home, its work answered from
-    /// `recordings`.
+    /// Checks that have met nothing, with every screen the walk must reach yet to show, every
+    /// page it must scroll yet to scroll and every command a palette must offer yet to be
+    /// offered, as required of the place `recordings` were made for, over `runs`, the runs of
+    /// the walk's home, its work answered from `recordings`.
     pub fn new(recordings: &'r Recordings, runs: Vec<RunId>) -> Self {
+        let opened_in = recordings.opened_in();
         InterfaceChecks {
             recordings,
             runs,
-            unreached: MUST_REACH.to_vec(),
-            unscrolled: MUST_SCROLL.to_vec(),
+            unreached: required::of(&MUST_REACH, opened_in),
+            unscrolled: required::of(&MUST_SCROLL, opened_in),
             palettes: HashSet::new(),
-            unoffered: MUST_OFFER.to_vec(),
+            unoffered: required::of(&MUST_OFFER, opened_in),
             helps: HashSet::new(),
         }
     }

@@ -19,25 +19,6 @@ use crate::walk::classes::stage_kind;
 use crate::walk::strokes::strokes;
 use crate::walk::Reached;
 
-/// What palettes the walk must meet offer, by the command a row names, and where it
-/// offers it: one row of every stage that offers acts of its own, and those every stage
-/// offers.
-pub(super) const MUST_OFFER: [(&str, &str); 13] = [
-    ("yunta resume", "the field"),
-    ("yunta run", "the field"),
-    ("yunta pack add", "the audit of the pack a setup installs"),
-    ("yunta resolve-gate", "a parked run"),
-    ("yunta stats", "a run"),
-    ("yunta open", "a run's page for a browser"),
-    ("yunta check", "the workflows"),
-    ("yunta pack audit", "the packs"),
-    ("yunta doctor --session", "doctor"),
-    ("yunta gc", "upkeep"),
-    ("yunta list", "every stage"),
-    ("yunta doctor", "every stage"),
-    ("yunta schema", "every stage"),
-];
-
 impl InterfaceChecks<'_> {
     /// The palette over `state`, reached as `reached` says, opened: where it is one the walk
     /// has not met, each of its rows taken, which holds as every input does, and a row that

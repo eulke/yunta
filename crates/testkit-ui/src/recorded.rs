@@ -3,6 +3,10 @@
 //! the walk answers an operation of that kind with, in every state that waits on one.
 //! The acts that change a run are performed last, once every reading is made.
 //!
+//! Recordings are made for the walk of one place ([`OpenedIn`]): where the application opens
+//! is read only in the home's places that stand so; every other kind wherever it reads
+//! something different, as a walk of either place asks it.
+//!
 //! What the application follows is recorded by place, `followed`'s, as a state opened there
 //! follows it: the field at each reach in the places the walk's field comes from, and each
 //! run whose screen it opens, its performer's following taken piece by piece until the state
@@ -17,8 +21,8 @@
 //! their screens, and the application is opened on each of their screens: what those screens
 //! ask to read as a scene opens, a pull request or a verification, is recorded there.
 //!
-//! Each kind of act a person takes, and of work a person waits on to take one, that the
-//! walk's bound has room for is also answered as refused and as failed below Yunta
+//! Each kind of act a person takes, and of work a person waits on to take one, that a walk's
+//! bound and time have room for is also answered as refused and as failed below Yunta
 //! (`unanswered`), as the performer hands either back, so the screens that say what such work
 //! came to where it did not do what was asked are walked.
 
@@ -45,14 +49,15 @@ use crate::cut::Cut;
 use crate::driving::{carried_out, CarriedOut};
 use crate::home::{root_of, Home};
 use crate::sandbox::{now, workspace, workspace_reaching};
-use crate::walk::Reached;
+use crate::walk::{OpenedIn, Reached};
 use followed::{read_as, FollowedNews};
 use setting_up::{found_and_fetched, set_up};
 
 /// What each kind of operation found and came to where it was performed, what the
 /// application's following handed where it was recorded, and the steps the application
-/// is also opened on, whose openings they answer.
+/// is also opened on, whose openings they answer, for the walk of one place.
 pub struct Recordings {
+    opened_in: OpenedIn,
     kinds: Vec<(OperationKind, Recorded)>,
     followed: FollowedNews,
     opened_on: Vec<NextStep>,
@@ -66,9 +71,10 @@ struct Recorded {
 }
 
 impl Recordings {
-    /// Every kind of operation the application asks for, performed in `home`: every
-    /// reading first, then the acts that change a run.
-    pub async fn made(home: &Home) -> Recordings {
+    /// Every kind of operation the application asks for, performed in `home` for the walk of
+    /// the application opened where `opened_in` says: every reading first, then the acts that
+    /// change a run.
+    pub async fn made(home: &Home, opened_in: OpenedIn) -> Recordings {
         let reviewed = NextStep::Review {
             run: home.reviewing.run_id.clone(),
         };
@@ -82,6 +88,7 @@ impl Recordings {
             }
         }
         let mut made = Recordings {
+            opened_in,
             kinds: Vec::new(),
             followed: FollowedNews::default(),
             opened_on,
@@ -89,6 +96,11 @@ impl Recordings {
         made.readings(home).await;
         made.acts(home).await;
         made
+    }
+
+    /// Where the walk these recordings answer opens the application.
+    pub fn opened_in(&self) -> OpenedIn {
+        self.opened_in
     }
 
     /// The steps the application is also opened on, beside its opening: `review` of the
@@ -111,13 +123,17 @@ impl Recordings {
         self.machine_readings(home).await;
     }
 
-    /// Where the application opens, read in each place it opens differently; what setting
-    /// a repository up finds, with an adapter answering; and what fetching the pack a setup
-    /// installs comes to, in reach and out of it.
+    /// Where the application opens, read in each place of the walk's it opens differently in;
+    /// what setting a repository up finds, with an adapter answering; and what fetching the
+    /// pack a setup installs comes to, in reach and out of it.
     async fn repository_readings(&mut self, home: &Home) {
         let (outside, never_set_up) = (home.outside.as_path(), home.never_set_up.as_path());
         let unworked = home.root();
-        for dir in [outside, never_set_up, home.set_up.as_path()] {
+        let opens_in = match self.opened_in {
+            OpenedIn::SetUp => vec![home.set_up.as_path()],
+            OpenedIn::NotSetUp => vec![outside, never_set_up],
+        };
+        for dir in opens_in {
             self.kept(performed(dir, unworked, Operation::ReadRepository).await);
         }
         let in_reach = home.reaching_fragua(never_set_up);

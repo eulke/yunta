@@ -5,21 +5,31 @@
 //! comparing two tables instead of by walking again. The class is read, never told apart
 //! by: what the walk keeps a state by is its own.
 //!
-//! A person asks for the table by naming a file in [`TABLE`] as they run the walk's test,
-//! which writes it there ([`asked`]); unnamed, nothing is written.
+//! A person asks for the tables by naming a directory in [`TABLES`] as they run the walks'
+//! tests: each walk's table is written there in a file named for the place it opens the
+//! application in ([`asked`]), so the two walks run together leave both; unnamed, nothing is
+//! written.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use yunta_ui::{Dialog, Stage, State};
 
-/// The variable a person names the file the walk's table is written to with: its totals on
-/// the first line, then its states by class.
-pub const TABLE: &str = "YUNTA_WALK_TABLE";
+use super::OpenedIn;
 
-/// Where a person asked the walk's table written, by [`TABLE`]; none where they did not.
-pub fn asked() -> Option<PathBuf> {
-    std::env::var_os(TABLE).map(PathBuf::from)
+/// The variable a person names the directory the walks' tables are written to with: each
+/// table its totals on the first line, then its states by class.
+pub const TABLES: &str = "YUNTA_WALK_TABLES";
+
+/// Where a person asked the table of the walk of the application opened where `opened_in`
+/// says written, by [`TABLES`]: in the directory they named, a file named for that place;
+/// none where they named none.
+pub fn asked(opened_in: OpenedIn) -> Option<PathBuf> {
+    let file = match opened_in {
+        OpenedIn::SetUp => "set-up.txt",
+        OpenedIn::NotSetUp => "not-set-up.txt",
+    };
+    std::env::var_os(TABLES).map(|dir| PathBuf::from(dir).join(file))
 }
 
 /// The cells a class's count is right-aligned in on its line of the table: a count of the
