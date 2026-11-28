@@ -16,7 +16,7 @@
 //! promotion moves the stage onto the successor (`succeeded`), whose stats start at
 //! their first line. A workflow's past runs are read once, as the stage opens.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Laid, Legend, Note, Region, Screen};
 use surco::doc::Doc;
 use surco::look::Look;
@@ -133,7 +133,7 @@ impl StatsStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let (mut doc, trail) = match &self.spending {
@@ -181,13 +181,7 @@ impl StatsStage {
     /// What `run` cost as a run's screen tells it, made from the run in view `followed`
     /// keeps, at `now` and at the prices it keeps; that it is being read until the run in
     /// view is `run`.
-    fn run_spent(
-        &self,
-        run: &RunId,
-        look: &Look,
-        followed: &FollowedRuns,
-        now: DateTime<Utc>,
-    ) -> Doc {
+    fn run_spent(&self, run: &RunId, look: &Look, followed: &FollowedRuns, now: Timestamp) -> Doc {
         let in_view = followed.in_view.as_deref();
         let Some(in_view) = in_view.filter(|in_view| in_view.run.run() == run) else {
             return Doc::new().with(Note(screen::READING_THE_STATS.to_string()));
@@ -220,7 +214,7 @@ impl StatsStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match (stroke, &self.spending) {
             (Stroke::Insert('a'), Spending::Run(run)) => attending(run, followed, now),

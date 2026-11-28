@@ -23,7 +23,7 @@
 //! comes back to the first request once the field holds a run finds the field in its place,
 //! as the state keeps it.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Horizon, Measure, Note, Region, Screen, Wordmark};
 use surco::doc::Doc;
 use surco::line::Tone;
@@ -81,12 +81,7 @@ impl FirstRunStage {
     /// question over its box and the workflows, set to the first request's measure over the
     /// field in perspective; where it stands on the trail; the tally and the attention row,
     /// a line typed here; and the keys.
-    pub(crate) fn screen(
-        &self,
-        look: &Look,
-        followed: &FollowedRuns,
-        now: DateTime<Utc>,
-    ) -> Screen {
+    pub(crate) fn screen(&self, look: &Look, followed: &FollowedRuns, now: Timestamp) -> Screen {
         let (before, after) = self.request.split();
         let asked = FirstRequest {
             before: &before,

@@ -18,7 +18,7 @@
 //! person, read by the same rule on every screen that draws the row ([`Attended`]): the run's
 //! own decision, or another run, so the key never goes where the row does not say.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Attention, Count, Tally};
 use surco::words::Standing;
 use yunta_core::RunId;
@@ -75,11 +75,7 @@ pub(crate) enum ItsDecision {
 impl FollowedRuns {
     /// The tally and the attention row of a screen the person reads from `at`, at `now`:
     /// neither before the field is read.
-    pub(crate) fn framing(
-        &self,
-        at: Standpoint<'_>,
-        now: DateTime<Utc>,
-    ) -> (Tally, Option<Attention>) {
+    pub(crate) fn framing(&self, at: Standpoint<'_>, now: Timestamp) -> (Tally, Option<Attention>) {
         let Some(field) = self.field.as_ref() else {
             return (Tally::Uncounted, None);
         };
@@ -101,7 +97,7 @@ impl FollowedRuns {
     /// Where `a` takes the person from a screen they read from `at`, at `now`: to the run its
     /// attention row names, the run's own decision where that is the run they stand on;
     /// nowhere where the row names none. Not [`FollowedRuns::framing`], which says it.
-    pub(crate) fn attended(&self, at: Standpoint<'_>, now: DateTime<Utc>) -> Option<Attended> {
+    pub(crate) fn attended(&self, at: Standpoint<'_>, now: Timestamp) -> Option<Attended> {
         let named = self.named_in_attention(at, now)?;
         Some(match at.run {
             Some((run, _)) if *run == named => Attended::ItsOwn,
@@ -111,7 +107,7 @@ impl FollowedRuns {
 
     /// The run the attention row of a screen the person reads from `at` names at `now`, where
     /// it names one.
-    fn named_in_attention(&self, at: Standpoint<'_>, now: DateTime<Utc>) -> Option<RunId> {
+    fn named_in_attention(&self, at: Standpoint<'_>, now: Timestamp) -> Option<RunId> {
         let rows = self.field.as_ref()?.rows(now);
         let open: Vec<&FieldRow> = rows
             .iter()
@@ -129,7 +125,7 @@ impl FollowedRuns {
         &self,
         at: Standpoint<'_>,
         open: &[&FieldRow],
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Option<FieldRow> {
         let longest = || waiting_longest(open.iter().copied()).cloned();
         match at.run {
@@ -148,7 +144,7 @@ impl FollowedRuns {
 
     /// `run`'s row at `now`: the field's, among its `open` rows, where it holds it; the run
     /// in view's otherwise, where it is that run.
-    fn row_of(&self, run: &RunId, open: &[&FieldRow], now: DateTime<Utc>) -> Option<FieldRow> {
+    fn row_of(&self, run: &RunId, open: &[&FieldRow], now: Timestamp) -> Option<FieldRow> {
         let field = open.iter().find(|row| row.frame.run_id == *run);
         let in_view = || {
             let in_view = self.in_view.as_deref();

@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Laid, Legend, Note, Region, Screen};
 use surco::doc::{Block, Doc};
 use surco::look::Look;
@@ -69,7 +69,7 @@ impl ChronicleStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let in_view = followed.in_view.as_deref();
@@ -139,7 +139,7 @@ impl ChronicleStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match stroke {
             Stroke::Decline => vec![Want::Back],

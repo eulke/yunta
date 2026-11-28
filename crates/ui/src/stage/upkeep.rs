@@ -8,7 +8,7 @@
 //! (`over_the_field`), where `a` goes where its attention row names. `n` opens a new run over
 //! it, Escape goes back to the machine and `q` goes down to the field.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Laid, Note, Region, Screen};
 use surco::doc::Doc;
 use surco::look::Look;
@@ -73,7 +73,7 @@ impl UpkeepStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let mut doc = self.remarked.iter().fold(Doc::new(), |doc, remark| {
@@ -129,7 +129,7 @@ impl UpkeepStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match stroke {
             Stroke::Decline if self.collecting() => {

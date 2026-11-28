@@ -42,8 +42,9 @@ pub use targets::{
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tempfile::TempDir;
 use yunta_api::Workspace;
 use yunta_core::events::StoredEvent;
@@ -190,7 +191,7 @@ pub struct Cut {
     /// Each run shown, in the order it was given.
     shown: Vec<RunId>,
     /// The instant the cut's clock stands at.
-    now: DateTime<Utc>,
+    now: Timestamp,
     /// The registries written, kept while the cut is.
     _registries: Vec<WrittenRegistry>,
     /// The forge its runs' gates were published on, which its workspace reaches.
@@ -269,7 +270,7 @@ impl Cut {
 
     /// The instant the cut's clock stands at: the latest one of its runs stands at, a run
     /// at work at its last event's, any other at the event's after the cut.
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> Timestamp {
         self.now
     }
 
@@ -287,8 +288,7 @@ impl Cut {
     /// standing at [`Cut::now`], reaching the forge its runs' gates were published on.
     pub fn workspace(&self) -> Workspace {
         let clock = HostClock::default();
-        let ahead = (self.now - clock.now())
-            .to_std()
+        let ahead = Duration::try_from(self.now - clock.now())
             .expect("a cut stands after the instant every run starts at");
         clock.advance(ahead);
         Workspace {
@@ -332,7 +332,7 @@ impl Cut {
     /// `built`'s runs loaded as `shown` says: the scene's run cut at its seq, every other
     /// run whole, each beside its directory. Answers the instant the cut stands at for
     /// them.
-    fn load(&mut self, built: &BuiltRun, shown: &Shown) -> DateTime<Utc> {
+    fn load(&mut self, built: &BuiltRun, shown: &Shown) -> Timestamp {
         let into = match shown.placed {
             Placed::Elsewhere => self.root.join(ELSEWHERE),
             Placed::Here | Placed::Unread => self.root.clone(),
@@ -391,7 +391,7 @@ impl Cut {
     }
 
     /// The registry `shown` needs in the run directory `dir`, a question asked since `at`.
-    fn registered(&mut self, dir: &Path, shown: &Shown, at: DateTime<Utc>) {
+    fn registered(&mut self, dir: &Path, shown: &Shown, at: Timestamp) {
         let written = match shown.registered {
             Registered::Nothing => return,
             Registered::Gone => WrittenRegistry::left(dir),

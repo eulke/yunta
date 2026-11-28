@@ -56,7 +56,7 @@ mod writing;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Horizon, Laid, Legend, Measure, Note, Region, Screen, Wordmark};
 use surco::doc::{Block, Doc};
 use surco::line::Tone;
@@ -197,7 +197,7 @@ impl SetupStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let mut screen = Screen::new(self.region(look, past(followed)));
@@ -300,7 +300,7 @@ impl SetupStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match &mut self.setting {
             Setting::Rows(rows) => match rows.pressed(stroke) {

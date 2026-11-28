@@ -30,7 +30,7 @@ impl AskedAtItsTerminal<'_> {
     /// What it says, top to bottom: what is asked, with the process that asks and since
     /// when on labelled rows under it; then that nothing here answers it, and where.
     pub fn blocks(&self) -> Vec<Block> {
-        let since = self.asking.prompt.since.format(crate::TIME_OF_DAY_FORMAT);
+        let since = self.asking.prompt.since.strftime(crate::TIME_OF_DAY_FORMAT);
         vec![
             Block::Heading(crate::engine::asking_on(self.asking)),
             Block::Rows(vec![

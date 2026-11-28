@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Check, Laid, Legend, Note, Region, Screen};
 use surco::doc::Doc;
 use surco::look::Look;
@@ -107,7 +107,7 @@ impl EvidenceStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let mut doc = match &self.shown {
@@ -174,7 +174,7 @@ impl EvidenceStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match (stroke, &self.shown) {
             (Stroke::Insert('a'), _) => attending(&self.run, followed, now),

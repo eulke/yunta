@@ -79,7 +79,7 @@ fn fold(events: &[TaskEvent]) -> TaskLedger {
     for (seq, event) in events.iter().enumerate() {
         let meta = EventMeta {
             seq: (seq as u64 + 1).into(),
-            at: chrono::DateTime::UNIX_EPOCH,
+            at: jiff::Timestamp::UNIX_EPOCH,
             node: Some(&node),
         };
         ledger.apply(event, &meta).unwrap();
@@ -311,7 +311,7 @@ fn a_task_is_checked_by_its_latest_check_after_the_work_alone() {
 
     let meta = EventMeta {
         seq: 9u64.into(),
-        at: chrono::DateTime::UNIX_EPOCH,
+        at: jiff::Timestamp::UNIX_EPOCH,
         node: None,
     };
     let session_s_own = TaskEvent::CheckAnswered(TaskCheckAnsweredPayload {

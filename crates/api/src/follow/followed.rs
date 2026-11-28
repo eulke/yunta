@@ -25,7 +25,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_core::events::{AwaitedDecision, StoredEvent};
 use yunta_core::refusal::CloseRefusal;
 use yunta_core::{Manifest, RunId};
@@ -148,7 +148,7 @@ impl FollowedRun {
 
     /// What the clock adds to the run's frame at `now`, worked out from the state the frame
     /// was derived from.
-    pub fn times(&self, now: DateTime<Utc>) -> RunTimes {
+    pub fn times(&self, now: Timestamp) -> RunTimes {
         RunTimes::of(&self.state, &self.engine, now)
     }
 
@@ -190,7 +190,7 @@ impl FollowedRun {
     /// The run's row in a field at `now`: its frame, what the clock adds to it there, and
     /// whether it waits on a decision at its head. The one way a run's row is made, for a listing
     /// and a following alike.
-    pub fn row(&self, now: DateTime<Utc>) -> FieldRow {
+    pub fn row(&self, now: Timestamp) -> FieldRow {
         FieldRow {
             frame: Arc::clone(&self.frame),
             times: self.times(now),

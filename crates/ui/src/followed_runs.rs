@@ -59,7 +59,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_api::{
     AnswerablePause, Awaited, Document, FieldReach, FieldReading, FollowNews, Followed,
     FollowedField, FollowedRun, Remark, Repository, RunNews,
@@ -370,7 +370,7 @@ impl FieldInView {
     }
 
     /// Its rows at `now`, each run's made the one way `yunta list --runs` makes it.
-    pub fn rows(&self, now: DateTime<Utc>) -> Vec<FieldRow> {
+    pub fn rows(&self, now: Timestamp) -> Vec<FieldRow> {
         self.runs.values().map(|run| run.row(now)).collect()
     }
 
@@ -387,7 +387,7 @@ impl FieldInView {
 
     /// It as the field's stage reads a field at `now`: its rows, the runs it cannot read,
     /// how many it leaves elsewhere and whether it is here.
-    pub(crate) fn reading(&self, now: DateTime<Utc>) -> FieldReading {
+    pub(crate) fn reading(&self, now: Timestamp) -> FieldReading {
         FieldReading {
             rows: self.rows(now),
             unreadable: self.unreadable.clone(),

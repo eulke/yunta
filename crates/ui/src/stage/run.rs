@@ -75,7 +75,7 @@ mod successor;
 
 pub use scene::{Grounds, Scene, Standstill};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::Laid;
 use yunta_api::{PullRequestPolled, Remark};
 use yunta_core::receipt::EventChainStatus;
@@ -147,7 +147,7 @@ struct Framed<'a> {
     /// What the clock adds to its frame at `now`.
     times: RunTimes,
     /// The instant it is framed at, which what is read beside it is framed at too.
-    now: DateTime<Utc>,
+    now: Timestamp,
     /// Whether this window handed the run to a detached engine whose registry no reading
     /// has shown written yet: an engine is about to write it.
     handed_on: bool,
@@ -216,7 +216,7 @@ impl RunStage {
     /// The run in view `followed` keeps, framed at `now`, where it is this stage's run:
     /// none until it is read. Its frame is the one the run in view keeps; only what the clock
     /// adds is worked out here.
-    fn framed<'a>(&self, followed: &'a FollowedRuns, now: DateTime<Utc>) -> Option<Framed<'a>> {
+    fn framed<'a>(&self, followed: &'a FollowedRuns, now: Timestamp) -> Option<Framed<'a>> {
         let in_view = followed.in_view.as_deref()?;
         (*in_view.run.run() == self.run).then(|| Framed {
             frame: in_view.run.frame(),
@@ -281,7 +281,7 @@ impl RunStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         self.noted_away(followed);
         let framed = self.framed(followed, now);
@@ -298,7 +298,7 @@ impl RunStage {
         stroke: Stroke,
         framed: Option<&Framed<'_>>,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         if let Some(wants) = self.answered_in_place(stroke, framed) {
             return wants;
@@ -338,7 +338,7 @@ impl RunStage {
 
     /// What a surface laid out of the pane, of the run `followed` keeps at `now`, which the
     /// keys that scroll move from: of its feed where it ends with one, of the pane elsewhere.
-    pub(crate) fn laid(&mut self, laid: Laid, followed: &FollowedRuns, now: DateTime<Utc>) {
+    pub(crate) fn laid(&mut self, laid: Laid, followed: &FollowedRuns, now: Timestamp) {
         let framed = self.framed(followed, now);
         self.pane_in_mut(framed.as_ref()).laid(laid);
     }
@@ -360,7 +360,7 @@ impl RunStage {
     /// here: answering what it waits on first, where `a` goes to the run's own decision,
     /// then every act it offers that takes a step, each said in its own words where it has
     /// them.
-    pub(crate) fn offered(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Act> {
+    pub(crate) fn offered(&self, followed: &FollowedRuns, now: Timestamp) -> Vec<Act> {
         let framed = self.framed(followed, now);
         let its_own = self.attended(framed.as_ref(), followed, now) == Some(Attended::ItsOwn);
         let answering = self.answering(framed.as_ref()).filter(|_| its_own);

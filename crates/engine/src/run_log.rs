@@ -147,7 +147,7 @@ impl<'a> RunLog<'a> {
         &self,
         node: Option<&NodeId>,
         payload: EventPayload,
-        at: chrono::DateTime<chrono::Utc>,
+        at: jiff::Timestamp,
     ) -> Result<Seq, StorageError> {
         let [seq] = self.appended([self.drafted(node, payload)?], at).await?;
         Ok(seq)
@@ -172,7 +172,7 @@ impl<'a> RunLog<'a> {
     async fn appended<const N: usize>(
         &self,
         drafts: [EventDraft; N],
-        at: chrono::DateTime<chrono::Utc>,
+        at: jiff::Timestamp,
     ) -> Result<[Seq; N], StorageError> {
         // Boxed: every append of a run awaits it, and a run nests a level
         // of futures for each workflow it composes, so the drafts it holds

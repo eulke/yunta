@@ -49,7 +49,7 @@
 //! field finds it as the state keeps it, and nothing is asked; one who leaves a run for it
 //! finds noted there, until the next key, whether the run keeps going, waits or ended.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Legend, Note, Noted, Region, Screen};
 use surco::doc::{Depth, Doc};
 use surco::glyphs::Mark;
@@ -118,7 +118,7 @@ impl FieldStage {
     /// The field `followed` keeps, framed at `now`: what the stage draws and acts on; none
     /// until it is read. A field read at the reach before stands until the field at this one
     /// comes in its place.
-    fn framed(followed: &FollowedRuns, now: DateTime<Utc>) -> Option<FieldReading> {
+    fn framed(followed: &FollowedRuns, now: Timestamp) -> Option<FieldReading> {
         Some(followed.field.as_ref()?.reading(now))
     }
 
@@ -173,7 +173,7 @@ impl FieldStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let framed = FieldStage::framed(followed, now);
@@ -242,7 +242,7 @@ impl FieldStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         self.said = None;
         let framed = FieldStage::framed(followed, now);

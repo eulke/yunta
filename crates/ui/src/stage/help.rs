@@ -5,7 +5,7 @@
 //! a page, where `q` goes down to). Each stage says here what it takes beyond its legend, so
 //! help never leaves out a key the stage takes and never says one it does not.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::Legend;
 use surco::doc::Doc;
 use yunta_render::screen::{GoingDown, StageKeys};
@@ -23,7 +23,7 @@ impl Stage {
         &self,
         legend: &Legend,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         down: GoingDown,
     ) -> Doc {
         match self {

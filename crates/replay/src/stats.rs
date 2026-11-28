@@ -42,7 +42,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::{FindingActivity, RunState, Submissions, TimeSpent};
 use yunta_core::events::{NodeRecord, Spend, Suspensions, TokenUsage, UnknownKindCount};
@@ -208,7 +208,7 @@ impl RunStats {
     /// broken stops its clock and its open attempts at its last applied
     /// event, whatever `now` is. `now` is the caller's own instant, injected:
     /// this module never reads a clock.
-    pub fn at(state: &RunState, workflow: &Workflow, now: DateTime<Utc>) -> RunStats {
+    pub fn at(state: &RunState, workflow: &Workflow, now: Timestamp) -> RunStats {
         observed(state, workflow, Some(now))
     }
 
@@ -228,7 +228,7 @@ impl RunStats {
 /// things off one log — a page reads its stats, its frame and what the
 /// clock adds to it — replays it once and hands the answer down, rather
 /// than paying for the same fold again per reader.
-fn observed(state: &RunState, workflow: &Workflow, observed_at: Option<DateTime<Utc>>) -> RunStats {
+fn observed(state: &RunState, workflow: &Workflow, observed_at: Option<Timestamp>) -> RunStats {
     let asleep = state.run.suspensions();
     let until = clock_read_to(state, observed_at);
     // An open attempt is measured to the instant the clock is read to, so a
@@ -298,10 +298,7 @@ fn findings_settled(state: &RunState) -> u64 {
 /// looked at with no instant. A finished run's clock stops with its close, a
 /// broken one at the break. What every reading of a run's times measures
 /// to, its stats and what the clock adds to its frame alike.
-pub(crate) fn clock_read_to(
-    state: &RunState,
-    observed_at: Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
+pub(crate) fn clock_read_to(state: &RunState, observed_at: Option<Timestamp>) -> Option<Timestamp> {
     match observed_at {
         Some(now) if !state.ended() => Some(now),
         _ => state.clock().last_at(),
@@ -313,7 +310,7 @@ pub(crate) fn clock_read_to(
 pub(crate) fn open_attempt(
     record: &NodeRecord,
     asleep: &Suspensions,
-    open_at: Option<DateTime<Utc>>,
+    open_at: Option<Timestamp>,
 ) -> Option<Duration> {
     open_at
         .zip(record.working_since)
@@ -326,7 +323,7 @@ fn node_stats(
     state: &RunState,
     workflow: &Workflow,
     asleep: &Suspensions,
-    open_at: Option<DateTime<Utc>>,
+    open_at: Option<Timestamp>,
 ) -> Vec<NodeStat> {
     let run_start = state.clock().first_at();
     workflow
@@ -341,8 +338,8 @@ fn node_stat(
     state: &RunState,
     node: &Node,
     asleep: &Suspensions,
-    run_start: Option<DateTime<Utc>>,
-    open_at: Option<DateTime<Utc>>,
+    run_start: Option<Timestamp>,
+    open_at: Option<Timestamp>,
 ) -> Option<NodeStat> {
     let record = state.nodes.get(&node.id)?;
     let started = record.first_started?;

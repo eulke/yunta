@@ -72,7 +72,7 @@ async fn a_run_promoted_long_ago_with_no_successor_has_none_at_once() {
     let mut world = World::new();
     let (run, _) = world.born("promoted-long-ago").await;
     world.record(&run, closed_promoted());
-    let an_hour_on = fixed_now() + chrono::TimeDelta::hours(1);
+    let an_hour_on = fixed_now() + jiff::SignedDuration::from_hours(1);
     world.project.workspace.clock = Arc::new(AtClock(an_hour_on));
     let mut following = world.follow(&run).await;
     let (mut kept, _) = whole(&mut following).await;
@@ -90,7 +90,7 @@ const MADE_WITHIN: Duration = Duration::from_secs(10);
 /// a run with no successor new to its chain has none at once; made within
 /// [`MADE_WITHIN`].
 async fn followed_an_hour_on(world: &mut World, run: &RunId) -> Following {
-    let an_hour_on = fixed_now() + chrono::TimeDelta::hours(1);
+    let an_hour_on = fixed_now() + jiff::SignedDuration::from_hours(1);
     world.project.workspace.clock = Arc::new(AtClock(an_hour_on));
     let followed = Followed {
         field: None,

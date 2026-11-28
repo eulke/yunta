@@ -19,7 +19,7 @@
 //! note standing, but news that take a prompt away, whose note says why in its place; the
 //! next key takes it away, `/` and `?` among them, which open a dialog over the screen.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Legend, Noted, Screen};
 use surco::doc::Doc;
 use surco::glyphs::{Glyphs, Mark};
@@ -89,7 +89,7 @@ impl RunStage {
         followed: &FollowedRuns,
         typed: bool,
         look: &Look,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) {
         screen.typed = self.typing_in(framed);
         let typed = typed || screen.typed;
@@ -165,7 +165,7 @@ impl RunStage {
     /// those it leaves to help, no row of the run's for them, and none a line typed there
     /// swallows; before the run is read, the keys of its legend, `esc` beside `q`, a new run
     /// where one can be asked for, and what needs the person.
-    pub(crate) fn help(&self, legend: &Legend, followed: &FollowedRuns, now: DateTime<Utc>) -> Doc {
+    pub(crate) fn help(&self, legend: &Legend, followed: &FollowedRuns, now: Timestamp) -> Doc {
         let Some(framed) = self.framed(followed, now) else {
             let new_run = followed.can_ask_for_a_run();
             return yunta_render::screen::help_over_an_unread_run(legend, new_run);

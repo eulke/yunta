@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_core::NodeId;
 
 use crate::clock::TimeSpent;
@@ -64,7 +64,7 @@ impl RunTimes {
     /// What the clock adds at `now` to the frame of the run `state` derives, beside the
     /// process `engine` says drives it: `now` is the caller's own instant, as a frame's
     /// inputs are, so a reading at a chosen instant is the same in a test as in production.
-    pub fn of(state: &RunState, engine: &Engine, now: DateTime<Utc>) -> RunTimes {
+    pub fn of(state: &RunState, engine: &Engine, now: Timestamp) -> RunTimes {
         let until = clock_read_to(state, Some(now));
         let asleep = state.run.suspensions();
         let mut nodes: BTreeMap<NodeId, NodeTimes> = state

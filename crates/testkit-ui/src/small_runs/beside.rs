@@ -9,7 +9,7 @@
 //! and a run's screen read of either run (its handle, its mode, what holds it, how long)
 //! is what the design's rows say, and neither runs past its first node.
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use yunta_testkit::MOCK_CONFIG;
 
 use super::{id, started_by_a_crash, woken, SmallRun, NO_SESSIONS};
@@ -93,6 +93,8 @@ pub async fn long_stalled() -> SmallRun {
 }
 
 /// The instant `days` days and [`AN_HOUR_MORE`] before the design's run starts.
-fn before_the_design(days: i64) -> DateTime<Utc> {
-    yunta_testkit_core::fixed_now() - TimeDelta::days(days) - TimeDelta::hours(AN_HOUR_MORE)
+fn before_the_design(days: i64) -> Timestamp {
+    yunta_testkit_core::fixed_now()
+        - SignedDuration::from_hours(24 * days)
+        - SignedDuration::from_hours(AN_HOUR_MORE)
 }

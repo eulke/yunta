@@ -26,7 +26,7 @@ mod packs;
 mod page;
 mod screen;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_api::{Remark, WorkflowCheck};
 use yunta_core::step::{Arg, NextStep};
 use yunta_core::WorkflowName;
@@ -142,7 +142,7 @@ impl CatalogStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         if self.shows_a_page() && Scroll::moves_by(stroke) {
             self.scroll.pressed(stroke);

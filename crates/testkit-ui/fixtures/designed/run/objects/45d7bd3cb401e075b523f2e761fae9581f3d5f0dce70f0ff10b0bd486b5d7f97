@@ -53,7 +53,7 @@ tasks:
           Project,
           Global,
       }
-      
+
       pub fn pack_target_root(target: PackTarget, cwd: &Path) -> Result<PathBuf, PackError>
       pub fn pack_target_lock_path(target: PackTarget, cwd: &Path) -> Result<PathBuf, PackError>
   - at: crates/cli/src/cli/pack.rs

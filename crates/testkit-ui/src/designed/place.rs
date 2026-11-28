@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_testkit::{bare_origin, git, git_output, Bench, Hold};
 use yunta_testkit_core::{fixed_now, HostClock};
 
@@ -224,7 +224,7 @@ impl Place {
     /// A fresh place for the run `run`, as [`Place::of`] makes it, its clock
     /// starting at `start`: a run made before or after the design's.
     pub(crate) fn starting(
-        start: DateTime<Utc>,
+        start: Timestamp,
         run: &str,
         before: &[(&str, &str)],
         configured: impl FnOnce(Bench) -> Bench,

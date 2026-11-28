@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::glyphs::Glyphs;
 use surco::words::Standing;
 use yunta_api::{FollowNews, FollowedRun, RunNews};
@@ -90,7 +90,7 @@ impl Calling {
         &mut self,
         moved: Moved,
         kept: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Request> {
         let (runs, calling) = match moved {
             Moved::Field => {
@@ -159,7 +159,7 @@ fn turned(
     needing: &mut BTreeMap<RunId, Arc<FieldRow>>,
     run: &RunId,
     kept: &FollowedRuns,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> bool {
     match needing_row(kept, run, now) {
         Some(row) => needing.insert(run.clone(), row).is_none(),
@@ -172,7 +172,7 @@ fn turned(
 
 /// `run`'s row at `now`, as `kept` keeps it, where it stands needing the person: the
 /// field's where the field holds it, the run in view's otherwise; none where neither does.
-fn needing_row(kept: &FollowedRuns, run: &RunId, now: DateTime<Utc>) -> Option<Arc<FieldRow>> {
+fn needing_row(kept: &FollowedRuns, run: &RunId, now: Timestamp) -> Option<Arc<FieldRow>> {
     let row = held(kept, run)?.row(now);
     (row.frame.standing == Standing::NeedsYou).then(|| Arc::new(row))
 }

@@ -8,7 +8,7 @@
 //! attention row names over a shape and types among the documents. Nothing is asked of
 //! Yunta: the shapes are core's.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{ChoiceList, Laid, Legend, Region, Screen, Sight};
 use surco::doc::Doc;
 use surco::look::Look;
@@ -60,7 +60,7 @@ impl SchemaStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let mut trail = vec![
@@ -112,7 +112,7 @@ impl SchemaStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         if self.picked.is_some() {
             return match stroke {

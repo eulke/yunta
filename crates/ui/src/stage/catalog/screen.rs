@@ -5,7 +5,7 @@
 //! itself where one is asked, as wide as a new run's request at most; in the frame of the
 //! field it was opened over.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Legend, Measure, Note, Region, Screen, Side, SideAt, Sight};
 use surco::doc::{Block, Doc};
 use surco::look::Look;
@@ -24,7 +24,7 @@ impl CatalogStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let asks_for_a_run = followed.can_ask_for_a_run();

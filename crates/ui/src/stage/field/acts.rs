@@ -8,7 +8,7 @@
 //! (`FollowedRun::close_refused`), else what holds it as its row says it: worked out as the key
 //! is pressed, never at a draw, and held by the confirmation until it is answered.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::glyphs::Mark;
 use yunta_api::{FieldReach, FieldReading, FollowedRun};
 use yunta_core::step::{Arg, NextStep, Reach};
@@ -39,7 +39,7 @@ impl FieldStage {
     /// closes where one command does it; what the run pointed at cost; the run the attention
     /// row names; a new run, by `n`, where one can be asked for; then the field's lists
     /// ([`FieldStage::lists`]).
-    pub(crate) fn offered(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Act> {
+    pub(crate) fn offered(&self, followed: &FollowedRuns, now: Timestamp) -> Vec<Act> {
         let framed = FieldStage::framed(followed, now);
         let listed = self.listed(framed.as_ref());
         let read = self.read_pointed(&listed, followed);
@@ -233,7 +233,7 @@ fn kept<'a>(followed: &'a FollowedRuns, run: &RunId) -> Option<&'a FollowedRun> 
 
 /// The run the attention row of the field names at `now`, by the rule every screen that
 /// draws the row follows, where it names one: where `a` goes.
-pub(super) fn attended(followed: &FollowedRuns, now: DateTime<Utc>) -> Option<RunId> {
+pub(super) fn attended(followed: &FollowedRuns, now: Timestamp) -> Option<RunId> {
     let at = Standpoint {
         run: None,
         typed: false,

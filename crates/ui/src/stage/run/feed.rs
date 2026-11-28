@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::Feed;
 use surco::look::Look;
 use yunta_core::{NodeId, SessionId, TaskId};
@@ -44,7 +44,7 @@ impl RunStage {
 
     /// Where the pane of the run `followed` keeps stands at `now`, and what a surface last
     /// laid out of it: its feed's place where it ends with one, its own anywhere else.
-    pub(crate) fn pane(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> Scroll {
+    pub(crate) fn pane(&self, followed: &FollowedRuns, now: Timestamp) -> Scroll {
         *self.pane_in(self.framed(followed, now).as_ref())
     }
 

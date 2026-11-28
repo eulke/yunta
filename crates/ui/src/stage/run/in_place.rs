@@ -61,7 +61,7 @@
 mod answer;
 mod gone;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::Legend;
 use surco::doc::Block;
 use surco::look::Look;
@@ -431,7 +431,7 @@ impl RunStage {
 
     /// Whether a line is typed on the prompt in place the run `followed` keeps holds in
     /// sight at `now`, as [`RunStage::typing_in`] says.
-    pub(crate) fn typing(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> bool {
+    pub(crate) fn typing(&self, followed: &FollowedRuns, now: Timestamp) -> bool {
         self.typing_in(self.framed(followed, now).as_ref())
     }
 

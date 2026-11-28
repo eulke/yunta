@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::{NodeLedger, NodeRecord};
 use crate::events::meta::EventMeta;
@@ -17,7 +17,7 @@ impl NodeRecord {
     /// A session this node's attempt opened: open while the attempt is;
     /// when a loop opened it for a task, that task's for the run; and when
     /// it is the node's own, the one a continuation picks back up.
-    fn opened(&mut self, p: &crate::events::AgentSessionOpenedPayload, at: DateTime<Utc>) {
+    fn opened(&mut self, p: &crate::events::AgentSessionOpenedPayload, at: Timestamp) {
         match &p.task_id {
             Some(task) => {
                 self.session_tasks
@@ -65,7 +65,7 @@ impl NodeRecord {
     /// What an agent message of the open attempt's session records: a tool
     /// it called, or the usage it reported. Usage moves the spend only while
     /// an attempt is open; reported outside one, it belongs to no attempt.
-    fn message(&mut self, p: &AgentMessagePayload, at: DateTime<Utc>) {
+    fn message(&mut self, p: &AgentMessagePayload, at: Timestamp) {
         match p.message_type {
             AgentMessageType::ToolUse => self.called(p, at),
             AgentMessageType::Usage => {
@@ -86,7 +86,7 @@ impl NodeRecord {
     /// A tool call of the open attempt, under the session it names; a write
     /// or an edit of a path the log shows marks that path written by that
     /// session, for the run.
-    fn called(&mut self, p: &AgentMessagePayload, at: DateTime<Utc>) {
+    fn called(&mut self, p: &AgentMessagePayload, at: Timestamp) {
         let action = p.tool_action();
         let shown = p.target.as_ref().and_then(ToolTarget::display);
         if let (ToolAction::Write | ToolAction::Edit, Some(path)) = (action, shown) {
@@ -134,7 +134,7 @@ pub struct OpenSession {
     /// What the session was opened to write and reach; `None` on a log
     /// written before sessions recorded it.
     pub confinement: Option<crate::events::ConfinementRecord>,
-    pub opened_at: DateTime<Utc>,
+    pub opened_at: Timestamp,
 }
 
 /// One write the fence refused: which session tried it, and what it
@@ -167,7 +167,7 @@ pub struct ToolCall {
     /// The session the call was made in; `None` on a log older than calls
     /// that name their session.
     pub session: Option<crate::ids::SessionId>,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 impl NodeLedger {

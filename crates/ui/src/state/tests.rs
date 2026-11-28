@@ -12,7 +12,7 @@ use crate::{Operation, Request, Stage};
 /// A state as it opens, and two stages, each someone of its own.
 fn two_askers() -> (State, Asker, Asker) {
     let (mut state, _) =
-        State::opened(chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("an instant"));
+        State::opened(jiff::Timestamp::from_second(1_800_000_000).expect("an instant"));
     let one = Asker::Stage(state.stood(Stage::Signpost).id);
     let other = Asker::Stage(state.stood(Stage::Signpost).id);
     (state, one, other)

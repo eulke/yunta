@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_core::{NodeId, Pid};
 use yunta_engine::lock::SystemProbe;
 use yunta_engine::ProcessRegistry;
@@ -22,7 +22,7 @@ impl WrittenRegistry {
     /// The registry of an engine in this process driving the run whose directory is
     /// `run_dir`, asking a person at its terminal about the node `asking` names since the
     /// instant it gives, when it names one.
-    pub fn driven(run_dir: &Path, asking: Option<(&NodeId, DateTime<Utc>)>) -> WrittenRegistry {
+    pub fn driven(run_dir: &Path, asking: Option<(&NodeId, Timestamp)>) -> WrittenRegistry {
         let registry = written(run_dir, Pid::current());
         if let Some((node, since)) = asking {
             // Built through the wire form the registry keeps a question in, which is how a

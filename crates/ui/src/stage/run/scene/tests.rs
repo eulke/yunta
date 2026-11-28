@@ -313,7 +313,7 @@ fn work_held_for_a_reset_or_waiting_on_what_is_not_read_yet_stands_as_the_node_a
     let node = NodeId::from_static(LOOP);
     let reset = PauseReason::AwaitingReset {
         node: node.clone(),
-        at: chrono::DateTime::UNIX_EPOCH,
+        at: jiff::Timestamp::UNIX_EPOCH,
     };
     assert_eq!(led(&in_view(false), &parked(reset)), "board");
     let round = [

@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::time::Instant;
 use yunta_core::RunId;
 use yunta_replay::frame::{RunFrame, RunPhase};
@@ -65,8 +65,8 @@ impl SuccessorWait {
 /// What is left at `now` of the wait for the successor of a run that closed at
 /// `closed_at`: the wait runs from the close, whoever reads it and whenever. A close the
 /// workspace clock reads as yet to come, or one the log does not stamp, leaves it whole.
-fn wait_left(closed_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Duration {
-    let since = closed_at.and_then(|closed_at| (now - closed_at).to_std().ok());
+fn wait_left(closed_at: Option<Timestamp>, now: Timestamp) -> Duration {
+    let since = closed_at.and_then(|closed_at| Duration::try_from(now - closed_at).ok());
     SUCCESSOR_WAIT.saturating_sub(since.unwrap_or(Duration::ZERO))
 }
 
@@ -76,7 +76,7 @@ impl Following {
     /// workspace clock's instant. The log is asked as the close is first read, then after
     /// each commit until the wait runs out; a successor found closed promoted in turn is
     /// asked after at once, along the chain.
-    pub(super) async fn onto_successors(&mut self, now: DateTime<Utc>) -> Result<(), Error> {
+    pub(super) async fn onto_successors(&mut self, now: Timestamp) -> Result<(), Error> {
         loop {
             let Some(held) = self.held.as_mut() else {
                 return Ok(());

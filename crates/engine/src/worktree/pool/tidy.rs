@@ -61,7 +61,7 @@ impl CheckoutPool {
     /// reported with what the disk has free read by `disk`.
     pub async fn tidy(
         &self,
-        unused: Option<chrono::Duration>,
+        unused: Option<jiff::SignedDuration>,
         supervision: Supervision<'_>,
         disk: &dyn Disk,
     ) -> Result<Tidied, WorktreeError> {
@@ -100,7 +100,7 @@ impl CheckoutPool {
     async fn empty_idle(
         &self,
         home: &Path,
-        unused: Option<chrono::Duration>,
+        unused: Option<jiff::SignedDuration>,
         supervision: Supervision<'_>,
     ) -> Result<Vec<(PathBuf, u64)>, WorktreeError> {
         let now = supervision.clock.now();

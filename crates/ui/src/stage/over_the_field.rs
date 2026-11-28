@@ -10,7 +10,7 @@
 //! packs' listing takes it for an audit, the row names no key. Not `over_the_run`, the frame of a page
 //! over one run, whose own decision the row names first.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Legend, Screen};
 use yunta_core::step::NextStep;
 
@@ -37,7 +37,7 @@ fn standing(typed: bool) -> Standpoint<'static> {
 pub(super) fn in_the_fields_frame(
     screen: &mut Screen,
     followed: &FollowedRuns,
-    now: DateTime<Utc>,
+    now: Timestamp,
     typed: bool,
     a: KeyA,
 ) {
@@ -52,7 +52,7 @@ pub(super) fn in_the_fields_frame(
 /// Where `a` takes the person from a page about no one run, over what `followed` keeps at
 /// `now`: to the run the attention row names, in the page's place; nowhere where it names
 /// none.
-pub(super) fn attending_over_the_field(followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Want> {
+pub(super) fn attending_over_the_field(followed: &FollowedRuns, now: Timestamp) -> Vec<Want> {
     match followed.attended(standing(false), now) {
         Some(Attended::Another(run)) => Want::in_place(&run),
         Some(Attended::ItsOwn) | None => Vec::new(),
@@ -61,7 +61,7 @@ pub(super) fn attending_over_the_field(followed: &FollowedRuns, now: DateTime<Ut
 
 /// Whether the attention row of a page about no one run names a run `a` goes to, over what
 /// `followed` keeps at `now`: where the palette offers going there.
-pub(super) fn attends(followed: &FollowedRuns, now: DateTime<Utc>) -> bool {
+pub(super) fn attends(followed: &FollowedRuns, now: Timestamp) -> bool {
     matches!(
         followed.attended(standing(false), now),
         Some(Attended::Another(_))
@@ -72,7 +72,7 @@ pub(super) fn attends(followed: &FollowedRuns, now: DateTime<Utc>) -> bool {
 /// the field would, over what `followed` keeps at `now`: to the run the attention row names,
 /// its screen opened over the setup as the field opens it, so the setup stays under it;
 /// nowhere where it names none.
-pub(super) fn attending_from_a_setup(followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Want> {
+pub(super) fn attending_from_a_setup(followed: &FollowedRuns, now: Timestamp) -> Vec<Want> {
     match followed.attended(standing(false), now) {
         Some(Attended::Another(run)) => Want::taking(&NextStep::status(&run)),
         Some(Attended::ItsOwn) | None => Vec::new(),

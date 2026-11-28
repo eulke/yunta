@@ -1,6 +1,6 @@
 //! See [`crate`]. What reaches the application.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::ScreenLaid;
 use yunta_api::{FollowNews, Remark};
 
@@ -20,7 +20,7 @@ pub enum Input {
     /// Whether the surface has the room it lays a screen out in, as it changes.
     Room(Room),
     /// The instant the application stands at now.
-    Time(DateTime<Utc>),
+    Time(Timestamp),
     /// What a piece of work remarks while it works.
     Remark(Ticket, Remark),
     /// What lasting work hands back while it lasts.

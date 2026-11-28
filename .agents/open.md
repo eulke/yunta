@@ -93,11 +93,6 @@ the API's async paths and the readers of tasks, questions and specs through `ser
 much of it is a second copy of what the CLI's commands already instantiate. A symbol by symbol diff of the two
 builds answers that before any change.
 
-### `chrono` has no maintainer
-Paths: `deny.toml`, `Cargo.toml`
-RUSTSEC-2026-0543 says so and names no vulnerability. Choose a successor: the event log's
-timestamps, every clock and the tests that set one read it.
-
 ### A Claude Code session needs what `--bare` skips
 Paths: `crates/adapters/src/claude_code/mod.rs`, `crates/adapters/src/claude_code/rail.rs`
 The adapter starts a session with `-p` and names no mode. Claude Code's guide to `-p` says `--bare` becomes

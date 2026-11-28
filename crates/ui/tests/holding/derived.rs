@@ -4,7 +4,7 @@
 //! news it is derived no more, while every time on the screen that moves with the clock
 //! reads a second on. The count is the kept run's own, read off the state, never a timer.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::line::Line;
 use surco::surface::Terminal;
 use yunta_core::events::{EventPayload, RunEvent};
@@ -83,13 +83,13 @@ fn times(rows: &[String]) -> Vec<i64> {
 }
 
 /// How long the run of `events` has gone at `now`, in seconds, from its creation.
-fn gone(events: &[yunta_core::events::StoredEvent], now: DateTime<Utc>) -> i64 {
+fn gone(events: &[yunta_core::events::StoredEvent], now: Timestamp) -> i64 {
     let created = events.iter().find_map(|event| match event.payload()? {
         EventPayload::Run(RunEvent::Created(_)) => Some(event.timestamp),
         _ => None,
     });
     let created = created.expect("the run's log opens with its creation");
-    (now - created).num_seconds()
+    (now - created).as_secs()
 }
 
 #[tokio::test]
@@ -120,11 +120,11 @@ async fn a_drawing_a_second_later_derives_nothing_and_says_every_time_a_second_o
     let screen = run::opened("work").await;
     let events = logged(&screen);
     let last = events.last().expect("the run's log").timestamp;
-    let first = last + chrono::Duration::seconds(SECONDS_AFTER_ITS_LAST_EVENT);
-    let second = first + chrono::Duration::from_std(State::TIME_EVERY).expect("in range");
+    let first = last + jiff::SignedDuration::from_secs(SECONDS_AFTER_ITS_LAST_EVENT);
+    let second = first + State::TIME_EVERY;
     let mut state = screen.state().clone();
     let read = derived(&state);
-    let mut drawn_at = |now: DateTime<Utc>| {
+    let mut drawn_at = |now: Timestamp| {
         assert!(
             state.update(Input::Time(now)).is_empty(),
             "the time asks for nothing"

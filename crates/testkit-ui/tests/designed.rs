@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use surco::golden::assert_golden;
 use yunta_core::events::{CriterionResult, CriterionType, Phase, StoredEvent};
@@ -29,7 +29,7 @@ fn is(event: &Value, kind: &str, node: &str) -> bool {
 }
 
 /// The instant `event` stands at.
-fn at(event: &Value) -> DateTime<Utc> {
+fn at(event: &Value) -> Timestamp {
     event["timestamp"]
         .as_str()
         .and_then(|stamp| stamp.parse().ok())
@@ -47,7 +47,7 @@ fn worked(events: &[Value], node: &str, start: &str, end: &str) -> i64 {
         .iter()
         .find(|event| is(event, end, node))
         .unwrap_or_else(|| panic!("`{node}` has no `{end}` after its `{start}`"));
-    (at(to) - at(&events[from])).num_seconds()
+    (at(to) - at(&events[from])).as_secs()
 }
 
 /// Every file under `dir`, by its path under `root`.
@@ -288,10 +288,10 @@ fn the_failed_check_took_what_the_design_shows_and_no_duration_outlasts_its_node
                 None => earlier["kind"] == "run_created" || earlier["kind"] == "run_resumed",
             })
             .expect("what an event that times a check stands in");
-        let span = (at(event) - at(began)).num_milliseconds();
+        let span = (at(event) - at(began)).as_millis();
         for millis in found {
             assert!(
-                i64::try_from(millis).is_ok_and(|millis| millis <= span),
+                i128::from(millis) <= span,
                 "seq {}: a check of {millis} ms in a span of {span} ms",
                 event["seq"]
             );

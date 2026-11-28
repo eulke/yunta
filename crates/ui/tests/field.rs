@@ -14,7 +14,7 @@ mod keys;
 mod legend;
 mod support;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use surco::components::{Answer, Keys, Tally};
 use surco::doc::Block;
 use surco::surface::{Markdown, Surface};
@@ -291,7 +291,9 @@ async fn with_no_news_two_drawings_a_second_apart_differ_only_in_their_ages() {
     woken(stopped_beside(&world, &GATE, GATED).await).await;
     let (mut state, _) = drive(state, Vec::new(), &performer_in(&world), &[]).await;
     let mut drawn_at = |seconds: i64| {
-        state.update(Input::Time(fixed_now() + TimeDelta::seconds(seconds)));
+        state.update(Input::Time(
+            fixed_now() + SignedDuration::from_secs(seconds),
+        ));
         Markdown.screen(&state.screen(&Markdown.look()))
     };
     let before = drawn_at(17);

@@ -8,7 +8,7 @@
 //! across it, beside it or under it, between the rule and the attention row. What stands
 //! across a run's screen stands across its whole chronicle too ([`across`]).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Region, Screen, Side, SideAt, Sight};
 use surco::doc::{Block, Doc};
 use surco::line::{Line, Tone};
@@ -30,7 +30,7 @@ impl RunStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let framed = self.framed(followed, now);

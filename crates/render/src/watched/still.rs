@@ -28,7 +28,7 @@ pub fn still(frame: &RunFrame, state: &RunState, glyphs: Glyphs) -> Option<Line>
         .and_then(PauseReason::reset_wait);
     if let Some((_, at)) = reset {
         // The gist above says the instant whole, its day among it.
-        let at = at.format(crate::TIME_OF_DAY_FORMAT);
+        let at = at.strftime(crate::TIME_OF_DAY_FORMAT);
         return Some(Line::new().plain(format!("{GOES_ON_ALONE} {at}")));
     }
     let answer = state.answer_awaiting_its_resume()?;

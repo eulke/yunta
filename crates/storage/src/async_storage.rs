@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_core::events::{EventDraft, StoredEvent};
 use yunta_core::{RunId, Seq};
 
@@ -63,7 +63,7 @@ impl AsyncStorage {
 
     /// Appends `draft`, stamped with `at` — the instant the caller's
     /// clock reported before the hop to the blocking thread.
-    pub async fn append(&self, draft: EventDraft, at: DateTime<Utc>) -> Result<Seq> {
+    pub async fn append(&self, draft: EventDraft, at: Timestamp) -> Result<Seq> {
         self.blocking("append", move |storage| storage.append_at(&draft, at))
             .await
     }
@@ -73,7 +73,7 @@ impl AsyncStorage {
     pub async fn append_together<const N: usize>(
         &self,
         drafts: [EventDraft; N],
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Result<[Seq; N]> {
         self.blocking("append together", move |storage| {
             storage.append_together_at(&drafts, at)

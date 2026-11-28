@@ -36,7 +36,7 @@ yunta-surco.workspace = true
 # the palette, help and a confirmation apart.
 yunta-render.workspace = true
 # The instant every test of the application stands at.
-chrono.workspace = true
+jiff.workspace = true
 # The channel a performer hands its answers back on, the files the walk's places are
 # written with while its async work runs, and the pace the design's recording looks at
 # its run's log at, beside the wake that drives it.

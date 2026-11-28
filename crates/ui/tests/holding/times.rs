@@ -2,7 +2,7 @@
 //! differ only in their times, and each time is the log's, to the second: how long the run
 //! has gone, worked and waited on the person, and how long each node that finished took.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::line::Line;
 use surco::surface::Terminal;
 use yunta_core::events::{EventPayload, NodeEvent, RunEvent, StoredEvent};
@@ -112,22 +112,22 @@ fn times_left_out(rows: &[String]) -> Vec<String> {
 }
 
 /// The span from `from` to `to`, in seconds.
-fn between(from: DateTime<Utc>, to: DateTime<Utc>) -> i64 {
-    (to - from).num_seconds()
+fn between(from: Timestamp, to: Timestamp) -> i64 {
+    (to - from).as_secs()
 }
 
 /// Each time the log `events` gives a screen of its run at `now`, in seconds, least first:
 /// how long the run has gone; how long it waited on the person, where it did a second or
 /// more, and how long it worked, the rest; and how long each node that finished took, its
 /// span less the time the run waited on the person within it.
-fn times_of_the_log(events: &[StoredEvent], now: DateTime<Utc>) -> Vec<i64> {
+fn times_of_the_log(events: &[StoredEvent], now: Timestamp) -> Vec<i64> {
     let created = events.iter().find_map(|event| match event.payload()? {
         EventPayload::Run(RunEvent::Created(_)) => Some(event.timestamp),
         _ => None,
     });
     let created = created.expect("the run's log opens with its creation");
-    let mut waits: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
-    let mut started: Vec<(NodeId, DateTime<Utc>)> = Vec::new();
+    let mut waits: Vec<(Timestamp, Timestamp)> = Vec::new();
+    let mut started: Vec<(NodeId, Timestamp)> = Vec::new();
     let mut took = Vec::new();
     for event in events {
         let at = event.timestamp;
@@ -172,11 +172,11 @@ async fn with_no_event_two_drawings_a_second_apart_differ_only_in_times_each_the
     let screen = run::opened("work").await;
     let events = logged(&screen);
     let last = events.last().expect("the run's log").timestamp;
-    let first = last + chrono::Duration::seconds(SECONDS_AFTER_ITS_LAST_EVENT);
-    let every = chrono::Duration::from_std(State::TIME_EVERY).expect("a cadence in range");
+    let first = last + jiff::SignedDuration::from_secs(SECONDS_AFTER_ITS_LAST_EVENT);
+    let every = State::TIME_EVERY;
     let mut state = screen.state().clone();
 
-    let mut drawn_at = |now: DateTime<Utc>| {
+    let mut drawn_at = |now: Timestamp| {
         let asked = state.update(Input::Time(now));
         assert!(asked.is_empty(), "the time asks for nothing: {asked:?}");
         drawn_whole(&state)

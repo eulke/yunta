@@ -41,7 +41,7 @@
 //! every act a key takes here, in the legend's words where the legend names it and in the
 //! palette's elsewhere.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_core::events::GateWaitingPayload;
 use yunta_core::step::{Arg, Choice, NextStep};
 use yunta_core::RunId;
@@ -335,7 +335,7 @@ impl RunStage {
         &self,
         framed: Option<&Framed<'_>>,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Option<Attended> {
         let at = self.standpoint(framed, false);
         let answered_here = || self.answering(framed).map(|_| Attended::ItsOwn);
@@ -348,7 +348,7 @@ impl RunStage {
     pub(crate) fn attending_its_decision(
         &mut self,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         let framed = self.framed(followed, now);
         let wants = self.given_back(framed.as_ref());
@@ -363,7 +363,7 @@ impl RunStage {
         &mut self,
         framed: Option<&Framed<'_>>,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match self.attended(framed, followed, now) {
             Some(Attended::ItsOwn) => self.given_back(framed),

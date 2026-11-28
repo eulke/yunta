@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_core::events::{
     DecisionOn, Escalation, EventPayload, GateEvent, Menu, NodeState, PauseReason,
 };
@@ -38,7 +38,7 @@ pub struct RunReading<'p> {
     /// The run's own branch, which its tree works on.
     pub branch: String,
     /// The instant it was read at.
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 impl<'p> OpenedRun<'p> {
@@ -143,7 +143,7 @@ impl<'p> OpenedRun<'p> {
 
     /// The frame `state` derives and what the clock adds to it at `now`, both
     /// beside the engine the run's lock names, read once for the two.
-    pub(crate) fn framed(&self, state: &RunState, now: DateTime<Utc>) -> (RunFrame, RunTimes) {
+    pub(crate) fn framed(&self, state: &RunState, now: Timestamp) -> (RunFrame, RunTimes) {
         let engine = self.registry().engine();
         let workflow = &self.manifest.doc.workflow;
         let frame = RunFrame::of(&self.id, workflow, state, None, &engine);

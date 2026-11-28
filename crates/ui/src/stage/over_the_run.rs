@@ -7,7 +7,7 @@
 //! (`FollowedRuns::attended`): on the run's own decision, back to the run, the lead given back
 //! and its prompt in place; on another run, that run's screen in place of the page.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Legend, Screen};
 use yunta_core::RunId;
 
@@ -21,7 +21,7 @@ pub(super) fn in_the_runs_frame(
     screen: &mut Screen,
     run: &RunId,
     followed: &FollowedRuns,
-    now: DateTime<Utc>,
+    now: Timestamp,
     typed: bool,
 ) {
     (screen.tally, screen.attention) = followed.framing(standing_over(run, typed), now);
@@ -34,7 +34,7 @@ pub(super) fn in_the_runs_frame(
 /// What `a` asks for on a page over `run`, as `followed` keeps it at `now`: on the run's own
 /// decision, which its attention row names, back to the run and on to that decision; on
 /// another run, that run's screen in place of the page; nothing where the row names none.
-pub(super) fn attending(run: &RunId, followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Want> {
+pub(super) fn attending(run: &RunId, followed: &FollowedRuns, now: Timestamp) -> Vec<Want> {
     match followed.attended(standing_over(run, false), now) {
         Some(Attended::ItsOwn) => vec![Want::BackToItsDecision],
         Some(Attended::Another(named)) => Want::in_place(&named),
@@ -45,7 +45,7 @@ pub(super) fn attending(run: &RunId, followed: &FollowedRuns, now: DateTime<Utc>
 /// Whether the attention row of a page over `run` names anything `a` goes to, as `followed`
 /// keeps it at `now`: the run's own decision or another run, where the palette offers going
 /// there.
-pub(super) fn attends(run: &RunId, followed: &FollowedRuns, now: DateTime<Utc>) -> bool {
+pub(super) fn attends(run: &RunId, followed: &FollowedRuns, now: Timestamp) -> bool {
     followed.attended(standing_over(run, false), now).is_some()
 }
 

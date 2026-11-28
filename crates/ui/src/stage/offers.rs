@@ -2,7 +2,7 @@
 //! every stage offers where the application stands: its own acts, each with the key that
 //! takes it here, then, on a page, what it offers by the keys every page answers to.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_core::step::{Arg, NextStep};
 
 use super::over_the_field;
@@ -16,7 +16,7 @@ impl Stage {
     /// takes it here: what a palette over it lists first, a page's own acts then what it
     /// offers by the keys every page answers to ([`Stage::offered_by_every_page`]). A stage
     /// whose prompt is the act, a form or a question, offers none of its own.
-    pub(crate) fn offered(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Act> {
+    pub(crate) fn offered(&self, followed: &FollowedRuns, now: Timestamp) -> Vec<Act> {
         let own = self.offered_by_itself(followed, now);
         let every_page = self.offered_by_every_page(followed, now);
         own.into_iter().chain(every_page).collect()
@@ -27,7 +27,7 @@ impl Stage {
     /// by `n`, where one can be asked for; neither where the page takes the key for an act of
     /// its own, as the packs' listing and the workflows do. None on the field, a run, a setup,
     /// the signpost or a screen a line is typed on, which offer their own or none.
-    fn offered_by_every_page(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Act> {
+    fn offered_by_every_page(&self, followed: &FollowedRuns, now: Timestamp) -> Vec<Act> {
         let a_page = match self {
             Stage::Doctor(_)
             | Stage::Upkeep(_)
@@ -67,7 +67,7 @@ impl Stage {
     }
 
     /// What the stage offers of its own, each with the key that takes it here.
-    fn offered_by_itself(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> Vec<Act> {
+    fn offered_by_itself(&self, followed: &FollowedRuns, now: Timestamp) -> Vec<Act> {
         match self {
             Stage::Field(field) => field.offered(followed, now),
             Stage::Run(run) => run.offered(followed, now),

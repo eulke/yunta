@@ -13,7 +13,7 @@
 //! graph, of the workflow and the mode it was promoted to, starts at its first line. A
 //! workflow's graph as written is read once, as the stage opens.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Laid, Legend, Note, Region, Screen};
 use surco::doc::Doc;
 use surco::look::Look;
@@ -107,7 +107,7 @@ impl GraphStage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         let (mut doc, trail) = match &self.drawn {
@@ -168,7 +168,7 @@ impl GraphStage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match (stroke, &self.drawn) {
             (Stroke::Insert('a'), Drawn::Run(run)) => attending(run, followed, now),

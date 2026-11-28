@@ -442,7 +442,7 @@ fn chronicle_row(payload: EventPayload) -> String {
         seq: 1.into(),
         run_id: "01JQ0000000000000000000000".into(),
         node_id: None,
-        timestamp: chrono::DateTime::UNIX_EPOCH,
+        timestamp: jiff::Timestamp::UNIX_EPOCH,
         body: EventBody::Known(payload),
     }];
     let moments = yunta_replay::frame::chronicle(&events);

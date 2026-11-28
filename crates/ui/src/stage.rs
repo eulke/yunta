@@ -62,7 +62,7 @@ pub use stats::StatsStage;
 pub use upkeep::UpkeepStage;
 pub(crate) use want::Want;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Screen, ScreenLaid};
 use surco::doc::Depth;
 use surco::look::Look;
@@ -142,7 +142,7 @@ impl Stage {
         &self,
         look: &Look,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
         typed: bool,
     ) -> Screen {
         match self {
@@ -275,7 +275,7 @@ impl Stage {
         &mut self,
         stroke: Stroke,
         followed: &FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Vec<Want> {
         match self {
             Stage::Signpost => signpost::pressed(stroke),
@@ -331,7 +331,7 @@ impl Stage {
     /// its keys stand alone, whichever of its rows the keys act on. A new run's always is; a
     /// setup's while a row is changed in place; any other stage's is where a line is open on
     /// it. Not [`Stage::typing`], whether a line is open where the keys act.
-    pub(crate) fn typed(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> bool {
+    pub(crate) fn typed(&self, followed: &FollowedRuns, now: Timestamp) -> bool {
         match self {
             Stage::Start(_) => true,
             Stage::Setup(setup) => setup.typed(),
@@ -341,7 +341,7 @@ impl Stage {
 
     /// Whether a field is open here, over what `followed` keeps at `now`: a run's, where
     /// words are typed on the prompt in place it holds in sight.
-    pub(crate) fn typing(&self, followed: &FollowedRuns, now: DateTime<Utc>) -> bool {
+    pub(crate) fn typing(&self, followed: &FollowedRuns, now: Timestamp) -> bool {
         match self {
             Stage::Run(run) => run.typing(followed, now),
             Stage::FirstRun(first_run) => first_run.typing(),
@@ -375,7 +375,7 @@ impl Stage {
     /// next stroke where it scrolls one: a page in the main region, a setup's pack audited
     /// among them, a run's pane beside its nodes, its feed or what is read in its prompt in
     /// place as the run `followed` keeps stands at `now`, and a run's whole chronicle.
-    pub(crate) fn laid(&mut self, laid: ScreenLaid, followed: &FollowedRuns, now: DateTime<Utc>) {
+    pub(crate) fn laid(&mut self, laid: ScreenLaid, followed: &FollowedRuns, now: Timestamp) {
         match self {
             Stage::Run(run) => run.laid(laid.main, followed, now),
             Stage::Chronicle(chronicle) => chronicle.laid(laid.main),

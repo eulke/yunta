@@ -2,7 +2,7 @@
 //! terminal at `tests`, the one run that asks there; the runs that need the person and the
 //! one stalled the design lists first; and a run in sight whose mode leaves a node out.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use yunta_api::{FollowedField, FollowedRun};
 use yunta_core::RunId;
 use yunta_replay::frame::{NodeStanding, RunPhase};
@@ -20,7 +20,7 @@ const THE_DESIGNS_OWN: [&str; 2] = ["EZRPE9", "EKPBGE"];
 
 /// Each run of `field` whose engine asks a person at its terminal at `now`, with the node
 /// it asks about.
-fn asking_at_their_terminal(field: &FollowedField, now: DateTime<Utc>) -> Vec<(RunId, String)> {
+fn asking_at_their_terminal(field: &FollowedField, now: Timestamp) -> Vec<(RunId, String)> {
     field
         .runs
         .iter()

@@ -56,7 +56,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::components::{Noted, Region, Screen};
 use surco::doc::Doc;
 use surco::glyphs::Mark;
@@ -197,12 +197,7 @@ impl StartStage {
     /// usually takes and what this machine answers for, and what of it stands in the way of the
     /// run where that gives way; where it stands on the trail; the tally and the attention row,
     /// a line typed here; and what refused or failed the last start, in the note's place.
-    pub(crate) fn screen(
-        &self,
-        look: &Look,
-        followed: &FollowedRuns,
-        now: DateTime<Utc>,
-    ) -> Screen {
+    pub(crate) fn screen(&self, look: &Look, followed: &FollowedRuns, now: Timestamp) -> Screen {
         let form = self.form(look.glyphs);
         let mut screen = Screen::new(Region::new(Doc::new().with(form)));
         screen.side = Some(self.panel(look));

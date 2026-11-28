@@ -55,7 +55,7 @@ mod shows;
 pub use grounds::Grounds;
 pub(crate) use shows::{ComposedPane, NamedActs};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use surco::words::Standing;
 use yunta_api::WaitingDecision;
 use yunta_core::events::findings::FindingLedger;
@@ -131,7 +131,7 @@ impl RunStage {
     pub(crate) fn scene<'a>(
         &self,
         followed: &'a FollowedRuns,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Option<Scene<'a>> {
         self.framed(followed, now)
             .and_then(|framed| self.scene_of(&framed))

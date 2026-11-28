@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use yunta_api::{FollowNews, Repository};
 use yunta_core::events::Channel;
 use yunta_core::step::NextStep;
@@ -141,8 +141,8 @@ impl World {
 }
 
 /// The instant the screens stand at: some minutes after the bench made the runs.
-fn stands_at() -> DateTime<Utc> {
-    fixed_now() + Duration::seconds(SECONDS_AFTER_THE_RUNS)
+fn stands_at() -> Timestamp {
+    fixed_now() + SignedDuration::from_secs(SECONDS_AFTER_THE_RUNS)
 }
 
 /// The row of [`TARGET_CUTS`] of the target `name`.

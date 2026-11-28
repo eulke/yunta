@@ -78,7 +78,7 @@ fn an_hour_before(home: &Path, run: &str) -> String {
     {
         let payload = event.payload().expect("an engine's own kinds").clone();
         let draft = yunta_core::events::EventDraft::new(copy.clone(), event.node_id, payload);
-        let earlier = event.timestamp - chrono::TimeDelta::hours(1);
+        let earlier = event.timestamp - jiff::SignedDuration::from_hours(1);
         storage.append_at(&draft.unwrap(), earlier).unwrap();
     }
     let runs = runs_root(home);
