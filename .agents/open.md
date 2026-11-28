@@ -13,12 +13,9 @@ pin. Reproduce it under load, many runs beside busy loops, before deciding what 
 ### A governed command's group is still seen running as its outcome is handed
 Paths: `crates/engine/src/process.rs`, `crates/engine/src/process/**`, `crates/engine/tests/process.rs`, `crates/engine/tests/memo_across_wakes.rs`, `crates/testkit-core/src/adapter.rs`
 Beside another build, `crates/engine/tests/process.rs` fails in about one run of two, a different test each time:
-`context_command_timeout_leaves_no_process_alive` and `repeated_forks_during_cancellation_leave_no_running_group_members`
-see a member of the group after `TimedOut` or `Cancelled`, and `a_supervision_outside_any_run_still_answers_to_its_token`
-fails the same way. Alone they pass. Either the outcome is handed before the group is gone, or the test's reading
-counts a member not yet reaped: reproduce it under load, many runs beside busy loops, before deciding which.
-`yunta-testkit-core`'s `a_pid_never_recorded_ends_the_wait_instead_of_hanging_it` timed out once in the same suite. So did
-`crates/engine/tests/memo_across_wakes.rs`'s `a_wake_whose_commands_run_elsewhere…`, once, beside the same builds.
+a member of the group is seen after `TimedOut` or `Cancelled`. Alone they pass. Either the outcome is handed
+before the group is gone, or the test counts a member not yet reaped: reproduce it under load before deciding.
+A wait of `yunta-testkit-core` and one of `memo_across_wakes.rs` each timed out once beside the same builds.
 
 ### A detached engine that dies before it writes its registry leaves a run that reads as going
 Paths: `crates/api/src/detach.rs`, `crates/engine/src/process_registry.rs`, `crates/replay/src/frame/mod.rs`, `crates/ui/src/followed_runs.rs`
@@ -100,3 +97,20 @@ builds answers that before any change.
 Paths: `deny.toml`, `Cargo.toml`
 RUSTSEC-2026-0543 says so and names no vulnerability. Choose a successor: the event log's
 timestamps, every clock and the tests that set one read it.
+
+### A Claude Code session needs what `--bare` skips
+Paths: `crates/adapters/src/claude_code/mod.rs`, `crates/adapters/src/claude_code/rail.rs`
+The adapter starts a session with `-p` and names no mode. Claude Code's guide to `-p` says `--bare` becomes
+what it does when none is named. On 2.1.326 a bare session reads no login but `ANTHROPIC_API_KEY`, so one started
+on a logged-in machine ends with `Not logged in`; its help says it runs no hook a settings file defines, and the
+rail is one, and that it finds no instruction file. Not decided: what the adapter passes so a session keeps all
+three whichever the CLI's default.
+
+### The repository's checks wait on builds they do not need
+Paths: `xtask/Cargo.toml`, `xtask/src/smells.rs`, `xtask/src/smells/**`, `xtask/src/docs/about.rs`
+The tool is one package that depends on core and Surco, so a change to either recompiles it before
+a `docs --about` prints: about 9 s against 2 s. A `smells --check` spends 18 s of CPU in unoptimized code, its
+counters and Surco's lexer, where a release build spends 3. An `opt-level` of 2 for the tool and for Surco halves
+the check and adds 7 s to each rebuild; measured beside other builds, so the gain is not settled. Not decided:
+one read and one mask of each file for every counter, an optimized profile for the tool, or the lookup in a
+package of its own.
