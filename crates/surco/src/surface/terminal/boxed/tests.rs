@@ -120,7 +120,7 @@ pub(super) fn palette() -> Overlay {
         ("the whole page, in a browser", "o", "open"),
         ("the run's whole chronicle", "", "status Q78GRR --follow"),
         ("start a new run", "n", "run <workflow>"),
-        ("every run of this repository", "", "list --runs"),
+        ("this repository's runs", "", "list --runs"),
         ("the workflows you can run", "", "list"),
         ("check adapters, git, forge, packs", "", "doctor"),
         ("remove orphaned checkouts", "", "gc"),
