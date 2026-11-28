@@ -6,6 +6,7 @@
 
 use surco::components::Legend;
 use yunta_core::step::{Arg, NextStep};
+use yunta_core::PackScope;
 use yunta_render::screen::StageKeys;
 
 use super::{CatalogStage, Shown};
@@ -51,7 +52,12 @@ impl CatalogStage {
                 },
             ),
             (Stroke::Insert('t'), NextStep::Test { dir: None }),
-            (Stroke::Insert('p'), NextStep::PackList),
+            (
+                Stroke::Insert('p'),
+                NextStep::PackList {
+                    scope: PackScope::Project,
+                },
+            ),
             (Stroke::Insert('s'), NextStep::Schemas),
         ];
         pointed

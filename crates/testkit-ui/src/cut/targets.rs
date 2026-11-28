@@ -470,6 +470,9 @@ pub const TARGET_CUTS: &[TargetCut] = &[
     TargetCut::home("pack-audited", HomePlace::Packed)
         .on_the_workflows()
         .pressing(&["p", "a"]),
+    TargetCut::home("user-packs", HomePlace::Packed)
+        .on_the_workflows()
+        .pressing(&["p", "g"]),
     TargetCut::home("document-shape", HomePlace::SetUp)
         .on_the_workflows()
         .pressing(&["s"]),

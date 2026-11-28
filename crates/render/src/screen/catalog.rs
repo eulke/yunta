@@ -5,6 +5,7 @@
 
 use surco::components::Legend;
 use surco::line::{Line, Tone};
+use yunta_core::PackScope;
 
 use super::{BACK, NEW_RUN};
 use crate::prompt::{Escape, PromptAct, ENTER, ESC};
@@ -113,18 +114,30 @@ pub const NEW_PACK: &str = "new pack";
 /// Where a pack being installed stands on the trail before it is known.
 pub const INSTALL: &str = "install";
 
-/// What stands while the packs installed are read.
-pub const READING_THE_PACKS: &str = "reading the packs installed";
+/// What stands while the packs of the store `scope` names are read.
+pub fn reading_the_packs(scope: PackScope) -> &'static str {
+    match scope {
+        PackScope::Project => "reading the packs installed",
+        PackScope::User => "reading the user's packs",
+    }
+}
 
-/// The keys of the packs: moving through them, auditing, updating or removing the
-/// one pointed at, installing one, a new one, and back to the workflows.
-pub fn packs_legend() -> Legend {
+/// The keys of the packs of the store `scope` names: moving through them, auditing,
+/// updating or removing the one pointed at, installing one, the other store's packs, a new
+/// one, and back to the workflows. The other store comes before a new pack, so a legend as
+/// wide as 120 columns still says it.
+pub fn packs_legend(scope: PackScope) -> Legend {
+    let other = match scope {
+        PackScope::Project => "the user's packs",
+        PackScope::User => "this project's packs",
+    };
     Legend::new()
         .key("j k", super::MOVE)
         .key("a", "audit it")
         .key("u", "update it")
         .key("x", PromptAct::RemoveIt.said())
         .key("i", "install one")
+        .key("g", other)
         .key("n", NEW_PACK)
         .key(ESC, BACK)
 }
@@ -184,9 +197,13 @@ pub fn fetched_legend() -> Legend {
     super::page_legend(super::PageRead::Whole, own, false)
 }
 
-/// What stands while `pack` is installed from its copy.
-pub fn installing_pack(pack: &str) -> String {
-    format!("installing {pack}")
+/// What stands while `pack` is installed from its copy into the store `scope` names: this
+/// project's by the pack alone, the user's by where it goes.
+pub fn installing_pack(pack: &str, scope: PackScope) -> String {
+    match scope {
+        PackScope::Project => format!("installing {pack}"),
+        PackScope::User => format!("installing {pack} among the user's packs"),
+    }
 }
 
 /// What an install came to where the copy it was to vendor was let go first: the

@@ -4,6 +4,7 @@
 
 use yunta_api::{Error, Stop};
 use yunta_core::refusal::{PackRefusal, SourcePart};
+use yunta_core::PackScope;
 use yunta_render::refusal::Refused;
 use yunta_testkit::{git, init_repo};
 
@@ -29,7 +30,8 @@ async fn a_link_inside_a_fetched_pack_is_refused_before_its_audit() {
     let workspace = project(&root.path().join("repo"), root.path());
 
     let fetched = workspace
-        .packs()
+        .packs(PackScope::Project)
+        .unwrap()
         .fetch(upstream.to_str().unwrap(), false, &Stop::new())
         .await;
 
@@ -59,7 +61,7 @@ async fn a_repository_or_a_ref_that_reads_as_an_option_is_refused() {
     pack_repo(&upstream);
     let repo = root.path().join("repo");
     let workspace = project(&repo, root.path());
-    let packs = workspace.packs();
+    let packs = workspace.packs(PackScope::Project).unwrap();
     let stop = Stop::new();
     let repository = |written: &str| SourcePart::Repository(written.to_string());
     let reference = |written: &str| SourcePart::Ref(written.to_string());

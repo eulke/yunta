@@ -10,7 +10,7 @@ use std::sync::Arc;
 use yunta_api::{ProposedRunners, SetupPack, Stop, Workspace};
 use yunta_core::disk::SystemDisk;
 use yunta_core::process::SearchPath;
-use yunta_core::{Env, PackRef, ProcessSecrets, RunnerName, SystemIdSource};
+use yunta_core::{Env, PackRef, PackScope, ProcessSecrets, RunnerName, SystemIdSource};
 use yunta_testkit::reference_pack::{ReferencePack, FRAGUA, VERSION_TAG, YUNTA_REPOSITORY};
 use yunta_testkit::{git_output, init_repo, write};
 use yunta_testkit_core::FixedClock;
@@ -91,6 +91,65 @@ async fn the_repository_s_own_roles_come_before_the_pack_s() {
     );
 }
 
+/// Where the user's packs, which every project reads, hold one of their own and a copy of
+/// fragua, a draft proposing with fragua fetched proposes what `init` proposes once fragua is
+/// installed in the project: the user's pack's roles where the catalog lists it, and nothing
+/// of the user's copy of fragua, which the project's copy shadows whole.
+#[tokio::test]
+async fn the_user_s_packs_propose_as_they_will_once_the_project_installs_its_pack() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let users = root.path().join("home/packs");
+    user_pack(&users, ("acme", "docs-pack"), "docs", DOCS);
+    user_pack(&users, ("yunta", "fragua"), "audit", AUDIT);
+    let proposing = never_set_up(root.path(), "proposing");
+    let installed = never_set_up(root.path(), "installed");
+
+    let proposed = proposed_with_the_pack_fetched(&proposing, root.path(), &reference).await;
+    let after_install = proposed_after_the_install(&installed, root.path(), &reference).await;
+
+    assert_eq!(proposed, after_install);
+    let roles: Vec<&str> = proposed.roles().iter().map(RunnerName::as_str).collect();
+    assert_eq!(
+        roles,
+        [
+            "writer",
+            "reviewer",
+            "planner",
+            "executor",
+            "reviewer-alt",
+            "mechanical"
+        ]
+    );
+}
+
+/// A pack of the user's, `publisher/name`, under `packs`, the user's store's packs,
+/// declaring the one workflow `text` at `workflows/<workflow>.yaml`, written straight into
+/// the store as an install leaves it.
+fn user_pack(packs: &Path, (publisher, name): (&str, &str), workflow: &str, text: &str) {
+    let dir = packs.join(publisher).join(name);
+    write(
+        &dir.join("pack.yaml"),
+        &format!(
+            "name: {name}\npublisher: {publisher}\nversion: 0.1.0\ndescription: a pack\n\
+             declares:\n  permissions: read-only\n  network: false\n  executors: []\n\
+             contents:\n  workflows: [workflows/{workflow}.yaml]\n"
+        ),
+    );
+    write(&dir.join(format!("workflows/{workflow}.yaml")), text);
+}
+
+/// A workflow whose one node names a role no other workflow names: proposed only where the
+/// pack that ships it is read.
+const AUDIT: &str = "\
+name: audit
+nodes:
+  - id: audit
+    kind: prompt
+    runner: auditor
+    prompt: audit it
+";
+
 /// The setup's pack, named by its tag, is cloned at that tag alone: of a repository whose
 /// tag stands on a commit after another, the clone holds one commit.
 #[tokio::test]
@@ -130,7 +189,8 @@ async fn a_workflow_added_after_the_answer_leaves_the_default_written() {
         .await
         .expect("what setting it up finds");
     let fetched = workspace
-        .packs()
+        .packs(PackScope::Project)
+        .expect("this project's packs")
         .fetch(SetupPack::of_this_binary().source(), false, &stop)
         .await
         .expect("the setup's pack, fetched");
@@ -216,7 +276,8 @@ async fn proposed_with_the_pack_fetched(
         .await
         .expect("what setting it up finds");
     let fetched = workspace
-        .packs()
+        .packs(PackScope::Project)
+        .expect("this project's packs")
         .fetch(SetupPack::of_this_binary().source(), false, &stop)
         .await
         .expect("the setup's pack, fetched");
@@ -235,7 +296,8 @@ async fn proposed_after_the_install(
     let stop = Stop::new();
     let quiet = |_: yunta_api::Remark| {};
     workspace
-        .packs()
+        .packs(PackScope::Project)
+        .expect("this project's packs")
         .fetch(SetupPack::of_this_binary().source(), true, &stop)
         .await
         .expect("the setup's pack, fetched")

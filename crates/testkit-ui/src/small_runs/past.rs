@@ -25,6 +25,7 @@ use yunta_api::{Remark, Stop};
 use yunta_core::port::{
     Forge, ForgeError, ForgeProbe, PolledGate, PublishRequest, PullRequestRef, PullRequestRequest,
 };
+use yunta_core::PackScope;
 use yunta_testkit::reference_pack::ReferencePack;
 use yunta_testkit::{wait_until_async, Bench};
 
@@ -403,7 +404,8 @@ async fn fragua_installed() -> Vec<(String, String)> {
     let stop = Stop::new();
     let remarks = |_: Remark| {};
     let fetched = workspace
-        .packs()
+        .packs(PackScope::Project)
+        .expect("the project's packs")
         .fetch("../fragua", false, &stop)
         .await
         .expect("fragua fetched");

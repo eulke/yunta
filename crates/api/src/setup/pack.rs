@@ -14,7 +14,7 @@
 //! name before any clone, so a repository that vendors it already is read first, locally,
 //! and nothing is fetched ([`SetupPack::fetched`]).
 
-use yunta_core::{PackName, PackRef, Publisher};
+use yunta_core::{PackName, PackRef, PackScope, Publisher};
 
 use crate::{Error, FetchedPack, Stop, Workspace};
 
@@ -61,18 +61,19 @@ impl SetupPack {
         &self.source
     }
 
-    /// The pack fetched to install it into `workspace`'s repository, as
-    /// [`Packs::fetch`](crate::Packs::fetch) fetches it, its tag alone cloned, at depth one;
-    /// none where the repository vendors it already, which is read first, locally, so
-    /// nothing is cloned and no network asked. Not `Packs::fetch` alone, which clones first,
-    /// since a source does not say its pack's name, and clones the whole repository, since a
-    /// ref a person names can be a commit.
+    /// The pack fetched to install it into `workspace`'s repository, its project's store,
+    /// as [`Packs::fetch`](crate::Packs::fetch) fetches it, its tag alone cloned, at depth
+    /// one; none where the repository vendors it already, which is read first, locally, so
+    /// nothing is cloned and no network asked. Only the project's store is read: the user's
+    /// packs say nothing of what the repository vendors. Not `Packs::fetch` alone, which
+    /// clones first, since a source does not say its pack's name, and clones the whole
+    /// repository, since a ref a person names can be a commit.
     pub async fn fetched(
         &self,
         workspace: &Workspace,
         stop: &Stop,
     ) -> Result<Option<FetchedPack>, Error> {
-        let packs = workspace.packs();
+        let packs = workspace.packs(PackScope::Project)?;
         if packs.vendors(&self.pack) {
             return Ok(None);
         }

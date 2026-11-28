@@ -46,6 +46,7 @@ fn catalog() -> Catalog {
         broken_packs: Vec::new(),
         workflows_dir: PathBuf::from(".yunta/workflows"),
         packs_dir: PathBuf::from(".yunta/packs"),
+        user_packs_dir: None,
         offered: vec![
             offered("yunta/fragua", Some("the full cycle")),
             broken,

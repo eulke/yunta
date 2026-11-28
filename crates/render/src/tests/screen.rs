@@ -15,7 +15,7 @@ use yunta_core::events::{
 };
 use yunta_core::expansion::Waiting;
 use yunta_core::reserved::ReservedOption;
-use yunta_core::{ContentHash, NodeId, NonEmpty, OptionId, Responder};
+use yunta_core::{ContentHash, NodeId, NonEmpty, OptionId, PackScope, Responder};
 use yunta_replay::frame::Effect;
 
 use crate::prompt::card::{self, ChosenWith};
@@ -468,5 +468,19 @@ fn legends_say_their_acts_as_orders() {
     assert_eq!(spelled(&leaving_legend()), "q quit");
     assert!(spelled(&palette_legend()).contains("enter do it"));
     let removes = PromptAct::RemoveIt.said();
-    assert!(spelled(&packs_legend()).contains(&format!("x {removes}")));
+    for scope in [PackScope::Project, PackScope::User] {
+        assert!(spelled(&packs_legend(scope)).contains(&format!("x {removes}")));
+    }
+}
+
+/// The packs' legend turns to the other store with `g`, named as the packs it shows: the
+/// user's from this project's, and this project's from the user's.
+#[test]
+fn the_packs_legend_names_the_store_g_turns_to() {
+    use crate::screen::packs_legend;
+
+    let project = spelled(&packs_legend(PackScope::Project));
+    assert!(project.contains("g the user's packs"), "{project}");
+    let users = spelled(&packs_legend(PackScope::User));
+    assert!(users.contains("g this project's packs"), "{users}");
 }

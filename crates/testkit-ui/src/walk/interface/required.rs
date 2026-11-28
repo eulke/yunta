@@ -11,7 +11,7 @@ use crate::walk::OpenedIn::{self, NotSetUp, SetUp};
 /// What a screen the walk must reach shows, and what that screen is: every screen of the
 /// application, and every scene of a run's screen, as the log of a run of the walk's home
 /// stands at it.
-pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 97] = [
+pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 98] = [
     (NotSetUp, "not in a repository", "the signpost"),
     (SetUp, "choose a shape", "a new workflow's shapes"),
     (NotSetUp, "what this repository is", "a setup"),
@@ -137,6 +137,11 @@ pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 97] = [
     (SetUp, "stopped before every case ran", "the cases stopped"),
     (SetUp, "acme/demo", "the packs listed"),
     (SetUp, "none installed", "no pack installed"),
+    (
+        SetUp,
+        "the user's packs · none installed",
+        "the user's packs listed",
+    ),
     (SetUp, "demo-says", "a pack audited"),
     (SetUp, "## remove acme/demo?\n", "a pack's removal asked"),
     (SetUp, "What is the new pack called?", "a new pack named"),

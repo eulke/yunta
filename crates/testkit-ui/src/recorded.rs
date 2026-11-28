@@ -5,7 +5,9 @@
 //!
 //! Recordings are made for the walk of one place ([`OpenedIn`]): where the application opens
 //! is read only in the home's places that stand so; every other kind wherever it reads
-//! something different, as a walk of either place asks it.
+//! something different, as a walk of either place asks it. A listing of the packs and a pack
+//! fetched are recorded for the store they were asked of, and answer only that store's
+//! (`RecordedAs`); what the packs ask is `packs`'s.
 //!
 //! What the application follows is recorded by place, `followed`'s, as a state opened there
 //! follows it: the field at each reach in the places the walk's field comes from, and each
@@ -27,6 +29,7 @@
 //! came to where it did not do what was asked are walked.
 
 mod followed;
+mod packs;
 mod setting_up;
 mod unanswered;
 
@@ -34,15 +37,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use yunta_api::{FollowNews, Repository, RunRequest, Workspace};
+use yunta_api::{FollowNews, RunRequest, Workspace};
 use yunta_core::events::Channel;
 use yunta_core::step::NextStep;
 use yunta_core::{
-    Answer, InputName, NodeId, OptionId, PackRef, QuestionId, WorkflowName, WorkflowShape,
+    Answer, InputName, NodeId, OptionId, PackScope, QuestionId, WorkflowName, WorkflowShape,
 };
 use yunta_ui::{
-    EvidenceOperation, EvidenceOutcome, Input, InstallsThePack, News, Operation, OperationKind,
-    Outcome, PackOperation, PackOutcome, Performer, Request, State, Ticket, WorkflowOperation,
+    EvidenceOperation, EvidenceOutcome, InstallsThePack, News, Operation, OperationKind, Outcome,
+    PackOperation, Performer, Request, State, Ticket, WorkflowOperation,
 };
 
 use crate::cut::Cut;
@@ -50,7 +53,7 @@ use crate::driving::{carried_out, CarriedOut};
 use crate::home::{root_of, Home};
 use crate::sandbox::{now, workspace, workspace_reaching};
 use crate::walk::{OpenedIn, Reached};
-use followed::{read_as, FollowedNews};
+use followed::FollowedNews;
 use setting_up::{found_and_fetched, set_up};
 
 /// What each kind of operation found and came to where it was performed, what the
@@ -58,7 +61,7 @@ use setting_up::{found_and_fetched, set_up};
 /// is also opened on, whose openings they answer, for the walk of one place.
 pub struct Recordings {
     opened_in: OpenedIn,
-    kinds: Vec<(OperationKind, Recorded)>,
+    kinds: Vec<(RecordedAs, Recorded)>,
     followed: FollowedNews,
     opened_on: Vec<NextStep>,
 }
@@ -68,6 +71,32 @@ pub struct Recordings {
 struct Recorded {
     news: Vec<News>,
     outcomes: Vec<Outcome>,
+}
+
+/// What a recording is kept and found under: the operation's kind, and for a listing of the
+/// packs or a pack fetched to install, the store it is asked for. The performer lists and
+/// fetches for the store it is asked, and what it hands back says that store, the listing
+/// whose packs it holds and the step a fetched pack installs as: so one store's never answers
+/// the other's. Every other operation of a kind is answered alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedAs {
+    kind: OperationKind,
+    store: Option<PackScope>,
+}
+
+impl RecordedAs {
+    /// What `operation` is recorded and answered as.
+    fn of(operation: &Operation) -> Self {
+        let store = match operation {
+            Operation::Pack(PackOperation::List { scope })
+            | Operation::Pack(PackOperation::Fetch { scope, .. }) => Some(*scope),
+            _ => None,
+        };
+        RecordedAs {
+            kind: operation.kind(),
+            store,
+        }
+    }
 }
 
 impl Recordings {
@@ -146,8 +175,8 @@ impl Recordings {
         self.kept(unfetched);
     }
 
-    /// The catalog, a workflow's check, past runs (none) and graph, the cases, and the
-    /// packs: none installed, and one installed and audited.
+    /// The catalog, a workflow's check, past runs (none) and graph, the cases, and what the
+    /// packs read (`packs`).
     async fn catalog_readings(&mut self, home: &Home) {
         let (unworked, set_up) = (home.root(), home.set_up.as_path());
         self.kept(performed(set_up, unworked, Operation::ReadCatalog).await);
@@ -165,22 +194,7 @@ impl Recordings {
         self.kept(performed(set_up, unworked, drawn).await);
         let cases = Operation::Workflow(WorkflowOperation::RunCases);
         self.kept(performed(set_up, unworked, cases).await);
-        let packed = home.packed.as_path();
-        for dir in [set_up, packed] {
-            let listing = Operation::Pack(PackOperation::List);
-            self.kept(performed(dir, unworked, listing).await);
-        }
-        let demo = "acme/demo".parse::<PackRef>().expect("a pack reference");
-        let audit = Operation::Pack(PackOperation::Audit { pack: demo.clone() });
-        self.kept(performed(packed, unworked, audit).await);
-        let tools = home.tools.to_string_lossy().to_string();
-        let fetch = Operation::Pack(PackOperation::Fetch { source: tools });
-        self.kept(performed(set_up, unworked, fetch).await);
-        let update = PackOperation::FetchUpdate {
-            pack: demo,
-            reference: String::new(),
-        };
-        self.kept(performed(packed, unworked, Operation::Pack(update)).await);
+        self.pack_readings(home).await;
     }
 
     /// What a finished run leaves, and its workflow's past runs.
@@ -249,8 +263,8 @@ impl Recordings {
         self.unanswered(home, write, install);
     }
 
-    /// A new workflow and a new pack, each named and named by nothing, the pack installed
-    /// removed, and a pack installed: what installing it was asked as.
+    /// A new workflow and a new pack, each named and named by nothing, and what the packs do
+    /// (`packs`): what installing a pack was asked as.
     async fn catalog_acts(&mut self, home: &Home) -> Operation {
         for name in ["", "fresh"] {
             let new = WorkflowOperation::New {
@@ -265,14 +279,7 @@ impl Recordings {
             };
             self.kept(performed(&home.set_up, home.root(), Operation::Pack(new)).await);
         }
-        let demo = "acme/demo".parse::<PackRef>().expect("a pack reference");
-        let removal = Operation::Pack(PackOperation::Remove { pack: demo });
-        self.kept(performed(&home.packed, home.root(), removal).await);
-        let source = home.tools.to_string_lossy().to_string();
-        let install = installed(workspace(&home.set_up, home.root()), source).await;
-        let installing = install.0.clone();
-        self.kept(install);
-        installing
+        self.pack_acts(home).await
     }
 
     /// A run started, and a start admission refuses; a run decided, answered, resumed,
@@ -317,15 +324,16 @@ impl Recordings {
         }
     }
 
-    /// What operations of `operation`'s kind came to, each place one was performed;
-    /// nothing for a kind never recorded.
+    /// What operations of `operation`'s kind came to, each place one was performed, for a
+    /// listing or a fetch of the packs those asked of its store (`RecordedAs`); nothing for
+    /// a kind never recorded.
     pub fn of(&self, operation: &Operation) -> &[Outcome] {
         self.recorded(operation)
             .map_or(&[], |recorded| recorded.outcomes.as_slice())
     }
 
     /// What operations of `operation`'s kind found while they lasted, each place one
-    /// was performed.
+    /// was performed, as [`Recordings::of`] finds them.
     pub fn news_of(&self, operation: &Operation) -> &[News] {
         self.recorded(operation)
             .map_or(&[], |recorded| recorded.news.as_slice())
@@ -382,24 +390,24 @@ impl Recordings {
     }
 
     fn recorded(&self, operation: &Operation) -> Option<&Recorded> {
-        let kind = operation.kind();
+        let recorded_as = RecordedAs::of(operation);
         self.kinds
             .iter()
-            .find(|(recorded, _)| *recorded == kind)
+            .find(|(recorded, _)| *recorded == recorded_as)
             .map(|(_, recorded)| recorded)
     }
 
-    /// What `operation` found and came to, kept under the operation's kind.
+    /// What `operation` found and came to, kept as [`RecordedAs`] says.
     fn kept(&mut self, (operation, news, outcome): (Operation, Vec<News>, Outcome)) {
-        let kind = operation.kind();
+        let recorded_as = RecordedAs::of(&operation);
         let at = match self
             .kinds
             .iter()
-            .position(|(recorded, _)| *recorded == kind)
+            .position(|(recorded, _)| *recorded == recorded_as)
         {
             Some(at) => at,
             None => {
-                self.kinds.push((kind, Recorded::default()));
+                self.kinds.push((recorded_as, Recorded::default()));
                 self.kinds.len() - 1
             }
         };
@@ -407,39 +415,6 @@ impl Recordings {
         recorded.news.extend(news);
         recorded.outcomes.push(outcome);
     }
-}
-
-/// The pack `source` names installed as the application installs it, by one
-/// performer: fetched under a ticket of the application's own, then installed from
-/// the copy held under it, its executors confirmed, under another.
-async fn installed(workspace: Workspace, source: String) -> (Operation, Vec<News>, Outcome) {
-    let (mut state, requests) = State::opened(now());
-    let [Request::Perform(opening, _)] = requests.as_slice() else {
-        panic!("the application asks where it stands as it opens");
-    };
-    let dir = workspace.dir.clone();
-    let never_set_up = read_as(&workspace, Repository::NeverSetUp { dir });
-    let requests = state.update(Input::Outcome(*opening, never_set_up));
-    let [Request::Perform(fetching, _), Request::Perform(_, _), Request::Follow(_)] =
-        requests.as_slice()
-    else {
-        panic!(
-            "a repository never set up asks what setting it up finds and its pack fetched, \
-             following its field: {requests:?}"
-        );
-    };
-    let performer = Arc::new(Performer::new(workspace, Channel::Tty));
-    let fetch = Operation::Pack(PackOperation::Fetch { source });
-    let held = match carried_out(&performer, *fetching, fetch).await.outcome {
-        Outcome::Pack(PackOutcome::Fetched(fetched)) => fetched.held,
-        other => panic!("the pack is not fetched: {other:?}"),
-    };
-    let install = Operation::Pack(PackOperation::Install {
-        held,
-        confirmed: true,
-    });
-    let installed = carried_out(&performer, *opening, install.clone()).await;
-    (install, Vec::new(), installed.outcome)
 }
 
 /// A start of `greet` admission refuses of an input it names, the one it needs left out,

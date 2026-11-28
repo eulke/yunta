@@ -37,7 +37,7 @@ use super::{Stage, StatsStage, Want};
 use crate::dialog::Confirmation;
 use crate::prompt::Stroke;
 use crate::scroll::Scroll;
-use crate::{FollowedRuns, News, Operation, PackOperation, WorkflowOperation};
+use crate::{FollowedRuns, News, Operation, WorkflowOperation};
 use cases::CasesRun;
 use new_workflow::NewWorkflowAsked;
 use packs::PacksView;
@@ -250,8 +250,9 @@ impl CatalogStage {
                 vec![Want::Work(Operation::Workflow(WorkflowOperation::RunCases))]
             }
             Stroke::Insert('p') => {
-                self.shown = Shown::Packs(Box::new(PacksView::reading()));
-                vec![Want::Work(Operation::Pack(PackOperation::List))]
+                let (packs, read) = PacksView::reading();
+                self.shown = Shown::Packs(Box::new(packs));
+                vec![Want::Work(read)]
             }
             Stroke::Decline => vec![Want::Back],
             Stroke::Interrupt => vec![Want::Leave],

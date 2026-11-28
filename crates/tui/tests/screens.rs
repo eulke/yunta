@@ -234,10 +234,11 @@ fn a_terminal_short_of_room_says_the_room_the_application_needs() {
 /// checked, opened on them; the machine over the field of a repository with runs, and upkeep
 /// opened from it; a workflow's past runs and its graph; opened on the workflows, the cases
 /// run, a new workflow's name asked, the packs installed, the commit a pack is locked at read
-/// as its place made it, a pack audited and the documents whose shape a person picks; a
+/// as its place made it, a pack audited, the user's packs `g` turns to, and the documents whose
+/// shape a person picks; a
 /// finished run's page written for a browser, its receipt and its evidence verified, each a
 /// page over the run; and the signpost, outside a repository.
-const LANDED: [&str; 101] = [
+const LANDED: [&str; 102] = [
     "work",
     "work-moved",
     "work-command",
@@ -335,6 +336,7 @@ const LANDED: [&str; 101] = [
     "signpost",
     "new-workflow",
     "pack-audited",
+    "user-packs",
     "document-shape",
     "evidence-receipt",
     "evidence-verified",

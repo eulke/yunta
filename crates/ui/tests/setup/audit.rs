@@ -20,7 +20,7 @@ use surco::words::Standing;
 use yunta_api::{ProjectDraft, SetupPack, Stop, Workspace};
 use yunta_core::events::Channel;
 use yunta_core::step::{Arg, NextStep};
-use yunta_core::RunId;
+use yunta_core::{PackScope, RunId};
 use yunta_render::command;
 use yunta_testkit::reference_pack::ReferencePack;
 use yunta_testkit::workflows::GATED;
@@ -120,6 +120,7 @@ async fn enter_on_the_write_row_shows_fraguas_audit_then_its_confirmation_asking
     assert!(says.contains(WRITES_WITH_FRAGUA), "{says}");
     let fetched_from = NextStep::PackAdd {
         source: Arg::Given(SetupPack::of_this_binary().source().to_string()),
+        scope: PackScope::Project,
     };
     for same in [fetched_from, NextStep::Init { interactive: false }] {
         let alone = names_alone(&says, &same);
@@ -163,7 +164,10 @@ async fn enter_writes_the_setup_with_fragua_and_esc_without_it() {
     let stop = Stop::new();
     let detected = workspace.detect_project(false, &stop).await;
     let draft = detected.expect("what setting it up finds").draft;
-    let (packs, source) = (workspace.packs(), SetupPack::of_this_binary());
+    let packs = workspace
+        .packs(PackScope::Project)
+        .expect("the project's packs");
+    let source = SetupPack::of_this_binary();
     let fetched = packs.fetch(source.source(), false, &stop).await;
     let proposed = fetched.expect("fragua, fetched again").proposed();
     let with_fragua = ProjectDraft {

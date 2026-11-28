@@ -1385,7 +1385,7 @@ Each target notes, for the page, which component of the design it takes for each
 
 **Dependencies:** Task 34
 
-**Files likely touched:** `crates/tui/goldens/targets/` (new): `machine`, `upkeep`, `workflows`, `workflow-checked`, `workflow-history`, `workflow-graph`, `cases`, `new-workflow`, `packs`, `pack-audited`, `document-shape`, `evidence-receipt`, `evidence-verified`, `evidence-page`, `signpost`, each in the four environments (new)
+**Files likely touched:** `crates/tui/goldens/targets/` (new): `machine`, `upkeep`, `workflows`, `workflow-checked`, `workflow-history`, `workflow-graph`, `cases`, `new-workflow`, `packs`, `pack-audited`, `user-packs`, `document-shape`, `evidence-receipt`, `evidence-verified`, `evidence-page`, `signpost`, each in the four environments (new)
 
 **Estimated scope:** M
 

@@ -3,6 +3,7 @@
 //! up with its pack, which says what the write touches as the note once written says it.
 
 use yunta_core::refusal::CloseRefusal;
+use yunta_core::PackScope;
 
 use super::screen::spelled;
 use crate::screen::{wrote_the_setup, Confirming, LeftOpen, WhyLeftOpen};
@@ -156,6 +157,7 @@ fn setting_up_with_the_pack_says_what_it_touches_before_and_once_written() {
 fn the_packs_the_sessions_and_collecting_ask_in_their_words() {
     let removing = Confirming::RemovePack {
         pack: "yunta/fragua".to_string(),
+        scope: PackScope::Project,
     };
     assert_eq!(removing.question(), "remove yunta/fragua?");
     assert_eq!(
@@ -166,6 +168,7 @@ fn the_packs_the_sessions_and_collecting_ask_in_their_words() {
     let installing = Confirming::InstallPack {
         pack: "yunta/fragua".to_string(),
         executors: ["lint.sh", "ship.sh"].map(String::from).to_vec(),
+        scope: PackScope::Project,
     };
     assert_eq!(installing.question(), "install yunta/fragua?");
     assert_eq!(
@@ -190,6 +193,38 @@ fn the_packs_the_sessions_and_collecting_ask_in_their_words() {
     for confirming in [removing, installing, sessions, collecting] {
         assert!(confirming.left_undone().is_empty(), "{confirming:?}");
     }
+}
+
+/// A removal from the user's packs, which every project reads, asks as a removal from the
+/// project does and says that its files go for every project; an install there names its
+/// executors as one into the project does, and says where it goes.
+#[test]
+fn a_pack_of_the_user_s_store_says_its_store_in_its_confirmation() {
+    let removing = Confirming::RemovePack {
+        pack: "yunta/fragua".to_string(),
+        scope: PackScope::User,
+    };
+    assert_eq!(removing.question(), "remove yunta/fragua?");
+    assert_eq!(
+        removing.sentence(),
+        "Its files and its lock entry go from the user's packs, for every project."
+    );
+    assert_eq!(spelled(&removing.legend()), "enter remove it · esc keep it");
+    let installing = Confirming::InstallPack {
+        pack: "yunta/fragua".to_string(),
+        executors: ["lint.sh"].map(String::from).to_vec(),
+        scope: PackScope::User,
+    };
+    assert_eq!(installing.question(), "install yunta/fragua?");
+    assert_eq!(
+        installing.sentence(),
+        "It ships executors it runs: `lint.sh`. It goes among the user's packs, for every \
+         project."
+    );
+    assert_eq!(
+        spelled(&installing.legend()),
+        "enter install it · esc go back"
+    );
 }
 
 /// What `yunta close` answers with says what the close left in the words its confirmation

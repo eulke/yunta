@@ -14,7 +14,7 @@ use surco::glyphs::Glyphs;
 use surco::look::Look;
 use yunta_api::{Committer, SetupPack, Workspace};
 use yunta_core::events::Channel;
-use yunta_core::{PackRef, RunnerName};
+use yunta_core::{PackRef, PackScope, RunnerName};
 use yunta_render::screen;
 use yunta_testkit::reference_pack::ReferencePack;
 use yunta_testkit_ui::driving::{driven_through, pressed_while, Inputs, Withheld};
@@ -160,7 +160,10 @@ async fn twin_set_up(workspace: &Workspace, with_the_pack: bool) {
     if with_the_pack {
         let quiet = |_: yunta_api::Remark| {};
         let source = SetupPack::of_this_binary();
-        let fetched = workspace.packs().fetch(source.source(), true, &stop).await;
+        let packs = workspace
+            .packs(PackScope::Project)
+            .expect("the project's packs");
+        let fetched = packs.fetch(source.source(), true, &stop).await;
         let fetched = fetched.expect("the setup's pack, fetched");
         fetched
             .install(&quiet, &stop)
@@ -336,7 +339,10 @@ async fn a_pack_installed_already_is_said_installed_with_no_network_asked() {
     let stop = yunta_api::Stop::new();
     let quiet = |_: yunta_api::Remark| {};
     let source = SetupPack::of_this_binary();
-    let fetched = workspace.packs().fetch(source.source(), true, &stop).await;
+    let packs = workspace
+        .packs(PackScope::Project)
+        .expect("the project's packs");
+    let fetched = packs.fetch(source.source(), true, &stop).await;
     let fetched = fetched.expect("the setup's pack, fetched");
     fetched.install(&quiet, &stop).await.expect("installed");
     let performer = Arc::new(Performer::new(

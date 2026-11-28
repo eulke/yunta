@@ -19,6 +19,7 @@ use std::sync::Arc;
 use yunta_api::{Error, Project, Remarks, SetupPack, Stop};
 use yunta_core::refusal::PackRefusal;
 use yunta_core::step::{Arg, NextStep};
+use yunta_core::PackScope;
 use yunta_render::refusal::Refused;
 
 use super::pack::said_installed;
@@ -69,6 +70,7 @@ impl Performer {
                 }
                 let installs_as = NextStep::PackAdd {
                     source: Arg::Given(offered.source().to_string()),
+                    scope: PackScope::Project,
                 };
                 SetupPackFetch::Fetched {
                     pack,

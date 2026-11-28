@@ -25,7 +25,7 @@ pub mod home;
 pub mod run;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
@@ -33,12 +33,13 @@ use yunta_api::{FollowNews, Repository};
 use yunta_core::events::Channel;
 use yunta_core::step::NextStep;
 use yunta_core::{RunId, Seq};
+use yunta_render::page::pack::Listed;
 use yunta_render::page::{RunUnread, UnreadableRun};
 use yunta_testkit::workflows::FINISHES;
 use yunta_testkit::Bench;
 use yunta_testkit_core::fixed_now;
 use yunta_ui::prompt::Stroke;
-use yunta_ui::{EvidenceOutcome, Input, Outcome, Performer, SetupPackFetch, State};
+use yunta_ui::{EvidenceOutcome, Input, Outcome, PackOutcome, Performer, SetupPackFetch, State};
 
 use crate::cut::{TargetCut, TARGET_CUTS};
 use crate::driving::drive;
@@ -178,25 +179,54 @@ fn strokes(key: &str) -> Vec<Stroke> {
     vec![stroke]
 }
 
-/// `input` with `place` named `name` wherever the application is handed it: in where the
-/// repository it opened in stands, in why a run of the field cannot be read, in what git
-/// said of the pack a setup installs where it is out of reach, and in where a run's page for
-/// a browser was written.
-fn named_as(input: Input, place: &Path, name: &str) -> Input {
-    let named = |path: &Path| match path.strip_prefix(place) {
+/// `path` with `place` named `name` where it is under it; as it is elsewhere.
+fn named_under(path: &Path, place: &Path, name: &str) -> PathBuf {
+    match path.strip_prefix(place) {
         Ok(under) => Path::new(name).join(under),
         Err(_) => path.to_path_buf(),
+    }
+}
+
+/// `run`, which cannot be read, with `place` named `name` in where its problem says it
+/// looked: its manifest, or the directory its runs are kept under.
+fn unread_as(run: UnreadableRun, place: &Path, name: &str) -> UnreadableRun {
+    let named = |path: &Path| named_under(path, place, name);
+    let problem = match run.problem {
+        RunUnread::Manifest { path } => RunUnread::Manifest { path: named(&path) },
+        RunUnread::NoDirectory { runs_root } => RunUnread::NoDirectory {
+            runs_root: named(&runs_root),
+        },
+        other => other,
     };
-    let unread = |run: UnreadableRun| {
-        let problem = match run.problem {
-            RunUnread::Manifest { path } => RunUnread::Manifest { path: named(&path) },
-            RunUnread::NoDirectory { runs_root } => RunUnread::NoDirectory {
-                runs_root: named(&runs_root),
-            },
-            other => other,
-        };
-        UnreadableRun { problem, ..run }
-    };
+    UnreadableRun { problem, ..run }
+}
+
+/// `listed` with `place` named `name` where it says where the packs stand: the directory
+/// looked in where none is installed, and the lock where some are.
+fn listed_as(listed: Arc<Listed>, place: &Path, name: &str) -> Arc<Listed> {
+    let at = place.display().to_string();
+    match Arc::try_unwrap(listed) {
+        Ok(Listed::Empty { scope, looked_in }) => Arc::new(Listed::Empty {
+            scope,
+            looked_in: looked_in.replace(&at, name),
+        }),
+        Ok(Listed::Locked { scope, packs, lock }) => Arc::new(Listed::Locked {
+            scope,
+            packs,
+            lock: lock.replace(&at, name),
+        }),
+        Err(shared) => shared,
+    }
+}
+
+/// `input` with `place` named `name` wherever the application is handed it: in where the
+/// repository it opened in stands, in why a run of the field cannot be read, in what git
+/// said of the pack a setup installs where it is out of reach, in where a run's page for
+/// a browser was written, and in where the packs listed stand, the user's under the place's
+/// state root.
+fn named_as(input: Input, place: &Path, name: &str) -> Input {
+    let named = |path: &Path| named_under(path, place, name);
+    let unread = |run: UnreadableRun| unread_as(run, place, name);
     match input {
         Input::Outcome(ticket, Outcome::Repository(mut read)) => {
             read.repository = match read.repository {
@@ -223,6 +253,10 @@ fn named_as(input: Input, place: &Path, name: &str) -> Input {
                 Err(shared) => shared,
             };
             Input::Outcome(ticket, Outcome::SetupPack { fetched, held })
+        }
+        Input::Outcome(ticket, Outcome::Pack(PackOutcome::Listed(listed))) => {
+            let listed = listed_as(listed, place, name);
+            Input::Outcome(ticket, Outcome::Pack(PackOutcome::Listed(listed)))
         }
         Input::Outcome(ticket, Outcome::Evidence(EvidenceOutcome::PageWritten { page })) => {
             let page = named(&page);

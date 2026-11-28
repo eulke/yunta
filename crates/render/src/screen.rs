@@ -29,9 +29,9 @@ mod start;
 pub use catalog::{
     auditing, cases_legend, catalog_legend, checking, enter_goes_back, fetched_legend, fetching,
     installing_pack, naming_legend, new_pack_asks, new_workflow_asks, pack_naming_legend,
-    pack_reference_asks, pack_source_asks, packs_legend, scaffolding, shapes_legend, workflow_acts,
-    writing_workflow, CASES, CASES_STOPPED, CHECK, INSTALL, NEW_PACK, NEW_WORKFLOW, PACKS,
-    PACK_LET_GO, READING_THE_PACKS, READING_THE_WORKFLOWS, RUNNING_THE_CASES, WORKFLOWS,
+    pack_reference_asks, pack_source_asks, packs_legend, reading_the_packs, scaffolding,
+    shapes_legend, workflow_acts, writing_workflow, CASES, CASES_STOPPED, CHECK, INSTALL, NEW_PACK,
+    NEW_WORKFLOW, PACKS, PACK_LET_GO, READING_THE_WORKFLOWS, RUNNING_THE_CASES, WORKFLOWS,
     WORKFLOWS_YOU_CAN_RUN,
 };
 pub use field::{
@@ -64,6 +64,7 @@ use surco::doc::Doc;
 use surco::text::agreeing;
 use yunta_core::refusal::CloseRefusal;
 use yunta_core::step::{NextStep, Reach};
+use yunta_core::PackScope;
 
 use crate::ending::CloseLeaves;
 use crate::prompt::{PromptAct, ENTER, ESC};
@@ -104,12 +105,14 @@ pub enum Confirming {
     },
     /// Stopping a run, by its handle, with every session under it.
     Stop { run: String },
-    /// Removing a pack from the project.
-    RemovePack { pack: String },
-    /// Installing a pack that ships executors it runs, each named.
+    /// Removing a pack from the store `scope` names.
+    RemovePack { pack: String, scope: PackScope },
+    /// Installing a pack that ships executors it runs, each named, into the store `scope`
+    /// names.
     InstallPack {
         pack: String,
         executors: Vec<String>,
+        scope: PackScope,
     },
     /// Setting a repository up with the pack a setup installs, by its name: the pack
     /// installed, then the setup written, which writes `writes`, each by its path in the
@@ -127,7 +130,7 @@ impl Confirming {
         match self {
             Confirming::Close { runs, .. } => format!("close {}?", named(runs)),
             Confirming::Stop { run } => format!("stop {run}?"),
-            Confirming::RemovePack { pack } => format!("remove {pack}?"),
+            Confirming::RemovePack { pack, .. } => format!("remove {pack}?"),
             Confirming::InstallPack { pack, .. } | Confirming::SetUpWith { pack, .. } => {
                 format!("install {pack}?")
             }
@@ -144,13 +147,10 @@ impl Confirming {
             Confirming::Stop { .. } => "It stops now, with every session under it, and waits \
                                        where it stopped until you continue it or close it."
                 .to_string(),
-            Confirming::RemovePack { .. } => {
-                "Its files and its lock entry go from this project.".to_string()
-            }
-            Confirming::InstallPack { executors, .. } => format!(
-                "It ships executors it runs: {}.",
-                surco::text::listed(executors.iter().map(String::as_str))
-            ),
+            Confirming::RemovePack { scope, .. } => removed_from(*scope).to_string(),
+            Confirming::InstallPack {
+                executors, scope, ..
+            } => installed_with(executors, *scope),
             Confirming::SetUpWith { pack, writes } => setup::setting_up_with(pack, writes),
             Confirming::OpenSessions => "It spends a prompt each.".to_string(),
             Confirming::Collect => "What it lists is removed for good.".to_string(),
@@ -188,6 +188,32 @@ impl Confirming {
             | Confirming::OpenSessions
             | Confirming::Collect => Vec::new(),
         }
+    }
+}
+
+/// What removing a pack from the store `scope` names does, under its question: its files
+/// and its lock entry go from this project, or from the user's packs, which every project
+/// reads.
+fn removed_from(scope: PackScope) -> &'static str {
+    match scope {
+        PackScope::Project => "Its files and its lock entry go from this project.",
+        PackScope::User => {
+            "Its files and its lock entry go from the user's packs, for every project."
+        }
+    }
+}
+
+/// What installing a pack that ships `executors` into the store `scope` names does, under
+/// its question: each executor it runs, named, and for the user's store, that every project
+/// reads it.
+fn installed_with(executors: &[String], scope: PackScope) -> String {
+    let runs = surco::text::listed(executors.iter().map(String::as_str));
+    match scope {
+        PackScope::Project => format!("It ships executors it runs: {runs}."),
+        PackScope::User => format!(
+            "It ships executors it runs: {runs}. It goes among the user's packs, for every \
+             project."
+        ),
     }
 }
 

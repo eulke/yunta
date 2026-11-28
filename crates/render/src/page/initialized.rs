@@ -14,7 +14,9 @@ use surco::doc::{Block, Doc};
 use surco::glyphs::Mark;
 use surco::look::Look;
 use yunta_core::step::{Arg, NextStep};
-use yunta_core::{Detected, MachineAdapters, ProbedAdapter, RunnerCandidate, RunnerName};
+use yunta_core::{
+    Detected, MachineAdapters, PackScope, ProbedAdapter, RunnerCandidate, RunnerName,
+};
 
 use super::setup::from_origin;
 use super::{Page, Setup};
@@ -85,7 +87,10 @@ impl Page for Initialized<'_> {
         });
         match &self.runners {
             WrittenRunners::Declared(_) => {
-                let pack = SaidStep::of(&NextStep::PackAdd { source: Arg::Blank });
+                let pack = SaidStep::of(&NextStep::PackAdd {
+                    source: Arg::Blank,
+                    scope: PackScope::Project,
+                });
                 doc.with(command::next([pack, doctor]))
             }
             WrittenRunners::Proposed(roles) => doc

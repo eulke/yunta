@@ -33,4 +33,4 @@
 
 
 
- j k move ; a audit it ; u update it ; x remove it ; i install one ; n new pack ; esc back          / anything ; ? keys
+ j k move ; a audit it ; u update it ; x remove it ; i install one ; g the user's packs ; ...       / anything ; ? keys

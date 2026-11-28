@@ -6,10 +6,10 @@
 //! carried out and each key pressed once the state waits on nothing and stands caught up with
 //! the log, through one following for the screen's life, as the application's does; then the
 //! target's keys pressed, each as the design's recording names a key ([`opened`]). What the
-//! application is handed of where the place's repository stands names the directory the place
-//! keeps its state under as the target's frames name the home's root, `/home`, as the dumps
-//! they were written from do: it is a fresh directory on each machine, and a frame's trail
-//! would say it.
+//! application is handed of where the place's repository and the user's packs stand names the
+//! directory the place keeps its state under as the target's frames name the home's root,
+//! `/home`, as the dumps they were written from do: it is a fresh directory on each machine,
+//! and a frame's trail, and the user's packs' place, would say it.
 
 use std::sync::Arc;
 
