@@ -12,7 +12,8 @@ use std::path::Path;
 use std::process::{Child, Stdio};
 
 use yunta_testkit::{
-    run_ids, runs_root, wait_until, yunta_at, yunta_on_terminal_sized, Checkout, Hold, Terminal,
+    handle, run_ids, runs_root, stdout, wait_until, yunta_at, yunta_on_terminal_sized, Checkout,
+    Hold, Terminal,
 };
 
 use super::{given_back, left_through_the_field, FOLLOWED, THE_FIELD};
@@ -198,8 +199,11 @@ fn last_row_holds(terminal: &Terminal, said: &str, what: &str) {
 }
 
 /// The run of `reads_then_holds`, its session held by `hold`'s words, started by `yunta run`
-/// in a process of its own in a repository that holds the notes it reads, once its log holds
-/// it: the repository, and that process.
+/// in a process of its own in a repository that holds the notes it reads, once the field
+/// lists it, as the application reads the field as it opens: the repository, and that
+/// process. Not once `yunta status` reads it, which it does from its manifest alone, written
+/// before the run's first event: an application opened then finds a field with no run in it
+/// and stands on the first request.
 fn held_run(hold: &Hold) -> (Checkout, Child) {
     let notes = (1..=BEFORE_THE_WORDS)
         .map(read_first)
@@ -233,8 +237,8 @@ fn held_run(hold: &Hold) -> (Checkout, Child) {
     );
     let id = run_ids(&checkout.home).remove(0);
     wait_until(
-        || yunta_at!(&checkout, &["status", &id]).status.success(),
-        || "the run was never logged".to_string(),
+        || stdout(&yunta_at!(&checkout, &["list", "--runs"])).contains(handle(&id)),
+        || "the field never listed the run".to_string(),
     );
     (checkout, engine)
 }
