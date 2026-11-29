@@ -301,6 +301,18 @@ Against the recording:
 - What the spike made up is replaced by what the log holds (the column "Real").
 - Defects are not targets: the lost act row and the cut sentence of the setup at 80×24; the attention row cut inside a number; the failure's card over its fields; the board's lost feed; a count of calls that is not its rows; a pointer kept by position; an overlay that discards a half answered round; the first request's legend naming keys that type; a note that says a waiting run keeps going.
 
+### The user's packs
+
+While this module is built `main` gains a second pack store: the user's, which every project reads after its own (`yunta pack add --global`). The design draws none of it. The application takes it into account with the design's own components and words, as the user asked on 2026-11-28:
+
+- **The packs' page shows one store and says which.** `g` turns between this project's packs and the user's; every key acts on the store shown; the palette's rows carry `--global` there; the trail reads `the user's packs`; a removal, an install and the line that stands while one works name the store.
+- **A pack both stores hold is read from the project's.** Its row among the user's packs ends `; this project reads its own copy`, on the screen and in `yunta pack list --global`.
+- **A setup asks where its pack goes.** Its `workflow` row is changed in place, as a role's adapter is, between `this project` and `every project`. For every project it leaves what `yunta pack add --global --yes <source>` and then `yunta init -i` leave, the pack installed before the config is written, so a failed install leaves the repository and the user's packs as they were. Where the user's packs hold the pack, nothing is fetched and the setup writes the config alone; `this project` gives the repository a copy of its own there.
+- **Outside a repository the signpost reaches the user's packs** with `p`: they open alone, with every act that needs no repository.
+- **`yunta doctor` and the machine's page** say a pack read from the user's store is among the user's packs.
+
+Left out: the workflows' panel saying which store a pack's workflow comes from, and a confirmation saying an install shadows the other store's copy.
+
 ### Out of scope
 
 - A desktop application: `desktop` stays reserved in the map.
@@ -396,7 +408,7 @@ A failure is a card over the failing output, and a run that wakes alone is work 
 - **The reader only reads**: the test that holds `status --follow` to it holds the application's follower.
 - **Liveness at a terminal**: the binary driven at a pseudo-terminal while another process moves the run, the screen asserted to change with no key. A session is held between two calls by `MockStep::AwaitsWord`, never by time, and each assertion is an order, not a duration: the row stands before the next call is let go.
 - **What holds**: with a feed scrolled back by the arrows, more calls let go one at a time leave the rows in sight where they are and raise the count under them; a card appearing while the person points another node changes no key's meaning; a half typed answer survives news of the same pause; an open palette keeps its pointed row.
-- **The walk**: every state reachable, fed what is followed as it is fed outcomes; bounded, since the fold takes an event once; it holds that `State::followed()` names the run under every stage opened over it.
+- **The walk**: every state reachable, fed what is followed as it is fed outcomes; bounded, since the fold takes an event once; it holds that `State::followed()` names the run under every stage opened over it. It is three tests, one for each place the application opens in (a repository set up, one never set up, no repository), each held to the bound alone; in a repository set up the acts that hand a run to a detached engine are answered as done too.
 - **Same words**: each feed row's words are those `status --follow` prints for the same moment, after its time and subject.
 - **The scenes are exhaustive**: the compiler, a lint that denies a wildcard arm on the module, and a test that makes a scene for every `Standing`.
 - **Only evidence moves**: with no event, two drawings a second apart differ only in times.

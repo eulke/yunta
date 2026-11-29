@@ -5406,6 +5406,101 @@ Red at the base and through Task 157, where `q` leaves from the workflows, docto
 - [x] Equal to the base: every difference in the captures, the suite and the goldens is one a task named. Measured: time between nodes, the drawing, the processor at rest, the size by crate.
 - [x] The phase commits once every step of the `ci` job passes (`sh .plans/yunta-tui/tools/gate.sh`, `CARGO_INCREMENTAL=0`, one build at a time). Paths are staged by name: `crates/{surco,render,ui,tui,api,testkit,testkit-ui,cli}/…` as this phase changed them, `crates/tui/goldens/{targets,screens}/` (the targets moved), the blessed goldens, `README.md`, `docs/guide.md`, `docs/packs.md`, `.agents/architecture.md` where its rule changed, `CAPABILITY-MAP.md`. Then `cargo clean`.
 
+### Task 164a: the walk, a test for each place the application opens in
+
+**Description:**
+- The one test that explores every state the application reaches stands near its bound (119,439 states of 130,000) and its time, and four kinds of failure are left out of it for room. As decided at Checkpoint D it becomes a walk for each place the application opens in, each held alone to the same bound and to three minutes on an idle machine, each to every rule the one test holds.
+- Nothing the one walk tells apart is lost: the fingerprint does not shrink, and each class of its table stands in a walk's. What the interface's checks require a walk to meet is one list, each entry naming the walk whose place reaches it.
+
+**Found in its turn:** Two walks first, a repository set up and elsewhere (`4fc6d9e8`), with the failures of deciding, stopping a run, reading the workflows and collecting recorded where a repository is set up. With the user's packs the walk where nothing is set up passes three minutes, so it is two by place: `walk_set_up`, `walk_never_set_up` and `walk_outside` (`OpenedIn`), the shared rules in `crates/tui/tests/walked/`. No two run at once: each is a test target of its own.
+
+**Fails first:** the tables' comparison, class by class, against the one walk's table; a test that the walk of a repository set up answers each of the four as refused and as failed.
+
+**Acceptance criteria:**
+- [x] Each walk ends under the bound, alone under three minutes; no class of the one walk's table is missing from every table.
+- [x] Every screen, page and command the walks must meet names one walk, and a check holds that none names none.
+
+**Verification:**
+- [x] Tests pass: `cargo test -p yunta-tui --test walk_set_up`, `--test walk_never_set_up`, `--test walk_outside`, one at a time
+
+**Dependencies:** Checkpoint D
+
+**Files likely touched:** `crates/testkit-ui/src/walk.rs` and `walk/`, `crates/testkit-ui/src/recorded.rs` and `recorded/`, `crates/tui/tests/walk_*.rs`, `crates/tui/tests/walked/`
+
+**Estimated scope:** L
+
+### Task 164b: `main` merged in
+
+**Description:**
+- `main` moves under the branch three times: its agent docs; its jiff clock, with every dependency refreshed; its pack store for every project (`yunta pack add --global`). Each comes in by a merge of its own. `main`'s structure stands, and each change of the branch on the same ground is made again on it.
+- No regression, proven by name: every test of `main`'s suite is in the merged one or was replaced on purpose before the merge; `main`'s goldens are `main`'s byte for byte; nothing `main` deleted comes back.
+
+**Found in its turn:** Three merge commits (`ca47eb9d`, `3d3ea9cd`, `d3b4310e`). The suite compared by test name against the log of `main`'s own CI run. The branch orders and compares instants by the instant, never by its text. The run kept as the design's fixture is recorded again: the refreshed YAML writer leaves a block scalar's empty lines without indentation, so two artifacts change by five whitespace-only lines and their hashes follow. With the pack store, the packs' page turns to the user's packs with `g`, every key acts on the store shown, and a removal, an install and the line that stands while one works say the store; the phrases `main` brought beside the user's pack commands take the register every other phrase has. The docs check holds `.agents/open.md` to 10,240 bytes: both sides' entries pass the 8,192 it was held to.
+
+**Fails first:** none for a merge; each of the branch's changes made again on `main`'s ground keeps the test that held it.
+
+**Acceptance criteria:**
+- [x] Every step of the `ci` job passes on each merged tree; the suite holds every name of `main`'s or the replacement named for it.
+
+**Verification:**
+- [x] Tests pass: the gate, whole, after the second and the third merge
+
+**Dependencies:** Checkpoint D
+
+**Files likely touched:** every file both sides changed; `crates/render/src/screen/catalog.rs`, `crates/render/src/refusal/words/pack.rs`, `crates/render/tests/register.rs`, `crates/testkit-ui/src/recorded/packs.rs`
+
+**Estimated scope:** L
+
+### Task 164c: the application takes the user's packs into account
+
+**Description:**
+- `main`'s second pack store reaches the application's screens, as the user asked (2026-11-28), in the design's own components and words:
+  - a setup does not vendor a pack the user's packs hold: nothing is fetched and it writes the config alone;
+  - a setup asks where its pack goes: its `workflow` row is changed in place between `this project` and `every project`, and for every project it leaves what `yunta pack add --global --yes <source>` and then `yunta init -i` leave;
+  - among the user's packs, a pack this project's packs hold too ends `; this project reads its own copy`, on the screen and in `yunta pack list --global`;
+  - outside a repository the signpost reaches the user's packs with `p`, and the printed signpost names `yunta pack list --global`;
+  - `yunta doctor` and the machine's page say a pack read from the user's store is among the user's packs;
+  - the trail reads `the user's packs` wherever the store shown or worked on is the user's.
+
+**Found in its turn:** `SetupPack::found` tells a pack vendored, among the user's packs, or to fetch; `InstallsThePack::Into(PackScope)`; `Stage::UsersPacks` holds the user's packs outside a repository; a finding about a pack carries its store. Four screens land at the four sizes: `user-packs`, `setup-among-the-users`, `setup-where-it-goes`, `setup-confirm-every-project`. Where the user's packs hold the pack a setup offers `this project` too, the copy fetched when the row that writes is taken. Every `yunta pack … --global` command works outside a repository. A test of the feed at a pseudo-terminal waits until `yunta list --runs` names its run: `yunta status` answers from a run's manifest, before the run's first event.
+
+**Fails first:** each screen's target frame, and for each rule a test that fails for its cause.
+
+**Acceptance criteria:**
+- [x] The four screens are held cell for cell at the four sizes; the three walks reach them and hold their rules.
+- [x] What a setup for every project writes equals, byte for byte, what the two commands write.
+
+**Verification:**
+- [x] Tests pass: the gate, whole; `targets_check.py`, `targets_page.py --check all`, `inventory_cover.py --all`
+
+**Dependencies:** Task 164b
+
+**Files likely touched:** `crates/api/src/` (the setup's pack, the packs' listing), `crates/ui/src/stage/` (`setup/`, `users_packs.rs`, `catalog`), `crates/render/src/page/` (`setup/`, `doctor/`), `crates/render/src/screen/signpost.rs`, `crates/tui/goldens/screens/`, `crates/cli/tests/pack_scope/`
+
+**Estimated scope:** L
+
+### Task 164d: the walk answers a run handed on as done
+
+**Description:**
+- Starting a run, resuming one, deciding a gate and answering a round each end by handing the run to a detached `yunta resume`. The test kit's workspace finds no `yunta` to hand it to, so each is recorded as failed and no walk reaches what the application shows once such an act works.
+- In a repository set up each is answered as done too, as the first instant of every hand-off that works: the run handed on, its engine yet to write its registry. No test starts a real `yunta`.
+
+**Found in its turn:** The workspace's `yunta` there is a program the kit writes, which takes the hand-off and exits at once; it starts no engine and writes no registry. The walk holds every screen from that outcome to the run's next news; the act's own event and a started run arriving in the field stay with each stage's own tests, since recording the arrival walks the whole field again for one more row. The walk told the run's screen `review` opens from the one `status` opens only once its run was read, so it never reached the plan's desk in a repository set up: whether the run on screen opens its decision on its plan is part of how a state is told apart, and the review is required of every walk. Two of the walk's rules counted a note going away as the work of the key pressed; where a screen stands on a note they compare what the key leaves past what is noted.
+
+**Fails first:** a test that the walk of a repository set up answers each of the four as done as well as refused and failed; the screens a done act shows, required of the walk before the recordings answer them.
+
+**Acceptance criteria:**
+- [x] The walk of a repository set up reaches a decision sent, a round answered, a run resumed, the field with a run on its way and the run a start opens, each by the screen's own words; the three walks end under the bound.
+
+**Verification:**
+- [x] Tests pass: the gate, whole; the three walks, one at a time
+
+**Dependencies:** Task 164a, Task 164c
+
+**Files likely touched:** `crates/testkit-ui/src/sandbox.rs`, `crates/testkit-ui/src/recorded/handed_on.rs`, `crates/testkit-ui/src/walk/` (`seen.rs`, `interface/required.rs`, `interface/dialogs.rs`), `crates/ui/src/state/followed.rs`, `crates/tui/tests/walk_set_up.rs`
+
+**Estimated scope:** M
+
 ### Task 165: the pull request
 
 **Description:**
@@ -5414,12 +5509,12 @@ Red at the base and through Task 157, where `q` leaves from the workflows, docto
 **Fails first:** none.
 
 **Acceptance criteria:**
-- [ ] CI green on Linux and macOS.
+- [x] CI green on Linux and macOS.
 
 **Verification:**
-- [ ] Manual check: `gh pr checks <the pull request>`, every job passing.
+- [x] Manual check: `gh pr checks <the pull request>`, every job passing.
 
-**Dependencies:** Checkpoint D
+**Dependencies:** Task 164d
 
 **Files likely touched:** the pull request's body
 
