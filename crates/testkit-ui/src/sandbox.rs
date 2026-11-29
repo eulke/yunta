@@ -16,9 +16,39 @@ use yunta_core::{Env, PackScope, ProcessSecrets, SystemIdSource};
 use yunta_testkit_core::FixedClock;
 
 /// A workspace working in `dir`, its state kept in `root` and its org layer there too,
-/// and a `PATH` git stands on, which holds no adapter's CLI.
+/// and a `PATH` git stands on, which holds no adapter's CLI and no `yunta`: a run handed from
+/// it to a detached `yunta resume` is a machine's whose `yunta` the hand-off cannot reach, and
+/// the work that hands it on fails. Not [`workspace_handing_on`], whose hand-off is taken.
 pub fn workspace(dir: &Path, root: &Path) -> Workspace {
     workspace_on(dir, root, Vec::new())
+}
+
+/// A workspace as [`workspace`] makes it, whose `yunta` takes a run handed to it as a detached
+/// `yunta resume` and exits at once (`taking_the_hand_off`): the work that hands a run on
+/// comes to what it comes to where the hand-off works, the run handed on and its engine yet
+/// to write its registry, the first instant of every hand-off that works. It starts no engine.
+pub fn workspace_handing_on(dir: &Path, root: &Path) -> Workspace {
+    Workspace {
+        binary: taking_the_hand_off(root),
+        ..workspace(dir, root)
+    }
+}
+
+/// The program under `root` that stands where a workspace finds `yunta` and takes a hand-off:
+/// it exits at once, successfully, and starts nothing, so no engine ever drives a run handed
+/// to it and no process outlives the test.
+fn taking_the_hand_off(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root.join("takes-the-hand-off");
+    std::fs::create_dir_all(&dir).expect("a directory for what takes the hand-off");
+    let program = dir.join("yunta");
+    // Written once: a program written again while a hand-off runs it is a busy text file.
+    if !program.exists() {
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("what takes the hand-off");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(&program, executable).expect("what takes the hand-off, runnable");
+    }
+    program
 }
 
 /// The directories git stands in on every machine a test runs on.

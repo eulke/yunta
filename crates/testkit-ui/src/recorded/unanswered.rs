@@ -2,6 +2,10 @@
 //! a walk's bound and time have room for, answered refused and failed below Yunta beside what
 //! it came to where it was performed.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use yunta_api::RunRequest;
 use yunta_core::{NodeId, OptionId};
 use yunta_render::refusal::Refused;
 use yunta_ui::{Operation, Outcome};
@@ -24,7 +28,9 @@ impl Recordings {
     /// performer hands them. The walks where nothing is set up ask those four as well, over a
     /// setup or the signpost and on the field a setup written leads to, but answered so there
     /// they take them past the time a walk is held to; doctor's checks answered so take any
-    /// walk past its bound.
+    /// walk past its bound. A start fails below Yunta in a repository set up, where it is also
+    /// done; elsewhere the acts that hand a run on fail as a machine whose `yunta` the hand-off
+    /// cannot reach fails them, which `handed_on` records on purpose.
     pub(super) fn unanswered(&mut self, home: &Home, write: Operation, install: Operation) {
         let run = home.parked.clone();
         let in_either = [
@@ -55,26 +61,51 @@ impl Recordings {
             OpenedIn::SetUp => set_up.into_iter().chain(in_either).collect(),
             OpenedIn::NeverSetUp | OpenedIn::Outside => in_either.into_iter().collect(),
         };
-        let refusal = || Refused::NoRunHere;
-        let failure = || UNANSWERED.to_string();
         for operation in kinds {
-            let (refused, failed) = match operation {
-                Operation::Close { .. } => (
-                    Outcome::Closed {
-                        closed: Vec::new(),
-                        refused: vec![refusal()],
-                        failed: None,
-                    },
-                    Outcome::Closed {
-                        closed: Vec::new(),
-                        refused: Vec::new(),
-                        failed: Some(failure()),
-                    },
-                ),
-                _ => (Outcome::Refused(refusal()), Outcome::Failed(failure())),
-            };
+            let (refused, failed) = refused_and_failed(&operation);
             self.kept((operation.clone(), Vec::new(), refused));
             self.kept((operation, Vec::new(), failed));
         }
+        if self.opened_in == OpenedIn::SetUp {
+            self.start_failed();
+        }
+    }
+
+    /// A start of `greet` failed below Yunta: in a repository set up, where it is also done
+    /// and its refusal is admission's, which names the input it needs.
+    fn start_failed(&mut self) {
+        let start = Operation::Start {
+            request: RunRequest {
+                workflow: PathBuf::from("greet"),
+                inputs: HashMap::new(),
+                mode: None,
+                adapter: None,
+                hermetic: false,
+            },
+        };
+        let failed = Outcome::Failed(UNANSWERED.to_string());
+        self.kept((start, Vec::new(), failed));
+    }
+}
+
+/// What `operation` comes to refused, and failed below Yunta, as the performer hands either
+/// back: a close's inside what closing came to, any other work's on its own.
+fn refused_and_failed(operation: &Operation) -> (Outcome, Outcome) {
+    let refusal = || Refused::NoRunHere;
+    let failure = || UNANSWERED.to_string();
+    match operation {
+        Operation::Close { .. } => (
+            Outcome::Closed {
+                closed: Vec::new(),
+                refused: vec![refusal()],
+                failed: None,
+            },
+            Outcome::Closed {
+                closed: Vec::new(),
+                refused: Vec::new(),
+                failed: Some(failure()),
+            },
+        ),
+        _ => (Outcome::Refused(refusal()), Outcome::Failed(failure())),
     }
 }

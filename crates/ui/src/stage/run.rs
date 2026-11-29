@@ -235,6 +235,12 @@ impl RunStage {
         self.framed(followed, head)
     }
 
+    /// Whether the first prompt held for the run's decision opens on the plan, as `review`
+    /// asks; not once a prompt took where the stage opens.
+    pub(crate) fn opens_on_the_plan(&self) -> bool {
+        self.opens == Some(Opens::ThePlan)
+    }
+
     /// Whether the run leads its screen: both its pointers are its own and the feed its pane
     /// ends with stands at its end. Derived each time, never kept.
     pub(crate) fn leads(&self) -> bool {

@@ -26,9 +26,11 @@
 //! Each kind of act a person takes, and of work a person waits on to take one, that a walk's
 //! bound and time have room for is also answered as refused and as failed below Yunta
 //! (`unanswered`), as the performer hands either back, so the screens that say what such work
-//! came to where it did not do what was asked are walked.
+//! came to where it did not do what was asked are walked. The acts that hand a run to a
+//! detached engine are recorded after every other (`handed_on`).
 
 mod followed;
+mod handed_on;
 mod packs;
 mod setting_up;
 mod unanswered;
@@ -40,9 +42,7 @@ use std::sync::Arc;
 use yunta_api::{FollowNews, RunRequest, Workspace};
 use yunta_core::events::Channel;
 use yunta_core::step::NextStep;
-use yunta_core::{
-    Answer, InputName, NodeId, OptionId, PackScope, QuestionId, WorkflowName, WorkflowShape,
-};
+use yunta_core::{PackScope, WorkflowName, WorkflowShape};
 use yunta_ui::{
     EvidenceOperation, EvidenceOutcome, InstallsThePack, News, Operation, OperationKind, Outcome,
     PackOperation, Performer, Request, State, Ticket, WorkflowOperation,
@@ -50,7 +50,7 @@ use yunta_ui::{
 
 use crate::cut::Cut;
 use crate::driving::{carried_out, CarriedOut};
-use crate::home::{root_of, Home};
+use crate::home::Home;
 use crate::sandbox::{now, workspace, workspace_reaching};
 use crate::walk::{OpenedIn, Reached};
 use followed::FollowedNews;
@@ -290,6 +290,7 @@ impl Recordings {
         self.run_acts(home).await;
         let write = writes.into_iter().next().expect("a setup written");
         self.unanswered(home, write, install);
+        self.handed_on(home).await;
     }
 
     /// A new workflow and a new pack, each named and named by nothing, and what the packs do
@@ -311,41 +312,13 @@ impl Recordings {
         self.pack_acts(home).await
     }
 
-    /// A run started, and a start admission refuses; a run decided, answered, resumed,
-    /// cancelled and closed.
+    /// A start admission refuses, and a run cancelled and closed: the acts that hand a run on
+    /// are recorded after every other (`handed_on`).
     async fn run_acts(&mut self, home: &Home) {
-        let start = Operation::Start {
-            request: RunRequest {
-                workflow: PathBuf::from("greet"),
-                inputs: HashMap::from([(InputName::from("ask"), "greet ana".to_string())]),
-                mode: None,
-                adapter: None,
-                hermetic: false,
-            },
-        };
-        self.kept(performed(&home.set_up, home.root(), start).await);
         self.kept(performed(&home.set_up, home.root(), refused_start()).await);
-        let decide = Operation::Decide {
-            run: home.deciding.run_id.clone(),
-            option: OptionId::from("go"),
-            words: None,
-        };
-        let deciding = (home.deciding.worktree.as_path(), root_of(&home.deciding));
-        self.kept(performed(deciding.0, deciding.1, decide).await);
-        let answer = Operation::Answer {
-            run: home.asking.run_id.clone(),
-            node: NodeId::from("ask"),
-            answers: vec![Answer {
-                id: QuestionId::from("summary"),
-                value: "the greeting".to_string(),
-            }],
-        };
-        let asking = (home.asking.worktree.as_path(), root_of(&home.asking));
-        self.kept(performed(asking.0, asking.1, answer).await);
         let worked = (home.worked.worktree.as_path(), home.worked_root());
         let run = home.parked.clone();
         for act in [
-            Operation::Resume { run: run.clone() },
             Operation::Cancel { run: run.clone() },
             Operation::Close { runs: vec![run] },
         ] {

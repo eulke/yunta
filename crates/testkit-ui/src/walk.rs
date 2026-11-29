@@ -6,8 +6,9 @@
 //! applied to every state it reaches. Each state is walked once, kept by its screen, the
 //! kinds of work it waits on, the rows its regions are scrolled to, where a run's pane or the
 //! page of its numbers stands and whether the last layout left it anything to scroll, the
-//! stages it has yet to open and what it follows. Its clock stands still at one instant: what
-//! time changes on a screen is each stage's own tests'.
+//! stages it has yet to open, whether the run on screen opens its decision on its plan, as
+//! `review` asks, and what it follows. Its clock stands still at one instant: what time
+//! changes on a screen is each stage's own tests'.
 //!
 //! Where the application opens is told by the one reading it asks as it opens, of the
 //! repository it works in, which nothing asks again: the recordings a walk is answered from are
@@ -33,6 +34,15 @@
 //! whatever the state waits on, as a following hands it under no ticket. The state's fold
 //! takes an event once and a piece handed again changes nothing, so a state handed a piece
 //! it holds is the state it was: the news are bounded, as the recorded answers are.
+//!
+//! In a repository set up, an act that hands a run to a detached engine (a start, a resume, a
+//! decision, a round's answers) is answered as done too, as the first instant of every hand-off
+//! that works stands: the run handed on, its engine yet to write its registry. The walk holds
+//! every screen from that outcome until the run's next news: the run marked as handed on,
+//! the notes, the run a start opens read as it stands then, the field with that run on its
+//! way. The news itself, the act's event read on the log and the started run arriving in the
+//! field, is each stage's own tests', not the walk's: recording the arrival would walk the
+//! whole field again for one more row.
 //!
 //! The walk holds only what every walk needs: that it ends, that no input panics, and
 //! that every piece of work a state asks for, and everything it asks to follow, is one
@@ -71,11 +81,11 @@ use seen::{opens_a_box, Seen};
 use strokes::strokes;
 
 /// The most states a walk visits before it calls the application endless, each walk held to
-/// it alone: over a quarter past the some 103,200 the largest reaches, the walk of a
-/// repository never set up, the runs whose scenes it opens among them, each told apart by what it follows
-/// and by the frame a run's screen draws of the field under it, and counted in states rather
-/// than seconds so the bound holds alike on a fast machine and on a slow runner beside the
-/// rest of the suite.
+/// it alone: near a fifth past the some 109,800 the largest reaches, the walk of a repository
+/// set up, the runs whose scenes it opens and the acts it hands on among them, each told apart
+/// by what it follows and by the frame a run's screen draws of the field under it, and counted
+/// in states rather than seconds so the bound holds alike on a fast machine and on a slow
+/// runner beside the rest of the suite.
 const MOST_STATES: usize = 130_000;
 
 /// The states the walk expands at once for each of the machine's cores: enough that every
@@ -427,9 +437,9 @@ impl<'r> Walk<'r> {
                 .map(move |news| Input::News(ticket, news.clone()));
             let outcomes = self
                 .recordings
-                .of(&operation)
-                .iter()
-                .map(move |outcome| Input::Outcome(ticket, outcome.clone()));
+                .answers(&operation)
+                .into_iter()
+                .map(move |outcome| Input::Outcome(ticket, outcome));
             news.chain(outcomes).collect::<Vec<_>>()
         });
         let unshown = self

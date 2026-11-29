@@ -132,6 +132,17 @@ impl State {
         }
     }
 
+    /// Whether the decision of the run whose screen the person is at opens on its plan once a
+    /// prompt is held for it, as `review` asks; not at another stage, nor once a prompt took
+    /// where the screen opens. Until then a screen `review` opened draws as one `status`
+    /// opened does, and only this tells the two apart.
+    pub fn opens_on_the_plan(&self) -> bool {
+        match self.stage() {
+            Some(Stage::Run(run)) => run.opens_on_the_plan(),
+            _ => false,
+        }
+    }
+
     /// Where the pane of the run's screen the person is at stands, at the instant the state
     /// stands at: where a person scrolled what it shows to, the feed it ends with or its own,
     /// and whether the last surface left it anything to scroll, which no row of the screen

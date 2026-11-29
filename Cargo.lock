@@ -3887,6 +3887,7 @@ dependencies = [
  "ratatui",
  "tempfile",
  "tokio",
+ "yunta-api",
  "yunta-core",
  "yunta-surco",
  "yunta-testkit",

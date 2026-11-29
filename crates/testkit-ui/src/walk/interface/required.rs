@@ -3,16 +3,17 @@
 //! is required of by the place that walk opens the application in ([`OpenedIn`]). One list of
 //! each, and each entry names one walk, so none can fall between them: the walk of a
 //! repository never set up for the setup, which only that place reaches; the walk outside any
-//! repository for the signpost, the user's packs opened from it, and the review a step opens
-//! before the field is read, which every walk reaches; the walk of a repository set up for the
-//! rest, which every place reaches once a setup is written.
+//! repository for the signpost and the user's packs opened from it; the walk of a repository
+//! set up for the rest, which every place reaches once a setup is written. What every place
+//! reaches in words of its own, the review a step opens, is required of each walk, an entry a
+//! walk, in the words its place shows it.
 
 use crate::walk::OpenedIn::{self, NeverSetUp, Outside, SetUp};
 
 /// What a screen the walk must reach shows, and what that screen is: every screen of the
 /// application, and every scene of a run's screen, as the log of a run of the walk's home
 /// stands at it.
-pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 105] = [
+pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 114] = [
     (Outside, "not in a repository", "the signpost"),
     (SetUp, "choose a shape", "a new workflow's shapes"),
     (NeverSetUp, "what this repository is", "a setup"),
@@ -110,10 +111,34 @@ pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 105] = [
     ),
     (SetUp, "`j k` node", "a run"),
     (SetUp, "Go on?", "a decision"),
+    // The review a step opens, required of every walk: the plan's desk alike in each place;
+    // the run's screen before its run is read with its trail alone where the application
+    // stands before any field is read, and with the field's call after the trail in a
+    // repository set up, where it stands only once the field's first news is folded.
+    (
+        SetUp,
+        "`↑↓` scroll · `esc` leave it waiting",
+        "the plan's desk review opens on the run's screen",
+    ),
+    (
+        NeverSetUp,
+        "`↑↓` scroll · `esc` leave it waiting",
+        "the plan's desk review opens on the run's screen",
+    ),
     (
         Outside,
         "`↑↓` scroll · `esc` leave it waiting",
         "the plan's desk review opens on the run's screen",
+    ),
+    (
+        SetUp,
+        "› REV1EW · nothing needs you\n",
+        "the run's screen review opens, before its run is read",
+    ),
+    (
+        NeverSetUp,
+        "› REV1EW\n",
+        "the run's screen review opens, before its run is read",
     ),
     (
         Outside,
@@ -126,6 +151,33 @@ pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 105] = [
         "a plan read from its card in place",
     ),
     (SetUp, "What changed?", "a round"),
+    // What an act that hands a run on shows where the hand-off works, the run handed on and
+    // its engine yet to write its registry: the walk of a repository set up answers them so.
+    (
+        SetUp,
+        "✓ Recorded: go. The gate finishes",
+        "a decision sent, the run handed on",
+    ),
+    (
+        SetUp,
+        "✓ Recorded: 1 answer.",
+        "a round answered, the run handed on",
+    ),
+    (
+        SetUp,
+        " resumed, driving forward independently.",
+        "a run resumed, handed on",
+    ),
+    (
+        SetUp,
+        "· **n**\n\n`j k` move",
+        "the field with a run on its way, started here and not yet listed",
+    ),
+    (
+        SetUp,
+        "# ● greet (default) · created",
+        "a run started here, read as it stands once handed on",
+    ),
     (SetUp, "what you want to build", "the first run"),
     (SetUp, "as the runners in config.yaml say", "a new run"),
     (SetUp, "what runs", "a new run's panel"),

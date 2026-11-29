@@ -14,8 +14,9 @@ use super::classes::stage_kind;
 
 /// How the walk tells a state apart: a fingerprint of its screen as Markdown draws it, the
 /// kinds of work it waits on, the rows its regions are scrolled to, where a run's pane
-/// stands, the stages it has yet to open, what it follows, how deep the field the person is
-/// at lists its runs and which runs it holds; and that Markdown, which the checks read.
+/// stands, the stages it has yet to open, whether the decision of the run on screen opens on
+/// its plan, what it follows, how deep the field the person is at lists its runs and which
+/// runs it holds; and that Markdown, which the checks read.
 pub(super) struct Seen {
     pub(super) fingerprint: u64,
     pub(super) markdown: String,
@@ -85,11 +86,15 @@ fn shown(state: &State, screen: &Screen, markdown: &str) -> u64 {
     // laid out is told from the one it left, so the keys that scroll are tried where they
     // move something.
     let pane = state.pane().map(|pane| (pane.to(), pane.scrolls()));
-    // The stages a step opened the application on, which no screen shows before it
-    // first stands somewhere: each opening's own. A stage keeps no hash of its own, so
-    // they are told apart as they say themselves, and only where there are any.
+    // What is yet to open, which no screen shows: the stages a step opened the application
+    // on, before it first stands somewhere, each opening's own (a stage keeps no hash of its
+    // own, so they are told apart as they say themselves, and only where there are any); and
+    // whether the decision of the run on screen opens on its plan, as `review` opened it,
+    // since before its run is read that screen draws as one `status` or the field opened,
+    // and the two lead apart, to the plan's desk and to the run's card.
     let stages = state.stages_to_open();
     let to_open = (!stages.is_empty()).then(|| format!("{stages:?}"));
+    let to_open = (to_open, state.opens_on_the_plan());
     // What it follows, which the news it is handed are chosen by: the field's reach
     // among it.
     let followed = state.followed();

@@ -65,7 +65,8 @@ impl InterfaceChecks<'_> {
     /// that scrolls, place a run can or cannot be asked for and attention row standing or not:
     /// it asks nothing, lists every key the legend names, alone or beside another on one of its
     /// rows (`s g`), says with the legend and the far keys every key that changes the state
-    /// (`every_key_it_takes_said`), and Escape closes it, leaving the screen as it was.
+    /// (`every_key_it_takes_said`), and Escape closes it, leaving the screen as it was, but for
+    /// what it notes where it stood on a note, which goes with any key (`drawn`).
     pub(super) fn help_taken(&mut self, state: &State, screen: &Screen, reached: &Reached<'_>) {
         let keys: Vec<(String, String)> = screen
             .legend
@@ -108,11 +109,11 @@ impl InterfaceChecks<'_> {
         every_key_it_takes_said(state, screen, (&keys, &listed), reached);
         let asked = opened.update(Input::Stroke(Stroke::Decline));
         assert!(asked.is_empty(), "closing help asked {asked:?}");
-        let closed = Markdown.screen(&opened.screen(&Markdown.look()));
+        let noted = screen.noted.is_some();
         assert_eq!(
-            closed,
-            Markdown.screen(screen),
-            "help closed leaves the screen as it was"
+            drawn(&opened, noted),
+            drawn(state, noted),
+            "help closed leaves the screen as it was, but for the note it stood on"
         );
     }
 }
@@ -138,9 +139,10 @@ fn help_told_apart(state: &State, screen: &Screen, keys: &[(String, String)]) ->
 /// Every key the walk presses that changes `state`, whose screen as Markdown lays it out is
 /// `screen`, reached as `reached` says, is among the keys said by its legend (`keys`), the far
 /// keys beside it and help over it (`listed`): a key changes the state where pressing it asks
-/// for anything or leaves another screen. The keys that move what is read go together, as
-/// help says them: the arrows where `j k`, the arrows or the page keys are said, the page
-/// keys, `home`, `end` and the space bar where the arrows or the page keys are.
+/// for anything or leaves another screen, the two told apart past what they note where
+/// `state` stood on a note (`drawn`). The keys that move what is read go together, as help
+/// says them: the arrows where `j k`, the arrows or the page keys are said, the page keys,
+/// `home`, `end` and the space bar where the arrows or the page keys are.
 fn every_key_it_takes_said(
     state: &State,
     screen: &Screen,
@@ -153,7 +155,8 @@ fn every_key_it_takes_said(
         .flat_map(str::split_whitespace)
         .chain(listed.iter().map(String::as_str))
         .collect();
-    let drawn = Markdown.screen(screen);
+    let noted = screen.noted.is_some();
+    let before = drawn(state, noted);
     let is_said = |key: &str| said.contains(&key);
     let scroll_said = is_said("up-down") || is_said("pgup") || is_said("pgdn");
     for stroke in strokes() {
@@ -169,14 +172,26 @@ fn every_key_it_takes_said(
         }
         let mut pressed = state.clone();
         let asked = pressed.update(Input::Stroke(stroke));
-        let changed =
-            !asked.is_empty() || Markdown.screen(&pressed.screen(&Markdown.look())) != drawn;
+        let changed = !asked.is_empty() || drawn(&pressed, noted) != before;
         assert!(
             !changed,
             "`{key}` changes the state and neither its legend nor help says it, after:\n{}",
             reached.then(format!("Stroke({stroke:?})")).inputs()
         );
     }
+}
+
+/// `state`'s screen as Markdown draws it, to tell what a key did to a screen: whole, or past
+/// what it notes where the screen the key was pressed on stood on a note (`past_its_note`).
+/// What a screen notes stands until the next key, any key, help's among them, and on a run's
+/// screen the next remark the run came to takes its place, so on a screen that stood on a
+/// note neither is that key's own work. On one that stood on none, a note a key brings is.
+fn drawn(state: &State, past_its_note: bool) -> String {
+    let mut screen = state.screen(&Markdown.look());
+    if past_its_note {
+        screen.noted = None;
+    }
+    Markdown.screen(&screen)
 }
 
 /// `stroke` as a legend or help names its key: a character as it is typed, the space bar as

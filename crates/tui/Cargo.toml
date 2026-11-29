@@ -47,3 +47,5 @@ tempfile.workspace = true
 yunta-testkit-core.workspace = true
 # The runtime the application run again runs on, and the terminate it is asked to end by.
 tokio = { workspace = true, features = ["rt", "signal"] }
+# The run a start asks for, which the walk's test names among the acts it holds answered.
+yunta-api.workspace = true
