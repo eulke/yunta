@@ -85,7 +85,31 @@ async fn on_the_first_request_with(root: &Path, config: &str) -> (State, Arc<Per
     std::fs::create_dir_all(&repo).unwrap();
     yunta_testkit::init_repo(&repo);
     set_up_with(&repo, config);
-    let performer = Arc::new(Performer::new(workspace(&repo, root), Channel::Tty));
+    opened_in(&repo, root).await
+}
+
+/// The application opened on a repository set up under `root` whose catalog holds `workflow`
+/// alone, as `name`, its runners naming no adapter, standing on the first request with the
+/// catalog read, and the performer that works there.
+async fn on_the_first_request_of(
+    root: &Path,
+    name: &str,
+    workflow: &str,
+) -> (State, Arc<Performer>) {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    yunta_testkit::init_repo(&repo);
+    let workflows = repo.join(".yunta/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(repo.join(".yunta/config.yaml"), IN_PLACE).unwrap();
+    std::fs::write(workflows.join(format!("{name}.yaml")), workflow).unwrap();
+    opened_in(&repo, root).await
+}
+
+/// The application opened on `repo` with no run, its log under `root`, standing on the first
+/// request with the catalog read, and the performer that works there.
+async fn opened_in(repo: &Path, root: &Path) -> (State, Arc<Performer>) {
+    let performer = Arc::new(Performer::new(workspace(repo, root), Channel::Tty));
     let (opened, asked) = State::opened(now());
     let (state, _) = drive(opened, asked, &performer, &[]).await;
     (state, performer)
@@ -169,6 +193,43 @@ async fn what_the_rows_open_on_asks_for_the_run_yunta_run_asks_for_with_none_nam
         hermetic: false,
     };
     assert_eq!(request, &yunta_run);
+}
+
+/// A workflow that needs one thing typed in words, its one required string input saying
+/// nothing of whether it is the request.
+const SHAPES: &str = "name: shape\ninputs:\n  idea: { type: string, description: \"it becomes \
+                      the brief\" }\nnodes:\n  - { id: only, kind: bash, run: \"true\" }\n";
+
+/// A workflow whose one required string input does not say whether it is the request asks for
+/// it once, in the request's box: the input has no row of its own, nothing says the workflow
+/// takes no request, and what it declares of the input stands under the request's box, over
+/// the workflows; `enter` asks for the run `yunta run shape --input idea='shape the thing'`
+/// asks for.
+#[tokio::test]
+async fn a_workflows_one_required_string_is_asked_for_in_the_requests_box() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, performer) = on_the_first_request_of(root.path(), "shape", SHAPES).await;
+    let mut strokes = typed("shape the thing");
+    strokes.push(Stroke::Enter);
+    let (mut state, _) = drive(state, Vec::new(), &performer, &strokes).await;
+    let screen = drawn(&state);
+    assert!(!screen.contains("idea ("), "no row of its own: {screen}");
+    assert!(!screen.contains("takes no request"), "{screen}");
+    let asked = screen.find("What do you want to build?");
+    let described = screen.find("it becomes the brief");
+    let listed = asked.and_then(|asked| screen[asked..].find("workflow").map(|at| asked + at));
+    assert!(
+        asked < described && described < listed,
+        "the description under the request's box: {screen}"
+    );
+
+    let started = pressed(&mut state, &[Stroke::Enter]);
+    let [Request::Perform(_, Operation::Start { request })] = started.as_slice() else {
+        panic!("the run is asked for: {started:?}");
+    };
+    let yunta_run = HashMap::from([(InputName::from("idea"), "shape the thing".to_string())]);
+    assert_eq!(request.workflow, PathBuf::from("shape"));
+    assert_eq!(request.inputs, yunta_run);
 }
 
 /// `esc` on a new run opened from the first request goes back to it with the request as it
