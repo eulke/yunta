@@ -194,6 +194,26 @@ impl Workflow {
             .unwrap_or_default()
     }
 
+    /// The input that is what the person asks a run for, in their words: the one that says
+    /// `request: true`; where none says it, the only string input the workflow requires (it has
+    /// no `default`) that does not say `request: false`. None where no input is, or where two
+    /// or more could be and none says so. A workflow that needs one thing typed in words is
+    /// asked for it once, in the request's box, whatever its author marked; where it requires
+    /// two such strings, which one is the request is the author's to say. Not
+    /// [`InputSpec::says_request`], what one input says of itself: every reader of which input
+    /// is the request reads it here.
+    pub fn request(&self) -> Option<(&InputName, &InputSpec)> {
+        let said = self.inputs.iter().find(|(_, spec)| spec.says_request());
+        said.or_else(|| {
+            let mut open = self
+                .inputs
+                .iter()
+                .filter(|(_, spec)| spec.is_required() && spec.leaves_request_open());
+            let only = open.next()?;
+            open.next().is_none().then_some(only)
+        })
+    }
+
     /// Which rounds of `node`'s questions stop a run in `mode`: what the
     /// node says, else what its mode says, else every round.
     pub fn ask(&self, node: &Node, mode: &ModeName) -> Ask {

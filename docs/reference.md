@@ -158,8 +158,10 @@ inputs:                             # each input has a type, and only that type'
   idea:
     type: string
     required: true
-    request: true                   # what the person asked the run for, which a plan's page quotes;
-                                    # one string input at most says it
+    request: true                   # what the person asks the run for: a new run asks for it once
+                                    # and a plan's page quotes it; one input at most says it, and
+                                    # where none does, the one required string input that does not
+                                    # say `request: false` is the request
     description: "What to build; it becomes the brief"
     min_length: 10
   ticket:

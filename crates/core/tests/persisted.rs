@@ -258,3 +258,37 @@ fn a_manifest_quotes_the_input_its_workflow_declares_as_the_request() {
     manifest.workflow.inputs.remove("idea");
     assert_eq!(manifest.request(), None);
 }
+
+/// A workflow that marks no input reads its one required string input as
+/// the request, so its manifest quotes the value given there.
+#[test]
+fn a_manifest_quotes_the_one_required_string_its_workflow_leaves_unmarked() {
+    let mut manifest = manifest();
+    manifest.workflow = yunta_core::yaml::parse(
+        "name: ship\ninputs:\n  idea: { type: string }\n  branch: { type: string, default: main }\nnodes:\n  - { id: only, kind: bash, run: \"true\" }\n",
+    )
+    .expect("a workflow");
+    manifest.inputs = BTreeMap::from([
+        ("idea".into(), "greet people by name".to_string()),
+        ("branch".into(), "main".to_string()),
+    ]);
+    assert_eq!(manifest.request(), Some("greet people by name"));
+}
+
+/// `request: false` survives the freeze: a manifest written and read back
+/// still takes no request from the one input that says it is not one.
+#[test]
+fn request_false_survives_a_frozen_manifest_read_back() {
+    let mut manifest = manifest();
+    manifest.workflow = yunta_core::yaml::parse(
+        "name: ship\ninputs:\n  idea: { type: string, request: false }\nnodes:\n  - { id: only, kind: bash, run: \"true\" }\n",
+    )
+    .expect("a workflow");
+    manifest.inputs = BTreeMap::from([("idea".into(), "greet people by name".to_string())]);
+    assert_eq!(manifest.request(), None);
+    let bytes = PersistedDoc::of(manifest)
+        .write()
+        .expect("a manifest writes");
+    let read = yunta_core::Manifest::read_frozen(&bytes).expect("and reads back");
+    assert_eq!(read.doc.request(), None);
+}

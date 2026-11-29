@@ -298,13 +298,10 @@ impl Manifest {
     }
 
     /// What the person asked the run for, as they wrote it: the value of
-    /// the input the workflow declares as its request.
+    /// the input the workflow reads as its request
+    /// ([`Workflow::request`](crate::Workflow::request)).
     pub fn request(&self) -> Option<&str> {
-        let (name, _) = self
-            .workflow
-            .inputs
-            .iter()
-            .find(|(_, spec)| spec.is_request())?;
+        let (name, _) = self.workflow.request()?;
         self.inputs.get(name).map(String::as_str)
     }
 
