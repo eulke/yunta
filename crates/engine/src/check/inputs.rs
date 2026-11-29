@@ -43,7 +43,7 @@ pub(crate) fn check_input_specs(
     }
     let requests: Vec<yunta_core::InputName> = inputs
         .iter()
-        .filter(|(_, spec)| spec.is_request())
+        .filter(|(_, spec)| spec.says_request())
         .map(|(name, _)| name.clone())
         .collect();
     if requests.len() > 1 {

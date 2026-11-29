@@ -20,13 +20,14 @@
 //! kept by name (`opened_again`).
 //!
 //! What the rows hold is the [`RunRequest`] `yunta run` builds from the same choices: the
-//! request stands in the input the workflow reads it from, and a workflow that reads none says
-//! so under the box; an input left empty is not named; the mode and the adapter open on what
-//! `yunta run` takes when none is named, the workflow's first mode (`Workflow::first_mode`) and
-//! no adapter, which leaves each session to the adapter its runner names. Moving to another
-//! workflow keeps what was typed for each input by its name and opens the mode on that
-//! workflow's first. The workflows stand by how often each ran in this repository, most first,
-//! then in the catalog's order, and a new run opens on the first of them.
+//! request stands in the input the workflow reads it from (`Workflow::request`), and a
+//! workflow that reads none says so under the box; an input left empty is not named; the mode
+//! and the adapter open on what `yunta run` takes when none is named, the workflow's first mode
+//! (`Workflow::first_mode`) and no adapter, which leaves each session to the adapter its runner
+//! names. Moving to another workflow keeps what was typed for each input by its name and opens
+//! the mode on that workflow's first. The workflows stand by how often each ran in this
+//! repository, most first, then in the catalog's order, and a new run opens on the first of
+//! them.
 //!
 //! The adapters the row offers after none are those a run here can be pinned to, which the
 //! catalog's reading carries from the config the project resolved with
@@ -308,11 +309,12 @@ impl StartStage {
     /// workflow is chosen.
     fn run_request(&self) -> Option<RunRequest> {
         let (name, workflow) = self.chosen()?;
+        let request = workflow.request().map(|(input, _)| input);
         let inputs = workflow
             .inputs
-            .iter()
-            .filter_map(|(input, spec)| {
-                let line = match spec.is_request() {
+            .keys()
+            .filter_map(|input| {
+                let line = match Some(input) == request {
                     true => Some(&self.request),
                     false => self.inputs.get(input),
                 }?;

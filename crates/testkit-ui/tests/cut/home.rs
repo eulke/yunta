@@ -255,15 +255,11 @@ async fn pack_out_of_reach(workspace: &Workspace, target: &str) {
 /// name, its request's input and the other one.
 fn beside_the_request(catalog: &[(String, Workflow)]) -> Option<(String, InputName, InputName)> {
     catalog.iter().find_map(|(name, workflow)| {
-        let request = workflow
-            .inputs
-            .iter()
-            .find(|(_, spec)| spec.is_request())?
-            .0;
+        let (request, _) = workflow.request()?;
         let other = workflow
             .inputs
             .iter()
-            .find(|(_, spec)| !spec.is_request() && spec.is_required())?
+            .find(|(name, spec)| *name != request && spec.is_required())?
             .0;
         Some((name.to_string(), request.clone(), other.clone()))
     })

@@ -497,9 +497,8 @@
               "default": null
             },
             "request": {
-              "description": "What the person asks the run for, in their words: a page about\nthe run's work quotes it as what they asked. One input at most.",
-              "type": "boolean",
-              "default": false
+              "description": "Whether this input is what the person asks the run for, in\ntheir words: a new run asks for it once, in the request's box,\nand a page about the run's work quotes it as what they asked.\nOne input at most says `request: true`. Where none says it, the\nrequest is the one string input the workflow requires (it has\nno `default`) that does not say `request: false`, so a workflow\nthat needs one thing typed in words is asked for it once; where\nit requires two or more such inputs, it reads none as its\nrequest.",
+              "type": "boolean"
             },
             "required": {
               "$ref": "#/$defs/Requiredness"
