@@ -1,10 +1,11 @@
 //! See [`super`]. The sentences for what a pack command refuses: what the
-//! pack is, where it stands and in which store, and the policy that stops it.
+//! pack is, where it stands and in which store, what its source names that no
+//! pack is fetched from, and the policy that stops it.
 
 use std::path::Path;
 
 use crate::command;
-use yunta_core::refusal::{PackRefusal, PackVerb};
+use yunta_core::refusal::{PackRefusal, PackVerb, SourceDirectoryFault, SourcePart};
 use yunta_core::step::{Arg, NextStep};
 use yunta_core::{PackRef, PackScope};
 
@@ -23,27 +24,13 @@ pub(in crate::refusal) fn pack(refusal: &PackRefusal) -> String {
             pack,
             scope,
             found_in,
-        } => {
-            let remove = |scope| NextStep::PackRemove {
-                pack: pack.clone(),
-                scope,
-            };
-            let there = elsewhere(*found_in, remove);
-            format!("`{pack}` {}{there}", isnt_installed(*scope))
-        }
+        } => nothing_to_remove(pack, *scope, *found_in),
         PackRefusal::NotVendored {
             pack,
             root,
             found_in,
             ..
-        } => {
-            let audit = |scope| NextStep::PackAudit {
-                pack: pack.clone(),
-                scope,
-            };
-            let there = elsewhere(*found_in, audit);
-            format!("`{pack}` isn't installed under {}{there}", root.display())
-        }
+        } => not_vendored(pack, root, *found_in),
         PackRefusal::SchemaOutside {
             pack,
             range,
@@ -103,7 +90,52 @@ pub(in crate::refusal) fn pack(refusal: &PackRefusal) -> String {
             "{} already exists; choose another name or remove it first",
             dir.display()
         ),
+        PackRefusal::SourceDirectory {
+            named,
+            directory,
+            why,
+        } => source_directory(named, directory, why),
+        PackRefusal::LinkInPack { named, link } => format!(
+            "`{named}` holds `{link}`, a symbolic link: a pack ships regular files only, so \
+             nothing of it is read through a link that could lead out of it"
+        ),
+        PackRefusal::ReadsAsAnOption { named, part } => reads_as_an_option(named, part),
     }
+}
+
+/// Why the pack source `named` is refused for `part`, a repository or a ref that begins
+/// with `-`: git would read it as an option.
+fn reads_as_an_option(named: &str, part: &SourcePart) -> String {
+    let (names, which) = match part {
+        SourcePart::Repository(repository) => (repository, "repository"),
+        SourcePart::Ref(reference) => (reference, "ref"),
+    };
+    format!(
+        "`{named}` names `{names}` as the pack's {which}, which begins with `-`: git would \
+         read it as an option, not as a {which}"
+    )
+}
+
+/// Why the pack source `named` cannot be fetched from `directory` inside its
+/// repository: the source and the directory named, then what keeps the
+/// directory out of reach.
+fn source_directory(named: &str, directory: &str, why: &SourceDirectoryFault) -> String {
+    let why = match why {
+        SourceDirectoryFault::Absolute => "an absolute path: a pack's directory is named from \
+             its repository's root, as `packs/<name>`"
+            .to_string(),
+        SourceDirectoryFault::Climbs => "which climbs out of the repository with `..`: a pack \
+             is fetched only from a directory inside the repository its source names"
+            .to_string(),
+        SourceDirectoryFault::Linked { link } => format!(
+            "and `{link}` on the way to it is a symbolic link: a pack is fetched only from \
+             the repository's own directories, never through a link that could lead out of it"
+        ),
+        SourceDirectoryFault::Missing => {
+            "which the repository does not hold at the commit fetched".to_string()
+        }
+    };
+    format!("`{named}` names `{directory}` as the pack's directory, {why}")
 }
 
 /// What a pack command does, as its refusal says it.
@@ -157,6 +189,28 @@ fn not_installed(pack: &PackRef, scope: PackScope, found_in: Option<PackScope>) 
         isnt_installed(scope),
         command::line(&add)
     )
+}
+
+/// Why `remove` refuses `pack`, which the store `scope` names does not hold: the line that
+/// removes it from the other store when that one holds it.
+fn nothing_to_remove(pack: &PackRef, scope: PackScope, found_in: Option<PackScope>) -> String {
+    let remove = |scope| NextStep::PackRemove {
+        pack: pack.clone(),
+        scope,
+    };
+    let there = elsewhere(found_in, remove);
+    format!("`{pack}` {}{there}", isnt_installed(scope))
+}
+
+/// Why `audit` refuses `pack`, not vendored under `root`, the store's packs: the line that
+/// audits it in the other store when that one holds it.
+fn not_vendored(pack: &PackRef, root: &Path, found_in: Option<PackScope>) -> String {
+    let audit = |scope| NextStep::PackAudit {
+        pack: pack.clone(),
+        scope,
+    };
+    let there = elsewhere(found_in, audit);
+    format!("`{pack}` isn't installed under {}{there}", root.display())
 }
 
 /// Where a pack the store asked lacks is, when the other store holds it, and

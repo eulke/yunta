@@ -2,7 +2,7 @@ use yunta_core::events::ChildLink;
 use yunta_core::events::NodeState;
 use yunta_core::NodeId;
 use yunta_replay::frame::{Counter, NodeStanding, RunPhase, WaitingOn};
-use yunta_replay::frame::{NodeFrame, RunFrame};
+use yunta_replay::frame::{NodeFrame, RunFrame, RunTimes};
 use yunta_testkit_core::Captured;
 
 use crate::surface::Watched;
@@ -59,6 +59,11 @@ fn composing(bore: &'static str, nodes: Vec<yunta_replay::frame::NodeFrame>) -> 
     }
 }
 
+/// `region` showing `frame`, the run `run`, its times as [`RunTimes::sample`] has them.
+fn shown(region: &mut Region, frame: &RunFrame, run: &RunId, answerable: bool) {
+    region.show(frame, &RunTimes::sample(frame), run, answerable);
+}
+
 fn rows(term: &Watched) -> Vec<String> {
     term.shown().lines().map(str::to_string).collect()
 }
@@ -83,7 +88,8 @@ fn the_attention_row_opens_the_region_only_while_something_needs_you() {
     let scrollback = Captured::default();
     let mut region = region(&term, &scrollback);
 
-    region.show(
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("plan")]),
         &RUN,
         false,
@@ -97,12 +103,14 @@ fn the_attention_row_opens_the_region_only_while_something_needs_you() {
     );
     assert!(
         quiet
-            .last()
-            .is_some_and(|row| row.ends_with("nothing needs you")),
-        "and the footer says nothing needs you: {quiet:?}"
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|row| row == "nothing needs you: it is moving"),
+        "and the gist over the meter says nothing needs you: {quiet:?}"
     );
 
-    region.show(&parked_on_plan(), &RUN, true);
+    shown(&mut region, &parked_on_plan(), &RUN, true);
     let demanded = rows(&term);
     let first = demanded.first().map(String::as_str).unwrap_or_default();
     assert!(
@@ -112,7 +120,8 @@ fn the_attention_row_opens_the_region_only_while_something_needs_you() {
     );
     assert_eq!(demanded.len(), quiet.len() + 1, "{demanded:?}");
 
-    region.show(
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("plan")]),
         &RUN,
         false,
@@ -125,7 +134,8 @@ fn a_closed_region_leaves_nothing_of_itself_on_the_terminal() {
     let term = Watched::sized(16, 80);
     let scrollback = Captured::default();
     let mut region = region(&term, &scrollback);
-    region.show(
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("plan")]),
         &RUN,
         false,
@@ -158,7 +168,8 @@ fn a_row_is_cut_to_the_terminal_and_never_past_the_width_it_is_written_for() {
         let term = Watched::sized(16, columns);
         let scrollback = Captured::default();
         let mut region = region(&term, &scrollback);
-        region.show(
+        shown(
+            &mut region,
             &frame(
                 RunPhase::Waiting {
                     on: WaitingOn::Node {
@@ -174,9 +185,13 @@ fn a_row_is_cut_to_the_terminal_and_never_past_the_width_it_is_written_for() {
         );
         let room = crate::output::row_width(usize::from(columns)).cells();
         let drawn = rows(&term);
+        let held = [&region.attention, &region.gist]
+            .iter()
+            .filter(|row| row.is_some())
+            .count();
         assert_eq!(
             drawn.len(),
-            2 + region.body.len(),
+            held + region.body.len() + 1,
             "on a terminal {columns} wide the region took more rows than it drew, which is \
              a row that wrapped onto the one below: {drawn:?}"
         );
@@ -201,7 +216,12 @@ fn a_child_run_is_drawn_under_the_node_that_bore_it_and_never_as_a_number() {
     let scrollback = Captured::default();
     let mut region = region(&term, &scrollback);
 
-    region.show(&composing("compose", vec![running("compose")]), &RUN, false);
+    shown(
+        &mut region,
+        &composing("compose", vec![running("compose")]),
+        &RUN,
+        false,
+    );
     let drawn = rows(&term);
     let node = drawn
         .iter()
@@ -233,7 +253,12 @@ fn a_child_row_cut_to_a_narrow_terminal_still_says_where_the_child_stands() {
     let scrollback = Captured::default();
     let mut region = region(&term, &scrollback);
 
-    region.show(&composing("compose", vec![running("compose")]), &RUN, false);
+    shown(
+        &mut region,
+        &composing("compose", vec![running("compose")]),
+        &RUN,
+        false,
+    );
     let drawn = rows(&term);
     assert!(
         drawn.iter().any(|row| row.contains("still open")),
@@ -248,8 +273,10 @@ fn a_child_row_cut_to_a_narrow_terminal_still_says_where_the_child_stands() {
     }
 }
 
+/// Under the working nodes, however many there are, the gist and then the meter, a bar
+/// for each node the run has.
 #[test]
-fn the_footer_stays_the_last_row_as_nodes_come_and_go() {
+fn the_gist_and_the_meter_stay_the_last_rows_as_nodes_come_and_go() {
     let term = Watched::sized(16, 80);
     let scrollback = Captured::default();
     let mut region = region(&term, &scrollback);
@@ -259,15 +286,97 @@ fn the_footer_stays_the_last_row_as_nodes_come_and_go() {
         vec![running("plan"), running("build")],
         vec![running("build")],
     ] {
-        region.show(&frame(RunPhase::Running, nodes), &RUN, false);
+        let bars = "_".repeat(nodes.len());
+        shown(&mut region, &frame(RunPhase::Running, nodes), &RUN, false);
         let drawn = rows(&term);
-        assert!(
-            drawn
-                .last()
-                .is_some_and(|row| row.contains(" of ") && row.contains(" done")),
+        assert_eq!(
+            drawn[drawn.len().saturating_sub(2)..],
+            [
+                "nothing needs you: it is moving".to_string(),
+                format!("0 tokens {bars} ; 0s at work"),
+            ],
             "{drawn:?}"
         );
     }
+}
+
+/// A run whose word says it all has no gist to say: its region ends on the meter alone,
+/// under the work, and takes up the gist's row again once there is one.
+#[test]
+fn a_run_with_no_gist_ends_its_region_on_the_meter() {
+    let term = Watched::sized(16, 80);
+    let scrollback = Captured::default();
+    let mut region = region(&term, &scrollback);
+    let finished = NodeFrame::sample(
+        &NodeId::from_static("plan"),
+        NodeStanding::Reached(NodeState::Finished {
+            outcome: yunta_core::events::NodeOutcome::Summary("exit 0".to_string()),
+            tokens: yunta_core::events::TokenUsage::default(),
+        }),
+    );
+
+    shown(
+        &mut region,
+        &frame(RunPhase::Finished, vec![finished]),
+        &RUN,
+        false,
+    );
+    assert_eq!(rows(&term), ["0 tokens _ ; 0s at work"]);
+
+    shown(
+        &mut region,
+        &frame(RunPhase::Running, vec![running("plan")]),
+        &RUN,
+        false,
+    );
+    let drawn = rows(&term);
+    assert!(drawn[0].contains("plan running"), "{drawn:?}");
+    assert_eq!(
+        drawn[1..],
+        ["nothing needs you: it is moving", "0 tokens _ ; 0s at work"],
+        "the gist stands between the work and the meter: {drawn:?}"
+    );
+}
+
+/// The design's run with `plan` at work, as its screen stands in the target `work`: the
+/// region's last two rows say what that screen says under its ribbon and over its
+/// attention row, the run's gist and what it spent, a bar a node, at work and waiting on
+/// the person, each at the region's first column.
+#[tokio::test]
+async fn the_region_ends_on_the_runs_gist_and_what_it_spent() {
+    let cut = yunta_testkit_ui::cut::Cut::of_target("work").await;
+    let run = cut.runs()[0].clone();
+    let project = cut.workspace().project().expect("the cut's repository");
+    let followed = yunta_api::Followed {
+        field: None,
+        run: Some(run.clone()),
+    };
+    let mut following = project.follow(followed).await.expect("the cut's run");
+    let Ok(yunta_api::FollowNews::Whole { run: read, .. }) =
+        following.next(&yunta_api::Stop::new()).await
+    else {
+        panic!("the run read whole comes first");
+    };
+    let term = Watched::sized(36, 120);
+    let scrollback = Captured::default();
+    let mut region = Region::open(
+        Screen::immediate(term.clone()),
+        Glyphs::Unicode,
+        surco::paint::Paint::Plain,
+        Box::new(scrollback.clone()),
+    )
+    .expect("the region's row template parses");
+
+    region.show(read.frame(), &read.times(cut.now()), &run, false);
+    let drawn = rows(&term);
+    assert_eq!(
+        drawn[drawn.len().saturating_sub(2)..],
+        [
+            "nothing needs you: it is moving",
+            "967k tokens ▃▂█▁▁▁▁▁▁▁▁▁▁▁▁ · 2m34s at work · 5m00s waiting on you",
+        ],
+        "{drawn:#?}"
+    );
 }
 
 /// What a session of `node` in `run` said.
@@ -294,7 +403,8 @@ fn a_node_that_works_again_does_not_show_what_its_last_attempt_said() {
     let mut region = region(&term, &scrollback);
     region.hear(said(&RUN, "build", "Compiling the parser."));
 
-    region.show(
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("build")]),
         &RUN,
         false,
@@ -307,12 +417,14 @@ fn a_node_that_works_again_does_not_show_what_its_last_attempt_said() {
         rows(&term)
     );
 
-    region.show(
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("test")]),
         &RUN,
         false,
     );
-    region.show(
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("build")]),
         &RUN,
         false,
@@ -335,8 +447,14 @@ fn what_a_node_said_before_its_start_is_shown_once_it_works() {
     region.hear(said(&RUN, "build", "First I read the parser."));
 
     let to_go = NodeFrame::sample(&NodeId::from_static("build"), NodeStanding::ToGo);
-    region.show(&frame(RunPhase::Running, vec![to_go]), &RUN, false);
-    region.show(
+    shown(
+        &mut region,
+        &frame(RunPhase::Running, vec![to_go]),
+        &RUN,
+        false,
+    );
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("build")]),
         &RUN,
         false,
@@ -360,7 +478,8 @@ fn what_another_run_said_is_not_shown() {
     let mut region = region(&term, &scrollback);
     region.hear(said(&CHILD, "build", "Said in the child."));
 
-    region.show(
+    shown(
+        &mut region,
         &frame(RunPhase::Running, vec![running("build")]),
         &RUN,
         false,

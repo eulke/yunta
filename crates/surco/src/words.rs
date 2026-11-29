@@ -143,8 +143,9 @@ impl Standing {
 /// What a page says when nothing needs the person.
 pub const NOTHING_NEEDS_YOU: &str = "nothing needs you";
 
-/// What `yunta list --runs` is offered as, in every place that offers it.
-pub const RUNS_THAT_NEED_YOU_FIRST: &str = "this repository's runs, what needs you first";
+/// Going to the run that has waited longest on the person, as an act a key or a palette's row
+/// offers.
+pub const TO_WHAT_NEEDS_YOU: &str = "go to what needs you";
 
 /// The plural of `needs you`, for a count of runs that need a person.
 pub const NEED_YOU: &str = "need you";
@@ -152,12 +153,6 @@ pub const NEED_YOU: &str = "need you";
 /// A person's part of a run's time, and the wait of a gate a person was
 /// asked about: what the run spent waiting on the reader.
 pub const WAITING_ON_YOU: &str = "waiting on you";
-
-/// A question of a round that has its answer.
-pub const ANSWERED: &str = "answered";
-
-/// A question of a round that is still to come.
-pub const TO_ANSWER: &str = "to answer";
 
 /// The part of a run's time something was at work on it: sessions, and the
 /// engine's own steps inside a node.

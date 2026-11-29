@@ -35,7 +35,8 @@ futures.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
-# The states the target frames show, and the walk over every state the application reaches.
+# The states the target frames show, and the walk over every state the application reaches
+# with the interface's rules it holds.
 yunta-testkit-ui.workspace = true
 # A deep stack for the work a screen's state is built by, and the pseudo-terminal a test
 # runs its own binary on.
@@ -46,3 +47,5 @@ tempfile.workspace = true
 yunta-testkit-core.workspace = true
 # The runtime the application run again runs on, and the terminate it is asked to end by.
 tokio = { workspace = true, features = ["rt", "signal"] }
+# The run a start asks for, which the walk's test names among the acts it holds answered.
+yunta-api.workspace = true

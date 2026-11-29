@@ -4,63 +4,74 @@
 //!
 //! A surface makes one performer and hands it every request the state asks for
 //! ([`Performer::take`]): work to do starts under its ticket, work let go is stopped,
-//! and what only a surface can do, showing a page or leaving, comes back to it. The
-//! performer reads nothing of its process: everything comes from the workspace, so a
-//! test makes it as it makes a workspace.
+//! what to follow goes to its following, and what only a surface can do, showing a page,
+//! calling the person or leaving, comes back to it. The performer reads nothing of its
+//! process: everything comes from the workspace, so a test makes it as it makes a
+//! workspace. Nor does it know where it is drawn: the surface that makes it hands it the
+//! channel a person reaches it through, which every answer it records carries, so the
+//! interface names no terminal.
 //!
-//! Each family of work is carried out in a module of its own: `run`, a run's
-//! readings, its stats and its graph among them, and its acts; `evidence`, what a run
-//! leaves; `workflow`, a workflow's check, past runs and graph, the cases and a new
-//! workflow; `pack`, the packs'; `machine`, what doctor checks of this machine and
-//! this project, and what upkeep collects of what runs left. What one piece of work finds that a later one takes stays
-//! with the performer, in `held`, under the ticket that found it: a repository's project detected for its
-//! setup, which is bound to the repository and written by the setup's own work. The
-//! state hands back only the ticket, and lets it go when the person leaves the stage
-//! that holds it.
+//! It keeps one following, made on the first request to follow and followed anew on
+//! each after it, made anew where a request hands its news to other inputs, which never
+//! ends by itself: dropping the performer ends it, `following`'s.
+//!
+//! Each family of work is carried out in a module of its own: `run`, the pull request a
+//! run's gate waits on and the acts on a run; `evidence`, what a run leaves; `workflow`, a
+//! workflow's check, past runs and graph, the cases and a new workflow; `pack`, the packs';
+//! `machine`, what doctor checks of this machine and this project, and what upkeep collects
+//! of what runs left; `setup`, a repository's setup. What one piece of work finds that a
+//! later one takes stays with the performer, in `held`, under the ticket that found it: a
+//! repository's project detected for its setup, which is bound to the repository, with the
+//! pack the setup installs once its own work fetches it, both taken by the setup's write; and
+//! a pack fetched, which its install vendors. The state hands back only the ticket, and lets
+//! it go when the person leaves the stage that holds it.
 
 mod evidence;
+mod following;
 mod held;
 mod machine;
 mod pack;
 mod run;
+mod setup;
 mod workflow;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::mpsc::UnboundedSender;
-use yunta_api::{Error, Project, ProjectSetup, Remark, Remarks, Stop, Workspace};
+use yunta_api::{Error, Project, Remark, Remarks, Stop, Workspace};
+use yunta_core::events::Channel;
 
-use crate::{Input, News, Operation, Outcome, Request, Ticket};
-use held::{Found, Held};
+use crate::{Input, News, Operation, Outcome, RepositoryReading, Request, Ticket};
+use following::FollowingTask;
+use held::Held;
 
 /// Carries out an [`Operation`] through `yunta-api`, against the workspace it was made
 /// with, and hands back what it says on the way and what it comes to as inputs.
 pub struct Performer {
     workspace: Workspace,
+    /// The channel a person reaches it through, which every answer it records carries.
+    channel: Channel,
     /// What it holds for the work it was handed, by ticket.
     held: Mutex<Held>,
+    /// Its one following, once it was asked to follow.
+    following: FollowingTask,
 }
 
 impl Performer {
-    /// A performer working through `workspace`.
-    pub fn new(workspace: Workspace) -> Self {
+    /// A performer working through `workspace`, which records every answer under
+    /// `channel`, the one a person reaches the surface that makes it through.
+    pub fn new(workspace: Workspace, channel: Channel) -> Self {
         Performer {
             workspace,
+            channel,
             held: Mutex::default(),
+            following: FollowingTask::default(),
         }
     }
 
-    /// Carries out `operation` under `ticket`, under a stop of its own: what it says
-    /// and what lasting work finds go to `inputs` as they come, and what it came to
-    /// last.
-    pub async fn perform(
-        &self,
-        ticket: Ticket,
-        operation: Operation,
-        inputs: UnboundedSender<Input>,
-    ) {
-        let stop = self.under_way(ticket);
-        self.performed(ticket, operation, inputs, stop).await;
+    /// The workspace it works through, whose project names the store it follows.
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
     }
 
     /// The work under `ticket` held as under way, and the stop that stops it: held before
@@ -71,7 +82,9 @@ impl Performer {
         stop
     }
 
-    /// [`Performer::perform`], its work held as under way already under `stop`.
+    /// `operation` carried out under `ticket`, its work held as under way already under
+    /// `stop`: what it says and what lasting work finds go to `inputs` as they come, and
+    /// what it came to last.
     async fn performed(
         &self,
         ticket: Ticket,
@@ -101,8 +114,9 @@ impl Performer {
 
     /// Takes `request`: work to do is held as under way, then starts under its ticket in
     /// a task of its own, and hands what it comes to to `inputs`; work let go is stopped.
-    /// Work that breaks inside Yunta still answers its ticket, as failed. What only a
-    /// surface can do, showing a page or leaving, comes back.
+    /// Work that breaks inside Yunta still answers its ticket, as failed. What to follow
+    /// goes to its one following, which hands what it reads to `inputs`. What only a
+    /// surface can do, showing a page, calling the person or leaving, comes back.
     pub fn take(
         self: &Arc<Self>,
         request: Request,
@@ -131,7 +145,11 @@ impl Performer {
                 self.let_go(ticket);
                 None
             }
-            Request::ShowPage(_) | Request::Leave => Some(request),
+            Request::Follow(followed) => {
+                self.following.follow(&self.workspace, followed, inputs);
+                None
+            }
+            Request::ShowPage(_) | Request::CallThePerson | Request::Leave => Some(request),
         }
     }
 
@@ -152,9 +170,12 @@ impl Performer {
     ) -> Result<Outcome, Error> {
         let project = self.workspace.project()?;
         match operation {
-            Operation::ReadRepository => Ok(Outcome::Repository(project.repository(stop).await?)),
+            Operation::ReadRepository => repository_read(&project, stop).await,
             Operation::DetectProject => self.detected(&project, ticket, stop).await,
-            Operation::WriteSetup { held, setup } => self.written(held, setup).await,
+            fetch @ (Operation::FetchSetupPack | Operation::FetchSetupPackForTheProject) => {
+                self.setup_pack(&project, &fetch, ticket, stop).await
+            }
+            writing @ Operation::WriteSetup { .. } => self.written(writing, remarks, stop).await,
             Operation::ReadCatalog => {
                 let catalog = project.workspace.catalog().await;
                 Ok(Outcome::Catalog(Box::new(catalog)))
@@ -173,16 +194,7 @@ impl Performer {
             Operation::Collect { dry_run } => {
                 machine::collected(&project, dry_run, remarks, stop).await
             }
-            Operation::Field { reach } => run::field_read(&project, reach, stop).await,
-            Operation::Follow { run } => run::followed(&project, &run, found, stop).await,
-            Operation::ReadPage { run } => run::page_read(&project, &run, remarks).await,
-            Operation::ReadNodePage { run, node } => {
-                run::node_page_read(&project, &run, &node, remarks).await
-            }
-            Operation::ReadQuestions { run } => run::questions_read(&project, &run).await,
-            Operation::ReadDecision { run } => run::decision_read(&project, &run).await,
-            Operation::ReadStats { run } => run::stats_read(&project, &run).await,
-            Operation::ReadRunGraph { run } => run::graph_read(&project, run).await,
+            Operation::ReadPullRequest { run } => run::pull_request_read(&project, &run).await,
             Operation::ReadHistory { workflow } => {
                 workflow::history_read(&project, &workflow).await
             }
@@ -191,7 +203,7 @@ impl Performer {
                 run::decided(&project, run, option, words).await
             }
             Operation::Answer { run, node, answers } => {
-                run::answered(&project, run, &node, answers).await
+                run::answered(&project, run, &node, answers, self.channel).await
             }
             Operation::Resume { run } => run::resumed(&project, run).await,
             Operation::Cancel { run } => run::cancelled(&project, run, remarks, stop).await,
@@ -200,42 +212,21 @@ impl Performer {
         }
     }
 
-    /// `project`'s repository as setting it up detects it, the project kept under
-    /// `ticket` for the setup to write; stopped where the ticket was let go first.
-    async fn detected(
-        &self,
-        project: &Project,
-        ticket: Ticket,
-        stop: &Stop,
-    ) -> Result<Outcome, Error> {
-        let detected = project.workspace.detect_project(false, stop).await?;
-        let draft = Box::new(detected.draft.clone());
-        match self.held().keep(ticket, Found::Project(Box::new(detected))) {
-            true => Ok(Outcome::Detected {
-                draft,
-                held: ticket,
-            }),
-            false => Err(Error::Stopped),
-        }
-    }
-
-    /// `setup` written into the repository whose project is held under `held`; failed
-    /// where it was let go first.
-    async fn written(&self, held: Ticket, setup: ProjectSetup) -> Result<Outcome, Error> {
-        let detected = self.held().take_project(held);
-        let Some(detected) = detected else {
-            return Ok(Outcome::Failed(
-                yunta_render::screen::SETUP_LET_GO.to_string(),
-            ));
-        };
-        let initialized = detected.write(setup).await?;
-        Ok(Outcome::Initialized(Box::new(initialized)))
-    }
-
     /// What it holds, whatever a panicking holder left it as.
     fn held(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The repository `project` works in, as far as Yunta goes, with where the project keeps
+/// its runs, what it prices tokens at and the person's home.
+async fn repository_read(project: &Project, stop: &Stop) -> Result<Outcome, Error> {
+    Ok(Outcome::Repository(Box::new(RepositoryReading {
+        repository: project.repository(stop).await?,
+        storage: project.storage_path.clone(),
+        prices: project.config.pricing.clone(),
+        home: project.workspace.env.home.clone(),
+    })))
 }
 
 /// What the work that broke said as it broke: its panic's message, where it gave one.

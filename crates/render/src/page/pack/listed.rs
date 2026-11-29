@@ -13,6 +13,9 @@ use yunta_core::{PackLockEntry, PackRef, PackScope};
 
 use crate::page::Page;
 
+/// What the row of a user's pack the project shadows says after how its tree stands.
+const READS_ITS_OWN_COPY: &str = "this project reads its own copy";
+
 /// The packs the store `scope` names holds, as `pack list` says them.
 #[derive(Debug)]
 pub enum Listed {
@@ -28,8 +31,9 @@ pub enum Listed {
     },
 }
 
-/// One installed pack, as `pack list` reads it: what its lock records, and
-/// how its vendored tree stands against it.
+/// One installed pack, as `pack list` reads it: what its lock records, how
+/// its vendored tree stands against it, and whether the project it is listed
+/// in reads a copy of its own instead.
 #[derive(Debug)]
 pub struct VendoredPack {
     pub pack: PackRef,
@@ -37,6 +41,11 @@ pub struct VendoredPack {
     /// hashed to.
     pub locked: PackLockEntry,
     pub tree: VendoredTree,
+    /// Whether the project the listing is read in holds a copy of its own,
+    /// which shadows this one whole: only a user's pack, listed in a
+    /// repository, is. Not a caution: what its row finds stays what its tree
+    /// says.
+    pub shadowed: bool,
 }
 
 /// How a vendored pack's files stand against the content its lock records.
@@ -62,21 +71,26 @@ impl VendoredPack {
         }
     }
 
-    /// What its row says: the ref and commit its lock records, and how its
-    /// tree stands against them.
+    /// What its row says: the ref and commit its lock records, how its tree
+    /// stands against them, and, where it is shadowed, that the project reads
+    /// its own copy.
     fn said(&self) -> String {
         let installed = format!(
             "{} ({})",
             self.locked.r#ref,
             self.locked.commit.abbreviated()
         );
-        match &self.tree {
+        let tree = match &self.tree {
             VendoredTree::AsLocked => format!("{installed}, as its lock records it"),
             VendoredTree::Modified => {
                 format!("{installed}, modified: its files no longer match its lock")
             }
             VendoredTree::Missing => format!("{installed}, missing: its directory is not there"),
             VendoredTree::Unreadable(why) => format!("{installed}, cannot be read: {why}"),
+        };
+        match self.shadowed {
+            true => format!("{tree}; {READS_ITS_OWN_COPY}"),
+            false => tree,
         }
     }
 }
@@ -150,8 +164,9 @@ impl Listed {
 }
 
 /// Whose packs a listing's headline names: this project's are `packs`, the
-/// user's, which every project reads, `the user's packs`.
-fn whose_packs(scope: PackScope) -> &'static str {
+/// user's, which every project reads, `the user's packs`. The trail names them
+/// alike.
+pub(crate) fn whose_packs(scope: PackScope) -> &'static str {
     match scope {
         PackScope::Project => "packs",
         PackScope::User => "the user's packs",

@@ -16,13 +16,15 @@
 //! reads the log past what it holds and hands each event over itself
 //! ([`Surface::deliver`]), with the process driving it read from the run's
 //! registry ([`EngineReading`]). The log stays the truth: what the surface holds is the
-//! cache of one invocation, and every hole in it is closed by reading the log.
+//! run folded as its follower keeps it ([`FollowedRun`](yunta_api::FollowedRun)), the
+//! cache of one invocation, and every hole in what reached it is closed by reading the
+//! log past what it folded.
 //! What a session says is on no log: the driving process gets it from the
 //! observer, a follower off the run's socket, and only the region draws it.
 
+mod beats;
 mod closing;
 mod draw;
-mod feed;
 mod fold;
 mod lines;
 mod painter;
@@ -45,18 +47,17 @@ use yunta_core::events::StoredEvent;
 use yunta_core::port::RunObserver;
 use yunta_core::Pid;
 use yunta_core::{Clock, Manifest, RunId};
-use yunta_replay::history::PriorEstimation;
 use yunta_replay::registry::Engine;
 
 use surco::glyphs::Glyphs;
 
-use feed::{Beat, Feed};
+use beats::{Beat, Beats};
 use lines::Lines;
 use painter::{Draw, Painter};
 use region::Region;
 
+pub(crate) use beats::Diagnostics;
 pub(crate) use closing::{Closing, ClosingEnv};
-pub(crate) use feed::Diagnostics;
 pub(crate) use screen::Screen;
 pub(crate) use terminal::TerminalEnv;
 pub(crate) use turns::Curtain;
@@ -166,9 +167,6 @@ pub(crate) struct SurfaceEnv<'a> {
     /// The manifest this run froze — the workflow whose nodes it draws,
     /// and what rebuilds the menu a parked run stopped on.
     pub(crate) manifest: &'a Manifest,
-    /// What this workflow's past runs cost, for the closing block's own
-    /// comparison. `None` below the history floor.
-    pub(crate) prior: Option<&'a PriorEstimation>,
     /// Where a hole in the delivered stream is closed.
     pub(crate) log: &'a EventLog,
     pub(crate) clock: Arc<dyn Clock>,
@@ -184,7 +182,7 @@ pub(crate) struct SurfaceEnv<'a> {
 /// The live surface of one invocation: the observer the engine feeds and
 /// the task that draws from it.
 pub(crate) struct Surface {
-    feed: Option<Arc<Feed>>,
+    beats: Option<Arc<Beats>>,
     /// Kept so the invocation owns the task it spawned and waits for it
     /// to take the region down before anything else prints.
     painter: Option<JoinHandle<()>>,
@@ -201,7 +199,7 @@ impl Surface {
         let draw = match env.delivery {
             Delivery::Quiet => {
                 return Self {
-                    feed: None,
+                    beats: None,
                     painter: None,
                     curtain: Curtain::none(),
                 }
@@ -219,12 +217,12 @@ impl Surface {
                 }
             }
         };
-        let (feed, beats) = Feed::open();
+        let (beats, received) = Beats::open();
         let (curtain, standby) = Curtain::open();
         let painter = Painter::seeded(&env, draw, seed);
         Self {
-            feed: Some(feed),
-            painter: Some(tokio::spawn(painter::paint(painter, beats, standby))),
+            beats: Some(beats),
+            painter: Some(tokio::spawn(painter::paint(painter, received, standby))),
             curtain,
         }
     }
@@ -235,8 +233,8 @@ impl Surface {
     /// whether the painter took it; nothing draws under `--quiet`, and that
     /// is taking it too.
     pub(crate) async fn deliver(&self, event: StoredEvent) -> bool {
-        match &self.feed {
-            Some(feed) => feed.deliver(event).await,
+        match &self.beats {
+            Some(beats) => beats.deliver(event).await,
             None => true,
         }
     }
@@ -248,7 +246,7 @@ impl Surface {
     /// stream observes. A run drawing nothing hands back a door onto
     /// stderr, so the caller has one path either way.
     pub(crate) fn diagnostics(&self) -> Diagnostics {
-        self.feed
+        self.beats
             .as_ref()
             .map_or_else(Diagnostics::none, Diagnostics::through)
     }
@@ -264,26 +262,26 @@ impl Surface {
 
     /// The observer to hand the engine, or `None` when nothing is drawing.
     pub(crate) fn observer(&self) -> Option<Arc<dyn RunObserver>> {
-        self.feed
+        self.beats
             .as_ref()
-            .map(|feed| Arc::clone(feed) as Arc<dyn RunObserver>)
+            .map(|beats| Arc::clone(beats) as Arc<dyn RunObserver>)
     }
 
     /// Whether this surface says what happens in the run as it happens. Nothing does under
     /// `--quiet`, so whoever else speaks has to say it itself.
     pub(crate) fn chronicles(&self) -> bool {
-        self.feed.is_some()
+        self.beats.is_some()
     }
 
     /// Takes the surface down: everything already queued is drawn, then
     /// the region is cleared, so the closing block lands on a terminal
     /// with nothing pinned to it.
     pub(crate) async fn close(self) {
-        if let Some(feed) = &self.feed {
+        if let Some(beats) = &self.beats {
             // Whether the painter took it is nothing to act on here: one
             // that has already stopped takes nothing, and that is the
             // state this instruction is asking for.
-            feed.tell(Beat::Close).await;
+            beats.tell(Beat::Close).await;
         }
         if let Some(painter) = self.painter {
             if let Err(e) = painter.await {
@@ -362,6 +360,33 @@ impl Watched {
         }
         let mut written = self.written.clone();
         drop(written.write_all(text.as_bytes()));
+    }
+}
+
+/// The manifest a run frozen from `workflow` carries, for a test that
+/// draws one: what the surface reads of it is the workflow.
+#[cfg(test)]
+pub(crate) fn frozen(workflow: &str) -> Manifest {
+    Manifest {
+        schema_version: 1,
+        yunta_version: "0.0.0".to_string(),
+        workflow: yunta_core::yaml::parse(workflow).expect("the test's workflow parses"),
+        config: yunta_core::ConfigLayer::default(),
+        inputs: std::collections::BTreeMap::new(),
+        prompts: std::collections::BTreeMap::new(),
+        base_branch: "main".to_string(),
+        base_commit: yunta_core::CommitSha::from_static("0123456789abcdef0123456789abcdef01234567"),
+        isolation: yunta_core::Isolation::None,
+        max_parallel_nodes: 1,
+        workflow_hash: yunta_core::ContentHash::sha256(b"workflow"),
+        config_hash: yunta_core::ContentHash::sha256(b"config"),
+        paths: None,
+        pack: None,
+        project: None,
+        adapter: None,
+        frozen: None,
+        provenance_gaps: Vec::new(),
+        loaded_links: Vec::new(),
     }
 }
 

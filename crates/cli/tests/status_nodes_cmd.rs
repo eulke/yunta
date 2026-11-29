@@ -416,8 +416,9 @@ fn status_lists_the_nodes_the_frame_declares_in_its_order() {
     assert_eq!(printed, carried, "{document:#}");
 }
 
-/// The chronicle says a node asked in the same words the page says it
-/// is waiting on: one modifier, built once, wherever a reader meets it.
+/// The chronicle says a node asked in the same words the page's row for
+/// the node says it is waiting on: one modifier, built once, wherever a
+/// reader meets it.
 #[test]
 fn the_chronicle_and_status_say_a_node_that_asked_with_the_same_bytes() {
     let (project, run_id, moments) = asking_run();
@@ -428,7 +429,7 @@ fn the_chronicle_and_status_say_a_node_that_asked_with_the_same_bytes() {
         "the chronicle says what the node asked as it happens: {moments}"
     );
     assert!(
-        status(&project, &run_id, &[]).contains(said),
+        status(&project, &run_id, &["--full"]).contains(said),
         "and the page says it the same way afterwards: {moments}"
     );
 }
@@ -456,7 +457,7 @@ fn status_says_why_a_node_is_not_in_this_run() {
         said.contains("left out     lint: the project declares no command `lint`"),
         "{said}"
     );
-    assert!(said.contains("1 of 1 node done · 1 left out"), "{said}");
+    assert!(said.contains("1 of 1 node done, 1 left out"), "{said}");
 }
 
 /// A decision that shows a plan says how the plan got accepted, with the rules it broke:

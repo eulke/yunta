@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use nix::pty::{openpty, Winsize};
@@ -31,6 +31,34 @@ use screen::{unpainted, Screen};
 /// What a run writes to clear a row, which this harness reads a drawing by.
 const CLEAR_ROW: &str = "\u{1b}[2K";
 
+/// What a run has drawn so far, as its terminal sent it, shared by the thread that collects
+/// it and the test that reads it.
+///
+/// A reading takes a copy and lets go: a test waits on the screen by reading it again and
+/// again, and a reading that kept this to itself while it worked through what it read
+/// would keep the collecting thread from adding to it. The terminal's buffer then fills,
+/// and the run stalls partway through a drawing behind the very test that waits for it.
+#[derive(Clone, Default)]
+struct Drawn(Arc<Mutex<String>>);
+
+impl Drawn {
+    /// A copy of everything drawn so far.
+    fn so_far(&self) -> String {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Adds `text`, as the terminal sent it.
+    fn add(&self, text: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_str(text);
+    }
+}
+
 /// A run under a terminal of a stated size.
 ///
 /// The size is stated rather than inherited so a list, a region row and
@@ -39,7 +67,7 @@ const CLEAR_ROW: &str = "\u{1b}[2K";
 pub struct Terminal {
     child: Child,
     keyboard: std::fs::File,
-    drawn: Arc<Mutex<String>>,
+    drawn: Drawn,
     reader: Option<std::thread::JoinHandle<()>>,
     /// How the run ended, once it has.
     ended: Option<ExitStatus>,
@@ -117,7 +145,7 @@ impl Terminal {
                 .try_clone()
                 .expect("a second handle on the pty's master end"),
         );
-        let drawn = Arc::new(Mutex::new(String::new()));
+        let drawn = Drawn::default();
         Self {
             child,
             keyboard,
@@ -134,12 +162,7 @@ impl Terminal {
     /// they are how a drawing is read here, and paint is not, because a
     /// color changes how a word looks and never which word it is.
     pub fn drawn(&self) -> String {
-        unpainted(
-            &self
-                .drawn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        unpainted(&self.drawn.so_far())
     }
 
     /// What the run drew on the other screen, one entry each time it held it: from its
@@ -164,11 +187,7 @@ impl Terminal {
     /// way is out of sight, as a terminal that takes one whole keeps it, so what a
     /// test reads after waiting for one row of a drawing holds all of its rows.
     pub fn screen(&self) -> Screen {
-        let drawn = self
-            .drawn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Screen::of(&drawn, (self.columns, self.rows))
+        Screen::of(&self.drawn.so_far(), (self.columns, self.rows))
     }
 
     /// Waits until `needle` stands on the screen, failing with `what` and the
@@ -368,7 +387,7 @@ impl Terminal {
     /// process the run started in its session holds open.
     pub fn ended(&mut self) -> String {
         let Self { child, drawn, .. } = self;
-        let so_far = || drawn.lock().map(|d| d.clone()).unwrap_or_default();
+        let so_far = || drawn.so_far();
         let ended = wait_for(
             || child.try_wait().ok().flatten(),
             || format!("the run never ended\ndrawn so far:\n{}", so_far()),
@@ -431,18 +450,33 @@ impl Drop for Terminal {
 /// A thread of its own because the read is blocking: a test that only
 /// read when it wanted to assert would let the pty's buffer fill and
 /// stall the run it is watching.
-fn collect(mut screen: std::fs::File, into: Arc<Mutex<String>>) -> std::thread::JoinHandle<()> {
+fn collect(mut screen: std::fs::File, into: Drawn) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buffer = [0u8; 1024];
+        let mut pending = Vec::new();
         while let Ok(read) = screen.read(&mut buffer) {
             if read == 0 {
                 break;
             }
-            if let Ok(mut drawn) = into.lock() {
-                drawn.push_str(&String::from_utf8_lossy(&buffer[..read]));
-            }
+            pending.extend_from_slice(&buffer[..read]);
+            into.add(&whole_characters(&mut pending));
         }
+        // What the terminal closed on partway through a character is kept as it came.
+        into.add(&String::from_utf8_lossy(&pending));
     })
+}
+
+/// The characters among `pending` that are whole, taken out of it as text: bytes that end
+/// partway through a character stay for the read that brings the rest, so a character the
+/// terminal sends across two reads is read as the character it is, never as two marks of
+/// one that cannot be read. Bytes that are no character at all are read as that mark.
+fn whole_characters(pending: &mut Vec<u8>) -> String {
+    let whole = match std::str::from_utf8(pending) {
+        Err(cut) if cut.error_len().is_none() => cut.valid_up_to(),
+        _ => pending.len(),
+    };
+    let taken: Vec<u8> = pending.drain(..whole).collect();
+    String::from_utf8_lossy(&taken).into_owned()
 }
 
 /// Where a run under [`Terminal`] keeps its runs, so a test can read

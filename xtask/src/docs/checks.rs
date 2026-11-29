@@ -21,7 +21,7 @@ const BUDGETS: [(&str, usize); 6] = [
     (INDEX, 2048),
     (".agents/architecture.md", 6144),
     (".agents/choices.md", 6144),
-    (".agents/open.md", 8192),
+    (".agents/open.md", 10240),
     (".agents/traps.md", 4096),
 ];
 

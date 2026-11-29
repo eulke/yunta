@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use yunta_core::{Env, PackManifest, PackScope, PackStore, PackStores, Publisher};
+use yunta_core::{Env, PackManifest, PackRef, PackScope, PackStore, PackStores, Publisher};
 
 use super::{CatalogError, DeclaredPath, WorkflowOrigin, PACK_MANIFEST};
 
@@ -242,6 +242,13 @@ fn pack_dirs(publisher_dir: &Path) -> Vec<PathBuf> {
     dirs.retain(|dir| holds_pack(dir));
     dirs.sort();
     dirs
+}
+
+/// Whether `store` holds `pack`: its directory there holds a `pack.yaml`, read or not, as
+/// every reader of a store finds a pack. Where `store` is a project's, what shadows the
+/// user's copy of `pack` whole.
+pub fn store_holds(store: &PackStore, pack: &PackRef) -> bool {
+    holds_pack(&store.pack_dir(pack))
 }
 
 /// Whether `dir` holds a `pack.yaml`, read or not.

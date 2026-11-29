@@ -48,7 +48,7 @@ error: no run is called `7E5PH5`; did you mean `7E5PH4`?
     fix        declare a runner in .yunta/config.yaml:
                  runners:
                    implementer:
-                     - { adapter: claude-code, model: <model> }
+                     - { adapter: claude-code }
 
   outside the declared globs:
     src/main.rs
@@ -110,8 +110,8 @@ error: no run is called `7E5PH5`; did you mean `7E5PH4`?
   . never ran `- conform
   . never ran lint <> fix-lint  sends a failure back at most once
 
-  ? EKPBGE  fragua (standard)  implement asks at its ter...                  32m
-  # 60Y934  fragua (quick)     stopped while it ran          yunta resume 60Y934
+  ? EKPBGE fragua (standard)  implement asks at its term...                  32m
+  # 60Y934 fragua (quick)     stopped while it ran           yunta resume 60Y934
 
   crates/cli/src/pack.rs  +142 -38  ###################
   docs/notes.md            +38      ####
@@ -143,6 +143,10 @@ error: no run is called `7E5PH5`; did you mean `7E5PH4`?
 
   tokens       20.2k spent
 
+  tokens per run                         2.00M
+  spent                                  1.94M
+  it wants more to review what it built
+
 next
   yunta status 7E5PH4   where it stands
 
@@ -154,9 +158,15 @@ up/down move ; enter open ; n new run ; x close ; q quit
 
 ? needs you: yunta resolve-gate 7E5PH4 approve (the plan waits for approval)
 
-? Q78GRR needs you: the suite passed at baseline and now exits 101 ; a go there
+? needs you: the plan waits for approval  ; a go there
+
+? Q78GRR needs you: the suite passed at baseline and now exits 101  ; a go there
 
 ? needs you: node `implement` asks at its terminal
+
+? Q78GRR needs you: node `grill` asks 3 questions: nothing is recorded until...
+
++ Recorded: approve. On to `pr`.
 
 | ? gate `ship` needs a decision                                  approve KQERFD
 | the change is reviewed and its findings settled
@@ -166,9 +176,9 @@ up/down move ; enter open ; n new run ; x close ; q quit
 |
 | then  pr, then the run finishes
 |
-| up/down move ; enter chooses ; esc leaves the run waiting
+| up/down choose ; enter answer ; esc leave it waiting
 
- plan ; A32BZY ; reviewed-plan (default) ; 2 tasks      needs you  approve-plan
+ plan ; A32BZY ; reviewed-plan ; 2 tasks                needs you  approve-plan
  Make it
  you asked  a file the run is about
 
@@ -185,15 +195,80 @@ up/down move ; enter open ; n new run ; x close ; q quit
 
  ? Plan registered. Approve?
  1 approve   2 adjust   3 abort
- j k task ; p the card ; esc leaves the run waiting
+ tab next place ; p proof ; esc leave it waiting
 
-project name (enter keeps `yunta`)
-> yunta-tui
+What do you want to build?
+.------------------------------------------------------------------------------.
+| add support for installing a pack globally                                   |
+'------------------------------------------------------------------------------'
+this becomes the brief; fragua asks before it decides for you
 
-filter n
-  one-node  one command whose exit code is the check
-* lint-fix  a check, and an agent that fixes what it finds
-up/down move ; type to filter ; enter chooses ; esc takes the first
+   quick * standard   full
+
+What do you want to build?
+.------------------------------------------------------------------------------.
+| add support                                                                  |
+'------------------------------------------------------------------------------'
+this becomes the brief; fragua asks only what it cannot decide for you
+
+workflow
+* yunta/fragua   the full cycle: questions, plan, tests, work, review, PR
+  lint-fix       lint and format, with one fix round
+  run-tasks      a tasks document you wrote by hand
+
+mode
+ * quick   standard   full
+
+adapter
+ * as the runners in config.yaml say   claude-code   codex
+
+what runs
+  . .. o .
+  grill plan ship
+  it stops for you at ship
+
+This repository has never used yunta. Nothing is written until you say so.
+
+what this repository is
+  + name        yunta
+  + language    rust
+  + suite       cargo test
+
+who does the work
+  + planner     claude-code
+* + executor  * claude-code   codex
+                . model -----------.
+                |                  |
+                '------------------'
+                enter with none leaves it to the adapter
+  + mechanical  claude-code
+
+ write .yunta/config.yaml
+
+yunta pack add https://github.com/eulke/yunta//packs/fragua@v0.0.5
+yunta init
+
+ * n
+
+  one-node   one command whose exit code is the check
+* lint-fix   a check, and an agent that fixes what it finds
+up/down choose ; enter answer ; esc take the first
+
+You never have to remember more than this.
+
+/          anything: only what can be done here, with its command
+n          start a new run, wherever no prompt stands
+j k        move; the footer always says what they move
+pgup pgdn  scroll the pane a page at a time
+enter      open, answer, confirm
+esc        one step back; what it leaves stays waiting
+a          go to what needs you
+f          follow what the run is doing
+s g        what it cost, its graph
+c          stop it and everything under it
+o          the whole page, in a browser
+q          go to the field; it keeps going
+ctrl-c     leave: every run keeps going without this window
 
   * lint-fix: a check, and an agent that fixes what it finds
     run          yunta run lint-fix
@@ -203,3 +278,36 @@ up/down move ; type to filter ; enter chooses ; esc takes the first
 
   + acme/lint    v1.2.0 (3f9c2e1), as its lock records it
 * ^ acme/review  v0.4.0 (91ab7d0), modified: its files no longer match its lock
+
+  + major    Global pack paths ignore the configured YUNTA_HOME
+             fixed: Global pack paths now use the shared user_state_root reso...
+* ^ major    Global pack commands ignore the configured YUNTA_HOME state root
+  . minor    Pack audit cannot inspect globally installed packs
+  + blocking Pack target API shapes are defined outside the declared file
+             fixed: PackTarget and its path functions are now defined in crat...
+
+... 4 above
+search  global pack
+read    crates/cli/src/pack.rs
+read    crates/cli/src/commands/pack.rs
+read    crates/testkit/src/bin.rs
+edit    crates/cli/src/pack.rs
+edit    crates/cli/src/cli/pack.rs
+edit    crates/cli/src/commands/pack.rs
+edit    crates/cli/src/cli/dispatch.rs
+... 4 under
+
+967k tokens :.#____________ ; 2m34s at work ; 5m00s waiting on you
+
+  progress     12 of 15 nodes done, 1 reroute
+  tokens       26.1M in / 1.06M out (25M cached)
+  time         1h12m at work, 38m51s waiting on you
+  slowest      implement 41m05s, spec 13m53s, plan 6m25s
+  branch       yunta/run/...Q78GRR off main
+
+what you can do
+c      stop it and everything under it
+s      what it cost
+
+                                      yunta
+

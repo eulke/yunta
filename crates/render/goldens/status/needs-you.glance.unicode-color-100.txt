@@ -7,7 +7,7 @@
   ␛[2m  │ ␛[0m --> src/lib.rs:3:5
     ␛[2mwhole output: ␛[0m␛[1myunta status 7E5PH4 --node lint␛[0m
 
-  ␛[2mprogress    ␛[0m 2 of 5 nodes done · 1 reroute
+  ␛[2mprogress    ␛[0m 2 of 5 nodes done, 1 reroute
   ␛[2mnodes       ␛[0m ␛[32m✓ ␛[0m2 finished: plan, build
   ␛[2m            ␛[0m ␛[31m✗ ␛[0m1 failed: lint
   ␛[2m            ␛[0m ␛[2m◌ ␛[0m2 never ran: fix-lint, ship
@@ -25,5 +25,5 @@
   ␛[1;35m▎␛[0m   ␛[2mnothing runs; this decision stays open␛[0m
   ␛[1;35m▎␛[0m   ␛[1myunta resolve-gate 7E5PH4 abort␛[0m
   ␛[1;35m▎␛[0m ␛[2mor␛[0m
-  ␛[1;35m▎␛[0m   ␛[1myunta close 7E5PH4␛[0m   ␛[2mcloses it for good␛[0m
+  ␛[1;35m▎␛[0m   ␛[1myunta close 7E5PH4␛[0m   ␛[2mclose it for good␛[0m
   ␛[1;35m▎␛[0m   ␛[1myunta open 7E5PH4 ␛[0m   ␛[2mthe whole page, in a browser␛[0m

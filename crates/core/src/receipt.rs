@@ -21,10 +21,25 @@ pub struct CriterionEntry {
     pub exit_code: i32,
 }
 
+/// Every command the checks after the work ran, and how the tasks' own criteria and their
+/// guards came out apart: what the work had to make pass, and what had to keep passing.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CriteriaSummary {
     pub total: usize,
     pub green: usize,
+    /// The tasks whose work a check after it judged.
+    pub tasks: usize,
+    /// The tasks' own criteria among `total`: what failed before the work and passes once
+    /// it is done.
+    pub proving: usize,
+    /// How many of `proving` are green.
+    pub proved: usize,
+    /// How many of `proving` the task's check before the work found red, as each had to be.
+    pub red_before: usize,
+    /// The guards among `total`: what passed before the work and had to keep passing.
+    pub guards: usize,
+    /// How many of `guards` are green.
+    pub guards_green: usize,
     pub entries: Vec<CriterionEntry>,
 }
 
@@ -53,6 +68,23 @@ pub struct BaselineSummary {
 pub struct ScopeSummary {
     pub files_touched: usize,
     pub violations: Vec<PathBuf>,
+    /// How many of the files touched lie under a path a person granted a task.
+    pub granted: usize,
+}
+
+/// The findings the run's nodes posted that still stand, and how many of them a node
+/// answered.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FindingsSummary {
+    pub posted: usize,
+    pub answered: usize,
+}
+
+/// The pull request the run opened: its number on the forge, and where it is.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OpenedPullRequest {
+    pub number: u64,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -60,7 +92,10 @@ pub struct RunnerUsage {
     pub node_id: NodeId,
     pub runner: RunnerName,
     pub adapter: AdapterId,
-    pub model: ModelName,
+    /// The model the node ran on: the one its runner named, else the first
+    /// its sessions reported; absent while neither is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -127,6 +162,10 @@ pub struct Receipt {
     /// The findings that still block the run, counted once each: a run
     /// that finished holding any is reported, not finished.
     pub blocking_findings: usize,
+    pub findings: FindingsSummary,
+    /// The pull request the run opened, once one of its nodes opened it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<OpenedPullRequest>,
 }
 
 /// A node that stands failed, and why, as the log recorded it.
@@ -158,7 +197,11 @@ impl Receipt {
     /// version is for whoever consumes `receipt.json` outside yunta,
     /// who has no log to derive it from and needs to know what shape
     /// they were handed.
-    pub const SCHEMA_VERSION: u32 = 2;
+    ///
+    /// It counts the shapes the document has had: it moves by one each
+    /// time a field is added, removed or left out where it once always
+    /// stood, as a runner's model is left out where nobody knows it.
+    pub const SCHEMA_VERSION: u32 = 3;
 
     /// The fan-out siblings among the runners, by the base id they share
     /// (`<base>@<runner>`): each group of two or more, its members in the

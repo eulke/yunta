@@ -8,7 +8,7 @@
     │  --> src/lib.rs:3:5
     whole output: yunta status 7E5PH4 --node lint
 
-  progress     2 of 5 nodes done · 1 reroute
+  progress     2 of 5 nodes done, 1 reroute
   nodes        ✓ 2 finished: plan, build
                ✗ 1 failed: lint
                ◌ 2 never ran: fix-lint, ship
@@ -28,5 +28,5 @@
   ▎   nothing runs; this decision stays open
   ▎   yunta resolve-gate 7E5PH4 abort
   ▎ or
-  ▎   yunta close 7E5PH4   closes it for good
+  ▎   yunta close 7E5PH4   close it for good
   ▎   yunta open 7E5PH4    the whole page, in a browser

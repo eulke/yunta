@@ -120,9 +120,10 @@ pub async fn remove(
     Ok(Outcome::Success)
 }
 
-/// `yunta pack list`, of the store `scope` names.
-pub fn list(shell: &Shell, scope: PackScope, look: &Look) -> Result<Outcome, CliError> {
-    let listed = shell.workspace().packs(scope)?.list()?;
+/// `yunta pack list`, of the store `scope` names: the user's, run in a repository, with
+/// those the project reads a copy of its own of marked.
+pub async fn list(shell: &Shell, scope: PackScope, look: &Look) -> Result<Outcome, CliError> {
+    let listed = shell.workspace().packs(scope)?.list(&shell.stop()).await?;
     show(look, &listed);
     Ok(Outcome::Success)
 }

@@ -5,9 +5,9 @@
 use indexmap::IndexMap;
 use yunta_core::events::artifacts::ArtifactLedger;
 use yunta_core::events::{
-    ArtifactId, AuthorGate, Claim, EngineFact, Escalation, EventPayload, Failure, GateEvent,
-    GateOption, GateResolvedPayload, HumanChoice, Leads, Menu, NodeEvent, NodeOutcome, PauseReason,
-    Shown, TokenUsage, WhyWithheld, Withheld,
+    ArtifactId, AuthorGate, Claim, EngineFact, Escalation, EventPayload, Failure, GateOption,
+    HumanChoice, Leads, Menu, NodeEvent, NodeOutcome, PauseReason, Shown, TokenUsage, WhyWithheld,
+    Withheld,
 };
 use yunta_core::reserved::ReservedOption;
 use yunta_core::shown::{Flaw, ShownDocument};
@@ -169,6 +169,21 @@ impl<'a> InternalGate<'a> {
         let claim = claim(self.node, self.message, &documents);
         let escalation = self.escalation(workflow, claim, shows);
         Ok(Ok(self.withholding(escalation, NonEmpty::new(flaws))))
+    }
+
+    /// The escalation the gate puts as the run's log alone builds it, reading no document:
+    /// what it shows as the run holds it, its question its author's words or, where none
+    /// stands, that it needs a decision, and none of its options withheld. What it offers to
+    /// do about the run reads what it shows alone. Not [`InternalGate::asked`], the one way to
+    /// the escalation a person gets.
+    pub(crate) fn unread(
+        &self,
+        workflow: &Workflow,
+        state: &RunState,
+    ) -> Result<Escalation, GateEscalationError> {
+        let shows = self.shown(state)?;
+        let claim = claim(self.node, self.message, &[]);
+        Ok(self.escalation(workflow, claim, shows))
     }
 
     /// `escalation` without the options that go on past the gate, when
@@ -338,8 +353,14 @@ async fn choice_at(
 /// Why a gate's question could not be put together, said in words here.
 fn unbuilt(node: &Node, source: GateEscalationError) -> RunError {
     RunError::Broken {
-        diagnostic: format!("node `{}`'s gate: {source}", node.id),
+        diagnostic: unbuilt_said(node, &source),
     }
+}
+
+/// Why `node`'s gate could not put its question together, `source`, in the words a
+/// diagnostic says it: what breaks a live run there, and what a reader of its log is told.
+pub(super) fn unbuilt_said(node: &Node, source: &GateEscalationError) -> String {
+    format!("node `{}`'s gate: {source}", node.id)
 }
 
 /// The question and the answer, together, on the log.
@@ -349,18 +370,8 @@ async fn record(
     escalation: Escalation,
     choice: &HumanChoice,
 ) -> Result<(), RunError> {
-    ctx.emit(
-        Some(&node.id),
-        EventPayload::Gates(GateEvent::Waiting(Box::new(escalation.into_payload()))),
-    )
-    .await?;
-    ctx.emit(
-        Some(&node.id),
-        EventPayload::Gates(GateEvent::Resolved(GateResolvedPayload::Chosen(
-            choice.clone(),
-        ))),
-    )
-    .await?;
+    ctx.emit_decided(Some(&node.id), escalation, choice.clone())
+        .await?;
     Ok(())
 }
 

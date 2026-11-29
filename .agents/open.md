@@ -10,6 +10,19 @@ run a red suite (`sleep 2; false`) as a guard and stop the node with `BrokenGuar
 run again, it passed. The order between the pre-check and the measurement landing is a race the test does not
 pin. Reproduce it under load, many runs beside busy loops, before deciding what the pre-check waits on.
 
+### A governed command's group is still seen running as its outcome is handed
+Paths: `crates/engine/src/process.rs`, `crates/engine/src/process/**`, `crates/engine/tests/process.rs`, `crates/engine/tests/memo_across_wakes.rs`, `crates/testkit-core/src/adapter.rs`
+Beside another build, `crates/engine/tests/process.rs` fails in about one run of two, a different test each time:
+a member of the group is seen after `TimedOut` or `Cancelled`. Alone they pass. Either the outcome is handed
+before the group is gone, or the test counts a member not yet reaped: reproduce it under load before deciding.
+A wait of `yunta-testkit-core` and one of `memo_across_wakes.rs` each timed out once beside the same builds.
+
+### A detached engine that dies before it writes its registry leaves a run that reads as going
+Paths: `crates/api/src/detach.rs`, `crates/engine/src/process_registry.rs`, `crates/replay/src/frame/mod.rs`, `crates/ui/src/followed_runs.rs`
+An absent registry reads `Engine::Unrecorded` at any age, so a detached child that dies before it writes one
+leaves a run that stands running for good, on every interface. The hand-off owns the child: it can return once
+the child holds the run, or say the child is gone.
+
 ### A skill a run revises is not the one its later sessions load
 Paths: `crates/engine/src/frozen/**`, `crates/adapters/src/mount.rs`, `crates/engine/src/run/session_plan.rs`
 A run freezes each skill when it is born and mounts that copy in every session, so a node that rewrites a skill's

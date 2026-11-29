@@ -14,7 +14,7 @@ use surco::text::counted;
 use surco::words::{Standing, NOTHING_NEEDS_YOU};
 use yunta_core::events::{Failure, NodeState, NodeWait, UnknownKindCount};
 use yunta_core::NodeId;
-use yunta_replay::frame::{NodeFrame, NodeStanding, RunFrame, RunPhase};
+use yunta_replay::frame::{NodeFrame, NodeStanding, RunFrame, RunPhase, RunTimes};
 use yunta_replay::RunState;
 
 /// A node's state as a surface shows it: the word that carries the
@@ -143,17 +143,18 @@ pub fn unknown_kinds(counts: &[UnknownKindCount]) -> Option<String> {
     ))
 }
 
-/// The sentence under a page's headline: what the run comes to, as a person reads it. `None`
-/// for a run whose word says it all.
-pub fn gist(frame: &RunFrame) -> Option<String> {
+/// The sentence under a page's headline: what the run comes to, as a person reads it, whom
+/// its engine asks at its terminal as `times` says it. `None` for a run whose word says it
+/// all.
+pub fn gist(frame: &RunFrame, times: &RunTimes) -> Option<String> {
     let blocking = frame.blocking_findings;
     Some(match (frame.standing, &frame.phase) {
         (Standing::Stalled, _) => crate::engine::STALLED.to_string(),
-        (Standing::NeedsYou, RunPhase::Created | RunPhase::Running) => match &frame.asking {
+        (Standing::NeedsYou, RunPhase::Created | RunPhase::Running) => match &times.asking {
             Some(asking) => crate::engine::asking_claim(asking),
             None => format!("it {}", Standing::NeedsYou.word()),
         },
-        (_, RunPhase::Waiting { on }) => crate::pause::parked_claim(on),
+        (_, RunPhase::Waiting { on }) => crate::pause::holding(on),
         (_, RunPhase::Broken { diagnostic }) => surco::text::one_line(diagnostic),
         (
             _,

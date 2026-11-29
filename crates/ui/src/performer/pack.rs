@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use yunta_api::{Error, FetchedPack, Project, Remarks, Stop};
+use yunta_api::{Error, FetchedPack, InstalledPack, Project, Remarks, Stop};
 use yunta_core::step::{Arg, NextStep};
 use yunta_core::{PackRef, PackScope};
 use yunta_render::refusal::Refused;
@@ -91,7 +91,7 @@ impl Performer {
 }
 
 /// The pack `fetched` installed from its copy, with what it executes `confirmed`: an
-/// update said as `yunta pack update` says it, and a pack new to the repository as
+/// update said as `yunta pack update` says it, and a pack new to its store as
 /// `yunta pack add` does, its cases counted and what its workflows need read.
 async fn installed(
     project: &Project,
@@ -110,17 +110,30 @@ async fn installed(
         let (pack, commit) = (installed.pack, installed.commit);
         return Ok(PackOutcome::Updated { pack, to, commit });
     }
+    let said = said_installed(project, installed, stop).await;
+    Ok(PackOutcome::Installed(Arc::new(said)))
+}
+
+/// `installed`, a pack new to the store it was installed in, this project's or the user's,
+/// as `yunta pack add` says it: where it was vendored, its cases counted, and what its
+/// workflows need of the configuration of `project`, the one it was installed from, or what
+/// stopped reading that.
+pub(super) async fn said_installed(
+    project: &Project,
+    installed: InstalledPack,
+    stop: &Stop,
+) -> PackInstalled {
     let needs = installed
         .needs(project, stop)
         .await
         .map_err(|unread| unread.to_string());
-    Ok(PackOutcome::Installed(Arc::new(PackInstalled {
+    PackInstalled {
         at: project.workspace.shown(&installed.dir),
         cases: installed.shipped_cases(),
         needs,
         manifest: installed.manifest,
         commit: installed.commit,
-    })))
+    }
 }
 
 /// What the rest of the packs' work comes to: the listing, an audit, a removal and
@@ -133,7 +146,9 @@ async fn other_performed(
 ) -> Result<PackOutcome, Error> {
     let packs = |scope: PackScope| project.workspace.packs(scope);
     let outcome = match work {
-        PackOperation::List { scope } => PackOutcome::Listed(Arc::new(packs(scope)?.list()?)),
+        PackOperation::List { scope } => {
+            PackOutcome::Listed(Arc::new(packs(scope)?.list(stop).await?))
+        }
         PackOperation::Audit { pack, scope } => {
             let audited = packs(scope)?.audit(&pack, remarks, stop).await?;
             let audited = Arc::new(audited);

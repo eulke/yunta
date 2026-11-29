@@ -3651,6 +3651,7 @@ dependencies = [
  "yunta-core",
  "yunta-render",
  "yunta-surco",
+ "yunta-testkit",
  "yunta-testkit-core",
 ]
 
@@ -3828,7 +3829,9 @@ name = "yunta-testkit"
 version = "0.0.5"
 dependencies = [
  "async-trait",
+ "jiff",
  "nix 0.32.0",
+ "rusqlite",
  "rustix",
  "serde_json",
  "tempfile",
@@ -3859,11 +3862,15 @@ dependencies = [
 name = "yunta-testkit-ui"
 version = "0.0.5"
 dependencies = [
+ "async-trait",
  "jiff",
+ "serde_json",
  "tempfile",
  "tokio",
  "yunta-api",
  "yunta-core",
+ "yunta-render",
+ "yunta-replay",
  "yunta-surco",
  "yunta-testkit",
  "yunta-testkit-core",
@@ -3880,6 +3887,7 @@ dependencies = [
  "ratatui",
  "tempfile",
  "tokio",
+ "yunta-api",
  "yunta-core",
  "yunta-surco",
  "yunta-testkit",

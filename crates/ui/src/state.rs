@@ -3,25 +3,52 @@
 //! says what it asks for; the screen is read off it.
 //!
 //! The state hands out a [`Ticket`] for each piece of work it asks for and keeps the
-//! ones it waits on. An answer under a ticket it no longer waits on is dropped, so
-//! leaving a stage is never undone by a late answer. Work already under way is not
-//! asked twice, and a reading asked again lets go the one of its kind under way.
+//! ones it waits on, each with who asked it. An answer under a ticket it no longer waits on
+//! is dropped, so leaving a stage is never undone by a late answer. Work already under way is
+//! not asked twice, and a reading asked again lets go the one of its kind its asker waits on.
+//! What work hands back goes to the stage that asked it, wherever it stands (`routed`).
+//!
+//! The application first stands where the repository's reading says outside a
+//! repository and in one never set up. In one set up it follows the field here and stands
+//! once the field's first news is folded: on the field where it holds a run, read or
+//! not, on the first request where it holds none. Until then its screen says the runs are
+//! being read, and no reading of the field is asked: what is followed is the one reading.
 //!
 //! Opened on a step, the application first stands where it would open, then opens over
 //! it the stages a person walks through to the step, so going back walks the same way.
 //!
-//! A stage opens over another, which the person comes back to; leaving a stage either
-//! way lets go the readings it waits on, and what the performer holds for it, while an
-//! act goes on and what it comes to is said where the person is. A stroke goes to the dialog standing over the stage when
-//! there is one, and to the stage otherwise; news of lasting work goes to the stage.
+//! A stage opens over another, which the person comes back to: the stage under it goes on
+//! waiting on its work, whose answers land on its page. Leaving a stage for good, going
+//! back from it, down past it or another taking its place, lets go the readings it waits on,
+//! and what the performer holds for it, while an act goes on and what it comes to is noted
+//! where the person is. A stroke goes to the dialog standing over the stage when there is one,
+//! and to the stage otherwise.
+//!
+//! Going down to the field, as `q` does from a run and from every page, ends on the nearest
+//! field under the stage the person is at, which notes what leaving said; where no field
+//! stands under it, on the stage at the bottom of what stands (the setup in a repository
+//! never set up, the signpost outside one, the first request), which comes back into view
+//! as any stage does: going down builds no stage and drops none at the bottom. In a
+//! repository set up, the stage at the bottom under the one the person is at, the first
+//! request or the setup written there, gives way to the field once a run is started from
+//! it and once the field holds a run; the first request does so too whenever a person comes
+//! back to it. In a repository never set up, and outside one, nothing drops the stage at the
+//! bottom.
+//!
+//! What the application follows is a function of where the person is, `followed`'s
+//! ([`State::followed`]): each input ends by asking for it where it changed, never twice
+//! the same and under no ticket, since a following is never let go. What is followed
+//! folds into what the state keeps of it, for every stage to read; a promotion's successor
+//! takes the place of its run under every stage that shows it, so it is followed from
+//! then on; the stage the person is at then says what the piece folded asks of it
+//! (`Stage::followed_on`). A run kept that turns to need the person once the field was
+//! read whole calls them, and the screen's title names one that needs them (`calling`).
+//!
 //! The state is `Clone`: a test branches it once per input.
 
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
-use surco::components::{Note, Region, Screen};
-use surco::doc::Doc;
-use surco::look::Look;
 use yunta_api::{FieldReach, Repository};
 use yunta_core::step::NextStep;
 
@@ -30,16 +57,26 @@ use crate::dialog::help::{self, Helped};
 use crate::dialog::palette::{self, Chosen};
 use crate::dialog::{Dialog, Help, Palette};
 use crate::prompt::Stroke;
-use crate::stage::{FieldStage, FirstRunStage, SetupStage, Want};
-use crate::{Input, Operation, Outcome, Request, Stage, Ticket};
+use crate::stage::{FieldStage, SetupStage, StartStage, Want};
+use crate::{
+    FollowedRuns, Input, Operation, Outcome, RepositoryReading, Request, Room, Stage, Ticket,
+};
+use routed::{Asker, StageId, Standing, Waited};
+
+mod attending;
+mod calling;
+mod followed;
+mod routed;
+mod screen;
+mod wanted;
 
 /// The application as one value.
 #[derive(Debug, Clone)]
 pub struct State {
     /// Where the person is; nothing until the application knows where it stands.
-    stage: Option<Stage>,
+    stage: Option<Standing>,
     /// The stages the one the person is at was opened over, the nearest last.
-    under: Vec<Stage>,
+    under: Vec<Standing>,
     /// What stands over the stage until it is answered.
     dialog: Option<Dialog>,
     /// What stopped the application learning where it stands, where something did.
@@ -47,15 +84,24 @@ pub struct State {
     /// The stages a step opened the application on, opened in order over where it
     /// first stands, as a person walks there; none once they are.
     opened_on: Vec<Stage>,
-    /// The repository the application opened in, as far as Yunta went there, once it
-    /// knows: what it opens on.
-    repository: Option<Repository>,
-    /// The work the state asked for and waits on, by its ticket.
-    waiting: BTreeMap<Ticket, Operation>,
+    /// The work the state asked for and waits on, by its ticket, with who asked it.
+    waiting: BTreeMap<Ticket, Waited>,
     /// The ticket the next piece of work goes under.
     next: Ticket,
+    /// Who the next stage to stand is.
+    next_stage: StageId,
     /// The instant the application stands at.
     now: Timestamp,
+    /// What it follows, as it last asked, and what it keeps of it.
+    followed_runs: FollowedRuns,
+    /// Whether the surface has the room it lays the screen out in: short of it, only leaving
+    /// answers a key.
+    room: Room,
+    /// Which runs it keeps need the person, so a run that turns to need them calls them.
+    calling: calling::Calling,
+    /// The new run a person went back from, left as it was, which the next new run opens on
+    /// until a run starts; none where none was left so.
+    unstarted: Option<StartStage>,
 }
 
 impl State {
@@ -73,69 +119,87 @@ impl State {
             dialog: None,
             unopened: None,
             opened_on: Vec::new(),
-            repository: None,
             waiting: BTreeMap::new(),
             next: Ticket::first(),
+            next_stage: StageId::first(),
             now,
+            followed_runs: FollowedRuns::new(),
+            room: Room::Enough,
+            calling: calling::Calling::default(),
+            unstarted: None,
         };
-        let asked = state.asked(Operation::ReadRepository);
+        let asked = state.asked(Operation::ReadRepository, Asker::TheApplication);
         (state, asked)
     }
 
     /// The application as it opens at `now` on `step`, and what it asks first: it reads
     /// where it stands as [`State::opened`] does and stands there, then opens over it the
-    /// run's stage, for a step of a run, and over that the stage `step` opens, as a person
-    /// walks there; going back walks the same way. None for a step no stage takes.
+    /// run's stage, for a step of a run that shows something over the run, the stage
+    /// `status` opens, and over that the stage `step` opens, as a person walks there; going
+    /// back walks the same way. A step that shows the run itself, `review` and `resolve-gate`
+    /// among them, opens the run's stage alone. None for a step no stage takes.
     pub fn opened_on(now: Timestamp, step: &NextStep) -> Option<(State, Vec<Request>)> {
         let opens = Stage::opened_by(step)?;
         let (mut state, asked) = State::opened(now);
         let run = step
             .run()
             .filter(|_| !matches!(opens, Stage::Run(_)))
-            .and_then(|run| Stage::opened_by(&NextStep::Follow { run: run.clone() }));
+            .and_then(|run| Stage::opened_by(&NextStep::status(run)));
         state.opened_on = run.into_iter().chain([opens]).collect();
         Some((state, asked))
     }
 
-    /// What `input` does: the state it leaves, and what it asks for.
+    /// What `input` does: the state it leaves, and what it asks for, what it follows last.
     pub fn update(&mut self, input: Input) -> Vec<Request> {
+        let mut asked = self.taken(input);
+        asked.extend(self.the_field_at_the_bottom(false));
+        asked.extend(self.followed_runs.asked(self.followed()));
+        asked
+    }
+
+    /// What `input` does but for what the state asks to follow.
+    fn taken(&mut self, input: Input) -> Vec<Request> {
         match input {
             Input::Stroke(stroke) => self.pressed(stroke),
             Input::Laid(laid) => {
                 if let Some(Dialog::Help(help)) = self.dialog.as_mut() {
                     help.laid(laid.overlay.unwrap_or_default());
                 }
-                if let Some(stage) = self.stage.as_mut() {
-                    stage.laid(laid);
+                if let Some(standing) = self.stage.as_mut() {
+                    standing.stage.laid(laid, &self.followed_runs, self.now);
                 }
+                Vec::new()
+            }
+            Input::Room(room) => {
+                self.room = room;
                 Vec::new()
             }
             Input::Remark(ticket, remark) => {
-                if let (true, Some(stage)) = (self.waiting.contains_key(&ticket), &mut self.stage) {
-                    stage.remarked(remark);
+                if let Some(waited) = self.waiting.get(&ticket).cloned() {
+                    self.remark_handed(&waited, remark);
                 }
                 Vec::new()
             }
-            Input::News(ticket, news) => {
-                match (self.waiting.contains_key(&ticket), &mut self.stage) {
-                    (true, Some(stage)) => {
-                        let wants = stage.heard(news, self.now);
-                        self.wanted(wants)
-                    }
-                    (false, _) | (true, None) => Vec::new(),
-                }
-            }
+            Input::News(ticket, news) => match self.waiting.get(&ticket).cloned() {
+                Some(waited) => self.news_handed(&waited, news),
+                None => Vec::new(),
+            },
             Input::Time(now) => {
                 self.now = now;
                 Vec::new()
             }
             Input::Outcome(ticket, outcome) => match self.waiting.remove(&ticket) {
-                Some(_) => self.answered(outcome),
+                Some(waited) => self.answered(waited, outcome),
                 None => Vec::new(),
             },
-            Input::Unshown(page) => {
-                if let Some(stage) = self.stage.as_mut() {
-                    stage.unshown(&page);
+            Input::FollowNews(news) => self.folded(news),
+            Input::LookFailed(why) => {
+                self.followed_runs.look_failed = Some(why);
+                Vec::new()
+            }
+            Input::Unshown(address) => {
+                if let Some(standing) = self.stage.as_mut() {
+                    standing.stage.unshown(&address);
                 }
                 Vec::new()
             }
@@ -145,7 +209,8 @@ impl State {
     /// Whether a field is open where the person is, so a surface hands what is pasted
     /// in as typed text: anywhere else a paste answers nothing.
     pub fn typing(&self) -> bool {
-        self.dialog.is_none() && self.stage.as_ref().is_some_and(Stage::typing)
+        let typing = |stage: &Stage| stage.typing(&self.followed_runs, self.now);
+        self.dialog.is_none() && self.stage().is_some_and(typing)
     }
 
     /// The stages a step opened the application on, yet to open, outermost first: they
@@ -155,150 +220,196 @@ impl State {
         &self.opened_on
     }
 
+    /// The stage the person is at; none before the application knows where it stands.
+    pub fn stage(&self) -> Option<&Stage> {
+        self.stage.as_ref().map(|standing| &standing.stage)
+    }
+
+    /// The work the screen the person is at says is under way, as it was asked, in a note it
+    /// stands on while it waits: what the state waits on while it says so. None before the
+    /// application stands anywhere, whose screen waits on what it follows.
+    pub fn shown_under_way(&self) -> Option<Operation> {
+        self.stage().and_then(Stage::shown_under_way)
+    }
+
+    /// The stages the one the person is at was opened over, outermost first, the nearest
+    /// last: where going back leads.
+    pub fn stages_under(&self) -> impl DoubleEndedIterator<Item = &Stage> + ExactSizeIterator {
+        self.under.iter().map(|standing| &standing.stage)
+    }
+
+    /// What stands over the stage until it is answered, where something does.
+    pub fn dialog(&self) -> Option<&Dialog> {
+        self.dialog.as_ref()
+    }
+
     /// The work the state waits on, each under its ticket, in the order it was asked.
     pub fn waiting_on(&self) -> Vec<(Ticket, Operation)> {
         self.waiting
             .iter()
-            .map(|(ticket, operation)| (*ticket, operation.clone()))
+            .map(|(ticket, waited)| (*ticket, waited.operation.clone()))
             .collect()
-    }
-
-    /// This moment, as a screen any surface lays out.
-    pub fn screen(&self, look: &Look) -> Screen {
-        let mut screen = match &self.stage {
-            Some(stage) => stage.screen(look, self.now),
-            None => self.unopened_screen(),
-        };
-        match &self.dialog {
-            Some(Dialog::Confirmation(confirmation)) => {
-                screen.overlay = Some(confirmation.overlay());
-            }
-            Some(Dialog::Palette(palette)) => screen.overlay = Some(palette.overlay(look)),
-            Some(Dialog::Help(help)) => screen.overlay = Some(help.overlay(&screen.legend, look)),
-            None if self.stage.as_ref().is_some_and(|stage| !stage.typing()) => {
-                let legend = std::mem::take(&mut screen.legend);
-                screen.legend = yunta_render::screen::over_every_stage(legend);
-            }
-            None => {}
-        }
-        screen
-    }
-
-    /// The screen before the application knows where it stands: nothing; the runs
-    /// being read once it knows the repository; or what stopped it learning, with
-    /// leaving left.
-    fn unopened_screen(&self) -> Screen {
-        let doc = match (&self.unopened, self.repository) {
-            (Some(said), _) => Doc::new().with(Note(said.clone())),
-            (None, Some(_)) => {
-                Doc::new().with(Note(yunta_render::screen::READING_THE_RUNS.to_string()))
-            }
-            (None, None) => Doc::new(),
-        };
-        let mut screen = Screen::new(Region::new(doc));
-        screen.trail = vec![yunta_render::screen::YUNTA.to_string()];
-        if self.unopened.is_some() {
-            screen.legend = yunta_render::screen::leaving_legend();
-        }
-        screen
     }
 
     /// What a stroke does: to the dialog standing over the stage, or to the stage; over a
     /// stage where nothing is typed, `/` opens the palette.
     fn pressed(&mut self, stroke: Stroke) -> Vec<Request> {
+        if self.room == Room::Short {
+            let by = self.on_screen();
+            let wants = match stroke {
+                Stroke::Insert('q') | Stroke::Interrupt => vec![Want::Leave],
+                _ => Vec::new(),
+            };
+            return self.wanted(by, wants);
+        }
         if let Some(dialog) = self.dialog.take() {
             return self.at_the_dialog(dialog, stroke);
         }
-        if let Some(stage) = self.stage.as_ref().filter(|stage| !stage.typing()) {
+        let (followed, now) = (&self.followed_runs, self.now);
+        if let Some(stage) = self
+            .stage
+            .as_mut()
+            .map(|standing| &mut standing.stage)
+            .filter(|stage| !stage.typed(followed, now))
+        {
             let opened = match stroke {
                 palette::OPENS => Some(Dialog::Palette(Palette::over(
-                    stage.offered(self.now),
+                    stage.offered(&self.followed_runs, self.now),
+                    Stage::always(&self.followed_runs),
                     stage.showing(),
                 ))),
                 help::OPENS => Some(Dialog::Help(Help::default())),
                 _ => None,
             };
             if opened.is_some() {
+                stage.opened_over(&self.followed_runs);
                 self.dialog = opened;
                 return Vec::new();
             }
         }
-        let wants = match (self.stage.as_mut(), &self.unopened) {
-            (Some(stage), _) => stage.pressed(stroke, self.now),
-            (None, Some(_)) => match stroke {
+        let by = self.on_screen();
+        // Before it stands anywhere, what stopped it learning where, or a look at the field
+        // that failed, leaves leaving to the person.
+        let stopped = self.unopened.is_some() || self.followed_runs.look_failed.is_some();
+        let wants = match (self.stage.as_mut(), stopped) {
+            (Some(standing), _) => (standing.stage).pressed(stroke, &self.followed_runs, self.now),
+            (None, true) => match stroke {
                 Stroke::Insert('q') | Stroke::Decline | Stroke::Interrupt => vec![Want::Leave],
                 _ => Vec::new(),
             },
-            (None, None) => match stroke {
+            (None, false) => match stroke {
                 Stroke::Interrupt => vec![Want::Leave],
                 _ => Vec::new(),
             },
         };
-        self.wanted(wants)
+        self.wanted(by, wants)
     }
 
-    /// What an answer the state waited on does: where the application opens, or what
-    /// the stage makes of it. A repository Yunta was never set up in opens on its setup.
-    /// Where it first stands, the stages a step opened it on open over it.
-    fn answered(&mut self, outcome: Outcome) -> Vec<Request> {
-        let wants = match (outcome, self.stage.as_mut()) {
-            (Outcome::Repository(Repository::Absent), _) => self.stands_on(Stage::Signpost),
-            (Outcome::Repository(Repository::NeverSetUp), _) => {
-                self.stands_on(Stage::Setup(SetupStage::new()))
-            }
-            (Outcome::Repository(repository), _) => {
-                self.repository = Some(repository);
-                vec![Want::Work(Operation::Field {
-                    reach: FieldReach::Here,
-                })]
-            }
-            (Outcome::Field { reading, storage }, None | Some(Stage::Signpost)) => {
-                let first_run = self.repository == Some(Repository::SetUp)
-                    && reading.rows.is_empty()
-                    && reading.unreadable.is_empty();
-                let stage = match first_run {
-                    true => Stage::FirstRun(FirstRunStage::new()),
-                    false => Stage::Field(FieldStage::read(reading, storage, FieldReach::Here)),
-                };
-                self.stands_on(stage)
-            }
-            (Outcome::Refused(refused), None) => {
+    /// What an answer to the work `waited` was does: a run handed to a detached engine,
+    /// started, resumed or answered, kept as handed on until a reading of that engine comes; a
+    /// setup written makes the repository one a run can be asked for in; a run started is kept
+    /// on its way into the field until the field holds it, lets go the new run kept unstarted,
+    /// and the stage at the bottom gives way to the field of this repository, which holds a run
+    /// from then on; then the answer handed to who asked it (`routed`).
+    fn answered(&mut self, waited: Waited, outcome: Outcome) -> Vec<Request> {
+        if let Some(run) = outcome.handed_on() {
+            self.followed_runs.handed_on(run.clone());
+        }
+        if matches!(outcome, Outcome::Initialized { .. }) {
+            self.followed_runs.set_up();
+        }
+        let mut asked = Vec::new();
+        if let Outcome::Started { run } = &outcome {
+            self.followed_runs.started(run.clone());
+            self.unstarted = None;
+            asked.extend(self.the_field_at_the_bottom(true));
+        }
+        asked.extend(self.answer_handed(waited, outcome));
+        asked
+    }
+
+    /// What an answer to the application's own work does, the repository's reading: where
+    /// the application opens, by what was read; what refused or failed it said, and leaving
+    /// left. A repository Yunta was never set up in opens on its setup.
+    fn opened_answered(&mut self, outcome: Outcome) -> Vec<Request> {
+        match outcome {
+            Outcome::Repository(read) => self.read_in(*read),
+            Outcome::Refused(refused) => {
                 self.unopened = Some(refused.to_string());
                 Vec::new()
             }
-            (Outcome::Failed(said), None) => {
+            Outcome::Failed(said) => {
                 self.unopened = Some(said);
                 Vec::new()
             }
-            (outcome, Some(stage)) => stage.answered(outcome),
-            (_, None) => Vec::new(),
-        };
-        self.wanted(wants)
+            _ => Vec::new(),
+        }
+    }
+
+    /// What the repository read as `read` does: where the project keeps its runs, its
+    /// prices, the repository and the person's home kept for every stage, then outside a
+    /// repository the signpost, in one never set up its setup, and in one set up nowhere yet:
+    /// the field here is followed, and its first news says where it stands.
+    fn read_in(&mut self, read: RepositoryReading) -> Vec<Request> {
+        self.followed_runs.storage = Some(read.storage);
+        self.followed_runs.prices = read.prices;
+        self.followed_runs.home = read.home;
+        self.followed_runs.repository = Some(read.repository.clone());
+        match read.repository {
+            Repository::Absent => self.stands_on(Stage::Signpost),
+            Repository::NeverSetUp { .. } => self.stands_on(Stage::Setup(SetupStage::new())),
+            Repository::SetUp { .. } => Vec::new(),
+        }
     }
 
     /// The application standing on `stage`, where it first stands: what `stage` asks as
     /// it opens, then each stage a step opened the application on, opened over it.
-    fn stands_on(&mut self, stage: Stage) -> Vec<Want> {
-        let opening = stage.opening();
-        self.stage = Some(stage);
+    fn stands_on(&mut self, stage: Stage) -> Vec<Request> {
+        let standing = self.stood(stage);
+        let (by, opening) = (Asker::Stage(standing.id), standing.stage.opening());
+        self.stage = Some(standing);
+        let mut asked = self.wanted(by, opening);
         let walked = std::mem::take(&mut self.opened_on);
-        opening
-            .into_iter()
-            .chain(walked.into_iter().map(Want::Open))
-            .collect()
+        let walked = walked.into_iter().map(Want::Open).collect();
+        asked.extend(self.wanted(Asker::TheApplication, walked));
+        asked
+    }
+
+    /// In a repository set up, the stage at the bottom under the one the person is at, the
+    /// first request or the setup written there, given way to the field of this repository,
+    /// where a run was `started` here or the field holds a run: it leaves as any stage leaves.
+    /// Nothing in a repository never set up nor outside one, where nothing drops the stage at
+    /// the bottom, nor where the person is at the bottom, which stands until their key.
+    fn the_field_at_the_bottom(&mut self, started: bool) -> Vec<Request> {
+        let holds_a_run =
+            (self.followed_runs.field.as_ref()).is_some_and(|field| field.holds_a_run());
+        let gives_way =
+            |standing: &Standing| matches!(standing.stage, Stage::FirstRun(_) | Stage::Setup(_));
+        let at_the_bottom = self.under.first().is_some_and(gives_way);
+        if !(started || holds_a_run) || !at_the_bottom || !self.followed_runs.can_ask_for_a_run() {
+            return Vec::new();
+        }
+        let field = Stage::Field(FieldStage::reaching(FieldReach::Here));
+        let field = self.stood(field);
+        let left = std::mem::replace(&mut self.under[0], field);
+        self.gone(&left)
     }
 
     /// What `stroke` does at `dialog`, standing over the stage: answered, it closes and
-    /// what was chosen is done, a confirmed act asked for by the stage that wanted it and
-    /// a palette's row taken by its key or by opening its stage; otherwise it stays.
+    /// what was chosen is done, a confirmed act, or the act going back from it is, asked for
+    /// by the stage that wanted it, and a palette's row taken by its key or as its step is;
+    /// otherwise it stays.
     fn at_the_dialog(&mut self, dialog: Dialog, stroke: Stroke) -> Vec<Request> {
+        let by = self.on_screen();
         let wants = match dialog {
             Dialog::Confirmation(confirmation) => match confirmation.pressed(stroke) {
-                Confirmed::Yes(operation) => match self.stage.as_mut() {
-                    Some(stage) => stage.confirmed(operation),
-                    None => vec![Want::Work(operation)],
-                },
-                Confirmed::No => Vec::new(),
+                Confirmed::Yes(operation) | Confirmed::No(Some(operation)) => {
+                    match self.stage.as_mut() {
+                        Some(standing) => standing.stage.confirmed(operation),
+                        None => vec![Want::Work(operation)],
+                    }
+                }
+                Confirmed::No(None) => Vec::new(),
                 Confirmed::Leave => vec![Want::Leave],
                 Confirmed::Stay => {
                     self.dialog = Some(Dialog::Confirmation(confirmation));
@@ -307,10 +418,10 @@ impl State {
             },
             Dialog::Palette(mut palette) => match palette.pressed(stroke) {
                 Chosen::Pressed(key) => match self.stage.as_mut() {
-                    Some(stage) => stage.pressed(key, self.now),
+                    Some(standing) => standing.stage.pressed(key, &self.followed_runs, self.now),
                     None => Vec::new(),
                 },
-                Chosen::Opened(stage) => vec![Want::Open(*stage)],
+                Chosen::Took(wants) => wants,
                 Chosen::Closed => Vec::new(),
                 Chosen::Leave => vec![Want::Leave],
                 Chosen::Stay => {
@@ -327,129 +438,7 @@ impl State {
                 }
             },
         };
-        self.wanted(wants)
-    }
-
-    /// What a stage's `wants` ask for, carried out: work under a ticket of its own, work
-    /// let go, a confirmation stood over the stage, a stage opened over it, going back,
-    /// or leaving.
-    fn wanted(&mut self, wants: Vec<Want>) -> Vec<Request> {
-        let mut asked = Vec::new();
-        for want in wants {
-            match want {
-                Want::Work(operation) => asked.extend(self.asked(operation)),
-                Want::LetGo(operation) => asked.extend(self.let_go(|waited| *waited == operation)),
-                Want::Release(ticket) => asked.push(Request::LetGo(ticket)),
-                Want::Show(page) => asked.push(Request::ShowPage(page)),
-                Want::Confirm(confirmation) => {
-                    self.dialog = Some(Dialog::Confirmation(confirmation));
-                }
-                Want::Open(stage) => asked.extend(self.opened_over(stage)),
-                Want::Replace(stage) => asked.extend(self.replaced_by(stage)),
-                Want::Back => asked.extend(self.back()),
-                Want::Leave => asked.extend(self.leaving()),
-            }
-        }
-        asked
-    }
-
-    /// `stage` opened over the one the person is at, which the readings it waits on are
-    /// let go from, and what `stage` asks for as it opens.
-    fn opened_over(&mut self, stage: Stage) -> Vec<Request> {
-        let mut asked = self.let_go(Operation::reads);
-        self.under.extend(self.stage.take());
-        let opening = stage.opening();
-        self.stage = Some(stage);
-        asked.extend(self.wanted(opening));
-        asked
-    }
-
-    /// `stage` in the place of the one the person is at, which the readings it waits on
-    /// and what the performer holds for it are let go from, and what `stage` asks for as
-    /// it opens; what that one was opened over stays under it.
-    fn replaced_by(&mut self, stage: Stage) -> Vec<Request> {
-        let mut asked = self.released();
-        asked.extend(self.let_go(Operation::reads));
-        let opening = stage.opening();
-        self.stage = Some(stage);
-        asked.extend(self.wanted(opening));
-        asked
-    }
-
-    /// Back to the stage the one the person is at was opened over, the readings it
-    /// waits on and what the performer holds for it let go, and what that stage asks for
-    /// as the person comes back to it. Nothing where it was opened over none.
-    fn back(&mut self) -> Vec<Request> {
-        let Some(mut below) = self.under.pop() else {
-            return Vec::new();
-        };
-        let mut asked = self.released();
-        asked.extend(self.let_go(Operation::reads));
-        let returned = below.returned();
-        self.stage = Some(below);
-        asked.extend(self.wanted(returned));
-        asked
-    }
-
-    /// What the performer holds for the stage the person is at, let go: what leaving it
-    /// drops.
-    fn released(&self) -> Vec<Request> {
-        self.stage
-            .iter()
-            .filter_map(Stage::held)
-            .map(Request::LetGo)
-            .collect()
-    }
-
-    /// Leaving the application: what the performer holds for the stage the person is at
-    /// and for each under it let go, then leaving.
-    fn leaving(&self) -> Vec<Request> {
-        self.stage
-            .iter()
-            .chain(&self.under)
-            .filter_map(Stage::held)
-            .map(Request::LetGo)
-            .chain([Request::Leave])
-            .collect()
-    }
-
-    /// Every piece of work waited on that `which` picks, let go: no longer waited on,
-    /// and stopped where it is under way.
-    fn let_go(&mut self, which: impl Fn(&Operation) -> bool) -> Vec<Request> {
-        let tickets: Vec<Ticket> = self
-            .waiting
-            .iter()
-            .filter(|(_, waited)| which(waited))
-            .map(|(ticket, _)| *ticket)
-            .collect();
-        tickets
-            .into_iter()
-            .map(|ticket| {
-                self.waiting.remove(&ticket);
-                Request::LetGo(ticket)
-            })
-            .collect()
-    }
-
-    /// Asks for `operation` under a ticket of its own, which the state then waits on:
-    /// nothing where the same work is under way already, and, for a reading, the one of
-    /// its kind under way let go first.
-    fn asked(&mut self, operation: Operation) -> Vec<Request> {
-        if self.waiting.values().any(|waited| *waited == operation) {
-            return Vec::new();
-        }
-        let kind = operation.kind();
-        // A reading supersedes the readings of its kind, never an act of it under way:
-        // checking doctor again leaves its sessions running.
-        let mut asked = match operation.reads() {
-            true => self.let_go(|waited| waited.kind() == kind && waited.reads()),
-            false => Vec::new(),
-        };
-        let ticket = self.next;
-        self.next = ticket.next();
-        self.waiting.insert(ticket, operation.clone());
-        asked.push(Request::Perform(ticket, operation));
-        asked
+        self.wanted(by, wants)
     }
 }
 

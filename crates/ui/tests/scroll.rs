@@ -1,35 +1,44 @@
 //! A page taller than what a surface shows of it scrolls, on every stage that shows one:
 //! a terminal shows each region in a few rows and hands back what it laid out, and the
-//! keys move what it shows next from there. A run's graph, what it cost, its receipt,
-//! its page beside its nodes and a workflow checked in the catalog's place each scroll; a page read again keeps the line it was
-//! scrolled to, and another page starts at its first; a list keeps the row pointed at in
-//! sight.
+//! keys move what it shows next from there. A run's graph, what it cost, its receipt's page
+//! and a workflow checked in the catalog's place each scroll; a run that finished stands as
+//! its receipt beside its nodes, whose pane keeps the line it was scrolled to as the person
+//! comes back to it, and a successor's starts at its first; a list keeps the row pointed at
+//! in sight. A run's pane at work ends with the feed of its node, which alone scrolls there
+//! (`feed`).
 //!
 //! Reached by: `crates/ui/src/stage.rs`, `crates/ui/src/stage/run.rs`,
-//! `crates/ui/src/stage/evidence.rs`, `crates/ui/src/stage/stats.rs`,
-//! `crates/ui/src/stage/graph.rs`, `crates/ui/src/stage/field.rs`,
-//! `crates/surco/src/surface/terminal/scrolled.rs`
+//! `crates/ui/src/stage/run/feed.rs`, `crates/ui/src/stage/evidence.rs`,
+//! `crates/ui/src/stage/stats.rs`, `crates/ui/src/stage/graph.rs`,
+//! `crates/ui/src/stage/field.rs`, `crates/surco/src/surface/terminal/scrolled.rs`,
+//! `crates/surco/src/surface/terminal/pane.rs`
 
 mod support;
+
+#[path = "scroll/feed.rs"]
+mod feed;
 
 use std::path::Path;
 use std::sync::Arc;
 
-use surco::components::{Region, Screen, ScreenLaid};
+use surco::components::{Binding, Region, Screen, ScreenLaid, Sight};
 use surco::glyphs::Glyphs;
+use surco::line::Line;
 use surco::look::{Look, Width};
 use surco::motion::Motion;
 use surco::paint::Paint;
 use surco::surface::Terminal;
-use yunta_api::RunNews;
+use yunta_api::{FollowNews, RunNews};
+use yunta_core::events::Channel;
 use yunta_core::RunId;
 use yunta_testkit::Bench;
 use yunta_testkit_ui::driving::drive;
 use yunta_testkit_ui::sandbox::workspace;
+use yunta_testkit_ui::screens::run;
 use yunta_ui::prompt::Stroke;
-use yunta_ui::{Input, News, Operation, Performer, Request, State};
+use yunta_ui::{EvidenceOperation, Input, Operation, Performer, Request, State};
 
-use support::{on_the_field, performed, stopped};
+use support::{on_the_field, performed, read_whole};
 
 /// A node an agent works, then one that finishes after it.
 const WORKED: &str =
@@ -58,25 +67,22 @@ fn look() -> Look {
     }
 }
 
-/// What the terminal shows of `region` in [`ROWS`] rows, each row's text.
+/// What the terminal shows of `region` in a pane of [`ROWS`] rows, each row's text.
 fn shown(region: &Region) -> Vec<String> {
-    let (rows, _) = Terminal::on(look()).scrolled(&region.doc, region.sight, ROWS);
+    let rows = Terminal::on(look()).pane(region, ROWS).lines;
     rows.iter().map(|row| row.text()).collect()
 }
 
-/// `state`'s screen shown on the terminal, each region in [`ROWS`] rows, and what was
-/// laid out of each handed back as the terminal hands it back.
+/// `state`'s screen shown on the terminal, each region in a pane of [`ROWS`] rows, and what
+/// was laid out of each handed back as the terminal hands it back.
 fn laid_out(state: &mut State) -> Screen {
     let screen = state.screen(&look());
     let terminal = Terminal::on(look());
-    let main = terminal
-        .scrolled(&screen.main.doc, screen.main.sight, ROWS)
-        .1;
-    let side = screen.side.as_ref().map(|side| {
-        terminal
-            .scrolled(&side.region.doc, side.region.sight, ROWS)
-            .1
-    });
+    let main = terminal.pane(&screen.main, ROWS).laid;
+    let side = screen
+        .side
+        .as_ref()
+        .map(|side| terminal.pane(&side.region, ROWS).laid);
     let overlay = None;
     state.update(Input::Laid(ScreenLaid {
         main,
@@ -92,19 +98,16 @@ fn pressed(state: &mut State, stroke: Stroke) -> Screen {
     laid_out(state)
 }
 
-/// The region a stage scrolls by the page: the main one, where a run's page stands too,
+/// The region a stage scrolls by the page: the main one, where a run's receipt stands too,
 /// its nodes beside it.
 fn scrolled(screen: &Screen) -> &Region {
     &screen.main
 }
 
-/// Whether the legend offers the keys that scroll a page.
-fn offers_paging(screen: &Screen) -> bool {
-    screen
-        .legend
-        .0
-        .iter()
-        .any(|binding| binding.does == "by the page" || binding.does == "scroll its page")
+/// What `screen`'s legend says: each key it names, with what it does.
+fn legend_said(screen: &Screen) -> Vec<(String, String)> {
+    let named = |binding: &Binding| (binding.keys.named().to_string(), binding.does.clone());
+    screen.legend.0.iter().map(named).collect()
 }
 
 /// The state root of `bench`'s repository: where its runs and log are.
@@ -127,21 +130,33 @@ async fn finished(run_id: &str) -> Bench {
 }
 
 /// The application at the stage `strokes` reach from the field, over `bench`'s finished
-/// run.
+/// run, which the field lists with its closed runs once `d` shows them.
 async fn at(bench: &Bench, strokes: &[Stroke]) -> State {
-    let performer = Arc::new(Performer::new(workspace(&bench.worktree, root_of(bench))));
-    let field = on_the_field(vec![stopped(&bench.run_id)]);
-    let (state, surfaced) = drive(field, Vec::new(), &performer, strokes).await;
+    let performer = Arc::new(Performer::new(
+        workspace(&bench.worktree, root_of(bench)),
+        Channel::Tty,
+    ));
+    let (field, _) = on_the_field(&[&bench.run_id]).await;
+    let strokes: Vec<Stroke> = [Stroke::Insert('d')]
+        .into_iter()
+        .chain(strokes.iter().copied())
+        .collect();
+    let (state, surfaced) = drive(field, Vec::new(), &performer, &strokes).await;
     assert!(surfaced.is_empty(), "{surfaced:?}");
     state
 }
 
+/// A stage a page is shown on: what it is, and the strokes that reach it from the field.
+type PagedStage = (&'static str, Vec<Stroke>);
+
 #[tokio::test]
 async fn every_page_a_stage_shows_scrolls_by_what_a_surface_laid_out_of_it() {
     let bench = finished("01M7SCROLL0000000000000000").await;
-    let stages = [
-        ("its page, its nodes beside it", vec![Stroke::Enter]),
-        ("what it cost", vec![Stroke::Enter, Stroke::Insert('s')]),
+    // What a run cost, as a screen tells it, is a page taller than its rows where the run
+    // spent and found something: the design's run at its last gate.
+    let spent = run::opened("stats").await;
+    scrolls_by_what_was_laid_out(spent.state().clone(), "what it cost");
+    let stages: [PagedStage; 3] = [
         ("its graph", vec![Stroke::Enter, Stroke::Insert('g')]),
         ("its receipt", vec![Stroke::Enter, Stroke::Insert('e')]),
         (
@@ -150,114 +165,126 @@ async fn every_page_a_stage_shows_scrolls_by_what_a_surface_laid_out_of_it() {
         ),
     ];
     for (what, strokes) in stages {
-        let mut state = at(&bench, &strokes).await;
-        let before = state.screen(&look());
-        assert!(!offers_paging(&before), "{what}: nothing laid out yet");
-        let whole = Terminal::on(look()).lines(&scrolled(&before).doc);
-        assert!(
-            whole.len() > ROWS + A_PAGE,
-            "{what} is a page taller than its rows"
-        );
-        let screen = laid_out(&mut state);
-        assert!(offers_paging(&screen), "{what}: the legend offers the keys");
-        assert_eq!(scrolled(&screen).sight.top, 0, "{what}");
-
-        let screen = pressed(&mut state, Stroke::PageDown);
-        assert_eq!(scrolled(&screen).sight.top, A_PAGE, "{what}: a page down");
-        let first = shown(scrolled(&screen)).remove(0);
-        assert_eq!(first, whole[A_PAGE].text(), "{what}: shown from there");
-
-        let most = whole.len() - ROWS;
-        let screen = pressed(&mut state, Stroke::End);
-        assert_eq!(scrolled(&screen).sight.top, most, "{what}: the last lines");
-        let screen = pressed(&mut state, Stroke::PageDown);
-        assert_eq!(scrolled(&screen).sight.top, most, "{what}: never past them");
-        let screen = pressed(&mut state, Stroke::Home);
-        assert_eq!(scrolled(&screen).sight.top, 0, "{what}: the first line");
+        let state = at(&bench, &strokes).await;
+        scrolls_by_what_was_laid_out(state, what);
     }
 }
 
+/// `state`'s page, `what`, a page taller than its rows, scrolled by the keys from what the
+/// terminal laid out of it: from its first line, a page down, its last lines and never past
+/// them, its first line again; its legend the same before a surface laid it out and after,
+/// since a page's legend says the same at every size, the keys that scroll named by how the
+/// page is read and not by whether it scrolls where it is shown.
+fn scrolls_by_what_was_laid_out(mut state: State, what: &str) {
+    let before = state.screen(&look());
+    let whole = Terminal::on(look()).lines(&scrolled(&before).doc);
+    assert!(
+        whole.len() > ROWS + A_PAGE,
+        "{what} is a page taller than its rows: {:#?}",
+        whole.iter().map(Line::text).collect::<Vec<_>>()
+    );
+    let screen = laid_out(&mut state);
+    assert_eq!(
+        legend_said(&screen),
+        legend_said(&before),
+        "{what}: its legend says the same once the page scrolls"
+    );
+    assert_eq!(scrolled(&screen).sight.top, 0, "{what}");
+
+    let screen = pressed(&mut state, Stroke::PageDown);
+    assert_eq!(scrolled(&screen).sight.top, A_PAGE, "{what}: a page down");
+    let first = shown(scrolled(&screen)).remove(0);
+    assert_eq!(first, whole[A_PAGE].text(), "{what}: shown from there");
+
+    let most = whole.len() - ROWS;
+    let screen = pressed(&mut state, Stroke::End);
+    let first = shown(scrolled(&screen)).remove(0);
+    assert_eq!(first, whole[most].text(), "{what}: the last lines");
+    let screen = pressed(&mut state, Stroke::PageDown);
+    let first = shown(scrolled(&screen)).remove(0);
+    assert_eq!(first, whole[most].text(), "{what}: never past them");
+    let screen = pressed(&mut state, Stroke::Home);
+    assert_eq!(scrolled(&screen).sight.top, 0, "{what}: the first line");
+}
+
 #[tokio::test]
-async fn a_page_read_again_keeps_its_line_and_another_page_starts_at_its_first() {
+async fn a_receipt_come_back_to_keeps_its_line_and_a_node_pointed_at_opens_on_its_feeds_end() {
     let bench = finished("01M7SCROLLAGAIN00000000000").await;
     let mut state = at(&bench, &[Stroke::Enter]).await;
     laid_out(&mut state);
     let screen = pressed(&mut state, Stroke::PageDown);
-    assert_eq!(scrolled(&screen).sight.top, A_PAGE);
-    // What it cost, then back: the run's page is read again, and stands where it was.
-    let performer = Arc::new(Performer::new(workspace(&bench.worktree, root_of(&bench))));
+    let scrolled_to = scrolled(&screen).sight.top;
+    assert!(scrolled_to > 0, "the receipt a page down: {scrolled_to}");
+    // What it cost, then back: the receipt stands where it was.
+    let performer = Arc::new(Performer::new(
+        workspace(&bench.worktree, root_of(&bench)),
+        Channel::Tty,
+    ));
     let strokes = [Stroke::Insert('s'), Stroke::Decline];
     let (mut state, _) = drive(state, Vec::new(), &performer, &strokes).await;
     let screen = laid_out(&mut state);
-    assert_eq!(scrolled(&screen).sight.top, A_PAGE, "read again, kept");
-    // A node's page stands in its place, from its first line.
-    let (mut state, _) = drive(state, Vec::new(), &performer, &[Stroke::Enter]).await;
+    assert_eq!(scrolled(&screen).sight.top, scrolled_to, "kept");
+    // The node the pointer moves to from the last that ran shows its own scene in its
+    // place, which ends with the node's feed: that alone scrolls there, from its end.
+    let (mut state, _) = drive(state, Vec::new(), &performer, &[Stroke::Insert('k')]).await;
     let screen = laid_out(&mut state);
     assert_eq!(screen.trail.last().map(String::as_str), Some("first"));
     assert_eq!(
-        scrolled(&screen).sight.top,
-        0,
-        "another page, from its first line"
+        scrolled(&screen).sight,
+        Sight::at_the_end(),
+        "the node's feed, at its end"
     );
 }
 
 #[tokio::test]
-async fn a_successors_page_starts_at_its_first_line() {
+async fn a_successors_receipt_starts_at_its_first_line() {
     let promoted = finished("01M7SCROLLPROMOTED00000000").await;
     let successor = finished("01M7SCROLLSUCCESSOR0000000").await;
-    let field = on_the_field(vec![stopped(&promoted.run_id)]);
+    let (field, _) = on_the_field(&[&promoted.run_id]).await;
     let mut state = field;
-    // The run opened, its following and its page handed back as the performer hands them.
-    let asked = state.update(Input::Stroke(Stroke::Enter));
-    let following = asked.iter().find_map(|request| match request {
-        Request::Perform(ticket, Operation::Follow { .. }) => Some(*ticket),
-        _ => None,
-    });
-    let following = following.expect("the run is followed");
-    for request in asked {
-        let Request::Perform(ticket, operation) = request else {
-            continue;
-        };
-        let (news, outcome) = performed(&promoted, operation).await;
-        for news in news.into_iter().take(1) {
-            state.update(Input::News(ticket, news));
-        }
-        if ticket != following {
-            state.update(Input::Outcome(ticket, outcome));
-        }
-    }
+    // The run opened, read whole as what the state follows.
+    state.update(Input::Stroke(Stroke::Enter));
+    let asked = state.update(Input::FollowNews(read_whole(&promoted).await));
+    verified(&mut state, &asked, &promoted).await;
     laid_out(&mut state);
     let screen = pressed(&mut state, Stroke::PageDown);
-    assert_eq!(scrolled(&screen).sight.top, A_PAGE);
-    // The work goes on in the successor: its page is read, and stands from its first line.
-    let read = Operation::Follow {
-        run: successor.run_id.clone(),
+    assert!(scrolled(&screen).sight.top > 0, "the receipt a page down");
+    // The work goes on in the successor, whose receipt stands from its first line.
+    let FollowNews::Whole { run, events } = read_whole(&successor).await else {
+        unreachable!("a run read whole");
     };
-    let (news, _) = performed(&successor, read).await;
-    let Some(News::Following(followed)) = news.into_iter().next() else {
-        panic!("a following reads the run first");
+    let handed_on = FollowNews::Run {
+        run: promoted.run_id.clone(),
+        news: RunNews::Successor { run, events },
     };
-    let asked = state.update(Input::News(
-        following,
-        News::Run(RunNews::Successor(followed)),
-    ));
-    assert!(
-        asked.iter().any(|request| matches!(
-            request,
-            Request::Perform(_, Operation::ReadPage { run }) if *run == successor.run_id
-        )),
-        "{asked:?}"
-    );
+    let asked = state.update(Input::FollowNews(handed_on));
+    verified(&mut state, &asked, &successor).await;
     let screen = laid_out(&mut state);
-    assert_eq!(scrolled(&screen).sight.top, 0, "the successor's page");
+    assert_eq!(scrolled(&screen).sight.top, 0, "the successor's receipt");
 }
 
-#[test]
-fn a_field_taller_than_its_region_keeps_the_run_pointed_at_in_sight() {
+/// The event chain of `bench`'s run, which `asked` asks verified as its receipt first
+/// shows, verified as the performer verifies it, and handed back to `state`.
+async fn verified(state: &mut State, asked: &[Request], bench: &Bench) {
+    let verifying = asked.iter().find_map(|request| match request {
+        Request::Perform(
+            ticket,
+            operation @ Operation::Evidence(EvidenceOperation::Verify { .. }),
+        ) => Some((*ticket, operation.clone())),
+        _ => None,
+    });
+    let (ticket, verify) = verifying.expect("the receipt's chain is verified as it first shows");
+    let (_, verified) = performed(bench, verify).await;
+    state.update(Input::Outcome(ticket, verified));
+}
+
+#[tokio::test]
+async fn a_field_taller_than_its_region_keeps_the_run_pointed_at_in_sight() {
     let runs: Vec<RunId> = (0..12)
         .map(|at| format!("01M7FIELD{at:017}").parse().expect("a run's id"))
         .collect();
-    let mut state = on_the_field(runs.iter().map(stopped).collect());
+    let listed: Vec<&RunId> = runs.iter().collect();
+    let (mut state, _) = on_the_field(&listed).await;
     laid_out(&mut state);
     for _ in 0..10 {
         state.update(Input::Stroke(Stroke::Insert('j')));

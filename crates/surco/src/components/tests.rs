@@ -42,6 +42,7 @@ fn evidence(lines: usize) -> Evidence {
             shown: "~/.yunta/runs/01K3W48MFW7H0ZZA5PZ07E5PH4/objects/9f2c".to_string(),
             path: PathBuf::from("/home/me/.yunta/runs/01K3W48MFW7H0ZZA5PZ07E5PH4/objects/9f2c"),
         }),
+        kept: None,
     }
 }
 
@@ -116,6 +117,7 @@ fn evidence_shows_at_most_six_lines_and_says_where_the_rest_is() {
     let short = plain(Evidence {
         tail: vec!["exit 1".to_string()],
         whole: None,
+        kept: None,
     });
     assert_eq!(
         short,
@@ -284,6 +286,7 @@ fn every_block() -> Doc {
         .with(printed)
         .with(decision())
         .with(fields)
+        .with(crate::components::feed::tests::scrolled_back())
         .with(next)
 }
 
@@ -412,7 +415,7 @@ fn a_checklist_marks_each_check_and_lines_up_what_it_found() {
     list.push(Found::Caution, "forge", "github acme/web, reachable");
     list.push(
         Found::Problem,
-        "codex/codex-model (executor, planner fallback, reviewer)",
+        "codex/codex-model (executor, planner's 2nd candidate, reviewer)",
         "session died",
     );
     let holds = list.holds();
@@ -421,7 +424,7 @@ fn a_checklist_marks_each_check_and_lines_up_what_it_found() {
         [
             "  + git    commits as Ada <ada@example.com>",
             "  ^ forge  github acme/web, reachable",
-            "  ! codex/codex-model (executor, planner fallback, reviewer)",
+            "  ! codex/codex-model (executor, planner's 2nd candidate, reviewer)",
             "           session died",
         ]
     );

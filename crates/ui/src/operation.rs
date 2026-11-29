@@ -10,7 +10,7 @@
 
 use std::mem::{discriminant, Discriminant};
 
-use yunta_api::{FieldReach, ProjectSetup, RunRequest};
+use yunta_api::{ProjectSetup, RunRequest};
 use yunta_core::{
     Answer, NodeId, OptionId, PackRef, PackScope, RunId, WorkflowName, WorkflowShape,
 };
@@ -26,12 +26,31 @@ pub enum Operation {
     /// set up, or one set up.
     ReadRepository,
     /// What setting the repository up finds: what it runs, the adapters this machine
-    /// answers for and the runners its workflows propose. The performer holds the
-    /// project detected under this work's ticket, for its setup to write.
+    /// answers for, the runners its workflows propose and who git commits as. The
+    /// performer holds the project detected under this work's ticket, for its setup to
+    /// write.
     DetectProject,
+    /// The pack a setup installs ([`SetupPack::of_this_binary`]) fetched, unless the repository
+    /// vendors it already or its user's packs hold it: work of its own, asked beside the
+    /// detection as the setup opens, so a person waits for the slower of the two. It needs
+    /// nothing the detection finds; the performer holds its copy with the project the
+    /// detection keeps, whichever lands second.
+    ///
+    /// [`SetupPack::of_this_binary`]: yunta_api::SetupPack::of_this_binary
+    FetchSetupPack,
+    /// The pack a setup installs fetched for a copy of the repository's own where its user's
+    /// packs hold it already, which [`Operation::FetchSetupPack`] reads and fetches nothing
+    /// for: asked once a person chose to install it into this project and writes the setup,
+    /// its copy held with the project as that one's is.
+    FetchSetupPackForTheProject,
     /// `setup` written into the repository whose project the performer holds under
-    /// `held`, the ticket that detected it.
-    WriteSetup { held: Ticket, setup: ProjectSetup },
+    /// `held`, the ticket that detected it, after the pack held with it is installed where
+    /// `pack` says so.
+    WriteSetup {
+        held: Ticket,
+        setup: ProjectSetup,
+        pack: InstallsThePack,
+    },
     /// The workflows the repository can run.
     ReadCatalog,
     /// What is done to a workflow the catalog offers, or to the repository's cases.
@@ -40,29 +59,15 @@ pub enum Operation {
     Pack(PackOperation),
     /// What a run leaves: its receipt, its verification, its page for a browser.
     Evidence(EvidenceOperation),
-    /// The runs as far as `reach` reaches.
-    Field { reach: FieldReach },
-    /// `run` followed while it moves, onto the successor a promotion hands the work to.
-    Follow { run: RunId },
-    /// `run`'s page.
-    ReadPage { run: RunId },
-    /// The page of `run`'s node `node`.
-    ReadNodePage { run: RunId, node: NodeId },
-    /// The round of questions `run` is parked on.
-    ReadQuestions { run: RunId },
-    /// The decision `run` waits on, with the documents it shows.
-    ReadDecision { run: RunId },
-    /// What `run` spent, as `yunta stats` reads it.
-    ReadStats { run: RunId },
+    /// The pull request of the gate `run` waits at, polled once on the run's forge,
+    /// which reads it and changes nothing.
+    ReadPullRequest { run: RunId },
     /// The past runs of the workflow called `workflow`, as `yunta stats --workflow`
     /// reads them.
     ReadHistory { workflow: WorkflowName },
     /// The workflow the catalog offers as `workflow`, drawn as written, as `yunta
     /// graph` draws it.
     ReadGraph { workflow: String },
-    /// The workflow `run` froze, drawn with each node labelled with what the run's
-    /// log derives for it, as `yunta graph --run` draws it.
-    ReadRunGraph { run: RunId },
     /// `option` recorded on the decision `run` waits on, with the `words` it was chosen
     /// with, and the run handed on to a detached resume.
     Decide {
@@ -93,24 +98,40 @@ pub enum Operation {
     Collect { dry_run: bool },
 }
 
+/// Whether a setup's write installs the pack fetched with the project, and into which store,
+/// as `yunta pack add --yes` installs it, with `--global` for the user's, its audit read by
+/// the person who said so: where none was fetched, the setup is written alone either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallsThePack {
+    /// Installed into the store the scope names: this project's, or the user's, which every
+    /// project reads.
+    Into(PackScope),
+    No,
+}
+
+impl InstallsThePack {
+    /// The store the pack goes into where it is installed; none where it is not.
+    pub(crate) fn goes(self) -> Option<PackScope> {
+        match self {
+            InstallsThePack::Into(scope) => Some(scope),
+            InstallsThePack::No => None,
+        }
+    }
+}
+
 impl Operation {
     /// Whether the operation only reads, so one asked again supersedes one of its kind
     /// still under way, whose answer would be stale by the time it came.
-    pub(crate) fn reads(&self) -> bool {
+    pub fn reads(&self) -> bool {
         match self {
             Operation::ReadRepository
             | Operation::DetectProject
+            | Operation::FetchSetupPack
+            | Operation::FetchSetupPackForTheProject
             | Operation::ReadCatalog
-            | Operation::Field { .. }
-            | Operation::Follow { .. }
-            | Operation::ReadPage { .. }
-            | Operation::ReadNodePage { .. }
-            | Operation::ReadQuestions { .. }
-            | Operation::ReadDecision { .. }
-            | Operation::ReadStats { .. }
+            | Operation::ReadPullRequest { .. }
             | Operation::ReadHistory { .. }
-            | Operation::ReadGraph { .. }
-            | Operation::ReadRunGraph { .. } => true,
+            | Operation::ReadGraph { .. } => true,
             Operation::Doctor { sessions } => !sessions,
             Operation::Collect { dry_run } => *dry_run,
             Operation::Workflow(work) => work.reads(),
@@ -141,21 +162,16 @@ impl Operation {
             | Operation::Collect { dry_run: false } => true,
             Operation::ReadRepository
             | Operation::DetectProject
+            | Operation::FetchSetupPack
+            | Operation::FetchSetupPackForTheProject
             | Operation::WriteSetup { .. }
             | Operation::ReadCatalog
             | Operation::Workflow(_)
             | Operation::Pack(_)
             | Operation::Evidence(_)
-            | Operation::Field { .. }
-            | Operation::Follow { .. }
-            | Operation::ReadPage { .. }
-            | Operation::ReadNodePage { .. }
-            | Operation::ReadQuestions { .. }
-            | Operation::ReadDecision { .. }
-            | Operation::ReadStats { .. }
+            | Operation::ReadPullRequest { .. }
             | Operation::ReadHistory { .. }
             | Operation::ReadGraph { .. }
-            | Operation::ReadRunGraph { .. }
             | Operation::Decide { .. }
             | Operation::Answer { .. }
             | Operation::Resume { .. }

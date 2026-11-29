@@ -37,5 +37,6 @@ fn the_binary_without_a_subcommand_outside_a_repository_says_where_it_works() {
     assert!(output.status.success(), "{}", stderr(&output));
     let said = stdout(&output);
     assert!(said.contains("not in a repository"), "{said}");
+    assert!(said.contains("yunta pack list --global"), "{said}");
     assert!(said.contains("yunta --help"), "{said}");
 }

@@ -540,7 +540,7 @@ documents Yunta reads and validates
   workflow     the nodes a run executes, and how they connect
 
 next
-  yunta schema <document>          the shape to write
+  yunta schema <document>          a document's shape
   yunta schema <document> --json   the JSON Schema an editor validates against
 ```
 
@@ -686,27 +686,176 @@ node the run keeps reroutes to or reads from.
 
 ## The application at a terminal
 
-`yunta` alone, at a terminal that draws, opens Yunta's application on the field of the
-repository's runs, the run that needs you first. Through a pipe, or with `TERM=dumb`, it
-prints the field as `yunta list --runs` does. Outside a repository it opens on what to run
-instead; in a repository Yunta was never set up in, on its setup; in one with no run yet,
-on the first run, which asks what to build.
+`yunta` alone, at a terminal that draws, opens Yunta's application. Through a pipe, or
+with `TERM=dumb`, it prints the field as `yunta list --runs` does. In a repository it opens
+on the field of the repository's runs, the run that needs you first; in a repository Yunta
+was never set up in, on its setup; in one set up with no run yet, on the first request,
+which asks what to build. Outside a repository it says that Yunta works in one, `e`
+opens the runs on this machine, and `p` the user's packs, which belong to no repository:
+the packs' page on them alone, as `yunta pack list --global` lists them there, with no `g`
+to turn to a project's and no `n`, and `esc` back.
+
+Every screen stands in one frame. The top row names where you are and, at its right, how
+many of the runs followed need you and how many stalled. The last row says the keys of the
+screen, and the row above it names the run that needs you, `a` going there; right after a
+key that acts, that row says once what the act came to. `?` lists every key the screen
+takes, those the last row leaves out among them, each with what it does, and `/` opens the
+palette: what can be done from here, each row what it does, the key that does it there
+where one does, and the command that does the same at a shell, narrowed by what is typed,
+`enter` taking a row. On a screen where a line is typed every key types, `/` and `?` among
+them.
 
 The application follows runs and never runs one: a run it starts is handed to an engine
 of its own, as `yunta run --detach` hands it, and the application reads its log as
-`yunta status <run> --follow` does. Leaving leaves every run where it stands.
+`yunta status <run> --follow` does. The field and a run's screen move as their runs do,
+with no key to press, and a run stays followed under every screen opened over it. Leaving
+leaves every run where it stands.
 
-The last row says the keys of the screen; `?` lists every key it takes, and `/` opens the
-palette: what can be done from here, each row the command that does the same at a shell,
-narrowed by what is typed, `enter` taking a row. On the field, `enter` opens the run
-pointed at, `w` the workflows and `m` doctor. On a run, `a` answers what it waits on and
-`p` reads the plan it waits on, where it does; `s` and `g` open its numbers and its graph,
-`o` its page in a browser, and `e` the receipt of a run that finished. `esc` goes back where you came from, and `q` leaves. Ctrl-C leaves with
-the code an interrupt exits with, and Ctrl-Z stops it as any program, `fg` bringing it
-back.
+The field lists the runs by what you can do about them: one asking at its terminal now,
+those that need you, the oldest first, the stalled, the ones you stopped, the ones still
+moving, and those whose log or manifest does not read back. A run's row says its handle,
+its mode, a furrow of its nodes, what holds it and how long it has stood there. From 102
+columns the run pointed at stands at a glance beside the list: its workflow, its mode and
+how it stands, how far it has come, what it spent, its slowest nodes, its branch, and what
+you can do about it, a key each; on a narrower terminal what you can do stands under the
+list. `j` and `k` move along the runs, and `enter` opens the one pointed at. `space` marks
+a run, and `x` closes the marked runs, or the one pointed at, after one confirmation that
+names each, and each it leaves open with why; `r` resumes the run pointed at where it can
+be resumed, `c` stops it where it moves, once you confirm, and `s` opens what it cost. `d`
+lists the closed runs too, and `e` the runs of the whole machine; each again goes back.
+Outside a repository the field stands at the machine's reach alone. `w` opens the
+workflows and `m` the machine. `esc` does nothing there, and `q` leaves.
+
+`n` opens a new run wherever nothing is typed and no prompt stands, in a repository Yunta
+was set up in, and the field's first row says so; elsewhere nothing names a new run.
+
+The first request asks what you want to build over the box you type in, which shows what a
+request reads like while it is empty, and lists under it the workflows this repository can
+run, each with what it does. Every key types there: `enter` goes on to a new run with what
+is typed, and `esc` goes to the field, which takes the first request's place. With no run
+yet the field holds its first row alone, and `n` there asks the same question for a new
+run. A run started elsewhere meanwhile shows in the counts at the top and in the row over
+the keys, and what is typed stays.
+
+A new run is one screen with a row for the request, the workflow, each other input the
+workflow takes, its mode and the adapter, which open on what `yunta run` takes when none is
+named, and under them what the chosen workflow runs in the chosen mode and where it stops
+for you. `tab` and `shift-tab` move from row to row; on a row that is typed every key
+types, `↑` and `↓` move along the workflows, and `←` and `→` change the mode or the adapter.
+The adapter row offers the adapters the runners in `config.yaml` name, so where they name
+none it holds only the runners' own choice. The workflows that ran most here stand first.
+From 102 columns, beside the rows, stand what the chosen workflow usually took here and
+what this machine answers for; on a narrower terminal, what of the machine stands in the
+way of the run stays under the rows. `enter` starts the run `yunta run --detach` would
+start with the same choices, and its screen takes the new run's place; what `yunta run`
+would refuse, an input left empty, is said under that input's row. `esc` goes back with
+what was typed kept: in the first request's line, or for the next new run.
+
+A setup is one screen of what the repository was found to be, a fact a row, who would do
+its work, a role a row with its adapters in order, and the row that writes it all, where
+the pointer starts. `j` and `k` move along the rows that change: `enter` on the name or the
+base opens a line typed under it, where an empty line keeps what stands, and on a role the
+adapters this machine answers for, `←` and `→` choosing one, `enter` taking it and then a
+line for its model, which an empty line leaves to the adapter's CLI; `esc` gives the row
+back. A role keeps the other adapters after the one taken, in the order they were found.
+The `workflow` row says whether the setup fetched `yunta/fragua` from the Yunta repository
+at the tag of this binary's version, or why it could not, or that the repository or the
+user's packs hold it already, in which case nothing is fetched. Where it can go either way,
+`enter` on that row offers where it goes, `this project` or `every project`, `←` and `→`
+choosing one and `enter` taking it: where no store holds it, this project stands, and every
+project installs it among the user's packs, as `yunta pack add --global` does; where the
+user's packs hold it, every project stands, which installs nothing, and this project
+fetches a copy the repository keeps of its own. `enter` on the last row writes what
+`yunta init -i` writes with the same answers. Where the write installs the pack it first
+shows the pack's audit, as `yunta pack add` shows it before it installs, which the arrows
+scroll and `esc` leaves for the rows; `enter` there asks once, naming what is written,
+where the pack goes and the commands that do the same at a shell, and `enter` installs the
+pack and writes the setup, where `esc` writes the setup without it. What was written
+stands then, with what the installed pack still needs of the project, and `enter` goes on
+to the first request.
+`q` leaves with nothing written, and `a` opens the run the row above the keys names over
+the setup, which `q` comes back to.
+
+A run's screen says across its top how the run stands and how far it has come; from 102
+columns its nodes stand beside what is shown, and its foot says what the run has spent.
+What is shown follows the run as it moves: the node at work and what it does as it
+happens, the newest last; a loop's board of tasks; or the findings reviewers post and the
+answers they get, where `j` and `k` move along the findings and `tab` hands them to the
+nodes and back. Scrolled back, what a node does stays where you left it, counting what
+comes under it, until `End`, `f` or scrolling to its last row takes it to its end again. A
+run that stands still says why: a pause nothing here answers, no room left on the disk,
+nodes left half done, a stop, or no process driving it. A run that waits on its pull
+request shows how the forge's review of it stands, and `o` opens it.
+
+`j` and `k` move along the run's nodes, the node pointed at shown as it stands, with what
+it handed over and what it does, and the trail names it; `f` gives the pointer back to the
+run. The arrows, `PgUp`, `PgDn`, `Home`, `End` and the space bar move through what is shown.
+`a` goes where the row above the keys says: to what the run waits on you for, or to the run
+it names, in place of this one. `r` continues the run from its log and `x` closes it where
+the last row names them; elsewhere the palette takes them where the run offers them. On a
+run with no room left on the disk, `u` opens upkeep over it, which makes room once you
+confirm it. `s` and `g` open its numbers and its graph, and `o` its page in a browser. `c`
+stops the run, `e` writes the receipt of a run that finished, and `v` verifies the evidence
+of a run that finished or whose log broke: the palette lists them with their keys. The
+palette also opens the run's whole chronicle, every moment of it as
+`yunta status <run> --follow` says each, the newest last, which keeps to its end the same
+way. `q` and `esc` leave the run for the field, which says until the next key whether the
+run keeps going, waits on someone or ended.
+
+A run that finished shows its receipt: its criteria, its baseline, its scope, its review and
+its event chain, each checked, then what it cost, what it changed and its pull request, and,
+for a run that reports, the findings that block it. Showing it verifies the event chain once
+and writes nothing; `e` writes `receipt.md`. A run that failed shows how, at the node that
+failed, and one whose log broke shows where the log stops making sense. A run promoted to
+another mode names its successor, which takes the screen as it comes while the pointer is
+the run's; where you point at a node, the screen stays on the run until `f` gives the
+pointer back, and the successor takes it then.
+
+A run that waits on you shows what it asks in place, and `esc` puts it aside with nothing
+recorded, pointing at the node that asks; `a` or `f` brings it back as you left it, and
+`esc` again leaves the run. A round of questions stands in place of the nodes and what is
+shown: every key types there or chooses with the arrows, `enter` answers and `shift-tab`
+goes back. A gate that shows its plan, where the plan's work has changed no file yet, shows
+the plan's desk between the rule and the row above the keys, on the plan's first task, its
+keys as the next section says. Any other decision shows its card at the foot of what is
+shown, under what the decision rests on, which the arrows scroll: `j`, `k`, `tab` or a
+number choose an option, `enter` answers and `n` adds a note. An option that asks for
+words, or a note, asks for them under the options, and `esc` there goes back to the
+options. Where the card offers the plan, `r` turns it to the plan's desk in its place, and
+`esc` there brings the card back. A decision answered elsewhere meanwhile, at a shell or by
+a session, takes its prompt away, and what was typed on it with it: the row above the keys
+says who answered. A run parked on a child run it started shows the child in its place, the
+trail naming the run and the node that started the child before it: there `esc` goes up to
+the run, pointed at that node, and `f` shows the child again.
+
+The workflows, which `w` opens, list what this repository can run, the most run here first,
+with what the one pointed at does beside them: `enter` opens a new run of it, `c` checks it
+as `yunta check` does, `g` draws its graph and `h` reads its past runs; `n` asks for a new
+workflow, `t` runs the repository's cases, `p` opens the packs and `s` the shapes of the
+documents Yunta reads. On the packs, `a` audits the one pointed at, `u` updates it, `x`
+removes it, `i` installs one and `n` writes a new one; `g` turns to the user's packs, which
+every project reads, and back, and what the keys do there they do to the user's packs, as
+`--global` does at a shell; the trail names them, and a pack this project holds a copy of
+its own of says that this project reads its own copy. The machine, which `m` opens, shows
+what `yunta doctor` checks, `f` every check on its own row and `s` a session per binding
+once you confirm what it spends; there `u` opens upkeep, whose `c` removes what `yunta gc`
+removes once you confirm it. A run's numbers, its graph, its whole chronicle, its receipt,
+its verification and its page for a browser are pages too. A page stands in the frame of
+the screen it was opened over, its counts and the row above the keys included: `esc` goes
+back where you came from, and `q` goes down to the field under it, or back to the screen
+the application opened on where no field stands under it. `n` and `a` act on a page as
+anywhere, but where the page takes the key for an act of its own, as the workflows and the
+packs do.
+
+`q` leaves the application from the field and a setup; outside a repository `q` and `esc`
+leave. Ctrl-C leaves from anywhere, with the code an interrupt exits with, and Ctrl-Z
+stops it as any program, `fg` bringing it back.
 
 It needs 60 columns by 14 rows, and says so under them. It never takes the mouse:
-selecting and copying text works as at the shell.
+selecting and copying text works as at the shell. Where the glyphs are ASCII
+([compatibility](compatibility.md#glyphs)), every text a screen shows takes its ASCII
+form, so each row ends at the terminal's edge; a page a command prints keeps every
+character it holds.
 
 ## Reviewing what a gate approves
 
@@ -737,10 +886,12 @@ opens on what it is: how many tasks in how many steps, what it decided for you, 
 it risks and leaves out, what keeps it from being proven when anything does, and
 what you asked the run for, quoted from the input the workflow declares as the
 request. Then the change: its description whole, with each diagram its author drew —
-in boxes on a terminal, as the Mermaid itself on a forge and in a file; each choice
-the plan made for you, what it chose instead of what and why; what you already
-answered when the run asked; what it leaves out and its design; its risks are said
-once, beside the decision. Then the
+in boxes on a terminal, as the Mermaid itself on a forge and in a file; every choice
+the plan made for you, in its order, what it chose instead of what and why, and
+beside a choice that restates what you answered when the run asked, your answer,
+after the question as you were asked it where the plan words the question
+otherwise; what it leaves out and its design; its risks are said once, beside the
+decision. Then the
 steps, each task under the step it runs in and the order they wait on each other in,
 drawn; and task by task a card: what you will see once it is done, the files it
 changes, the shapes of another task it builds on, what it keeps, what it implies and
@@ -812,15 +963,21 @@ forge the page ends on the question, what weighs on it and each option with what
 asks again.
 
 `r` opens the plan on the terminal's other screen, and `yunta review <run>` opens the
-application on it, over the run and the field, for a run parked on the decision: `esc`
-there goes back to the run, then the field. `j` and `k` go from task to task, the arrows, `PgUp`,
-`PgDn` and `space` move what is being read, and the mouse's wheel does too, with
-selecting text still working. `p` turns a task's card over to what proves it, and `d`
-shows what was decided, what the plan risks and what it leaves out. A number chooses an
-option and `enter` confirms it, since a person reading has their hands on the keyboard;
-an option that asks for words goes back to the card with its field open. `esc` goes
-back. Under 90 columns the rail goes and the pane says which task it is; under 12 rows
-or 40 columns `r` prints the plan above the card instead.
+run's screen in the application on it, the plan's desk in place, for a run parked on the
+decision: `esc` there puts the plan aside on the run, and `esc` again, or `q`, goes to the
+field. The desk reads the plan alone: what it says of itself, then each task; what else
+the gate shows is on the printed page. `j`, `k` and `tab` go from task to task, the arrows,
+`PgUp`, `PgDn` and `space` move what is being read, and the mouse's wheel does too, with
+selecting text still working. `p` turns a task's card over to what proves it, each test
+with what it proves and the command that runs it, and `d` shows every decision the plan
+made, with what it chose and why; the rail counts what the plan risks and what it leaves
+out, which its printed page says whole. A number chooses an option and `enter` confirms
+it, since a person reading has their hands on the keyboard;
+an option that asks for words then asks for them at the desk's foot, in place of the
+options, the plan still above: `enter` sends them, an empty line is refused, and `esc`
+goes back to the options, as it goes back from the desk itself. Under 90 columns the rail
+goes and the pane says which task it is; under 12 rows or 40 columns `r` prints the plan
+above the card instead.
 
 What weighs on the decision is said last on the page, right above the card, or between
 the question and its options on a forge: on a terminal the last lines printed are the

@@ -82,6 +82,32 @@ fn doctor_flags_a_pack_whose_requires_the_local_config_cannot_satisfy() {
     );
 }
 
+/// A pack among the user's packs, which every project reads, is named so on its rows, with
+/// the fix a project's pack is given: declarations in the project's config, no `--global`.
+#[test]
+fn doctor_says_a_users_pack_is_among_the_users_packs() {
+    let (root, upstream, home) = setup();
+    let repo = root.path().join("repo");
+    let source = upstream.to_str().unwrap();
+    let add_out = yunta_in!(&repo, &home, &["pack", "add", "--global", source]);
+    assert!(add_out.status.success(), "{}", stderr(&add_out));
+
+    let text = stdout(&yunta_in!(&repo, &home, &["doctor"]));
+
+    let users = "pack acme/review-pack among the user's packs";
+    let gaps = yunta_testkit::checks(&text, users);
+    assert!(
+        gaps.iter()
+            .any(|said| said.starts_with("requires runner `reviewer`, which `runners:`")),
+        "{text}"
+    );
+    assert!(
+        yunta_testkit::hung(&text, users, "fix")
+            .is_some_and(|fix| fix.starts_with("declare a runner in .yunta/config.yaml")),
+        "{text}"
+    );
+}
+
 /// A required runner that still sets `permissions` is refused by `check`, and
 /// `doctor` names it on the same pack with the same sentence.
 #[test]
@@ -212,7 +238,7 @@ fn a_pack_runner_is_declared_on_an_adapter_this_machine_answers_for() {
     );
     assert!(
         text.lines()
-            .any(|line| line.trim() == "- { adapter: claude-code, model: <model> }"),
+            .any(|line| line.trim() == "- { adapter: claude-code }"),
         "{text}"
     );
 }
@@ -333,8 +359,8 @@ fn doctor_session_names_every_runner_that_reaches_a_binding() {
         &["doctor", "--session"],
     ));
     assert!(
-        text.contains("codex/codex-model (planner fallback, reviewer)"),
-        "each runner that reaches it, and which of them falls back to it: {text}"
+        text.contains("codex/codex-model (planner's 2nd candidate, reviewer)"),
+        "each runner that reaches it, and where among that runner's candidates: {text}"
     );
     assert!(
         text.contains("codex/other-model (planner)"),

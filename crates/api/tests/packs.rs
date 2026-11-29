@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use yunta_api::{Error, Remark, Stop, Workspace};
+use yunta_core::disk::SystemDisk;
 use yunta_core::pace::Pace;
 use yunta_core::persisted::PersistedDoc;
 use yunta_core::refusal::PackRefusal;
@@ -20,6 +21,11 @@ use yunta_engine::lock::{self, Acquired, Contention, SystemProbe};
 use yunta_render::refusal::Refused;
 use yunta_testkit::{git, init_repo};
 use yunta_testkit_core::FixedClock;
+
+#[path = "packs/at_a_directory.rs"]
+mod at_a_directory;
+#[path = "packs/reaching_past.rs"]
+mod reaching_past;
 
 /// How long the test gives the install to write before it looks: many polls
 /// of a waiting pack command, and far longer than a local clone, vendor and
@@ -170,6 +176,13 @@ async fn a_relative_source_is_read_from_the_workspace() {
         .exists());
 }
 
+/// A repository at `repo` with `.yunta/`, and a workspace working in it.
+fn project(repo: &Path, root: &Path) -> Workspace {
+    std::fs::create_dir_all(repo.join(".yunta")).unwrap();
+    init_repo(repo);
+    workspace(repo, root)
+}
+
 /// With no home and no `YUNTA_HOME` there is no state root, so there are no
 /// user's packs to list, install or remove: asking for them fails, saying
 /// why, and this project's packs are still there to act on.
@@ -242,15 +255,26 @@ fn workspace(repo: &Path, root: &Path) -> Workspace {
         clock: Arc::new(FixedClock),
         ids: Arc::new(SystemIdSource),
         secrets: Arc::new(ProcessSecrets),
+        forges: Arc::new(yunta_api::DeclaredForge),
         binary: "yunta".into(),
+        disk: Arc::new(SystemDisk),
     }
 }
 
 /// A pack repository at `dir`, `acme/review-pack`, with one workflow and no
 /// executors, committed.
 fn pack_repo(dir: &Path) {
-    std::fs::create_dir_all(dir.join("workflows")).unwrap();
+    std::fs::create_dir_all(dir).unwrap();
     init_repo(dir);
+    write_pack(dir);
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", "v1"]);
+}
+
+/// The files of `acme/review-pack` written at `dir`: its manifest and its one
+/// workflow.
+fn write_pack(dir: &Path) {
+    std::fs::create_dir_all(dir.join("workflows")).unwrap();
     std::fs::write(
         dir.join("pack.yaml"),
         "name: review-pack\n\
@@ -266,8 +290,6 @@ fn pack_repo(dir: &Path) {
         "name: review\nnodes:\n  - id: noop\n    kind: bash\n    run: \"true\"\n",
     )
     .unwrap();
-    git(dir, &["add", "."]);
-    git(dir, &["commit", "-q", "-m", "v1"]);
 }
 
 /// The entry another pack command writes while the test holds the packs.
