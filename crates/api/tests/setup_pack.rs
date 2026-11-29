@@ -7,11 +7,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use yunta_api::{ProposedRunners, SetupPack, Stop, Workspace};
+use yunta_api::{ProposedRunners, SetupPack, SetupPackFound, Stop, Workspace};
 use yunta_core::disk::SystemDisk;
 use yunta_core::process::SearchPath;
 use yunta_core::{Env, PackRef, PackScope, ProcessSecrets, RunnerName, SystemIdSource};
-use yunta_testkit::reference_pack::{ReferencePack, FRAGUA, VERSION_TAG, YUNTA_REPOSITORY};
+use yunta_testkit::reference_pack::{
+    out_of_reach, ReferencePack, FRAGUA, VERSION_TAG, YUNTA_REPOSITORY,
+};
 use yunta_testkit::{git_output, init_repo, write};
 use yunta_testkit_core::FixedClock;
 
@@ -100,8 +102,8 @@ async fn the_user_s_packs_propose_as_they_will_once_the_project_installs_its_pac
     let root = tempfile::tempdir().expect("a temporary root");
     let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
     let users = root.path().join("home/packs");
-    user_pack(&users, ("acme", "docs-pack"), "docs", DOCS);
-    user_pack(&users, ("yunta", "fragua"), "audit", AUDIT);
+    stored_pack(&users, ("acme", "docs-pack"), "docs", DOCS);
+    stored_pack(&users, ("yunta", "fragua"), "audit", AUDIT);
     let proposing = never_set_up(root.path(), "proposing");
     let installed = never_set_up(root.path(), "installed");
 
@@ -123,10 +125,55 @@ async fn the_user_s_packs_propose_as_they_will_once_the_project_installs_its_pac
     );
 }
 
-/// A pack of the user's, `publisher/name`, under `packs`, the user's store's packs,
+/// Where the user's packs, which every project reads, hold the setup's pack and the
+/// repository does not, the setup reads the user's copy, at the version its manifest names,
+/// and fetches nothing, its git pointed where no repository stands; the project proposes the
+/// user's copy's roles. Where the repository vendors a copy of its own, that one is read.
+#[tokio::test]
+async fn the_users_copy_of_the_setups_pack_is_read_and_nothing_is_fetched() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    stored_pack(
+        &root.path().join("home/packs"),
+        ("yunta", "fragua"),
+        "audit",
+        AUDIT,
+    );
+    let repo = never_set_up(root.path(), "among-the-users");
+    let nowhere = out_of_reach(&root.path().join("nowhere"));
+    let workspace = workspace_reaching(&repo, root.path(), nowhere);
+    let stop = Stop::new();
+
+    let found = SetupPack::of_this_binary().found(&workspace, &stop).await;
+
+    let Ok(SetupPackFound::AmongTheUsers { version }) = found else {
+        panic!("the user's copy is read, nothing fetched");
+    };
+    assert_eq!(version, "0.1.0");
+    let detected = workspace
+        .detect_project(false, &stop)
+        .await
+        .expect("what setting it up finds");
+    let roles: Vec<&str> = (detected.draft.proposed.roles().iter())
+        .map(RunnerName::as_str)
+        .collect();
+    assert_eq!(roles, ["auditor"], "the user's copy's roles");
+    stored_pack(
+        &repo.join(".yunta/packs"),
+        ("yunta", "fragua"),
+        "audit",
+        AUDIT,
+    );
+    let vendored = SetupPack::of_this_binary().found(&workspace, &stop).await;
+    assert!(
+        matches!(vendored, Ok(SetupPackFound::Vendored)),
+        "the repository's own copy is read first"
+    );
+}
+
+/// A pack, `publisher/name`, under `packs`, a store's packs, the user's or a repository's,
 /// declaring the one workflow `text` at `workflows/<workflow>.yaml`, written straight into
 /// the store as an install leaves it.
-fn user_pack(packs: &Path, (publisher, name): (&str, &str), workflow: &str, text: &str) {
+fn stored_pack(packs: &Path, (publisher, name): (&str, &str), workflow: &str, text: &str) {
     let dir = packs.join(publisher).join(name);
     write(
         &dir.join("pack.yaml"),
@@ -160,11 +207,13 @@ async fn the_setup_s_pack_is_cloned_at_its_tag_alone() {
     let reached = reference.reached_through_its_url();
     let workspace = workspace_reaching(&repo, root.path(), reached);
 
-    let fetched = SetupPack::of_this_binary()
-        .fetched(&workspace, &Stop::new())
+    let found = SetupPack::of_this_binary()
+        .found(&workspace, &Stop::new())
         .await
-        .expect("the setup's pack, fetched")
-        .expect("a repository that vendors no pack fetches it");
+        .expect("the setup's pack, fetched");
+    let SetupPackFound::Fetched(fetched) = found else {
+        panic!("a repository that vendors no pack, whose user's packs hold none, fetches it");
+    };
 
     let commits = git_output(fetched.checkout(), &["rev-list", "--count", "HEAD"]);
     assert_eq!(commits, "1", "the tag's commit alone");

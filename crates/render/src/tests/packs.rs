@@ -27,6 +27,7 @@ fn vendored(reference: &str, name: &str, tree: VendoredTree) -> VendoredPack {
         pack: reference.parse::<PackRef>().expect("a pack reference"),
         locked: yunta_core::yaml::parse::<PackLockEntry>(&entry).expect("a lock entry"),
         tree,
+        shadowed: false,
     }
 }
 
@@ -78,4 +79,52 @@ fn the_users_packs_match_their_goldens_in_every_environment() {
 fn the_packs_listed_whole_carry_no_pointer() {
     let drawn = Markdown.draw(&listed().document(&Markdown.look()));
     assert!(!drawn.contains('▸'), "{drawn}");
+}
+
+/// A user's pack the project holds a copy of too, listed in that project: its row ends
+/// saying the project reads its own, after whatever its tree says, and what the row finds
+/// stays what its tree says.
+#[test]
+fn a_users_pack_the_project_shadows_says_the_project_reads_its_own_copy() {
+    let shadowed = |pack: VendoredPack| VendoredPack {
+        shadowed: true,
+        ..pack
+    };
+    let listed = Listed::Locked {
+        scope: PackScope::User,
+        packs: vec![
+            shadowed(vendored("acme/lint", "lint", VendoredTree::AsLocked)),
+            shadowed(vendored("acme/review", "review", VendoredTree::Modified)),
+            vendored("acme/docs", "docs", VendoredTree::AsLocked),
+        ],
+        lock: "~/.yunta/yunta.lock".to_string(),
+    };
+    let drawn = Markdown.draw(&listed.document(&Markdown.look()));
+    let row = |pack: &str| {
+        drawn
+            .lines()
+            .find(|line| line.contains(pack))
+            .unwrap_or_else(|| panic!("no row of {pack}: {drawn}"))
+            .to_string()
+    };
+    assert!(
+        row("acme/lint").ends_with(
+            "v1.0.0 (3f9c2e1a0b4d), as its lock records it; this project reads its own copy"
+        ),
+        "{drawn}"
+    );
+    assert!(
+        row("acme/review").ends_with(
+            "modified: its files no longer match its lock; this project reads its own copy"
+        ),
+        "{drawn}"
+    );
+    assert!(
+        row("acme/docs").ends_with("as its lock records it"),
+        "{drawn}"
+    );
+    assert!(
+        drawn.contains("1 thing worth a look") && !drawn.contains("problem"),
+        "a shadowed pack is no caution: {drawn}"
+    );
 }

@@ -24,15 +24,16 @@ mod field;
 mod machine;
 mod run;
 mod setup;
+mod signpost;
 mod start;
 
 pub use catalog::{
     auditing, cases_legend, catalog_legend, checking, enter_goes_back, fetched_legend, fetching,
     installing_pack, naming_legend, new_pack_asks, new_workflow_asks, pack_naming_legend,
-    pack_reference_asks, pack_source_asks, packs_legend, reading_the_packs, scaffolding,
-    shapes_legend, workflow_acts, writing_workflow, CASES, CASES_STOPPED, CHECK, INSTALL, NEW_PACK,
-    NEW_WORKFLOW, PACKS, PACK_LET_GO, READING_THE_WORKFLOWS, RUNNING_THE_CASES, WORKFLOWS,
-    WORKFLOWS_YOU_CAN_RUN,
+    pack_reference_asks, pack_source_asks, packs_legend, packs_place, reading_the_packs,
+    scaffolding, shapes_legend, users_packs_alone_legend, workflow_acts, writing_workflow, CASES,
+    CASES_STOPPED, CHECK, INSTALL, NEW_PACK, NEW_WORKFLOW, PACKS, PACK_LET_GO,
+    READING_THE_WORKFLOWS, RUNNING_THE_CASES, WORKFLOWS, WORKFLOWS_YOU_CAN_RUN,
 };
 pub use field::{
     field_legend, field_place, help_over_the_field, not_closed, NOTHING_TO_RESUME,
@@ -54,16 +55,16 @@ pub use run::{
 };
 pub use setup::{
     choosing_legend, setup_audit_keys_beyond, setup_audit_legend, setup_legend, setup_row_legend,
-    typing_legend, written_legend, wrote_the_setup, Kept, FINDING_WHAT_IT_RUNS, SETUP,
-    SETUP_LET_GO, WRITING_THE_SETUP,
+    typing_legend, where_it_goes_legend, written_legend, wrote_the_setup, Kept,
+    FINDING_WHAT_IT_RUNS, SETUP, SETUP_LET_GO, WRITING_THE_SETUP,
 };
+pub use signpost::{signpost_keys_beyond, signpost_legend};
 pub use start::{first_request_legend, new_run_legend, NewRunRow};
 
 use surco::components::{Binding, KeyList, Legend};
 use surco::doc::Doc;
 use surco::text::agreeing;
 use yunta_core::refusal::CloseRefusal;
-use yunta_core::step::{NextStep, Reach};
 use yunta_core::PackScope;
 
 use crate::ending::CloseLeaves;
@@ -115,9 +116,13 @@ pub enum Confirming {
         scope: PackScope,
     },
     /// Setting a repository up with the pack a setup installs, by its name: the pack
-    /// installed, then the setup written, which writes `writes`, each by its path in the
-    /// repository. Escape writes the setup without the pack.
-    SetUpWith { pack: String, writes: Vec<String> },
+    /// installed into the store `scope` names, then the setup written, which writes `writes`,
+    /// each by its path in the repository. Escape writes the setup without the pack.
+    SetUpWith {
+        pack: String,
+        writes: Vec<String>,
+        scope: PackScope,
+    },
     /// Opening a session on each agent binding.
     OpenSessions,
     /// Collecting what a dry run found.
@@ -151,7 +156,11 @@ impl Confirming {
             Confirming::InstallPack {
                 executors, scope, ..
             } => installed_with(executors, *scope),
-            Confirming::SetUpWith { pack, writes } => setup::setting_up_with(pack, writes),
+            Confirming::SetUpWith {
+                pack,
+                writes,
+                scope,
+            } => setup::setting_up_with(pack, writes, *scope),
             Confirming::OpenSessions => "It spends a prompt each.".to_string(),
             Confirming::Collect => "What it lists is removed for good.".to_string(),
         }
@@ -271,22 +280,6 @@ pub(crate) fn named(names: &[String]) -> String {
 /// The keys of a screen with nothing to do but leave.
 pub fn leaving_legend() -> Legend {
     Legend::new().key("q", PromptAct::Quit.said())
-}
-
-/// The keys the signpost takes beyond its legend, which help says: Escape leaves too.
-pub fn signpost_keys_beyond() -> Legend {
-    Legend::new().key(ESC, PromptAct::Quit.said())
-}
-
-/// The keys of the signpost, outside a repository: the runs on this machine, which the field
-/// lists at that reach, and leaving.
-pub fn signpost_legend() -> Legend {
-    let machine = NextStep::ListRuns {
-        reach: Reach::Machine,
-    };
-    Legend::new()
-        .key("e", crate::command::does(&machine))
-        .key("q", PromptAct::Quit.said())
 }
 
 /// What the palette is titled, over the screen it stands on: every act from where the

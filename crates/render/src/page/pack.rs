@@ -15,12 +15,17 @@ mod updated;
 pub use cases::Cases;
 pub use installed::{Installed, Need, Needs};
 pub use inventory::Inventory;
+pub(crate) use listed::whose_packs;
 pub use listed::{Listed, PointedPacks, VendoredPack, VendoredTree};
 pub use new_pack::{NewPack, NewPackCheck};
 pub use removed::Removed;
 pub use updated::Updated;
 
 use std::path::Path;
+
+/// Where a pack of the user's store stands, as a row about it says after the pack: among the
+/// packs every project reads.
+pub(crate) const AMONG_THE_USERS_PACKS: &str = "among the user's packs";
 
 /// What a symbolic link found in a pack's own tree is, wherever the tree is read, at its audit
 /// or against its lock: something a pack never ships. Not a link a pack's source holds as it is

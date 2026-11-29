@@ -64,9 +64,12 @@ async fn a_pack_removed_after_its_confirmation_leaves_the_listing_read_again() {
         shown.contains("none installed"),
         "the listing is read again: {shown}"
     );
-    let listed = workspace(&repo, root.path())
+    let listing = workspace(&repo, root.path());
+    let listed = listing
         .packs(PackScope::Project)
-        .and_then(|packs| packs.list())
+        .expect("this project's packs")
+        .list(&Stop::new())
+        .await
         .expect("the packs listed");
     assert!(listed.packs().is_empty());
 }
@@ -160,9 +163,12 @@ async fn a_pack_with_an_executor_installs_the_commit_its_audit_read() {
         "{}",
         main_region(&state)
     );
-    let listed = workspace(&repo, root.path())
+    let listing = workspace(&repo, root.path());
+    let listed = listing
         .packs(PackScope::Project)
-        .and_then(|packs| packs.list())
+        .expect("this project's packs")
+        .list(&Stop::new())
+        .await
         .expect("the packs listed");
     let yunta_render::page::pack::Listed::Locked { packs, .. } = listed else {
         panic!("the pack is installed: {listed:?}");
@@ -344,4 +350,60 @@ async fn a_refused_listing_of_the_packs_is_said_and_no_longer_said_to_read() {
         "{shown}"
     );
     assert_eq!(state.shown_under_way(), None);
+}
+
+/// A listing of the store the packs turned away from, refused after `g` turned them, is
+/// dropped as what it would have read is: reading the store turned to supersedes it, so it is
+/// let go, the store turned to stays said to be read, and nothing refused is said over it.
+#[tokio::test]
+async fn a_refused_listing_of_the_store_turned_away_from_is_dropped() {
+    let (mut state, _) =
+        on_the_field(&[&yunta_core::RunId::from("01M7PACKS00000000000000005")]).await;
+    state.update(Input::Stroke(Stroke::Insert('w')));
+    let asked = state.update(Input::Stroke(Stroke::Insert('p')));
+    let listing = asked.iter().find_map(|request| match request {
+        Request::Perform(ticket, Operation::Pack(PackOperation::List { .. })) => Some(*ticket),
+        _ => None,
+    });
+    let listing = listing.unwrap_or_else(|| panic!("the packs are listed: {asked:?}"));
+    let users = Operation::Pack(PackOperation::List {
+        scope: PackScope::User,
+    });
+    let turned = state.update(Input::Stroke(Stroke::Insert('g')));
+    assert!(
+        turned
+            .iter()
+            .any(|request| matches!(request, Request::Perform(_, work) if *work == users)),
+        "{turned:?}"
+    );
+    assert!(turned.contains(&Request::LetGo(listing)), "{turned:?}");
+
+    let refused = yunta_render::refusal::Refused::NoRunHere;
+    let said = refused.to_string();
+    state.update(Input::Outcome(listing, Outcome::Refused(refused)));
+
+    let shown = main_region(&state);
+    assert!(!shown.contains(&said), "{shown}");
+    let reading = yunta_render::screen::reading_the_packs(PackScope::User);
+    assert!(shown.contains(reading), "{shown}");
+    assert_eq!(state.shown_under_way(), Some(users));
+}
+
+/// Over the user's packs the trail names them where it names this project's `packs`: the
+/// listing, and where an install of one asks its source.
+#[tokio::test]
+async fn the_trail_names_the_users_packs_where_they_are_shown() {
+    let (mut state, _) =
+        on_the_field(&[&yunta_core::RunId::from("01M7PACKS00000000000000006")]).await;
+    let look = Markdown.look();
+    for stroke in ['w', 'p'] {
+        state.update(Input::Stroke(Stroke::Insert(stroke)));
+    }
+    assert_eq!(state.screen(&look).trail, ["yunta", "workflows", "packs"]);
+    state.update(Input::Stroke(Stroke::Insert('g')));
+    let users = ["yunta", "workflows", "the user's packs"];
+    assert_eq!(state.screen(&look).trail, users);
+    state.update(Input::Stroke(Stroke::Insert('i')));
+    let installing = ["yunta", "workflows", "the user's packs", "install"];
+    assert_eq!(state.screen(&look).trail, installing);
 }

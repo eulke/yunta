@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use yunta_core::refusal::{PackRefusal, PackVerb};
-use yunta_core::{PackAudit, PackLock, PackLockEntry, PackManifest, PackRef, PackStore};
+use yunta_core::{PackAudit, PackLock, PackLockEntry, PackManifest, PackRef, PackScope, PackStore};
 use yunta_engine::PackTree;
 
 use super::policy::PackPolicy;
@@ -104,6 +104,29 @@ impl FetchedPack {
     pub fn confirmed(mut self) -> Self {
         self.confirmed = true;
         self
+    }
+
+    /// This fetch installed into the store `scope` names instead, where a
+    /// person chose it after it was fetched for another: judged as a fetch for
+    /// that store is, refused where the store vendors it already, its
+    /// publisher is not allowed there or its executors are denied, so it
+    /// installs what `yunta pack add` with that store would. A fetch for that
+    /// store already is this one.
+    pub fn installing_into(self, scope: PackScope) -> Result<Self, Error> {
+        if self.store.scope() == scope {
+            return Ok(self);
+        }
+        let store = self.workspace.packs(scope)?.store;
+        let pack = self.manifest.reference();
+        refuse_vendored(&store, &pack)?;
+        let policy = PackPolicy::of(&self.workspace, scope)?;
+        policy.admit_publisher(pack.publisher())?;
+        policy.refuse_denied(&self.manifest, self.installing.verb())?;
+        Ok(FetchedPack {
+            store,
+            policy,
+            ..self
+        })
     }
 
     /// The workspace that installs the pack: the repository whose catalog reads

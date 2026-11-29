@@ -1359,7 +1359,7 @@ Its groups, each green before the next: the base; the reader; the fold; what a t
 
 **Dependencies:** Task 34
 
-**Files likely touched:** `crates/tui/goldens/targets/` (new): `first-request`, `field-empty`, `new-run`, `new-run-mode`, `new-run-inputs`, `new-run-refused`, `setup`, `setup-changing`, `setup-audit`, `setup-confirm`, `setup-written`, `setup-unreachable`, each in the four environments (new)
+**Files likely touched:** `crates/tui/goldens/targets/` (new): `first-request`, `field-empty`, `new-run`, `new-run-mode`, `new-run-inputs`, `new-run-refused`, `setup`, `setup-changing`, `setup-audit`, `setup-confirm`, `setup-written`, `setup-unreachable`, `setup-among-the-users`, `setup-where-it-goes`, `setup-confirm-every-project`, each in the four environments (new)
 
 **Estimated scope:** M
 

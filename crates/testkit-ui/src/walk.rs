@@ -12,12 +12,13 @@
 //! Where the application opens is told by the one reading it asks as it opens, of the
 //! repository it works in, which nothing asks again: the recordings a walk is answered from are
 //! made for one place and hold that reading as it reads there alone ([`Recordings::made`]), so
-//! a repository set up and the places nothing is set up in are walked apart, each a walk of its
-//! own held to the bound alone. A step the application is opened on opens in either place as
-//! that reading answers it, over the field or the first request in a repository set up, over
-//! the setup or the signpost elsewhere. What stands before that reading is answered, both walks
-//! reach, and so is what a setup written where nothing was set up leads on to: its first
-//! request, and the field once it holds a run, as in a repository set up.
+//! a repository set up, one never set up and no repository at all are walked apart, each a walk
+//! of its own held to the bound alone. A step the application is opened on opens in each place
+//! as that reading answers it, over the field or the first request in a repository set up, over
+//! the setup in one never set up, over the signpost outside one. What stands before that
+//! reading is answered, every walk reaches, and so is what a setup written where nothing was
+//! set up leads on to: its first request, and the field once it holds a run, as in a
+//! repository set up.
 //!
 //! The palette and help are opened over each state too, and a box the walk has not met yet is
 //! kept as a state of its own, which every check holds as it holds any: kept by the box, the
@@ -70,8 +71,8 @@ use seen::{opens_a_box, Seen};
 use strokes::strokes;
 
 /// The most states a walk visits before it calls the application endless, each walk held to
-/// it alone: over a quarter past the some 101,700 the larger reaches, the walk where nothing
-/// is set up, the runs whose scenes it opens among them, each told apart by what it follows
+/// it alone: over a quarter past the some 103,200 the largest reaches, the walk of a
+/// repository never set up, the runs whose scenes it opens among them, each told apart by what it follows
 /// and by the frame a run's screen draws of the field under it, and counted in states rather
 /// than seconds so the bound holds alike on a fast machine and on a slow runner beside the
 /// rest of the suite.
@@ -97,9 +98,10 @@ pub enum OpenedIn {
     /// A repository Yunta was set up in: its field, or its first request where it holds no
     /// run.
     SetUp,
-    /// A repository Yunta was never set up in, at its setup, or no repository, at the
-    /// signpost.
-    NotSetUp,
+    /// A repository Yunta was never set up in, at its setup.
+    NeverSetUp,
+    /// No repository, at the signpost.
+    Outside,
 }
 
 /// What a reader of the walk holds of what it reaches, on a thread of its own: the

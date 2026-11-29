@@ -1,10 +1,10 @@
 //! The walk, held whole: every state `yunta_testkit_ui`'s walk of the application opened in
 //! one place reaches, reached once and held to the interface's rules and to a terminal's
 //! layout alike. Each place is walked by a test of its own, which names this module and hands
-//! it the place: `walk_set_up`, a repository set up, and `walk_not_set_up`, a repository
-//! never set up and no repository at all, each with the bound's room to itself. The two never
-//! run at once, as a walk takes every core: they are two test targets, and cargo runs one
-//! target after another. The interface's rules are the test kit's ([`InterfaceChecks`]): no
+//! it the place: `walk_set_up`, a repository set up, `walk_never_set_up`, a repository never
+//! set up, and `walk_outside`, no repository at all, each with the bound's room to itself. No
+//! two run at once, as a walk takes every core: they are test targets of their own, and cargo
+//! runs one target after another. The interface's rules are the test kit's ([`InterfaceChecks`]): no
 //! work that stops, closes, removes or spends is asked but on its confirmation, every screen
 //! draws on Markdown and HTML, a trail that names a run names the one the state follows,
 //! every row of a palette and every help hold as every input does, a remark asks nothing,

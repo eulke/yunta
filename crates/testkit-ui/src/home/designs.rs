@@ -88,6 +88,9 @@ pub struct Figure {
 /// What a target's frames hold in place of the commit a pack is locked at.
 const COMMIT: &str = "{commit}";
 
+/// What a target's frames hold in place of the commit the user's `acme/tools` is locked at.
+const TOOLS_COMMIT: &str = "{tools}";
+
 /// What a place made alone keeps its runs in while it is: the cut they stand in, or the bench
 /// they were run on, each kept for its tree alone; a bench on the heap, since it is far the
 /// larger.
@@ -101,11 +104,13 @@ impl HomePlace {
     /// whole home builds it, with nothing else of the home beside it. The repository set up
     /// with no run is made under `root`, which keeps its state; so is the design's repository
     /// before its setup, its machine's CLIs and the Yunta repository its git reads, or the
-    /// directory no repository stands in where the pack a setup installs is out of reach; the
+    /// directory no repository stands in where the pack a setup installs is out of reach, and
+    /// the user's packs holding it where it stands among them; the
     /// design's repository set up with fragua stands in a cut of its own, which keeps its
     /// runs, its machine's CLIs under `root`; the repository set up with runs, on a bench of
     /// its own, which keeps its state; the repository with a pack installed under `root`,
-    /// beside the pack's own repository, with the commit it is locked at among its figures;
+    /// beside the pack's own repository, its user's packs holding a copy of that pack and
+    /// another, with the commits they are locked at among its figures;
     /// and a directory in no repository under `root`, which keeps its state.
     pub async fn made_alone(self, root: &Path) -> MadeAlone {
         match self {
@@ -128,27 +133,38 @@ impl HomePlace {
                     _runs: Some(Runs::Cut { _in: cut }),
                 }
             }
-            HomePlace::SettingUp | HomePlace::PackOutOfReach => {
-                let machine = vec![
-                    crate::sandbox::claude_answering(root),
-                    crate::sandbox::codex_answering(root),
-                ];
-                let git = match self {
-                    HomePlace::SettingUp => ReferencePack::made(&root.join(UPSTREAM)).reached(),
-                    _ => reference_pack::out_of_reach(&root.join(NOWHERE)),
-                };
-                let repository = designs_repository(root).await;
-                MadeAlone {
-                    workspace: workspace_reaching(&repository, root, machine, git),
-                    root: root.to_path_buf(),
-                    figures: Vec::new(),
-                    _runs: None,
-                }
-            }
+            HomePlace::SettingUp
+            | HomePlace::PackOutOfReach
+            | HomePlace::SettingUpAmongTheUsers => setting_up_alone(self, root).await,
             HomePlace::Worked => worked_alone().await,
             HomePlace::Packed => packed_alone(root).await,
             HomePlace::Outside => outside_alone(root).await,
         }
+    }
+}
+
+/// The design's repository before its setup made alone under `root`, which keeps its state, as
+/// `place` stands it: its machine's CLIs and the Yunta repository its git reads, or the
+/// directory no repository stands in where the pack a setup installs is out of reach; where
+/// the user's packs hold that pack, installed among them first.
+async fn setting_up_alone(place: HomePlace, root: &Path) -> MadeAlone {
+    let machine = vec![
+        crate::sandbox::claude_answering(root),
+        crate::sandbox::codex_answering(root),
+    ];
+    let git = match place {
+        HomePlace::PackOutOfReach => reference_pack::out_of_reach(&root.join(NOWHERE)),
+        _ => ReferencePack::made(&root.join(UPSTREAM)).reached(),
+    };
+    if place == HomePlace::SettingUpAmongTheUsers {
+        crate::sandbox::with_fragua_among_the_users_packs(root, git.clone()).await;
+    }
+    let repository = designs_repository(root).await;
+    MadeAlone {
+        workspace: workspace_reaching(&repository, root, machine, git),
+        root: root.to_path_buf(),
+        figures: Vec::new(),
+        _runs: None,
     }
 }
 
@@ -168,19 +184,31 @@ async fn outside_alone(root: &Path) -> MadeAlone {
 }
 
 /// The repository set up with a pack installed made alone under `root`, which keeps its state
-/// and the pack's own repository: the workspace the application opens in there, and the commit
-/// the pack is locked at as a screen says it, which git stamped with the time it was made.
+/// and the pack's own repository, its user's packs holding a copy of that pack and
+/// `acme/tools`: the workspace the application opens in there, and the commits the packs are
+/// locked at as a screen says them, which git stamped with the time they were made.
 async fn packed_alone(root: &Path) -> MadeAlone {
     let repository = crate::sandbox::with_a_pack_installed(root).await;
-    let commit = crate::sandbox::commit_of(&crate::sandbox::pack_installed_from(root));
-    let commit: CommitSha = commit.parse().expect("the commit git names");
+    let demo = crate::sandbox::pack_installed_from(root);
+    let (tools, tools_commit) = crate::sandbox::pack_with_an_executor(root);
+    crate::sandbox::with_the_users_packs(root, &[&demo, &tools]).await;
+    let said = |commit: String| {
+        let commit: CommitSha = commit.parse().expect("the commit git names");
+        commit.abbreviated().to_string()
+    };
     MadeAlone {
         workspace: workspace(&repository, root),
         root: root.to_path_buf(),
-        figures: vec![Figure {
-            placeholder: COMMIT,
-            said: commit.abbreviated().to_string(),
-        }],
+        figures: vec![
+            Figure {
+                placeholder: COMMIT,
+                said: said(crate::sandbox::commit_of(&demo)),
+            },
+            Figure {
+                placeholder: TOOLS_COMMIT,
+                said: said(tools_commit),
+            },
+        ],
         _runs: None,
     }
 }

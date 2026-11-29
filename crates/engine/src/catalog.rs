@@ -32,7 +32,9 @@ use std::path::{Path, PathBuf};
 use yunta_core::{Env, PackManifest, PackName, PackRef, PackStore, PackStores, Publisher};
 
 pub(crate) use packs::{declared_knowledge, pack_declaring};
-pub use packs::{installed_publishers, packs_for_publisher, PublisherPacks, StoredPack};
+pub use packs::{
+    installed_publishers, packs_for_publisher, store_holds, PublisherPacks, StoredPack,
+};
 
 /// The file a pack's manifest is, in the pack's own directory.
 const PACK_MANIFEST: &str = "pack.yaml";

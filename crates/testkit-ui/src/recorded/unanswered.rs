@@ -17,13 +17,13 @@ const UNANSWERED: &str = "the disk is full: no space left on device";
 impl Recordings {
     /// Each kind of act a person takes, and of work a person waits on to take one, that a
     /// walk's bound and time have room for, answered as refused and as failed below Yunta:
-    /// in either place, answering a run's round, resuming and closing a run, a setup's write,
+    /// in every place, answering a run's round, resuming and closing a run, a setup's write,
     /// as `write` asked it, its detection, and a pack's install, as `install` asked it; in a
     /// repository set up, deciding a run's gate, stopping a run, reading the workflows and
     /// collecting what runs left too. A close's come inside what closing came to, as the
-    /// performer hands them. The walk where nothing is set up asks those four as well, over a
+    /// performer hands them. The walks where nothing is set up ask those four as well, over a
     /// setup or the signpost and on the field a setup written leads to, but answered so there
-    /// they take it past the time a walk is held to; doctor's checks answered so take either
+    /// they take them past the time a walk is held to; doctor's checks answered so take any
     /// walk past its bound.
     pub(super) fn unanswered(&mut self, home: &Home, write: Operation, install: Operation) {
         let run = home.parked.clone();
@@ -53,7 +53,7 @@ impl Recordings {
         ];
         let kinds: Vec<Operation> = match self.opened_in {
             OpenedIn::SetUp => set_up.into_iter().chain(in_either).collect(),
-            OpenedIn::NotSetUp => in_either.into_iter().collect(),
+            OpenedIn::NeverSetUp | OpenedIn::Outside => in_either.into_iter().collect(),
         };
         let refusal = || Refused::NoRunHere;
         let failure = || UNANSWERED.to_string();

@@ -9,22 +9,25 @@ use super::super::{Act, FirstRunStage, Stage, Want};
 use super::{Setting, SetupStage};
 use crate::prompt::Stroke;
 use crate::scroll::Scroll;
-use crate::{FollowedRuns, SetupPackFetch};
+use crate::{FollowedRuns, InstallsThePack};
 
 impl SetupStage {
     /// What the setup offers, with the key that takes it here: on the pack's audit, installing
-    /// it, by Enter, as `yunta pack add` does, which its confirmation asks first; nothing
-    /// elsewhere, its rows being changed in place.
+    /// it into the store chosen, by Enter, as `yunta pack add` does, with `--global` for the
+    /// user's, which its confirmation asks first; nothing elsewhere, its rows being changed in
+    /// place.
     pub(crate) fn offered(&self) -> Vec<Act> {
         let Setting::Audit { rows, .. } = &self.setting else {
             return Vec::new();
         };
-        match rows.found.pack.as_deref() {
-            Some(SetupPackFetch::Fetched { installs_as, .. }) => {
-                vec![Act::by(Stroke::Enter, installs_as.clone())]
-            }
-            _ => Vec::new(),
-        }
+        let InstallsThePack::Into(scope) = rows.installs() else {
+            return Vec::new();
+        };
+        let installs_as = rows.found.installs_as(scope);
+        installs_as
+            .map(|installs_as| Act::by(Stroke::Enter, installs_as))
+            .into_iter()
+            .collect()
     }
 
     /// The keys help lists over the setup, `page` saying those every page answers to: on its
@@ -53,7 +56,10 @@ impl SetupStage {
                 ..quiet
             },
             Setting::Written { .. } => StageKeys { new_run, ..quiet },
-            Setting::Finding { .. } | Setting::Unfound | Setting::Writing { .. } => quiet,
+            Setting::Finding { .. }
+            | Setting::Unfound
+            | Setting::Fetching { .. }
+            | Setting::Writing { .. } => quiet,
         }
     }
 
@@ -65,6 +71,7 @@ impl SetupStage {
             Setting::Finding { .. }
             | Setting::Unfound
             | Setting::Rows(_)
+            | Setting::Fetching { .. }
             | Setting::Writing { .. }
             | Setting::Written { .. } => None,
         }

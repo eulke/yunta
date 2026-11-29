@@ -1,7 +1,11 @@
 //! Packs installed for every project, through the real compiled binary: `--global`
 //! puts a pack in the user's store (the state root), the pack commands act on that
 //! store with it, and a project that installs no pack of its own reads the user's,
-//! held to the ceiling its own manifest declares.
+//! held to the ceiling its own manifest declares. Every command on the user's packs
+//! works with no repository at all (`outside`).
+
+#[path = "pack_scope/outside.rs"]
+mod outside;
 
 use std::path::{Path, PathBuf};
 
@@ -150,6 +154,39 @@ fn check_refuses_a_users_pack_whose_node_passes_its_declared_ceiling() {
         ),
         "{said}"
     );
+}
+
+/// The user's packs listed in a project mark the one the project holds a copy of its own
+/// of, which it reads instead; listed in another project, or where no repository stands,
+/// a copy of its own beside it included, nothing is marked.
+#[test]
+fn the_users_listing_marks_a_pack_the_project_reads_its_own_copy_of() {
+    let (root, upstream, repo, home) = setup("read-only", BASH);
+    added_for_every_project(&upstream, &repo, &home);
+    let added = yunta_in!(&repo, &home, &["pack", "add", upstream.to_str().unwrap()]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    init_repo(&other);
+    let outside = root.path().join("outside");
+    let stray = outside.join(".yunta/packs/acme/review-pack");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::copy(upstream.join("pack.yaml"), stray.join("pack.yaml")).unwrap();
+    let row = |dir: &Path| {
+        let listed = stdout(&yunta_in!(dir, &home, &["pack", "list", "--global"]));
+        let rows = yunta_testkit::checks(&listed, "acme/review-pack");
+        rows.into_iter()
+            .next()
+            .unwrap_or_else(|| panic!("{listed}"))
+    };
+
+    let in_the_project = row(&repo);
+
+    let reads_its_own = "as its lock records it; this project reads its own copy";
+    assert!(in_the_project.ends_with(reads_its_own), "{in_the_project}");
+    for elsewhere in [row(&other), row(&outside)] {
+        assert!(elsewhere.ends_with("as its lock records it"), "{elsewhere}");
+    }
 }
 
 #[test]

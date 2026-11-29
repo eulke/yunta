@@ -1,19 +1,19 @@
 //! See [`super`]. A setup's rows as a person reads and changes them: the row pointed at, `j k`
-//! stepping along the rows that change, and the one being changed in place, a line typed or a
-//! role's adapter chosen then its model typed; the answers they come to, which the setup is
-//! written from.
+//! stepping along the rows that change, and the one being changed in place, a line typed, a
+//! role's adapter chosen then its model typed, or where the pack goes chosen; the answers they
+//! come to, which the setup is written from.
 
 use std::sync::Arc;
 
 use surco::components::Legend;
 use yunta_api::{ProjectSetup, RunnerAnswer, RunnerDeclaration};
-use yunta_core::{AdapterId, ModelName, RunnerName};
+use yunta_core::{AdapterId, ModelName, PackScope, RunnerName};
 use yunta_render::prompt::{BASE_BRANCH, MODEL, PROJECT_NAME};
 use yunta_render::screen::Kept;
 
 use super::Found;
 use crate::prompt::{Edit, Stroke, TypedLine};
-use crate::SetupPackFetch;
+use crate::{InstallsThePack, SetupPackFetch};
 
 /// What was found, the answers given so far, the row pointed at and the row being changed.
 #[derive(Debug, Clone)]
@@ -25,6 +25,9 @@ pub(super) struct Rows {
     base_branch: String,
     /// What was taken for each role changed, by role.
     runners: Vec<RunnerAnswer>,
+    /// Where the pack goes, as its row was changed; none where it stands as the setup
+    /// proposes it.
+    goes: Option<PackScope>,
     pub(super) pointed: SetupRow,
     /// The row pointed at, being changed in place, where it is.
     pub(super) changing: Option<Changing>,
@@ -35,6 +38,8 @@ pub(super) struct Rows {
 pub(super) enum SetupRow {
     Name,
     Base,
+    /// The pack's row, where it offers where the pack goes.
+    Workflow,
     Role(RunnerName),
     Write,
 }
@@ -52,6 +57,8 @@ pub(super) enum Changing {
         model: TypedLine,
         on_the_model: bool,
     },
+    /// Where the pack goes, the store chosen.
+    Workflow { chosen: PackScope },
 }
 
 /// What a stroke came to on the rows.
@@ -76,9 +83,21 @@ impl Rows {
             name: String::new(),
             base_branch: String::new(),
             runners: Vec::new(),
+            goes: None,
             pointed: SetupRow::Write,
             changing: None,
         }
+    }
+
+    /// Where the pack goes, as its row was changed or as the setup proposes it; none where
+    /// its row offers no choice.
+    pub(super) fn goes(&self) -> Option<PackScope> {
+        self.found.goes(self.goes)
+    }
+
+    /// Whether the write installs the pack, and into which store, as the rows stand.
+    pub(super) fn installs(&self) -> InstallsThePack {
+        self.found.installs(self.goes())
     }
 
     /// The pack `fetched` landed: its row and the roles it proposes stand; a role the
@@ -86,23 +105,41 @@ impl Rows {
     /// that writes, the role closed.
     pub(super) fn fetched(&mut self, fetched: Arc<SetupPackFetch>) {
         self.found.pack = Some(fetched);
+        self.pointer_kept();
+    }
+
+    /// A copy of the project's own fetched, `fetched`, this project chosen where the user's
+    /// packs hold the pack: the roles it proposes stand, the pointer kept as on a pack landed.
+    pub(super) fn copy_fetched(&mut self, fetched: Arc<SetupPackFetch>) {
+        self.found.copy = Some(fetched);
+        self.pointer_kept();
+    }
+
+    /// The pointer given back to the row that writes, the row closed, where it stood on one
+    /// the setup no longer offers: a role the project no longer proposes.
+    fn pointer_kept(&mut self) {
         if !self.changing_rows().contains(&self.pointed) {
             self.pointed = SetupRow::Write;
             self.changing = None;
         }
     }
 
+    /// The project as the setup proposes it, the pack going where the rows say.
+    fn proposing(&self) -> yunta_api::ProjectDraft {
+        self.found.proposing(self.goes())
+    }
+
     /// The setup the rows make, of the project as the setup proposes it.
     pub(super) fn setup(&self) -> ProjectSetup {
-        self.found
-            .proposing()
+        self.proposing()
             .answered(&self.name, &self.base_branch, self.runners.clone())
     }
 
     /// Whether the rows make the setup `init` writes asking nothing, of the project as the
-    /// setup proposes it: none changed, or each changed back to what it proposes.
+    /// setup proposes it: none changed, or each changed back to what it proposes. Where the
+    /// pack goes is no answer `init` takes.
     pub(super) fn as_proposed(&self) -> bool {
-        self.setup() == self.found.proposing().answered("", "", Vec::new())
+        self.setup() == self.proposing().answered("", "", Vec::new())
     }
 
     /// The setup the rows make of the project as detected, proposing none of the roles of the
@@ -114,12 +151,14 @@ impl Rows {
             .answered(&self.name, &self.base_branch, self.runners.clone())
     }
 
-    /// The rows that change, in the order `j k` step along them: the name, the base, each
-    /// role proposed, the row that writes.
+    /// The rows that change, in the order `j k` step along them: the name, the base, the
+    /// pack's where it offers where the pack goes, each role proposed, the row that writes.
     fn changing_rows(&self) -> Vec<SetupRow> {
-        let roles = self.found.proposing().proposed.roles().to_vec();
+        let roles = self.proposing().proposed.roles().to_vec();
+        let workflow = self.goes().map(|_| SetupRow::Workflow);
         [SetupRow::Name, SetupRow::Base]
             .into_iter()
+            .chain(workflow)
             .chain(roles.into_iter().map(SetupRow::Role))
             .chain([SetupRow::Write])
             .collect()
@@ -140,6 +179,9 @@ impl Rows {
                 _,
             ) => yunta_render::screen::choosing_legend(kept),
             (Some(Changing::Role { .. }), _) => yunta_render::screen::typing_legend(MODEL, kept),
+            (Some(Changing::Workflow { .. }), _) => {
+                yunta_render::screen::where_it_goes_legend(kept)
+            }
             (Some(Changing::Typed(_)), SetupRow::Base) => {
                 yunta_render::screen::typing_legend(BASE_BRANCH, kept)
             }
@@ -154,6 +196,7 @@ impl Rows {
         let changed = match &self.pointed {
             SetupRow::Name => !self.name.is_empty(),
             SetupRow::Base => !self.base_branch.is_empty(),
+            SetupRow::Workflow => self.goes.is_some(),
             SetupRow::Role(runner) => self.runners.iter().any(|answer| &answer.runner == runner),
             SetupRow::Write => false,
         };
@@ -180,6 +223,7 @@ impl Rows {
                 on_the_model: false,
             } => self.choosing(chosen, model, stroke),
             Changing::Role { chosen, model, .. } => self.modelled(chosen, model, stroke),
+            Changing::Workflow { chosen } => self.going(chosen, stroke),
         }
     }
 
@@ -216,8 +260,13 @@ impl Rows {
             SetupRow::Name | SetupRow::Base => {
                 self.changing = Some(Changing::Typed(TypedLine::default()));
             }
+            SetupRow::Workflow => {
+                if let Some(chosen) = self.goes() {
+                    self.changing = Some(Changing::Workflow { chosen });
+                }
+            }
             SetupRow::Role(runner) => {
-                let draft = self.found.proposing();
+                let draft = self.proposing();
                 let answering = draft.answering();
                 let (adapter, model) = self.first_candidate(&runner).unzip();
                 let chosen = adapter
@@ -261,6 +310,30 @@ impl Rows {
             Edit::Declined => {}
             Edit::Interrupted => return Pressed::Leave,
             Edit::Editing => self.changing = Some(Changing::Typed(line)),
+        }
+        Pressed::Stays
+    }
+
+    /// `stroke` on where the pack goes being chosen: the arrows choose this project or every
+    /// project, Enter takes the one chosen, Escape gives the row back.
+    fn going(&mut self, chosen: PackScope, stroke: Stroke) -> Pressed {
+        match stroke {
+            Stroke::Left => {
+                self.changing = Some(Changing::Workflow {
+                    chosen: PackScope::Project,
+                })
+            }
+            Stroke::Right => {
+                self.changing = Some(Changing::Workflow {
+                    chosen: PackScope::User,
+                })
+            }
+            Stroke::Enter => {
+                self.goes = Some(chosen);
+                self.pointer_kept();
+            }
+            Stroke::Decline => {}
+            _ => self.changing = Some(Changing::Workflow { chosen }),
         }
         Pressed::Stays
     }

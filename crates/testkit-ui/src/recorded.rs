@@ -5,8 +5,8 @@
 //!
 //! Recordings are made for the walk of one place ([`OpenedIn`]): where the application opens
 //! is read only in the home's places that stand so; every other kind wherever it reads
-//! something different, as a walk of either place asks it. A listing of the packs and a pack
-//! fetched are recorded for the store they were asked of, and answer only that store's
+//! something different, as a walk of either place asks it. What is done to the packs of a
+//! store is recorded for the store it was asked of, and answers only that store's
 //! (`RecordedAs`); what the packs ask is `packs`'s.
 //!
 //! What the application follows is recorded by place, `followed`'s, as a state opened there
@@ -73,11 +73,13 @@ struct Recorded {
     outcomes: Vec<Outcome>,
 }
 
-/// What a recording is kept and found under: the operation's kind, and for a listing of the
-/// packs or a pack fetched to install, the store it is asked for. The performer lists and
-/// fetches for the store it is asked, and what it hands back says that store, the listing
-/// whose packs it holds and the step a fetched pack installs as: so one store's never answers
-/// the other's. Every other operation of a kind is answered alike.
+/// What a recording is kept and found under: the operation's kind, and for what is done to
+/// the packs of a store, a listing, an audit, a removal, a pack fetched to install or to
+/// update, the store it is asked for. The performer acts on the store it is asked, and what
+/// it hands back is that store's, the listing whose packs it holds, the pack audited, updated
+/// or removed there, the step a fetched pack installs as: so one store's never answers the
+/// other's. Every other operation of a kind is answered alike, an install among them, which
+/// names no store: its copy says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecordedAs {
     kind: OperationKind,
@@ -88,8 +90,13 @@ impl RecordedAs {
     /// What `operation` is recorded and answered as.
     fn of(operation: &Operation) -> Self {
         let store = match operation {
-            Operation::Pack(PackOperation::List { scope })
-            | Operation::Pack(PackOperation::Fetch { scope, .. }) => Some(*scope),
+            Operation::Pack(
+                PackOperation::List { scope }
+                | PackOperation::Audit { scope, .. }
+                | PackOperation::Remove { scope, .. }
+                | PackOperation::Fetch { scope, .. }
+                | PackOperation::FetchUpdate { scope, .. },
+            ) => Some(*scope),
             _ => None,
         };
         RecordedAs {
@@ -154,13 +161,16 @@ impl Recordings {
 
     /// Where the application opens, read in each place of the walk's it opens differently in;
     /// what setting a repository up finds, with an adapter answering; and what fetching the
-    /// pack a setup installs comes to, in reach and out of it.
+    /// pack a setup installs comes to, in reach, out of it and among the user's packs, where
+    /// the repository proposes the user's copy's roles, and a copy of the project's own fetched
+    /// there.
     async fn repository_readings(&mut self, home: &Home) {
         let (outside, never_set_up) = (home.outside.as_path(), home.never_set_up.as_path());
         let unworked = home.root();
         let opens_in = match self.opened_in {
             OpenedIn::SetUp => vec![home.set_up.as_path()],
-            OpenedIn::NotSetUp => vec![outside, never_set_up],
+            OpenedIn::NeverSetUp => vec![never_set_up],
+            OpenedIn::Outside => vec![outside],
         };
         for dir in opens_in {
             self.kept(performed(dir, unworked, Operation::ReadRepository).await);
@@ -173,6 +183,13 @@ impl Recordings {
         let unreached = workspace_reaching(never_set_up, unworked, clis, home.out_of_reach());
         let [_, unfetched] = found_and_fetched(unreached).await;
         self.kept(unfetched);
+        let among_the_users =
+            home.reaching_fragua_under(never_set_up, &home.fragua_among_the_users);
+        let [found, among] = found_and_fetched(among_the_users.clone()).await;
+        self.kept(found);
+        self.kept(among);
+        let copy = Operation::FetchSetupPackForTheProject;
+        self.kept(performed_in(among_the_users, copy).await);
     }
 
     /// The catalog, a workflow's check, past runs (none) and graph, the cases, and what the
@@ -246,14 +263,26 @@ impl Recordings {
     }
 
     /// Every act the application asks for, performed on a run it changes or a
-    /// repository it sets up or writes into.
+    /// repository it sets up or writes into: a setup written with its pack, without it, and
+    /// with it for every project.
     async fn acts(&mut self, home: &Home) {
         let mut writes = Vec::new();
-        for (dir, installs) in [
-            (&home.to_set_up, InstallsThePack::Yes),
-            (&home.to_set_up_alone, InstallsThePack::No),
+        let for_every_project = home.reaching_fragua_under(
+            &home.to_set_up_for_every_project,
+            &home.every_projects_root(),
+        );
+        for (workspace, installs) in [
+            (
+                home.reaching_fragua(&home.to_set_up),
+                InstallsThePack::Into(PackScope::Project),
+            ),
+            (
+                home.reaching_fragua(&home.to_set_up_alone),
+                InstallsThePack::No,
+            ),
+            (for_every_project, InstallsThePack::Into(PackScope::User)),
         ] {
-            let written = set_up(home.reaching_fragua(dir), installs).await;
+            let written = set_up(workspace, installs).await;
             writes.push(written.0.clone());
             self.kept(written);
         }

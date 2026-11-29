@@ -151,6 +151,7 @@ impl State {
             Stage::Catalog(catalog) => catalog.page(),
             Stage::Schema(schema) => schema.page(),
             Stage::Setup(setup) => setup.page(),
+            Stage::UsersPacks(packs) => packs.page(),
             Stage::Signpost
             | Stage::Field(_)
             | Stage::Chronicle(_)

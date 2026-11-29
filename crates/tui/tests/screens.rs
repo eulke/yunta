@@ -230,15 +230,18 @@ fn a_terminal_short_of_room_says_the_room_the_application_needs() {
 /// set up with fragua, its request typed, its
 /// mode, a workflow's input row, and that input refused; a setup of the design's repository,
 /// its rows, a role changed, the pack out of reach, the pack's audit (a dash of the pack's own
-/// in ASCII), its install's confirmation and what was written. Then the workflows and one
+/// in ASCII), its install's confirmation and what was written; the pack among the user's
+/// packs, the version it names read as its place made it, the pack's row changed to where it
+/// goes, and its install's confirmation for every project. Then the workflows and one
 /// checked, opened on them; the machine over the field of a repository with runs, and upkeep
 /// opened from it; a workflow's past runs and its graph; opened on the workflows, the cases
 /// run, a new workflow's name asked, the packs installed, the commit a pack is locked at read
-/// as its place made it, a pack audited, the user's packs `g` turns to, and the documents whose
+/// as its place made it, a pack audited, the user's packs `g` turns to, one the project holds
+/// a copy of its own of and one it does not, and the documents whose
 /// shape a person picks; a
 /// finished run's page written for a browser, its receipt and its evidence verified, each a
 /// page over the run; and the signpost, outside a repository.
-const LANDED: [&str; 102] = [
+const LANDED: [&str; 105] = [
     "work",
     "work-moved",
     "work-command",
@@ -322,6 +325,9 @@ const LANDED: [&str; 102] = [
     "setup",
     "setup-changing",
     "setup-unreachable",
+    "setup-among-the-users",
+    "setup-where-it-goes",
+    "setup-confirm-every-project",
     "setup-audit",
     "setup-confirm",
     "setup-written",

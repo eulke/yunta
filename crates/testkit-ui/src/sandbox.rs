@@ -2,7 +2,8 @@
 //! whose state and org layer it keeps beside it, which reads nothing of the machine's and
 //! finds only the CLIs a test stands in for on its `PATH`, its git pointed where a test
 //! points it, its disk read as the design's machine's where a page says what it has free;
-//! packs to install from a local repository; and the instant every test stands at.
+//! packs to install from a local repository, and a state root whose user's packs hold them;
+//! and the instant every test stands at.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -177,6 +178,46 @@ pub async fn with_a_pack_installed(root: &Path) -> PathBuf {
         .await
         .expect("the pack installed");
     repo
+}
+
+/// `root`, a state root, its user's packs, which every project reads, holding the pack of each
+/// repository of `sources`, each installed as `yunta pack add --global --yes` installs it:
+/// `acme/demo`, from the repository [`with_a_pack_installed`] installs it from, which a
+/// repository holding it of its own reads its own copy of, and `acme/tools`, from
+/// [`pack_with_an_executor`]'s, which it does not.
+pub async fn with_the_users_packs(root: &Path, sources: &[&Path]) {
+    tokio::fs::create_dir_all(root).await.expect("a state root");
+    let stop = Stop::new();
+    let remarks = |_: Remark| {};
+    let installing = workspace(root, root);
+    let packs = installing.packs(PackScope::User).expect("the user's packs");
+    for source in sources {
+        let source = source.to_str().expect("a path that reads");
+        let fetched = packs.fetch(source, true, &stop).await;
+        let fetched = fetched.expect("the pack fetched");
+        fetched
+            .install(&remarks, &stop)
+            .await
+            .expect("the pack installed among the user's packs");
+    }
+}
+
+/// `root`, a state root, its user's packs holding the pack a setup installs, fetched through
+/// git pointed by `reached` at the Yunta repository, as `yunta pack add --global --yes`
+/// installs it: what a setup reads among them, and installs nothing for.
+pub async fn with_fragua_among_the_users_packs(root: &Path, reached: Vec<(String, String)>) {
+    tokio::fs::create_dir_all(root).await.expect("a state root");
+    let stop = Stop::new();
+    let remarks = |_: Remark| {};
+    let installing = workspace_reaching(root, root, Vec::new(), reached);
+    let packs = installing.packs(PackScope::User).expect("the user's packs");
+    let source = yunta_api::SetupPack::of_this_binary();
+    let fetched = packs.fetch(source.source(), true, &stop).await;
+    let fetched = fetched.expect("the setup's pack fetched");
+    fetched
+        .install(&remarks, &stop)
+        .await
+        .expect("the setup's pack installed among the user's packs");
 }
 
 /// A local repository under `root` holding the pack `acme/tools`, which ships the

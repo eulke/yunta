@@ -4,7 +4,7 @@
 //! each adapter that answers in the order they were found and its model left to each, and a
 //! setup left before it is written writes nothing and lets the project it detected go. Where
 //! the pack a setup installs was fetched, its audit and its confirmation stand before the
-//! write (`audit`). The setup follows the field of the repository's runs, as the first request
+//! write (`audit`), and its row says where it goes, this project or every project (`goes`). The setup follows the field of the repository's runs, as the first request
 //! does: its tally and its attention row say what those runs need, and its sentence opens on
 //! what the field holds, once the field is read.
 
@@ -37,6 +37,8 @@ mod support;
 mod audit;
 #[path = "setup/field.rs"]
 mod field;
+#[path = "setup/goes.rs"]
+mod goes;
 #[path = "setup/work.rs"]
 mod work;
 

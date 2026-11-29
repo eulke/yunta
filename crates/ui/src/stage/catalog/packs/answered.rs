@@ -14,7 +14,7 @@ use crate::{PackOperation, PackOutcome, PackScaffolded};
 impl PacksView {
     /// What work on the packs came to: the listing read, an audit, a pack removed
     /// (said, and the listing read again), or a new pack's page.
-    pub(in crate::stage::catalog) fn answered(&mut self, outcome: PackOutcome) -> Next {
+    pub(in crate::stage) fn answered(&mut self, outcome: PackOutcome) -> Next {
         match outcome {
             PackOutcome::Listed(listed) => self.listed(listed),
             PackOutcome::Audited { pack, audited } => self.audited(pack, audited),
@@ -50,18 +50,17 @@ impl PacksView {
     }
 
     /// What the work under way says while it works.
-    pub(in crate::stage::catalog) fn remarked(&mut self, remark: Remark) {
+    pub(in crate::stage) fn remarked(&mut self, remark: Remark) {
         self.remarked.push(remark);
     }
 
     /// `said`, what `work` refused or failed on, said over the listing; where it was the
     /// listing's own reading, the packs are no longer said to be read. A reading of the other
-    /// store's packs, asked before the listing turned, is dropped, as what it read would be.
-    pub(in crate::stage::catalog) fn unanswered(&mut self, work: &PackOperation, said: String) {
-        match work {
-            PackOperation::List { scope } if *scope != self.scope => return,
-            PackOperation::List { .. } => self.reading = false,
-            _ => {}
+    /// store's packs, asked before the listing turned, never comes here: turning asks the
+    /// store turned to read, which supersedes it, and the state lets it go.
+    pub(in crate::stage) fn unanswered(&mut self, work: &PackOperation, said: String) {
+        if let PackOperation::List { .. } = work {
+            self.reading = false;
         }
         self.said = Some(said);
         self.shown = PacksShown::Listing;

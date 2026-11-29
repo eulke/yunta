@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use surco::components::{Fix, Found};
-use yunta_core::{AdapterId, RunnerName};
+use yunta_core::{AdapterId, PackScope, RunnerName};
 
 use super::finding::{checkouts_check, first_run_check, versioned};
 use super::{
@@ -135,6 +135,7 @@ fn a_fix_is_said_once_under_the_first_row_that_needs_it() {
     let declare = Fix::said("declare a runner in .yunta/config.yaml:");
     let lacking = |pack: &str| Finding::PackLacks {
         pack: pack.parse().unwrap(),
+        store: PackScope::Project,
         lack: PackLack::Runner {
             runner: RunnerName::from_static("planner"),
             declare: declare.clone(),
@@ -143,6 +144,27 @@ fn a_fix_is_said_once_under_the_first_row_that_needs_it() {
     let rows = checks(&[lacking("acme/review"), lacking("acme/spec")]);
     let fixes: Vec<bool> = rows.iter().map(|check| check.fix.is_some()).collect();
     assert_eq!(fixes, [true, false]);
+}
+
+/// A row about a pack read from the user's store says so after the pack; one read from
+/// the project's names the pack alone, and the fix it says is the same either way.
+#[test]
+fn a_row_about_a_users_pack_says_it_is_among_the_users_packs() {
+    let declare = Fix::said("declare a runner in .yunta/config.yaml:");
+    let lacking = |store| Finding::PackLacks {
+        pack: "acme/review".parse().unwrap(),
+        store,
+        lack: PackLack::Runner {
+            runner: RunnerName::from_static("planner"),
+            declare: declare.clone(),
+        },
+    };
+    let [project] = checks(&[lacking(PackScope::Project)]).try_into().unwrap();
+    let [user] = checks(&[lacking(PackScope::User)]).try_into().unwrap();
+    assert_eq!(project.subject, "pack acme/review");
+    assert_eq!(user.subject, "pack acme/review among the user's packs");
+    assert_eq!(user.said, project.said);
+    assert_eq!(user.fix, project.fix);
 }
 
 #[test]

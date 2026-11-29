@@ -7,8 +7,9 @@ use surco::components::{Check, Fix, Found};
 use yunta_core::caution::Caution;
 use yunta_core::check::CheckError;
 use yunta_core::step::NextStep;
-use yunta_core::{AdapterId, GitHubRepo, PackRef, RunnerCandidate, RunnerName};
+use yunta_core::{AdapterId, GitHubRepo, PackRef, PackScope, RunnerCandidate, RunnerName};
 
+use super::packs;
 use super::pool::PoolKept;
 use super::session::{session_check, NamedBy, SessionOutcome};
 use crate::command;
@@ -63,18 +64,29 @@ pub enum Finding {
     },
     /// An installed pack whose manifest does not read: what reading it said.
     PackBroken { said: String },
-    /// An installed pack's `requires:` this project does not meet.
-    PackLacks { pack: PackRef, lack: PackLack },
-    /// A workflow of an installed pack that a run would be refused here, and
-    /// what fixes it, when this repository answers for it.
+    /// An installed pack's `requires:` this project does not meet, read from
+    /// the store `store` names.
+    PackLacks {
+        pack: PackRef,
+        store: PackScope,
+        lack: PackLack,
+    },
+    /// A workflow of an installed pack, read from the store `store` names, that
+    /// a run would be refused here, and what fixes it, when this repository
+    /// answers for it.
     PackRefused {
         pack: PackRef,
+        store: PackScope,
         error: CheckError,
         fix: Option<Fix>,
     },
-    /// A workflow of an installed pack that a run would be cautioned about
-    /// here.
-    PackCaution { pack: PackRef, caution: Caution },
+    /// A workflow of an installed pack, read from the store `store` names, that
+    /// a run would be cautioned about here.
+    PackCaution {
+        pack: PackRef,
+        store: PackScope,
+        caution: Caution,
+    },
     /// `--session` found no binding whose adapter answered healthy.
     NoBinding,
     /// One binding's session, opened and driven: the binding, each runner
@@ -293,22 +305,18 @@ impl Finding {
                 slows_a_suite,
             } => first_run_check(*first, *then, *slows_a_suite),
             Finding::PackBroken { said } => Check::new(Found::Problem, "pack", said.as_str()),
-            Finding::PackLacks { pack, lack } => pack_lack_check(pack, lack),
-            Finding::PackRefused { pack, error, fix } => {
-                let (said, remedy) = match crate::refusal::check::lacking(error) {
-                    Some((fact, remedy)) => (fact, Some(Fix::said(remedy))),
-                    None => (crate::refusal::check::line(error), None),
-                };
-                Check {
-                    fix: fix.clone().or(remedy),
-                    ..Check::new(Found::Problem, format!("pack {pack}"), said)
-                }
-            }
-            Finding::PackCaution { pack, caution } => Check::new(
-                Found::Caution,
-                format!("pack {pack}"),
-                crate::caution::line(caution),
-            ),
+            Finding::PackLacks { pack, store, lack } => packs::lacks(pack, *store, lack),
+            Finding::PackRefused {
+                pack,
+                store,
+                error,
+                fix,
+            } => packs::refused(pack, *store, error, fix.as_ref()),
+            Finding::PackCaution {
+                pack,
+                store,
+                caution,
+            } => packs::cautioned(pack, *store, caution),
             Finding::NoBinding => Check::new(
                 Found::Caution,
                 "sessions",
@@ -468,31 +476,4 @@ pub(super) fn first_run_check(first: Duration, then: Duration, slows_a_suite: bo
 
 fn millis(spent: Duration) -> String {
     format!("{} ms", spent.as_millis())
-}
-
-/// What an installed pack's `requires:` lacks here, as its row.
-fn pack_lack_check(pack: &PackRef, lack: &PackLack) -> Check {
-    let subject = format!("pack {pack}");
-    match lack {
-        PackLack::Runner { runner, declare } => Check::new(
-            Found::Problem,
-            subject,
-            format!(
-                "requires runner `{runner}`, which `runners:` does not define, or defines with \
-                 zero candidates"
-            ),
-        )
-        .fix(declare.clone()),
-        PackLack::RetiredPermissions { said } => Check::new(Found::Problem, subject, said.as_str()),
-        PackLack::McpServer { server } => Check::new(
-            Found::Problem,
-            subject,
-            format!("requires mcp_server `{server}`, not defined under `mcp_servers:`"),
-        ),
-        PackLack::Program { program } => Check::new(
-            Found::Problem,
-            subject,
-            format!("requires program `{program}`, not found on PATH"),
-        ),
-    }
 }

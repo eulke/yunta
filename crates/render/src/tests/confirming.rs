@@ -118,6 +118,7 @@ fn setting_up_with_the_pack_says_what_it_touches_before_and_once_written() {
     let asks = Confirming::SetUpWith {
         pack: "yunta/fragua".to_string(),
         writes: written(),
+        scope: PackScope::Project,
     };
     assert_eq!(asks.question(), "install yunta/fragua?");
     assert_eq!(
@@ -131,7 +132,7 @@ fn setting_up_with_the_pack_says_what_it_touches_before_and_once_written() {
     );
     assert!(asks.left_undone().is_empty());
     assert_eq!(
-        wrote_the_setup(Some("yunta/fragua"), &written()),
+        wrote_the_setup(Some(("yunta/fragua", PackScope::Project)), &written()),
         "Wrote .yunta/config.yaml and installed yunta/fragua. Nothing outside .yunta/ was \
          touched but .gitignore."
     );
@@ -140,13 +141,40 @@ fn setting_up_with_the_pack_says_what_it_touches_before_and_once_written() {
         .filter(|path| path != ".gitignore")
         .collect();
     assert_eq!(
-        wrote_the_setup(Some("yunta/fragua"), &ignored_already),
+        wrote_the_setup(Some(("yunta/fragua", PackScope::Project)), &ignored_already),
         "Wrote .yunta/config.yaml and installed yunta/fragua. Nothing outside .yunta/ was \
          touched."
     );
     assert_eq!(
         wrote_the_setup(None, &written()),
         "Wrote .yunta/config.yaml. Nothing outside .yunta/ was touched but .gitignore."
+    );
+}
+
+/// Setting a repository up with its pack for every project asks to install it as for this
+/// project, and says the pack goes among the user's packs, for every project, and what it
+/// touches in this repository; once written, the note says the same of what was.
+#[test]
+fn setting_up_with_the_pack_for_every_project_says_where_it_goes() {
+    let asks = Confirming::SetUpWith {
+        pack: "yunta/fragua".to_string(),
+        writes: written(),
+        scope: PackScope::User,
+    };
+    assert_eq!(asks.question(), "install yunta/fragua?");
+    assert_eq!(
+        asks.sentence(),
+        "It writes .yunta/config.yaml and installs yunta/fragua among the user's packs, for \
+         every project. In this repository nothing outside .yunta/ is touched but .gitignore."
+    );
+    assert_eq!(
+        spelled(&asks.legend()),
+        "enter install it · esc write without it"
+    );
+    assert_eq!(
+        wrote_the_setup(Some(("yunta/fragua", PackScope::User)), &written()),
+        "Wrote .yunta/config.yaml and installed yunta/fragua among the user's packs, for every \
+         project. In this repository nothing outside .yunta/ was touched but .gitignore."
     );
 }
 

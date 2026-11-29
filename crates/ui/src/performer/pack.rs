@@ -91,7 +91,7 @@ impl Performer {
 }
 
 /// The pack `fetched` installed from its copy, with what it executes `confirmed`: an
-/// update said as `yunta pack update` says it, and a pack new to the repository as
+/// update said as `yunta pack update` says it, and a pack new to its store as
 /// `yunta pack add` does, its cases counted and what its workflows need read.
 async fn installed(
     project: &Project,
@@ -114,9 +114,10 @@ async fn installed(
     Ok(PackOutcome::Installed(Arc::new(said)))
 }
 
-/// `installed`, a pack new to the repository `project` works in, as `yunta pack add` says
-/// it: where it was vendored, its cases counted, and what its workflows need of `project`'s
-/// configuration, or what stopped reading that.
+/// `installed`, a pack new to the store it was installed in, this project's or the user's,
+/// as `yunta pack add` says it: where it was vendored, its cases counted, and what its
+/// workflows need of the configuration of `project`, the one it was installed from, or what
+/// stopped reading that.
 pub(super) async fn said_installed(
     project: &Project,
     installed: InstalledPack,
@@ -145,7 +146,9 @@ async fn other_performed(
 ) -> Result<PackOutcome, Error> {
     let packs = |scope: PackScope| project.workspace.packs(scope);
     let outcome = match work {
-        PackOperation::List { scope } => PackOutcome::Listed(Arc::new(packs(scope)?.list()?)),
+        PackOperation::List { scope } => {
+            PackOutcome::Listed(Arc::new(packs(scope)?.list(stop).await?))
+        }
         PackOperation::Audit { pack, scope } => {
             let audited = packs(scope)?.audit(&pack, remarks, stop).await?;
             let audited = Arc::new(audited);

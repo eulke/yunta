@@ -7,7 +7,7 @@
 //!
 //! A person asks for the tables by naming a directory in [`TABLES`] as they run the walks'
 //! tests: each walk's table is written there in a file named for the place it opens the
-//! application in ([`asked`]), so the two walks run together leave both; unnamed, nothing is
+//! application in ([`asked`]), so the walks run together leave each; unnamed, nothing is
 //! written.
 
 use std::collections::BTreeMap;
@@ -27,7 +27,8 @@ pub const TABLES: &str = "YUNTA_WALK_TABLES";
 pub fn asked(opened_in: OpenedIn) -> Option<PathBuf> {
     let file = match opened_in {
         OpenedIn::SetUp => "set-up.txt",
-        OpenedIn::NotSetUp => "not-set-up.txt",
+        OpenedIn::NeverSetUp => "never-set-up.txt",
+        OpenedIn::Outside => "outside.txt",
     };
     std::env::var_os(TABLES).map(|dir| PathBuf::from(dir).join(file))
 }
@@ -97,6 +98,7 @@ pub(crate) fn stage_kind(stage: &Stage) -> &'static str {
         Stage::Doctor(_) => "Doctor",
         Stage::Upkeep(_) => "Upkeep",
         Stage::Schema(_) => "Schema",
+        Stage::UsersPacks(_) => "UsersPacks",
     }
 }
 

@@ -16,7 +16,7 @@ pub use init::{
     DeclaredRunner, DetectedProject, InitializedProject, ProjectDraft, ProjectSetup,
     ProposedRunners, RunnerAnswer, RunnerDeclaration,
 };
-pub use pack::SetupPack;
+pub use pack::{SetupPack, SetupPackFound};
 pub use workflow::{WorkflowStem, WrittenWorkflow};
 
 /// A file or a directory `init` or `new` could not write: what it was doing,

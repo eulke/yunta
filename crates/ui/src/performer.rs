@@ -172,7 +172,9 @@ impl Performer {
         match operation {
             Operation::ReadRepository => repository_read(&project, stop).await,
             Operation::DetectProject => self.detected(&project, ticket, stop).await,
-            Operation::FetchSetupPack => self.setup_pack(&project, ticket, stop).await,
+            fetch @ (Operation::FetchSetupPack | Operation::FetchSetupPackForTheProject) => {
+                self.setup_pack(&project, &fetch, ticket, stop).await
+            }
             writing @ Operation::WriteSetup { .. } => self.written(writing, remarks, stop).await,
             Operation::ReadCatalog => {
                 let catalog = project.workspace.catalog().await;

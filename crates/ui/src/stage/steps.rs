@@ -4,10 +4,11 @@
 
 use yunta_api::{FieldReach, Repository};
 use yunta_core::step::{Arg, NextStep, Reach};
+use yunta_core::PackScope;
 
 use super::{
     CatalogStage, ChronicleStage, DoctorStage, Evidence, EvidenceStage, FieldStage, GraphStage,
-    RunStage, SchemaStage, Stage, StartStage, StatsStage, UpkeepStage,
+    RunStage, SchemaStage, Stage, StartStage, StatsStage, UpkeepStage, UsersPacksStage,
 };
 use crate::prompt::Opens;
 use crate::FollowedRuns;
@@ -43,8 +44,9 @@ impl Stage {
     }
 
     /// The stage `step` opens: one of [`Stage::always`] but the runs, which are the field
-    /// every stage goes down to; the field at the machine's reach, which the signpost reaches
-    /// outside a repository, where no field stands under it; upkeep for `gc`, whether it removes or says what it would,
+    /// every stage goes down to; the field at the machine's reach and the user's packs alone,
+    /// which the signpost reaches outside a repository, where no field stands under it and
+    /// the user's packs belong to no repository; upkeep for `gc`, whether it removes or says what it would,
     /// since the page says what it would remove and removes it only once confirmed; a run's
     /// step that shows the run, its decision on its card as `status` and `resolve-gate` show
     /// it or on its plan as `review` shows it, its whole chronicle as `--follow` prints it,
@@ -58,6 +60,9 @@ impl Stage {
             NextStep::ListRuns {
                 reach: Reach::Machine,
             } => Stage::Field(FieldStage::reaching(FieldReach::Machine)),
+            NextStep::PackList {
+                scope: PackScope::User,
+            } => Stage::UsersPacks(UsersPacksStage::new()),
             NextStep::List => Stage::Catalog(CatalogStage::new()),
             NextStep::Doctor {
                 sessions: false,
@@ -117,7 +122,8 @@ impl Stage {
             | Stage::Setup(_)
             | Stage::Evidence(_)
             | Stage::Stats(_)
-            | Stage::Graph(_) => None,
+            | Stage::Graph(_)
+            | Stage::UsersPacks(_) => None,
         }
     }
 }

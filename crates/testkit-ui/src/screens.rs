@@ -155,8 +155,8 @@ fn target(name: &str) -> &'static TargetCut {
 }
 
 /// `key`, as the design's recording names a key, as the strokes a surface hands in: a
-/// letter or a digit, `enter`, `esc`, `tab`, `space`, `up`, `down`, `/`, `?`, or `type:`
-/// and the words typed, a stroke a character.
+/// letter or a digit, `enter`, `esc`, `tab`, `space`, `up`, `down`, `left`, `right`, `/`,
+/// `?`, or `type:` and the words typed, a stroke a character.
 fn strokes(key: &str) -> Vec<Stroke> {
     if let Some(typed) = key.strip_prefix("type:") {
         return typed.chars().map(Stroke::Insert).collect();
@@ -168,6 +168,8 @@ fn strokes(key: &str) -> Vec<Stroke> {
         "space" => Stroke::Insert(' '),
         "up" => Stroke::Up,
         "down" => Stroke::Down,
+        "left" => Stroke::Left,
+        "right" => Stroke::Right,
         one => {
             let mut chars = one.chars();
             match (chars.next(), chars.next()) {

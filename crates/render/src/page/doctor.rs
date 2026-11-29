@@ -4,7 +4,8 @@
 //!
 //! What a check found is data, a [`Finding`] each, made where the check is
 //! made; the words each says, and that a fix is said once under the first
-//! row that needs it, are here (`finding`), so every interface that shows
+//! row that needs it, are here (`finding`), those about an installed pack,
+//! which name a user's pack so, in `packs`, so every interface that shows
 //! `doctor` says the same. Beside a new run the same findings stand at a
 //! glance ([`glance`]): what this machine answers for, each fact that holds
 //! in fewer words; where the panel gives way, what of it stands in the way of
@@ -13,6 +14,7 @@
 //! leaves what to run to the palette ([`Doctor::on_screen`]).
 
 mod finding;
+mod packs;
 mod pool;
 mod session;
 #[cfg(test)]

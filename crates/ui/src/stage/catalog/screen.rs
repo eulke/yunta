@@ -61,7 +61,7 @@ impl CatalogStage {
     /// What stands, where it stands on the trail after the workflows, and its keys, a new run
     /// among them where one `asks_for_a_run` here: the catalog pointed at; a workflow being
     /// checked, or its check, by its name and the check's word; a new workflow, the cases or
-    /// the packs, each by its own.
+    /// the packs, each by its own, the packs by the store shown.
     fn shown(&self, look: &Look, asks_for_a_run: bool) -> (Vec<String>, Doc, Legend) {
         let checked_place =
             |name: &str| yunta_render::screen::place_of(name, yunta_render::screen::CHECK);
@@ -96,7 +96,7 @@ impl CatalogStage {
                 (vec![yunta_render::screen::CASES.to_string()], doc, legend)
             }
             Shown::Packs(packs) => {
-                let place = std::iter::once(yunta_render::screen::PACKS.to_string());
+                let place = std::iter::once(packs.place().to_string());
                 let (doc, legend) = packs.screen(look, asks_for_a_run);
                 (place.chain(packs.trail()).collect(), doc, legend)
             }

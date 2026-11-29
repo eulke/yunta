@@ -105,8 +105,15 @@ pub fn writing_workflow(name: &str) -> String {
     format!("writing {name}")
 }
 
-/// Where the packs stand on the trail.
+/// Where the packs stand on the trail, and what `p` on the workflows opens.
 pub const PACKS: &str = "packs";
+
+/// Where the packs of the store `scope` names stand on the trail, whatever stands where they
+/// are, as their listing's headline names them: [`PACKS`] for this project's, `the user's
+/// packs` for the user's.
+pub fn packs_place(scope: PackScope) -> &'static str {
+    crate::page::pack::whose_packs(scope)
+}
 
 /// Where a new pack stands on the trail, and what `n` on the packs asks for.
 pub const NEW_PACK: &str = "new pack";
@@ -122,25 +129,42 @@ pub fn reading_the_packs(scope: PackScope) -> &'static str {
     }
 }
 
-/// The keys of the packs of the store `scope` names: moving through them, auditing,
-/// updating or removing the one pointed at, installing one, the other store's packs, a new
-/// one, and back to the workflows. The other store comes before a new pack, so a legend as
-/// wide as 120 columns still says it.
+/// The keys of the packs of the store `scope` names over a repository's workflows: moving
+/// through them, acting on one, the other store's packs, a new one, and back to the
+/// workflows. The other store comes before a new pack, so a legend as wide as 120 columns
+/// still says it.
 pub fn packs_legend(scope: PackScope) -> Legend {
     let other = match scope {
-        PackScope::Project => "the user's packs",
+        PackScope::Project => USERS_PACKS,
         PackScope::User => "this project's packs",
     };
+    acting_on_the_packs()
+        .key("g", other)
+        .key("n", NEW_PACK)
+        .key(ESC, BACK)
+}
+
+/// The keys of the user's packs alone, outside any repository: moving through them, acting
+/// on one, and back to where they were opened from. No other store stands to turn to, and a
+/// new pack is a project's work.
+pub fn users_packs_alone_legend() -> Legend {
+    acting_on_the_packs().key(ESC, BACK)
+}
+
+/// The keys every listing of the packs opens with: moving through them, auditing, updating
+/// or removing the one pointed at, and installing one.
+fn acting_on_the_packs() -> Legend {
     Legend::new()
         .key("j k", super::MOVE)
         .key("a", "audit it")
         .key("u", "update it")
         .key("x", PromptAct::RemoveIt.said())
         .key("i", "install one")
-        .key("g", other)
-        .key("n", NEW_PACK)
-        .key(ESC, BACK)
 }
+
+/// The user's packs, as the keys that open them say: `g` over this project's, `p` on the
+/// signpost.
+pub(super) const USERS_PACKS: &str = "the user's packs";
 
 /// The keys of a line the packs ask for, a new pack's name, where a pack is or the ref it
 /// moves to: Enter answers, Escape goes back to the packs.

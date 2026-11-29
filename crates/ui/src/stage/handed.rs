@@ -23,6 +23,7 @@ impl Stage {
             Stage::Evidence(evidence) => evidence.shown_under_way(),
             Stage::Stats(stats) => stats.shown_under_way(),
             Stage::Graph(graph) => graph.shown_under_way(),
+            Stage::UsersPacks(packs) => packs.shown_under_way(),
             Stage::Signpost
             | Stage::Field(_)
             | Stage::Run(_)
@@ -50,7 +51,8 @@ impl Stage {
             | Stage::Graph(_)
             | Stage::Doctor(_)
             | Stage::Upkeep(_)
-            | Stage::Schema(_) => Vec::new(),
+            | Stage::Schema(_)
+            | Stage::UsersPacks(_) => Vec::new(),
             Stage::Catalog(catalog) => catalog.heard(news),
         }
     }
@@ -75,6 +77,7 @@ impl Stage {
             Stage::Doctor(doctor) => doctor.answered(outcome),
             Stage::Upkeep(upkeep) => upkeep.answered(outcome),
             Stage::Schema(_) => Vec::new(),
+            Stage::UsersPacks(packs) => packs.answered(asked, outcome),
         }
     }
 
@@ -97,7 +100,8 @@ impl Stage {
             | Stage::Graph(_)
             | Stage::Doctor(_)
             | Stage::Upkeep(_)
-            | Stage::Schema(_) => {}
+            | Stage::Schema(_)
+            | Stage::UsersPacks(_) => {}
         }
     }
 
@@ -108,6 +112,7 @@ impl Stage {
             Stage::Catalog(catalog) => catalog.remarked(remark),
             Stage::Doctor(doctor) => doctor.remarked(remark),
             Stage::Upkeep(upkeep) => upkeep.remarked(remark),
+            Stage::UsersPacks(packs) => packs.remarked(remark),
             Stage::Signpost
             | Stage::Field(_)
             | Stage::Run(_)

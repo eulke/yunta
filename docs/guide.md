@@ -690,8 +690,10 @@ node the run keeps reroutes to or reads from.
 with `TERM=dumb`, it prints the field as `yunta list --runs` does. In a repository it opens
 on the field of the repository's runs, the run that needs you first; in a repository Yunta
 was never set up in, on its setup; in one set up with no run yet, on the first request,
-which asks what to build. Outside a repository it says that Yunta works in one, and `e`
-opens the runs on this machine.
+which asks what to build. Outside a repository it says that Yunta works in one, `e`
+opens the runs on this machine, and `p` the user's packs, which belong to no repository:
+the packs' page on them alone, as `yunta pack list --global` lists them there, with no `g`
+to turn to a project's and no `n`, and `esc` back.
 
 Every screen stands in one frame. The top row names where you are and, at its right, how
 many of the runs followed need you and how many stalled. The last row says the keys of the
@@ -757,13 +759,20 @@ adapters this machine answers for, `←` and `→` choosing one, `enter` taking 
 line for its model, which an empty line leaves to the adapter's CLI; `esc` gives the row
 back. A role keeps the other adapters after the one taken, in the order they were found.
 The `workflow` row says whether the setup fetched `yunta/fragua` from the Yunta repository
-at the tag of this binary's version, or why it could not. `enter` on the last row writes
-what `yunta init -i` writes with the same answers. Where the pack was fetched it first
+at the tag of this binary's version, or why it could not, or that the repository or the
+user's packs hold it already, in which case nothing is fetched. Where it can go either way,
+`enter` on that row offers where it goes, `this project` or `every project`, `←` and `→`
+choosing one and `enter` taking it: where no store holds it, this project stands, and every
+project installs it among the user's packs, as `yunta pack add --global` does; where the
+user's packs hold it, every project stands, which installs nothing, and this project
+fetches a copy the repository keeps of its own. `enter` on the last row writes what
+`yunta init -i` writes with the same answers. Where the write installs the pack it first
 shows the pack's audit, as `yunta pack add` shows it before it installs, which the arrows
-scroll and `esc` leaves for the rows; `enter` there asks once, naming what is written and
-the commands that do the same at a shell, and `enter` installs the pack and writes the
-setup, where `esc` writes the setup without it. What was written stands then, with what
-the installed pack still needs of the project, and `enter` goes on to the first request.
+scroll and `esc` leaves for the rows; `enter` there asks once, naming what is written,
+where the pack goes and the commands that do the same at a shell, and `enter` installs the
+pack and writes the setup, where `esc` writes the setup without it. What was written
+stands then, with what the installed pack still needs of the project, and `enter` goes on
+to the first request.
 `q` leaves with nothing written, and `a` opens the run the row above the keys names over
 the setup, which `q` comes back to.
 
@@ -826,7 +835,8 @@ workflow, `t` runs the repository's cases, `p` opens the packs and `s` the shape
 documents Yunta reads. On the packs, `a` audits the one pointed at, `u` updates it, `x`
 removes it, `i` installs one and `n` writes a new one; `g` turns to the user's packs, which
 every project reads, and back, and what the keys do there they do to the user's packs, as
-`--global` does at a shell. The machine, which `m` opens, shows
+`--global` does at a shell; the trail names them, and a pack this project holds a copy of
+its own of says that this project reads its own copy. The machine, which `m` opens, shows
 what `yunta doctor` checks, `f` every check on its own row and `s` a session per binding
 once you confirm what it spends; there `u` opens upkeep, whose `c` removes what `yunta gc`
 removes once you confirm it. A run's numbers, its graph, its whole chronicle, its receipt,

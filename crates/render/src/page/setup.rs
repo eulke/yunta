@@ -4,7 +4,7 @@
 //! the row that writes it all, with what follows it. A fact the setup did not find has no
 //! row: `init`'s printed page says what it looked for ([`Initialized`]). The pack the setup
 //! installs has its row once fetching it went somewhere ([`OfferedPack`]): to install, already
-//! installed, or out of reach.
+//! installed, among the user's packs, or out of reach.
 //!
 //! The sentence opens on what the repository did with yunta before ([`RepositoryPast`]), as
 //! the field of its runs holds them: a repository whose field holds a run of it has used
@@ -35,11 +35,13 @@ use surco::line::{Fill, Line, Tone};
 use surco::look::Look;
 use surco::width::cell_width;
 use yunta_core::{
-    AdapterId, CommandName, Detected, GitHubRepo, ModelName, PackRef, ProbedAdapter, RunnerName,
+    AdapterId, CommandName, Detected, GitHubRepo, ModelName, PackScope, ProbedAdapter, RunnerName,
 };
 
 use super::Page;
+use offered::{where_it_goes, OfferedPack, FOR_EVERY_PROJECT};
 
+pub(super) mod offered;
 mod roles;
 use crate::prompt::{BASE_BRANCH, PROJECT_NAME};
 
@@ -79,6 +81,9 @@ pub enum Pointed<'a> {
     Base(Option<Typing>),
     /// A role, by its runner, its adapter being chosen where it is open.
     Role(&'a RunnerName, Option<Choosing<'a>>),
+    /// The pack's row, where it offers a choice of where the pack goes, the store chosen
+    /// where it is open.
+    Workflow(Option<PackScope>),
     /// The row that writes.
     Write,
 }
@@ -153,19 +158,6 @@ pub enum CommitsAs<'a> {
     Unnamed { git_said: &'a str },
 }
 
-/// The pack a setup installs, as fetching it went: in reach, to install as a pack; installed
-/// in the repository already; or out of reach, with what fetching it said.
-#[derive(Debug, Clone, Copy)]
-pub enum OfferedPack<'a> {
-    /// Fetched: writing the setup installs it.
-    InReach(&'a PackRef),
-    /// Vendored in the repository already: writing the setup installs nothing, and the
-    /// roles proposed are the installed pack's.
-    Installed(&'a PackRef),
-    /// Not fetched: why, whose first line its row says.
-    OutOfReach { pack: &'a PackRef, why: &'a str },
-}
-
 /// A role a setup proposes, and the adapters that would do its work, in the order they are
 /// written: the first with the model typed for it, where one was. None where no adapter
 /// answers on this machine.
@@ -231,7 +223,7 @@ impl Setup<'_> {
     const FORGE: &'static str = "forge";
 
     /// The row of the pack a setup installs.
-    const WORKFLOW: &'static str = "workflow";
+    pub(crate) const WORKFLOW: &'static str = "workflow";
 
     /// The words before a role's candidates after its first, on a setup's rows and on
     /// what `init` says it declared.
@@ -273,15 +265,26 @@ impl Setup<'_> {
     }
 
     /// What writing the setup does: the configuration written, and the pack installed where it
-    /// was fetched.
+    /// was fetched, for every project where it goes among the user's packs.
     pub fn writes(&self) -> String {
         match self.pack {
-            Some(OfferedPack::InReach(pack)) => {
-                format!("write {} and install {pack}", Self::CONFIG)
-            }
-            Some(OfferedPack::Installed(_) | OfferedPack::OutOfReach { .. }) | None => {
-                format!("write {}", Self::CONFIG)
-            }
+            Some(OfferedPack::InReach {
+                pack,
+                goes: PackScope::Project,
+            }) => format!("write {} and install {pack}", Self::CONFIG),
+            Some(OfferedPack::InReach {
+                pack,
+                goes: PackScope::User,
+            }) => format!(
+                "write {} and install {pack} {FOR_EVERY_PROJECT}",
+                Self::CONFIG
+            ),
+            Some(
+                OfferedPack::Installed(_)
+                | OfferedPack::AmongTheUsers { .. }
+                | OfferedPack::OutOfReach { .. },
+            )
+            | None => format!("write {}", Self::CONFIG),
         }
     }
 
@@ -311,8 +314,25 @@ impl Setup<'_> {
     }
 
     /// The row of `fact`: the pointer where it stands there, and the name or the base typed
-    /// in place under it where it is changed, an empty line keeping what the setup holds.
+    /// in place under it where it is changed, an empty line keeping what the setup holds; the
+    /// pack's row, where it is changed, the stores it can go into with the one chosen in
+    /// place of what it says.
     fn fact_row(&self, fact: Fact) -> SurveyRow {
+        if let (Some(FactRow::Workflow), Some(Pointed::Workflow(choosing))) =
+            (&fact.row, &self.pointed)
+        {
+            let value = match choosing {
+                Some(goes) => SurveyValue::Chosen(where_it_goes(*goes)),
+                None => SurveyValue::Found(fact.said),
+            };
+            return SurveyRow {
+                mark: fact.mark,
+                label: fact.label.to_string(),
+                value,
+                pointed: true,
+                typed: None,
+            };
+        }
         let (pointed, typing, kept) = match (&fact.row, &self.pointed) {
             (Some(FactRow::Name), Some(Pointed::Name(typing))) => (true, typing, self.name),
             (Some(FactRow::Base), Some(Pointed::Base(typing))) => (true, typing, self.base_branch),
@@ -384,19 +404,21 @@ struct Fact {
     row: Option<FactRow>,
 }
 
-/// A fact's row a person changes in place: the name, or the base branch.
+/// A fact's row a person changes in place: the name, the base branch, or where the pack goes.
 #[derive(Debug, Clone, Copy)]
 enum FactRow {
     Name,
     Base,
+    Workflow,
 }
 
 impl FactRow {
-    /// Its label, as `init -i` asks it.
+    /// Its label, as `init -i` asks it, or as the setup names the pack's row.
     fn label(self) -> &'static str {
         match self {
             FactRow::Name => PROJECT_NAME,
             FactRow::Base => BASE_BRANCH,
+            FactRow::Workflow => Setup::WORKFLOW,
         }
     }
 }
@@ -421,30 +443,6 @@ impl CommitsAs<'_> {
         Fact {
             mark,
             label: Setup::COMMITS_AS,
-            said,
-            row: None,
-        }
-    }
-}
-
-impl OfferedPack<'_> {
-    /// Its row: the pack, to install as a pack, installed as one already, or out of reach
-    /// with the first line of what fetching it said.
-    fn fact(self) -> Fact {
-        let (mark, said) = match self {
-            OfferedPack::InReach(pack) => (Mark::Done, format!("{pack}, to install as a pack")),
-            OfferedPack::Installed(pack) => (Mark::Done, format!("{pack}, installed as a pack")),
-            OfferedPack::OutOfReach { pack, why } => (
-                Mark::Caution,
-                format!(
-                    "{pack}, out of reach: {}",
-                    why.lines().next().unwrap_or_default()
-                ),
-            ),
-        };
-        Fact {
-            mark,
-            label: Setup::WORKFLOW,
             said,
             row: None,
         }

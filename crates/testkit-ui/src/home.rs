@@ -1,6 +1,10 @@
 //! The places the walk's recordings are made in: a directory in no repository, a
-//! repository never set up and another the walk sets up, one set up with a workflow and
-//! no run, a repository set up with runs, one finished and one parked on a gate, and three
+//! repository never set up and others the walk sets up, with its pack and without, and for
+//! every project under a state root of its own; a state root whose user's packs hold a pack a
+//! repository holds a copy of its own of, and one whose user's packs hold the pack a setup
+//! installs; one
+//! set up with a workflow and no run, a repository set up with runs, one finished and one
+//! parked on a gate, and three
 //! repositories of one run each: parked on a gate for the walk to decide, on a round of
 //! questions for it to answer, and on its plan's gate for the walk to open the application
 //! on. Those three stand apart, since every run the field lists multiplies the places a
@@ -30,6 +34,7 @@
 //! nodes it points, the rows it scrolls and the fields it stands over.
 
 mod designs;
+mod places;
 
 pub use designs::{DesignsPlaces, Figure, MadeAlone};
 
@@ -40,12 +45,13 @@ use tokio::sync::OnceCell;
 use yunta_api::Workspace;
 use yunta_core::{OptionId, Responder, RunId};
 use yunta_testkit::reference_pack::{self, ReferencePack};
-use yunta_testkit::workflows::{ASKS, FINISHES, GREETS, HANDS_ONE_QUESTION_OVER};
+use yunta_testkit::workflows::{ASKS, HANDS_ONE_QUESTION_OVER};
 use yunta_testkit::Bench;
 
 use crate::cut::{Built, Cut, HomePlace, Shown, Stands, TARGET_CUTS};
 use crate::sandbox::{workspace, workspace_on_git_alone, workspace_reaching};
 use designs::with_fragua;
+use places::{repository, set_up_with_a_case, worked};
 
 /// The targets whose cuts stand the design's run at the moments the walk opens its screen
 /// at, each a scene of a run's screen no other run of the home stands at: a loop at work,
@@ -152,6 +158,16 @@ const NOWHERE: &str = "nowhere";
 /// The directory under the home's root that stands in no git repository.
 const OUTSIDE: &str = "outside";
 
+/// The state root under the home's root whose user's packs hold a pack.
+const USERS_PACKS: &str = "users-packs";
+
+/// The state root under the home's root whose user's packs hold the pack a setup installs.
+const FRAGUA_AMONG_THE_USERS: &str = "fragua-among-the-users";
+
+/// The state root under the home's root a setup for every project keeps its state, and
+/// installs its pack among the user's packs, in.
+const EVERY_PROJECT: &str = "every-project";
+
 /// Where, under the home's root, the Yunta repository stands as a test reaches it.
 const UPSTREAM: &str = "upstream/yunta";
 
@@ -168,6 +184,18 @@ pub struct Home {
     /// A git repository Yunta was never set up in, which the walk's recordings set up
     /// without the pack a setup installs.
     pub to_set_up_alone: PathBuf,
+    /// A git repository Yunta was never set up in, which the walk's recordings set up with
+    /// the pack a setup installs for every project, its state kept in a root of its own, whose
+    /// user's packs it installs it among.
+    pub to_set_up_for_every_project: PathBuf,
+    /// A state root whose user's packs hold `acme/demo`, which `packed` holds a copy of its
+    /// own of: where the walk's recordings read, audit, update and remove the user's packs.
+    /// One pack alone, as the project's packs are, since the walk answers what is asked of a
+    /// pack with what was recorded of that one.
+    pub users_packs: PathBuf,
+    /// A state root whose user's packs hold the pack a setup installs, which a setup finds
+    /// among them.
+    pub fragua_among_the_users: PathBuf,
     /// The Yunta repository a setup fetches the pack it installs from, its `packs/fragua`
     /// under the binary's version tag: what the git of the places a setup stands in reads
     /// for the Yunta repository's URL ([`Home::reaching_fragua`]).
@@ -269,10 +297,13 @@ impl Home {
         let never_set_up = repository(root.path(), "never-set-up").await;
         let to_set_up = repository(root.path(), "to-set-up").await;
         let to_set_up_alone = repository(root.path(), "to-set-up-alone").await;
+        let every_project = root.path().join(EVERY_PROJECT);
+        let to_set_up_for_every_project = repository(&every_project, "to-set-up").await;
         let reference_pack = ReferencePack::made(&root.path().join(UPSTREAM));
         let clis = crate::sandbox::claude_answering(root.path());
         let packed = crate::sandbox::with_a_pack_installed(&root.path().join("packed")).await;
         let (tools, _) = crate::sandbox::pack_with_an_executor(root.path());
+        let (users_packs, fragua_among_the_users) = users_packs(root.path(), &reference_pack).await;
         let set_up = set_up_with_a_case(root.path()).await;
         let (worked, parked) = worked().await;
         let deciding = Bench::with_run_id("01M7WALKDEC1DED00000000000");
@@ -288,6 +319,9 @@ impl Home {
             never_set_up,
             to_set_up,
             to_set_up_alone,
+            to_set_up_for_every_project,
+            users_packs,
+            fragua_among_the_users,
             reference_pack,
             packed,
             tools,
@@ -337,6 +371,12 @@ impl Home {
                 let reached = self.reference_pack.reached();
                 workspace_reaching(&designs.setting_up, root, machine(designs), reached)
             }
+            HomePlace::SettingUpAmongTheUsers => {
+                let designs = designs().await;
+                let reached = self.reference_pack.reached();
+                let users = &self.fragua_among_the_users;
+                workspace_reaching(&designs.setting_up, users, machine(designs), reached)
+            }
             HomePlace::PackOutOfReach => {
                 let designs = designs().await;
                 let nowhere = self.out_of_reach();
@@ -347,7 +387,7 @@ impl Home {
                 let designs = designs().await;
                 with_fragua(&designs.with_fragua, machine(designs))
             }
-            HomePlace::Packed => workspace(&self.packed, root),
+            HomePlace::Packed => workspace(&self.packed, &self.users_packs),
             HomePlace::Worked => workspace_on_git_alone(&self.worked.worktree, self.worked_root()),
         }
     }
@@ -361,8 +401,19 @@ impl Home {
     /// whose git reads the home's reference pack for the Yunta repository's URL: the pack a
     /// setup installs in reach, and no network asked.
     pub fn reaching_fragua(&self, dir: &Path) -> Workspace {
+        self.reaching_fragua_under(dir, self.root())
+    }
+
+    /// A workspace as [`Home::reaching_fragua`] makes it, its state kept in `root`, whose
+    /// user's packs are the ones it reads.
+    pub fn reaching_fragua_under(&self, dir: &Path, root: &Path) -> Workspace {
         let reached = self.reference_pack.reached();
-        workspace_reaching(dir, self.root(), vec![self.clis.clone()], reached)
+        workspace_reaching(dir, root, vec![self.clis.clone()], reached)
+    }
+
+    /// The state root a setup for every project keeps its state in.
+    pub fn every_projects_root(&self) -> PathBuf {
+        self.root().join(EVERY_PROJECT)
     }
 
     /// The environment that points git at a directory under the home's root that holds no
@@ -376,6 +427,19 @@ impl Home {
     pub fn worked_root(&self) -> &Path {
         root_of(&self.worked)
     }
+}
+
+/// The state roots under `root` whose user's packs hold packs: `acme/demo`, from the repository
+/// the home's packed repository installs it from, and the pack a setup installs, from
+/// `reference`.
+async fn users_packs(root: &Path, reference: &ReferencePack) -> (PathBuf, PathBuf) {
+    let users_packs = root.join(USERS_PACKS);
+    let demo = crate::sandbox::pack_installed_from(&root.join("packed"));
+    crate::sandbox::with_the_users_packs(&users_packs, &[&demo]).await;
+    let fragua_among_the_users = root.join(FRAGUA_AMONG_THE_USERS);
+    let reached = reference.reached();
+    crate::sandbox::with_fragua_among_the_users_packs(&fragua_among_the_users, reached).await;
+    (users_packs, fragua_among_the_users)
 }
 
 /// The run the target `name`'s cut shows, as its row of [`TARGET_CUTS`] stands it once its
@@ -414,58 +478,4 @@ pub(crate) fn root_of(bench: &Bench) -> &Path {
         .store_path()
         .parent()
         .expect("a bench's log stands in its root")
-}
-
-/// A repository set up with runs, its state kept beside it: one finished, and one parked on a
-/// gate, whose id it hands back; its config keeps for its checkouts what [`CHECKOUTS_KEEP`]
-/// says and declares no runner.
-async fn worked() -> (Bench, RunId) {
-    let worked = Bench::with_run_id(FINISHED);
-    worked.run(FINISHES, NO_SESSIONS).await;
-    let parked = worked.beside(PARKED);
-    parked.run(PARKS, NO_SESSIONS).await;
-    let yunta = worked.worktree.join(".yunta");
-    tokio::fs::create_dir_all(&yunta)
-        .await
-        .expect("the worked repository's .yunta");
-    tokio::fs::write(yunta.join("config.yaml"), CHECKOUTS_KEEP)
-        .await
-        .expect("its config");
-    (worked, parked.run_id.clone())
-}
-
-/// A git repository named `name` under `root`, which Yunta was never set up in.
-async fn repository(root: &Path, name: &str) -> PathBuf {
-    let repo = root.join(name);
-    tokio::fs::create_dir_all(&repo)
-        .await
-        .expect("a repository's directory");
-    yunta_testkit::init_repo(&repo);
-    repo
-}
-
-/// A git repository under `root` set up for Yunta, its runners on both adapters this binary
-/// builds ([`SET_UP`]), with one workflow, a case of it, and no run.
-async fn set_up_with_a_case(root: &Path) -> PathBuf {
-    let set_up = root.join("set-up");
-    tokio::fs::create_dir_all(set_up.join(".yunta/workflows"))
-        .await
-        .expect("a repository's catalog");
-    yunta_testkit::init_repo(&set_up);
-    tokio::fs::write(set_up.join(".yunta/config.yaml"), SET_UP)
-        .await
-        .expect("its config");
-    tokio::fs::write(set_up.join(".yunta/workflows/greet.yaml"), GREETS)
-        .await
-        .expect("its workflow");
-    tokio::fs::create_dir_all(set_up.join(".yunta/tests/fixtures"))
-        .await
-        .expect("its cases");
-    tokio::fs::write(set_up.join(".yunta/tests/fixtures/none.yaml"), NO_SESSIONS)
-        .await
-        .expect("its fixture");
-    tokio::fs::write(set_up.join(".yunta/tests/greets.yaml"), GREETS_CASE)
-        .await
-        .expect("its case");
-    set_up
 }

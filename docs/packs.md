@@ -181,9 +181,11 @@ in the layout a project's own packs have: each pack under
 held through `~/.yunta/yunta.lock.held` while a command changes them. The two
 stores keep two locks, and a pack command acts on one: with `--global` the
 user's, without it this project's alone. `pack add --global` writes nothing
-under the project's `.yunta/`, and runs from any directory, a repository or
-not. `pack new` takes no `--global`: it writes a new pack beside the directory
-it runs in, in neither store.
+under the project's `.yunta/`, and every command with `--global` (`add`,
+`list`, `audit`, `update`, `remove`) runs from any directory, a repository or
+not; outside one, `yunta` alone offers the user's packs by `p`. `pack new`
+takes no `--global`: it writes a new pack beside the directory it runs in, in
+neither store.
 
 Every project reads its own packs first, then the user's:
 
@@ -198,13 +200,25 @@ Every project reads its own packs first, then the user's:
 - So the user's packs never change what a name the project already resolves
   means: they only answer what the project leaves unanswered. A machine with
   no user's pack, or with no state root, behaves as it would without them.
+- `pack list --global` run in a repository says which of the user's packs it
+  shadows: such a row ends `this project reads its own copy`. Outside a
+  repository nothing is marked.
+
+Setting a repository up offers its pack, `yunta/fragua`, for this project or
+for every project. Where the user's packs hold it already, the setup reads it
+there and fetches nothing: it proposes that copy's roles and writes the
+configuration alone, as `yunta init` does with no `yunta pack add` before it,
+unless you choose this project, which installs a copy of the repository's own.
+Where neither store holds it, every project installs it among the user's packs
+as `yunta pack add --global --yes` does.
 
 A pack is judged by its own manifest wherever it is installed. `yunta check`
 holds a user's pack's workflows to the ceiling its own `declares:` sets and to
 its own `requires:`, a prompt file that leaves the pack is refused, and a run
 born from one of its workflows freezes the pack's version from its manifest and
 its commit from the user's lock. `yunta doctor` checks the `requires:` of every
-pack the project reads, its own and the user's.
+pack the project reads, its own and the user's, and names a user's one so:
+`pack acme/review-pack among the user's packs`.
 
 The `org` [knowledge layer](guide.md#knowledge-layers) holds every file the
 project's packs ship, then each file a user's pack ships whose name no project

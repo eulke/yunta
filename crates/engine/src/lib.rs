@@ -108,8 +108,8 @@ pub use artifacts::{
     VerifiedArtifact,
 };
 pub use catalog::{
-    installed_publishers, origin_of, packs_for_publisher, resolve_workflow, CatalogError,
-    PublisherPacks, ResolvedWorkflow, StoredPack, WorkflowOrigin,
+    installed_publishers, origin_of, packs_for_publisher, resolve_workflow, store_holds,
+    CatalogError, PublisherPacks, ResolvedWorkflow, StoredPack, WorkflowOrigin,
 };
 pub use check::{
     candidate_adapters, check, check_context_files, check_mode_start, check_mounted,

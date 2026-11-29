@@ -332,3 +332,69 @@ fn init_i_writes_what_the_draft_writes_from_the_same_answers_on_one_adapter_and_
         "{written}"
     );
 }
+
+/// Where the user's packs, which every project reads, hold the setup's pack and the repository
+/// does not, `init -i` with no `yunta pack add` before it asks the roles of the user's copy, as
+/// a setup there proposes them, and names no step that installs that pack.
+#[test]
+fn init_asks_the_roles_of_the_setups_pack_the_users_packs_hold_and_installs_nothing() {
+    use yunta_testkit::reference_pack::{ReferencePack, FRAGUA, VERSION_TAG};
+    let root = tempfile::tempdir().unwrap();
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    yunta_testkit::init_repo(&repo);
+    let home = root.path().join("state");
+    let source = format!(
+        "{}//{FRAGUA}@{VERSION_TAG}",
+        reference.repository().display()
+    );
+    let added = yunta_testkit::yunta_in!(&repo, &home, &["pack", "add", "--global", &source]);
+    assert!(added.status.success(), "{}", yunta_testkit::stderr(&added));
+    let path = only_claude(root.path());
+
+    let mut terminal =
+        yunta_on_terminal!(&repo, &home, &["init", "-i"], &[("PATH", path.as_str())]);
+    terminal.wait_for("name (enter keeps", "init never asked for a project name");
+    terminal.keys("\r");
+    terminal.wait_for("base (enter keeps", "init never asked for a base branch");
+    terminal.keys("\r");
+    let roles = [
+        "planner",
+        "executor",
+        "reviewer",
+        "reviewer-alt",
+        "mechanical",
+    ];
+    each_left_on_claude(&mut terminal, &roles);
+
+    let drawn = terminal.ended();
+    assert!(terminal.ran_to_the_end(), "{drawn}");
+    let config = std::fs::read_to_string(repo.join(".yunta/config.yaml")).unwrap();
+    for role in roles {
+        assert!(config.contains(&format!("\n  {role}:\n")), "{config}");
+    }
+    assert!(!drawn.contains("fragua"), "no step installs it: {drawn}");
+    assert!(!repo.join(".yunta/packs").exists());
+}
+
+/// Each of `roles`, which `init -i` asks on `terminal` in their order, left on the adapter it
+/// lists first and on no model.
+fn each_left_on_claude(terminal: &mut Terminal, roles: &[&str]) {
+    for (asked, role) in roles.iter().enumerate() {
+        let runs_on = format!("the adapter `{role}` runs on");
+        terminal.wait_for(&runs_on, "init never asked a role of the user's copy");
+        let listed = || {
+            terminal
+                .drawn()
+                .matches(&format!("{POINTED}claude-code"))
+                .count()
+        };
+        wait_until(|| listed() > asked, || terminal.drawn());
+        terminal.keys("\r");
+        // Each model asked is drawn once as it is asked and once more as it is answered.
+        let model = || terminal.drawn().matches("model (enter with none").count();
+        wait_until(|| model() > 2 * asked, || terminal.drawn());
+        terminal.keys("\r");
+    }
+}

@@ -1,11 +1,11 @@
- yunta :: workflows :: packs                                                                          nothing needs you
+ yunta :: workflows :: the user's packs                                                               nothing needs you
 ........................................................................................................................
- . the user's packs ; none installed
+ + the user's packs ; 2 installed
 
-   looked in    /home/packs
+ * + acme/demo   main ({commit}), as its lock records it; this project reads its own copy
+   + acme/tools  main ({tools}), as its lock records it
 
-
-
+   lock         /home/yunta.lock
 
 
 

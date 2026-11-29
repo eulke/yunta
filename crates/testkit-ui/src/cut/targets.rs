@@ -117,6 +117,9 @@ pub enum HomePlace {
     /// The same repository, its git pointing the Yunta repository's URL at a directory no
     /// repository stands in: the pack a setup installs, out of reach.
     PackOutOfReach,
+    /// The same repository, its git reaching the pack a setup installs as `SettingUp`'s does,
+    /// and its user's packs holding that pack, which the setup reads among them.
+    SettingUpAmongTheUsers,
     /// A repository set up with its runners on both adapters this binary builds, one
     /// workflow, a case of it and no run: `Home::set_up`.
     SetUp,
@@ -126,7 +129,9 @@ pub enum HomePlace {
     /// run that needs the person and one stalled. A `claude` and a `codex` answer on its
     /// `PATH`.
     WithFragua,
-    /// A repository with a pack installed: `Home::packed`.
+    /// A repository with a pack installed, `acme/demo`, whose user's packs hold a copy of
+    /// that one and `acme/tools`: `Home::packed`, reading the user's packs of
+    /// `Home::users_packs`.
     Packed,
     /// A repository set up with runs, one finished and one parked, no runner declared, git
     /// alone on its `PATH` (no agent CLI, no C compiler), its checkouts keeping a budget a
@@ -449,6 +454,13 @@ pub const TARGET_CUTS: &[TargetCut] = &[
     TargetCut::home("setup-confirm", HomePlace::SettingUp).pressing(&["enter", "enter"]),
     TargetCut::home("setup-written", HomePlace::SettingUp).pressing(&["enter", "enter", "enter"]),
     TargetCut::home("setup-unreachable", HomePlace::PackOutOfReach),
+    TargetCut::home("setup-among-the-users", HomePlace::SettingUpAmongTheUsers),
+    TargetCut::home("setup-where-it-goes", HomePlace::SettingUp)
+        .pressing(&["k", "k", "k", "k", "k", "k", "enter"]),
+    TargetCut::home("setup-confirm-every-project", HomePlace::SettingUp).pressing(&[
+        "k", "k", "k", "k", "k", "k", "enter", "right", "enter", "j", "j", "j", "j", "j", "j",
+        "enter", "enter",
+    ]),
     // The pages the design draws no frame for.
     TargetCut::home("machine", HomePlace::Worked).pressing(&["m"]),
     TargetCut::home("upkeep", HomePlace::Worked).pressing(&["m", "u"]),

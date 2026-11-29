@@ -37,6 +37,7 @@ impl Stage {
             | Stage::Chronicle(_) => true,
             Stage::Schema(schema) => !schema.typing(),
             Stage::Catalog(catalog) => !catalog.typing(),
+            Stage::UsersPacks(packs) => !packs.typing(),
             Stage::Signpost
             | Stage::Field(_)
             | Stage::Run(_)
@@ -47,8 +48,11 @@ impl Stage {
         if !a_page {
             return Vec::new();
         }
-        let takes_itself =
-            |key| matches!(self, Stage::Catalog(catalog) if catalog.takes_itself(key));
+        let takes_itself = |key| match self {
+            Stage::Catalog(catalog) => catalog.takes_itself(key),
+            Stage::UsersPacks(packs) => packs.takes_itself(key),
+            _ => false,
+        };
         let attended = match self.its_run() {
             Some(ItsRun::Shows(run) | ItsRun::WroteFor(run)) => {
                 over_the_run::attends(&run, followed, now)
@@ -76,6 +80,7 @@ impl Stage {
             Stage::Doctor(doctor) => doctor.offered(),
             Stage::Upkeep(upkeep) => upkeep.offered(),
             Stage::Signpost => signpost::offered(),
+            Stage::UsersPacks(packs) => packs.offered(),
             Stage::Setup(setup) => setup.offered(),
             Stage::FirstRun(_)
             | Stage::Start(_)

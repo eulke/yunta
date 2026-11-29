@@ -21,4 +21,4 @@
 
 
 
- e the runs on this machine · q quit · ? keys
+ e the runs on this machine · p the user's packs · q quit · ? keys

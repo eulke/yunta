@@ -178,7 +178,7 @@ async fn enter_writes_the_setup_with_fragua_and_esc_without_it() {
         (
             &mut state,
             Stroke::Enter,
-            InstallsThePack::Yes,
+            InstallsThePack::Into(PackScope::Project),
             &with_fragua,
         ),
         (&mut declined, Stroke::Decline, InstallsThePack::No, &draft),
@@ -279,7 +279,7 @@ async fn the_confirmation_holds_through_followed_news() {
     let [Request::Perform(_, Operation::WriteSetup { pack, .. })] = asked.as_slice() else {
         panic!("{asked:?}");
     };
-    assert_eq!(*pack, InstallsThePack::Yes);
+    assert_eq!(*pack, InstallsThePack::Into(PackScope::Project));
 }
 
 /// Written with fragua confirmed, the setup shows the page `yunta pack add` ends with and notes

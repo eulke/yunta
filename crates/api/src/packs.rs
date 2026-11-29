@@ -230,15 +230,17 @@ impl<'w> Packs<'w> {
     }
 
     /// The packs the lock holds, each as its vendored tree stands against
-    /// the content the lock recorded, hashed again rather than trusted; or
-    /// that none is installed.
-    pub fn list(&self) -> Result<Listed, Error> {
+    /// the content the lock recorded, hashed again rather than trusted, and
+    /// whether the project the workspace works in reads a copy of its own
+    /// instead; or that none is installed.
+    pub async fn list(&self, stop: &Stop) -> Result<Listed, Error> {
         let store = &self.store;
         let (scope, lock) = (store.scope(), vendor::load_lock(store).map_err(failed)?);
         if lock.packs.is_empty() {
             let looked_in = self.workspace.shown(&store.packs_dir());
             return Ok(Listed::Empty { scope, looked_in });
         }
+        let shadowing = self.shadowing(stop).await?;
         let packs = lock
             .packs
             .iter()
@@ -246,6 +248,9 @@ impl<'w> Packs<'w> {
                 pack: pack.clone(),
                 locked: entry.clone(),
                 tree: vendored_tree(&store.pack_dir(pack), entry),
+                shadowed: shadowing
+                    .as_ref()
+                    .is_some_and(|project| yunta_engine::store_holds(project, pack)),
             })
             .collect();
         let lock = self.workspace.shown(&store.lock_file());
@@ -278,6 +283,22 @@ impl<'w> Packs<'w> {
         let audit = yunta_engine::audit_pack(&tree, manifest);
         let cases = self.workspace.cases_run(&pack_dir, remarks, stop).await;
         Ok(AuditedPack { audit, cases })
+    }
+
+    /// The project's store, where a copy of a pack there shadows this store's whole: for the
+    /// user's packs, the store of the project the workspace works in, where it works in a
+    /// repository and that store is not this one; none for this project's own packs, and
+    /// none outside a repository, where no project reads them.
+    async fn shadowing(&self, stop: &Stop) -> Result<Option<PackStore>, Error> {
+        if self.store.scope() == PackScope::Project {
+            return Ok(None);
+        }
+        let project = PackStore::of_project(&self.workspace.dir);
+        if project.packs_dir() == self.store.packs_dir() {
+            return Ok(None);
+        }
+        let in_a_repository = crate::field::git_common_dir(self.workspace, stop).await?;
+        Ok(in_a_repository.map(|_| project))
     }
 
     /// Whether this store vendors `pack` already, read here with nothing fetched: what an

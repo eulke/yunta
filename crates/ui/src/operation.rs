@@ -31,12 +31,18 @@ pub enum Operation {
     /// write.
     DetectProject,
     /// The pack a setup installs ([`SetupPack::of_this_binary`]) fetched, unless the repository
-    /// vendors it already: work of its own, asked beside the detection as the setup opens, so a
-    /// person waits for the slower of the two. It needs nothing the detection finds; the
-    /// performer holds its copy with the project the detection keeps, whichever lands second.
+    /// vendors it already or its user's packs hold it: work of its own, asked beside the
+    /// detection as the setup opens, so a person waits for the slower of the two. It needs
+    /// nothing the detection finds; the performer holds its copy with the project the
+    /// detection keeps, whichever lands second.
     ///
     /// [`SetupPack::of_this_binary`]: yunta_api::SetupPack::of_this_binary
     FetchSetupPack,
+    /// The pack a setup installs fetched for a copy of the repository's own where its user's
+    /// packs hold it already, which [`Operation::FetchSetupPack`] reads and fetches nothing
+    /// for: asked once a person chose to install it into this project and writes the setup,
+    /// its copy held with the project as that one's is.
+    FetchSetupPackForTheProject,
     /// `setup` written into the repository whose project the performer holds under
     /// `held`, the ticket that detected it, after the pack held with it is installed where
     /// `pack` says so.
@@ -92,13 +98,25 @@ pub enum Operation {
     Collect { dry_run: bool },
 }
 
-/// Whether a setup's write installs the pack fetched with the project, as `yunta pack add
-/// --yes` installs it, its audit read by the person who said so: where none was fetched,
-/// the setup is written alone either way.
+/// Whether a setup's write installs the pack fetched with the project, and into which store,
+/// as `yunta pack add --yes` installs it, with `--global` for the user's, its audit read by
+/// the person who said so: where none was fetched, the setup is written alone either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallsThePack {
-    Yes,
+    /// Installed into the store the scope names: this project's, or the user's, which every
+    /// project reads.
+    Into(PackScope),
     No,
+}
+
+impl InstallsThePack {
+    /// The store the pack goes into where it is installed; none where it is not.
+    pub(crate) fn goes(self) -> Option<PackScope> {
+        match self {
+            InstallsThePack::Into(scope) => Some(scope),
+            InstallsThePack::No => None,
+        }
+    }
 }
 
 impl Operation {
@@ -109,6 +127,7 @@ impl Operation {
             Operation::ReadRepository
             | Operation::DetectProject
             | Operation::FetchSetupPack
+            | Operation::FetchSetupPackForTheProject
             | Operation::ReadCatalog
             | Operation::ReadPullRequest { .. }
             | Operation::ReadHistory { .. }
@@ -144,6 +163,7 @@ impl Operation {
             Operation::ReadRepository
             | Operation::DetectProject
             | Operation::FetchSetupPack
+            | Operation::FetchSetupPackForTheProject
             | Operation::WriteSetup { .. }
             | Operation::ReadCatalog
             | Operation::Workflow(_)

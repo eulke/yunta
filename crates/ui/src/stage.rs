@@ -43,6 +43,7 @@ mod start;
 mod stats;
 mod steps;
 mod upkeep;
+mod users_packs;
 mod want;
 
 pub(crate) use act::Act;
@@ -60,6 +61,7 @@ pub use setup::SetupStage;
 pub use start::StartStage;
 pub use stats::StatsStage;
 pub use upkeep::UpkeepStage;
+pub use users_packs::UsersPacksStage;
 pub(crate) use want::Want;
 
 use jiff::Timestamp;
@@ -104,6 +106,8 @@ pub enum Stage {
     Upkeep(UpkeepStage),
     /// The shapes of the documents Yunta reads.
     Schema(SchemaStage),
+    /// The user's packs alone, outside any repository.
+    UsersPacks(UsersPacksStage),
 }
 
 impl Stage {
@@ -160,6 +164,7 @@ impl Stage {
             Stage::Doctor(doctor) => doctor.screen(look, followed, now, typed),
             Stage::Upkeep(upkeep) => upkeep.screen(look, followed, now, typed),
             Stage::Schema(schema) => schema.screen(look, followed, now, typed),
+            Stage::UsersPacks(packs) => packs.screen(look, followed, now, typed),
         }
     }
 
@@ -176,6 +181,7 @@ impl Stage {
             Stage::Doctor(doctor) => doctor.opening(),
             Stage::Upkeep(upkeep) => upkeep.opening(),
             Stage::Start(start) => start.opening(),
+            Stage::UsersPacks(packs) => packs.opening(),
             Stage::Chronicle(_) | Stage::Schema(_) => Vec::new(),
         }
     }
@@ -186,6 +192,7 @@ impl Stage {
         match self {
             Stage::Setup(setup) => setup.held(),
             Stage::Catalog(catalog) => catalog.held(),
+            Stage::UsersPacks(packs) => packs.held(),
             Stage::Signpost
             | Stage::Field(_)
             | Stage::Run(_)
@@ -216,7 +223,8 @@ impl Stage {
             | Stage::Stats(_)
             | Stage::Graph(_)
             | Stage::Upkeep(_)
-            | Stage::Schema(_) => Vec::new(),
+            | Stage::Schema(_)
+            | Stage::UsersPacks(_) => Vec::new(),
             Stage::Doctor(doctor) => doctor.returned(),
             Stage::Catalog(catalog) => catalog.returned(),
             Stage::FirstRun(first_run) => first_run.returned(followed),
@@ -242,7 +250,8 @@ impl Stage {
             | Stage::Graph(_)
             | Stage::Doctor(_)
             | Stage::Upkeep(_)
-            | Stage::Schema(_) => Vec::new(),
+            | Stage::Schema(_)
+            | Stage::UsersPacks(_) => Vec::new(),
         }
     }
 
@@ -266,7 +275,8 @@ impl Stage {
             | Stage::Evidence(_)
             | Stage::Doctor(_)
             | Stage::Upkeep(_)
-            | Stage::Schema(_) => {}
+            | Stage::Schema(_)
+            | Stage::UsersPacks(_) => {}
         }
     }
 
@@ -292,6 +302,7 @@ impl Stage {
             Stage::Doctor(doctor) => doctor.pressed(stroke, followed, now),
             Stage::Upkeep(upkeep) => upkeep.pressed(stroke, followed, now),
             Stage::Schema(schema) => schema.pressed(stroke, followed, now),
+            Stage::UsersPacks(packs) => packs.pressed(stroke, followed, now),
         }
     }
 
@@ -313,6 +324,7 @@ impl Stage {
             Stage::Upkeep(upkeep) => upkeep.confirmed(operation),
             Stage::Setup(setup) => setup.confirmed(operation),
             Stage::Catalog(catalog) => catalog.confirmed(operation),
+            Stage::UsersPacks(packs) => packs.confirmed(operation),
             Stage::Signpost
             | Stage::Field(_)
             | Stage::Run(_)
@@ -349,6 +361,7 @@ impl Stage {
             Stage::Setup(setup) => setup.typing(),
             Stage::Catalog(catalog) => catalog.typing(),
             Stage::Schema(schema) => schema.typing(),
+            Stage::UsersPacks(packs) => packs.typing(),
             Stage::Signpost
             | Stage::Field(_)
             | Stage::Chronicle(_)
@@ -387,6 +400,7 @@ impl Stage {
             Stage::Schema(schema) => schema.laid(laid.main),
             Stage::Catalog(catalog) => catalog.laid(laid.main),
             Stage::Setup(setup) => setup.laid(laid.main),
+            Stage::UsersPacks(packs) => packs.laid(laid.main),
             Stage::Signpost | Stage::Field(_) | Stage::FirstRun(_) | Stage::Start(_) => {}
         }
     }

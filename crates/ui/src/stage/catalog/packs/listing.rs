@@ -1,7 +1,8 @@
 //! See [`super`]. The listing of one store's packs: this project's, or the user's,
-//! which every project reads, and `g` turns from one to the other and reads it.
-//! The pointer moves through the packs it lists, and the keys on it act on the one
-//! pointed at, in the store it shows.
+//! which every project reads, and `g` turns from one to the other and reads it, over
+//! a repository's workflows; the user's alone outside any repository. The pointer
+//! moves through the packs it lists, and the keys on it act on the one pointed at, in
+//! the store it shows.
 
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use yunta_render::screen::Confirming;
 use super::super::super::Act;
 use super::super::Next;
 use super::install::PackAsked;
-use super::{PacksShown, PacksView};
+use super::{PacksOpened, PacksShown, PacksView};
 use crate::dialog::Confirmation;
 use crate::prompt::{LineAsked, Stroke};
 use crate::{Operation, PackOperation};
@@ -41,10 +42,10 @@ impl PacksView {
     }
 
     /// What the packs offer on their listing, each with the key that takes it here:
-    /// auditing, removing and updating the one pointed at, installing one, and the
-    /// other store's packs. A new pack, whose command needs the name it is given, is
-    /// offered by its key alone.
-    pub(in super::super) fn offered(&self) -> Vec<Act> {
+    /// auditing, removing and updating the one pointed at, installing one, and, over a
+    /// repository's workflows, the other store's packs. A new pack, whose command needs
+    /// the name it is given, is offered by its key alone, there too.
+    pub(in crate::stage) fn offered(&self) -> Vec<Act> {
         if !matches!(self.shown, PacksShown::Listing) {
             return Vec::new();
         }
@@ -78,13 +79,30 @@ impl PacksView {
         });
         let source = Arg::Blank;
         let install = (Stroke::Insert('i'), NextStep::PackAdd { source, scope });
-        let turn = NextStep::PackList {
-            scope: other(scope),
-        };
+        let turn = self.turns_to().map(|scope| {
+            let turn = NextStep::PackList { scope };
+            (Stroke::Insert('g'), turn)
+        });
         pointed
-            .chain([install, (Stroke::Insert('g'), turn)])
+            .chain([install])
+            .chain(turn)
             .map(|(key, step)| Act::by(key, step))
             .collect()
+    }
+
+    /// The store `g` turns the listing to: the other one, over a repository's workflows;
+    /// none outside any repository, where the user's packs stand alone.
+    fn turns_to(&self) -> Option<PackScope> {
+        match self.opened {
+            PacksOpened::OverTheWorkflows => Some(other(self.scope)),
+            PacksOpened::OutsideARepository => None,
+        }
+    }
+
+    /// Whether `n` asks for a new pack here: over a repository's workflows, where a new
+    /// pack is written beside the project; not outside any repository.
+    pub(in crate::stage) fn asks_for_a_new_pack(&self) -> bool {
+        self.opened == PacksOpened::OverTheWorkflows
     }
 
     /// What `stroke` asks for on the listing.
@@ -107,7 +125,7 @@ impl PacksView {
                 Some(pack) => self.removal_asked(pack),
                 None => Next::Stays,
             },
-            Stroke::Insert('n') => {
+            Stroke::Insert('n') if self.asks_for_a_new_pack() => {
                 let asks = yunta_render::screen::new_pack_asks();
                 self.shown = PacksShown::Naming(LineAsked::new(asks));
                 Next::Stays
@@ -123,7 +141,10 @@ impl PacksView {
                 }
                 None => Next::Stays,
             },
-            Stroke::Insert('g') => self.turned(),
+            Stroke::Insert('g') => match self.turns_to() {
+                Some(scope) => self.turned(scope),
+                None => Next::Stays,
+            },
             Stroke::Decline => Next::Done,
             Stroke::Interrupt => Next::Leave,
             _ => Next::Stays,
@@ -146,11 +167,11 @@ impl PacksView {
         Next::Confirm(Confirmation::new(asks, same, removal))
     }
 
-    /// The listing turned to the other store's packs, read anew: what it showed
-    /// goes, and the pointer with it, and they are said to be read until what reading
-    /// them came to lands.
-    fn turned(&mut self) -> Next {
-        self.scope = other(self.scope);
+    /// The listing turned to the packs of the store `scope` names, read anew: what it
+    /// showed goes, and the pointer with it, and they are said to be read until what
+    /// reading them came to lands.
+    fn turned(&mut self, scope: PackScope) -> Next {
+        self.scope = scope;
         self.listed = None;
         self.pointed = None;
         self.reading = true;
@@ -158,7 +179,7 @@ impl PacksView {
     }
 
     /// The work that reads the packs of the store the listing shows.
-    pub(super) fn read_again(&self) -> Operation {
+    pub(in crate::stage) fn read_again(&self) -> Operation {
         Operation::Pack(PackOperation::List { scope: self.scope })
     }
 

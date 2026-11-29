@@ -13,7 +13,9 @@ use yunta_api::{
 };
 use yunta_core::receipt::{EventChainStatus, Receipt};
 use yunta_core::step::NextStep;
-use yunta_core::{CommitSha, PackAudit, PackManifest, PackRef, PricingEntry, RunId, WorkflowShape};
+use yunta_core::{
+    CommitSha, PackAudit, PackManifest, PackRef, PackScope, PricingEntry, RunId, WorkflowShape,
+};
 use yunta_render::page::doctor::Finding;
 use yunta_render::page::pack::{Cases, Installed, Listed, Needs, NewPackCheck};
 use yunta_render::page::Collected;
@@ -45,10 +47,11 @@ pub enum Outcome {
         held: Ticket,
     },
     /// What setting the repository up wrote, what it left as it was, and the pack it
-    /// installed where it installed one, as `yunta pack add` says it.
+    /// installed where it installed one, as `yunta pack add` says it, with the store it went
+    /// into.
     Initialized {
         initialized: Box<InitializedProject>,
-        installed: Option<Arc<PackInstalled>>,
+        installed: Option<(Arc<PackInstalled>, PackScope)>,
     },
     /// The workflows the repository can run.
     Catalog(Box<Catalog>),
@@ -226,7 +229,7 @@ pub struct PackScaffolded {
 /// A pack fetched, as a person confirms its install against it: the ticket the
 /// performer holds its copy under, the copy's audit, whether what it executes waits
 /// on a person's confirmation, the ref an update moves it to (none for a pack new
-/// to the repository), and where the copy stands until it is installed or let go.
+/// to its store), and where the copy stands until it is installed or let go.
 #[derive(Debug)]
 pub struct PackFetched {
     pub held: Ticket,
@@ -241,8 +244,8 @@ pub struct PackFetched {
 }
 
 /// The pack a setup installs, as fetching it went: in reach, installed in the repository
-/// already, or out of reach. What the setup's `workflow` row says, the roles it proposes and
-/// what its write installs follow from it.
+/// already, among the user's packs, or out of reach. What the setup's `workflow` row says,
+/// the roles it proposes and what its write installs follow from it.
 #[derive(Debug)]
 pub enum SetupPackFetch {
     /// Fetched, its copy held with the project: the command that fetches and installs it
@@ -258,6 +261,11 @@ pub enum SetupPackFetch {
     /// Vendored in the repository already, which the fetch refuses: the project proposes
     /// its roles as detected, and the setup installs nothing.
     Installed { pack: PackRef },
+    /// Among the user's packs, which every project reads, at `version`, as its manifest
+    /// names it, and not in the repository's own store: nothing is fetched, the project
+    /// proposes its roles as detected, which reads the user's copy, and the setup installs
+    /// nothing.
+    AmongTheUsers { pack: PackRef, version: String },
     /// Out of reach: why, in the words of what refused it or failed below, git's own where
     /// git did not answer.
     OutOfReach { pack: PackRef, why: String },
@@ -269,6 +277,7 @@ impl SetupPackFetch {
         match self {
             SetupPackFetch::Fetched { pack, .. }
             | SetupPackFetch::Installed { pack }
+            | SetupPackFetch::AmongTheUsers { pack, .. }
             | SetupPackFetch::OutOfReach { pack, .. } => pack,
         }
     }

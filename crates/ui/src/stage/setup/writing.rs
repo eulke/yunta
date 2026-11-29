@@ -1,14 +1,19 @@
 //! See [`super`]. A setup written: from the row that writes, at once or through the audit of
-//! the pack the write installs and its confirmation, with the pack or without it; what was
-//! written noted; and what refused or failed to write said, the repository found again.
+//! the pack the write installs and its confirmation, a copy of the project's own fetched first
+//! where the user's packs hold it and this project was chosen, with the pack or without it;
+//! what was written noted; and what refused or failed to write said, the repository found
+//! again.
 
 use surco::components::Noted;
 use surco::glyphs::Mark;
 use yunta_core::step::NextStep;
 use yunta_render::screen::Confirming;
 
+use std::sync::Arc;
+
 use super::{Found, Setting, SetupStage};
 use crate::dialog::Confirmation;
+use crate::prompt::Stroke;
 use crate::scroll::Scroll;
 use crate::stage::Want;
 use crate::{InstallsThePack, Operation, SetupPackFetch, Ticket};
@@ -28,8 +33,9 @@ impl SetupStage {
         };
         let pack = installed
             .as_ref()
-            .map(|installed| installed.manifest.reference().to_string());
-        let said = yunta_render::screen::wrote_the_setup(pack.as_deref(), &initialized.wrote);
+            .map(|(installed, scope)| (installed.manifest.reference().to_string(), *scope));
+        let pack = pack.as_ref().map(|(pack, scope)| (pack.as_str(), *scope));
+        let said = yunta_render::screen::wrote_the_setup(pack, &initialized.wrote);
         Some(Noted {
             mark: Mark::Done,
             said,
@@ -37,14 +43,24 @@ impl SetupStage {
     }
 
     /// `enter` on the row that writes: where the write installs the pack fetched with the
-    /// project, the pack's audit, read before its install is confirmed; the setup the rows
+    /// project, the pack's audit, read before its install is confirmed; where it installs a
+    /// copy of the project's own not yet fetched, that copy fetched first; the setup the rows
     /// make written at once otherwise, alone.
     pub(super) fn on_the_write_row(&mut self) -> Vec<Want> {
         match std::mem::replace(&mut self.setting, Setting::Unfound) {
-            Setting::Rows(rows) if rows.found.installs() == InstallsThePack::Yes => {
-                let scroll = Scroll::default();
-                self.setting = Setting::Audit { rows, scroll };
-                Vec::new()
+            Setting::Rows(rows) if rows.installs() != InstallsThePack::No => {
+                match rows.found.fetched(rows.goes()) {
+                    Some(_) => {
+                        let scroll = Scroll::default();
+                        self.setting = Setting::Audit { rows, scroll };
+                        Vec::new()
+                    }
+                    None => {
+                        self.setting = Setting::Fetching { rows };
+                        self.said = None;
+                        vec![Want::Work(Operation::FetchSetupPackForTheProject)]
+                    }
+                }
             }
             Setting::Rows(rows) => {
                 let write = Operation::WriteSetup {
@@ -61,12 +77,47 @@ impl SetupStage {
         }
     }
 
-    /// Escape on the pack's audit: the rows as they stood.
-    pub(super) fn back_to_the_rows(&mut self) {
-        if let Setting::Audit { rows, .. } = std::mem::replace(&mut self.setting, Setting::Unfound)
-        {
-            self.setting = Setting::Rows(rows);
+    /// `stroke` while a copy of the project's own is fetched: Escape lets the fetch go and
+    /// gives the rows back as they stood; Ctrl-C leaves.
+    pub(super) fn pressed_while_fetching(&mut self, stroke: Stroke) -> Vec<Want> {
+        match stroke {
+            Stroke::Decline => {
+                self.back_to_the_rows();
+                vec![Want::LetGo(Operation::FetchSetupPackForTheProject)]
+            }
+            Stroke::Interrupt => vec![Want::Leave],
+            _ => Vec::new(),
         }
+    }
+
+    /// Escape on the pack's audit, or while a copy of the project's own is fetched: the rows
+    /// as they stood.
+    pub(super) fn back_to_the_rows(&mut self) {
+        match std::mem::replace(&mut self.setting, Setting::Unfound) {
+            Setting::Audit { rows, .. } | Setting::Fetching { rows } => {
+                self.setting = Setting::Rows(rows);
+            }
+            other => self.setting = other,
+        }
+    }
+
+    /// A copy of the project's own, `fetched` once this project was chosen where the user's
+    /// packs hold the pack: its audit, where it was fetched; the rows otherwise, whose pack's
+    /// row then says it is out of reach, or installed in the project meanwhile.
+    pub(super) fn copy_landed(&mut self, fetched: Arc<SetupPackFetch>) {
+        let Setting::Fetching { mut rows } = std::mem::replace(&mut self.setting, Setting::Unfound)
+        else {
+            return;
+        };
+        let in_reach = matches!(*fetched, SetupPackFetch::Fetched { .. });
+        rows.copy_fetched(fetched);
+        self.setting = match in_reach {
+            true => Setting::Audit {
+                rows,
+                scroll: Scroll::default(),
+            },
+            false => Setting::Rows(rows),
+        };
     }
 
     /// The confirmation the pack's audit asks before the pack is installed: what writing with
@@ -79,25 +130,26 @@ impl SetupStage {
         let Setting::Audit { rows, .. } = &self.setting else {
             return Vec::new();
         };
-        let Some(SetupPackFetch::Fetched {
-            pack, installs_as, ..
-        }) = rows.found.pack.as_deref()
+        let (Some(SetupPackFetch::Fetched { pack, .. }), InstallsThePack::Into(scope)) =
+            (rows.found.fetched(rows.goes()), rows.installs())
         else {
             return Vec::new();
         };
         let asks = Confirming::SetUpWith {
             pack: pack.to_string(),
             writes: rows.found.draft.writes(),
+            scope,
         };
         let init = NextStep::Init {
             interactive: !rows.as_proposed(),
         };
-        let same = vec![installs_as.clone(), init];
+        let installs_as = rows.found.installs_as(scope);
+        let same = installs_as.into_iter().chain([init]).collect();
         let held = rows.found.held;
         let with = Operation::WriteSetup {
             held,
             setup: rows.setup(),
-            pack: InstallsThePack::Yes,
+            pack: InstallsThePack::Into(scope),
         };
         let without = Operation::WriteSetup {
             held,
@@ -134,6 +186,7 @@ impl SetupStage {
         self.setting = Setting::Writing {
             found: Box::new(found),
             setup: Box::new(setup.clone()),
+            pack: *pack,
         };
         self.said = None;
         vec![Want::Work(write)]
@@ -157,6 +210,10 @@ impl SetupStage {
                 self.setting = Setting::Unfound;
                 held.map(Want::Release).into_iter().collect()
             }
+            Setting::Fetching { .. } => {
+                self.back_to_the_rows();
+                Vec::new()
+            }
             Setting::Unfound
             | Setting::Rows(_)
             | Setting::Audit { .. }
@@ -166,7 +223,8 @@ impl SetupStage {
 }
 
 /// The ticket the performer holds the copy of the pack a setup installs under, `held`, where
-/// fetching it came to one: none where it was out of reach or installed already.
+/// fetching it came to one: none where it was out of reach, installed already or among the
+/// user's packs.
 pub(super) fn held_copy(held: Ticket, fetched: &SetupPackFetch) -> Option<Ticket> {
     matches!(fetched, SetupPackFetch::Fetched { .. }).then_some(held)
 }

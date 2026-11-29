@@ -1,16 +1,18 @@
-//! What `yunta` alone shows where it has no field to show.
+//! What `yunta` alone shows where it has no field to show: the runs on this machine and the
+//! user's packs, which belong to no repository, are the ways on from here.
 
 use surco::components::{Gist, Headline};
 use surco::doc::Doc;
 use surco::glyphs::Mark;
 use surco::look::Look;
 use yunta_core::step::{NextStep, Reach};
+use yunta_core::PackScope;
 
 use super::Page;
 use crate::command::{self, SaidStep};
 
 /// What `yunta` alone shows where it has no field to show: that it works in
-/// a repository, and the two ways on from here.
+/// a repository, and the ways on from here.
 pub struct Signpost;
 
 impl Signpost {
@@ -32,8 +34,12 @@ impl Page for Signpost {
         let machine = NextStep::ListRuns {
             reach: Reach::Machine,
         };
+        let users_packs = NextStep::PackList {
+            scope: PackScope::User,
+        };
         self.on_screen().with(command::next([
             SaidStep::of(&machine),
+            SaidStep::of(&users_packs),
             SaidStep::of(&NextStep::Help),
         ]))
     }

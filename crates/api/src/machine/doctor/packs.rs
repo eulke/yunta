@@ -1,9 +1,11 @@
 //! See [`super`]. What `doctor` finds of the packs this project reads, its
 //! own and the user's it does not shadow: what each manifest requires that
 //! this project lacks, and what each pack's workflows would be refused for,
-//! each with what to declare when that is known.
+//! each with what to declare when that is known, and the store it was read
+//! from, which its row says where it is the user's. A pack whose manifest
+//! does not read names no store: what reading it said names its path.
 
-use yunta_core::{Detected, MachineAdapters};
+use yunta_core::{Detected, MachineAdapters, PackScope};
 use yunta_render::declare;
 use yunta_render::page::doctor::{Finding, PackLack};
 
@@ -33,21 +35,23 @@ pub(super) fn check_requires(
         }
         for pack in packs.installed {
             let gap = yunta_engine::check_pack_requires(&pack.manifest, &project.config);
-            check_gap(&project.workspace.env, &gap, answered, findings);
+            let store = pack.store.scope();
+            check_gap(&project.workspace.env, (&gap, store), answered, findings);
         }
     }
 }
 
-/// What an installed pack's unmet `requires:` make, each runner it lacks
-/// with the runner to declare on one of `answered`.
+/// What the unmet `requires:` of an installed pack, read from the store `store` names, make,
+/// each runner it lacks with the runner to declare on one of `answered`.
 fn check_gap(
     env: &yunta_core::Env,
-    gap: &yunta_engine::PackRequiresGap,
+    (gap, store): (&yunta_engine::PackRequiresGap, PackScope),
     answered: &MachineAdapters,
     findings: &mut Vec<Finding>,
 ) {
     let lacks = |lack| Finding::PackLacks {
         pack: gap.pack.clone(),
+        store,
         lack,
     };
     for runner in &gap.missing_runners {
@@ -118,11 +122,12 @@ pub(super) async fn check_workflows(
                 let found = project
                     .context_files_at_head(&workflow, isolation, stop)
                     .await?;
-                let pack = manifest.reference();
+                let (pack, store) = (manifest.reference(), pack.store.scope());
                 for error in refused.chain(found.errors) {
                     let fix = crate::machine::fix_for(&error, &detected);
                     findings.push(Finding::PackRefused {
                         pack: pack.clone(),
+                        store,
                         error,
                         fix,
                     });
@@ -130,6 +135,7 @@ pub(super) async fn check_workflows(
                 for caution in found.cautions {
                     findings.push(Finding::PackCaution {
                         pack: pack.clone(),
+                        store,
                         caution,
                     });
                 }

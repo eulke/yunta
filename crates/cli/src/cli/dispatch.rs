@@ -326,7 +326,7 @@ async fn pack_command(shell: &Shell, action: PackAction, look: &Look) -> Result<
         PackAction::Remove { global, pack } => {
             commands::pack::remove(shell, scope(global), &pack, look).await
         }
-        PackAction::List { global } => commands::pack::list(shell, scope(global), look),
+        PackAction::List { global } => commands::pack::list(shell, scope(global), look).await,
         PackAction::Audit { global, pack } => {
             commands::pack::audit(shell, scope(global), &pack, look).await
         }

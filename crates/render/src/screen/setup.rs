@@ -9,6 +9,7 @@
 //! only where the write names it.
 
 use surco::components::Legend;
+use yunta_core::PackScope;
 
 use super::named;
 use crate::page::Setup;
@@ -41,33 +42,52 @@ pub const SETUP_LET_GO: &str =
 /// setup writes beyond it is named.
 const YUNTA_DIRECTORY: &str = ".yunta/";
 
-/// What setting a repository up with `pack` does, as its confirmation says it before: the
-/// configuration written and the pack installed, and nothing touched outside `.yunta/` but
-/// the paths of `writes`, every path the setup writes by its path in the repository, that
-/// stand there.
-pub(super) fn setting_up_with(pack: &str, writes: &[String]) -> String {
-    format!(
-        "It writes {} and installs {pack}. Nothing outside {YUNTA_DIRECTORY} is touched{}.",
-        Setup::CONFIG,
-        but(writes)
-    )
+/// What setting a repository up with `pack`, installed into the store `scope` names, does,
+/// as its confirmation says it before: the configuration written and the pack installed, among
+/// the user's packs where it goes for every project, and nothing touched outside `.yunta/`,
+/// in this repository where the pack goes elsewhere, but the paths of `writes`, every path
+/// the setup writes by its path in the repository, that stand there.
+pub(super) fn setting_up_with(pack: &str, writes: &[String], scope: PackScope) -> String {
+    let config = Setup::CONFIG;
+    match scope {
+        PackScope::Project => format!(
+            "It writes {config} and installs {pack}. Nothing outside {YUNTA_DIRECTORY} is \
+             touched{}.",
+            but(writes)
+        ),
+        PackScope::User => format!(
+            "It writes {config} and installs {pack} {AMONG_THE_USERS}. In this repository \
+             nothing outside {YUNTA_DIRECTORY} is touched{}.",
+            but(writes)
+        ),
+    }
 }
 
 /// What writing a setup did, as the note once it is written says it: the configuration
-/// written, and `installed`, the pack installed with it, where one was; and nothing touched
-/// outside `.yunta/` but the paths of `wrote`, every path it wrote by its path in the
-/// repository, that stand there: `.gitignore` only where it did not hold yunta's lines
-/// already.
-pub fn wrote_the_setup(installed: Option<&str>, wrote: &[String]) -> String {
-    let installed = installed
-        .map(|pack| format!(" and installed {pack}"))
-        .unwrap_or_default();
-    format!(
-        "Wrote {}{installed}. Nothing outside {YUNTA_DIRECTORY} was touched{}.",
-        Setup::CONFIG,
-        but(wrote)
-    )
+/// written, and `installed`, the pack installed with it into the store it names, where one
+/// was, among the user's packs where it went for every project; and nothing touched outside
+/// `.yunta/`, in this repository where the pack went elsewhere, but the paths of `wrote`,
+/// every path it wrote by its path in the repository, that stand there: `.gitignore` only
+/// where it did not hold yunta's lines already.
+pub fn wrote_the_setup(installed: Option<(&str, PackScope)>, wrote: &[String]) -> String {
+    let config = Setup::CONFIG;
+    let but = but(wrote);
+    match installed {
+        None => format!("Wrote {config}. Nothing outside {YUNTA_DIRECTORY} was touched{but}."),
+        Some((pack, PackScope::Project)) => format!(
+            "Wrote {config} and installed {pack}. Nothing outside {YUNTA_DIRECTORY} was \
+             touched{but}."
+        ),
+        Some((pack, PackScope::User)) => format!(
+            "Wrote {config} and installed {pack} {AMONG_THE_USERS}. In this repository \
+             nothing outside {YUNTA_DIRECTORY} was touched{but}."
+        ),
+    }
 }
+
+/// Where a pack a setup installs for every project goes, as its confirmation and its note
+/// once written say it.
+const AMONG_THE_USERS: &str = "among the user's packs, for every project";
 
 /// ` but` and the paths of `paths` outside `.yunta/`, named; nothing where none is.
 fn but(paths: &[String]) -> String {
@@ -111,6 +131,16 @@ pub fn setup_row_legend() -> Legend {
         .key("j k", "step")
         .key(ENTER, PromptAct::ChangeIt.said())
         .key("q", LEAVES_NOTHING_WRITTEN)
+}
+
+/// The keys of the pack's row being changed in place: the arrows choose where the pack goes,
+/// this project or every project, `enter` takes the one chosen, and Escape gives the row back
+/// as it stood, `kept`.
+pub fn where_it_goes_legend(kept: Kept) -> Legend {
+    Legend::new()
+        .left_right("where it goes")
+        .key(ENTER, PromptAct::TakeIt.said())
+        .key(ESC, kept.escape().does())
 }
 
 /// The keys of a role whose adapter is being chosen in place: the arrows choose among the

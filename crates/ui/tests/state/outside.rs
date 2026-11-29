@@ -1,6 +1,9 @@
 //! Outside a repository: the signpost stands, following nothing, and its palette reaches the
 //! machine's field, which the application then follows; no run can be asked for there, and
-//! going down from a page comes back to that field over the signpost.
+//! going down from a page comes back to that field over the signpost. `p` opens the user's
+//! packs alone.
+
+use std::sync::Arc;
 
 use surco::components::Region;
 use surco::doc::Block;
@@ -8,12 +11,14 @@ use surco::look::Look;
 use surco::surface::{Markdown, Surface};
 use yunta_api::{FieldReach, FollowNews, Followed, FollowedField, Repository};
 use yunta_core::step::{NextStep, Reach};
+use yunta_core::PackScope;
 use yunta_render::command;
+use yunta_render::page::pack::Listed;
 use yunta_render::page::{FirstRequest, Signpost};
 use yunta_render::screen::NEW_RUN;
 use yunta_testkit_ui::sandbox::now;
 use yunta_ui::prompt::Stroke;
-use yunta_ui::{Input, Request, Stage, State};
+use yunta_ui::{Input, Operation, Outcome, PackOperation, PackOutcome, Request, Stage, State};
 
 use super::{main_region, read_as};
 
@@ -181,4 +186,48 @@ fn outside_a_repository_the_fields_e_does_nothing_and_nothing_names_it() {
         !keys.contains(&Some("e".to_string())),
         "the palette names no `e`: {keys:?}"
     );
+}
+
+/// Outside a repository `p` opens the user's packs, which belong to no repository, alone:
+/// read as `yunta pack list --global` reads them, under a trail that names them after yunta,
+/// with neither `g`, since no project's store stands to turn to, nor `n`; Escape goes back to
+/// the signpost.
+#[test]
+fn outside_a_repository_p_opens_the_users_packs_alone_and_escape_goes_back() {
+    let (mut state, requests) = State::opened(now());
+    let [Request::Perform(ticket, _)] = requests.as_slice() else {
+        panic!("{requests:?}");
+    };
+    state.update(Input::Outcome(*ticket, read_as(Repository::Absent)));
+
+    let asked = state.update(Input::Stroke(Stroke::Insert('p')));
+
+    let users = PackOperation::List {
+        scope: PackScope::User,
+    };
+    let [Request::Perform(listing, Operation::Pack(listed))] = asked.as_slice() else {
+        panic!("the user's packs are read: {asked:?}");
+    };
+    assert_eq!(*listed, users);
+    let none = Listed::Empty {
+        scope: PackScope::User,
+        looked_in: "~/.yunta/packs".to_string(),
+    };
+    let listed = Outcome::Pack(PackOutcome::Listed(Arc::new(none)));
+    state.update(Input::Outcome(*listing, listed));
+    let screen = state.screen(&Look::plain());
+    assert_eq!(screen.trail, ["yunta", "the user's packs"]);
+    let keys: Vec<String> = (screen.legend.0.iter())
+        .map(|key| key.keys.named().to_string())
+        .collect();
+    assert!(!keys.iter().any(|key| key == "g" || key == "n"), "{keys:?}");
+    assert!(
+        main_region(&state).contains("the user's packs"),
+        "{}",
+        main_region(&state)
+    );
+    let asked = state.update(Input::Stroke(Stroke::Insert('n')));
+    assert!(asked.is_empty(), "`n` asks nothing: {asked:?}");
+    state.update(Input::Stroke(Stroke::Decline));
+    assert!(matches!(state.stage(), Some(Stage::Signpost)));
 }

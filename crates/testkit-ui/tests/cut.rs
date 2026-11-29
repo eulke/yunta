@@ -32,8 +32,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// The seq the design's run parks at on its plan's gate.
 const PLANS_GATE: u64 = 78;
 
-/// How many target screens the targets' tasks write, the user's packs among them.
-const TARGETS: usize = 104;
+/// How many target screens the targets' tasks write, the user's packs and the setup for every
+/// project among them.
+const TARGETS: usize = 107;
 
 /// The place the kept log names wherever a path of the recording's place stood.
 const KEPT_PLACE: &str = "/designed";

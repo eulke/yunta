@@ -1,60 +1,69 @@
 //! See [`super`]. What the walks must meet once they end: every screen one must reach, every
 //! page one must scroll and every command a palette must offer, each entry naming the walk it
 //! is required of by the place that walk opens the application in ([`OpenedIn`]). One list of
-//! each, and each entry names one walk, so none can fall between the two: the walk where
-//! nothing is set up for the setup, the signpost and the review a step opens before the field
-//! is read, which only that place reaches; the walk of a repository set up for the rest, which
-//! both places reach once a setup is written.
+//! each, and each entry names one walk, so none can fall between them: the walk of a
+//! repository never set up for the setup, which only that place reaches; the walk outside any
+//! repository for the signpost, the user's packs opened from it, and the review a step opens
+//! before the field is read, which every walk reaches; the walk of a repository set up for the
+//! rest, which every place reaches once a setup is written.
 
-use crate::walk::OpenedIn::{self, NotSetUp, SetUp};
+use crate::walk::OpenedIn::{self, NeverSetUp, Outside, SetUp};
 
 /// What a screen the walk must reach shows, and what that screen is: every screen of the
 /// application, and every scene of a run's screen, as the log of a run of the walk's home
 /// stands at it.
-pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 98] = [
-    (NotSetUp, "not in a repository", "the signpost"),
+pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 105] = [
+    (Outside, "not in a repository", "the signpost"),
     (SetUp, "choose a shape", "a new workflow's shapes"),
-    (NotSetUp, "what this repository is", "a setup"),
+    (NeverSetUp, "what this repository is", "a setup"),
     (
-        NotSetUp,
+        NeverSetUp,
         "to install as a pack",
         "a setup whose pack is in reach",
     ),
     (
-        NotSetUp,
+        NeverSetUp,
         "out of reach: fatal:",
         "a setup whose pack is out of reach",
     ),
     (
-        NotSetUp,
+        NeverSetUp,
         "`enter` change it",
         "a setup's row that changes, pointed at",
     ),
-    (NotSetUp, "`type` the name", "a setup's name typed in place"),
-    (NotSetUp, "`type` the base", "a setup's base typed in place"),
     (
-        NotSetUp,
+        NeverSetUp,
+        "`type` the name",
+        "a setup's name typed in place",
+    ),
+    (
+        NeverSetUp,
+        "`type` the base",
+        "a setup's base typed in place",
+    ),
+    (
+        NeverSetUp,
         "`←→` adapter",
         "a setup's role, its adapter chosen in place",
     ),
     (
-        NotSetUp,
+        NeverSetUp,
         "`type` the model",
         "a setup's role, its model typed in place",
     ),
-    (NotSetUp, "for this repo's CLAUDE.md", "a setup written"),
+    (NeverSetUp, "for this repo's CLAUDE.md", "a setup written"),
     (
-        NotSetUp,
+        NeverSetUp,
         "› set up › yunta/fragua",
         "a setup's pack audited before it is installed",
     ),
     (
-        NotSetUp,
+        NeverSetUp,
         "`esc` write without it",
         "a setup's pack, its install confirmed",
     ),
     (
-        NotSetUp,
+        NeverSetUp,
         "Nothing outside .yunta/ was touched",
         "a setup written, what it touched noted",
     ),
@@ -102,12 +111,12 @@ pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 98] = [
     (SetUp, "`j k` node", "a run"),
     (SetUp, "Go on?", "a decision"),
     (
-        NotSetUp,
+        Outside,
         "`↑↓` scroll · `esc` leave it waiting",
         "the plan's desk review opens on the run's screen",
     ),
     (
-        NotSetUp,
+        Outside,
         "› REV1EW\n",
         "the run's screen review opens, before its run is read",
     ),
@@ -153,6 +162,41 @@ pub(super) const MUST_REACH: [(OpenedIn, &str, &str); 98] = [
         "a pack's executors confirmed",
     ),
     (SetUp, "acme/tools · installed", "a pack installed"),
+    (
+        SetUp,
+        "this project reads its own copy",
+        "a user's pack the project holds a copy of its own of, listed",
+    ),
+    (
+        SetUp,
+        "installing acme/tools among the user's packs",
+        "a pack installing among the user's packs",
+    ),
+    (
+        Outside,
+        "**yunta** › the user's packs",
+        "the user's packs outside any repository",
+    ),
+    (
+        NeverSetUp,
+        ", among the user's packs",
+        "a setup whose pack is among the user's packs",
+    ),
+    (
+        NeverSetUp,
+        "`←→` where it goes",
+        "a setup's pack row, where it goes chosen in place",
+    ),
+    (
+        NeverSetUp,
+        "to install for every project",
+        "a setup whose pack goes for every project",
+    ),
+    (
+        NeverSetUp,
+        "among the user's packs, for every project. In this repository",
+        "a setup's pack, its install for every project confirmed",
+    ),
     (SetUp, "receipt of done", "a run's receipt"),
     (SetUp, "intact:", "a run's evidence verified"),
     (SetUp, "page.html", "a run's page for a browser"),
@@ -308,7 +352,7 @@ pub(super) const MUST_SCROLL: [(OpenedIn, &str, &str); 10] = [
     (SetUp, "workflow", "a document's shape"),
     (SetUp, "acme/demo", "a pack's audit"),
     (
-        NotSetUp,
+        NeverSetUp,
         "yunta/fragua",
         "the audit of the pack a setup installs",
     ),
@@ -317,11 +361,11 @@ pub(super) const MUST_SCROLL: [(OpenedIn, &str, &str); 10] = [
 /// What palettes the walk must meet offer, by the command a row names, and where it
 /// offers it: one row of every stage that offers acts of its own, and those every stage
 /// offers.
-pub(super) const MUST_OFFER: [(OpenedIn, &str, &str); 13] = [
+pub(super) const MUST_OFFER: [(OpenedIn, &str, &str); 15] = [
     (SetUp, "yunta resume", "the field"),
     (SetUp, "yunta run", "the field"),
     (
-        NotSetUp,
+        NeverSetUp,
         "yunta pack add",
         "the audit of the pack a setup installs",
     ),
@@ -330,6 +374,12 @@ pub(super) const MUST_OFFER: [(OpenedIn, &str, &str); 13] = [
     (SetUp, "yunta open", "a run's page for a browser"),
     (SetUp, "yunta check", "the workflows"),
     (SetUp, "yunta pack audit", "the packs"),
+    (Outside, "yunta pack list --global", "the signpost"),
+    (
+        NeverSetUp,
+        "yunta pack add --global",
+        "the audit of the pack a setup installs for every project",
+    ),
     (SetUp, "yunta doctor --session", "doctor"),
     (SetUp, "yunta gc", "upkeep"),
     (SetUp, "yunta list", "every stage"),

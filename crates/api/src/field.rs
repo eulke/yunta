@@ -23,7 +23,7 @@ use yunta_render::page::{FieldGroup, FieldRow, RunUnread, UnreadableRun};
 use yunta_storage::LogReader;
 
 use crate::run::read_manifest;
-use crate::{Error, Failure, FollowedRun, Project, RunRegistry, Stop};
+use crate::{Error, Failure, FollowedRun, Project, RunRegistry, Stop, Workspace};
 
 /// Which runs a field is about.
 ///
@@ -91,7 +91,7 @@ impl Project {
     /// there; it reads no run. Which runs have a branch there, and so whether the
     /// repository used Yunta before, is the field's.
     pub async fn repository(&self, stop: &Stop) -> Result<Repository, Error> {
-        if git_common_dir(self, stop).await?.is_none() {
+        if git_common_dir(&self.workspace, stop).await?.is_none() {
             return Ok(Repository::Absent);
         }
         let dir = &self.workspace.dir;
@@ -165,7 +165,7 @@ impl Here {
     /// there, or `None` outside one — where every run is listed, since there is
     /// no project to narrow to.
     pub(crate) async fn of(project: &Project, stop: &Stop) -> Result<Option<Self>, Error> {
-        let Some(git_common_dir) = git_common_dir(project, stop).await? else {
+        let Some(git_common_dir) = git_common_dir(&project.workspace, stop).await? else {
             return Ok(None);
         };
         let workspace = &project.workspace;
@@ -192,11 +192,13 @@ impl Here {
     }
 }
 
-/// The git directory the repository `project` works in shares with its worktrees, or
+/// The git directory the repository `workspace` works in shares with its worktrees, or
 /// none outside a repository. Only git's own non-zero exit says so: a stopped or
 /// unstartable git is not an answer.
-async fn git_common_dir(project: &Project, stop: &Stop) -> Result<Option<PathBuf>, Error> {
-    let workspace = &project.workspace;
+pub(crate) async fn git_common_dir(
+    workspace: &Workspace,
+    stop: &Stop,
+) -> Result<Option<PathBuf>, Error> {
     match yunta_engine::git::common_dir(&workspace.dir, workspace.supervision(stop)).await {
         Ok(dir) => Ok(Some(dir)),
         Err(error) if matches!(error.cause, Cause::Exit { .. }) => Ok(None),

@@ -119,7 +119,7 @@ async fn the_pack_landing_before_or_after_the_project_comes_to_the_same_rows_and
 }
 
 /// Every file under `dir`, by its path under it, with its bytes: what a twin's must equal.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+pub(super) fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut files = BTreeMap::new();
     let mut walked = vec![dir.to_path_buf()];
     while let Some(at) = walked.pop() {
@@ -235,7 +235,11 @@ async fn the_setup_finds_who_commits_then_fetches_fragua_with_its_audit_and_role
 /// answers; written without it, the twin's with no pack.
 #[tokio::test]
 async fn the_setup_written_with_and_without_its_pack_leaves_what_its_twin_does() {
-    for installs in [InstallsThePack::Yes, InstallsThePack::No] {
+    for installs in [
+        InstallsThePack::Into(PackScope::Project),
+        InstallsThePack::No,
+    ] {
+        let with_the_pack = installs != InstallsThePack::No;
         let root = tempfile::tempdir().expect("a temporary root");
         let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
         let set_up = root.path().join("set-up");
@@ -256,7 +260,7 @@ async fn the_setup_written_with_and_without_its_pack_leaves_what_its_twin_does()
             panic!("fragua is in reach: {offered:?}");
         };
         let mut answered = *draft;
-        if installs == InstallsThePack::Yes {
+        if with_the_pack {
             answered.proposed = proposed.clone();
         }
         let writing = Operation::WriteSetup {
@@ -268,17 +272,17 @@ async fn the_setup_written_with_and_without_its_pack_leaves_what_its_twin_does()
         let Outcome::Initialized { installed, .. } = &written else {
             panic!("{written:?}");
         };
-        assert_eq!(installed.is_some(), installs == InstallsThePack::Yes);
+        assert_eq!(installed.is_some(), with_the_pack);
         let twin_root = root.path().join("twin");
         let twin = never_set_up(&twin_root);
         let twin_workspace = reaching(&twin, &twin_root, reference.reached());
-        twin_set_up(&twin_workspace, installs == InstallsThePack::Yes).await;
+        twin_set_up(&twin_workspace, with_the_pack).await;
         let (left, twins) = (left_by_the_setup(&repo), left_by_the_setup(&twin));
         assert_eq!(left.0, twins.0, "{installs:?}: the config");
         assert_eq!(left.1, twins.1, "{installs:?}: the lock");
         assert!(left.2 == twins.2, "{installs:?}: fragua's tree");
-        assert_eq!(left.1.is_some(), installs == InstallsThePack::Yes);
-        assert_eq!(left.2.is_empty(), installs == InstallsThePack::No);
+        assert_eq!(left.1.is_some(), with_the_pack);
+        assert_eq!(left.2.is_empty(), !with_the_pack);
     }
 }
 
@@ -315,7 +319,7 @@ async fn a_pack_out_of_reach_says_gits_words_and_the_setup_is_written_alone() {
     let writing = Operation::WriteSetup {
         held,
         setup: draft.answered("", "", Vec::new()),
-        pack: InstallsThePack::Yes,
+        pack: InstallsThePack::Into(PackScope::Project),
     };
     let written = outcome_of(&performer, held, writing).await;
     let Outcome::Initialized { installed, .. } = &written else {

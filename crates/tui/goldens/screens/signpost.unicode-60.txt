@@ -11,4 +11,4 @@
 
 
 
- e the runs on this machine · q quit · ? keys
+ e the runs on this machine · … · ? keys

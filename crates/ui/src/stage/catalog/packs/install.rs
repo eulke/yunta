@@ -23,7 +23,7 @@ use crate::{Operation, PackFetched, PackOperation};
 /// Where a pack to install is, or the ref an installed one moves to, being typed.
 #[derive(Debug, Clone)]
 pub(super) enum PackAsked {
-    /// Where a pack new to the repository is.
+    /// Where a pack new to the store the listing shows is.
     Source(LineAsked),
     /// The ref the installed `pack` moves to.
     Reference { pack: PackRef, line: LineAsked },
@@ -206,7 +206,7 @@ impl PacksView {
     /// An act the packs asked to be confirmed, `operation`, confirmed: a pack fetched and
     /// installed from its copy, its executors confirmed, stands as installing until it is,
     /// as one with none to confirm does at once.
-    pub(in crate::stage::catalog) fn confirmed(&mut self, operation: &Operation) {
+    pub(in crate::stage) fn confirmed(&mut self, operation: &Operation) {
         let PacksShown::Fetched(fetched) = &self.shown else {
             return;
         };

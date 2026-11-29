@@ -22,7 +22,7 @@ mod acts;
 mod answered;
 mod cases;
 mod new_workflow;
-mod packs;
+pub(super) mod packs;
 mod page;
 mod screen;
 
@@ -80,8 +80,9 @@ enum Shown {
     Packs(Box<PacksView>),
 }
 
-/// What a stroke came to on a page the catalog shows in its place.
-enum Next {
+/// What a stroke came to on a page the catalog shows in its place, or the user's packs on a
+/// stage of their own.
+pub(in crate::stage) enum Next {
     /// The page stays.
     Stays,
     /// It asks for work.

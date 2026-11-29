@@ -112,7 +112,8 @@ pub use remark::{Remark, Remarks};
 pub use run::{OpenedRun, PullRequestPolled, RunReading, RunRef, StatsReading};
 pub use setup::{
     DeclaredRunner, DetectedProject, InitializedProject, ProjectDraft, ProjectSetup,
-    ProposedRunners, RunnerAnswer, RunnerDeclaration, SetupPack, WorkflowStem, WrittenWorkflow,
+    ProposedRunners, RunnerAnswer, RunnerDeclaration, SetupPack, SetupPackFound, WorkflowStem,
+    WrittenWorkflow,
 };
 pub use stop::Stop;
 pub use verdict::{ContextFiles, Judged, Verdict, VerdictReach, WorkflowCheck};

@@ -82,7 +82,8 @@ pub(super) async fn set_up(
         panic!("not set up: {:?}", setting_up.done);
     };
     let mut answered = (**draft).clone();
-    if let (InstallsThePack::Yes, SetupPackFetch::Fetched { proposed, .. }) = (installs, &**fetched)
+    if let (InstallsThePack::Into(_), SetupPackFetch::Fetched { proposed, .. }) =
+        (installs, &**fetched)
     {
         answered.proposed = proposed.clone();
     }

@@ -36,7 +36,8 @@ impl Stage {
             | Stage::Catalog(_)
             | Stage::Doctor(_)
             | Stage::Upkeep(_)
-            | Stage::Schema(_) => None,
+            | Stage::Schema(_)
+            | Stage::UsersPacks(_) => None,
         }
     }
 }

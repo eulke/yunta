@@ -13,8 +13,8 @@ use surco::golden::{assert_golden, ENVIRONMENTS};
 use surco::look::{Look, Width};
 use surco::surface::{Surface, Terminal};
 use yunta_core::{
-    AdapterId, CommandName, Detected, Ecosystem, GitHubRepo, ModelName, PackRef, ProbedAdapter,
-    RunnerName,
+    AdapterId, CommandName, Detected, Ecosystem, GitHubRepo, ModelName, PackRef, PackScope,
+    ProbedAdapter, RunnerName,
 };
 
 use crate::page::{
@@ -181,7 +181,10 @@ fn a_rust_repository_with_its_forge_a_committer_the_pack_in_reach_and_five_roles
         base_branch: "main",
         detected: &detected,
         committer: CommitsAs::Named("Marta Ruiz"),
-        pack: Some(OfferedPack::InReach(&pack)),
+        pack: Some(OfferedPack::InReach {
+            pack: &pack,
+            goes: PackScope::Project,
+        }),
         probed: &probed,
         roles: &roles,
         pointed: Some(Pointed::Write),
@@ -363,7 +366,10 @@ fn the_page_with_the_pack_in_reach_and_a_role_pointed_matches_its_goldens() {
         base_branch: "main",
         detected: &rust,
         committer: CommitsAs::Named("Marta Ruiz"),
-        pack: Some(OfferedPack::InReach(&pack)),
+        pack: Some(OfferedPack::InReach {
+            pack: &pack,
+            goes: PackScope::Project,
+        }),
         probed: &answered,
         roles: &roles,
         pointed: Some(Pointed::Role(&runners[0], None)),

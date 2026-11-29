@@ -37,8 +37,9 @@ impl Stage {
     /// help lists them: a page takes a new run by `n` where one can be asked for, goes where
     /// the attention row names by `a`, scrolls, and goes `down` by `q`; the machine opens
     /// upkeep by `u`; the workflows, the packs' listing and the pages in their place take what
-    /// they say (`CatalogStage::keys`); a setup what its setting takes (`SetupStage::keys`);
-    /// the signpost leaves by Escape too. A screen a line is typed on opens no help.
+    /// they say (`CatalogStage::keys`), the user's packs alone the same of theirs
+    /// (`UsersPacksStage::keys`); a setup what its setting takes (`SetupStage::keys`); the
+    /// signpost leaves by Escape too. A screen a line is typed on opens no help.
     fn keys<'l>(
         &self,
         legend: &'l Legend,
@@ -68,6 +69,7 @@ impl Stage {
             },
             Stage::Catalog(catalog) => catalog.keys(page, followed.can_ask_for_a_run()),
             Stage::Setup(setup) => setup.keys(page),
+            Stage::UsersPacks(packs) => packs.keys(page),
             Stage::Upkeep(_)
             | Stage::Stats(_)
             | Stage::Graph(_)
