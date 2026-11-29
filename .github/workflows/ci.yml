@@ -18,9 +18,10 @@ env:
 jobs:
   ci:
     runs-on: ubuntu-latest
-    # Room for every step on a slow runner, where the walk of every state the
-    # application reaches takes minutes; a hang still ends the job.
-    timeout-minutes: 45
+    # Room for every step on a slow runner, where each of the two walks of
+    # every state the application reaches takes minutes: the steps take some
+    # 38 minutes with a warm cache. A hang still ends the job.
+    timeout-minutes: 60
     steps:
       # The whole history: the smell check reads the baseline of the merge
       # base, so a change cannot raise a count and the baseline together.
@@ -106,9 +107,10 @@ jobs:
   # that passes only on Linux is a test about Linux.
   test-macos:
     runs-on: macos-latest
-    # Room for the suite on a slow runner, where the walk of every state the
-    # application reaches takes minutes; a hang still ends the job.
-    timeout-minutes: 45
+    # Room for the suite on a slow runner: a build with no cache takes some
+    # 14 minutes there, the two walks of every state the application reaches
+    # nine, and the rest of the suite some 28. A hang still ends the job.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
