@@ -5501,6 +5501,28 @@ Red at the base and through Task 157, where `q` leaves from the workflows, docto
 
 **Estimated scope:** M
 
+### Task 164e: a run goes on drawing while a test waits on its screen
+
+**Description:**
+- A test at a pseudo-terminal fails once in CI on a commit that changes no code: `the desk never opened`, the other screen taken and blank after the ten seconds a test waits. A test waits on the screen by reading it again and again, and each reading keeps what the run drew locked while it works through all of it; the thread that collects what the terminal sends needs that lock for every kilobyte, the terminal's buffer fills, and the run stalls partway through its drawing behind the test.
+- A reading takes a copy and lets go. A character the terminal sends across two reads is read whole.
+
+**Found in its turn:** `yunta_testkit`'s terminal keeps what was drawn in a type whose readings hand back a copy, so nothing works through it while holding it. On a machine at rest a drawing of two megabytes under a page of three thousand rows stands in half a second, where it did not stand in ten. The collecting thread keeps the bytes that end partway through a character for the read that brings the rest.
+
+**Fails first:** `a_run_goes_on_drawing_while_a_test_waits_on_its_screen` (the drawing never stands whole within the wait) and `a_character_sent_across_two_reads_is_read_whole` (the first read ends in the mark of an unreadable character).
+
+**Acceptance criteria:**
+- [x] Both tests pass; the suite passes whole on the changed kit.
+
+**Verification:**
+- [x] Tests pass: `cargo test -p yunta-testkit`; the gate, whole
+
+**Dependencies:** Task 164d
+
+**Files likely touched:** `crates/testkit/src/terminal.rs`, `crates/testkit/src/terminal/tests.rs`
+
+**Estimated scope:** S
+
 ### Task 165: the pull request
 
 **Description:**
@@ -5514,7 +5536,7 @@ Red at the base and through Task 157, where `q` leaves from the workflows, docto
 **Verification:**
 - [x] Manual check: `gh pr checks <the pull request>`, every job passing.
 
-**Dependencies:** Task 164d
+**Dependencies:** Task 164e
 
 **Files likely touched:** the pull request's body
 
