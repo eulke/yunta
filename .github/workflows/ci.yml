@@ -184,7 +184,7 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON((inputs.release || github.event_name == 'pull_request') && '[
+          ${{ fromJSON(inputs.release && '[
           {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-26.04"},
           {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-26.04-arm"},
           {"target": "x86_64-apple-darwin", "os": "macos-26"},
