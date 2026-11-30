@@ -17,6 +17,11 @@ failure-output = "immediate-final"
 # sharing the runner's cores with others, and still ends a hang.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Every test's result and duration, readable by a machine, written to
+# `target/nextest/ci/junit.xml`, where CI picks it up.
+[profile.ci.junit]
+path = "junit.xml"
+
 # The walks of every state the terminal application reaches: one test per
 # binary, each spreading its states over every core, and the three slowest
 # tests of the suite, at 400, 372 and 87 seconds on the Linux runner run one
