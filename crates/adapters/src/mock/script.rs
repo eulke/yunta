@@ -16,13 +16,25 @@
 //! Every send is checked: a receiver that is gone means the engine
 //! stopped reading this session, and a script that keeps playing into a
 //! closed channel is work nobody asked for.
+//!
+//! A session reaches the engine by two ways: its stream, which the engine
+//! reads and appends to the run's log one event after another, and the calls
+//! it places, a run tool or a hook, whose answer the engine logs before it
+//! gives it. Each way keeps its own order on the log; between the two, the
+//! log holds what arrived first. A real CLI's turn lies between what it
+//! prints and the call it places next, and the engine reads the print in
+//! that time; a script plays both at once. So the player places a call only
+//! once the engine has read every event the session said before it
+//! ([`super::line`]), and a recording on the mock writes one log whatever
+//! the load. Holding each call by a word the recording gives once the log
+//! shows what came before would do the same, at every call of every fixture,
+//! and a fixture that missed one would race again.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{mpsc, Notify};
 use yunta_core::events::{FailureCause, RefusalCause, ToolAction, ToolTarget};
 use yunta_core::port::{AgentError, AgentEvent, RunToolsEndpoint};
 use yunta_core::process::stream::StreamGuard;
@@ -31,9 +43,11 @@ use yunta_core::rail::answer::StopAnswer;
 use yunta_core::{ModelName, RunTool, SessionId, ToolNaming};
 
 use super::effects::{ask_hook, Asked};
+use super::line::Said;
 use super::run_tool::{call_run_tool, list_run_tools, RunToolCallError};
+use super::stops::Stops;
 use super::word::heard;
-use super::{KillBehavior, MockOutcome, MockStep, OnInterrupt, ToolExpectation, ID};
+use super::{KillBehavior, MockOutcome, MockStep, ToolExpectation, ID};
 use crate::dialect::DialectName;
 
 /// One session's script, cut loose from the fixture it was claimed from.
@@ -85,51 +99,6 @@ impl BeforeStop {
     }
 }
 
-/// What ends a played session before its script runs out.
-pub(super) struct Stops {
-    interrupt: Arc<Notify>,
-    kill: Arc<Notify>,
-    ends_on_interrupt: bool,
-}
-
-impl Stops {
-    /// The stops a session scripted with `outcome` answers to. Every
-    /// session honors an ordered stop except one scripted to ignore it;
-    /// a forced stop ends any of them.
-    pub(super) fn of(outcome: &MockOutcome, interrupt: Arc<Notify>, kill: Arc<Notify>) -> Self {
-        let ends_on_interrupt = !matches!(
-            outcome,
-            MockOutcome::Hang {
-                on_interrupt: OnInterrupt::Ignore
-            }
-        );
-        Self {
-            interrupt,
-            kill,
-            ends_on_interrupt,
-        }
-    }
-
-    /// Waits out one step's delay. `false` once a stop arrives first —
-    /// the session ends there, mid-script, as a real one does.
-    async fn waited(&self, after_ms: u64) -> bool {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(after_ms)) => true,
-            _ = self.kill.notified() => false,
-            _ = self.interrupt.notified(), if self.ends_on_interrupt => false,
-        }
-    }
-
-    /// Waits for a stop and nothing else — what a hung session does, and
-    /// what ends a session held by a word.
-    pub(super) async fn awaited(&self) {
-        tokio::select! {
-            _ = self.kill.notified() => {}
-            _ = self.interrupt.notified(), if self.ends_on_interrupt => {}
-        }
-    }
-}
-
 /// What a played session says on its stream, and the calls it makes on the
 /// engine's run tools endpoint. Every event passes the stream guard before
 /// it is sent.
@@ -141,8 +110,8 @@ struct Stream {
     within: Duration,
     reader: Box<dyn LineParser>,
     guard: StreamGuard,
-    events: mpsc::UnboundedSender<AgentEvent>,
-    /// Cleared when the player ends, before `events` is dropped: see `Drop`.
+    said: Said,
+    /// Cleared when the player ends, before `said` is dropped: see `Drop`.
     playing: Arc<AtomicBool>,
     /// The usage steps played so far. A CLI that reports usage at the end of
     /// its turn carries their sum on the line that closes the session.
@@ -170,7 +139,16 @@ impl Stream {
             event,
             AgentEvent::Completed { .. } | AgentEvent::Failed { .. }
         );
-        self.events.send(event).is_ok() && !terminal
+        self.said.send(event) && !terminal
+    }
+
+    /// Waits until the engine has read every event this session said.
+    /// `false` once the engine no longer reads, or a stop arrives first.
+    async fn read_out(&mut self, stops: &Stops) -> bool {
+        tokio::select! {
+            read = self.said.read_out() => read,
+            () = stops.awaited() => false,
+        }
     }
 
     /// Sends `events` in order, stopping at the first that does not go on.
@@ -205,10 +183,10 @@ impl Stream {
         false
     }
 
-    /// Plays one step. A run tool step calls the engine first, and a rejected
-    /// one is reported without a call; a step that awaits a word says nothing
-    /// and holds the session until the word stands; any other step is printed
-    /// as its CLI prints it.
+    /// Plays one step. A run tool step calls the engine once it has read what
+    /// the session said, and a rejected one is reported without a call; a step
+    /// that awaits a word says nothing and holds the session until the word
+    /// stands; any other step is printed as its CLI prints it.
     async fn step(&mut self, step: MockStep, stops: &Stops) -> bool {
         match step {
             MockStep::RunTool {
@@ -216,7 +194,7 @@ impl Stream {
                 arguments,
                 expect,
                 ..
-            } => self.run_tool(tool, arguments, expect).await,
+            } => self.read_out(stops).await && self.run_tool(tool, arguments, expect).await,
             MockStep::RunToolRejected { tool, .. } => {
                 self.send(AgentEvent::RunToolRejected { tool })
             }
@@ -329,14 +307,9 @@ fn before_opening(steps: Vec<MockStep>) -> (Vec<MockStep>, Vec<MockStep>) {
         .partition(|step| matches!(step, MockStep::BeforeOpen { .. }))
 }
 
-/// Plays `script` into `events` until it runs out, a stop arrives, or the
-/// engine stops listening. `playing` is cleared as it ends.
-pub(super) async fn play(
-    script: Script,
-    events: mpsc::UnboundedSender<AgentEvent>,
-    stops: Stops,
-    playing: Arc<AtomicBool>,
-) {
+/// Plays `script` down the line `said` until it runs out, a stop arrives, or
+/// the engine stops listening. `playing` is cleared as it ends.
+pub(super) async fn play(script: Script, said: Said, stops: Stops, playing: Arc<AtomicBool>) {
     let Script {
         dialect,
         session_id,
@@ -359,7 +332,7 @@ pub(super) async fn play(
         within,
         reader,
         guard: StreamGuard::default(),
-        events,
+        said,
         playing,
         usage: Vec::new(),
     };
@@ -376,7 +349,7 @@ pub(super) async fn play(
     {
         return;
     }
-    if !wrote(asked, &session_id, &mut stream).await {
+    if !wrote(asked, &session_id, &mut stream, &stops).await {
         return;
     }
     if !stepped(steps, &mut stream, &stops).await {
@@ -403,15 +376,23 @@ async fn stop_before_end(
     }
 }
 
-/// The session's writes that it asks the engine about. `false` once the
-/// session has ended, failed or unheard.
-async fn wrote(asked: Option<Asked>, session: &SessionId, stream: &mut Stream) -> bool {
-    match asked {
-        Some(asked) => match asked.written(session).await {
-            Ok(()) => true,
-            Err(message) => stream.fail(message),
-        },
-        None => true,
+/// The session's writes that it asks the engine about, once the engine has
+/// read its opening. `false` once the session has ended, failed or unheard.
+async fn wrote(
+    asked: Option<Asked>,
+    session: &SessionId,
+    stream: &mut Stream,
+    stops: &Stops,
+) -> bool {
+    let Some(asked) = asked else {
+        return true;
+    };
+    if asked.asks() && !stream.read_out(stops).await {
+        return false;
+    }
+    match asked.written(session).await {
+        Ok(()) => true,
+        Err(message) => stream.fail(message),
     }
 }
 
@@ -428,6 +409,9 @@ async fn stopped(
 ) -> bool {
     let mut after = Some((stop.writes.effects.clone(), stop.steps.clone()));
     for _ in 0..3 {
+        if !stream.read_out(stops).await {
+            return false;
+        }
         match stop.asked(session).await {
             StopAnswer::Proceed => return true,
             StopAnswer::Refuse { .. } => {}
