@@ -180,29 +180,33 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.152
-      # The application's crates are named once, here. The engine and the
-      # command line are every crate but those, so a crate added to the
-      # workspace is tested with them unless it is listed here: no crate
-      # falls between two legs. A crate listed here is built without the
-      # command line, so a test behind a feature only the command line turns
-      # on would run in neither leg: `yunta-surco`, whose `clap` feature holds
-      # three, stays out of the list for it. The leg's name, kept for the
-      # step after, has no space, which reads badly in an artifact's name.
+      # Every leg resolves the whole workspace and takes its tests from it
+      # with a filter, so a test is built with the features it has when
+      # every crate is built together, on both systems, and none hides
+      # behind a feature only a crate of another leg turns on. The filters
+      # part the tests by their own form: the walks, the application's
+      # tests that are no walk, and every test of neither. No test runs
+      # twice and none is left out, whatever crate or test is added. The
+      # application's crates are named once, here. The walks' leg builds
+      # the walks' own binaries alone, picked by their name from the same
+      # workspace. The leg's name, kept for the step after, has no space,
+      # which reads badly in an artifact's name.
       - name: test (${{ matrix.part }})
         env:
           PART: ${{ matrix.part }}
         run: |
           echo "LEG=${PART// /-}" >> "$GITHUB_ENV"
-          application=(yunta-ui yunta-tui yunta-testkit-ui)
+          application='package(yunta-ui) | package(yunta-tui) | package(yunta-testkit-ui)'
           walks='package(yunta-tui) & binary(/^walk_/)'
+          only=()
           case "$PART" in
-            "everything but walks") select=(--workspace -E "not ($walks)") ;;
-            "engine and cli") select=(--workspace "${application[@]/#/--exclude=}") ;;
-            "application") select=("${application[@]/#/--package=}" -E "not ($walks)") ;;
-            "application walks") select=(--package=yunta-tui -E "$walks") ;;
+            "everything but walks") filter="not ($walks)" ;;
+            "engine and cli") filter="not ($application) and not ($walks)" ;;
+            "application") filter="($application) and not ($walks)" ;;
+            "application walks") filter="$walks"; only=(--test 'walk_*') ;;
             *) echo "::error::no leg is named '$PART'"; exit 1 ;;
           esac
-          cargo nextest run "${select[@]}" --locked --profile ci
+          cargo nextest run --workspace "${only[@]}" -E "$filter" --locked --profile ci
       # Every test's result and duration, readable by a machine, from a leg
       # that passed or failed.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
