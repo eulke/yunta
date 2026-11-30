@@ -3855,6 +3855,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "tokio",
+ "toml",
  "yunta-core",
 ]
 

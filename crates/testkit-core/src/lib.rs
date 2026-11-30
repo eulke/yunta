@@ -12,7 +12,7 @@
 //! back; `log` writes a log by hand; `persisted` states what every persisted
 //! document promises; `repo` asks git directly; `stubs` are the scripted
 //! CLIs that stand in for a real `codex` or `claude`; and `suite` holds a
-//! crate whose tests build as one binary to declaring every test file.
+//! crate whose tests build as one binary to building every test file.
 //!
 //! It is a dev-dependency only: nothing here ships in a published crate.
 
