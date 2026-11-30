@@ -98,7 +98,6 @@ fn code_files(root: &Path) -> Vec<PathBuf> {
     );
     let named = [
         "Cargo.toml",
-        "cliff.toml",
         "deny.toml",
         "clippy.toml",
         "rust-toolchain.toml",
