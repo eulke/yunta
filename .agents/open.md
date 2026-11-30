@@ -14,6 +14,13 @@ answers `ESRCH` as terminated, and `force_kill_group` returns on the first look 
 though the comment there says a later look confirms the membership.
 A wait of `yunta-testkit-core` and one of `memo_across_wakes.rs` each timed out once beside the same builds.
 
+### A test that waits 10 s for a run's next session misses it under load
+Paths: `crates/engine/tests/criteria_order.rs`, `crates/testkit/src/wait.rs`, `crates/testkit-ui/src/small_runs/past.rs`
+The resumed pre-check's test in `crates/engine/tests/criteria_order.rs` waits for a third session with
+`wait_until_async`, a full read of the log at each turn of the run's own thread: it failed once in a loaded suite,
+and 25 of 48 at 8 at once beside 2 busy loops, the same with the mock before and after it paced its calls. Beside
+writers that fsync in a loop, the past runs' test missed its wait for a session to open in 24 of 24 runs.
+
 ### A detached engine that dies before it writes its registry leaves a run that reads as going
 Paths: `crates/api/src/detach.rs`, `crates/engine/src/process_registry.rs`, `crates/replay/src/frame/mod.rs`, `crates/ui/src/followed_runs.rs`
 An absent registry reads `Engine::Unrecorded` at any age, so a detached child that dies before it writes one
