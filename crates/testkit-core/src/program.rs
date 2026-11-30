@@ -6,7 +6,7 @@
 //! open for writing (`Text file busy`), and the tests of one binary under
 //! `cargo test` are threads of one process that start processes at any
 //! moment, so a test that runs what it has just written fails now and then.
-//! [`write`] has `sh` write the file: no descriptor of it is ever open here.
+//! [`write()`] has `sh` write the file: no descriptor of it is ever open here.
 
 use std::io::Write;
 use std::path::Path;
