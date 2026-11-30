@@ -100,7 +100,8 @@ A scope pattern — a node's or task's `scope`, or an entry of
 `permissions.paths.deny` — reads with a literal separator: `*` never crosses a
 `/`, so `src/*.rs` names the files directly under `src/` and `src/**` names
 everything beneath it. A workflow that expects `*` to descend into
-subdirectories writes `**`.
+subdirectories writes `**`. Neither `?` nor a character class stands for a
+`/`: `src[!x]main.rs` does not name `src/main.rs`.
 
 A denied pattern covers only the paths it can select: `**/*.lock` denies
 `Cargo.lock` and `crates/x/Cargo.lock`, never `src/main.rs`. Two patterns with
