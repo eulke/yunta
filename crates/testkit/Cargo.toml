@@ -1,14 +1,12 @@
 [package]
 name = "yunta-testkit"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Shared test harness for the Yunta workspace — clocks, a git-repo fixture, a run bench, and scripted interactions."
-# A dev-only crate: every dependent uses it under [dev-dependencies], so it
-# is never part of a published package and never itself published.
-publish = false
 
 # What a doc example shows, the crate's own tests assert: a doctest would
 # build a binary of its own to say it again.
