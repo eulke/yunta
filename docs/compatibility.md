@@ -163,7 +163,10 @@ is: every field this binary needs is either there or optional.
 A key this binary does not know is kept rather than dropped, and written back
 when the file is rewritten — so an older binary that reads a file a newer one
 wrote does not silently delete what the newer one recorded. A reader that wants
-to say what it did not understand can name those keys; `yunta status` does.
+to say what it did not understand can name those keys; `yunta status` does. A
+key an older binary wrote and this one retired, such as a manifest's
+`yunta_version`, is the other way round: the file is older, so the key is read
+past, never named, and left out when the file is rewritten.
 
 The receipt is the exception to being read back: nothing reads a `receipt.json`,
 because `yunta receipt` derives it from the log every time. Its `schema_version`

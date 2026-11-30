@@ -106,7 +106,6 @@ mod tests {
         .expect("a one-node workflow");
         Manifest {
             schema_version: <Manifest as yunta_core::persisted::Persisted>::SCHEMA_VERSION,
-            yunta_version: "0.0.5".to_string(),
             workflow,
             config: yunta_core::ConfigLayer::default(),
             inputs: std::collections::BTreeMap::new(),

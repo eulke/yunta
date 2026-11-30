@@ -22,8 +22,9 @@
 //!   finds in a workflow, and `refusal`, a decision, a reply or a close a run
 //!   will not take, and a pack, a file or a case a project will not.
 //! - Boundaries a decision is handed rather than reaching for: `clock`,
-//!   `id_source`, `process`, `disk`, `durable` and `secret`; and `pace`, how
-//!   long a poll over state another process owns waits between looks.
+//!   `id_source`, `process`, `disk`, `durable` and `secret`; `binary_version`,
+//!   the version of the binary at work; and `pace`, how long a poll over
+//!   state another process owns waits between looks.
 //! - Values every crate shares: `ids`, `nonempty`, `graph`, `units`, `shell`,
 //!   `commit_message` and `error`; and `pack_store`, where packs are
 //!   installed and the order a project reads them in.
@@ -46,6 +47,7 @@
 pub mod agent;
 pub mod ahead;
 pub mod best_effort;
+mod binary_version;
 mod capabilities;
 pub mod caution;
 pub mod check;
@@ -100,6 +102,7 @@ pub mod units;
 pub mod workflow;
 pub mod yaml;
 
+pub use binary_version::BinaryVersion;
 pub use capabilities::{Capabilities, Capability, FenceLevel, ToolNaming};
 pub use clock::{Clock, SystemClock, SETTLE_AFTER_SUSPENSION};
 pub use config::{

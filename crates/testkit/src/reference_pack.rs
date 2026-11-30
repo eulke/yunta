@@ -1,10 +1,10 @@
 //! The pack a setup installs, as the Yunta repository holds it, in a local repository a
 //! test reaches in the Yunta repository's place: `packs/fragua` copied from this checkout
-//! and committed under the binary's version tag ([`ReferencePack`]), alone or on a commit
-//! after another, which a clone of the tag alone leaves behind; and the environment that
-//! points git at it for the Yunta repository's URL, by its path ([`ReferencePack::reached`])
-//! or by its `file://` URL, which git's own transport reads as it reads a remote, or at a
-//! directory no repository stands in ([`out_of_reach`]).
+//! and committed under the tag of the version a test names ([`ReferencePack`]), alone or on
+//! a commit after another, which a clone of the tag alone leaves behind; and the
+//! environment that points git at it for the Yunta repository's URL, by its path
+//! ([`ReferencePack::reached`]) or by its `file://` URL, which git's own transport reads as
+//! it reads a remote, or at a directory no repository stands in ([`out_of_reach`]).
 //!
 //! Git's own `url.<base>.insteadOf` does the pointing, handed to git through the
 //! environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0`, `GIT_CONFIG_VALUE_0`): a
@@ -16,11 +16,10 @@
 
 use std::path::{Path, PathBuf};
 
+use yunta_core::BinaryVersion;
+
 /// The Yunta repository's URL, as the package definition names it.
 pub const YUNTA_REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
-
-/// The tag the Yunta repository marks this binary's version with.
-pub const VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Where the reference pack stands in the Yunta repository.
 pub const FRAGUA: &str = "packs/fragua";
@@ -33,28 +32,28 @@ const COMMITTED_AT: &str = "1767139200 +0000";
 const AUTHOR: (&str, &str) = ("Test", "test@example.com");
 
 /// The Yunta repository as a test reaches it: `packs/fragua`, committed once and tagged
-/// with the binary's version. Not the pack installed: the repository a setup fetches it
-/// from.
+/// with the version a test names. Not the pack installed: the repository a setup fetches
+/// it from.
 pub struct ReferencePack {
     repository: PathBuf,
 }
 
 impl ReferencePack {
     /// The Yunta repository made at `at`, which does not stand yet: this checkout's
-    /// `packs/fragua` in one commit, tagged [`VERSION_TAG`].
-    pub fn made(at: &Path) -> ReferencePack {
+    /// `packs/fragua` in one commit, tagged with `version`'s tag.
+    pub fn made(at: &Path, version: BinaryVersion) -> ReferencePack {
         copied(&checked_out(), &at.join(FRAGUA));
         committed(at);
-        commit_git(at, &["tag", VERSION_TAG]);
+        commit_git(at, &["tag", &version.tag()]);
         ReferencePack {
             repository: at.to_path_buf(),
         }
     }
 
     /// The Yunta repository made at `at` as [`ReferencePack::made`] makes it, on a commit
-    /// of its own before the one [`VERSION_TAG`] names: a clone of the tag alone holds one
+    /// of its own before the one `version`'s tag names: a clone of the tag alone holds one
     /// commit of the two, a whole clone both.
-    pub fn made_with_history(at: &Path) -> ReferencePack {
+    pub fn made_with_history(at: &Path, version: BinaryVersion) -> ReferencePack {
         std::fs::create_dir_all(at).expect("the repository's directory");
         commit_git(at, &["init", "-q", "-b", crate::INITIAL_BRANCH]);
         std::fs::write(at.join("README.md"), "the Yunta repository\n").expect("a readme");
@@ -63,7 +62,7 @@ impl ReferencePack {
         copied(&checked_out(), &at.join(FRAGUA));
         commit_git(at, &["add", "-A"]);
         commit_git(at, &["commit", "-q", "-m", "fragua"]);
-        commit_git(at, &["tag", VERSION_TAG]);
+        commit_git(at, &["tag", &version.tag()]);
         ReferencePack {
             repository: at.to_path_buf(),
         }
@@ -79,7 +78,7 @@ impl ReferencePack {
         self.repository.join(FRAGUA)
     }
 
-    /// The commit [`VERSION_TAG`] names.
+    /// The commit the repository's tag names.
     pub fn commit(&self) -> String {
         commit_of(&self.repository)
     }

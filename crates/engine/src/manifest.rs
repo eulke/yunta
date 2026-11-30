@@ -195,7 +195,6 @@ async fn birth(
     let loaded_links = loaded_links(repo, &base_commit, supervision).await?;
     let manifest = Manifest {
         schema_version: <Manifest as yunta_core::persisted::Persisted>::SCHEMA_VERSION,
-        yunta_version: env!("CARGO_PKG_VERSION").to_string(),
         workflow_hash: content_hash(&workflow),
         config_hash: content_hash(config),
         workflow,

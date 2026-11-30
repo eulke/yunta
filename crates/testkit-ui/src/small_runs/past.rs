@@ -28,6 +28,7 @@ use yunta_core::port::{
 use yunta_core::PackScope;
 use yunta_testkit::reference_pack::ReferencePack;
 use yunta_testkit::{wait_until_async, Bench};
+use yunta_testkit_core::FIXED_VERSION;
 
 use super::{id, SmallRun};
 use crate::designed::place::Place;
@@ -396,7 +397,7 @@ fn session_end(node: &str, run: &Past) -> String {
 /// the lock reads the same wherever it is written.
 async fn fragua_installed() -> Vec<(String, String)> {
     let scratch = tempfile::tempdir().expect("a place to install fragua in");
-    let reference = ReferencePack::made(&scratch.path().join("yunta"));
+    let reference = ReferencePack::made(&scratch.path().join("yunta"), FIXED_VERSION);
     reference.at_a_root(&scratch.path().join("fragua"));
     let repository = scratch.path().join("repository");
     tokio::fs::create_dir_all(&repository)

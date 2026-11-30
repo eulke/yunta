@@ -59,7 +59,7 @@ pub mod workflows;
 pub use bench::{no_secrets, Bench, MOCK_CONFIG};
 pub use bin::{
     checked, checks, full_run_id, handle, hermetic, hung, pool_checkouts, pool_checkouts_in,
-    run_id_from, run_ids, run_yunta, stderr, stdout, unwrapped, Spawning,
+    run_id_from, run_ids, run_yunta, stderr, stdout, unwrapped, Spawning, BUILD_VERSION,
 };
 pub use checkout::Checkout;
 pub use child::{CliChild, ProcessGroupCleanup};
