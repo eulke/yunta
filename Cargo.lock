@@ -3563,7 +3563,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "regex",
  "serde_json",
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "yunta"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "clap",
@@ -3632,7 +3632,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-adapters"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -3657,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-api"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "jiff",
@@ -3681,7 +3681,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-core"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "errno",
@@ -3716,7 +3716,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-engine"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -3751,7 +3751,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-mcp"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "rmcp",
  "serde_json",
@@ -3764,14 +3764,14 @@ dependencies = [
 
 [[package]]
 name = "yunta-mcp-protocol"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "rmcp",
 ]
 
 [[package]]
 name = "yunta-render"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "jiff",
  "serde",
@@ -3784,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-replay"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "jiff",
  "proptest",
@@ -3799,7 +3799,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-storage"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "jiff",
  "proptest",
@@ -3815,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-surco"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "clap",
  "serde",
@@ -3826,7 +3826,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-testkit"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "jiff",
@@ -3848,7 +3848,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-testkit-core"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "futures",
  "jiff",
@@ -3860,7 +3860,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-testkit-ui"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "async-trait",
  "jiff",
@@ -3879,7 +3879,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-tui"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "crossterm",
  "futures",
@@ -3898,7 +3898,7 @@ dependencies = [
 
 [[package]]
 name = "yunta-ui"
-version = "0.0.5"
+version = "0.0.6"
 dependencies = [
  "jiff",
  "tempfile",
