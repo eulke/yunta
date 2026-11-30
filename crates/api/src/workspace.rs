@@ -8,7 +8,7 @@ use std::path::Path;
 
 use yunta_core::disk::Disk;
 use yunta_core::port::{Forge, ForgeUnanswered};
-use yunta_core::{Clock, ConfigLayer, Env, IdSource, SecretSource};
+use yunta_core::{BinaryVersion, Clock, ConfigLayer, Env, IdSource, SecretSource};
 
 use yunta_engine::process::Supervision;
 
@@ -38,6 +38,8 @@ pub struct Workspace {
     /// The binary a detached run, a resume handed on and the rail hook
     /// start: Yunta itself.
     pub binary: PathBuf,
+    /// That binary's version: the release whose pack a setup fetches.
+    pub binary_version: BinaryVersion,
     /// What reads how much of the disk is free where a page says it: the system's
     /// ([`SystemDisk`](yunta_core::disk::SystemDisk)) for every interface.
     pub disk: Arc<dyn Disk>,

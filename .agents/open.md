@@ -14,6 +14,11 @@ answers `ESRCH` as terminated, and `force_kill_group` returns on the first look 
 though the comment there says a later look confirms the membership.
 A wait of `yunta-testkit-core` and one of `memo_across_wakes.rs` each timed out once beside the same builds.
 
+### The setup's confirmation at 60 columns has no cell left for a longer version
+Paths: `crates/surco/src/surface/terminal/boxed.rs`, `crates/surco/src/surface/terminal/boxed/**`, `crates/testkit-core/src/version.rs`
+At 60 columns the link `…//packs/fragua@v0.0.5` ends on the cell before the box's far upright. `0.0.10` has
+no cell there, and no test draws it: every screen is handed `FIXED_VERSION`.
+
 ### A test that waits 10 s for a run's next session misses it under load
 Paths: `crates/engine/tests/criteria_order.rs`, `crates/testkit/src/wait.rs`, `crates/testkit-ui/src/small_runs/past.rs`
 The resumed pre-check's test in `crates/engine/tests/criteria_order.rs` waits for a third session with

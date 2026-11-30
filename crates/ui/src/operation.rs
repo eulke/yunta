@@ -30,13 +30,13 @@ pub enum Operation {
     /// performer holds the project detected under this work's ticket, for its setup to
     /// write.
     DetectProject,
-    /// The pack a setup installs ([`SetupPack::of_this_binary`]) fetched, unless the repository
+    /// The pack a setup installs ([`SetupPack::released_with`]) fetched, unless the repository
     /// vendors it already or its user's packs hold it: work of its own, asked beside the
     /// detection as the setup opens, so a person waits for the slower of the two. It needs
     /// nothing the detection finds; the performer holds its copy with the project the
     /// detection keeps, whichever lands second.
     ///
-    /// [`SetupPack::of_this_binary`]: yunta_api::SetupPack::of_this_binary
+    /// [`SetupPack::released_with`]: yunta_api::SetupPack::released_with
     FetchSetupPack,
     /// The pack a setup installs fetched for a copy of the repository's own where its user's
     /// packs hold it already, which [`Operation::FetchSetupPack`] reads and fetches nothing

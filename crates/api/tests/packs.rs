@@ -20,7 +20,7 @@ use yunta_core::{
 use yunta_engine::lock::{self, Acquired, Contention, SystemProbe};
 use yunta_render::refusal::Refused;
 use yunta_testkit::{git, init_repo};
-use yunta_testkit_core::FixedClock;
+use yunta_testkit_core::{FixedClock, FIXED_VERSION};
 
 #[path = "packs/at_a_directory.rs"]
 mod at_a_directory;
@@ -257,6 +257,7 @@ fn workspace(repo: &Path, root: &Path) -> Workspace {
         secrets: Arc::new(ProcessSecrets),
         forges: Arc::new(yunta_api::DeclaredForge),
         binary: "yunta".into(),
+        binary_version: FIXED_VERSION,
         disk: Arc::new(SystemDisk),
     }
 }

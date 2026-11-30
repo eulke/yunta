@@ -316,15 +316,16 @@ fn count_env_read_outside_boundary(root: &Path) -> usize {
     )
 }
 
-/// The process read below the shell: its directory, its binary, its
-/// arguments, or a handler of its signals.
+/// The process read below the shell: its directory, its binary, the
+/// binary's version, its arguments, or a handler of its signals.
 ///
 /// What an invocation knows of its process enters once, at the shell, and
 /// every operation below takes it from the workspace the shell hands in. Read
 /// deeper, it is an input nothing declares: an interface built on the API
-/// could not hand a directory of its own, and a test could not set one. A
-/// child process's directory, set on its command, is no read; a test stages
-/// the process it needs.
+/// could not hand a directory of its own, and a test could not set one; a
+/// library that read the version would tie what a test records to the
+/// release. A child process's directory, set on its command, is no read; a
+/// test stages the process it needs.
 fn count_process_read_below_the_shell(root: &Path) -> usize {
     outside(
         root,
@@ -334,8 +335,16 @@ fn count_process_read_below_the_shell(root: &Path) -> usize {
             Text("env::args"),
             Text("signal::unix::signal("),
             Text("signal::ctrl_c("),
+            Text("CARGO_PKG_VERSION"),
         ],
-        &["crates/cli/src/shell.rs", "crates/*/tests/", "/tests.rs"],
+        &[
+            "crates/cli/src/shell.rs",
+            "crates/*/tests/",
+            "/tests.rs",
+            // A test that runs the built binary reads the version that
+            // binary reads, to tag what the binary fetches.
+            "crates/testkit/src/bin.rs",
+        ],
     )
 }
 

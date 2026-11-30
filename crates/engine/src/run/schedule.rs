@@ -380,7 +380,6 @@ mod tests {
         ).expect("a mode ladder");
         let manifest = yunta_core::Manifest {
             schema_version: <yunta_core::Manifest as Persisted>::SCHEMA_VERSION,
-            yunta_version: "0.0.5".to_string(),
             workflow,
             config: yunta_core::ConfigLayer::default(),
             inputs: std::collections::BTreeMap::new(),

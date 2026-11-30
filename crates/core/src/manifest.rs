@@ -176,8 +176,6 @@ pub struct Manifest {
     /// Version of this manifest's own schema — everything persisted
     /// is versioned from the first commit.
     pub schema_version: u32,
-    /// Version of the yunta binary that created the run.
-    pub yunta_version: String,
     pub workflow: Workflow,
     pub config: ConfigLayer,
     /// Every declared input resolved to its final string value — CLI-
@@ -243,12 +241,19 @@ pub struct Manifest {
 }
 
 impl crate::persisted::Persisted for Manifest {
-    /// 6 since `loaded_links` joined it, 5 since `frozen` did, 4 since
-    /// `adapter` did, 3 since `project` did, 2 since `paths` and `pack`
-    /// did. A manifest stamped lower is read as it is: every field a later
-    /// version added is optional, and a run born without one still resumes.
-    const SCHEMA_VERSION: u32 = 6;
+    /// 7 since `yunta_version` left it, so a binary that still requires
+    /// that key refuses a manifest written without it by its version
+    /// instead of by a parse error; 6 since `loaded_links` joined it, 5
+    /// since `frozen` did, 4 since `adapter` did, 3 since `project` did, 2
+    /// since `paths` and `pack` did. A manifest stamped lower is read as it
+    /// is: every field a later version added is optional, and a run born
+    /// without one still resumes.
+    const SCHEMA_VERSION: u32 = 7;
     const NAME: &'static str = "run manifest";
+    /// `yunta_version`, the version of the binary that created the run: no
+    /// reader asks for it, and it ties a run's manifest hash to the binary
+    /// that froze the run.
+    const RETIRED_KEYS: &'static [&'static str] = &["yunta_version"];
 
     /// A manifest frozen while `inherit` was still a word reads as what
     /// that word meant: this unit does not isolate. The run's own
