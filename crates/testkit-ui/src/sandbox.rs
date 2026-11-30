@@ -38,15 +38,12 @@ pub fn workspace_handing_on(dir: &Path, root: &Path) -> Workspace {
 /// it exits at once, successfully, and starts nothing, so no engine ever drives a run handed
 /// to it and no process outlives the test.
 fn taking_the_hand_off(root: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = root.join("takes-the-hand-off");
     std::fs::create_dir_all(&dir).expect("a directory for what takes the hand-off");
     let program = dir.join("yunta");
     // Written once: a program written again while a hand-off runs it is a busy text file.
     if !program.exists() {
-        std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("what takes the hand-off");
-        let executable = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(&program, executable).expect("what takes the hand-off, runnable");
+        yunta_testkit_core::program::write(&program, "#!/bin/sh\nexit 0\n");
     }
     program
 }
@@ -149,12 +146,8 @@ pub fn codex_answering(root: &Path) -> PathBuf {
 
 /// The directory `bin`, holding a `cli` that says `version` when asked for one.
 fn answering(bin: &Path, cli: &str, version: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(bin).expect("a directory for the CLIs");
-    let stub = bin.join(cli);
-    std::fs::write(&stub, format!("#!/bin/sh\necho '{version}'\n")).expect("a stub CLI");
-    let executable = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(&stub, executable).expect("a stub CLI that runs");
+    yunta_testkit_core::program::write(&bin.join(cli), &format!("#!/bin/sh\necho '{version}'\n"));
     bin.to_path_buf()
 }
 

@@ -10,7 +10,7 @@ use yunta_core::process::signal::Signal;
 use yunta_core::Pid;
 use yunta_engine::process::{spawn_governed, GovernedCommand, Outcome, Supervision};
 use yunta_testkit::{Owner, ProcessGroupCleanup};
-use yunta_testkit_core::FixedClock;
+use yunta_testkit_core::{program, FixedClock};
 
 struct CancelOnDrop(CancellationToken);
 
@@ -393,19 +393,13 @@ async fn a_cancelled_run_kills_the_git_it_spawned() {
     // written, never by writing the file the test watches: a rename is
     // atomic, so the moment the path exists it holds the whole pid, and
     // the watcher below needs no interval to be sure of that.
-    std::fs::write(
-        bin.join("git"),
-        format!(
+    program::write(
+        &bin.join("git"),
+        &format!(
             "#!/bin/sh\necho $$ > {0}.partial\nmv {0}.partial {0}\ntail -f /dev/null\n",
             started.display()
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
 
     let cancel = tokio_util::sync::CancellationToken::new();
     let path = yunta_testkit::stubs::path_with(&bin);

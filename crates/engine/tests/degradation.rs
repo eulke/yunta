@@ -110,12 +110,7 @@ async fn a_failed_distill_commit_is_recorded_as_a_finding() {
     let bench = Bench::new();
     let hooks = bench.worktree.join(".git-hooks");
     std::fs::create_dir_all(&hooks).unwrap();
-    let pre_commit = hooks.join("pre-commit");
-    std::fs::write(&pre_commit, "#!/bin/sh\nexit 1\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pre_commit, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    yunta_testkit_core::program::write(&hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
     git(
         &bench.worktree,
         &["config", "core.hooksPath", hooks.to_str().unwrap()],

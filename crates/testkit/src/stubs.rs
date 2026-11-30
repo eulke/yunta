@@ -44,14 +44,7 @@ pub fn git(dir: &Path) -> Vec<(String, String)> {
 fn install(dir: &Path, name: &str, script: &str) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).expect("create the stub directory");
-    let stub = bin.join(name);
-    std::fs::write(&stub, script).unwrap_or_else(|error| panic!("write the {name} stub: {error}"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|error| panic!("make the {name} stub executable: {error}"));
-    }
+    yunta_testkit_core::program::write(&bin.join(name), script);
     bin
 }
 

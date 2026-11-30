@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use yunta_testkit::{bare_origin, git, git_output, Appends, Bench, Hold};
-use yunta_testkit_core::{fixed_now, HostClock};
+use yunta_testkit_core::{fixed_now, program, HostClock};
 
 use super::forge::DesignedForge;
 use super::{IDEA, RUN};
@@ -362,14 +362,15 @@ fn with_words(text: &str, words: &Path) -> String {
 /// given in `words`: the directory they stand in.
 fn programs(root: &Path, words: &Path) -> std::path::PathBuf {
     let bin = root.join("bin");
-    write_executable(&bin.join("cargo"), &with_words(CARGO, words));
+    std::fs::create_dir_all(&bin).expect("a directory for the programs");
+    program::write(&bin.join("cargo"), &with_words(CARGO, words));
     let git_of_the_machine = SYSTEM
         .iter()
         .map(|dir| Path::new(dir).join("git"))
         .find(|git| git.exists())
         .expect("git stands on the machine");
     let shim = with_words(GIT, words).replace("@git@", &git_of_the_machine.display().to_string());
-    write_executable(&bin.join("git"), &shim);
+    program::write(&bin.join("git"), &shim);
     bin
 }
 
@@ -395,14 +396,4 @@ fn repository(worktree: &Path, root: &Path, before: &[(&str, &str)]) {
     let commit = commit.display().to_string();
     let initial = git_output(worktree, &["hash-object", "-t", "commit", "-w", &commit]);
     git(worktree, &["update-ref", "HEAD", &initial]);
-}
-
-/// `content` written at `path` as a program its owner runs.
-fn write_executable(path: &Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path.parent().expect("a program stands in a directory"))
-        .expect("a directory for the program");
-    std::fs::write(path, content).expect("the program");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .expect("a program that runs");
 }
