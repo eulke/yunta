@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use yunta_testkit::{bare_origin, git, git_output, Bench, Hold};
+use yunta_testkit::{bare_origin, git, git_output, Appends, Bench, Hold};
 use yunta_testkit_core::{fixed_now, HostClock};
 
 use super::forge::DesignedForge;
@@ -194,6 +194,9 @@ pub(crate) struct Place {
     pub(crate) clock: Arc<HostClock>,
     /// The words the run's sessions and commands wait for.
     words: Hold,
+    /// What the runs of the place append to their logs, which a wait for
+    /// an event is woken by.
+    pub(crate) appends: Arc<Appends>,
 }
 
 impl Place {
@@ -251,11 +254,18 @@ impl Place {
             ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
             ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
         ];
-        let bench = configured(bench.with_clock(clock.clone()).with_subprocess_vars(vars));
+        let appends = Appends::new();
+        let bench = configured(
+            bench
+                .with_clock(clock.clone())
+                .with_subprocess_vars(vars)
+                .with_observer(appends.clone()),
+        );
         Place {
             bench,
             clock,
             words,
+            appends,
         }
     }
 

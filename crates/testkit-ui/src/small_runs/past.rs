@@ -290,7 +290,7 @@ async fn worked(place: &Place, bench: &Bench, fragua: &str, run: &Past) {
 /// `grill`'s session opened, then each session let go once it opened and the clock moved
 /// by the seconds it works.
 async fn sessions(place: &Place, bench: &Bench, run: &Past) {
-    logged(bench, OPENED, Some("grill")).await;
+    logged(place, bench, OPENED, Some("grill")).await;
     wait_until_async(
         || {
             let held = place.holds("suite");
@@ -300,39 +300,42 @@ async fn sessions(place: &Place, bench: &Bench, run: &Past) {
     )
     .await;
     place.give("suite");
-    logged(bench, "baseline_captured", None).await;
+    logged(place, bench, "baseline_captured", None).await;
     for ((node, _), (_, _, seconds)) in SESSIONS.iter().zip(run.sessions) {
-        logged(bench, OPENED, Some(node)).await;
+        logged(place, bench, OPENED, Some(node)).await;
         place.moves(seconds);
         place.give(&format!("{}-{node}", run.handle));
     }
 }
 
-/// Waits until `bench`'s run logged an event of `kind` naming `node`.
-async fn logged(bench: &Bench, kind: &str, node: Option<&str>) {
-    wait_until_async(
-        || {
-            let seen = bench.events().iter().any(|event| {
-                event.body.kind_name() == kind
-                    && event.node_id.as_ref().map(|id| id.as_str()) == node
-            });
-            async move { seen }
-        },
-        || {
-            let events = bench.events();
-            let tail: Vec<String> = events
-                .iter()
-                .skip(events.len().saturating_sub(TAIL))
-                .map(|event| serde_json::to_string(event).expect("an event as the log keeps it"))
-                .collect();
-            format!(
-                "`{}` never logged `{kind}` of {node:?}, and its log ends:\n{}",
-                bench.run_id,
-                tail.join("\n")
-            )
-        },
-    )
-    .await;
+/// Waits until `bench`'s run, in `place`, logged an event of `kind` naming `node`.
+async fn logged(place: &Place, bench: &Bench, kind: &str, node: Option<&str>) {
+    place
+        .appends
+        .until(
+            || {
+                bench.events().iter().any(|event| {
+                    event.body.kind_name() == kind
+                        && event.node_id.as_ref().map(|id| id.as_str()) == node
+                })
+            },
+            || {
+                let events = bench.events();
+                let tail: Vec<String> = events
+                    .iter()
+                    .skip(events.len().saturating_sub(TAIL))
+                    .map(|event| {
+                        serde_json::to_string(event).expect("an event as the log keeps it")
+                    })
+                    .collect();
+                format!(
+                    "`{}` never logged `{kind}` of {node:?}, and its log ends:\n{}",
+                    bench.run_id,
+                    tail.join("\n")
+                )
+            },
+        )
+        .await;
 }
 
 /// The mock's sessions of `run`: each held by its word, spending its tokens; `plan` hands
