@@ -33,7 +33,7 @@ and nothing under `.agents/skills/`.
 - A pull request merges with every job of `.github/workflows/ci.yml` green; CI runs them on it. When to commit,
   and what each commit passes on the way, belongs to the process you work under: a skill, a plan or a run's
   workflow. With none, commit only when a person asks.
-- A local run of the whole `ci` job, and only that, runs one build at a time with `CARGO_INCREMENTAL=0` and ends
+- A local run of every job of `ci.yml`, and only that, runs one build at a time with `CARGO_INCREMENTAL=0` and ends
   with `cargo clean`: its artifacts fill the disk. A test or a check you run by itself builds incrementally and
   cleans nothing.
 - Stage paths by name, never `git add -A` or `git stash`: a checkout can hold a person's uncommitted files.
