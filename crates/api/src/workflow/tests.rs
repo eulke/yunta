@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use yunta_core::{Env, ProcessSecrets, SystemIdSource};
-use yunta_testkit_core::FixedClock;
+use yunta_testkit_core::{FixedClock, FIXED_VERSION};
 
 use crate::Workspace;
 
@@ -16,6 +16,7 @@ fn working_in(dir: &Path) -> Workspace {
         secrets: Arc::new(ProcessSecrets),
         forges: Arc::new(crate::DeclaredForge),
         binary: "yunta".into(),
+        binary_version: FIXED_VERSION,
         disk: Arc::new(yunta_core::disk::SystemDisk),
     }
 }

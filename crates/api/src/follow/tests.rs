@@ -19,7 +19,7 @@ use yunta_core::{ConfigLayer, Env, ProcessSecrets, RunId, SystemIdSource};
 use yunta_render::page::RunUnread;
 use yunta_testkit::workflows::{ASKS, HANDS_ONE_QUESTION_OVER};
 use yunta_testkit::{Bench, SourceLog};
-use yunta_testkit_core::FixedClock;
+use yunta_testkit_core::{FixedClock, FIXED_VERSION};
 
 use super::field::DIRS_EVERY;
 use super::successor::SuccessorWait;
@@ -49,6 +49,7 @@ fn project_of(bench: &Bench) -> Project {
             secrets: Arc::new(ProcessSecrets),
             forges: Arc::new(crate::DeclaredForge),
             binary: PathBuf::from("yunta"),
+            binary_version: FIXED_VERSION,
             disk: Arc::new(SystemDisk),
         },
     }

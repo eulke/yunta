@@ -37,6 +37,12 @@ pub trait Persisted: Serialize + DeserializeOwned {
     /// YAML reads JSON — but what a file is written as is what its name
     /// promises whoever opens it.
     const ENCODING: Encoding = Encoding::Yaml;
+    /// Top-level keys this binary's predecessors wrote and it retired. A
+    /// file that holds one is older, not newer: the key is read past and
+    /// never named as unread, and a rewrite leaves it out. Not
+    /// [`reconcile`](Self::reconcile), which reads a retired value as its
+    /// replacement: a retired key has none.
+    const RETIRED_KEYS: &'static [&'static str] = &[];
 
     /// What a value written under a vocabulary this binary retired reads
     /// as now, applied before the document takes its own shape.
@@ -264,8 +270,8 @@ fn declared_version(
 }
 
 /// Every top-level key in `written` that `read_back` does not account
-/// for: what this binary's own type did not declare.
-fn unknown_beside<T: Serialize>(
+/// for: what this binary's own type did not declare, and did not retire.
+fn unknown_beside<T: Persisted>(
     written: &serde_json::Value,
     read_back: &T,
 ) -> BTreeMap<String, serde_json::Value> {
@@ -277,6 +283,7 @@ fn unknown_beside<T: Serialize>(
     written
         .iter()
         .filter(|(key, _)| key.as_str() != VERSION_KEY_DEFAULT && !known.contains_key(*key))
+        .filter(|(key, _)| !T::RETIRED_KEYS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }

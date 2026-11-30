@@ -1,29 +1,27 @@
 //! See [`super`]. The pack a setup installs ([`SetupPack`]): the Yunta repository's
 //! reference pack, `yunta/fragua`, from the directory the repository holds it in, at
-//! the tag that marks this binary's version, so a setup offers the workflows released
+//! the tag that marks the binary's version, so a setup offers the workflows released
 //! with the binary that sets the repository up. The repository's URL is the package
 //! definition's, and the source is written here once, in the form a person gives
 //! `yunta pack add`.
 //!
-//! The version is the package definition's too, so a binary built between two
-//! releases asks for the tag of the version it was built at: the last release's until
-//! the version moves, then one that stands only once that release is tagged. Fetching
-//! it reaches the network, for the tag alone, at depth one, never the repository's whole
-//! history; a pack fetched is cloned into a directory of its own, and nothing of it
-//! reaches the repository until it is installed. The setup knows its pack's
-//! name before any clone, so the stores the repository reads are read first, locally, in
-//! the order it reads them: a repository that vendors it already, or whose user's packs,
-//! which every project reads, hold it, fetches nothing ([`SetupPack::found`]).
+//! The version is the one the workspace says its binary has
+//! ([`Workspace::binary_version`]), so a binary built between two releases asks for the
+//! tag of the version it was built at: the last release's until the version moves, then
+//! one that stands only once that release is tagged. Fetching it reaches the network,
+//! for the tag alone, at depth one, never the repository's whole history; a pack
+//! fetched is cloned into a directory of its own, and nothing of it reaches the
+//! repository until it is installed. The setup knows its pack's name before any clone,
+//! so the stores the repository reads are read first, locally, in the order it reads
+//! them: a repository that vendors it already, or whose user's packs, which every
+//! project reads, hold it, fetches nothing ([`SetupPack::found`]).
 
-use yunta_core::{PackName, PackRef, PackScope, Publisher};
+use yunta_core::{BinaryVersion, PackName, PackRef, PackScope, Publisher};
 
 use crate::{Error, FetchedPack, Stop, Workspace};
 
 /// The Yunta repository's URL, as the package definition names it.
 const YUNTA_REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
-
-/// The tag the Yunta repository marks this binary's version with.
-const VERSION_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Where the reference pack stands in the Yunta repository.
 const DIRECTORY: &str = "packs/fragua";
@@ -38,16 +36,17 @@ pub struct SetupPack {
 }
 
 impl SetupPack {
-    /// `yunta/fragua`, from the Yunta repository's `packs/fragua` at this binary's
-    /// version tag (`v` and its version).
-    pub fn of_this_binary() -> SetupPack {
+    /// `yunta/fragua`, from the Yunta repository's `packs/fragua` at the tag `version`
+    /// is released with (`v` and the version).
+    pub fn released_with(version: BinaryVersion) -> SetupPack {
         let pack = PackRef::new(
             Publisher::from_static("yunta"),
             PackName::from_static("fragua"),
         );
+        let tag = version.tag();
         SetupPack {
             pack,
-            source: format!("{YUNTA_REPOSITORY}//{DIRECTORY}@{VERSION_TAG}"),
+            source: format!("{YUNTA_REPOSITORY}//{DIRECTORY}@{tag}"),
         }
     }
 

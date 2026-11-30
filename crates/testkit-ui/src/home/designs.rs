@@ -15,6 +15,7 @@ use yunta_core::CommitSha;
 
 use yunta_testkit::reference_pack::{self, ReferencePack};
 use yunta_testkit::Bench;
+use yunta_testkit_core::FIXED_VERSION;
 
 use super::{
     repository, root_of, set_up_with_a_case, worked, CHECKOUTS_KEEP, NOWHERE, OUTSIDE, UPSTREAM,
@@ -154,7 +155,7 @@ async fn setting_up_alone(place: HomePlace, root: &Path) -> MadeAlone {
     ];
     let git = match place {
         HomePlace::PackOutOfReach => reference_pack::out_of_reach(&root.join(NOWHERE)),
-        _ => ReferencePack::made(&root.join(UPSTREAM)).reached(),
+        _ => ReferencePack::made(&root.join(UPSTREAM), FIXED_VERSION).reached(),
     };
     if place == HomePlace::SettingUpAmongTheUsers {
         crate::sandbox::with_fragua_among_the_users_packs(root, git.clone()).await;

@@ -4,10 +4,18 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use yunta_core::BinaryVersion;
+
 use crate::CliChild;
 
 /// What a terminal a test asks for calls itself.
 pub(crate) const TERM: &str = "xterm-256color";
+
+/// The version of the built `yunta`, as its package definition names it: for a test that
+/// runs the built binary, which reads its own version and fetches the setup's pack at its
+/// tag. Not [`FIXED_VERSION`](yunta_testkit_core::FIXED_VERSION), which every test that
+/// works in process hands its workspace.
+pub const BUILD_VERSION: BinaryVersion = BinaryVersion::from_static(env!("CARGO_PKG_VERSION"));
 
 /// Puts `cmd` in the world a test means to measure, rather than
 /// whichever one the suite happens to run on.

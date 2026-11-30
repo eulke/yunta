@@ -64,7 +64,7 @@ impl Performer {
         ticket: Ticket,
         stop: &Stop,
     ) -> Result<Outcome, Error> {
-        let offered = SetupPack::of_this_binary();
+        let offered = SetupPack::released_with(project.workspace.binary_version);
         let workspace = &project.workspace;
         let found = match fetch {
             Operation::FetchSetupPack => offered.found(workspace, stop).await,

@@ -13,7 +13,7 @@ use yunta_api::{Remark, Stop, Workspace};
 use yunta_core::disk::{Disk, Space};
 use yunta_core::process::SearchPath;
 use yunta_core::{Env, PackScope, ProcessSecrets, SystemIdSource};
-use yunta_testkit_core::FixedClock;
+use yunta_testkit_core::{FixedClock, FIXED_VERSION};
 
 /// A workspace working in `dir`, its state kept in `root` and its org layer there too,
 /// and a `PATH` git stands on, which holds no adapter's CLI and no `yunta`: a run handed from
@@ -76,6 +76,7 @@ fn workspace_searching(dir: &Path, root: &Path, dirs: Vec<PathBuf>) -> Workspace
         secrets: Arc::new(ProcessSecrets),
         forges: Arc::new(yunta_api::DeclaredForge),
         binary: PathBuf::from("yunta"),
+        binary_version: FIXED_VERSION,
         disk: Arc::new(DesignsDisk),
     }
 }
@@ -234,7 +235,7 @@ pub async fn with_fragua_among_the_users_packs(root: &Path, reached: Vec<(String
     let remarks = |_: Remark| {};
     let installing = workspace_reaching(root, root, Vec::new(), reached);
     let packs = installing.packs(PackScope::User).expect("the user's packs");
-    let source = yunta_api::SetupPack::of_this_binary();
+    let source = yunta_api::SetupPack::released_with(FIXED_VERSION);
     let fetched = packs.fetch(source.source(), true, &stop).await;
     let fetched = fetched.expect("the setup's pack fetched");
     fetched

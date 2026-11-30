@@ -48,6 +48,7 @@ fn workspace(dir: &Path, home: &Path) -> Workspace {
         secrets: Arc::new(ProcessSecrets),
         forges: Arc::new(yunta_api::DeclaredForge),
         binary: PathBuf::from(env!("CARGO_BIN_EXE_yunta")),
+        binary_version: yunta_testkit::BUILD_VERSION,
         disk: Arc::new(SystemDisk),
     }
 }

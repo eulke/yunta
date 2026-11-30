@@ -19,7 +19,6 @@ fn every_persisted_file_carries_its_version() {
 fn manifest() -> yunta_core::Manifest {
     yunta_core::Manifest {
         schema_version: <yunta_core::Manifest as Persisted>::SCHEMA_VERSION,
-        yunta_version: "0.0.5".to_string(),
         workflow: yunta_core::yaml::parse(
             "name: ship\nnodes:\n  - { id: only, kind: bash, run: \"true\" }\n",
         )
@@ -140,7 +139,6 @@ fn a_file_that_is_not_the_document_is_refused_as_that_document() {
 fn a_frozen_manifest_that_says_inherit_reads_as_none() {
     let frozen = format!(
         "schema_version: {}\n\
-         yunta_version: \"0.0.5\"\n\
          isolation: inherit\n\
          base_branch: main\n\
          base_commit: deadbeef\n\
@@ -224,11 +222,25 @@ fn a_schema_four_manifest_reads_its_named_adapter_as_named() {
     assert_eq!(read.doc.adapter, Some(yunta_core::RunAdapter::Named(codex)));
 }
 
+/// A manifest that holds `yunta_version`, a key the binaries before this one wrote and
+/// this one retired, reads with no key left unread: the file is older, not newer.
+#[test]
+fn a_manifest_holding_a_retired_key_reads_with_no_unread_key() {
+    let text = include_str!("fixtures/manifest_v4_codex.yaml");
+    assert!(
+        text.contains("\nyunta_version: "),
+        "the fixture holds the retired key"
+    );
+    let read: PersistedDoc<yunta_core::Manifest> =
+        PersistedDoc::read(text.as_bytes()).expect("a schema 4 manifest reads");
+    assert_eq!(read.unknown_keys(), Vec::<&str>::new());
+}
+
 /// The hash of the schema 4 manifest in `fixtures/manifest_v4_codex.yaml`,
 /// read as a manifest. A manifest's hash is its identity: a change that moved
 /// it would move the hash of every run already written.
 const GOLDEN_MANIFEST_HASH: &str =
-    "91467248d1cb41373b208aeb463e8914a39eb5ace23278523fb1025658998373";
+    "facebd6cf38c6d7d586d8dc415b59901829d43b4dc1bcc855da0060fe4280aff";
 
 #[test]
 fn a_non_mock_manifest_keeps_its_hash() {

@@ -338,16 +338,18 @@ fn init_i_writes_what_the_draft_writes_from_the_same_answers_on_one_adapter_and_
 /// a setup there proposes them, and names no step that installs that pack.
 #[test]
 fn init_asks_the_roles_of_the_setups_pack_the_users_packs_hold_and_installs_nothing() {
-    use yunta_testkit::reference_pack::{ReferencePack, FRAGUA, VERSION_TAG};
+    use yunta_testkit::reference_pack::{ReferencePack, FRAGUA};
+    use yunta_testkit::BUILD_VERSION;
     let root = tempfile::tempdir().unwrap();
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), BUILD_VERSION);
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     yunta_testkit::init_repo(&repo);
     let home = root.path().join("state");
     let source = format!(
-        "{}//{FRAGUA}@{VERSION_TAG}",
-        reference.repository().display()
+        "{}//{FRAGUA}@{}",
+        reference.repository().display(),
+        BUILD_VERSION.tag()
     );
     let added = yunta_testkit::yunta_in!(&repo, &home, &["pack", "add", "--global", &source]);
     assert!(added.status.success(), "{}", yunta_testkit::stderr(&added));
