@@ -144,6 +144,17 @@ jobs:
           - { os: macos-26, part: suite 1/2, minutes: 31 }
           - { os: macos-26, part: suite 2/2, minutes: 31 }
           - { os: macos-26, part: walks 1/1, minutes: 25 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep1 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep2 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep3 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep4 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep5 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep6 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep7 }
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 30, rep: -rep8 }
+          - { os: macos-26, part: suite 1/1, minutes: 45, rep: -rep1 }
+          - { os: macos-26, part: suite 1/1, minutes: 45, rep: -rep2 }
+          - { os: macos-26, part: suite 1/1, minutes: 45, rep: -rep3 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.minutes }}
     steps:
@@ -186,7 +197,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: junit-test-${{ matrix.os }}-${{ env.LEG }}
+          name: junit-test-${{ matrix.os }}-${{ env.LEG }}${{ matrix.rep }}
           path: target/nextest/ci/junit.xml
 
   # The release profile is not the debug one: an overflow check that only
