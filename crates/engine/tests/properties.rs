@@ -5,7 +5,7 @@
 //! run reaches, and the node a crash caught running is run again without
 //! any attempt being closed twice.
 
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

@@ -5,7 +5,7 @@
 //! still somebody's — committed and not landed, or uncommitted — is never
 //! handed to another unit.
 
-mod pool_world;
+use crate::pool_world;
 
 use pool_world::{canonical, delete, ignore_builds, write, World};
 use tokio_util::sync::CancellationToken;

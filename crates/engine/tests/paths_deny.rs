@@ -11,7 +11,7 @@ use yunta_engine::scope_expansion::SCOPE_EXPANSION_REQUEST_FILE;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{git, git_output, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::{plan_session, request_step, scope_expansion_workflow, task_yaml};
 
 fn denying_ci() -> String {

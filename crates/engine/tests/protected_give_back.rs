@@ -1,7 +1,7 @@
 //! What a checkout keeps when the pool takes it back: what git ignores stays
 //! for the next unit, except what the project protects.
 
-mod pool_world;
+use crate::pool_world;
 
 use pool_world::{write, World};
 use yunta_core::protected::Protected;

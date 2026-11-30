@@ -12,7 +12,7 @@ use yunta_replay::RunState;
 use yunta_testkit::Bench;
 use yunta_testkit_core::{FixedClock, Log};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// A run parked on its cap with no terminal to ask at.

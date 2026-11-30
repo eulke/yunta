@@ -1,10 +1,8 @@
 //! A repository that ignores `target/`, and the pool of a run over it:
 //! the world every test of the project's checkouts starts from.
 //!
-//! Every test binary that declares `mod pool_world` compiles the whole
-//! module and uses a part of it, so what another binary needs reads as
-//! dead here.
-#![allow(dead_code)]
+//! The suite declares it once, in `tests/suite.rs`, and a file reaches
+//! it with `use crate::pool_world;`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

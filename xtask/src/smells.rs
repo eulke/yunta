@@ -28,6 +28,7 @@ mod references;
 mod shape;
 mod sites;
 mod strings;
+mod test_binaries;
 mod thresholds;
 
 use std::collections::BTreeMap;
@@ -194,6 +195,10 @@ const COUNTERS: &[sites::Counter] = &[
     ("engine_fs_outside_runtime", count_engine_fs_outside_runtime),
     ("module_docs_over_60_lines", count_module_docs_over_60_lines),
     ("mode_name_in_prod", count_mode_name_in_prod),
+    (
+        "test_binary_per_file",
+        test_binaries::count_test_binary_per_file,
+    ),
 ];
 
 /// A module doc past 60 lines. A `//!` says how its module works and what a
@@ -419,6 +424,7 @@ mod tests {
         "spanish_prose_lines",
         "module_docs_over_60_lines",
         "mode_name_in_prod",
+        "test_binary_per_file",
     ];
 
     /// Every counter a rise can name says how to bring it down.

@@ -5,9 +5,12 @@
 
 use std::time::Duration;
 
-use yunta_core::events::{EventPayload, NodeEvent, RunEvent, StoredEvent};
-use yunta_engine::{RunReport, RunTerminal};
-use yunta_testkit::{Bench, MOCK_CONFIG};
+use yunta_core::events::{
+    CriterionType, EventPayload, NodeEvent, RunEvent, StoredEvent, TaskLedger,
+};
+use yunta_core::{Criterion, Task};
+use yunta_engine::{pre_check, Memo, RunReport, RunTerminal};
+use yunta_testkit::{init_repo, Bench, Owner, MOCK_CONFIG};
 
 /// A plan of one task whose criterion its session's work makes pass, and
 /// the loop that runs it.
@@ -141,4 +144,65 @@ async fn cancel_while_awaiting_pauses_cleanly() {
         "it never waited the suite out"
     );
     assert_eq!(first(&bench.events(), measured), None);
+}
+
+/// A check before the work runs no guard the measurement found red, as the
+/// check after it runs none: a task takes the suite as a guard while it is
+/// still measured, and the measurement can land red before the task's
+/// first check, on a runner slow to open the task's checkout.
+#[tokio::test]
+async fn a_check_before_the_work_runs_no_guard_the_measurement_found_red() {
+    let owner = Owner::new();
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    // Outside the repo, so counting the runs never changes the tree.
+    let runs = root.path().join("suite-runs");
+    let suite = format!("echo . >> {}; false", runs.display());
+    let memo = Memo::new(yunta_core::sha256_hex(b"config"));
+    memo.held().expect(std::slice::from_ref(&suite));
+    let task = Task {
+        id: "T001".into(),
+        title: "Write".to_string(),
+        scope: vec!["a.txt".into()],
+        criteria: vec![
+            Criterion {
+                cmd: "true".to_string(),
+                r#type: None,
+                proves: None,
+            },
+            Criterion {
+                cmd: suite.clone(),
+                r#type: Some(CriterionType::Guard),
+                proves: None,
+            },
+        ],
+        depends_on: Vec::new(),
+        notes: None,
+        description: None,
+        changes: Vec::new(),
+        outcome: None,
+        uses: Vec::new(),
+        invariants: Vec::new(),
+    };
+    memo.held().settle(&suite, false);
+
+    let ran = pre_check(
+        &task,
+        &repo,
+        &memo,
+        &TaskLedger::default(),
+        owner.supervision(),
+    )
+    .await
+    .unwrap();
+
+    let commands: Vec<&str> = ran.iter().map(|run| run.cmd.as_str()).collect();
+    assert_eq!(
+        commands,
+        ["true"],
+        "the red suite holds the task to nothing"
+    );
+    assert!(!runs.exists(), "the suite never ran");
 }

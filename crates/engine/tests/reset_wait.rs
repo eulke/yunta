@@ -17,7 +17,7 @@ use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{bare_origin, Bench, MOCK_CONFIG};
 use yunta_testkit_core::{fixed_now, HostClock};
 
-mod common;
+use crate::common;
 use common::{concurrency_workflow, plan_session};
 
 /// The forge the run's pull requests go through: a GitHub repository the mock forge stands in for.

@@ -10,7 +10,7 @@ use yunta_core::events::{FindingSeverity, NodeState};
 use yunta_replay::frame::NodeStanding;
 use yunta_testkit_ui::cut::Cut;
 
-use crate::{design, following, next, read_whole};
+use super::{design, following, next, read_whole};
 
 /// The field of `cut`'s repository, as the following's first piece of news hands it.
 pub(crate) async fn field_here(cut: &Cut) -> FollowedField {

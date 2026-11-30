@@ -23,6 +23,9 @@ jiff.workspace = true
 serde_json.workspace = true
 # The logs a property draws, for every crate that folds one.
 proptest.workspace = true
+# A crate whose tests build as one binary is held to it by reading which test
+# binaries its manifest declares.
+toml = { workspace = true, features = ["parse"] }
 # The session helpers read an adapter's event stream to its end.
 futures.workspace = true
 # A scripted CLI announces its grandchild's pid through a fifo the test

@@ -235,7 +235,7 @@ fn selects_nothing(repo: &Repo, span: &str) -> Option<String> {
 }
 
 /// Every rule names what holds it, and every name resolves: a smell counter
-/// the ratchet measures, a test target and test that exist, and paths for a
+/// the ratchet measures, a test file and test that exist, and paths for a
 /// rule only a review holds.
 fn rule_tags(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     let counters: BTreeSet<String> = repo
@@ -252,7 +252,7 @@ fn rule_tags(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
             let at = format!("{path}:{}", rule.line);
             if rule.tags.is_empty() {
                 problems.push(format!(
-                    "{at}: a rule with no tag; name what holds it: `[test <crate>/<target>]`, `[smell <counter>]` or `[review]`"
+                    "{at}: a rule with no tag; name what holds it: `[test <crate>/<file>]`, `[smell <counter>]` or `[review]`"
                 ));
             }
             if rule.paths_said && rule.paths.is_empty() {
@@ -285,44 +285,44 @@ fn unresolved(
             "a rule only a review holds has no `Paths:` line; name where it bites, so `--about` prints it".to_string()
         }),
         Tag::Malformed(written) => Some(format!(
-            "`[{written}]` names no crate and target; write `[test <crate>/<target>]` or `[test <crate>/<target>::<test>]`"
+            "`[{written}]` names no crate and file; write `[test <crate>/<file>]` or `[test <crate>/<file>::<test>]`"
         )),
-        Tag::Test { krate, target, item } => {
-            let files = test_target(repo, krate, target);
+        Tag::Test { krate, file, item } => {
+            let files = test_file(repo, krate, file);
             if files.is_empty() {
-                return Some(format!("`[test {krate}/{target}]` names no test target"));
+                return Some(format!("`[test {krate}/{file}]` names no test file"));
             }
             let item = item.as_ref()?;
             let found = files.iter().any(|file| {
                 repo.read_if_there(file)
                     .is_some_and(|text| defines_test(&text, item))
             });
-            (!found).then(|| format!("`[test {krate}/{target}::{item}]` names no test in that target"))
+            (!found).then(|| format!("`[test {krate}/{file}::{item}]` names no test in that file"))
         }
     }
 }
 
-/// The files of the test target `target` of the crate `krate`, as cargo finds
-/// a target: `tests/<target>.rs` and the modules under `tests/<target>/`, or
-/// `tests/<target>/main.rs` and the files beside it. A directory with neither
-/// is a helper, never a target.
-fn test_target<'a>(repo: &'a Repo, krate: &str, target: &str) -> Vec<&'a str> {
-    if target.contains('/') {
+/// The files of the test file `file` of the crate `krate`, a module of its
+/// suite or a test binary of its own: `tests/<file>.rs` and the modules under
+/// `tests/<file>/`, or `tests/<file>/main.rs` and the files beside it. A
+/// directory with neither is a helper, never a test file.
+fn test_file<'a>(repo: &'a Repo, krate: &str, file: &str) -> Vec<&'a str> {
+    if file.contains('/') {
         return Vec::new();
     }
     let dir = match krate {
         "xtask" => "xtask".to_string(),
         _ => format!("crates/{krate}"),
     };
-    let file = format!("{dir}/tests/{target}.rs");
-    let nested = format!("{dir}/tests/{target}/");
-    if !repo.tracks(&file) && !repo.tracks(&format!("{nested}main.rs")) {
+    let root = format!("{dir}/tests/{file}.rs");
+    let nested = format!("{dir}/tests/{file}/");
+    if !repo.tracks(&root) && !repo.tracks(&format!("{nested}main.rs")) {
         return Vec::new();
     }
     repo.tracked()
         .iter()
         .map(String::as_str)
-        .filter(|path| *path == file || path.starts_with(&nested))
+        .filter(|path| *path == root || path.starts_with(&nested))
         .collect()
 }
 

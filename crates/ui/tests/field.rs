@@ -12,7 +12,7 @@
 mod keys;
 #[path = "field/legend.rs"]
 mod legend;
-mod support;
+use crate::support;
 
 use jiff::SignedDuration;
 use surco::components::{Answer, Keys, Tally};

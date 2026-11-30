@@ -8,7 +8,7 @@ use yunta_core::{ConfigKey, NodeId};
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{baselines, ApproveEverything, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::*;
 
 #[path = "run_checks/typed.rs"]
@@ -224,14 +224,21 @@ nodes:
 
 /// One measurement per lineage means one per run, however many times an
 /// invocation picks the run back up.
-/// A gate the first wake stops at, then work and the comparison that
-/// reads the measurement.
+/// A comparison the first wake waits for the measurement at, a gate it
+/// stops at, then work and a second comparison. The first comparison
+/// puts the measurement on the log before the gate: a measurement taken
+/// aside that the pause stops records nothing, and the next wake takes it
+/// for the first time.
 const GATED_THEN_COMPARED: &str = r#"
 name: measured-once
 nodes:
+  - id: measured
+    kind: check
+    builtin: baseline_compare
   - id: approve
     kind: gate
     assignee: lead
+    depends_on: [measured]
   - id: work
     kind: bash
     depends_on: [approve]
@@ -244,16 +251,10 @@ nodes:
 
 #[tokio::test]
 async fn a_resumed_run_measures_nothing_again() {
-    let bench = Bench::new();
-    let suite_runs = bench
-        .worktree
-        .parent()
-        .expect("the worktree sits in the bench's world")
-        .join("suite-runs");
-    let config = format!(
-        "{MOCK_CONFIG}baseline:\n  suite: \"echo . >> {}\"\n",
-        suite_runs.display()
-    );
+    // An environment of its own, as a real run has: a wake takes in what
+    // an earlier invocation answered only when its commands run the same.
+    let bench = Bench::new().with_subprocess_vars(Vec::new());
+    let (config, suite_runs) = counting_suite(&bench);
 
     // The gate has nobody to answer it on the first wake, so the run
     // pauses there; the second wake brings a surface that answers.
@@ -261,27 +262,32 @@ async fn a_resumed_run_measures_nothing_again() {
         .run_with_config(GATED_THEN_COMPARED, NO_SESSIONS, &config)
         .await;
     assert!(matches!(terminal, RunTerminal::Paused { .. }));
+    assert_eq!(
+        baselines(&bench.events()).len(),
+        1,
+        "the first wake measured before it paused: {:#?}",
+        bench.events()
+    );
     let RunReport { terminal, .. } = bench.wake_answering(&ApproveEverything::new("test")).await;
     assert_eq!(terminal, RunTerminal::Finished);
 
-    let measured = bench
-        .events()
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.payload(),
-                Some(EventPayload::Run(RunEvent::BaselineCaptured(_)))
-            )
-        })
-        .count();
-    assert_eq!(measured, 1, "the second wake finds the measurement held");
+    let events = bench.events();
+    assert_eq!(
+        baselines(&events).len(),
+        1,
+        "the second wake finds the measurement held"
+    );
+    assert_eq!(
+        outcome_of(&events, "regressions"),
+        "no regression vs baseline (exit 0, reused: the suite already ran on this same tree)"
+    );
     let ran = tokio::fs::read_to_string(&suite_runs)
         .await
         .expect("the suite ran at least once");
     assert_eq!(
         ran.lines().count(),
         1,
-        "measured once, and the comparison on the same tree takes that answer"
+        "measured once, and each comparison on the same tree takes that answer"
     );
 }
 

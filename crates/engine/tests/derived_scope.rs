@@ -10,7 +10,7 @@ use yunta_core::events::{
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{git, Bench};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// A plan whose one task owns `build_it`, declared in `a.rs`, and may

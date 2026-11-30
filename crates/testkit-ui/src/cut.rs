@@ -229,13 +229,7 @@ impl Cut {
 
     /// The engine a run is handed on to, written under the cut's place, ready to run.
     fn engine(&self) {
-        let engine = self.root.join(ENGINE);
-        std::fs::write(&engine, ENGINE_TAKES_IT_UP).expect("the engine a run is handed on to");
-        let mut permissions = std::fs::metadata(&engine)
-            .expect("the engine, written")
-            .permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&engine, permissions).expect("the engine, made to run");
+        yunta_testkit_core::program::write(&self.root.join(ENGINE), ENGINE_TAKES_IT_UP);
     }
 
     /// The cut's repository set up for Yunta, with a config of its own where none of its

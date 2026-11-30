@@ -2,8 +2,6 @@
 //! or it declines to — and says why. What it cannot answer is refused,
 //! and an answer the engine takes stands on the log beside the finding.
 
-mod common;
-
 use yunta_core::events::{EventPayload, FindingAnswer, FindingEvent};
 use yunta_engine::RunReport;
 use yunta_testkit::Bench;

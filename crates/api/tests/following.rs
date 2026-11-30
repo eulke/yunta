@@ -4,7 +4,7 @@
 
 #[path = "following/awaited.rs"]
 mod awaited;
-mod bench_project;
+use crate::bench_project;
 #[path = "following/documents.rs"]
 mod documents;
 #[path = "following/field.rs"]

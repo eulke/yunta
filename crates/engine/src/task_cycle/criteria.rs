@@ -180,12 +180,13 @@ pub async fn pre_check(
     history: &TaskLedger,
     supervision: Supervision<'_>,
 ) -> Result<Vec<CriterionRun>, TaskCycleError> {
-    // The suite still being measured is left out: the measurement is the
-    // answer on the tree the task starts from.
+    // A guard still being measured is left out, the measurement being its
+    // answer on the tree the task starts from, and so is one measured red,
+    // which holds nothing.
     let mut ordered: Vec<&Criterion> = task
         .criteria
         .iter()
-        .filter(|criterion| !memo.held().pending(criterion))
+        .filter(|criterion| memo.held().runs_before_the_work(criterion))
         .collect();
     // Stable sort: criteria the log never priced (u64::MAX key) keep
     // declared order among themselves.

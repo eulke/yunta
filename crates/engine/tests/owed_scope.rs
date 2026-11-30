@@ -14,7 +14,7 @@ use yunta_core::SessionId;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{Bench, ScriptedInteraction};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// A loop whose task `task-h` asks for `b.txt` beside what it may write, and

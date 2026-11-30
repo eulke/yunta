@@ -7,12 +7,19 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Yunta's own facts — runs, nodes, failures, plans, receipts — said and drawn with Surco."
+# Every file under `tests/` is a module of one test binary, `tests/suite.rs`:
+# the crate and its dependencies link once, not once per file.
+autotests = false
 
 [lib]
 doctest = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
 
 [dependencies]
 yunta-core.workspace = true

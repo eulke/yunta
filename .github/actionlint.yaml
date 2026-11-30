@@ -1,0 +1,8 @@
+# Runner labels GitHub hosts that the pinned actionlint predates. They are
+# GitHub's own images, not self-hosted runners; this list is the only way
+# actionlint takes a label it does not know. A label goes when an actionlint
+# that knows it is pinned.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

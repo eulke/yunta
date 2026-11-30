@@ -3,7 +3,7 @@
 //! no work on the plan can pass is declared unpassable instead, and the
 //! planner is routed to rewrite the plan.
 
-mod common;
+use crate::common;
 #[path = "deviation/surfaces.rs"]
 mod surfaces;
 

@@ -20,13 +20,19 @@ const HELD_AGAIN: &str = "the terminal is held again";
 /// What it writes once a panic that unwound through the holding is caught.
 const WENT_ON: &str = "went on after the panic";
 
+/// The argument only the binary run again in a pseudo-terminal carries: a second filter,
+/// which names no test, beside the one that names the test it runs there. Naming a test
+/// exactly is not enough to tell that run: a runner that gives each test a process of its
+/// own names every test exactly, with no terminal to hold.
+const RUN_AGAIN: &str = "run-again-in-a-pseudo-terminal";
+
 /// The binary run again in a pseudo-terminal, running the one test `holding`, which holds
 /// the terminal.
 fn holding(holding: &str) -> Terminal {
     let binary = std::env::current_exe().expect("the test's own binary");
     let root = tempfile::tempdir().expect("a directory for the run");
     let test = format!("full_screen::tests::{holding}");
-    let args = ["--exact", test.as_str(), "--nocapture"];
+    let args = ["--exact", test.as_str(), RUN_AGAIN, "--nocapture"];
     Terminal::open_sized(
         &binary,
         root.path(),
@@ -38,10 +44,11 @@ fn holding(holding: &str) -> Terminal {
 }
 
 /// Whether this process is the binary run again for the one test `holding`: its arguments
-/// name that test exactly. Run with the rest, a test that holds the terminal holds nothing.
+/// name that test and carry [`RUN_AGAIN`]. Run with the rest, or alone by a runner, a test
+/// that holds the terminal holds nothing.
 fn run_again_for(holding: &str) -> bool {
     let arguments: Vec<String> = std::env::args().collect();
-    arguments.iter().any(|argument| argument == "--exact")
+    arguments.iter().any(|argument| argument == RUN_AGAIN)
         && arguments
             .iter()
             .any(|argument| argument == &format!("full_screen::tests::{holding}"))

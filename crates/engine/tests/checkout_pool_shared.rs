@@ -7,7 +7,7 @@
 //! budget and the disk's floor free, saying what the disk has free as its
 //! caller reads it.
 
-mod pool_world;
+use crate::pool_world;
 
 use std::os::unix::process::CommandExt;
 use std::path::Path;

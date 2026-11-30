@@ -9,7 +9,7 @@
 
 #[path = "followed/promoted.rs"]
 mod promoted;
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -6,7 +6,7 @@ use yunta_core::reserved::ReservedOption;
 use yunta_core::NodeId;
 use yunta_testkit_ui::small_runs::asking;
 
-use crate::{at, built_twice, stand, waiting};
+use super::{at, built_twice, stand, waiting};
 
 #[tokio::test]
 async fn a_console_gate_parks_on_the_consoles_menu() {

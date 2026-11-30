@@ -111,7 +111,7 @@ vt100 = "0.18"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
-# The static binary is a feature of the product: every release build
+# The static binary is a feature of the product: the release binary
 # pays for whole-program optimization and ships without symbols. A panic
 # is a bug, never a state to unwind through, so the binary carries no
 # unwinding code either.

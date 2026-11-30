@@ -3,7 +3,7 @@
 //! supplies, stops holding the task: nothing else can rewrite it. The
 //! suite the run measured holds every task, and no task departs from it.
 
-mod common;
+use crate::common;
 
 use common::*;
 use yunta_core::events::{EventPayload, GateEvent, NodeEvent, Phase, TaskEvent, TaskStatus};

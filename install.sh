@@ -14,11 +14,16 @@
 #   ./install.sh
 #
 # YUNTA_VERSION pins a release tag (e.g. "v0.3.0") instead of the latest.
+# YUNTA_REPOSITORY names the GitHub repository, as "owner/name", whose
+# releases the script downloads and whose source it builds; it defaults to
+# eulke/yunta. A rehearsal of the release in another repository installs
+# from that repository with it.
 
 set -eu
 
-REPO_URL="https://github.com/eulke/yunta"
-API_URL="https://api.github.com/repos/eulke/yunta"
+REPOSITORY="${YUNTA_REPOSITORY:-eulke/yunta}"
+REPO_URL="https://github.com/$REPOSITORY"
+API_URL="https://api.github.com/repos/$REPOSITORY"
 INSTALL_DIR="${YUNTA_INSTALL_DIR:-$HOME/.local/bin}"
 
 say() {
