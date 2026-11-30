@@ -8,7 +8,7 @@ use yunta_engine::{current_escalation, RunError, RunReport, RunTerminal};
 use yunta_testkit::{Bench, MOCK_CONFIG};
 use yunta_testkit_core::FixedClock;
 
-mod common;
+use crate::common;
 use common::*;
 use yunta_core::events::{
     ArtifactEvent, EventDraft, EventPayload, Failure, NodeEvent, NodeFailedPayload, NodeState,

@@ -9,7 +9,7 @@ use yunta_replay::RunState;
 use yunta_testkit::Bench;
 use yunta_testkit_core::Log;
 
-mod common;
+use crate::common;
 use common::*;
 use yunta_core::events::{ArtifactEvent, GateEvent, NodeEvent, PauseReason};
 

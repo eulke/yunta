@@ -7,7 +7,7 @@ use yunta_core::CommitSha;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{git_output, write, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::parked;
 
 /// What each start of `node` found and committed, oldest first.

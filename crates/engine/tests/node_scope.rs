@@ -9,7 +9,7 @@ use yunta_core::Clock;
 use yunta_engine::{current_escalation, RunReport, RunTerminal};
 use yunta_testkit::{Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// A node allowed only `src/**` that also writes `Cargo.toml`, as a

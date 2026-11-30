@@ -2,7 +2,7 @@
 //! it — nobody who builds a task writes the test that judges it — and
 //! approved again before the task goes on held to it.
 
-mod common;
+use crate::common;
 
 use common::spec::*;
 use common::*;

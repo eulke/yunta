@@ -25,7 +25,7 @@ use yunta_engine::scope_expansion::ScopeExpansionRequest;
 use yunta_engine::RunToolsSession;
 use yunta_testkit::ToolsHost;
 
-mod common;
+use crate::common;
 use common::scope_expansion_workflow;
 
 #[path = "run_tools/task_reads.rs"]

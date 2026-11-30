@@ -19,7 +19,7 @@ use yunta_engine::{current_escalation, ResolveGateError, RunReport, RunTerminal}
 use yunta_testkit::Bench;
 use yunta_testkit_core::FixedClock;
 
-mod common;
+use crate::common;
 use common::spec::{spec_of, specifying, GREETS};
 use common::*;
 

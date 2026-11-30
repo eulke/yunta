@@ -12,7 +12,7 @@ use yunta_core::events::{
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::Bench;
 
-mod common;
+use crate::common;
 use common::*;
 
 /// Every stop the run sent back, in order.

@@ -10,7 +10,7 @@ use yunta_core::shown::{Answered, ShownContent, ShownDocument};
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::Bench;
 
-mod common;
+use crate::common;
 use common::*;
 
 /// A grill that asks, a planner that reads its answers, and a gate that

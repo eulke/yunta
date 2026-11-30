@@ -10,7 +10,7 @@ use yunta_replay::RunState;
 use yunta_testkit::Bench;
 use yunta_testkit_core::FixedClock;
 
-mod common;
+use crate::common;
 use common::menu::rebuilt_menu;
 use common::*;
 

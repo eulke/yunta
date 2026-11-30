@@ -6,7 +6,7 @@ use yunta_render::offers::option_words;
 use yunta_testkit::{Bench, ScriptedInteraction};
 use yunta_testkit_core::FixedClock;
 
-mod common;
+use crate::common;
 use common::*;
 use yunta_core::events::{
     EngineFact, Failure, GateEvent, NodeEvent, NodeOutcome, NodeState, PauseReason, Refusal,

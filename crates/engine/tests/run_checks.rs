@@ -8,7 +8,7 @@ use yunta_core::{ConfigKey, NodeId};
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{baselines, ApproveEverything, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::*;
 
 #[path = "run_checks/typed.rs"]

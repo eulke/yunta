@@ -4,7 +4,7 @@ use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::Bench;
 use yunta_testkit_core::FixedClock;
 
-mod common;
+use crate::common;
 use common::*;
 use yunta_core::events::{
     ArtifactEvent, Failure, FindingEvent, NodeEvent, NodeOutcome, NodeState, PauseReason,
