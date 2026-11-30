@@ -12,7 +12,7 @@ use yunta_core::{ScopeExpansionMode, ScopeGlob};
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::Bench;
 
-mod common;
+use crate::common;
 use common::*;
 
 fn bounds(mode: ScopeExpansionMode, max_per_run: Option<u32>, protected: &Protected) -> Bounds<'_> {

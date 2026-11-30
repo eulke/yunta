@@ -2,7 +2,7 @@
 //! and where it leads, a finding its cause, a rule its fault. Every string in
 //! it with a space is something the run was handed.
 
-mod common;
+use crate::common;
 use common::*;
 
 use serde_json::{json, Value};

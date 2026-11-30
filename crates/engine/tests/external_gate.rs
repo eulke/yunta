@@ -9,11 +9,12 @@
 
 #[path = "external_gate/closed.rs"]
 mod closed;
-mod common;
 #[path = "external_gate/console.rs"]
 mod console;
 #[path = "external_gate/page.rs"]
 mod page;
+
+use crate::common;
 
 use std::sync::Arc;
 

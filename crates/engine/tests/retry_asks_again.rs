@@ -11,7 +11,7 @@ use yunta_core::reserved::ReservedOption;
 use yunta_engine::{awaits_decision, current_escalation, ResolveGateError, RunReport, RunTerminal};
 use yunta_testkit::Bench;
 
-mod common;
+use crate::common;
 use common::*;
 
 const WORKFLOW: &str = "name: retried\ninputs:\n  tasks: { type: document, kind: tasks }\nnodes:\n  - id: implement\n    kind: loop\n    runner: executor\n    until: all_tasks_complete\n    prompt: \"Do your task.\"\n";

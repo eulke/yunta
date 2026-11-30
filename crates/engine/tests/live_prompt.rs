@@ -10,7 +10,7 @@ use yunta_engine::{RunReport, RunTerminal};
 use yunta_replay::registry::Engine;
 use yunta_testkit::Bench;
 
-mod common;
+use crate::common;
 use common::*;
 
 /// A person who, while the gate asks, notes what the run's registry says

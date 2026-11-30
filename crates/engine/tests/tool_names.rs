@@ -3,7 +3,7 @@
 //! it hands over, what it is told about its node and its task, and the
 //! names any other text may use — calls a tool what the session can call.
 
-mod common;
+use crate::common;
 
 use common::*;
 use yunta_core::events::{EventPayload, NodeEvent};

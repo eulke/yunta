@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Yunta: a deterministic workflow engine for code agents."
+# Every file under `tests/` is a module of one test binary, `tests/suite.rs`:
+# the crate and its dependencies link once, not once per file.
+autotests = false
 
 [lints]
 workspace = true
@@ -14,6 +17,10 @@ workspace = true
 [[bin]]
 name = "yunta"
 path = "src/main.rs"
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
 
 [dependencies]
 yunta-core.workspace = true

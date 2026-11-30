@@ -7,7 +7,7 @@
 use yunta_core::events::{ArtifactEvent, EventPayload, SubmissionOutcome};
 use yunta_testkit::{git, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// The project's own suite: a script run over everything.

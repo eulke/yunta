@@ -15,7 +15,7 @@ use yunta_core::TreeId;
 use yunta_engine::{current_escalation, RunReport, RunTerminal};
 use yunta_testkit::{after, git, write, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// The menu the run is parked on, by option id.

@@ -6,7 +6,7 @@ use yunta_core::ScopeGlob;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{write, Bench};
 
-mod common;
+use crate::common;
 use common::parked;
 
 /// What each start of `node` recorded it may change, oldest first.

@@ -10,7 +10,7 @@ use yunta_engine::scope_expansion::SCOPE_EXPANSION_REQUEST_FILE;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{git, ApproveEverything, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// Red, pointing at `b.rs` the way a compiler does, until `b.rs` exists.

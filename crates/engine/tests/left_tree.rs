@@ -6,7 +6,7 @@ use yunta_core::TreeId;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::SequencedInteraction;
 
 /// The tree each finish of `node` names, oldest first.

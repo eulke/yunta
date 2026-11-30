@@ -8,7 +8,7 @@
 //! from, close it with its own criteria, and are the one thing its work
 //! may not change.
 
-mod common;
+use crate::common;
 
 use common::spec::*;
 use common::*;

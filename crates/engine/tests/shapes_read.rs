@@ -14,7 +14,7 @@ use yunta_core::{ArtifactKind, CommitSha, ContentHash, NodeId};
 use yunta_engine::{BirthArtifact, BirthOrigin, RunReport, RunTerminal};
 use yunta_testkit::{git, git_output, Bench};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// The tree a plan is written against: `a.rs` declares `build_it`,
