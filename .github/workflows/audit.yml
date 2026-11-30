@@ -12,6 +12,8 @@ on:
   # The release calls it, so no version publishes with a known advisory.
   workflow_call:
 
+# Every checkout leaves no token in `.git/config`: no job pushes with git,
+# and a token there travels with any step that reads or uploads the tree.
 permissions:
   contents: read
 
@@ -25,6 +27,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check advisories

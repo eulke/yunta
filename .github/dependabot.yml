@@ -1,12 +1,17 @@
 version: 2
 # Each ecosystem's updates arrive as one pull request a week, so a week of
 # dependency changes is reviewed and tested once. The actions are pinned to
-# commit SHAs with their tag beside them, and Dependabot moves both.
+# commit SHAs with their tag beside them, and Dependabot moves both. A
+# version is proposed once it has been public for a week, so a release
+# pulled for being compromised in its first days never reaches a pull
+# request; a security update is not held back.
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       cargo:
         patterns: ["*"]
@@ -14,6 +19,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       github-actions:
         patterns: ["*"]

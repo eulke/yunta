@@ -16,6 +16,8 @@ on:
         type: string
         default: ""
 
+# Every checkout leaves no token in `.git/config`: no job pushes with git,
+# and a token there travels with any step that reads or uploads the tree.
 permissions:
   contents: read
 
@@ -45,6 +47,7 @@ jobs:
       # base, so a change cannot raise a count and the baseline together.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
       # Installs the toolchain `rust-toolchain.toml` pins, with its
       # components, and restores the build cache. Only `main` saves one: a
@@ -96,6 +99,15 @@ jobs:
       - name: the workflows hold together
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
 
+      # The workflows and Dependabot's settings against zizmor's security
+      # audits: a template that injects code, a token left in a checkout, a
+      # permission no step needs. Offline, so the result is the tree's
+      # alone: an advisory about an action arrives by date, not by a change.
+      # A finding that does not apply is ignored on its line, with the
+      # reason beside it.
+      - name: the workflows pass zizmor's audits
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --offline .github
+
   # The suite on both platforms the product ships on: a test that passes
   # only on Linux is a test about Linux. nextest runs the test binaries side
   # by side, under the `ci` profile of `.config/nextest.toml`, which kills a
@@ -136,6 +148,8 @@ jobs:
     timeout-minutes: ${{ matrix.minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Each kind of leg keeps a cache of its own: the suite builds every
       # test binary, a walk only the terminal application's, so one key
       # shared by both holds whichever leg saved first. The legs of one
@@ -194,6 +208,8 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           build-warnings: ""
@@ -242,9 +258,12 @@ jobs:
     # Linux and 11.8 to 20.7 on macOS.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 31 || 19 }}
     env:
+      TARGET: ${{ matrix.target }}
       YUNTA: target/${{ matrix.target }}/release/yunta
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Each target keeps a cache of its own: both macOS targets build on
       # the same host, whose toolchain alone would give them one key.
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
@@ -266,7 +285,7 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --locked --target ${{ matrix.target }} -p yunta
+        run: cargo build --release --locked --target "$TARGET" -p yunta
 
       - name: verify static linking
         if: runner.os == 'Linux'
@@ -326,7 +345,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          stage="yunta-${VERSION}-${{ matrix.target }}"
+          stage="yunta-${VERSION}-${TARGET}"
           mkdir "$stage"
           cp "$YUNTA" LICENSE README.md "$stage/"
           tar czf "${stage}.tar.gz" "$stage"
