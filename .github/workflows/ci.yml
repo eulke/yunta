@@ -2,13 +2,16 @@ name: CI
 
 on:
   pull_request:
-  # The release calls this workflow on every push to `main`: `main` gets a
-  # result of its own, and a release publishes the archives these jobs built
-  # and checked in the same run.
+  # The release workflow calls this one on `main` for two reasons, and no
+  # other: to publish, with `release`, which builds every target and leaves
+  # the lint and the tests to the pull request that was held to them, on the
+  # same tree; and, without it, to run everything once after a change of
+  # the dependencies, so `main` saves the build caches every pull request
+  # restores.
   workflow_call:
     inputs:
       release:
-        description: Build every release target and upload each one's archive.
+        description: Build every release target and upload each one's archive; run no lint and no test.
         type: boolean
         default: false
       version:
@@ -37,7 +40,13 @@ defaults:
     shell: bash
 
 jobs:
+  # A run that publishes skips this job and both test jobs: the branch rule
+  # merges a pull request only when it is up to date with `main` and its
+  # checks pass, so the commit a release builds is a tree they already held.
+  # Asked again here, a macOS leg that GitHub gives no runner would hold a
+  # release whose every binary is built and checked.
   lint:
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-26.04
     # About one and a half times its cold time, measured at 6.3 to 8.2
     # minutes, so a lint that slows down fails by itself.
@@ -113,6 +122,7 @@ jobs:
   # by side, under the `ci` profile of `.config/nextest.toml`, which kills a
   # test that hangs.
   test:
+    if: ${{ !inputs.release }}
     name: test (${{ matrix.os }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
@@ -121,22 +131,24 @@ jobs:
         # test and its slice `m/n` of that kind, and the leg's limit in
         # minutes, about one and a half times its measured cold time, so a
         # leg that slows down fails by itself. Each system lists its own
-        # legs. A walk of the terminal application spreads over every core:
-        # Linux gives each walk a runner, and macOS runs its walks one after
-        # another on one runner, since the account runs at most five macOS
-        # jobs at once and this list starts three. Every leg builds what it
-        # runs, so a slice pays off once its run outgrows the build. Adding
-        # a slice is one edit, here: its system's entries of that kind,
-        # `suite 1/3, suite 2/3, suite 3/3`.
+        # legs. A walk of the terminal application spreads over every core,
+        # so each system runs its walks one after another on a leg of their
+        # own. A kind is cut in slices only where that buys time for the
+        # whole run: the macOS suite is the longest leg, so it is cut in
+        # two, and the account runs at most five macOS jobs at once, of
+        # which this list starts three. Every leg builds what it runs, so a
+        # slice pays off once its run outgrows the build. Adding a slice is
+        # one edit, here: its system's entries of that kind, `suite 1/3,
+        # suite 2/3, suite 3/3`.
         include:
-          # Measured cold on Linux: a suite leg builds in 4.6 minutes and
-          # the slower half runs in 5.6, 11 with its setup; the slowest walk
-          # leg took 10.2 minutes, build included.
-          - { os: ubuntu-26.04, part: suite 1/2, minutes: 16 }
-          - { os: ubuntu-26.04, part: suite 2/2, minutes: 16 }
-          - { os: ubuntu-26.04, part: walks 1/3, minutes: 15 }
-          - { os: ubuntu-26.04, part: walks 2/3, minutes: 15 }
-          - { os: ubuntu-26.04, part: walks 3/3, minutes: 15 }
+          # Linux is not cut: whole, each kind ends before the macOS legs
+          # the run waits for, so slices of it only start more runners and
+          # build the same binaries again. Measured on Linux: the whole
+          # suite took 9.6 to 16.5 minutes on a leg of its own, build
+          # included; the walks ran one at a time in 400, 372 and 87
+          # seconds, 14.3 minutes, 18 with a cold build and its setup.
+          - { os: ubuntu-26.04, part: suite 1/1, minutes: 25 }
+          - { os: ubuntu-26.04, part: walks 1/1, minutes: 27 }
           # Measured cold on macOS: a suite leg builds in 7.75 minutes and
           # the slower half runs in 12.0, 20.5 with its setup; the walk leg
           # builds in 5 minutes and runs walks of 4.5, 2.0 and 4.9, and took
@@ -200,6 +212,7 @@ jobs:
   # its unit tests and the one binary `suite`, keeps the profile compiling
   # and passing.
   test-release:
+    if: ${{ !inputs.release }}
     runs-on: ubuntu-26.04
     # Measured cold at 3.5 to 5.5 minutes.
     timeout-minutes: 8
@@ -233,12 +246,13 @@ jobs:
   # The one recipe that builds a release binary. A pull request builds the
   # static Linux x86_64 binary; a release builds every target and uploads
   # each archive, which the release publishes as they are, so the binaries
-  # it ships are the ones this job checked. Each target builds natively on a
-  # runner of its own architecture. musl makes the Linux binary a real
-  # static binary, with no glibc dependency at runtime. Windows is not a
-  # target: the engine's process layer (process groups, signals, lock
-  # liveness) is POSIX, and a binary that cannot stop a run's whole process
-  # tree or tell a live lock from a dead one is not published.
+  # it ships are the ones this job checked. Each Linux target builds on a
+  # runner of its own architecture, and both macOS targets on the arm64
+  # macOS runner. musl makes the Linux binary a real static binary, with no
+  # glibc dependency at runtime. Windows is not a target: the engine's
+  # process layer (process groups, signals, lock liveness) is POSIX, and a
+  # binary that cannot stop a run's whole process tree or tell a live lock
+  # from a dead one is not published.
   package:
     strategy:
       fail-fast: false
@@ -364,7 +378,8 @@ jobs:
   # The one check a branch rule requires. It names no matrix leg, so adding
   # a part, a platform or a target never leaves the rule waiting on a check
   # that no longer runs; and it fails unless every job above passed, a
-  # skipped or cancelled one included.
+  # skipped or cancelled one included. A run that publishes skips the lint
+  # and the tests, and those alone pass skipped, in that run alone.
   ok:
     if: always()
     needs: [lint, test, test-release, package]
@@ -376,6 +391,11 @@ jobs:
       - name: every job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
+          PUBLISHES: ${{ inputs.release || false }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
+          jq -e --argjson publishes "$PUBLISHES" '
+            all(to_entries[];
+              .value.result == "success"
+              or ($publishes and .value.result == "skipped" and (.key | IN("lint", "test", "test-release"))))
+          ' <<< "$NEEDS" > /dev/null
