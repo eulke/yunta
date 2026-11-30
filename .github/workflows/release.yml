@@ -38,14 +38,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The state, read once: the version, and whether this run publishes it.
-  # Every other job reads these two outputs and derives neither again.
+  # The state, read once: the version, whether this run publishes it, and
+  # the container image it publishes to. Every other job reads these
+  # outputs and derives none of them again.
   plan:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       version: ${{ steps.plan.outputs.version }}
       publish: ${{ steps.plan.outputs.publish }}
+      image: ${{ steps.plan.outputs.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -88,9 +90,13 @@ jobs:
               exit 1
               ;;
           esac
+          # The image is named for the repository that runs the release, so
+          # the same workflows rehearse a release from another repository.
+          # A registry takes a name in lower case alone.
           {
             echo "version=$version"
             echo "publish=$publish"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
           } >> "$GITHUB_OUTPUT"
           echo "$said" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -219,15 +225,16 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/eulke/yunta:latest
-            ghcr.io/eulke/yunta:${{ steps.tags.outputs.version }}
-            ghcr.io/eulke/yunta:${{ steps.tags.outputs.minor }}
+            ${{ needs.plan.outputs.image }}:latest
+            ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.version }}
+            ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.minor }}
 
   # The published release installs the way a user installs a pinned
-  # version: `install.sh` with `YUNTA_VERSION`, on Linux and on macOS. The
-  # script builds from source when the download fails, which also ends with
-  # a working binary, so the job fails unless the script downloaded and
-  # verified the release's own archive.
+  # version: `install.sh` with `YUNTA_VERSION`, on Linux and on macOS, from
+  # the repository that runs the release. The script builds from source
+  # when the download fails, which also ends with a working binary, so the
+  # job fails unless the script downloaded and verified the release's own
+  # archive.
   install:
     needs: [plan, release]
     strategy:
@@ -244,7 +251,7 @@ jobs:
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          export YUNTA_VERSION="v$VERSION" YUNTA_INSTALL_DIR="$RUNNER_TEMP/bin"
+          export YUNTA_VERSION="v$VERSION" YUNTA_INSTALL_DIR="$RUNNER_TEMP/bin" YUNTA_REPOSITORY="$GITHUB_REPOSITORY"
           ./install.sh | tee "$RUNNER_TEMP/install.log"
           if ! grep -q '^downloaded and verified: ' "$RUNNER_TEMP/install.log"; then
             echo "::error::install.sh built v$VERSION from source: the release's download failed"
