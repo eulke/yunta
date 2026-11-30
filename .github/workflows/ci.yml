@@ -166,15 +166,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The walks keep a cache of their own: the other legs build every
-      # crate's dependencies, a walk only the terminal application's, so one
-      # key shared by both holds whichever leg saved first.
+      # One cache serves every test leg of a system: each resolves the
+      # whole workspace, so each builds its dependencies with the same
+      # features. The walks' leg builds fewer of them, so it restores the
+      # cache and never saves it: saved first by that leg, the cache would
+      # hold a part of what the others build, under the key they look for.
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          cache-key: ${{ matrix.part == 'application walks' && 'walks' || 'suite' }}
+          cache-key: suite
           build-warnings: ""
           rustflags: ""
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' && matrix.part != 'application walks' }}
       # nextest's own prebuilt binary, checked against the digest the action
       # records for that version.
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
