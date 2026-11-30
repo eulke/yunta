@@ -116,3 +116,5 @@ fn schema(mode: Mode) -> Result<(), String> {
             .join("\n")
     ))
 }
+
+fn seeded_failure( ) {}
