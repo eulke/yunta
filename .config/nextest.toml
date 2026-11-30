@@ -1,0 +1,30 @@
+# How CI runs the suite: `cargo nextest run --profile ci`. The default
+# profile, for a person at a terminal, is nextest's own.
+
+[profile.ci]
+# Every test runs, so one run reports everything a change broke.
+fail-fast = false
+# A test that fails once fails the run: a flaky test is fixed, not retried
+# until it passes.
+retries = 0
+# A failure's output prints when it happens and again at the end of the
+# run, where a long log is read first.
+failure-output = "immediate-final"
+# A test is reported slow after each minute and killed after five. Outside
+# the walks below, the slowest test binary took 57 seconds on the Linux
+# runner and 90 on the macOS one, all of its tests together, when the suite
+# ran one binary at a time; five minutes leaves room for the same tests
+# sharing the runner's cores with others, and still ends a hang.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# The walks of every state the terminal application reaches: one test per
+# binary, each spreading its states over every core, and the three slowest
+# tests of the suite, at 400, 372 and 87 seconds on the Linux runner run one
+# at a time. They start first, so the run does not end waiting on a walk
+# that started last, and they are killed only after twenty minutes, three
+# times the slowest of them, since they share the cores with each other and
+# the rest of the suite.
+[[profile.ci.overrides]]
+filter = "package(yunta-tui) & binary(walk_*)"
+priority = 100
+slow-timeout = { period = "5m", terminate-after = 4 }

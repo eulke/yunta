@@ -36,7 +36,8 @@ particularly relevant to that shape:
   everything `status`/`resume`/`verify` report).
 - Supply-chain issues in a published artifact (the release binaries, the
   container image, the Homebrew formula) — a checksum
-  mismatch, a compromised build step, or a signing gap.
+  mismatch, a build provenance attestation that does not verify, a
+  compromised build step, or a signing gap.
 
 General bugs that don't have a security impact belong in a regular issue.
 

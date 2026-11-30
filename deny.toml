@@ -1,7 +1,10 @@
-# cargo-deny config (`cargo deny check`, wired into CI's `test` gate).
+# cargo-deny config (`cargo deny check`).
 # Checks four things: known security advisories, license compatibility
 # with Apache-2.0 distribution, banned/duplicate crates, and that every
-# dependency actually comes from crates.io.
+# dependency actually comes from crates.io. CI's lint job checks the last
+# three on every pull request, since a change brings them in. An advisory
+# arrives by date rather than by a change, so the audit workflow checks it
+# every day and before every release.
 
 [graph]
 all-features = false

@@ -2,9 +2,22 @@ name: CI
 
 on:
   pull_request:
-  # The release gate runs these same checks by calling this workflow,
-  # so the two can never drift into testing different things.
+  # The release calls this workflow on every push to `main`: `main` gets a
+  # result of its own, and a release publishes the archives these jobs built
+  # and checked in the same run.
   workflow_call:
+    inputs:
+      release:
+        description: Build every release target and upload each one's archive.
+        type: boolean
+        default: false
+      version:
+        description: The version the archives are named for, read only with `release`.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
 
 # A newer commit supersedes an earlier PR check. A reusable release check
 # uses its caller's ref and never cancels the release that called it.
@@ -15,39 +28,47 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Every step runs under `bash -eo pipefail`, so a failing command anywhere
+# in a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  ci:
-    runs-on: ubuntu-latest
-    # Room for every step on a slow runner: the steps take some three
-    # quarters of an hour with the dependencies' cache restored, the walks
-    # of every state the application reaches near twenty minutes of it. A
-    # hang still ends the job.
-    timeout-minutes: 60
+  lint:
+    runs-on: ubuntu-26.04
+    # The steps took some seven minutes with the dependencies' cache
+    # restored; the limit leaves room for a cold build on a slow runner and
+    # still ends a hang.
+    timeout-minutes: 30
     steps:
       # The whole history: the smell check reads the baseline of the merge
       # base, so a change cannot raise a count and the baseline together.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # Installs the toolchain `rust-toolchain.toml` pins, with its
-      # components, and caches the build.
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      # components, and restores the build cache. Only `main` saves one: a
+      # pull request may restore its own caches and the default branch's, so
+      # one saved by `main` serves every pull request.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           build-warnings: ""
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: fmt
         run: cargo fmt --all -- --check
 
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # What a change brings in: banned or duplicate crates, licenses and
+      # sources. A security advisory arrives by date rather than by a change,
+      # so the audit workflow checks it, daily and before each release.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          command: check
-
-      - name: build (workspace)
-        run: cargo build --workspace --locked
+          command: check bans licenses sources
 
       - name: the committed schemas are what the types emit
         run: cargo xtask schema --check
@@ -63,22 +84,6 @@ jobs:
       - name: rustdoc has no warnings
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
 
-      - name: test (workspace)
-        run: cargo test --workspace --locked --no-fail-fast
-
-      - name: the repository's own workflows and every pack pass check and their cases
-        run: |
-          yunta="cargo run --locked -q -p yunta --"
-          for wf in .yunta/workflows/*.yaml packs/*/.yunta/workflows/*.yaml; do
-            $yunta check "$wf"
-          done
-          $yunta test
-          for pack in packs/*/; do
-            echo "::group::test --dir $pack"
-            $yunta test --dir "$pack"
-            echo "::endgroup::"
-          done
-
       - name: check each crate in isolation
         run: |
           for crate in yunta-surco yunta-core yunta-render yunta-storage yunta-replay yunta-mcp-protocol yunta-adapters yunta-engine yunta-api yunta-mcp yunta-ui yunta-tui yunta yunta-testkit-core yunta-testkit yunta-testkit-ui xtask; do
@@ -87,67 +92,142 @@ jobs:
             echo "::endgroup::"
           done
 
-  # The release profile is not the debug one: an overflow check that
-  # only fires in debug, or a panic strategy that only exists there,
-  # is a difference the product ships. One crate is enough to keep
-  # the profile compiling and passing. It is the slowest step of the
-  # suite, so it runs beside `ci` rather than after it.
-  test-release:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+      # The workflows themselves, with shellcheck over every `run:` script:
+      # the image carries a pinned actionlint and shellcheck beside it.
+      - name: the workflows hold together
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
+
+  # The suite on both platforms the product ships on: a test that passes
+  # only on Linux is a test about Linux. nextest runs the test binaries side
+  # by side, under the `ci` profile of `.config/nextest.toml`, which kills a
+  # test that hangs.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+        # The suite's hashed partitions, each run by its own job on each
+        # system. Every job builds the whole suite and runs its part, so a
+        # shard pays off once the run outgrows the build. Adding one is one
+        # edit: `[1/2, 2/2]`.
+        shard: [1/1]
+    runs-on: ${{ matrix.os }}
+    # The old macOS job built and ran the suite in 46 minutes one binary at a
+    # time; side by side it takes less, and nextest ends a hung test itself.
+    # The limit ends any other hang with room for a cold build.
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           build-warnings: ""
           rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      # nextest's own prebuilt binary, checked against the digest the action
+      # records for that version.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest@0.9.152
+      - name: test (workspace, part ${{ matrix.shard }})
+        run: cargo nextest run --workspace --locked --profile ci --partition hash:${{ matrix.shard }}
+
+  # The release profile is not the debug one: an overflow check that only
+  # fires in debug, or code the optimizer reorders, is a difference the
+  # product ships. A test always unwinds, since Cargo ignores `panic` when it
+  # builds one, so the binary's abort on a panic is not what this job checks.
+  # Whole-program optimization and a single codegen unit only widen what the
+  # optimizer sees at once; optimized code without overflow checks is what
+  # this job tests either way. With them on, it linked 48 test binaries for
+  # 16 minutes to run 6 seconds of tests, so they are off here. One crate
+  # keeps the profile compiling and passing.
+  test-release:
+    runs-on: ubuntu-26.04
+    # Twice what the job took with whole-program optimization on.
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: test (release profile)
         run: cargo test --release --locked -p yunta-core
 
-  # The suite runs on the other platform the product ships on: a test
-  # that passes only on Linux is a test about Linux.
-  test-macos:
-    runs-on: macos-latest
-    # Room for the suite on a slow runner: a build with no cache takes some
-    # 14 minutes there, the walks of every state the application reaches
-    # eleven, and the rest of the suite some 28. A hang still ends the job.
-    timeout-minutes: 75
+  # The one recipe that builds a release binary. A pull request builds the
+  # static Linux x86_64 binary; a release builds every target and uploads
+  # each archive, which the release publishes as they are, so the binaries
+  # it ships are the ones this job checked. Each target builds natively on a
+  # runner of its own architecture. musl makes the Linux binary a real
+  # static binary, with no glibc dependency at runtime. Windows is not a
+  # target: the engine's process layer (process groups, signals, lock
+  # liveness) is POSIX, and a binary that cannot stop a run's whole process
+  # tree or tell a live lock from a dead one is not published.
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(inputs.release && '[
+          {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-26.04"},
+          {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-26.04-arm"},
+          {"target": "x86_64-apple-darwin", "os": "macos-26"},
+          {"target": "aarch64-apple-darwin", "os": "macos-26"}
+          ]' || '[
+          {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-26.04"}
+          ]') }}
+    runs-on: ${{ matrix.os }}
+    # A cold release build took up to 23 minutes on macOS; the limit is
+    # about twice that.
+    timeout-minutes: 45
+    env:
+      YUNTA: target/${{ matrix.target }}/release/yunta
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Each target keeps a cache of its own: both macOS targets build on
+      # the same host, whose toolchain alone would give them one key.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
+          target: ${{ matrix.target }}
+          cache-key: ${{ matrix.target }}
           build-warnings: ""
           rustflags: ""
-      - name: test (workspace)
-        run: cargo test --workspace --locked --no-fail-fast
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
 
-  # musl is what makes the Linux release binary a real static binary (no
-  # glibc dependency at runtime) — a link failure here is a
-  # release-blocking regression, not just a style nit, so it gets its own
-  # job rather than riding along inside `ci`.
-  musl-build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          target: x86_64-unknown-linux-musl
-          build-warnings: ""
-          rustflags: ""
       - name: install musl-tools
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: build (static musl)
-        run: cargo build --release --locked --target x86_64-unknown-linux-musl -p yunta
+      # The C code the binary links (SQLite, the TLS library) compiles with
+      # musl-tools' `musl-gcc`. Left to choose, `cc` asks an arm64 host for
+      # `aarch64-linux-musl-gcc`, which musl-tools does not ship.
+      - name: build (release)
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target ${{ matrix.target }} -p yunta
 
       - name: verify static linking
+        if: runner.os == 'Linux'
         run: |
-          file target/x86_64-unknown-linux-musl/release/yunta
-          ! ldd target/x86_64-unknown-linux-musl/release/yunta 2>&1 | grep -q "=>" || {
+          file "$YUNTA"
+          ! ldd "$YUNTA" 2>&1 | grep -q "=>" || {
             echo "::error::yunta linked against shared libraries — not a static musl binary"
             exit 1
           }
+
+      # A clean Alpine container, the base of the published image, proves
+      # the Linux binary carries no hidden glibc dependency. The macOS runner
+      # is itself a fresh, single-use machine.
+      - name: start in a clean container
+        if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD/$YUNTA:/yunta:ro" alpine:3.20 /yunta --version
+      - name: start on the runner
+        if: runner.os == 'macOS'
+        run: '"$YUNTA" --version'
 
       # The ceiling fails only on a dependency that is enormous, not on the
       # system's ordinary growth. The static musl release binary measured
@@ -158,11 +238,60 @@ jobs:
       # ceiling moved. The ceiling sits above that with room for ordinary
       # growth. The size is printed on every run, which keeps the history.
       - name: binary size stays under its ceiling
+        if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           ceiling=47185920
-          bytes=$(stat -c %s target/x86_64-unknown-linux-musl/release/yunta)
+          bytes=$(stat -c %s "$YUNTA")
           echo "yunta (static musl, release): $((bytes / 1024 / 1024)) MiB ($bytes bytes; ceiling $ceiling bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$bytes" -gt "$ceiling" ]; then
             echo "::error::yunta is $bytes bytes, over the $ceiling-byte ceiling — find the dependency that grew the static binary"
             exit 1
           fi
+
+      # The binary this job built, the one a release ships, is the one that
+      # checks the workflows and runs their cases.
+      - name: the repository's own workflows and every pack pass check and their cases
+        run: |
+          yunta="$PWD/$YUNTA"
+          for wf in .yunta/workflows/*.yaml packs/*/.yunta/workflows/*.yaml; do
+            "$yunta" check "$wf"
+          done
+          "$yunta" test
+          for pack in packs/*/; do
+            echo "::group::test --dir $pack"
+            "$yunta" test --dir "$pack"
+            echo "::endgroup::"
+          done
+
+      - name: package
+        if: inputs.release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          stage="yunta-${VERSION}-${{ matrix.target }}"
+          mkdir "$stage"
+          cp "$YUNTA" LICENSE README.md "$stage/"
+          tar czf "${stage}.tar.gz" "$stage"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.release
+        with:
+          name: yunta-${{ matrix.target }}
+          path: yunta-*.tar.gz
+          if-no-files-found: error
+
+  # The one check a branch rule requires. It names no matrix leg, so adding
+  # a shard, a platform or a target never leaves the rule waiting on a check
+  # that no longer runs; and it fails unless every job above passed, a
+  # skipped or cancelled one included.
+  ok:
+    if: always()
+    needs: [lint, test, test-release, package]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
