@@ -1,12 +1,15 @@
 name: Release
 
-# Every push to `main` runs CI here, which gives `main` a result of its own
-# and the build cache every pull request restores. The human gesture that
-# releases is merging a pull request that changes `version` under
-# `[workspace.package]` in `Cargo.toml`: a version on `main` with no GitHub
-# release of its own is published with no further step. The run that
-# publishes is the run that built and checked the binaries: CI uploads them,
-# and the release publishes those very archives. A pushed tag releases
+# The human gesture that releases is merging a pull request that changes
+# `version` under `[workspace.package]` in `Cargo.toml`: a version on `main`
+# with no GitHub release of its own is published with no further step. The
+# run that publishes is the run that built and checked the binaries: CI
+# uploads them, and the release publishes those very archives. It runs no
+# lint and no test: the branch rule merges a pull request only when it is up
+# to date with `main` and its checks pass, so the commit on `main` is a tree
+# they already held. A push that publishes nothing runs CI only when it
+# changed the dependencies, so `main` saves the build caches every pull
+# request restores; any other push ends at `plan`. A pushed tag releases
 # nothing; the release creates its tag `v<version>` at the commit it built.
 # The GitHub release is the single source of truth: every other channel (the
 # Homebrew tap, GHCR) consumes its artifacts and never compiles anything
@@ -38,9 +41,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The state, read once: the version, whether this run publishes it, and
-  # the container image it publishes to. Every other job reads these
-  # outputs and derives none of them again.
+  # The state, read once: the version, whether this run publishes it, the
+  # container image it publishes to, and whether a run that publishes
+  # nothing has build caches to save. Every other job reads these outputs
+  # and derives none of them again.
   plan:
     runs-on: ubuntu-26.04
     # Not measured alone: a sparse checkout and one request take seconds.
@@ -51,6 +55,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       publish: ${{ steps.plan.outputs.publish }}
       image: ${{ steps.plan.outputs.image }}
+      seed: ${{ steps.plan.outputs.seed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,6 +65,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
         run: |
           # Exactly X.Y.Z: the version names the tag, the archives and the
           # image tags, and a pull request's author writes it.
@@ -82,17 +88,39 @@ jobs:
           case "$status" in
             200)
               publish=false
-              said="$tag is released: this run checks $GITHUB_SHA and publishes nothing."
               ;;
             404)
               publish=true
-              said="$tag has no release: this run checks and builds $GITHUB_SHA and publishes it as $tag."
+              said="$tag has no release: this run builds $GITHUB_SHA and publishes it as $tag."
               ;;
             *)
               echo "::error::GitHub answered HTTP $status when asked for the release $tag"
               exit 1
               ;;
           esac
+          # A build cache is keyed by the toolchain and the lockfile, and
+          # only `main` saves one. A push that changed either, or a manifest,
+          # leaves every pull request building what changed until `main`
+          # builds it once: that push, and no other, runs CI here. A run
+          # that publishes saves its own targets' caches and no test's, so a
+          # release that also moves a dependency waits for the next such
+          # push. Where the files this push changed cannot be read, or GitHub
+          # lists its limit of 300, CI runs: once too often costs a run,
+          # once too seldom costs every pull request its build.
+          seed=false
+          if [ "$publish" = false ]; then
+            said="$tag is released: this run publishes nothing."
+            seed="$(curl -sS --fail \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" \
+              | jq '(.files | length) >= 300
+                  or any(.files[]; .filename | test("(^|/)Cargo\\.(lock|toml)$|^rust-toolchain\\.toml$"))' \
+              || echo true)"
+            if [ "$seed" = true ]; then
+              said="$said It changed the dependencies: CI runs on $GITHUB_SHA and saves the build caches."
+            fi
+          fi
           # The image is named for the repository that runs the release, so
           # the same workflows rehearse a release from another repository.
           # A registry takes a name in lower case alone.
@@ -100,18 +128,21 @@ jobs:
             echo "version=$version"
             echo "publish=$publish"
             echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+            echo "seed=$seed"
           } >> "$GITHUB_OUTPUT"
           echo "$said" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # `ci.yml` itself, on the commit `main` holds after the merge, so `main`
-  # runs the checks a pull request runs rather than a re-listed subset that
-  # drifts. With a version to publish it also builds every target and
-  # uploads each archive; if it fails, no release and no tag is made.
+  # `ci.yml` itself, on the commit `main` holds after the merge. With a
+  # version to publish it builds every target, checks each binary and
+  # uploads each archive, and runs nothing else; if it fails, no release and
+  # no tag is made. With caches to save it runs every job a pull request
+  # runs. Otherwise it does not run.
   # zizmor's `self-repository` asks for `$/` in place of `./`. GitHub reads
   # a called workflow's `./` from the caller's own commit, never from a
   # runner's files, and the pinned actionlint refuses `$/` in a call.
   ci:
     needs: plan
+    if: needs.plan.outputs.publish == 'true' || needs.plan.outputs.seed == 'true'
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
     with:
       release: ${{ needs.plan.outputs.publish == 'true' }}
