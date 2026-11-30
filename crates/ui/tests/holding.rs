@@ -16,7 +16,7 @@
 //! `crates/render/src/watched/spent.rs`, `crates/api/src/follow/followed.rs`,
 //! `crates/replay/src/frame/mod.rs`
 
-mod support;
+use crate::support;
 
 #[path = "holding/derived.rs"]
 mod derived;

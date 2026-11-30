@@ -4,7 +4,7 @@
 //! forge answered, the pull request still said, where none reaches it here; and none for a
 //! run that waits on no pull request.
 
-mod bench_project;
+use crate::bench_project;
 
 use std::sync::Arc;
 

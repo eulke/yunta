@@ -5,7 +5,7 @@
 //! workflows and standing under them on the trail: every document Yunta reads, one picked by
 //! typing, shown as `yunta schema <name>` prints it.
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::Arc;

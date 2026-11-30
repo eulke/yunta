@@ -4,7 +4,7 @@
 //! it and asked to be shown where the API wrote it, and a broken run's evidence verified as
 //! `yunta verify` says it.
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::Arc;

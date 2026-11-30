@@ -5,9 +5,8 @@
 //! read whole, with what it asks where a key is to answer it, as what the application follows
 //! hands it first; and a legend's words as a terminal folds them.
 //!
-//! Every test binary that declares `mod support` compiles the whole module and uses a
-//! part of it, so what another binary needs reads as dead here.
-#![allow(dead_code)]
+//! The suite declares it once, in `tests/suite.rs`, and a file reaches it with
+//! `use crate::support;`.
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -3760,6 +3760,7 @@ dependencies = [
  "yunta-mcp-protocol",
  "yunta-render",
  "yunta-surco",
+ "yunta-testkit-core",
 ]
 
 [[package]]
@@ -3855,6 +3856,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "tokio",
+ "toml",
  "yunta-core",
 ]
 

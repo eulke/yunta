@@ -3,7 +3,7 @@
 
 use surco::surface::{Markdown, Surface};
 
-mod support;
+use crate::support;
 
 /// The document says the room needed and the room there is.
 #[test]

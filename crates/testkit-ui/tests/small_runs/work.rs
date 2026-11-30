@@ -7,7 +7,7 @@ use yunta_replay::frame::{NodeStanding, RunPhase};
 use yunta_replay::RunState;
 use yunta_testkit_ui::small_runs::work;
 
-use crate::{built_twice, stand};
+use super::{built_twice, stand};
 
 /// Whether the log up to `events`' end stands with both tasks at work.
 fn both_at_work(events: &[StoredEvent]) -> bool {
