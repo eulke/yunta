@@ -1,7 +1,8 @@
 //! What a scripted session reports for the steps it plays: a Codex turn's
 //! usage and summary, a rejected run tool step that needs no endpoint, a
-//! fixture that cannot state a retry for an auth failure, and a session the
-//! account's limit stops, with the reset its CLI names when it names one.
+//! fixture that cannot state a retry for an auth failure, a session the
+//! account's limit stops, with the reset its CLI names when it names one, and
+//! a hung session, which says nothing more until it is killed.
 
 use super::*;
 
@@ -130,4 +131,47 @@ async fn a_codex_limit_names_no_reset() {
         ),
         "{events:?}"
     );
+}
+
+#[tokio::test]
+async fn a_hung_session_never_produces_a_second_event_on_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
+
+    let mut session = fixture
+        .spawn(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let mut stream = session.events();
+
+    assert!(matches!(
+        stream.next().await,
+        Some(AgentEvent::SessionOpened { .. })
+    ));
+    let second = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+    assert!(
+        second.is_err(),
+        "a hung session must not produce a second event unprompted"
+    );
+}
+
+#[tokio::test]
+async fn killing_a_hung_session_before_draining_ends_the_stream_with_no_terminal_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
+
+    let mut session = fixture
+        .spawn(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    session.kill().await.unwrap();
+
+    let events = tokio::time::timeout(Duration::from_millis(200), drain(session))
+        .await
+        .expect("kill should let the session wind down promptly");
+
+    assert!(matches!(
+        events.as_slice(),
+        [AgentEvent::SessionOpened { .. }]
+    ));
 }

@@ -8,7 +8,8 @@
 //! waits for the measurement there, and holds the task to a command only
 //! when it passed before the run changed anything — a command already red
 //! holds nothing. A check before the work leaves the guard out while it
-//! waits: the measurement is that answer, on the tree the task starts from.
+//! waits, the measurement being that answer on the tree the task starts
+//! from, and once it answered red, as the check after the work does.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +23,13 @@ struct Known {
     pending: BTreeSet<String>,
     /// Commands that answered, and whether they passed.
     measured: BTreeMap<String, bool>,
+}
+
+impl Known {
+    /// Whether `command` answered red: it holds no task.
+    fn red(&self, command: &str) -> bool {
+        self.measured.get(command) == Some(&false)
+    }
 }
 
 /// The commands a run's tasks are held to, as the measurement settles them.
@@ -81,9 +89,12 @@ impl HeldGate {
         held
     }
 
-    /// Whether `criterion` is a held command still being measured.
-    pub fn pending(&self, criterion: &Criterion) -> bool {
-        criterion.is_guard() && self.known.borrow().pending.contains(criterion.cmd.trim())
+    /// Whether a check before the work runs `criterion`: one of the task's
+    /// own, or a guard neither still being measured nor measured red.
+    pub fn runs_before_the_work(&self, criterion: &Criterion) -> bool {
+        let known = self.known.borrow();
+        let cmd = criterion.cmd.trim();
+        !criterion.is_guard() || !(known.pending.contains(cmd) || known.red(cmd))
     }
 
     /// `guards` split by whether they can run now, in their order: a held
@@ -97,7 +108,7 @@ impl HeldGate {
             let cmd = guard.cmd.trim();
             if known.pending.contains(cmd) {
                 pending.push(guard);
-            } else if known.measured.get(cmd) != Some(&false) {
+            } else if !known.red(cmd) {
                 ready.push(guard);
             }
         }
@@ -130,7 +141,7 @@ impl HeldGate {
                 }
                 continue;
             }
-            guards.retain(|guard| now.measured.get(guard.cmd.trim()) != Some(&false));
+            guards.retain(|guard| !now.red(guard.cmd.trim()));
             return guards;
         }
     }

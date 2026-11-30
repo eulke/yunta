@@ -4,7 +4,7 @@
 //! confirmed first, said installing while it is, or left unconfirmed with no copy behind.
 //! `g` turns the listing to the user's packs, and what is done there is done to them.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

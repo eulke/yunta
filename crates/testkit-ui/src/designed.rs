@@ -15,7 +15,10 @@
 //! (`place`); `script` gives each word once the event the last one let go is
 //! on the log, so nothing two sessions do races, and moves the clock past a
 //! node at work beside others only once it gave its checkout back, so the pool
-//! dates each give-back the same way. The run's clock stands still
+//! dates each give-back the same way. Within one session, the mock places a
+//! run tool call or a hook only once the engine has read what the session
+//! said before it, so what the call writes keeps its place on the log beside
+//! what the session said. The run's clock stands still
 //! until the recording moves it, by the seconds the design shows each node
 //! working and each person taking: events between two moves share an instant.
 //! Each pause is a park, answered as another process answers it, then a wake.

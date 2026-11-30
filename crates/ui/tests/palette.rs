@@ -5,7 +5,7 @@
 //! stage, or what taking its step does; Escape closes it with nothing done. Help over a run,
 //! and over the field, lists the keys its legend leaves out.
 
-mod support;
+use crate::support;
 
 use surco::components::ChoiceRow;
 use surco::doc::Block;

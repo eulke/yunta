@@ -1,11 +1,15 @@
 [package]
 name = "yunta-tui"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Yunta's application at a terminal: each screen yunta-ui makes, laid out in cells with Ratatui and drawn in Surco's lines, its keys read with crossterm, and the terminal held and given back."
+# Every file under `tests/` but the walks is a module of one test binary,
+# `tests/suite.rs`: the crate and its dependencies link once, not once per file.
+autotests = false
 
 # What a doc example shows, the crate's own tests assert: a doctest would
 # build a binary of its own to say it again.
@@ -14,6 +18,24 @@ doctest = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
+
+# Each walk is a test binary of its own: cargo runs one after another, as each
+# takes every core, and CI gives each a runner by its binary's name.
+[[test]]
+name = "walk_never_set_up"
+path = "tests/walk_never_set_up.rs"
+
+[[test]]
+name = "walk_outside"
+path = "tests/walk_outside.rs"
+
+[[test]]
+name = "walk_set_up"
+path = "tests/walk_set_up.rs"
 
 [dependencies]
 # The clock the application is handed, which the time it hands in is read from.

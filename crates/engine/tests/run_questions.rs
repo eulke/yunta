@@ -3,7 +3,7 @@
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::Bench;
 
-mod common;
+use crate::common;
 use common::*;
 use yunta_core::events::{GateEvent, NodeEvent, PauseReason};
 

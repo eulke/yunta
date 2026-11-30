@@ -2,7 +2,7 @@
 //! between that node and the one that failed — a gate among them asks
 //! again, about what was made again, before the failed node retries.
 
-mod common;
+use crate::common;
 
 use common::SequencedInteraction;
 use yunta_engine::{RunReport, RunTerminal};

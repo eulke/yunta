@@ -1,14 +1,12 @@
 [package]
 name = "yunta-testkit-core"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Test scaffolding for the Yunta crates that depend on yunta-core alone — clocks, id sources, a capturing writer, and a session request."
-# A dev-only crate: every dependent uses it under [dev-dependencies], so it
-# is never part of a published package and never itself published.
-publish = false
 
 # What a doc example shows, the crate's own tests assert: a doctest would
 # build a binary of its own to say it again.
@@ -25,6 +23,9 @@ jiff.workspace = true
 serde_json.workspace = true
 # The logs a property draws, for every crate that folds one.
 proptest.workspace = true
+# A crate whose tests build as one binary is held to it by reading which test
+# binaries its manifest declares.
+toml = { workspace = true, features = ["parse"] }
 # The session helpers read an adapter's event stream to its end.
 futures.workspace = true
 # A scripted CLI announces its grandchild's pid through a fifo the test

@@ -7,7 +7,7 @@
 mod on_its_way;
 #[path = "state/outside.rs"]
 mod outside;
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::sync::Arc;

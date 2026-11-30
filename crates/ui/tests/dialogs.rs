@@ -3,7 +3,7 @@
 //! leaves it undone; help lists the keys of where the person is and those every stage
 //! answers to, and Escape closes it.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

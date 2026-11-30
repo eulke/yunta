@@ -2,7 +2,6 @@
 //! or its launch is handed, the environment's, and never on the process's own
 //! `PATH`, so what a probe vouches for is what the session runs.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use yunta_core::port::session::SessionEnv;
@@ -11,6 +10,7 @@ use yunta_core::process::mark::SessionMark;
 use yunta_core::process::subprocess::{self, probe_version, Launch, LineParser};
 use yunta_core::process::SearchPath;
 use yunta_core::{AdapterId, RunId};
+use yunta_testkit_core::program;
 
 /// A parser no line reaches: the launches here never start.
 struct ReadsNothing;
@@ -24,9 +24,7 @@ impl LineParser for ReadsNothing {
 /// A directory holding an `sh` that answers `--version` with `stub-sh 1.0`.
 fn stub_sh() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let sh = dir.path().join("sh");
-    std::fs::write(&sh, "#!/bin/sh\necho stub-sh 1.0\n").unwrap();
-    std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program::write(&dir.path().join("sh"), "#!/bin/sh\necho stub-sh 1.0\n");
     let path = dir.path().to_path_buf();
     (dir, path)
 }
@@ -95,9 +93,7 @@ async fn a_cli_named_by_a_relative_path_is_the_one_where_the_session_runs() {
     static ADAPTER: AdapterId = AdapterId::from_static("probe");
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("bin")).unwrap();
-    let cli = dir.path().join("bin/fake");
-    std::fs::write(&cli, "#!/bin/sh\ncat >/dev/null\n").unwrap();
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program::write(&dir.path().join("bin/fake"), "#!/bin/sh\ncat >/dev/null\n");
     assert_ne!(
         std::env::current_dir().unwrap(),
         dir.path(),

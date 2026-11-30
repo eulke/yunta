@@ -7,8 +7,10 @@ line by line.
 
 ## The binary: semver
 
-The `yunta` binary and the `yunta-core`/`yunta-storage`/`yunta-adapters`/
-`yunta-engine` library crates follow [semver](https://semver.org/):
+The `yunta` binary follows [semver](https://semver.org/). The library crates
+of the workspace (`yunta-core`, `yunta-engine` and the rest) are parts of that
+binary. None is published, and their APIs carry no promise between releases.
+A version moves by what the binary does:
 
 - **Patch** (`0.1.x`) — bug fixes, no behavior a workflow author could have
   depended on changes.

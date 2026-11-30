@@ -1,10 +1,35 @@
 version: 2
+# Each ecosystem's updates arrive as one pull request a week, so a week of
+# dependency changes is reviewed and tested once. The actions are pinned to
+# commit SHAs with their tag beside them, and Dependabot moves both. A
+# version is proposed once it has been public for a week, so a release
+# pulled for being compromised in its first days never reaches a pull
+# request; a security update is not held back.
 updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      cargo:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+  # The image's base, pinned by digest in the `Dockerfile`: a new Alpine
+  # release arrives as a pull request like any other dependency, so the
+  # base does not outlive its support unseen.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

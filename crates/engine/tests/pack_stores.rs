@@ -16,7 +16,7 @@ use yunta_engine::{
 };
 use yunta_testkit::{init_repo, write, Bench, Owner};
 
-mod common;
+use crate::common;
 use common::{context_sources, context_workflow};
 
 const LEAF: &str = "name: leaf\nnodes:\n  - { id: work, kind: bash, run: \"true\" }\n";

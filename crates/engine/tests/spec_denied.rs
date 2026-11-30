@@ -3,7 +3,7 @@
 //! to what the run changed, another task. Each is refused the files as
 //! it writes and again as it closes, and none of their changes lands.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 

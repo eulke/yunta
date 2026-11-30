@@ -2,7 +2,7 @@
 //! leaves the engine, and never the log: the observer of the engine's own
 //! process, and the run's socket for any other.
 
-mod common;
+use crate::common;
 use common::*;
 
 use yunta_core::events::{AgentMessageType, EventPayload, SessionEvent, StoredEvent};

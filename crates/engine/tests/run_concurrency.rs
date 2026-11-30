@@ -4,7 +4,7 @@ use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{git, git_output, Bench};
 use yunta_testkit_core::FixedClock;
 
-mod common;
+use crate::common;
 #[path = "run_concurrency/join_any_failure.rs"]
 mod join_any_failure;
 use common::*;

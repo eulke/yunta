@@ -1,129 +1,154 @@
 name: Release
 
-# The only human gesture is pushing a `vX.Y.Z` tag. The GitHub release is
-# the single source of truth — every other channel (crates.io, the
+# Every push to `main` runs CI here, which gives `main` a result of its own
+# and the build cache every pull request restores. The human gesture that
+# releases is merging a pull request that changes `version` under
+# `[workspace.package]` in `Cargo.toml`: a version on `main` with no GitHub
+# release of its own is published with no further step. The run that
+# publishes is the run that built and checked the binaries: CI uploads them,
+# and the release publishes those very archives. A pushed tag releases
+# nothing; the release creates its tag `v<version>` at the commit it built.
+# The GitHub release is the single source of truth: every other channel (the
 # Homebrew tap, GHCR) consumes its artifacts and never compiles anything
 # itself, so a secondary channel failing never un-publishes the release.
 on:
+  # Every push to `main`, with no path filter: a version whose release
+  # failed is taken up again by the next push.
   push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+    branches: [main]
+
+# Every checkout leaves no token in `.git/config`: no job pushes with git,
+# and a token there travels with any step that reads or uploads the tree.
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
-# One release per tag.
+# Every step runs under `bash -eo pipefail`, so a failing command anywhere
+# in a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+# A run is never cancelled, and the next one waits for it, so it reads the
+# release the one before it made.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
-  # Gate: `ci.yml` itself, so the release runs the checks CI runs rather
-  # than a re-listed subset that drifts. If this fails, nothing below it
-  # runs and no release is created.
-  test:
-    uses: ./.github/workflows/ci.yml
-
-  # Four-target matrix, all gated on `test`. musl via `cross` (a real
-  # static Linux binary, no glibc dependency); macOS compiles natively on
-  # its own runner — cross-compiling to it costs more than it saves.
-  # Windows is not a target: the engine's process layer (process groups,
-  # signals, lock liveness) is POSIX, and a binary that cannot stop a
-  # run's whole process tree or tell a live lock from a dead one is not
-  # published.
-  build:
-    needs: test
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            cross: true
-            docker_platform: linux/amd64
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            cross: true
-            docker_platform: linux/arm64
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            cross: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            cross: false
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+  # The state, read once: the version, whether this run publishes it, and
+  # the container image it publishes to. Every other job reads these
+  # outputs and derives none of them again.
+  plan:
+    runs-on: ubuntu-26.04
+    # Not measured alone: a sparse checkout and one request take seconds.
+    # Five minutes is the floor a job of seconds gets, room for a slow
+    # runner.
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      image: ${{ steps.plan.outputs.image }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          target: ${{ matrix.target }}
-          cache-key: ${{ matrix.target }}
-          build-warnings: ""
-          rustflags: ""
-
-      - name: install cross
-        if: matrix.cross
-        run: cargo install cross --locked --git https://github.com/cross-rs/cross
-
-      - name: build (cross)
-        if: matrix.cross
-        run: cross build --release --locked --target ${{ matrix.target }} -p yunta
-
-      - name: build (native)
-        if: ${{ !matrix.cross }}
-        run: cargo build --release --locked --target ${{ matrix.target }} -p yunta
-
-      - name: package
-        shell: bash
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          stage="yunta-${version}-${{ matrix.target }}"
-          mkdir "$stage"
-          cp "target/${{ matrix.target }}/release/yunta" "$stage/"
-          cp LICENSE README.md "$stage/"
-          tar czf "${stage}.tar.gz" "$stage"
+          # Exactly X.Y.Z: the version names the tag, the archives and the
+          # image tags, and a pull request's author writes it.
+          version="$(python3 -c '
+          import re, tomllib
+          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"version {version!r} under [workspace.package] is not X.Y.Z")
+          print(version)
+          ')"
+          tag="v$version"
+          # A draft is no release: GitHub answers 404 for it, and the
+          # release step publishes the draft a failed run left. Any answer
+          # but 200 or 404 fails the job: read as "not released", it would
+          # rebuild a published release and overwrite its assets.
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+          case "$status" in
+            200)
+              publish=false
+              said="$tag is released: this run checks $GITHUB_SHA and publishes nothing."
+              ;;
+            404)
+              publish=true
+              said="$tag has no release: this run checks and builds $GITHUB_SHA and publishes it as $tag."
+              ;;
+            *)
+              echo "::error::GitHub answered HTTP $status when asked for the release $tag"
+              exit 1
+              ;;
+          esac
+          # The image is named for the repository that runs the release, so
+          # the same workflows rehearse a release from another repository.
+          # A registry takes a name in lower case alone.
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+          } >> "$GITHUB_OUTPUT"
+          echo "$said" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # Verified install in a clean environment, per platform, is
-      # non-negotiable for a release to ship. Linux gets an actual clean
-      # container (proving the musl binary has no hidden glibc
-      # dependency); macOS uses the runner itself, which is already a
-      # fresh, single-use VM.
-      - uses: docker/setup-qemu-action@v4
-        if: matrix.docker_platform
-      - name: verify install (clean container)
-        if: matrix.docker_platform
-        run: |
-          docker run --rm --platform ${{ matrix.docker_platform }} \
-            -v "$PWD/target/${{ matrix.target }}/release/yunta:/yunta:ro" \
-            alpine:3.20 /yunta --version
-      - name: verify install (fresh runner)
-        if: ${{ !matrix.docker_platform }}
-        shell: bash
-        run: '"target/${{ matrix.target }}/release/yunta" --version'
+  # `ci.yml` itself, on the commit `main` holds after the merge, so `main`
+  # runs the checks a pull request runs rather than a re-listed subset that
+  # drifts. With a version to publish it also builds every target and
+  # uploads each archive; if it fails, no release and no tag is made.
+  # zizmor's `self-repository` asks for `$/` in place of `./`. GitHub reads
+  # a called workflow's `./` from the caller's own commit, never from a
+  # runner's files, and the pinned actionlint refuses `$/` in a call.
+  ci:
+    needs: plan
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
+    with:
+      release: ${{ needs.plan.outputs.publish == 'true' }}
+      version: ${{ needs.plan.outputs.version }}
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: yunta-${{ matrix.target }}
-          path: yunta-*.tar.gz
-          if-no-files-found: error
+  # The dependencies against the advisories known today: a pull request is
+  # not held to them, a release is.
+  # `./` for the reason `ci` gives.
+  audit:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/audit.yml # zizmor: ignore[self-repository]
 
-  # Origin of truth: gathers the 4 packages, checksums them, writes notes
-  # from the conventional commits since the previous tag, publishes the
-  # GitHub release. Everything downstream only ever reads this release.
+  # Origin of truth: gathers the archives CI built and checked in this run,
+  # checksums them, attests where each was built, and publishes the GitHub
+  # release `v<version>` with the notes GitHub writes from the pull requests
+  # merged since the release before it. The action uploads to a draft and
+  # publishes it last, which creates the tag at the commit this run built: a
+  # run that fails before then leaves no tag, at most a draft that the next
+  # run fills and publishes. Everything downstream only ever reads this
+  # release.
   release:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    needs: [plan, ci, audit]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-26.04
+    # The release job of 0.0.4 and 0.0.5 took 12 and 17 seconds, before it
+    # attested its archives. Five minutes is the floor a job of seconds
+    # gets, room for the attestation and a slow upload.
+    timeout-minutes: 5
     permissions:
-      contents: write
+      contents: write # creates the release, its tag and its assets
+      id-token: write # the OIDC token that signs the build provenance attestation
+      attestations: write # stores the attestation beside the repository
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v8
-        with:
+          pattern: yunta-*
           path: dist
           merge-multiple: true
 
@@ -131,89 +156,52 @@ jobs:
         working-directory: dist
         run: sha256sum yunta-* > checksums.txt
 
-      - name: changelog since the previous tag
-        uses: orhun/git-cliff-action@v4
+      # `gh attestation verify <archive> --repo <this repository>` shows an
+      # archive was built by this workflow, at the commit the release tags.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: CHANGELOG.md
+          subject-path: dist/yunta-*.tar.gz
 
-      - uses: softprops/action-gh-release@v3
+      # zizmor's `superfluous-actions` names `gh release create` in its
+      # place. The action fills a draft a failed run left rather than adding
+      # another, uploads every asset before it publishes, and deletes the
+      # draft it made when a rule refuses the tag; `gh` alone does none of
+      # that.
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4 # zizmor: ignore[superfluous-actions]
         with:
-          body_path: CHANGELOG.md
+          tag_name: v${{ needs.plan.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/yunta-*
             dist/checksums.txt
-
-  # Secondary channels — parallel, each independent of the others. A
-  # failure here is a channel-specific problem to retry, never a reason
-  # to touch the release above.
-  publish-crates:
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions-rust-lang/setup-rust-toolchain@v2
-        with:
-          build-warnings: ""
-          rustflags: ""
-      # crates.io rejects a crate whose path dependencies aren't yet
-      # indexed — dependency order and waiting for each to actually
-      # appear aren't optional.
-      - name: publish yunta-surco
-        run: cargo publish -p yunta-surco --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: wait for yunta-surco to index
-        run: ./scripts/wait-for-crate-index.sh yunta-surco "$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name=="yunta-surco") | .version')"
-      - name: publish yunta-core
-        run: cargo publish -p yunta-core --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: wait for yunta-core to index
-        run: ./scripts/wait-for-crate-index.sh yunta-core "$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name=="yunta-core") | .version')"
-      - name: publish yunta-replay
-        run: cargo publish -p yunta-replay --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: publish yunta-render
-        run: cargo publish -p yunta-render --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: publish yunta-storage
-        run: cargo publish -p yunta-storage --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: wait for yunta-render to index
-        run: ./scripts/wait-for-crate-index.sh yunta-render "$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name=="yunta-render") | .version')"
-      - name: publish yunta-adapters
-        run: cargo publish -p yunta-adapters --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: wait for yunta-replay, yunta-storage and yunta-adapters to index
-        run: |
-          ./scripts/wait-for-crate-index.sh yunta-replay "$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name=="yunta-replay") | .version')"
-          ./scripts/wait-for-crate-index.sh yunta-storage "$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name=="yunta-storage") | .version')"
-          ./scripts/wait-for-crate-index.sh yunta-adapters "$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name=="yunta-adapters") | .version')"
-      - name: publish yunta-engine
-        run: cargo publish -p yunta-engine --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
-      - name: wait for yunta-engine to index
-        run: ./scripts/wait-for-crate-index.sh yunta-engine "$(cargo metadata --no-deps --format-version 1 2>/dev/null | jq -r '.packages[] | select(.name=="yunta-engine") | .version')"
-      - name: publish yunta (binary)
-        run: cargo publish -p yunta --locked --token ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   # `update-tap` (rendering and pushing the Homebrew formula) isn't wired
   # in yet: it needs `eulke/homebrew-tap` to exist first, a decision —
   # creating a new public repo — that's this workflow's author's to make
   # explicitly, not something to stub in ahead of time.
 
+  # Secondary channels, each independent of the others, read the published
+  # release. A failure here is the channel's own problem, retried by
+  # re-running its job, never a reason to touch the release above: the
+  # next push to `main` finds the release and publishes nothing.
   publish-container:
-    needs: release
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    needs: [plan, release]
+    runs-on: ubuntu-26.04
+    # 0.0.4 and 0.0.5 built and pushed this image in 36 and 38 seconds. Five
+    # minutes is the floor a job of seconds gets, room for a slow registry.
+    timeout-minutes: 5
     permissions:
       contents: read
-      packages: write
+      packages: write # pushes the image to the repository's GHCR package
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          pattern: yunta-x86_64-unknown-linux-musl
-          path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@v8
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: yunta-aarch64-unknown-linux-musl
+          pattern: yunta-*-unknown-linux-musl
           path: dist
           merge-multiple: true
       - name: extract binaries for the image build context
@@ -224,27 +212,94 @@ jobs:
 
       - name: compute image tags
         id: tags
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          minor="${version%.*}"
           {
-            echo "version=$version"
-            echo "minor=$minor"
+            echo "version=$VERSION"
+            echo "minor=${VERSION%.*}"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: build and push (amd64 + arm64, tags latest/X.Y.Z/X.Y)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/eulke/yunta:latest
-            ghcr.io/eulke/yunta:${{ steps.tags.outputs.version }}
-            ghcr.io/eulke/yunta:${{ steps.tags.outputs.minor }}
+            ${{ needs.plan.outputs.image }}:latest
+            ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.version }}
+            ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.minor }}
+
+  # The pushed image as a user pulls it, with no login, by the version's
+  # tag, started on a runner of each architecture it is built for: it must
+  # say the version it is tagged with.
+  start-container:
+    needs: [plan, publish-container]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-26.04, platform: linux/amd64 }
+          - { os: ubuntu-26.04-arm, platform: linux/arm64 }
+    runs-on: ${{ matrix.os }}
+    # Not measured: a pull of an image of some 26 MB compressed, the size of
+    # 0.0.5's, and a start take seconds. Five minutes is the floor a job of
+    # seconds gets, room for a slow registry.
+    timeout-minutes: 5
+    steps:
+      - name: the image starts and says its version
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}:${{ needs.plan.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          said="$(docker run --rm --platform "$PLATFORM" "$IMAGE" --version)"
+          if [ "$said" != "yunta $VERSION" ]; then
+            echo "::error::$IMAGE on $PLATFORM says '$said', not 'yunta $VERSION'"
+            exit 1
+          fi
+          echo "$IMAGE on $PLATFORM: $said" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The published release installs the way a user installs a pinned
+  # version: `install.sh` with `YUNTA_VERSION`, on Linux and on macOS, from
+  # the repository that runs the release. The script builds from source
+  # when the download fails, which also ends with a working binary, so the
+  # job fails unless the script downloaded and verified the release's own
+  # archive.
+  install:
+    needs: [plan, release]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    # Not measured on a runner: the script downloaded, verified and
+    # installed 0.0.5 in 3 seconds on a person's machine. Five minutes is
+    # the floor a job of seconds gets, room for a slow download.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install.sh installs the released binary
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          export YUNTA_VERSION="v$VERSION" YUNTA_INSTALL_DIR="$RUNNER_TEMP/bin" YUNTA_REPOSITORY="$GITHUB_REPOSITORY"
+          ./install.sh | tee "$RUNNER_TEMP/install.log"
+          if ! grep -q '^downloaded and verified: ' "$RUNNER_TEMP/install.log"; then
+            echo "::error::install.sh built v$VERSION from source: the release's download failed"
+            exit 1
+          fi
+          said="$("$YUNTA_INSTALL_DIR/yunta" --version)"
+          if [ "$said" != "yunta $VERSION" ]; then
+            echo "::error::the installed binary says '$said', not 'yunta $VERSION'"
+            exit 1
+          fi

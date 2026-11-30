@@ -11,7 +11,7 @@ use yunta_core::refusal::GateRefusal;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{write, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::menu::rebuilt_menu;
 
 /// A node that breaks what the suite checks, then the comparison.

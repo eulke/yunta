@@ -5,7 +5,7 @@
 //! from the catalog, a workflow's past runs as `yunta stats --workflow` prints them and its
 //! graph as written.
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::Arc;

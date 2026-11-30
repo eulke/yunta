@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::Notify;
 use yunta_core::durable::{self, Durability};
 use yunta_core::events::SessionExit;
 use yunta_core::port::{AgentEvent, AgentSession, RunToolsEndpoint, SessionRequest};
@@ -21,15 +21,19 @@ use yunta_core::process::subprocess::Held;
 use yunta_core::{AdapterError, AgentName, ModelName, Pid, SessionId};
 
 use super::error::FixtureError;
-use super::script::{play, Script, Stops};
+use super::line::{line, Reading};
+use super::script::{play, Script};
 use super::stand_in::StandIn;
+use super::stops::Stops;
 use super::{read, KillBehavior, MockAdapter, ID, MOCK_SESSION_PREFIX};
 
 /// The session a claimed script is played by: the stream the engine reads
 /// and the handles that stop it. Dropping it ends its player, and what its
 /// launch set up is taken back.
 pub(super) struct MockSession {
-    receiver: Option<mpsc::UnboundedReceiver<AgentEvent>>,
+    /// The engine's end of the line the player says its events down: taken
+    /// by the first call to `events`.
+    reading: Option<Reading>,
     interrupt: Arc<Notify>,
     kill: Arc<Notify>,
     /// Whether the script refuses `kill` while it still plays: the player
@@ -63,7 +67,7 @@ pub(super) fn start(
     held: Box<dyn Held>,
     interrogated: Arc<AtomicBool>,
 ) -> Box<dyn AgentSession> {
-    let (events, receiver) = mpsc::unbounded_channel();
+    let (said, reading) = line();
     let interrupt = Arc::new(Notify::new());
     let kill = Arc::new(Notify::new());
     let playing = Arc::new(AtomicBool::new(true));
@@ -74,9 +78,9 @@ pub(super) fn start(
         .then(StandIn::start)
         .flatten();
     let left = leaves_behind.then(StandIn::start).flatten();
-    let player = tokio::spawn(play(script, events, stops, Arc::clone(&playing)));
+    let player = tokio::spawn(play(script, said, stops, Arc::clone(&playing)));
     Box::new(MockSession {
-        receiver: Some(receiver),
+        reading: Some(reading),
         interrupt,
         kill,
         refuses_kill,
@@ -111,11 +115,11 @@ impl Drop for MockSession {
 
 #[async_trait]
 impl AgentSession for MockSession {
+    /// The player's events, in the order it said them, each ask for the next
+    /// one counted for the player.
     fn events(&mut self) -> BoxStream<'_, AgentEvent> {
-        match self.receiver.take() {
-            Some(rx) => Box::pin(stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|event| (event, rx))
-            })),
+        match self.reading.take() {
+            Some(reading) => reading.into_stream(),
             // A second call gets an already-exhausted stream rather than a
             // panic — the caller's misuse, not a reason to crash the run.
             None => Box::pin(stream::empty()),

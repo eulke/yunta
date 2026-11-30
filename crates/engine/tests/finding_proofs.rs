@@ -4,8 +4,6 @@
 //! the tree the answering node leaves, and passing settles the finding:
 //! it stands, and no longer keeps the run from passing.
 
-mod common;
-
 use yunta_core::events::{EventPayload, FindingEvent};
 use yunta_testkit::Bench;
 

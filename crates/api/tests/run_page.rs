@@ -3,7 +3,7 @@
 //! happened at it and what it hands over, and a node the run does not declare refused
 //! with the name it is nearest to.
 
-mod bench_project;
+use crate::bench_project;
 
 use std::sync::Mutex;
 

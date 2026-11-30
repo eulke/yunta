@@ -3,7 +3,7 @@
 //! units build takes the emptiest, and a build the pool never recorded or
 //! has not counted is learned rather than guessed.
 
-mod pool_world;
+use crate::pool_world;
 
 use std::sync::Arc;
 

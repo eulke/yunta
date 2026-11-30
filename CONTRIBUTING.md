@@ -12,6 +12,7 @@ page lists local commands and contribution logistics.
 ```bash
 cargo build --workspace
 cargo test --workspace                 # the whole suite runs against the mock adapter
+cargo nextest run --profile ci         # the suite as CI runs it, its test binaries side by side
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo run -p yunta -- test             # the repository's own workflow cases
@@ -33,16 +34,49 @@ git diff -- 'crates/*/goldens'
 ```
 
 The toolchain is pinned in `rust-toolchain.toml`. See
-`.github/workflows/ci.yml` for the current CI checks.
+`.github/workflows/ci.yml` for the current CI checks; its `ok` job passes only
+when every other job does, so it is the one check a branch rule requires.
+CI runs the suite with [cargo-nextest](https://nexte.st) under the `ci`
+profile of `.config/nextest.toml`, which runs every test once, with no retry,
+and kills one that hangs. Security advisories are not checked on a pull
+request, since one arrives by date rather than by a change:
+`.github/workflows/audit.yml` checks them every day and before every release.
 
 ## Releases
 
-A release is a pushed `vX.Y.Z` tag. `.github/workflows/release.yml` runs every
-step of the `ci` job on it, then builds the binary for each platform (Linux
-x86_64 and aarch64 as static musl binaries, macOS x86_64 and aarch64) and
-starts each one in a clean container or on a fresh runner. Only once all of
-that passes does it publish the GitHub release, each binary with
-`checksums.txt`, which `install.sh` verifies before it installs one.
+A release is a merged pull request that changes `version` under
+`[workspace.package]` in `Cargo.toml`, the one version every crate takes. The
+version moves by the rules of `docs/compatibility.md`. The same pull request
+refreshes `Cargo.lock` with `cargo update --workspace`, which moves only the
+workspace's own crates to the new version. CI builds with `--locked`, so a
+pull request that skips the refresh fails. No crate is published to a
+registry, since a release ships the binary.
+
+Every push to `main` runs `.github/workflows/release.yml`, which runs `ci.yml`
+on the merged commit. When it finds no GitHub release `v<version>`, the same
+run does the rest. `ci.yml`'s `package` job, the one recipe that builds a
+release binary, builds each platform's binary natively on a runner of its own
+architecture (Linux x86_64 and aarch64 as static musl binaries, macOS x86_64
+and aarch64), starts each one in a clean container or on the runner, and runs
+the repository's workflows and every pack's cases with it. The run also checks
+the dependencies against the security advisories. Only once all of that passes
+does it publish the GitHub release: those same archives, with `checksums.txt`,
+which `install.sh` verifies before it installs one, and a build provenance
+attestation for each archive. The release creates its tag `v<version>` at the
+merged commit. Then the workflow pushes the container image to GHCR, starts
+the pushed image on an amd64 and an arm64 runner, and installs the release
+with `install.sh` on Linux and on macOS. A pushed tag releases nothing.
+
+A release that fails before it is published is taken up again by re-running
+the failed jobs, or by the next push to `main`, which finds the version still
+unreleased. A failure after it is published, in the container image, its
+start or the install check, is retried by re-running that job, since the next
+push to `main` finds the release and publishes nothing.
+
+The workflows name no repository: the image and the install check take the
+repository that runs them, and `install.sh` reads `YUNTA_REPOSITORY`. A
+scratch repository holding this tree rehearses a release with the same
+workflows, unchanged.
 
 ## Where a rule came from
 

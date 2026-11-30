@@ -2,7 +2,7 @@
 //! spent so far: settled work, and the usage an open attempt reported that
 //! nothing has settled.
 
-mod common;
+use crate::common;
 
 use common::{plan_session, task_yaml, LOOP_CAP_WORKFLOW};
 use yunta_testkit::Bench;

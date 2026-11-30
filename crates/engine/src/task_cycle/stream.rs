@@ -137,6 +137,10 @@ pub(super) struct Totals {
 /// ends it, a budget cuts it off, or the attempt is cancelled. Returns the
 /// outcome the stream stopped on, if it stopped on one, and whether the read
 /// was cancelled.
+///
+/// The next event is asked for only once the last is on the log: the mock
+/// adapter reads that ask as everything said before it being logged, and
+/// places a session's next call only then.
 pub(super) async fn read_stream(
     session: &mut dyn AgentSession,
     cancel: &CancellationToken,

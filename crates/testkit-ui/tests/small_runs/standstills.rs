@@ -5,7 +5,7 @@ use yunta_core::NodeId;
 use yunta_replay::frame::RunPhase;
 use yunta_testkit_ui::small_runs::standstills;
 
-use crate::{at, built_twice, stand};
+use super::{at, built_twice, stand};
 
 #[tokio::test]
 async fn a_pause_whose_escalation_carries_no_menu_is_answered_by_no_option() {
@@ -104,7 +104,7 @@ async fn a_gate_asked_at_the_engines_terminal_stands_open_before_its_answer() {
     let asked = at(&events, "node_started", Some("first"), 0);
     let answered = at(&events, "gate_waiting", Some("ship"), asked);
     assert!(
-        !crate::kinds(&events[..answered])
+        !super::kinds(&events[..answered])
             .iter()
             .any(|(kind, _)| kind == "run_paused"),
         "the run never parked before its answer"

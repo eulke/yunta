@@ -114,14 +114,7 @@ fn an_adapter_that_reports_itself_unhealthy_without_saying_why_is_refused_by_nam
     let home = root.path().join("state");
 
     let silent = repo.join("silent-cli.sh");
-    write(&silent, "#!/bin/sh\nexit 1\n");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&silent).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&silent, perms).unwrap();
-    }
+    yunta_testkit_core::program::write(&silent, "#!/bin/sh\nexit 1\n");
 
     write(
         &repo.join(".yunta/config.yaml"),

@@ -1,10 +1,8 @@
 //! The workflows, fixtures, configs and scenarios more than one engine
 //! test needs, in the one place they are written.
 //!
-//! Every test binary that declares `mod common` compiles the whole
-//! module and uses a part of it, so what another binary needs reads as
-//! dead here.
-#![allow(dead_code)]
+//! The suite declares it once, in `tests/suite.rs`, and a file reaches
+//! it with `use crate::common;`.
 
 use std::collections::BTreeMap;
 use std::path::Path;

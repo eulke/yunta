@@ -2,20 +2,24 @@
 
 Work Yunta has not done yet, and questions it has not answered. An entry is deleted by the change that does it.
 
-### A red measurement can still stop a task's pre-check
-Paths: `crates/engine/src/task_cycle/**`, `crates/engine/src/run/aside.rs`, `crates/engine/src/run/baseline.rs`, `crates/engine/tests/measure_beside_loop.rs`
-A loop starts beside the lineage's measurement, and a task is held to the suite only when the suite passed before
-the run changed anything. On macOS's CI runner, `a_red_measurement_holds_no_guard` once saw the task's pre-check
-run a red suite (`sleep 2; false`) as a guard and stop the node with `BrokenGuard`, where the run should finish;
-run again, it passed. The order between the pre-check and the measurement landing is a race the test does not
-pin. Reproduce it under load, many runs beside busy loops, before deciding what the pre-check waits on.
-
 ### A governed command's group is still seen running as its outcome is handed
-Paths: `crates/engine/src/process.rs`, `crates/engine/src/process/**`, `crates/engine/tests/process.rs`, `crates/engine/tests/memo_across_wakes.rs`, `crates/testkit-core/src/adapter.rs`
+Paths: `crates/engine/src/process.rs`, `crates/engine/src/process/**`, `crates/engine/tests/process.rs`, `crates/engine/tests/memo_across_wakes.rs`, `crates/testkit-core/src/adapter.rs`, `crates/core/src/process/group.rs`
 Beside another build, `crates/engine/tests/process.rs` fails in about one run of two, a different test each time:
-a member of the group is seen after `TimedOut` or `Cancelled`. Alone they pass. Either the outcome is handed
-before the group is gone, or the test counts a member not yet reaped: reproduce it under load before deciding.
+a member of the group is seen after `TimedOut` or `Cancelled`. Alone they pass. Beside busy loops, 12 to 16 of
+its tests at once, it failed once in 280 runs of the file, in
+`repeated_forks_during_cancellation_leave_no_running_group_members`; 240 more runs, set to list the group at a
+failure and again half a second later, saw none. Either the outcome is handed before the group is gone, or the
+test counts a member not yet reaped. A lead, not proven: on macOS `inspect` reads a member whose `proc_pidinfo`
+answers `ESRCH` as terminated, and `force_kill_group` returns on the first look where every member reads so,
+though the comment there says a later look confirms the membership.
 A wait of `yunta-testkit-core` and one of `memo_across_wakes.rs` each timed out once beside the same builds.
+
+### A test that waits 10 s for a run's next session misses it under load
+Paths: `crates/engine/tests/criteria_order.rs`, `crates/testkit/src/wait.rs`, `crates/testkit-ui/src/small_runs/past.rs`
+The resumed pre-check's test in `crates/engine/tests/criteria_order.rs` waits for a third session with
+`wait_until_async`, a full read of the log at each turn of the run's own thread: it failed once in a loaded suite,
+and 25 of 48 at 8 at once beside 2 busy loops, the same with the mock before and after it paced its calls. Beside
+writers that fsync in a loop, the past runs' test missed its wait for a session to open in 24 of 24 runs.
 
 ### A detached engine that dies before it writes its registry leaves a run that reads as going
 Paths: `crates/api/src/detach.rs`, `crates/engine/src/process_registry.rs`, `crates/replay/src/frame/mod.rs`, `crates/ui/src/followed_runs.rs`
@@ -80,7 +84,8 @@ Paths: `crates/cli/tests/session_ends.rs`, `crates/testkit-core/stubs/**`
 The test `cancel_after_its_engine_died_leaves_no_command`, in `crates/cli/tests/session_ends.rs`, failed once in
 four runs of the CLI's fifth batch: the run's Claude Code stub started its children and waited on one that never
 wrote its pid within 30 s. The test alone, its target beside a build or from four workers at once, the target right
-after a relink, and the batch itself did not show it again in 128 runs and ten batches. The order of the fifos, the
+after a relink, and the batch itself did not show it again in 128 runs and ten batches, nor did 300 runs of the
+test 8 at a time beside busy loops, or 20 of `session_ends` and `run_flow` together. The order of the fifos, the
 engine's probe, a sibling's sweep and a slow `python3` are ruled out. The test now names the command it waited on,
 whether the stub started it, and what the run left (`detached.log`, `engine.json`, `yunta status`), so the next miss
 names its cause.

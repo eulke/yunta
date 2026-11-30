@@ -1,14 +1,15 @@
 [package]
 name = "yunta-testkit-ui"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "What every surface's tests of Yunta's application share: the world a test works in, a state driven with its performer, and the walk over every state the application reaches."
-# A dev-only crate: every dependent uses it under [dev-dependencies], so it
-# is never part of a published package and never itself published.
-publish = false
+# Every file under `tests/` is a module of one test binary, `tests/suite.rs`:
+# the crate and its dependencies link once, not once per file.
+autotests = false
 
 # What a doc example shows, the crate's own tests assert: a doctest would
 # build a binary of its own to say it again.
@@ -17,6 +18,10 @@ doctest = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
 
 [dependencies]
 # The workspace a test's application works in, and the work it fetches packs with.

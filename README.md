@@ -27,6 +27,10 @@ SHA-256 checksums; `YUNTA_VERSION=v0.0.5` pins a release:
 curl -fsSL https://raw.githubusercontent.com/eulke/yunta/main/install.sh | sh
 ```
 
+Each archive also carries a build provenance attestation: `gh attestation verify
+<archive> --repo eulke/yunta` shows it was built by this repository's release
+workflow, at the commit the release tags.
+
 Or, from a clone already on disk, `./install.sh`. Where no release matches the
 version and the platform, the script builds a static binary from source instead,
 which needs a recent stable Rust toolchain. On Linux that build links against `musl`

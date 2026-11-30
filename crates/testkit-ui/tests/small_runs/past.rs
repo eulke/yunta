@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use yunta_replay::frame::RunPhase;
 use yunta_testkit_ui::small_runs::past;
 
-use crate::{built_twice, stand};
+use super::{built_twice, stand};
 
 #[tokio::test]
 async fn two_finished_runs_of_fragua_each_spend_and_take_their_own() {
