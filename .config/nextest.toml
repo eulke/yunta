@@ -41,5 +41,5 @@ slow-timeout = { period = "5m", terminate-after = 4 }
 # counts and runs with nothing beside it, under the five minutes every test
 # gets.
 [[profile.ci.overrides]]
-filter = "binary_id(yunta-tui::screens) & test(=a_landed_screen_equals_its_target_at_every_size)"
+filter = "binary_id(yunta-tui::suite) & test(=screens::a_landed_screen_equals_its_target_at_every_size)"
 threads-required = "num-cpus"
