@@ -156,6 +156,7 @@ pub(super) fn fix(name: &str) -> &'static str {
         "tense_markers" => "say what the code does, in the present tense; a date or a plan goes in the commit message",
         "test_files_over_500_lines" => "split the test file by the behaviour its tests prove",
         "test_fns_over_50_lines" => "split the test into one test per promise",
+        "test_binary_per_file" => "set `autotests = false` in the crate's manifest and make each file a module of `tests/suite.rs`, the one `[[test]]` it declares, as every crate with tests does",
         "token_count_formatted_outside_units" => "format the count through the units module",
         "wildcard_in_ledger_apply" => "name each event kind the fold handles; list one that moves nothing in the replay test",
         _ => UNNAMED_FIX,
