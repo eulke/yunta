@@ -102,27 +102,48 @@ jobs:
   # by side, under the `ci` profile of `.config/nextest.toml`, which kills a
   # test that hangs.
   test:
+    name: test (${{ matrix.os }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-26.04, macos-26]
-        # Each part runs on a runner of its own, on each system: a kind of
-        # test and its slice `m/n` of that kind. A walk of the terminal
-        # application spreads over every core, so each of the three has a
-        # runner to itself, and the rest of the suite shares one. Every job
-        # builds what it runs, so a slice pays off once the run outgrows the
-        # build. Adding one is one edit: `suite 1/2, suite 2/2`. A fourth
-        # walk shares a runner with another until this list gives it one.
-        part: [suite 1/1, walks 1/3, walks 2/3, walks 3/3]
+        # Each entry is a leg on a runner of its own: a system, a kind of
+        # test and its slice `m/n` of that kind, and the leg's limit in
+        # minutes, about one and a half times its measured cold time, so a
+        # leg that slows down fails by itself. Each system lists its own
+        # legs. A walk of the terminal application spreads over every core:
+        # Linux gives each walk a runner, and macOS runs its walks one after
+        # another on one runner, since the account runs at most five macOS
+        # jobs at once and this list starts three. Every leg builds what it
+        # runs, so a slice pays off once its run outgrows the build. Adding
+        # a slice is one edit, here: its system's entries of that kind,
+        # `suite 1/3, suite 2/3, suite 3/3`.
+        include:
+          # Measured cold on Linux: a suite leg builds in 4.6 minutes and
+          # the slower half runs in 5.6, 11 with its setup; the slowest walk
+          # leg took 10.2 minutes, build included.
+          - { os: ubuntu-26.04, part: suite 1/2, minutes: 16 }
+          - { os: ubuntu-26.04, part: suite 2/2, minutes: 16 }
+          - { os: ubuntu-26.04, part: walks 1/3, minutes: 15 }
+          - { os: ubuntu-26.04, part: walks 2/3, minutes: 15 }
+          - { os: ubuntu-26.04, part: walks 3/3, minutes: 15 }
+          # Measured cold on macOS: a suite leg builds in 7.75 minutes and
+          # the slower half runs in 12.0, 20.5 with its setup; the walk leg
+          # builds in 5 minutes and runs walks of 4.5, 2.0 and 4.9, 16.4 in
+          # all.
+          - { os: macos-26, part: suite 1/2, minutes: 31 }
+          - { os: macos-26, part: suite 2/2, minutes: 31 }
+          - { os: macos-26, part: walks 1/1, minutes: 25 }
     runs-on: ${{ matrix.os }}
-    # The old macOS job built and ran the suite in 46 minutes one binary at a
-    # time; side by side it takes less, and nextest ends a hung test itself.
-    # The limit ends any other hang with room for a cold build.
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Each kind of leg keeps a cache of its own: the suite builds every
+      # test binary, a walk only the terminal application's, so one key
+      # shared by both holds whichever leg saved first. The legs of one
+      # kind build the same binaries and share one.
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
+          cache-key: ${{ startsWith(matrix.part, 'walks') && 'walks' || 'suite' }}
           build-warnings: ""
           rustflags: ""
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -132,17 +153,28 @@ jobs:
         with:
           tool: nextest@0.9.152
       # A slice is cut after the filter, so the slices of a kind cover it
-      # whole and evenly whatever the rest of the suite holds.
+      # whole and evenly whatever the rest of the suite holds. The leg's
+      # name, kept for the step after, has no `/`, which an artifact's
+      # name refuses.
       - name: test (${{ matrix.part }})
         env:
           PART: ${{ matrix.part }}
         run: |
+          leg="${PART// /-}"
+          echo "LEG=${leg/\//-of-}" >> "$GITHUB_ENV"
           case "$PART" in
             "suite "*) select=(--workspace -E 'not (package(yunta-tui) & binary(/^walk_/))') ;;
             "walks "*) select=(-p yunta-tui -E 'binary(/^walk_/)') ;;
             *) echo "::error::no kind of test is named by the part '$PART'"; exit 1 ;;
           esac
           cargo nextest run "${select[@]}" --locked --profile ci --partition "slice:${PART#* }"
+      # Every test's result and duration, readable by a machine, from a leg
+      # that passed or failed.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: junit-test-${{ matrix.os }}-${{ env.LEG }}
+          path: target/nextest/ci/junit.xml
 
   # The release profile is not the debug one: an overflow check that only
   # fires in debug, or code the optimizer reorders, is a difference the
