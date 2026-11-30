@@ -43,6 +43,9 @@ jobs:
   # outputs and derives none of them again.
   plan:
     runs-on: ubuntu-26.04
+    # Not measured alone: a sparse checkout and one request take seconds.
+    # Five minutes is the floor a job of seconds gets, room for a slow
+    # runner.
     timeout-minutes: 5
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -134,7 +137,10 @@ jobs:
     needs: [plan, ci, audit]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # The release job of 0.0.4 and 0.0.5 took 12 and 17 seconds, before it
+    # attested its archives. Five minutes is the floor a job of seconds
+    # gets, room for the attestation and a slow upload.
+    timeout-minutes: 5
     permissions:
       contents: write # creates the release, its tag and its assets
       id-token: write # the OIDC token that signs the build provenance attestation
@@ -183,7 +189,9 @@ jobs:
   publish-container:
     needs: [plan, release]
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # 0.0.4 and 0.0.5 built and pushed this image in 36 and 38 seconds. Five
+    # minutes is the floor a job of seconds gets, room for a slow registry.
+    timeout-minutes: 5
     permissions:
       contents: read
       packages: write # pushes the image to the repository's GHCR package
@@ -272,7 +280,10 @@ jobs:
       matrix:
         os: [ubuntu-26.04, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # Not measured on a runner: the script downloaded, verified and
+    # installed 0.0.5 in 3 seconds on a person's machine. Five minutes is
+    # the floor a job of seconds gets, room for a slow download.
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
