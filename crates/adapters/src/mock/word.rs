@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use yunta_core::pace::Pace;
 
-use super::script::Stops;
+use super::stops::Stops;
 
 /// How often a held session looks for its word: a word given is heard within
 /// a hundredth of a second, and each look is one `stat` of a file, which a

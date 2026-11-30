@@ -361,7 +361,7 @@ fn count_sleep_outside_mock_latency(root: &Path) -> usize {
         root,
         &[Text("tokio::time::sleep("), Text("thread::sleep(")],
         &[
-            "crates/adapters/src/mock/script.rs",
+            "crates/adapters/src/mock/stops.rs",
             "crates/testkit*/src/wait.rs",
             "crates/core/src/pace.rs",
         ],

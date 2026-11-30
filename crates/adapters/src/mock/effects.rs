@@ -30,6 +30,12 @@ pub(super) struct Asked {
 }
 
 impl Asked {
+    /// Whether any effect is asked of the engine: a write made through a shell
+    /// command reaches no hook.
+    pub(super) fn asks(&self) -> bool {
+        self.effects.iter().any(|effect| effect.via == Via::Tool)
+    }
+
     /// Asks the engine about each tool effect and writes the ones it allows.
     /// A refused write is skipped: the engine's refusal is the answer, not a
     /// failed session. A write made through a shell command reaches no write
