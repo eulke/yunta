@@ -63,15 +63,20 @@ the dependencies against the security advisories. Only once all of that passes
 does it publish the GitHub release: those same archives, with `checksums.txt`,
 which `install.sh` verifies before it installs one, and a build provenance
 attestation for each archive. The release creates its tag `v<version>` at the
-merged commit. Then the workflow pushes the container image to GHCR and
-installs the release with `install.sh` on Linux and on macOS. A pushed tag
-releases nothing.
+merged commit. Then the workflow pushes the container image to GHCR, starts
+the pushed image on an amd64 and an arm64 runner, and installs the release
+with `install.sh` on Linux and on macOS. A pushed tag releases nothing.
 
 A release that fails before it is published is taken up again by re-running
 the failed jobs, or by the next push to `main`, which finds the version still
-unreleased. A failure after it is published, in the container image or the
-install check, is retried by re-running that job, since the next push to
-`main` finds the release and publishes nothing.
+unreleased. A failure after it is published, in the container image, its
+start or the install check, is retried by re-running that job, since the next
+push to `main` finds the release and publishes nothing.
+
+The workflows name no repository: the image and the install check take the
+repository that runs them, and `install.sh` reads `YUNTA_REPOSITORY`. A
+scratch repository holding this tree rehearses a release with the same
+workflows, unchanged.
 
 ## Where a rule came from
 
