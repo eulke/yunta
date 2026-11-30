@@ -140,11 +140,14 @@ jobs:
         #
         # Everything else is one leg on Linux. On macOS, whole, it took 31 to
         # 33 minutes on one runner, past the twenty a pull request is
-        # answered in, so it is parted in two by layer: the terminal
-        # application (`yunta-ui`, `yunta-tui` and `yunta-testkit-ui`) and the
-        # engine and the command line (every other crate, with what every
-        # interface says). On a macOS runner the tests of the first add up to
-        # 18 minutes and those of the second to 28, run several at a time.
+        # answered in, so it is parted in two by layer: the engine and the
+        # command line that drives it (`yunta-engine` and `yunta`), which is
+        # a run from end to end, and everything else, the application and
+        # the libraries under both. The parts are near equal: on a macOS
+        # runner the tests of the first add up to 23 minutes and those of
+        # the second to 22, run several at a time. With the application
+        # alone as a part, the other held 28 of the 46 minutes and took
+        # 20.6 minutes, longer than any leg before it.
         include:
           # Measured on Linux: everything but the walks took 9.6 to 16.5
           # minutes on a leg of its own, build included; the walks ran one
@@ -158,7 +161,7 @@ jobs:
           # runs walks of 4.5, 2.0 and 4.9, and took 16.8, 19.8 and 20.7
           # minutes in three runs.
           - { os: macos-26, part: engine and cli, minutes: 31 }
-          - { os: macos-26, part: application, minutes: 31 }
+          - { os: macos-26, part: application and libraries, minutes: 31 }
           - { os: macos-26, part: application walks, minutes: 31 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.minutes }}
@@ -186,11 +189,16 @@ jobs:
       # with a filter, so a test is built with the features it has when
       # every crate is built together, on both systems, and none hides
       # behind a feature only a crate of another leg turns on. The filters
-      # part the tests by their own form: the walks, the application's
-      # tests that are no walk, and every test of neither. No test runs
-      # twice and none is left out, whatever crate or test is added. The
-      # application's crates are named once, here. The walks' leg builds
-      # the walks' own binaries alone, picked by their name from the same
+      # part the tests by their own form: the walks, the tests of the
+      # engine and the command line, and every test of neither. No test
+      # runs twice and none is left out, whatever crate or test is added.
+      # So each macOS part builds every test binary, its own and the
+      # other's: a build of its own crates alone would be shorter, and
+      # would turn fewer features on. Cargo's setting that unifies features
+      # over the workspace whatever a build names,
+      # `resolver.feature-unification`, is unstable in 1.100; once it is
+      # stable, each part builds its own crates. The walks' leg builds the
+      # walks' own binaries alone, picked by their name from the same
       # workspace. The leg's name, kept for the step after, has no space,
       # which reads badly in an artifact's name.
       - name: test (${{ matrix.part }})
@@ -198,13 +206,13 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           echo "LEG=${PART// /-}" >> "$GITHUB_ENV"
-          application='package(yunta-ui) | package(yunta-tui) | package(yunta-testkit-ui)'
+          run='package(yunta-engine) | package(yunta)'
           walks='package(yunta-tui) & binary(/^walk_/)'
           only=()
           case "$PART" in
             "everything but walks") filter="not ($walks)" ;;
-            "engine and cli") filter="not ($application) and not ($walks)" ;;
-            "application") filter="($application) and not ($walks)" ;;
+            "engine and cli") filter="($run) and not ($walks)" ;;
+            "application and libraries") filter="not ($run) and not ($walks)" ;;
             "application walks") filter="$walks"; only=(--test 'walk_*') ;;
             *) echo "::error::no leg is named '$PART'"; exit 1 ;;
           esac
