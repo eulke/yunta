@@ -182,13 +182,14 @@ jobs:
   # builds one, so the binary's abort on a panic is not what this job checks.
   # Whole-program optimization and a single codegen unit only widen what the
   # optimizer sees at once; optimized code without overflow checks is what
-  # this job tests either way. With them on, it linked 48 test binaries for
-  # 16 minutes to run 6 seconds of tests, so they are off here. One crate
-  # keeps the profile compiling and passing.
+  # this job tests either way, so they are off here, where every test binary
+  # would pay for them in link time. One crate, `yunta-core`, whose tests are
+  # its unit tests and the one binary `suite`, keeps the profile compiling
+  # and passing.
   test-release:
     runs-on: ubuntu-26.04
-    # Twice what the job took with whole-program optimization on.
-    timeout-minutes: 30
+    # Measured cold at 3.5 to 5.5 minutes.
+    timeout-minutes: 8
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
@@ -199,8 +200,20 @@ jobs:
           build-warnings: ""
           rustflags: ""
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: nextest@0.9.152
+      # nextest runs each test in a process of its own. Under `cargo test`,
+      # one test wrote a script and ran it while another test's thread
+      # forked, the child kept the script open for writing, and the run
+      # failed with "Text file busy".
       - name: test (release profile)
-        run: cargo test --release --locked -p yunta-core
+        run: cargo nextest run --release --locked --profile ci -p yunta-core
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: junit-test-release
+          path: target/nextest/ci/junit.xml
 
   # The one recipe that builds a release binary. A pull request builds the
   # static Linux x86_64 binary; a release builds every target and uploads
