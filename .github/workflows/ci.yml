@@ -127,48 +127,51 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each entry is a leg on a runner of its own: a system, a kind of
-        # test and its slice `m/n` of that kind, and the leg's limit in
-        # minutes, about one and a half times its measured cold time, so a
-        # leg that slows down fails by itself. Each system lists its own
-        # legs. A walk of the terminal application spreads over every core,
-        # so each system runs its walks one after another on a leg of their
-        # own. A kind is cut in slices only where that buys time for the
-        # whole run: the macOS suite is the longest leg, so it is cut in
-        # two, and the account runs at most five macOS jobs at once, of
-        # which this list starts three. Every leg builds what it runs, so a
-        # slice pays off once its run outgrows the build. Adding a slice is
-        # one edit, here: its system's entries of that kind, `suite 1/3,
-        # suite 2/3, suite 3/3`.
+        # Each entry is a leg on a runner of its own, named for what it
+        # tests, and the leg's limit in minutes, about one and a half times
+        # its measured cold time, so a leg that slows down fails by itself.
+        # No leg is a numbered share of another: where the tests of a system
+        # fit one leg they run in one, and where they are parted, each part
+        # is a layer of the product, so a red leg says where to look.
+        #
+        # The walks of the terminal application are a leg of their own on
+        # both systems: each walk takes every core, so beside the rest of
+        # the tests the longest two passed twenty minutes and were killed.
+        #
+        # Everything else is one leg on Linux. On macOS, whole, it took 31 to
+        # 33 minutes on one runner, past the twenty a pull request is
+        # answered in, so it is parted in two by layer: the terminal
+        # application (`yunta-ui`, `yunta-tui` and `yunta-testkit-ui`) and the
+        # engine and the command line (every other crate, with what every
+        # interface says). On a macOS runner the tests of the first add up to
+        # 18 minutes and those of the second to 28, run several at a time.
         include:
-          # Linux is not cut: whole, each kind ends before the macOS legs
-          # the run waits for, so slices of it only start more runners and
-          # build the same binaries again. Measured on Linux: the whole
-          # suite took 9.6 to 16.5 minutes on a leg of its own, build
-          # included; the walks ran one at a time in 400, 372 and 87
-          # seconds, 14.3 minutes, 18 with a cold build and its setup.
-          - { os: ubuntu-26.04, part: suite 1/1, minutes: 25 }
-          - { os: ubuntu-26.04, part: walks 1/1, minutes: 27 }
-          # Measured cold on macOS: a suite leg builds in 7.75 minutes and
-          # the slower half runs in 12.0, 20.5 with its setup; the walk leg
-          # builds in 5 minutes and runs walks of 4.5, 2.0 and 4.9, and took
-          # 16.8, 19.8 and 20.7 minutes in three runs.
-          - { os: macos-26, part: suite 1/2, minutes: 31 }
-          - { os: macos-26, part: suite 2/2, minutes: 31 }
-          - { os: macos-26, part: walks 1/1, minutes: 31 }
+          # Measured on Linux: everything but the walks took 9.6 to 16.5
+          # minutes on a leg of its own, build included; the walks ran one
+          # at a time in 400, 372 and 87 seconds, 14.3 minutes, 18 with a
+          # cold build and its setup.
+          - { os: ubuntu-26.04, part: everything but walks, minutes: 25 }
+          - { os: ubuntu-26.04, part: application walks, minutes: 27 }
+          # Measured cold on macOS, when the two parts were equal shares of
+          # the tests: a part built in 7.75 minutes and the slower ran in
+          # 12.0, 20.5 with its setup; the walk leg builds in 5 minutes and
+          # runs walks of 4.5, 2.0 and 4.9, and took 16.8, 19.8 and 20.7
+          # minutes in three runs.
+          - { os: macos-26, part: engine and cli, minutes: 31 }
+          - { os: macos-26, part: application, minutes: 31 }
+          - { os: macos-26, part: application walks, minutes: 31 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Each kind of leg keeps a cache of its own: the suite builds every
-      # test binary, a walk only the terminal application's, so one key
-      # shared by both holds whichever leg saved first. The legs of one
-      # kind build the same binaries and share one.
+      # The walks keep a cache of their own: the other legs build every
+      # crate's dependencies, a walk only the terminal application's, so one
+      # key shared by both holds whichever leg saved first.
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
-          cache-key: ${{ startsWith(matrix.part, 'walks') && 'walks' || 'suite' }}
+          cache-key: ${{ matrix.part == 'application walks' && 'walks' || 'suite' }}
           build-warnings: ""
           rustflags: ""
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -177,22 +180,29 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest@0.9.152
-      # A slice is cut after the filter, so the slices of a kind cover it
-      # whole and evenly whatever the rest of the suite holds. The leg's
-      # name, kept for the step after, has no `/`, which an artifact's
-      # name refuses.
+      # The application's crates are named once, here. The engine and the
+      # command line are every crate but those, so a crate added to the
+      # workspace is tested with them unless it is listed here: no crate
+      # falls between two legs. A crate listed here is built without the
+      # command line, so a test behind a feature only the command line turns
+      # on would run in neither leg: `yunta-surco`, whose `clap` feature holds
+      # three, stays out of the list for it. The leg's name, kept for the
+      # step after, has no space, which reads badly in an artifact's name.
       - name: test (${{ matrix.part }})
         env:
           PART: ${{ matrix.part }}
         run: |
-          leg="${PART// /-}"
-          echo "LEG=${leg/\//-of-}" >> "$GITHUB_ENV"
+          echo "LEG=${PART// /-}" >> "$GITHUB_ENV"
+          application=(yunta-ui yunta-tui yunta-testkit-ui)
+          walks='package(yunta-tui) & binary(/^walk_/)'
           case "$PART" in
-            "suite "*) select=(--workspace -E 'not (package(yunta-tui) & binary(/^walk_/))') ;;
-            "walks "*) select=(-p yunta-tui -E 'binary(/^walk_/)') ;;
-            *) echo "::error::no kind of test is named by the part '$PART'"; exit 1 ;;
+            "everything but walks") select=(--workspace -E "not ($walks)") ;;
+            "engine and cli") select=(--workspace "${application[@]/#/--exclude=}") ;;
+            "application") select=("${application[@]/#/--package=}" -E "not ($walks)") ;;
+            "application walks") select=(--package=yunta-tui -E "$walks") ;;
+            *) echo "::error::no leg is named '$PART'"; exit 1 ;;
           esac
-          cargo nextest run "${select[@]}" --locked --profile ci --partition "slice:${PART#* }"
+          cargo nextest run "${select[@]}" --locked --profile ci
       # Every test's result and duration, readable by a machine, from a leg
       # that passed or failed.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
