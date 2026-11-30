@@ -2,14 +2,6 @@
 
 Work Yunta has not done yet, and questions it has not answered. An entry is deleted by the change that does it.
 
-### A red measurement can still stop a task's pre-check
-Paths: `crates/engine/src/task_cycle/**`, `crates/engine/src/run/aside.rs`, `crates/engine/src/run/baseline.rs`, `crates/engine/tests/measure_beside_loop.rs`
-A loop starts beside the lineage's measurement, and a task is held to the suite only when the suite passed before
-the run changed anything. On macOS's CI runner, `a_red_measurement_holds_no_guard` once saw the task's pre-check
-run a red suite (`sleep 2; false`) as a guard and stop the node with `BrokenGuard`, where the run should finish;
-run again, it passed. The order between the pre-check and the measurement landing is a race the test does not
-pin. Reproduce it under load, many runs beside busy loops, before deciding what the pre-check waits on.
-
 ### A governed command's group is still seen running as its outcome is handed
 Paths: `crates/engine/src/process.rs`, `crates/engine/src/process/**`, `crates/engine/tests/process.rs`, `crates/engine/tests/memo_across_wakes.rs`, `crates/testkit-core/src/adapter.rs`
 Beside another build, `crates/engine/tests/process.rs` fails in about one run of two, a different test each time:
