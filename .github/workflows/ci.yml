@@ -297,11 +297,16 @@ jobs:
           }
 
       # A clean Alpine container, the base of the published image, proves
-      # the Linux binary carries no hidden glibc dependency. The macOS runner
-      # is itself a fresh, single-use machine.
+      # the Linux binary carries no hidden glibc dependency. The base is read
+      # from the `Dockerfile`'s last `FROM`, pinned by digest there, so the
+      # check and the image never name two bases. The macOS runner is itself
+      # a fresh, single-use machine.
       - name: start in a clean container
         if: runner.os == 'Linux'
-        run: docker run --rm -v "$PWD/$YUNTA:/yunta:ro" alpine:3.20 /yunta --version
+        run: |
+          base="$(awk '$1 == "FROM" { base = $2 } END { print base }' Dockerfile)"
+          echo "the image's base: $base"
+          docker run --rm -v "$PWD/$YUNTA:/yunta:ro" "$base" /yunta --version
       - name: start on the runner
         if: runner.os == 'macOS'
         run: '"$YUNTA" --version'

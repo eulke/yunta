@@ -24,3 +24,12 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+  # The image's base, pinned by digest in the `Dockerfile`: a new Alpine
+  # release arrives as a pull request like any other dependency, so the
+  # base does not outlive its support unseen.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
