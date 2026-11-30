@@ -45,18 +45,16 @@ workspace's own crates to the new version. CI builds with `--locked`, so a
 pull request that skips the refresh fails. No crate is published to a
 registry, since a release ships the binary.
 
-On the pull request, `ci.yml` runs its checks and
-`.github/workflows/release.yml` rehearses the release. It builds the binary
-for each platform (Linux x86_64 and aarch64 as static musl binaries, macOS
-x86_64 and aarch64), packages it, starts each one in a clean container or on
-a fresh runner, and publishes nothing. Once the pull request merges,
-`release.yml` on `main` finds no GitHub release `v<version>`. It runs
-`ci.yml`, builds and starts every binary again, and only once all of that
-passes publishes the GitHub release, each binary with `checksums.txt`, which
-`install.sh` verifies before it installs one. The release creates its tag
-`v<version>` at the merged commit. Then the workflow pushes the container
-image to GHCR and installs the release with `install.sh` on Linux and on
-macOS. A pushed tag releases nothing.
+Once the pull request merges, `.github/workflows/release.yml` on `main` finds
+no GitHub release `v<version>`, and one run does the rest. It runs `ci.yml`,
+then builds the binary for each platform (Linux x86_64 and aarch64 as static
+musl binaries, macOS x86_64 and aarch64) and starts each one in a clean
+container or on a fresh runner. Only once all of that passes does it publish
+the GitHub release, each binary with `checksums.txt`, which `install.sh`
+verifies before it installs one. The release creates its tag `v<version>` at
+the merged commit. Then the workflow pushes the container image to GHCR and
+installs the release with `install.sh` on Linux and on macOS. A pushed tag
+releases nothing.
 
 A release that fails before it is published is taken up again by re-running
 the failed jobs, or by the next push to `main`, which finds the version still

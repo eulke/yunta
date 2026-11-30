@@ -2,24 +2,18 @@ name: Release
 
 # The human gesture is merging a pull request that changes `version` under
 # `[workspace.package]` in `Cargo.toml`: a version on `main` with no GitHub
-# release of its own is published with no further step. A pushed tag
-# releases nothing; the release creates its tag `v<version>` at the commit
-# it built. The GitHub release is the single source of truth: every other
-# channel (the Homebrew tap, GHCR) consumes its artifacts and never compiles
-# anything itself, so a secondary channel failing never un-publishes the
-# release.
+# release of its own is published with no further step. One run on `main`
+# tests, builds and publishes: the run that publishes a binary is the run
+# that built it. A pushed tag releases nothing; the release creates its tag
+# `v<version>` at the commit it built. The GitHub release is the single
+# source of truth: every other channel (the Homebrew tap, GHCR) consumes its
+# artifacts and never compiles anything itself, so a secondary channel
+# failing never un-publishes the release.
 on:
   # Every push to `main`, with no path filter: a version whose release
   # failed is taken up again by the next push.
   push:
     branches: [main]
-  # A pull request that changes the version rehearses the release its merge
-  # publishes.
-  pull_request:
-    paths: [Cargo.toml]
-  # A manual run on `main` does what a push does; on another branch it
-  # rehearses.
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -33,22 +27,21 @@ defaults:
   run:
     shell: bash
 
-# A newer commit supersedes a pull request's rehearsal. A run on `main` is
-# never cancelled, and the next one waits for it, so it reads the release
-# the one before it made.
+# A run is never cancelled, and the next one waits for it, so it reads the
+# release the one before it made.
 concurrency:
-  group: release-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  # The state, read once: the version, and what this run does with it.
+  # The state, read once: the version, and whether this run publishes it.
   # Every other job reads these two outputs and derives neither again.
   plan:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.plan.outputs.version }}
-      mode: ${{ steps.plan.outputs.mode }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,20 +71,12 @@ jobs:
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
           case "$status" in
             200)
-              mode=none
+              publish=false
               said="$tag is released: this run builds and publishes nothing."
               ;;
             404)
-              if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$GITHUB_REF" = refs/heads/main ]; then
-                mode=publish
-                said="$tag has no release: this run tests and builds $GITHUB_SHA and publishes it as $tag."
-              elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-                mode=rehearse
-                said="$tag has no release: this run builds, packages and starts every binary and publishes nothing. Merging this pull request publishes $tag."
-              else
-                mode=rehearse
-                said="$tag has no release: this run builds, packages and starts every binary and publishes nothing. Only a run on main publishes $tag."
-              fi
+              publish=true
+              said="$tag has no release: this run tests and builds $GITHUB_SHA and publishes it as $tag."
               ;;
             *)
               echo "::error::GitHub answered HTTP $status when asked for the release $tag"
@@ -100,17 +85,17 @@ jobs:
           esac
           {
             echo "version=$version"
-            echo "mode=$mode"
+            echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
           echo "$said" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The gate: `ci.yml` itself, so a publish runs the checks CI runs rather
-  # than a re-listed subset that drifts. It runs only before a publish: a
-  # pull request runs `ci.yml` by its own trigger. If it fails, nothing
-  # below it runs, and no release and no tag is made.
+  # than a re-listed subset that drifts, on the commit `main` holds after
+  # the merge. Every job below needs it: with nothing to publish it is
+  # skipped and so are they, and if it fails no release and no tag is made.
   test:
     needs: plan
-    if: needs.plan.outputs.mode == 'publish'
+    if: needs.plan.outputs.publish == 'true'
     uses: ./.github/workflows/ci.yml
 
   # Four-target matrix. musl via `cross` (a real static Linux binary, no
@@ -118,12 +103,9 @@ jobs:
   # cross-compiling to it costs more than it saves. Windows is not a
   # target: the engine's process layer (process groups, signals, lock
   # liveness) is POSIX, and a binary that cannot stop a run's whole process
-  # tree or tell a live lock from a dead one is not published. It runs
-  # before a publish once `test` passes, and in a rehearsal, where `test`
-  # is skipped: a skipped gate is not a failed one.
+  # tree or tell a live lock from a dead one is not published.
   build:
     needs: [plan, test]
-    if: ${{ !cancelled() && !failure() && needs.plan.outputs.mode != 'none' }}
     strategy:
       fail-fast: false
       matrix:
@@ -207,7 +189,6 @@ jobs:
   # reads this release.
   release:
     needs: [plan, build]
-    if: needs.plan.outputs.mode == 'publish'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
