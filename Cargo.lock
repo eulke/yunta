@@ -3760,6 +3760,7 @@ dependencies = [
  "yunta-mcp-protocol",
  "yunta-render",
  "yunta-surco",
+ "yunta-testkit-core",
 ]
 
 [[package]]

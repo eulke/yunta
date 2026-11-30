@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "What a run is, as its log says: replay and every reading derived from it."
+# Every file under `tests/` is a module of one test binary, `tests/suite.rs`:
+# the crate and its dependencies link once, not once per file.
+autotests = false
 
 # What a doc example shows, the crate's own tests assert: a doctest would
 # build a binary of its own to say it again.
@@ -20,6 +23,10 @@ workspace = true
 # The frames and moments a surface test builds, every field it is not
 # about filled in once.
 testkit = ["yunta-core/testkit"]
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
 
 [dependencies]
 yunta-core.workspace = true

@@ -5,7 +5,7 @@
 //! title. One following stands throughout, as a surface keeps one, from a performer
 //! working in a bench's world.
 
-mod support;
+use crate::support;
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -12,7 +12,7 @@ use yunta_core::{AnswerType, Question, QuestionsFile, RunId};
 use yunta_replay::frame::{RunPhase, WaitingOn};
 use yunta_testkit_ui::cut::{Cut, Stands, TargetCut, TARGET_CUTS};
 
-use crate::{following, next, read_whole};
+use super::{following, next, read_whole};
 
 /// The target named `name`, by its row of `TARGET_CUTS`.
 fn target(name: &str) -> &'static TargetCut {

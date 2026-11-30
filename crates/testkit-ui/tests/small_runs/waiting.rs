@@ -3,7 +3,7 @@
 use yunta_core::events::PauseReason;
 use yunta_testkit_ui::small_runs::waiting;
 
-use crate::{built_twice, stand};
+use super::{built_twice, stand};
 
 #[tokio::test]
 async fn a_run_refused_by_a_spent_rate_limit_waits_for_its_reset() {

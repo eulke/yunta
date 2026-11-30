@@ -4,7 +4,7 @@
 //! `yunta new` writes; and the cases run as `yunta test` runs them, each seen as it
 //! ends, and stopped when they are let go.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

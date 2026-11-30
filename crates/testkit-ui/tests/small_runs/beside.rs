@@ -5,7 +5,7 @@ use yunta_core::events::{Failure, Menu, NodeState, PauseReason, RefusalCause};
 use yunta_replay::frame::{NodeStanding, RunPhase};
 use yunta_testkit_ui::small_runs::{beside, SmallRun};
 
-use crate::{built_twice, stand, waiting};
+use super::{built_twice, stand, waiting};
 
 /// How long before the instant the design's run starts `run` wrote its last event.
 fn waited_before_the_design(run: &SmallRun) -> SignedDuration {

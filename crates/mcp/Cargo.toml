@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The control plane an agent asks Yunta through: an MCP server over yunta-api, with no transport of its own."
+# Every file under `tests/` is a module of one test binary, `tests/suite.rs`:
+# the crate and its dependencies link once, not once per file.
+autotests = false
 
 # What a doc example shows, the crate's own tests assert: a doctest would
 # build a binary of its own to say it again.
@@ -15,6 +18,10 @@ doctest = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "suite"
+path = "tests/suite.rs"
 
 [dependencies]
 # What each tool asks: every operation the control plane offers is one of
@@ -34,3 +41,7 @@ yunta-mcp-protocol.workspace = true
 rmcp = { workspace = true, features = ["server"] }
 # A tool's arguments and its schema, as JSON.
 serde_json.workspace = true
+
+[dev-dependencies]
+# The guard that holds every file under `tests/` to the one test binary.
+yunta-testkit-core.workspace = true

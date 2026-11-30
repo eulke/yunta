@@ -4,7 +4,7 @@ use yunta_core::events::{EventPayload, Failure, NodeEvent};
 use yunta_replay::frame::RunPhase;
 use yunta_testkit_ui::small_runs::ends;
 
-use crate::{built_twice, kinds, stand};
+use super::{built_twice, kinds, stand};
 
 #[tokio::test]
 async fn a_run_created_has_started_no_node() {

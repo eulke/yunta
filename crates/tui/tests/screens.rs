@@ -19,7 +19,7 @@
 
 #[path = "screens/asked_elsewhere.rs"]
 mod asked_elsewhere;
-mod covered;
+use crate::covered;
 #[path = "screens/in_ascii.rs"]
 mod in_ascii;
 #[path = "screens/on_every_core.rs"]

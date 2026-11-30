@@ -31,7 +31,7 @@ use yunta_ui::{
     Ticket,
 };
 
-mod support;
+use crate::support;
 
 #[path = "setup/audit.rs"]
 mod audit;
