@@ -28,8 +28,8 @@ and nothing under `.agents/skills/`.
 
 - Before you edit a file, run `cargo xtask docs --about <files>`. It prints the module chain down to each file,
   whose `//!` you read first, and the rules, traps, open work and tests recorded for those paths.
-- Iterate with `cargo test -p <package> --test <target>`, building incrementally (packages are `yunta-<dir>`;
-  `crates/cli` is `yunta`).
+- Iterate on one test file with `cargo test -p <package> --test suite <file>::`, building incrementally (packages
+  are `yunta-<dir>`; `crates/cli` is `yunta`; a test binary of its own runs with `--test <name>`).
 - A pull request merges with every job of `.github/workflows/ci.yml` green; CI runs them on it. When to commit,
   and what each commit passes on the way, belongs to the process you work under: a skill, a plan or a run's
   workflow. With none, commit only when a person asks.
