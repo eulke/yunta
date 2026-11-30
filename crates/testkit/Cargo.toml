@@ -44,8 +44,9 @@ serde_json.workspace = true
 # `HumanInteraction`, same reason the CLI's console surface does.
 async-trait.workspace = true
 # The async form of the bounded wait yields to the runtime between polls,
-# for tests that poll through an async client (`yunta mcp` over stdio).
-tokio = { workspace = true, features = ["rt", "process", "time"] }
+# for tests that poll through an async client (`yunta mcp` over stdio); a
+# wait on what a run appends is woken through a watch (`sync`).
+tokio ={ workspace = true, features = ["rt", "process", "sync", "time"] }
 tokio-util.workspace = true
 # The terminal harness stands a pty up (`term`) and signals the run
 # watched on it (`signal`) — the only way a test reaches the behaviors

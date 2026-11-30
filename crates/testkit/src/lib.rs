@@ -30,7 +30,7 @@
 //! socket; `tasks` writes a tasks document; `corpus` reads
 //! the repository's own documents; `owner` is what a test's subprocesses
 //! answer to; `stack` gives a deep run its thread; and `wait` bounds a wait on
-//! another process.
+//! another process, or on what a run appends to its log.
 //!
 //! It is a dev-dependency only: nothing here ships in a published crate.
 
@@ -81,7 +81,9 @@ pub use tasks::tasks_document;
 pub use terminal::screen::Screen;
 pub use terminal::{runs_root, Terminal};
 pub use tools::{born_dirs, tools_environment, ToolsHost};
-pub use wait::{after, wait_for, wait_for_async, wait_until, wait_until_async, WAIT_DEADLINE};
+pub use wait::{
+    after, wait_for, wait_for_async, wait_until, wait_until_async, Appends, WAIT_DEADLINE,
+};
 
 /// Runs the `yunta` binary in a [`Checkout`], with whatever that
 /// checkout says about its state root and its org layer:

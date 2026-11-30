@@ -284,14 +284,10 @@ nodes:
     )
 }
 
-/// Writes `tool` as a shell script that passes once `made.txt` exists, and
-/// makes it executable, as the criterion runs it.
+/// Writes `tool` as a shell script that passes once `made.txt` exists, a
+/// program the criterion runs.
 fn make_runnable(tool: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
-
-    write(tool, "#!/bin/sh\ntest -f made.txt\n");
-    // 0o755: the owner reads, writes and runs it, and everyone else reads and runs it.
-    std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    yunta_testkit_core::program::write(tool, "#!/bin/sh\ntest -f made.txt\n");
 }
 
 /// The reopening of T001 cites the latest resolved decision: its status change
