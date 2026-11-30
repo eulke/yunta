@@ -139,11 +139,11 @@ jobs:
           - { os: ubuntu-26.04, part: walks 3/3, minutes: 15 }
           # Measured cold on macOS: a suite leg builds in 7.75 minutes and
           # the slower half runs in 12.0, 20.5 with its setup; the walk leg
-          # builds in 5 minutes and runs walks of 4.5, 2.0 and 4.9, 16.4 in
-          # all.
+          # builds in 5 minutes and runs walks of 4.5, 2.0 and 4.9, and took
+          # 16.8, 19.8 and 20.7 minutes in three runs.
           - { os: macos-26, part: suite 1/2, minutes: 31 }
           - { os: macos-26, part: suite 2/2, minutes: 31 }
-          - { os: macos-26, part: walks 1/1, minutes: 25 }
+          - { os: macos-26, part: walks 1/1, minutes: 31 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.minutes }}
     steps:
