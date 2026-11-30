@@ -20,6 +20,11 @@ const HELD_AGAIN: &str = "the terminal is held again";
 /// What it writes once a panic that unwound through the holding is caught.
 const WENT_ON: &str = "went on after the panic";
 
+/// The variable that tells the binary run again in a pseudo-terminal which test it runs
+/// there. Not the arguments: a runner that gives each test a process of its own names every
+/// test exactly, with no terminal to hold.
+const RUN_AGAIN_FOR: &str = "RUN_AGAIN_FOR";
+
 /// The binary run again in a pseudo-terminal, running the one test `holding`, which holds
 /// the terminal.
 fn holding(holding: &str) -> Terminal {
@@ -32,19 +37,16 @@ fn holding(holding: &str) -> Terminal {
         root.path(),
         &root.path().join("home"),
         &args,
-        &[],
+        &[(RUN_AGAIN_FOR, holding)],
         (Terminal::COLUMNS, Terminal::ROWS),
     )
 }
 
-/// Whether this process is the binary run again for the one test `holding`: its arguments
-/// name that test exactly. Run with the rest, a test that holds the terminal holds nothing.
+/// Whether this process is the binary run again for the one test `holding`: the test that
+/// ran it again says so in [`RUN_AGAIN_FOR`]. Run with the rest, a test that holds the
+/// terminal holds nothing.
 fn run_again_for(holding: &str) -> bool {
-    let arguments: Vec<String> = std::env::args().collect();
-    arguments.iter().any(|argument| argument == "--exact")
-        && arguments
-            .iter()
-            .any(|argument| argument == &format!("full_screen::tests::{holding}"))
+    std::env::var(RUN_AGAIN_FOR).is_ok_and(|test| test == holding)
 }
 
 /// What `terminal` is left as is what it was before the binary held it.

@@ -20,11 +20,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # The walks of every state the terminal application reaches: one test per
 # binary, each spreading its states over every core, and the three slowest
 # tests of the suite, at 400, 372 and 87 seconds on the Linux runner run one
-# at a time. They start first, so the run does not end waiting on a walk
-# that started last, and they are killed only after twenty minutes, three
-# times the slowest of them, since they share the cores with each other and
-# the rest of the suite.
+# at a time. A walk takes every core nextest counts, so nothing runs beside
+# it: sharing the runner with each other and the rest of the suite, the two
+# longest passed twenty minutes and were killed. CI gives each walk a runner
+# of its own. They are killed after twenty minutes, three times the slowest
+# of them alone.
 [[profile.ci.overrides]]
-filter = "package(yunta-tui) & binary(walk_*)"
-priority = 100
+filter = "package(yunta-tui) & binary(/^walk_/)"
+threads-required = "num-cpus"
 slow-timeout = { period = "5m", terminate-after = 4 }
