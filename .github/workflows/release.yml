@@ -229,6 +229,36 @@ jobs:
             ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.version }}
             ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.minor }}
 
+  # The pushed image as a user pulls it, with no login, by the version's
+  # tag, started on a runner of each architecture it is built for: it must
+  # say the version it is tagged with.
+  start-container:
+    needs: [plan, publish-container]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-26.04, platform: linux/amd64 }
+          - { os: ubuntu-26.04-arm, platform: linux/arm64 }
+    runs-on: ${{ matrix.os }}
+    # Not measured: a pull of an image of some 26 MB compressed, the size of
+    # 0.0.5's, and a start take seconds. Five minutes is the floor a job of
+    # seconds gets, room for a slow registry.
+    timeout-minutes: 5
+    steps:
+      - name: the image starts and says its version
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}:${{ needs.plan.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          said="$(docker run --rm --platform "$PLATFORM" "$IMAGE" --version)"
+          if [ "$said" != "yunta $VERSION" ]; then
+            echo "::error::$IMAGE on $PLATFORM says '$said', not 'yunta $VERSION'"
+            exit 1
+          fi
+          echo "$IMAGE on $PLATFORM: $said" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # The published release installs the way a user installs a pinned
   # version: `install.sh` with `YUNTA_VERSION`, on Linux and on macOS, from
   # the repository that runs the release. The script builds from source
