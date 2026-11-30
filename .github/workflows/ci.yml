@@ -37,10 +37,9 @@ defaults:
 jobs:
   lint:
     runs-on: ubuntu-26.04
-    # The steps took some seven minutes with the dependencies' cache
-    # restored; the limit leaves room for a cold build on a slow runner and
-    # still ends a hang.
-    timeout-minutes: 30
+    # About one and a half times its cold time, measured at 6.3 to 8.2
+    # minutes, so a lint that slows down fails by itself.
+    timeout-minutes: 12
     steps:
       # The whole history: the smell check reads the baseline of the merge
       # base, so a change cannot raise a count and the baseline together.
@@ -238,9 +237,10 @@ jobs:
           {"target": "x86_64-unknown-linux-musl", "os": "ubuntu-26.04"}
           ]') }}
     runs-on: ${{ matrix.os }}
-    # A cold release build took up to 23 minutes on macOS; the limit is
-    # about twice that.
-    timeout-minutes: 45
+    # About one and a half times a cold build on its system, so a build
+    # that slows down fails by itself: measured at 9.7 to 12.7 minutes on
+    # Linux and 11.8 to 20.7 on macOS.
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos') && 31 || 19 }}
     env:
       YUNTA: target/${{ matrix.target }}/release/yunta
     steps:
@@ -345,6 +345,8 @@ jobs:
     if: always()
     needs: [lint, test, test-release, package]
     runs-on: ubuntu-26.04
+    # Measured at 6 seconds; five minutes is the floor a job of seconds
+    # gets, room for a slow runner.
     timeout-minutes: 5
     steps:
       - name: every job passed
