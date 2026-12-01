@@ -136,8 +136,8 @@ jobs:
         #
         # A leg's name is short, since a pull request lists it beside
         # every other check:
-        #   engine         the engine and the command line that drives it
-        #   app            the application and the libraries under both
+        #   engine         the engine, its libraries and the command line
+        #   app            the application, rendering and other tests
         #   engine+app     both, in one leg
         #   walks          the walks of the terminal application
         #   walks-setup    the walk of a repository set up
@@ -156,14 +156,9 @@ jobs:
         #
         # Everything else is one leg on Linux. On macOS, whole, it took 31 to
         # 33 minutes on one runner, past the twenty a pull request is
-        # answered in, so it is parted in two by layer: the engine and the
-        # command line that drives it (`yunta-engine` and `yunta`), which is
-        # a run from end to end, and everything else, the application and
-        # the libraries under both. The parts are near equal: on a macOS
-        # runner the tests of the first add up to 23 minutes and those of
-        # the second to 22, run several at a time. With the application
-        # alone as a part, the other held 28 of the 46 minutes and took
-        # 20.6 minutes, longer than any leg before it.
+        # answered in. The engine leg includes the libraries that define,
+        # drive, store and replay runs and expose their operations. The
+        # app leg takes the rest of the suite apart from the walks.
         include:
           # Measured on Linux: everything but the walks took 9.6 to 16.5
           # minutes on a leg of its own, build included. Over seven runs the
@@ -208,8 +203,7 @@ jobs:
       # with a filter, so a test is built with the features it has when
       # every crate is built together, on both systems, and none hides
       # behind a feature only a crate of another leg turns on. The filters
-      # part the tests by their own form: the walks, the tests of the
-      # engine and the command line, and every test of neither. No test
+      # partition the suite into walks, engine tests and the rest. No test
       # runs twice and none is left out, whatever crate or test is added.
       # So each macOS part builds every test binary, its own and the
       # other's: a build of its own crates alone would be shorter, and
@@ -225,14 +219,16 @@ jobs:
         env:
           PART: ${{ matrix.part }}
         run: |
-          run='package(yunta-engine) | package(yunta)'
+          engine='package(yunta-engine) | package(yunta) | package(yunta-api) |
+            package(yunta-adapters) | package(yunta-core) | package(yunta-mcp-protocol) |
+            package(yunta-replay) | package(yunta-storage)'
           walks='package(yunta-tui) & binary(/^walk_/)'
           set_up='binary(walk_set_up)'
           only=()
           case "$PART" in
             "engine+app") filter="not ($walks)" ;;
-            "engine") filter="($run) and not ($walks)" ;;
-            "app") filter="not ($run) and not ($walks)" ;;
+            "engine") filter="($engine) and not ($walks)" ;;
+            "app") filter="not ($engine) and not ($walks)" ;;
             "walks") filter="$walks"; only=(--test 'walk_*') ;;
             "walks-setup") filter="($walks) and ($set_up)"; only=(--test 'walk_*') ;;
             "walks-nosetup") filter="($walks) and not ($set_up)"; only=(--test 'walk_*') ;;
