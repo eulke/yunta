@@ -123,7 +123,7 @@ jobs:
   # test that hangs.
   test:
     if: ${{ !inputs.release }}
-    name: test (${{ matrix.os }}, ${{ matrix.part }})
+    name: test (${{ matrix.system }}, ${{ matrix.part }})
     strategy:
       fail-fast: false
       matrix:
@@ -133,6 +133,15 @@ jobs:
         # No leg is a numbered share of another: where the tests of a system
         # fit one leg they run in one, and where they are parted, each part
         # is a layer of the product, so a red leg says where to look.
+        #
+        # A leg's name is short, since a pull request lists it beside
+        # every other check:
+        #   engine         the engine and the command line that drives it
+        #   app            the application and the libraries under both
+        #   engine+app     both, in one leg
+        #   walks          the walks of the terminal application
+        #   walks-setup    the walk of a repository set up
+        #   walks-nosetup  the walks where nothing is set up
         #
         # The walks of the terminal application are apart from the rest on
         # both systems: each walk takes every core, so beside the rest of
@@ -162,17 +171,17 @@ jobs:
           # two where nothing is set up 282 to 580 together; a cold build
           # with its setup adds 3.5 minutes, so the slowest of each is 11
           # and 13 minutes.
-          - { os: ubuntu-26.04, part: everything but walks, minutes: 25 }
-          - { os: ubuntu-26.04, part: "application walks, set up", minutes: 17 }
-          - { os: ubuntu-26.04, part: "application walks, not set up", minutes: 20 }
+          - { system: linux, os: ubuntu-26.04, part: engine+app, minutes: 25 }
+          - { system: linux, os: ubuntu-26.04, part: walks-setup, minutes: 17 }
+          - { system: linux, os: ubuntu-26.04, part: walks-nosetup, minutes: 20 }
           # Measured cold on macOS, when the two parts were equal shares of
           # the tests: a part built in 7.75 minutes and the slower ran in
           # 12.0, 20.5 with its setup; the walk leg builds in 5 minutes and
           # runs walks of 4.5, 2.0 and 4.9, and took 16.8, 19.8 and 20.7
           # minutes in three runs.
-          - { os: macos-26, part: engine and cli, minutes: 31 }
-          - { os: macos-26, part: application and libraries, minutes: 31 }
-          - { os: macos-26, part: application walks, minutes: 31 }
+          - { system: macos, os: macos-26, part: engine, minutes: 31 }
+          - { system: macos, os: macos-26, part: app, minutes: 31 }
+          - { system: macos, os: macos-26, part: walks, minutes: 31 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.minutes }}
     steps:
@@ -189,7 +198,7 @@ jobs:
           cache-key: suite
           build-warnings: ""
           rustflags: ""
-          cache-save-if: ${{ github.ref == 'refs/heads/main' && !startsWith(matrix.part, 'application walks') }}
+          cache-save-if: ${{ github.ref == 'refs/heads/main' && !startsWith(matrix.part, 'walks') }}
       # nextest's own prebuilt binary, checked against the digest the action
       # records for that version.
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -211,26 +220,22 @@ jobs:
       # walks' own binaries alone, picked by their name from the same
       # workspace. Where the walks are parted, one part is the walk of a
       # repository set up and the other every walk but that one, so a walk
-      # added to the application is run without an edit here. The leg's
-      # name, kept for the step after, has no space and no comma, which
-      # read badly in an artifact's name.
+      # added to the application is run without an edit here.
       - name: test (${{ matrix.part }})
         env:
           PART: ${{ matrix.part }}
         run: |
-          leg="${PART//,/}"
-          echo "LEG=${leg// /-}" >> "$GITHUB_ENV"
           run='package(yunta-engine) | package(yunta)'
           walks='package(yunta-tui) & binary(/^walk_/)'
           set_up='binary(walk_set_up)'
           only=()
           case "$PART" in
-            "everything but walks") filter="not ($walks)" ;;
-            "engine and cli") filter="($run) and not ($walks)" ;;
-            "application and libraries") filter="not ($run) and not ($walks)" ;;
-            "application walks") filter="$walks"; only=(--test 'walk_*') ;;
-            "application walks, set up") filter="($walks) and ($set_up)"; only=(--test 'walk_*') ;;
-            "application walks, not set up") filter="($walks) and not ($set_up)"; only=(--test 'walk_*') ;;
+            "engine+app") filter="not ($walks)" ;;
+            "engine") filter="($run) and not ($walks)" ;;
+            "app") filter="not ($run) and not ($walks)" ;;
+            "walks") filter="$walks"; only=(--test 'walk_*') ;;
+            "walks-setup") filter="($walks) and ($set_up)"; only=(--test 'walk_*') ;;
+            "walks-nosetup") filter="($walks) and not ($set_up)"; only=(--test 'walk_*') ;;
             *) echo "::error::no leg is named '$PART'"; exit 1 ;;
           esac
           cargo nextest run --workspace "${only[@]}" -E "$filter" --locked --profile ci
@@ -239,7 +244,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
-          name: junit-test-${{ matrix.os }}-${{ env.LEG }}
+          name: junit-test-${{ matrix.system }}-${{ matrix.part }}
           path: target/nextest/ci/junit.xml
 
   # The release profile is not the debug one: an overflow check that only
