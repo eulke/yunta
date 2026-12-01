@@ -208,10 +208,95 @@ jobs:
             dist/yunta-*
             dist/checksums.txt
 
-  # `update-tap` (rendering and pushing the Homebrew formula) isn't wired
-  # in yet: it needs `eulke/homebrew-tap` to exist first, a decision —
-  # creating a new public repo — that's this workflow's author's to make
-  # explicitly, not something to stub in ahead of time.
+  # Renders `Formula/yunta.rb` from the published release's `checksums.txt`,
+  # proves Homebrew installs and tests it on a clean macOS runner, and only
+  # then publishes the formula to `eulke/homebrew-tap` with a short-lived
+  # GitHub App token via the Contents API. Rehearsals on other repositories
+  # run the full local Homebrew check without touching the tap.
+  update-tap:
+    needs: [plan, release]
+    runs-on: macos-26
+    # A formula download, audit, install and test take under a minute; ten
+    # minutes gives room for Homebrew's own bundle setup on a cold runner.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: render and verify Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          NONINTERACTIVE: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/tap/Formula"
+          gh release download "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern checksums.txt \
+            --dir "$RUNNER_TEMP/release"
+
+          ./scripts/render-homebrew-formula.sh \
+            "$VERSION" \
+            "$RUNNER_TEMP/release/checksums.txt" \
+            "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/tap/Formula/yunta.rb"
+
+          tap_dir="$(brew --repository)/Library/Taps/eulke/homebrew-tap"
+          rm -rf "$tap_dir"
+          mkdir -p "$(dirname "$tap_dir")"
+          ln -s "$RUNNER_TEMP/tap" "$tap_dir"
+
+          if brew commands --quiet | grep -qx trust; then
+            brew trust eulke/tap
+          fi
+
+          brew style --formula eulke/tap/yunta
+          brew audit --strict --formula eulke/tap/yunta
+          brew install --verbose eulke/tap/yunta
+          brew test --verbose eulke/tap/yunta
+
+      - name: mint tap token
+        id: tap-token
+        if: github.repository == 'eulke/yunta'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: eulke
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: publish formula to eulke/homebrew-tap
+        if: github.repository == 'eulke/yunta'
+        env:
+          GH_TOKEN: ${{ steps.tap-token.outputs.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          formula_path="$RUNNER_TEMP/tap/Formula/yunta.rb"
+          endpoint="repos/eulke/homebrew-tap/contents/Formula/yunta.rb"
+
+          current_sha=""
+          if current_json="$(gh api "$endpoint" 2>/dev/null)"; then
+            current_sha="$(jq -r '.sha' <<< "$current_json")"
+            jq -r '.content' <<< "$current_json" | tr -d '\n' | base64 -d > "$RUNNER_TEMP/current-yunta.rb"
+            if cmp -s "$formula_path" "$RUNNER_TEMP/current-yunta.rb"; then
+              echo "eulke/homebrew-tap already holds Formula/yunta.rb for $VERSION." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+
+          encoded="$(base64 < "$formula_path" | tr -d '\n')"
+          payload="$(jq -n \
+            --arg message "yunta $VERSION" \
+            --arg content "$encoded" \
+            --arg sha "$current_sha" \
+            '{ message: $message, content: $content } + (if $sha != "" then { sha: $sha } else {} end)')"
+          gh api --method PUT "$endpoint" --input - <<< "$payload" > /dev/null
+          echo "Published Formula/yunta.rb for $VERSION to eulke/homebrew-tap." | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Secondary channels, each independent of the others, read the published
   # release. A failure here is the channel's own problem, retried by

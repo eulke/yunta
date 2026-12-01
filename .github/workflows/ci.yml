@@ -336,11 +336,15 @@ jobs:
 
       # The C code the binary links (SQLite, the TLS library) compiles with
       # musl-tools' `musl-gcc`. Left to choose, `cc` asks an arm64 host for
-      # `aarch64-linux-musl-gcc`, which musl-tools does not ship.
+      # `aarch64-linux-musl-gcc`, which musl-tools does not ship. On macOS,
+      # pinning the deployment floor aligns C objects with Rust's arm64
+      # baseline so binaries built on newer runners start on older macOS
+      # releases.
       - name: build (release)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: cargo build --release --locked --target "$TARGET" -p yunta
 
       - name: verify static linking
@@ -351,6 +355,34 @@ jobs:
             echo "::error::yunta linked against shared libraries — not a static musl binary"
             exit 1
           }
+
+      # A macOS release binary must carry its declared architecture and link
+      # only Apple's own system libraries, never anything from the runner's
+      # Homebrew prefix.
+      - name: verify macOS binary
+        if: runner.os == 'macOS'
+        run: |
+          info="$(file "$YUNTA")"
+          echo "$info"
+          case "$TARGET" in
+            aarch64-apple-darwin) expected_arch="arm64" ;;
+            x86_64-apple-darwin) expected_arch="x86_64" ;;
+            *)
+              echo "::error::unexpected macOS target $TARGET"
+              exit 1
+              ;;
+          esac
+          if ! grep -q "$expected_arch" <<< "$info"; then
+            echo "::error::$YUNTA is not $expected_arch ($info)"
+            exit 1
+          fi
+          libs="$(otool -L "$YUNTA" | tail -n +2 | awk '{ print $1 }')"
+          echo "$libs"
+          bad="$(grep -Ev '^(/usr/lib/|/System/Library/)' <<< "$libs" || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::yunta linked non-system macOS libraries: $bad"
+            exit 1
+          fi
 
       # A clean Alpine container, the base of the published image, proves
       # the Linux binary carries no hidden glibc dependency. The base is read
