@@ -19,9 +19,17 @@ workflow's `criteria` do, by running and exiting `0`.
 
 Each release publishes a binary for Linux (x86_64 and aarch64, static musl) and
 macOS (x86_64 and aarch64); Yunta isn't published to crates.io.
-[`install.sh`](install.sh) installs the latest release's binary for your platform to
-`~/.local/bin` (or `$YUNTA_INSTALL_DIR`), no sudo, once it matches the release's
-SHA-256 checksums; `YUNTA_VERSION=v0.0.5` pins a release:
+
+On macOS and Linux with Homebrew, install the prebuilt binary and shell
+completions from the tap:
+
+```bash
+brew install eulke/tap/yunta
+```
+
+Without Homebrew, [`install.sh`](install.sh) installs the latest release's binary
+for your platform to `~/.local/bin` (or `$YUNTA_INSTALL_DIR`), no sudo, once it
+matches the release's SHA-256 checksums; `YUNTA_VERSION=v0.0.6` pins a release:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eulke/yunta/main/install.sh | sh
