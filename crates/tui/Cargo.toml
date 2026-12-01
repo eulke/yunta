@@ -24,7 +24,7 @@ name = "suite"
 path = "tests/suite.rs"
 
 # Each walk is a test binary of its own: cargo runs one after another, as each
-# takes every core, and CI gives each a runner by its binary's name.
+# takes every core, and CI picks the walks of a leg by their binaries' names.
 [[test]]
 name = "walk_never_set_up"
 path = "tests/walk_never_set_up.rs"
