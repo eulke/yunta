@@ -15,7 +15,7 @@
 //! run separately when the binary and credentials are available.
 //!
 //! **`resume_session` is a fixed `true`, not computed from `probe()`.**
-//! `Adapter::new` is synchronous and `capabilities()` is fixed at
+//! `CodexAdapter::new` is synchronous and `capabilities()` is fixed at
 //! construction, with no I/O needed to report it, so it has no access to an
 //! async probe result. `claude_code` does not attempt this either.
 //! `codex exec resume` is a documented, stable subcommand at the CLI version
@@ -28,6 +28,7 @@ mod config;
 mod parse;
 mod profile;
 pub(crate) mod rail;
+mod session;
 pub(crate) mod settings;
 pub(crate) mod wire;
 
@@ -39,9 +40,9 @@ use async_trait::async_trait;
 use yunta_core::fence::Coverage;
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{
-    Adapter, AgentEvent, AgentSession, ProbeReport, RunToolsEndpoint, SessionRequest,
+    AgentEvent, AgentSession, ProbeReport, ProviderRuntime, RunToolsEndpoint, SessionOpenRequest,
 };
-use yunta_core::process::subprocess::{self, Launch, LineParser};
+use yunta_core::process::subprocess::{self, LineParser};
 use yunta_core::process::SearchPath;
 use yunta_core::rail::RailCommand;
 use yunta_core::{
@@ -53,6 +54,7 @@ use crate::action::Checkout;
 use crate::dialect::{require_hook, Plan};
 use crate::mount::MountPlan;
 use config::ConfigOverride;
+use session::CodexSession;
 
 /// The id config names this adapter by.
 pub static ID: AdapterId = AdapterId::from_static("codex");
@@ -88,27 +90,21 @@ impl CodexAdapter {
         }
     }
 
-    async fn launch(
+    fn open_with(
         &self,
-        req: SessionRequest,
+        req: SessionOpenRequest,
         resume: Option<&SessionId>,
     ) -> Result<Box<dyn AgentSession>> {
-        let plan = plan(&self.raw, &req, resume)?;
-        plan.write_scratch(&ID)?;
-        let mounts = plan.mounts.install(&ID)?;
-        subprocess::open(Launch {
-            adapter: &ID,
-            binary: &self.binary,
-            search_path: &req.search_path,
-            args: plan.args,
-            cwd: &req.cwd,
-            env: &plan.env,
-            mark: &req.mark,
-            prompt: &req.prompt,
-            parser: Box::new(CodexParser::new(plan.coverage, plan.checkout)),
-            held: Some(Box::new(mounts)),
-        })
-        .await
+        let planned = plan(&self.raw, &req, resume)?;
+        planned.write_scratch(&ID)?;
+        let mounts = planned.mounts.install(&ID)?;
+        Ok(Box::new(CodexSession::new(
+            self.binary.clone(),
+            self.raw.clone(),
+            req,
+            resume,
+            mounts,
+        )))
     }
 }
 
@@ -118,7 +114,7 @@ impl CodexAdapter {
 /// the same way a real launch does.
 pub(crate) fn plan(
     settings: &AdapterSettings,
-    req: &SessionRequest,
+    req: &SessionOpenRequest,
     resume: Option<&SessionId>,
 ) -> Result<Plan> {
     // Settings that do not read fail the session rather than fall back: a
@@ -153,7 +149,7 @@ pub(crate) fn plan(
 /// The arguments one launch passes: the run's flags and configuration, then
 /// the resume, then the marker that reads the prompt from stdin.
 fn argv(
-    req: &SessionRequest,
+    req: &SessionOpenRequest,
     resume: Option<&SessionId>,
     command: &RailCommand,
     profile_args: Vec<String>,
@@ -165,11 +161,7 @@ fn argv(
     }
     args.extend(profile_args);
     args.extend(config_overrides(req));
-    args.extend(rail::hook_overrides(
-        command,
-        RunToolsEndpoint::call_timeout(&req.budget),
-        req.formats,
-    ));
+    args.extend(rail::hook_overrides(command));
     // An isolated session loads none of the person's own configuration
     // or rules; its credentials stay theirs.
     if req.cli_config == yunta_core::CliConfig::Isolated {
@@ -195,7 +187,7 @@ fn argv(
 /// credential the config names, and where the hooks reach the engine.
 /// Credentials go in `secret`, which a log never carries; the rail's
 /// address is not one and goes in `plain`.
-fn session_env(req: &SessionRequest) -> SessionEnv {
+fn session_env(req: &SessionOpenRequest) -> SessionEnv {
     let mut env = req.env.clone();
     // The credential the config names, placed where a secret is allowed
     // to travel: the child's own environment.
@@ -217,7 +209,7 @@ fn session_env(req: &SessionRequest) -> SessionEnv {
 /// settings of the CLI's config file, which `-c` overrides for this
 /// invocation alone rather than writing to the user's own
 /// `~/.codex/config.toml`.
-fn config_overrides(req: &SessionRequest) -> Vec<String> {
+fn config_overrides(req: &SessionOpenRequest) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(effort) = req.effort {
         args.extend(ConfigOverride::string("model_reasoning_effort", effort.as_str()).into_args());
@@ -335,9 +327,6 @@ pub(crate) fn capabilities() -> Capabilities {
         // with the server's `-` written `_`: a session finds
         // `mcp__yunta_run__yunta_task`, never `yunta_task`.
         tool_naming: ToolNaming::McpPrefixedUnderscored,
-        // The CLI takes another turn after each stop the engine refuses,
-        // over whatever state the work is in.
-        stop_refusals: true,
         // The CLI reports a turn's usage when the turn completes, so the
         // token cap is checked when the session completes, not line by line.
         mid_session_token_cap: false,
@@ -366,7 +355,7 @@ pub(crate) fn edit_sandbox(settings: &AdapterSettings) -> EditSandbox {
 }
 
 #[async_trait]
-impl Adapter for CodexAdapter {
+impl ProviderRuntime for CodexAdapter {
     fn id(&self) -> &'static AdapterId {
         &ID
     }
@@ -375,7 +364,7 @@ impl Adapter for CodexAdapter {
         capabilities()
     }
 
-    fn staged_paths(&self, req: &SessionRequest) -> Vec<PathBuf> {
+    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
         plan(&self.raw, req, None)
             .map(|plan| plan.mounts.staged())
             .unwrap_or_default()
@@ -418,21 +407,21 @@ impl Adapter for CodexAdapter {
     /// The OpenAI API, or the endpoint or proxy the session is pointed at.
     async fn reachable(
         &self,
-        req: &SessionRequest,
+        req: &SessionOpenRequest,
         shell: &std::collections::BTreeMap<String, String>,
     ) -> Option<bool> {
         crate::reach::answers(req, shell, "OPENAI_BASE_URL", "api.openai.com").await
     }
 
-    async fn spawn(&self, req: SessionRequest) -> Result<Box<dyn AgentSession>> {
-        self.launch(req, None).await
+    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>> {
+        self.open_with(req, None)
     }
 
-    async fn resume(
+    async fn resume_session(
         &self,
         session: &SessionId,
-        req: SessionRequest,
+        req: SessionOpenRequest,
     ) -> Result<Box<dyn AgentSession>> {
-        self.launch(req, Some(session)).await
+        self.open_with(req, Some(session))
     }
 }

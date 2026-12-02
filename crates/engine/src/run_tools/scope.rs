@@ -41,7 +41,7 @@ impl SessionTools {
         let result = self.scope_audit().await?;
         json(&ScopeVerdict {
             within: result.violations.is_empty(),
-            scope: &access.scope,
+            scope: access.scope(),
             outside_scope: result.violations,
         })
     }
@@ -50,6 +50,44 @@ impl SessionTools {
     /// judgement of the node, which moves no grant.
     pub(super) async fn scope_audit(&self) -> Result<crate::scope::ScopeCheckResult, RunToolError> {
         Ok(self.judge_session(Settle::Dry, &[]).await?.scope)
+    }
+
+    /// A node's own session judged as its close judges it, using the shared
+    /// node judgement helper.
+    pub(super) async fn judge_node(&self) -> Result<crate::task_cycle::Judgement, RunToolError> {
+        let events = if self.node_scope.is_some()
+            || crate::task_cycle::Documents::any_handed(&self.declared, &self.node_kind)
+        {
+            self.events().await?
+        } else {
+            Vec::new()
+        };
+        let input = crate::run::node_judge::NodeJudgeInput {
+            node: &self.node,
+            node_kind: &self.node_kind,
+            declared: &self.declared,
+            cwd: &self.cwd,
+            run_dir: &self.host.run_dir,
+            max_artifact_bytes: self.host.max_artifact_bytes,
+            memo: &self.host.memo,
+            events: &events,
+            node_scope: self.node_scope.as_deref(),
+            staged: &[],
+            supervision: self.host.supervision(&self.stop),
+        };
+        crate::run::node_judge::judge_node_work(&input)
+            .await
+            .map_err(|err| match err {
+                crate::run::node_judge::NodeJudgeError::NoStartingTree => {
+                    RunToolError::NoStartingTree
+                }
+                crate::run::node_judge::NodeJudgeError::Check(source) => {
+                    RunToolError::Check { source }
+                }
+                crate::run::node_judge::NodeJudgeError::ScopeRequest(source) => {
+                    RunToolError::Criterion { source }
+                }
+            })
     }
 
     /// Asks for the scope to be widened. A task's request no work could get
@@ -130,11 +168,11 @@ impl From<RequestError> for RunToolError {
 
 /// A node's work against its scope, as `yunta_check_scope` answers it.
 #[derive(Serialize)]
-struct ScopeVerdict<'a> {
+struct ScopeVerdict {
     /// True when nothing the node changed lies outside its scope.
     within: bool,
     /// What the node may write: what it declared plus what was granted.
-    scope: &'a [ScopeGlob],
+    scope: Vec<ScopeGlob>,
     /// What it changed outside that scope.
     outside_scope: Vec<std::path::PathBuf>,
 }

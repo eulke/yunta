@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use yunta_core::diagnostic::{ArtifactFailure, FileProblem};
-use yunta_core::events::{CriterionUnpassablePayload, Decider, StopRefusal, StoredEvent};
+use yunta_core::events::{CriterionUnpassablePayload, Decider, StoredEvent};
 use yunta_core::expansion::{Ask, Bounds, Decision, Denial, Waiting};
 use yunta_core::protected::{Closing, Protected};
-use yunta_core::{ArtifactSpec, ContentHash, NodeId, NodeKind, ScopeGlob, SessionId, Task, TreeId};
+use yunta_core::{
+    ArtifactSpec, ContentHash, FormatNote, NodeId, NodeKind, ScopeGlob, SessionId, Task, TreeId,
+};
 
 use super::criteria::{post_check, PostCheck};
 use super::evidence::{refused_writes, Kept, Located};
@@ -55,34 +57,40 @@ pub(crate) enum Refusals<'a> {
     },
 }
 
+/// Classification of a document fault found during node judgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtifactFault {
+    Missing,
+    Refused,
+}
+
 /// A document a node's session owes its close, that the close would refuse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct DocumentFault {
     pub spec: String,
     pub failure: ArtifactFailure,
-    /// The refusal a stop states for this document. It is classified once,
-    /// where the fault is found. The state digest reads the failure alone, so
-    /// the classification is left out of it.
+    /// The classification for this document fault. The state digest reads the
+    /// failure alone, so the classification is left out of it.
     #[serde(skip)]
-    pub refusal: StopRefusal,
+    pub fault: ArtifactFault,
 }
 
 impl DocumentFault {
     /// A fault as the judgement states it: a document the session never handed
     /// over is missing, and one it handed over that the close refuses is refused.
     fn of(spec: &ArtifactSpec, failure: ArtifactFailure) -> Self {
-        let refusal = match &failure {
+        let fault = match &failure {
             ArtifactFailure::Undelivered { .. }
             | ArtifactFailure::File {
                 problem: FileProblem::Missing { .. },
                 ..
-            } => StopRefusal::ArtifactMissing,
-            _ => StopRefusal::ArtifactRefused,
+            } => ArtifactFault::Missing,
+            _ => ArtifactFault::Refused,
         };
         DocumentFault {
             spec: spec.to_string(),
             failure,
-            refusal,
+            fault,
         }
     }
 }
@@ -258,6 +266,39 @@ impl Judgement {
             .unwrap_or_default();
         ContentHash::sha256(&bytes)
     }
+}
+
+/// Whether any between-turn formatter note requires another agent turn
+/// (`Failed` or `TimedOut`). `Changed` alone does not trigger a turn because
+/// `judge_attempt` runs after formatting on the updated files.
+pub(crate) fn format_notes_require_turn(notes: &[FormatNote]) -> bool {
+    notes.iter().any(|note| {
+        matches!(
+            note,
+            FormatNote::Failed { .. } | FormatNote::TimedOut { .. }
+        )
+    })
+}
+
+/// State digest combining `judgement.state()` with any actionable formatter
+/// failures/timeouts so oscillation detection tracks both work and formatter
+/// outcomes.
+pub(crate) fn state_with_format_notes(judgement: &Judgement, notes: &[FormatNote]) -> ContentHash {
+    let base = judgement.state();
+    let actionable: Vec<&FormatNote> = notes
+        .iter()
+        .filter(|note| {
+            matches!(
+                note,
+                FormatNote::Failed { .. } | FormatNote::TimedOut { .. }
+            )
+        })
+        .collect();
+    if actionable.is_empty() {
+        return base;
+    }
+    let bytes = serde_json::to_vec(&(&base, &actionable)).unwrap_or_default();
+    ContentHash::sha256(&bytes)
 }
 
 /// A decision as the digest reads it: [`Decision`] has no wire form of its own.
@@ -436,9 +477,9 @@ mod tests {
             path: "notes.txt".to_string(),
             problem: FileProblem::Empty,
         };
-        let refusal = |failure| DocumentFault::of(&spec, failure).refusal;
-        assert_eq!(refusal(undelivered), StopRefusal::ArtifactMissing);
-        assert_eq!(refusal(never_produced), StopRefusal::ArtifactMissing);
-        assert_eq!(refusal(empty), StopRefusal::ArtifactRefused);
+        let fault = |failure| DocumentFault::of(&spec, failure).fault;
+        assert_eq!(fault(undelivered), ArtifactFault::Missing);
+        assert_eq!(fault(never_produced), ArtifactFault::Missing);
+        assert_eq!(fault(empty), ArtifactFault::Refused);
     }
 }

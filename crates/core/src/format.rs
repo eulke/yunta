@@ -1,12 +1,35 @@
-//! The sentences a session reads of a formatter's run.
+//! Formatter notes surfaced to an agent session between turns.
 //!
-//! The data is [`FormatNote`]. Its prose lives here alone, so the engine
-//! that records a note and the codec that delivers it never word one
-//! themselves.
+//! [`FormatNote`] is the structured outcome of running a project formatter
+//! on files written by a session, and its [`fmt::Display`] implementation
+//! formats the exact message handed to the session on the next turn.
 
 use std::fmt;
+use std::path::PathBuf;
 
-use super::answer::FormatNote;
+use serde::{Deserialize, Serialize};
+
+use crate::CommandName;
+
+/// Structured outcome of a formatter run on files touched by a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "note", rename_all = "snake_case")]
+pub enum FormatNote {
+    /// The formatter changed these files.
+    Changed {
+        run: CommandName,
+        paths: Vec<PathBuf>,
+    },
+    /// The formatter exited with `exit_code`; `printed` holds the last
+    /// lines it wrote, redacted.
+    Failed {
+        run: CommandName,
+        exit_code: i32,
+        printed: Vec<String>,
+    },
+    /// The formatter ran past its bound and was stopped after `after_ms`.
+    TimedOut { run: CommandName, after_ms: u64 },
+}
 
 impl fmt::Display for FormatNote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,8 +67,6 @@ impl fmt::Display for FormatNote {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CommandName;
-    use std::path::PathBuf;
 
     #[test]
     fn each_format_note_reads_as_the_session_is_told_it() {

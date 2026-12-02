@@ -15,7 +15,7 @@
    ✓ review@reviewer      2m00s  │              fixed: PackTarget and its path functions are now defined in crates/cli…
    ✓ review@reviewer-alt    42s  │
    ✓ conform                25s  │ review@reviewer-alt  crates/cli/src/pack/target.rs:29-33
- ▸ ⠴ fix-findings                │ Other user-level state resolves beneath YUNTA_HOME, but global_data_dir appends
+ ▸ ⠸ fix-findings                │ Other user-level state resolves beneath YUNTA_HOME, but global_data_dir appends
    ◌ lint                        │ ~/.yunta, so users who rely on YUNTA_HOME cannot find the global installation.
    ◌ fix-lint                    │
    ◌ tests                       │ what it is doing · 6 calls
@@ -31,6 +31,6 @@
                                  │ finding global-paths-ignore-yunta-home of `review@reviewer` answered fixed: Global…
                                  │
                                  │
- 26.9M tokens ▁▁▂▂▁█▁▁▁▂▁▁▁▁▁ · 1h09m at work · 38m51s waiting on you
+ 26.9M tokens ▁▁▂▂▁█▁▁▁▂▁▁▁▁▁ · 1h05m at work · 38m51s waiting on you
  ◆ EZRPE9 needs you: node `grill` failed: session `mock` refused the request (its credential was refused…  · a go there
  j k finding · tab nodes · s stats · q field, it keeps going                                        / anything · ? keys

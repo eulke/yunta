@@ -8,9 +8,11 @@
 mod actions;
 mod cases;
 mod process;
+mod read_back;
 mod retry;
 mod said;
 mod subject;
+mod turns;
 mod wire;
 
 use subject::{ClaudeCodeSubject, CodexSubject, MockSubject};
@@ -113,8 +115,8 @@ macro_rules! adapter_contract {
             }
 
             #[tokio::test]
-            async fn two_refused_stops_in_a_row_keep_the_session_alive() {
-                cases::two_refused_stops_in_a_row_keep_the_session_alive(&$subject).await
+            async fn a_session_takes_multiple_turns_in_order() {
+                turns::a_session_takes_multiple_turns_in_order(&$subject).await
             }
 
             #[tokio::test]

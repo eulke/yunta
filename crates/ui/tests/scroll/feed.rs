@@ -16,10 +16,10 @@ use super::look;
 /// Where the design's run stands at the target `board`: `implement` at work on its task,
 /// eight calls made. Four calls on, it stands at [`FOUR_CALLS_ON`]; at [`CHECKED_AGAIN`] its
 /// task was checked again in a session of its own, `implement` still at work.
-const FOUR_CALLS_ON: u64 = 104;
+const FOUR_CALLS_ON: u64 = 100;
 
 /// See [`FOUR_CALLS_ON`].
-const CHECKED_AGAIN: u64 = 112;
+const CHECKED_AGAIN: u64 = 106;
 
 /// The rows a run's pane is laid out in over its feed: the window's least, and a few rows of
 /// the loop's board above it.

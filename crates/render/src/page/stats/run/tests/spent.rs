@@ -45,7 +45,7 @@ fn designed() -> PathBuf {
 
 /// Where the design's run stands when its numbers are read: waiting on the person at its
 /// last gate, `ship`, where the design draws them.
-const AT_SHIP: u64 = 263;
+const AT_SHIP: u64 = 249;
 
 /// The design's run, its log cut at `seq`, framed and counted at its last event in the
 /// workflow its manifest froze: what the page reads of it.

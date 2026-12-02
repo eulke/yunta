@@ -4,8 +4,8 @@
  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  nothing needs you: it is moving
  implement · loop               executor on mock/mock-model
- ⠼ task-1  Write the greeting · attempt 1
- ⠼ task-2  Write the farewell · attempt 1
+ ⠸ task-1  Write the greeting · attempt 1
+ ⠸ task-2  Write the farewell · attempt 1
    what it is doing · 4 calls
    … 8 above
    write   task-2  farewell.txt

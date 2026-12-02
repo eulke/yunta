@@ -114,15 +114,15 @@ impl MockFixture {
     }
 
     /// Refuses what a fixture states that its CLI would not do: a declared
-    /// cause its message does not read as, and a run tool named by its
-    /// protocol name where the CLI prefixes the names of its tools.
+    /// cause its message does not read as, a run tool named by its protocol
+    /// name where the CLI prefixes the names of its tools, and invalid
+    /// single-turn vs `turns:` combinations.
     fn check(&self) -> Result<(), FixtureError> {
         let naming = self.dialect.capabilities().tool_naming;
         for session in &self.sessions {
-            session.outcome.check(self.dialect)?;
-            check::names(&session.steps, naming)?;
-            if let Some(stop) = &session.before_stop {
-                check::names(&stop.steps, naming)?;
+            for turn in session.resolved_turns()? {
+                turn.outcome.check(self.dialect)?;
+                check::names(&turn.steps, naming)?;
             }
         }
         Ok(())
@@ -202,8 +202,9 @@ fn single_session<E: serde::de::Error>(value: Value) -> Result<MockFixture, E> {
 }
 
 /// What one spawned session does: the model it announces, the events
-/// it emits, the files it writes, and how its stream ends. The agent
-/// is the request's, never the script's: the mock records what the
+/// it emits, the files it writes, and how its stream ends (either as a
+/// single-turn top-level script or as a multi-turn `turns:` list). The
+/// agent is the request's, never the script's: the mock records what the
 /// engine asked for and announces nothing of its own.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,38 +215,68 @@ pub struct SessionScript {
     pub steps: Vec<MockStep>,
     #[serde(default)]
     pub effects: Vec<MockEffect>,
-    pub outcome: MockOutcome,
-    /// Selects this script by a substring of the spawning request's own
-    /// prompt, instead of by call order: concurrent task dispatch means
-    /// several `spawn()` calls race, so pure declaration-order
-    /// consumption can no longer promise which request gets which
-    /// script. Absent — the vast majority of fixtures, unchanged — keeps
-    /// today's exact behavior: consumed strictly in declaration order,
-    /// among the other unmatched scripts.
+    #[serde(default)]
+    pub outcome: Option<MockOutcome>,
+    /// Multi-turn script list; mutually exclusive with top-level
+    /// `steps`/`effects`/`outcome`/`kill`.
+    #[serde(default)]
+    pub turns: Vec<TurnScript>,
+    /// Selects this script by a substring of Turn 1's prompt, instead of
+    /// by call order: concurrent task dispatch means several sessions
+    /// open at once, so pure declaration-order consumption can no longer
+    /// promise which request gets which script. Absent keeps declaration
+    /// order among the other unmatched scripts.
     #[serde(default)]
     pub match_prompt_contains: Option<String>,
-    /// Whether the session asks the engine before it stops, as a CLI's
-    /// stop hook does, and what it writes when it is sent back. Absent,
-    /// it stops without asking.
-    #[serde(default)]
-    pub before_stop: Option<MockStop>,
     /// Scripted `kill` behavior; absent, `kill` ends the session as usual.
     #[serde(default)]
     pub kill: Option<KillBehavior>,
 }
 
-/// A session that asks before it stops, and what it does the first time
-/// it is sent back, before it asks again — nothing, for one that asks
-/// again as it was.
-#[derive(Debug, Clone, Default, Deserialize)]
+/// One turn of a multi-turn scripted session: its steps, filesystem
+/// effects, terminal outcome, and optional `kill` behavior.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MockStop {
-    /// Files it writes, each asked about as its other writes are.
-    #[serde(default)]
-    pub writes: Vec<MockEffect>,
-    /// Steps it plays, after those writes.
+pub struct TurnScript {
     #[serde(default)]
     pub steps: Vec<MockStep>,
+    #[serde(default)]
+    pub effects: Vec<MockEffect>,
+    pub outcome: MockOutcome,
+    #[serde(default)]
+    pub kill: Option<KillBehavior>,
+}
+
+impl SessionScript {
+    /// Resolves this script into its ordered sequence of turns, supporting
+    /// both top-level single-turn fields and explicit `turns:`.
+    pub(crate) fn resolved_turns(&self) -> Result<Vec<TurnScript>, FixtureError> {
+        if !self.turns.is_empty() {
+            if self.outcome.is_some()
+                || !self.steps.is_empty()
+                || !self.effects.is_empty()
+                || self.kill.is_some()
+            {
+                return Err(FixtureError::Turns(
+                    "a session cannot define both `turns` and top-level \
+                     `steps`/`effects`/`outcome`/`kill`"
+                        .to_string(),
+                ));
+            }
+            return Ok(self.turns.clone());
+        }
+        let Some(outcome) = self.outcome.clone() else {
+            return Err(FixtureError::Turns(
+                "a session must define either `outcome` or a non-empty `turns` list".to_string(),
+            ));
+        };
+        Ok(vec![TurnScript {
+            steps: self.steps.clone(),
+            effects: self.effects.clone(),
+            outcome,
+            kill: self.kill,
+        }])
+    }
 }
 
 fn default_model() -> ModelName {

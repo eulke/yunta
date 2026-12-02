@@ -32,10 +32,10 @@ const APART: usize = 2;
 
 /// Whether a node's feed lists this moment: each call of its sessions, where each attempt
 /// opens and where it ends, and what the engine does there between the calls (a session
-/// opened, a write refused, a file formatted, a task's check and its result, an artifact
+/// opened, a write refused, a task's check and its result, an artifact
 /// handed over or refused, a finding, a scope asked and answered, a decision answered, the
 /// questions it asks a person and their answers). What a session reports spending, its notes, the runner and
-/// the context it was given, the rail's summary, a scope check's count and a task's moves
+/// the context it was given, a scope check's count and a task's moves
 /// stay out: a pane says them in its own parts, or no reader of a node's work acts on them.
 pub fn in_feed(happening: &Happening) -> bool {
     use node::happening::Happening as Node;
@@ -43,10 +43,7 @@ pub fn in_feed(happening: &Happening) -> bool {
     let listed = match happening {
         Happening::Session(it) => matches!(
             it,
-            Session::Opened { .. }
-                | Session::Called { .. }
-                | Session::Refused(_)
-                | Session::Formatted { .. }
+            Session::Opened { .. } | Session::Called { .. } | Session::Refused(_)
         ),
         Happening::Node(it) => matches!(
             it,

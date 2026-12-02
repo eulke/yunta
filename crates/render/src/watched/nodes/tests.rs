@@ -34,14 +34,14 @@ fn designed_rows(seq: u64, pointed: Option<&str>, look: &Look) -> Vec<String> {
 #[test]
 fn the_nodes_at_the_board_hang_the_loops_task_under_it_and_turn_on_it() {
     assert_eq!(
-        designed_rows(99, Some("implement"), &look(31)),
+        designed_rows(95, Some("implement"), &look(31)),
         [
             "  ✓ grill                  36s",
             "  ✓ brief                  22s",
             "  ✓ plan                 6m25s",
             "  ✓ spec                13m53s",
             "  ✓ approve-plan        10m05s",
-            "▸ ⠏ implement",
+            "▸ ⠴ implement",
             "   └─ ● global-pack-install",
             "  ◌ review@reviewer",
             "  ◌ review@reviewer-alt",
@@ -54,7 +54,7 @@ fn the_nodes_at_the_board_hang_the_loops_task_under_it_and_turn_on_it() {
             "  ◌ pr",
         ]
     );
-    let ascii = designed_rows(99, Some("implement"), &ascii());
+    let ascii = designed_rows(95, Some("implement"), &ascii());
     assert_eq!(
         ascii[5..7],
         ["* \\ implement", "   `- > global-pack-install"]
@@ -65,16 +65,16 @@ fn the_nodes_at_the_board_hang_the_loops_task_under_it_and_turn_on_it() {
 /// at work on the same frame, with how long it took after it once it finished.
 #[test]
 fn the_reviewers_keep_their_names_whole_in_the_column() {
-    let at_work = designed_rows(200, Some("review@reviewer"), &look(31));
+    let at_work = designed_rows(191, Some("review@reviewer"), &look(31));
     assert_eq!(
         at_work[7..10],
         [
-            "▸ ⠋ review@reviewer",
-            "  ⠋ review@reviewer-alt",
-            "  ⠋ conform"
+            "▸ ⠙ review@reviewer",
+            "  ⠙ review@reviewer-alt",
+            "  ⠙ conform"
         ]
     );
-    let finished = designed_rows(276, None, &look(31));
+    let finished = designed_rows(262, None, &look(31));
     assert_eq!(
         finished[7..9],
         [
@@ -213,10 +213,10 @@ fn the_node_the_run_waits_on_a_person_at_draws_needs_you() {
             &look(31),
         ))
     };
-    let scope = rows(118);
+    let scope = rows(112);
     assert_eq!(
         scope[5..7],
         ["  ◆ implement", "   └─ ▲ global-pack-install"]
     );
-    assert_eq!(rows(254)[13], "  ◆ tests");
+    assert_eq!(rows(240)[13], "  ◆ tests");
 }

@@ -43,6 +43,6 @@ pub use codex::{CodexAdapter, ID as CODEX_ID};
 pub use forge::{GitHubForge, MockForge, MockForgeState, MockPullRequest};
 pub use mock::{
     registry, FixtureError, MockAdapter, MockEffect, MockFixture, MockOutcome, MockStep,
-    OnInterrupt, RunPaths, SessionScript, CLAIMS_FILE as MOCK_CLAIMS_FILE, ID as MOCK_ID,
-    MOCK_SESSION_PREFIX,
+    OnInterrupt, RunPaths, SessionScript, TurnScript, CLAIMS_FILE as MOCK_CLAIMS_FILE,
+    ID as MOCK_ID, MOCK_SESSION_PREFIX,
 };

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use yunta_core::port::SessionRequest;
+use yunta_core::port::SessionOpenRequest;
 use yunta_core::rail::{RailCommand, RailEndpoint};
 use yunta_core::{Result, Secret, SessionId};
 
@@ -16,7 +16,11 @@ impl MockAdapter {
     /// the hook judges needs its hook, and the planner refuses without one. A
     /// session that judges no write through a hook never asks the engine, so
     /// it is planned under a hook that is never run.
-    pub(super) fn plan(&self, req: &SessionRequest, resume: Option<&SessionId>) -> Result<Plan> {
+    pub(super) fn plan(
+        &self,
+        req: &SessionOpenRequest,
+        resume: Option<&SessionId>,
+    ) -> Result<Plan> {
         let dialect = self.fixture.dialect();
         if self.asks_per_write() {
             return dialect.plan(&self.settings, req, resume);

@@ -36,8 +36,11 @@ async fn a_run_tool_call_leaves_once_the_engine_read_what_the_session_said() {
         url: format!("http://{}/mcp", endpoint.local_addr().unwrap()),
         token: Secret::new("token".to_string()),
     });
-    let mut session = mock.spawn(req).await.unwrap();
-    let mut events = session.events();
+    let mut session = mock.open_session(req).await.unwrap();
+    let mut turn_req = turn_request("do the thing");
+    turn_req.budget.timeout = Some(CALL_TIMEOUT);
+    let mut turn = session.send_turn(turn_req).await.unwrap();
+    let mut events = turn.events();
 
     let opened = events.next().await;
     let read = events.next().await;
@@ -65,8 +68,12 @@ async fn a_hook_is_asked_once_the_engine_read_the_sessions_opening() {
     let asked = Arc::new(Notify::new());
     let mut req = request(dir.path().to_path_buf());
     req.rail = Some(hook(Arc::clone(&asked)).await);
-    let mut session = mock.spawn(req).await.unwrap();
-    let mut events = session.events();
+    let mut session = mock.open_session(req).await.unwrap();
+    let mut turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let mut events = turn.events();
 
     let opened = events.next().await;
     assert!(

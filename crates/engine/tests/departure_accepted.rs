@@ -44,18 +44,20 @@ fn departing(from: &str, expect: &str) -> String {
     plan_session(PLAN)
         + &format!(
             "  - match_prompt_contains: \"`greet`\"
-    effects:
-      - {{ path: greeting.txt, content: \"Hi\" }}
-    steps:
-      - type: run_tool
-        tool: yunta_declare_deviation
-{expect}        arguments:
-          kind: departure
-          from: {from}
-          planned: \"the greeting says Hello\"
-          instead: \"it says Hi\"
-          why: \"the brief asks for Hi\"
-    outcome: {{ type: completed, summary: wrote-hi }}
+    turns:
+      - effects:
+          - {{ path: greeting.txt, content: \"Hi\" }}
+        steps:
+          - type: run_tool
+            tool: yunta_declare_deviation
+{expect}            arguments:
+              kind: departure
+              from: {from}
+              planned: \"the greeting says Hello\"
+              instead: \"it says Hi\"
+              why: \"the brief asks for Hi\"
+        outcome: {{ type: completed, summary: wrote-hi }}
+      - outcome: {{ type: completed, summary: unchanged }}
 "
         )
 }
@@ -162,7 +164,7 @@ async fn a_departure_from_the_suite_the_run_measured_is_refused() {
     let config = format!("{MOCK_CONFIG}baseline:\n  suite: \"true\"\n");
     // The work says Hello: the plan's criteria pass, and the suite is
     // the only thing the session departs from.
-    let fixture = departing("{ criterion: \"true\" }", "        expect: refused\n")
+    let fixture = departing("{ criterion: \"true\" }", "            expect: refused\n")
         .replace("content: \"Hi\"", "content: \"Hello\"");
     let bench = Bench::new();
     let RunReport { terminal, state } = bench.run_with_config(WORKFLOW, &fixture, &config).await;

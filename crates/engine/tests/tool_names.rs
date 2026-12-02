@@ -48,12 +48,7 @@ async fn every_text_a_session_is_shown_names_a_run_tool_the_way_its_cli_does() {
     let RunReport { terminal, .. } = bench.run(WORKFLOW, &fixture()).await;
     assert_eq!(terminal, RunTerminal::Finished);
 
-    let prompts: Vec<String> = bench
-        .mock()
-        .requests_seen()
-        .into_iter()
-        .map(|request| request.prompt)
-        .collect();
+    let prompts = bench.mock().prompts_seen();
     let [planner, task] = prompts.as_slice() else {
         panic!("two sessions: {prompts:#?}");
     };

@@ -153,15 +153,10 @@ pub(crate) fn open(session_id: &SessionId, model: Option<&ModelName>) -> Vec<Str
 }
 
 /// What the CLI sends its hook on stdin for `event`: the session asking, and
-/// the call the hook judges, a write to `path` or the session's stop.
+/// the write call to `path`.
 pub(crate) fn hook_stdin(event: RailEvent, session: &SessionId, path: &Path) -> Vec<u8> {
     let call = match event {
-        RailEvent::BeforeStop => json!({
-            "session_id": session.as_str(),
-            "hook_event_name": "Stop",
-            "stop_hook_active": false,
-        }),
-        RailEvent::BeforeWrite | RailEvent::AfterWrite => json!({
+        RailEvent::BeforeWrite => json!({
             "session_id": session.as_str(),
             "tool_name": "Write",
             "tool_input": { "file_path": path.display().to_string() },

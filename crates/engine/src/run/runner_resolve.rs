@@ -214,7 +214,7 @@ fn capability_missing(node: &NodeId, adapter: &AdapterId, used_for: CapabilityUs
 pub(crate) fn run_tools_allowed(
     ctx: &RunCtx<'_>,
     node: &Node,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn yunta_core::port::ProviderRuntime,
 ) -> Result<(), RunToolsSetupError> {
     if adapter
         .capabilities()
@@ -254,7 +254,7 @@ pub(crate) fn run_tools_allowed(
 pub(super) async fn report_declarative_network(
     ctx: &RunCtx<'_>,
     node: &Node,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn yunta_core::port::ProviderRuntime,
 ) -> Result<(), RunError> {
     // Only an explicit `network: false` asks for isolation; a node that
     // never mentions the network declares no policy to degrade.

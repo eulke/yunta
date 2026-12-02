@@ -8,7 +8,7 @@
   needs you, oldest first                                                     |                reroute
     ? EZRPE9 quick     = . .. o .       node `grill` failed: session...  40d  |   tokens       26.1M in / 1.06M out
     ? C0NS0E default   == .             node `approve` wants an exte...   1h  |                (25M cached)
-    ? T0KENS default   == .             its token budget is spent (...    1h  |   time         1h12m at work, 38m51s
+    ? T0KENS default   == .             its token budget is spent (...    1h  |   time         1h07m at work, 38m51s
     ? B10CKD default   == .             no node is runnable: `ship`...    1h  |                waiting on you
                                                                               |   slowest      implement 41m05s, spec
   stalled                                                                     |                13m53s, plan 6m25s

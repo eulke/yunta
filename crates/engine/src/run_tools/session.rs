@@ -15,21 +15,23 @@
 //! content block the agent reads.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::catalog::RunTool;
 pub(crate) use super::error::RunToolError;
 use super::words;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResult, ContentBlock, ListResourcesResult, ListToolsResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, Resource,
+    ResourceContents,
 };
 use rmcp::model::{ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{EventPayload, StoredEvent};
-use yunta_core::{ArtifactSpec, NodeId, NodeKind};
+use yunta_core::{ArtifactSpec, NodeId, NodeKind, SkillName};
 
 use super::host::{NodeScopeAccess, RunToolsAccess, RunToolsHost, TaskAccess};
 use crate::run_log::RunLog;
@@ -75,6 +77,8 @@ pub(super) struct SessionTools {
     /// The calls this server was reached by, and which of them have not
     /// finished with success.
     pub(super) arrivals: Arc<Arrivals>,
+    /// Resolved skill directories served as MCP `skill://<name>/<rel>` resources.
+    pub(super) skills: Vec<(SkillName, PathBuf)>,
 }
 
 impl SessionTools {
@@ -96,6 +100,7 @@ impl SessionTools {
             node_kind,
             declared,
             naming,
+            skills,
         } = access;
         SessionTools {
             host,
@@ -110,6 +115,7 @@ impl SessionTools {
             rails,
             listed,
             arrivals,
+            skills,
         }
     }
 
@@ -187,7 +193,16 @@ impl SessionTools {
 
 impl ServerHandler for SessionTools {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let caps = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        let config = ServerConfig::new(caps);
+        if self.skills.is_empty() {
+            config
+        } else {
+            config.with_instructions(words::skill_instructions(&self.skills))
+        }
     }
 
     async fn list_tools(
@@ -198,6 +213,81 @@ impl ServerHandler for SessionTools {
         self.listed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(yunta_mcp_protocol::tool_list(super::catalog::mounted(self)))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut resources = Vec::new();
+        for (skill_name, skill_dir) in &self.skills {
+            let files = crate::frozen::listing::files(
+                skill_dir,
+                crate::frozen::listing::SymlinkPolicy::FollowFiles,
+            )
+            .await
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+            for rel in files {
+                let rel_unix = rel.to_string_lossy().replace('\\', "/");
+                let uri = format!("skill://{skill_name}/{rel_unix}");
+                let name = format!("{skill_name}/{rel_unix}");
+                let mut resource = Resource::new(uri, name);
+                if let Some(mime) = mime_for(&rel) {
+                    resource = resource.with_mime_type(mime);
+                }
+                if let Ok(meta) = tokio::fs::metadata(skill_dir.join(&rel)).await {
+                    resource = resource.with_size(meta.len());
+                }
+                resources.push(resource);
+            }
+        }
+        Ok(yunta_mcp_protocol::resource_list(resources))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let (skill_name, rel_str) = parse_skill_uri(&request.uri)?;
+        let (_, skill_dir) = self
+            .skills
+            .iter()
+            .find(|(name, _)| name.as_str() == skill_name)
+            .ok_or_else(|| {
+                McpError::resource_not_found(format!("unknown skill `{skill_name}`"), None)
+            })?;
+        let files = crate::frozen::listing::files(
+            skill_dir,
+            crate::frozen::listing::SymlinkPolicy::FollowFiles,
+        )
+        .await
+        .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let matched = files
+            .into_iter()
+            .find(|rel| rel.to_string_lossy().replace('\\', "/") == rel_str)
+            .ok_or_else(|| {
+                McpError::resource_not_found(
+                    format!("skill resource `{}` not found", request.uri),
+                    None,
+                )
+            })?;
+        let bytes = tokio::fs::read(skill_dir.join(&matched))
+            .await
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        let contents = match String::from_utf8(bytes) {
+            Ok(text) => {
+                let mut contents = ResourceContents::text(text, request.uri);
+                if let Some(mime) = mime_for(&matched) {
+                    contents = contents.with_mime_type(mime);
+                }
+                contents
+            }
+            Err(err) => ResourceContents::blob(encode_base64(err.as_bytes()), request.uri)
+                .with_mime_type("application/octet-stream"),
+        };
+        Ok(yunta_mcp_protocol::resource_read(vec![contents]).into())
     }
 
     async fn call_tool(
@@ -217,24 +307,7 @@ impl ServerHandler for SessionTools {
             ));
         };
         self.arrivals.reached(tool);
-        // Exhaustive over the same set the catalog mounts from, so a
-        // tool offered without an answer here does not compile.
-        let outcome = match tool {
-            RunTool::CheckArtifact => self.check_artifact(&args).await,
-            RunTool::PostFinding => self.post_finding(args).await,
-            RunTool::UpdateFinding => self.update_finding(args).await,
-            RunTool::WithdrawFinding => self.withdraw_finding(args).await,
-            RunTool::Findings => self.findings_standing().await,
-            RunTool::AnswerFinding => self.answer_finding(args).await,
-            RunTool::GetBlackboard => self.get_blackboard().await,
-            RunTool::TaskStatus => self.task_status().await,
-            RunTool::Task => self.task().await,
-            RunTool::CheckTask => self.check_task().await,
-            RunTool::CheckScope => self.check_scope().await,
-            RunTool::RequestScopeExpansion => self.request_scope_expansion(args).await,
-            RunTool::DeclareDeviation => self.declare_deviation(args).await,
-            RunTool::Submit(kind) => self.submit(kind, args).await,
-        };
+        let outcome = self.dispatch_tool(tool, args).await;
         Ok(match outcome {
             Ok(text) => {
                 self.arrivals.answered(tool);
@@ -251,6 +324,95 @@ impl ServerHandler for SessionTools {
             }
         })
     }
+}
+
+impl SessionTools {
+    async fn dispatch_tool(
+        &self,
+        tool: RunTool,
+        args: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<String, RunToolError> {
+        match tool {
+            RunTool::CheckArtifact => self.check_artifact(&args).await,
+            RunTool::PostFinding => self.post_finding(args).await,
+            RunTool::UpdateFinding => self.update_finding(args).await,
+            RunTool::WithdrawFinding => self.withdraw_finding(args).await,
+            RunTool::Findings => self.findings_standing().await,
+            RunTool::AnswerFinding => self.answer_finding(args).await,
+            RunTool::GetBlackboard => self.get_blackboard().await,
+            RunTool::TaskStatus => self.task_status().await,
+            RunTool::Task => self.task().await,
+            RunTool::CheckTask => self.check_task().await,
+            RunTool::CheckScope => self.check_scope().await,
+            RunTool::RequestScopeExpansion => self.request_scope_expansion(args).await,
+            RunTool::DeclareDeviation => self.declare_deviation(args).await,
+            RunTool::Submit(kind) => self.submit(kind, args).await,
+        }
+    }
+}
+
+/// Parses and validates a `skill://<name>/<rel_path>` URI, rejecting path traversal.
+fn parse_skill_uri(uri: &str) -> Result<(&str, &str), McpError> {
+    let rest = uri
+        .strip_prefix("skill://")
+        .ok_or_else(|| McpError::invalid_params("skill URI must start with `skill://`", None))?;
+    let (skill_name, rel_str) = rest.split_once('/').ok_or_else(|| {
+        McpError::invalid_params("skill URI must have form `skill://<name>/<path>`", None)
+    })?;
+    if skill_name.is_empty() || rel_str.is_empty() || rel_str.contains('\\') {
+        return Err(McpError::invalid_params("invalid skill resource URI", None));
+    }
+    for component in Path::new(rel_str).components() {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(McpError::invalid_params(
+                "skill resource path must not contain traversal or root components",
+                None,
+            ));
+        }
+    }
+    Ok((skill_name, rel_str))
+}
+
+fn mime_for(path: &Path) -> Option<&'static str> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("md" | "markdown") => Some("text/markdown"),
+        Some("json") => Some("application/json"),
+        Some("yaml" | "yml" | "toml" | "txt" | "rs" | "sh" | "py" | "ts" | "js") => {
+            Some("text/plain")
+        }
+        _ => None,
+    }
+}
+
+/// Encodes arbitrary bytes in standard RFC 4648 base64 without panic-prone indexing.
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    /// Mask selecting the low 6 bits for each base64 index.
+    const SIX_BIT_MASK: usize = 0x3f;
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = *chunk.first().unwrap_or(&0) as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        let i0 = (n >> 18) & SIX_BIT_MASK;
+        let i1 = (n >> 12) & SIX_BIT_MASK;
+        let i2 = (n >> 6) & SIX_BIT_MASK;
+        let i3 = n & SIX_BIT_MASK;
+        out.push(char::from(*TABLE.get(i0).unwrap_or(&b'=')));
+        out.push(char::from(*TABLE.get(i1).unwrap_or(&b'=')));
+        if chunk.len() > 1 {
+            out.push(char::from(*TABLE.get(i2).unwrap_or(&b'=')));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(*TABLE.get(i3).unwrap_or(&b'=')));
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Calls to each run tool that reached this server and have not finished with success.

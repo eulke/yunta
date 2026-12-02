@@ -43,7 +43,7 @@ pub(super) async fn execute_loop(
     prompt: &PromptSource,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<NodeEnd, RunError> {
-    let mut prep = match prepare_loop(ctx, node, prompt).await? {
+    let mut prep = match Box::pin(prepare_loop(ctx, node, prompt)).await? {
         LoopReady::Go(prep) => *prep,
         LoopReady::Ended(end) => return Ok(end),
     };
@@ -66,7 +66,7 @@ pub(super) async fn execute_loop(
         let view = ctx.run_view().await?;
         let batch = select_batch(&prep.tasks, &view.state, prep.concurrency);
         if batch.is_empty() {
-            match idle_round(ctx, node, &mut prep, &mut state, &view).await? {
+            match Box::pin(idle_round(ctx, node, &mut prep, &mut state, &view)).await? {
                 Some(end) => return Ok(end),
                 None => continue,
             }
@@ -74,11 +74,14 @@ pub(super) async fn execute_loop(
         if let Some(end) = past_cap(ctx, node, &prep, &mut state).await? {
             return Ok(end);
         }
-        let departures =
-            match batch_round(ctx, node, &prep, &mut state, &view, &batch, cancel).await? {
-                Step::Value(departures) => departures,
-                Step::Ended(end) => return Ok(end),
-            };
+        let departures = match Box::pin(batch_round(
+            ctx, node, &prep, &mut state, &view, &batch, cancel,
+        ))
+        .await?
+        {
+            Step::Value(departures) => departures,
+            Step::Ended(end) => return Ok(end),
+        };
         if let Some(end) = depart_batch(ctx, node, &mut prep, state.tokens, departures).await? {
             return Ok(end);
         }
@@ -88,7 +91,7 @@ pub(super) async fn execute_loop(
 /// Everything one loop invocation resolves once, before its first iteration.
 struct LoopPrep<'a> {
     instruction: String,
-    adapter: std::sync::Arc<dyn yunta_core::port::Adapter>,
+    adapter: std::sync::Arc<dyn yunta_core::port::ProviderRuntime>,
     setup: crate::task_cycle::SessionSetup,
     /// The registered document, as its planner wrote it.
     document: TasksFile,

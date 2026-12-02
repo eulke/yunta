@@ -22,10 +22,10 @@ const SIDE: usize = 31;
 
 /// Where the design's run stands once `conform`, the last of its three reviewers at work,
 /// finished, the other two still at work.
-const CONFORM_FINISHED: u64 = 204;
+const CONFORM_FINISHED: u64 = 194;
 
 /// Where it stands once both other reviewers finished and `fix-findings` started.
-const FIX_FINDINGS_STARTED: u64 = 213;
+const FIX_FINDINGS_STARTED: u64 = 201;
 
 /// The node the trail names after the run's handle, where it names one.
 fn named(screen: &RunScreen) -> Option<String> {

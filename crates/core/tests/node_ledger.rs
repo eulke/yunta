@@ -223,69 +223,6 @@ fn heard(events: &[SessionEvent]) -> NodeLedger {
     ledger
 }
 
-/// The sample session the attempt opened, with the model it named cleared.
-fn opened_without_model() -> SessionEvent {
-    let SessionEvent::Opened(mut opened) = sampled_session("agent_session_opened") else {
-        panic!("the registry samples an opened session");
-    };
-    opened.model = None;
-    SessionEvent::Opened(opened)
-}
-
-#[test]
-fn a_rail_summary_fills_the_model_its_open_session_opened_without() {
-    let ledger = heard(&[opened_without_model(), sampled_session("rail_summary")]);
-    let sessions = &ledger
-        .get(&NodeId::from_static("compare"))
-        .unwrap()
-        .sessions;
-    assert_eq!(
-        sessions[0].model.as_ref().map(ToString::to_string),
-        Some("mock-model".to_string())
-    );
-}
-
-#[test]
-fn a_rail_summary_keeps_the_model_its_session_reported_at_opening() {
-    let SessionEvent::Opened(mut opened) = sampled_session("agent_session_opened") else {
-        panic!("the registry samples an opened session");
-    };
-    opened.model = Some("opened-model".parse().unwrap());
-    let ledger = heard(&[
-        SessionEvent::Opened(opened),
-        sampled_session("rail_summary"),
-    ]);
-    let sessions = &ledger
-        .get(&NodeId::from_static("compare"))
-        .unwrap()
-        .sessions;
-    assert_eq!(
-        sessions[0].model.as_ref().map(ToString::to_string),
-        Some("opened-model".to_string())
-    );
-}
-
-#[test]
-fn a_rail_summary_for_another_session_fills_nothing() {
-    let SessionEvent::RailSummary(mut summary) = sampled_session("rail_summary") else {
-        panic!("the registry samples a rail summary");
-    };
-    summary.session_id = "sess-2".into();
-    let ledger = heard(&[opened_without_model(), SessionEvent::RailSummary(summary)]);
-    let sessions = &ledger
-        .get(&NodeId::from_static("compare"))
-        .unwrap()
-        .sessions;
-    assert_eq!(sessions[0].model, None);
-}
-
-#[test]
-fn a_rail_summary_with_no_open_session_changes_nothing() {
-    let ledger = heard(&[sampled_session("rail_summary")]);
-    let record = ledger.get(&NodeId::from_static("compare")).unwrap();
-    assert!(record.sessions.is_empty());
-}
-
 #[test]
 fn a_node_keeps_each_model_its_sessions_reported_once() {
     let SessionEvent::Opened(mut first) = sampled_session("agent_session_opened") else {
@@ -298,14 +235,6 @@ fn a_node_keeps_each_model_its_sessions_reported_once() {
     let record = ledger.get(&NodeId::from_static("compare")).unwrap();
     let models: Vec<String> = record.models.iter().map(ToString::to_string).collect();
     assert_eq!(models, ["opened-model"]);
-}
-
-#[test]
-fn a_node_keeps_the_model_the_rail_heard_for_a_session_that_opened_without_one() {
-    let ledger = heard(&[opened_without_model(), sampled_session("rail_summary")]);
-    let record = ledger.get(&NodeId::from_static("compare")).unwrap();
-    let models: Vec<String> = record.models.iter().map(ToString::to_string).collect();
-    assert_eq!(models, ["mock-model"]);
 }
 
 /// Folds node and session events onto `node`, in order.

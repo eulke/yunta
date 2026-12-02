@@ -37,10 +37,17 @@ sessions:
 "#,
     )
     .unwrap();
-    let mut session = mock.spawn(request(dir.path().to_path_buf())).await.unwrap();
+    let mut session = mock
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let mut turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
 
     session.interrupt().await.unwrap();
-    let events: Vec<AgentEvent> = session.events().collect().await;
+    let events: Vec<AgentEvent> = turn.events().collect().await;
 
     assert!(
         matches!(events.as_slice(), [AgentEvent::SessionOpened { .. }]),
@@ -67,8 +74,15 @@ sessions:
 "#,
     )
     .unwrap();
-    let mut session = mock.spawn(request(dir.path().to_path_buf())).await.unwrap();
-    session.events().collect::<Vec<_>>().await;
+    let mut session = mock
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let _ = drain_turn(turn).await;
 
     let killed = session.kill().await;
 
@@ -99,12 +113,19 @@ sessions:
 "#,
     )
     .unwrap();
-    let mut session = mock.spawn(request(dir.path().to_path_buf())).await.unwrap();
+    let mut session = mock
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let mut turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
 
     session.interrupt().await.unwrap();
     assert!(session.kill().await.is_err(), "a refused kill is an error");
 
-    let mut events = session.events();
+    let mut events = turn.events();
     let opened = events.next().await;
     assert!(
         matches!(opened, Some(AgentEvent::SessionOpened { .. })),
@@ -118,7 +139,7 @@ sessions:
 
 /// One session of `mock`, opened in `dir` and drained to its end.
 async fn play_once(mock: &MockAdapter, dir: &Path) -> Vec<AgentEvent> {
-    let session = mock.spawn(request(dir.to_path_buf())).await.unwrap();
+    let session = mock.open_session(request(dir.to_path_buf())).await.unwrap();
     drain(session).await
 }
 
@@ -216,7 +237,11 @@ async fn a_claim_whose_ledger_cannot_be_written_fails_the_spawn() {
         .keeping_claims(ledger)
         .unwrap();
 
-    let refused = mock.spawn(request(dir.path().to_path_buf())).await.err();
+    let mut session = mock
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let refused = session.send_turn(turn_request("do the thing")).await.err();
 
     assert!(
         matches!(refused, Some(AdapterError::AdapterIo { .. })),

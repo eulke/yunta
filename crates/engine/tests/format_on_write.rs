@@ -1,11 +1,14 @@
-//! What a session writes is formatted the moment it writes it, by the
-//! command the project's `format:` rule names for that file — and the
-//! session hears of it only when something changed, or the command failed
-//! or was stopped at its bound.
+//! What a session writes is formatted between turns by the command the
+//! project's `format:` rule names for that file — before criteria or node
+//! completion checks run — and the session hears of any failure, timeout, or
+//! change accompanying a follow-up turn.
 
-use yunta_core::events::{EventPayload, SessionEvent, WriteFormattedPayload};
+use std::time::Instant;
+
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{git, Bench};
+
+use crate::common::{plan_session, task_yaml};
 
 /// Uppercases every file it is handed; exits 1 on one named `bad.txt`.
 const UPPER: &str = "for f in \"$@\"; do\n  [ \"$f\" = bad.txt ] && { echo 'bad.txt: cannot format' >&2; exit 1; }\n  tr a-z A-Z < \"$f\" > \"$f.up\" && mv \"$f.up\" \"$f\"\ndone\n";
@@ -20,22 +23,20 @@ format:
   - { paths: [\"*.txt\"], run: upper }
 ";
 
+const TASK_CONFIG: &str = "\
+runners:
+  planner:
+    - { adapter: mock, model: mock-model }
+  executor:
+    - { adapter: mock, model: mock-model }
+commands:
+  upper: \"sh upper.sh\"
+format:
+  - { paths: [\"*.txt\"], run: upper }
+";
+
 const WORKFLOW: &str =
     "name: w\nnodes:\n  - { id: write, kind: prompt, runner: executor, prompt: \"Write.\" }\n";
-
-/// Every format the run recorded, in order.
-fn formatted(bench: &Bench) -> Vec<WriteFormattedPayload> {
-    bench
-        .events()
-        .into_iter()
-        .filter_map(|event| match event.payload() {
-            Some(EventPayload::Session(SessionEvent::WriteFormatted(formatted))) => {
-                Some(formatted.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
 
 async fn bench() -> Bench {
     let bench = Bench::new();
@@ -55,42 +56,58 @@ async fn a_written_file_a_rule_covers_is_formatted_and_one_no_rule_covers_is_lef
     let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
 
     assert_eq!(terminal, RunTerminal::Finished);
-    let formatted = formatted(&bench);
-    let seen: Vec<(Vec<String>, Vec<String>, i32)> = formatted
-        .iter()
-        .map(|f| {
-            let names = |paths: &[std::path::PathBuf]| {
-                paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-            };
-            (names(&f.paths), names(&f.changed), f.exit_code)
-        })
-        .collect();
     assert_eq!(
-        seen,
-        vec![
-            (vec!["a.txt".to_string()], vec!["a.txt".to_string()], 0),
-            (vec!["c.txt".to_string()], vec![], 0),
-        ],
-        "`b.md` is no rule's; `c.txt` was already as the rule leaves it"
+        std::fs::read_to_string(bench.worktree.join("a.txt")).unwrap(),
+        "HELLO",
+        "`a.txt` matches `*.txt` so it is uppercased"
     );
-    assert!(formatted.iter().all(|f| f.run.as_str() == "upper"));
+    assert_eq!(
+        std::fs::read_to_string(bench.worktree.join("b.md")).unwrap(),
+        "hello",
+        "`b.md` matches no rule so it is left alone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(bench.worktree.join("c.txt")).unwrap(),
+        "ALREADY",
+        "`c.txt` was already formatted"
+    );
+    assert!(
+        bench.events().iter().all(|event| {
+            event.payload().is_none_or(|p| {
+                p.kind_name() != "write_formatted" && p.kind_name() != "rail_summary"
+            })
+        }),
+        "legacy formatter and rail summary events are never emitted"
+    );
 }
 
 #[tokio::test]
-async fn a_formatter_that_fails_is_recorded_with_its_exit_and_the_session_goes_on() {
+async fn a_formatter_that_fails_triggers_a_follow_up_turn_with_its_output() {
     let bench = bench().await;
-    let fixture = "dialect: claude-code\neffects:\n  - { path: bad.txt, content: \"x\" }\noutcome: { type: completed, summary: wrote }\n";
+    let fixture = "\
+dialect: claude-code
+sessions:
+  - turns:
+      - effects:
+          - { path: bad.txt, content: \"x\" }
+        outcome: { type: completed, summary: wrote }
+      - outcome: { type: completed, summary: unchanged }
+";
 
     let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
 
     assert_eq!(terminal, RunTerminal::Finished);
-    let formatted = formatted(&bench);
-    assert_eq!(formatted.len(), 1);
-    assert_eq!(formatted[0].exit_code, 1);
-    assert!(formatted[0].changed.is_empty());
+    let prompts = bench.mock().prompts_seen();
+    assert_eq!(
+        prompts.len(),
+        2,
+        "failed formatter sends a follow-up turn: {prompts:?}"
+    );
+    assert!(
+        prompts[1].contains("bad.txt: cannot format"),
+        "follow-up turn includes the formatter stderr: {}",
+        prompts[1]
+    );
 }
 
 #[tokio::test]
@@ -102,61 +119,134 @@ async fn a_run_without_format_rules_formats_nothing() {
     let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, config).await;
 
     assert_eq!(terminal, RunTerminal::Finished);
-    assert!(formatted(&bench).is_empty());
-    assert!(
-        !bench.mock().requests_seen()[0].formats,
-        "no hook after a write is installed"
+    assert_eq!(
+        std::fs::read_to_string(bench.worktree.join("a.txt")).unwrap(),
+        "hello"
     );
+    assert_eq!(bench.mock().prompts_seen().len(), 1);
 }
 
 #[tokio::test]
-async fn a_formatter_past_its_bound_is_stopped_and_recorded_as_stopped() {
+async fn a_formatter_past_its_bound_is_stopped_and_reported_on_follow_up_turn() {
     let bench = bench().await;
     // The shell comment swallows the path the engine appends to the command.
     let config = "runners:\n  executor:\n    - { adapter: mock, model: mock-model }\ncommands:\n  slow: \"sleep 6 #\"\nformat:\n  - { paths: [\"*.txt\"], run: slow }\n";
-    let fixture = "dialect: claude-code\neffects:\n  - { path: a.txt, content: \"x\" }\noutcome: { type: completed, summary: wrote }\n";
+    let fixture = "\
+dialect: claude-code
+sessions:
+  - turns:
+      - effects:
+          - { path: a.txt, content: \"x\" }
+        outcome: { type: completed, summary: wrote }
+      - outcome: { type: completed, summary: done }
+";
 
+    let started = Instant::now();
     bench.run_with_config(WORKFLOW, fixture, config).await;
+    let elapsed = started.elapsed();
 
-    let formatted = formatted(&bench);
-    assert_eq!(formatted[0].exit_code, -2);
     assert!(
-        formatted[0].duration_ms < 10_000,
-        "the bound stops it at 5 s"
+        elapsed.as_secs() < 12,
+        "the bound stops both turns promptly at ~5 s each: {elapsed:?}"
+    );
+    let prompts = bench.mock().prompts_seen();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(
+        prompts[1].contains("did not finish formatting"),
+        "follow-up turn reports the formatter timeout: {}",
+        prompts[1]
+    );
+}
+
+#[tokio::test]
+async fn between_turn_formatter_runs_before_task_criteria() {
+    let bench = bench().await;
+    let workflow = "\
+name: w
+nodes:
+  - id: plan
+    kind: prompt
+    runner: planner
+    prompt: \"Plan.\"
+    artifacts:
+      produces: [tasks]
+  - id: implement
+    kind: loop
+    runner: executor
+    depends_on: [plan]
+    until: all_tasks_complete
+    prompt: \"Do it.\"
+";
+    let mut fixture = plan_session(&format!(
+        "tasks:\n{}",
+        task_yaml(
+            "task-f",
+            "format-first",
+            "a.txt",
+            "test \\\"$(cat a.txt)\\\" = HELLO"
+        )
+    ));
+    fixture.push_str(
+        "  - match_prompt_contains: \"task-f\"\n    effects:\n      - { path: a.txt, content: \"hello\" }\n    outcome: { type: completed, summary: wrote }\n",
+    );
+
+    let RunReport { terminal, .. } = bench.run_with_config(workflow, &fixture, TASK_CONFIG).await;
+
+    assert_eq!(terminal, RunTerminal::Finished);
+    assert_eq!(
+        bench.mock().prompts_seen().len(),
+        2,
+        "the criterion passed on turn 1 because formatting ran before judging"
+    );
+}
+
+#[tokio::test]
+async fn an_in_scope_symlink_and_symlinked_dir_are_not_formatted() {
+    let bench = bench().await;
+    let parent = bench.worktree.parent().unwrap();
+    let outside = parent.join("outside.txt");
+    let outside_dir = parent.join("outside_dir");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_nested = outside_dir.join("b.txt");
+    std::fs::write(&outside, "secret lowercase\n").unwrap();
+    std::fs::write(&outside_nested, "dir lowercase\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside.txt", bench.worktree.join("a.txt")).unwrap();
+        std::os::unix::fs::symlink("../outside_dir", bench.worktree.join("sub")).unwrap();
+    }
+    let fixture = "dialect: claude-code\nsteps:\n  - { type: file_call, action: write, path: a.txt }\n  - { type: file_call, action: write, path: sub/b.txt }\noutcome: { type: completed, summary: wrote }\n";
+
+    let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
+
+    assert_eq!(terminal, RunTerminal::Finished);
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "secret lowercase\n"
     );
     assert_eq!(
-        serde_json::to_value(&formatted[0]).unwrap()["timed_out"],
-        true
+        std::fs::read_to_string(&outside_nested).unwrap(),
+        "dir lowercase\n"
     );
+    assert_eq!(bench.mock().prompts_seen().len(), 1);
 }
 
 #[tokio::test]
-async fn a_failed_formatter_keeps_what_it_printed() {
+async fn a_symlink_to_a_protected_tree_is_not_formatted() {
     let bench = bench().await;
-    let fixture = "dialect: claude-code\neffects:\n  - { path: bad.txt, content: \"x\" }\noutcome: { type: completed, summary: wrote }\n";
+    let protected_dir = bench.worktree.join(".claude");
+    std::fs::create_dir_all(&protected_dir).unwrap();
+    let protected_file = protected_dir.join("x.txt");
+    std::fs::write(&protected_file, "protected lowercase\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".claude", bench.worktree.join("prot")).unwrap();
+    let fixture = "dialect: claude-code\nsteps:\n  - { type: file_call, action: write, path: prot/x.txt }\noutcome: { type: completed, summary: wrote }\n";
 
-    bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
+    let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
 
-    let wire = serde_json::to_value(&formatted(&bench)[0]).unwrap();
-    let hash: yunta_core::ContentHash =
-        serde_json::from_value(wire["output"].clone()).expect("on the log");
-    assert_eq!(bench.object(&hash).unwrap(), b"bad.txt: cannot format\n");
-}
-
-#[tokio::test]
-async fn a_session_closes_with_one_summary_of_its_rail_calls() {
-    let bench = bench().await;
-    let fixture = "dialect: claude-code\neffects:\n  - { path: a.txt, content: \"hello\" }\n  - { path: b.md, content: \"hello\" }\n  - { path: c.txt, content: \"x\" }\noutcome: { type: completed, summary: wrote }\n";
-
-    bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
-
-    let summaries: Vec<serde_json::Value> = bench
-        .events()
-        .iter()
-        .filter_map(|e| e.payload())
-        .filter(|p| p.kind_name() == "rail_summary")
-        .map(|p| serde_json::to_value(p).unwrap())
-        .collect();
-    assert_eq!(summaries.len(), 1);
-    assert_eq!(summaries[0]["moments"]["before-write"]["count"], 3);
+    assert_eq!(terminal, RunTerminal::Finished);
+    assert_eq!(
+        std::fs::read_to_string(&protected_file).unwrap(),
+        "protected lowercase\n"
+    );
 }

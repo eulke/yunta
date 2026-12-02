@@ -17,8 +17,6 @@ pub const REPORT_MS: u64 = 1_500;
 pub const START_MARGIN_MS: u64 = 1_000;
 /// One write's formatters share this bound, so the engine answers before the window ends.
 pub const FORMAT_MS: u64 = 5_000;
-/// The stop-judgement bound when the config leaves the window unset: one hour.
-pub const UNSET_WINDOW_SECS: u64 = 3_600;
 
 // The answer, the failure report and the hook's startup fit inside the CLI's timeout.
 const _: () = assert!(WRITE_ASK_MS + REPORT_MS + START_MARGIN_MS < WRITE_HOOK_CLI_MS);
@@ -28,14 +26,6 @@ const _: () = assert!(FORMAT_MS < WRITE_ASK_MS);
 /// The CLI's hook timeout for a write hook, in whole seconds.
 pub const fn write_hook_cli_seconds() -> u32 {
     (WRITE_HOOK_CLI_MS / 1000) as u32
-}
-
-/// What a CLI reads as a hook's timeout: the window in whole seconds, rounded up,
-/// and never under one, because a zero timeout gives no hook time to answer.
-pub fn hook_seconds(span: Duration) -> u64 {
-    span.as_secs()
-        .saturating_add(u64::from(span.subsec_nanos() > 0))
-        .max(1)
 }
 
 /// The time a write's answer may take, counted from the hook process's start.
@@ -65,22 +55,11 @@ impl AskBudget {
 pub enum Wait {
     /// A write's answer, within what is left of its window.
     Write(AskBudget),
-    /// A stop's judgement. The CLI's connection has no deadline of its own:
-    /// the stop hook process is killed at the stop window, its call timeout.
-    Judgement,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_hook_timeout_rounds_up_and_is_never_zero() {
-        assert_eq!(hook_seconds(Duration::ZERO), 1);
-        assert_eq!(hook_seconds(Duration::from_millis(300)), 1);
-        assert_eq!(hook_seconds(Duration::from_millis(1_500)), 2);
-        assert_eq!(hook_seconds(Duration::from_secs(3)), 3);
-    }
 
     #[test]
     fn a_write_budget_is_spent_when_the_window_ends_from_the_process_start() {

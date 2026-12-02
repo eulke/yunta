@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter, CLAUDE_CODE_ID, CODEX_ID};
 use yunta_core::check::AdapterFacts;
-use yunta_core::port::Adapter;
+use yunta_core::port::ProviderRuntime;
 use yunta_core::{AdapterId, AdapterSettings, ConfigLayer};
 
 /// The adapters a run executes its sessions on, by the name `runners:`
 /// reaches each one under. Named beside the function that builds it, so
 /// every caller that passes a registry around spells the same type.
-pub type Adapters = HashMap<AdapterId, Arc<dyn Adapter>>;
+pub type Adapters = HashMap<AdapterId, Arc<dyn ProviderRuntime>>;
 
 /// Every adapter this binary builds, with `settings` applied to each —
 /// the composition root's one declaration of what a real invocation can
@@ -22,7 +22,9 @@ pub type Adapters = HashMap<AdapterId, Arc<dyn Adapter>>;
 ///
 /// The mock is not among them. Mock fixtures stay routed through `yunta
 /// test`, so a real run never gets a simulated agent.
-pub fn built_adapters(settings: impl Fn(&AdapterId) -> AdapterSettings) -> Vec<Arc<dyn Adapter>> {
+pub fn built_adapters(
+    settings: impl Fn(&AdapterId) -> AdapterSettings,
+) -> Vec<Arc<dyn ProviderRuntime>> {
     vec![
         Arc::new(ClaudeCodeAdapter::new(&settings(&CLAUDE_CODE_ID))),
         Arc::new(CodexAdapter::new(&settings(&CODEX_ID))),
@@ -70,7 +72,7 @@ pub fn declared_facts(config: &ConfigLayer) -> impl Fn(&AdapterId) -> Option<Ada
 
 /// The adapter this binary built under `id`, constructed without a
 /// probe: what a rail hook needs to reach one adapter's codec.
-pub fn built_adapter(id: &AdapterId) -> Option<std::sync::Arc<dyn Adapter>> {
+pub fn built_adapter(id: &AdapterId) -> Option<std::sync::Arc<dyn ProviderRuntime>> {
     built_adapters(|_| AdapterSettings::default())
         .into_iter()
         .find(|built| built.id() == id)
@@ -126,7 +128,7 @@ pub(crate) fn pinnable_adapter_ids(config: &ConfigLayer) -> Vec<AdapterId> {
 /// Each adapter of [`built_adapters`] that `runners:` names as a candidate
 /// somewhere in `config`, under that adapter's own settings, in the order
 /// the composition root declares them.
-fn offered(config: &ConfigLayer) -> Vec<Arc<dyn Adapter>> {
+fn offered(config: &ConfigLayer) -> Vec<Arc<dyn ProviderRuntime>> {
     let named: Vec<&AdapterId> = config
         .runners
         .iter()

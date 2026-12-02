@@ -5,7 +5,7 @@
 //! workflow that needs what an adapter lacks, or the run goes on under a
 //! stated fallback and records it as `capability_degraded`. The struct is also
 //! the `capabilities` field of `agent_session_opened`, so the log and the
-//! `Adapter` trait share one definition.
+//! [`crate::port::ProviderRuntime`] trait share one definition.
 
 use std::fmt;
 
@@ -17,14 +17,14 @@ use serde::{Deserialize, Serialize};
 ///
 /// Lives in `yunta-core` rather than `yunta-adapters` because it is also
 /// the shape of `agent_session_opened`'s `capabilities` field;
-/// both the event log and the `Adapter` trait
+/// both the event log and the [`crate::port::ProviderRuntime`] trait
 /// share this one definition instead of duplicating it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(default)]
 pub struct Capabilities {
-    /// Can resume a previous conversation via `resume()`.
+    /// Can resume a previous conversation via `resume_session()`.
     pub resume_session: bool,
     /// What this adapter can build to keep a session's writes inside
     /// its fence. `None` means nothing: the post-check diff is the only
@@ -34,12 +34,12 @@ pub struct Capabilities {
     pub fence: FenceLevel,
     /// Distinguishes permission profiles (`read_only`/`edit`/`full`).
     pub permission_profiles: bool,
-    /// Can add an agent's instructions (`SessionRequest.agent`), which the
+    /// Can add an agent's instructions (`SessionOpenRequest.agent`), which the
     /// run resolved from its own definition, to its CLI's own.
     pub custom_agents: bool,
     /// Emits trustworthy token usage in the stream.
     pub usage_reporting: bool,
-    /// Can mount skill directories (`SessionRequest.skills`) by the
+    /// Can mount skill directories (`SessionOpenRequest.skills`) by the
     /// CLI's native mechanism. A skill is added instruction,
     /// never correctness: absence degrades with `capability_degraded`,
     /// never a fatal error.
@@ -54,10 +54,6 @@ pub struct Capabilities {
     /// policy and audit, never enforced.
     #[serde(default)]
     pub network_isolation: bool,
-    /// Whether the CLI keeps a session going after the engine refuses two stops in a row over
-    /// different states of the work.
-    #[serde(default)]
-    pub stop_refusals: bool,
     /// Whether the CLI reports a session's token use while the session
     /// runs, so the run's token cap can end the session as it passes the
     /// cap. Absent, the cap is checked when the session ends.
@@ -143,7 +139,6 @@ pub enum Capability {
     Skills,
     RunTools,
     NetworkIsolation,
-    StopRefusals,
     MidSessionTokenCap,
 }
 
@@ -152,7 +147,7 @@ impl Capability {
     /// order [`Capabilities`] declares them — what a table about
     /// capabilities is checked against, so one added here and nowhere
     /// else stops compiling or fails its test.
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 9] = [
         Capability::ResumeSession,
         Capability::Fence,
         Capability::PermissionProfiles,
@@ -161,7 +156,6 @@ impl Capability {
         Capability::Skills,
         Capability::RunTools,
         Capability::NetworkIsolation,
-        Capability::StopRefusals,
         Capability::MidSessionTokenCap,
     ];
 
@@ -176,7 +170,6 @@ impl Capability {
             Capability::Skills => "skills",
             Capability::RunTools => "run_tools",
             Capability::NetworkIsolation => "network_isolation",
-            Capability::StopRefusals => "stop_refusals",
             Capability::MidSessionTokenCap => "mid_session_token_cap",
         }
     }
@@ -203,7 +196,6 @@ impl Capabilities {
             Capability::Skills => self.skills,
             Capability::RunTools => self.run_tools,
             Capability::NetworkIsolation => self.network_isolation,
-            Capability::StopRefusals => self.stop_refusals,
             Capability::MidSessionTokenCap => self.mid_session_token_cap,
         }
     }
@@ -224,7 +216,6 @@ mod tests {
             Capability::Skills,
             Capability::RunTools,
             Capability::NetworkIsolation,
-            Capability::StopRefusals,
             Capability::MidSessionTokenCap,
         ] {
             let written = serde_json::to_value(capability).unwrap();

@@ -3,7 +3,7 @@
 //! that CLI prints too, never does.
 
 use yunta_adapters::MockAdapter;
-use yunta_core::port::{Adapter, AgentEvent};
+use yunta_core::port::{AgentEvent, ProviderRuntime};
 use yunta_testkit_core::adapter::{drain, request};
 
 /// Under each dialect, a session that says something, reasons, then says
@@ -18,7 +18,12 @@ async fn a_mock_sessions_reasoning_never_reaches_its_stream() {
         ))
         .unwrap_or_else(|error| panic!("{dialect}: {error}"));
 
-        let events = drain(mock.spawn(request(dir.path().to_path_buf())).await.unwrap()).await;
+        let events = drain(
+            mock.open_session(request(dir.path().to_path_buf()))
+                .await
+                .unwrap(),
+        )
+        .await;
 
         let said: Vec<&str> = events
             .iter()

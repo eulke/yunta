@@ -36,7 +36,7 @@ async fn continuation(
     node: &Node,
     task: &Task,
     state: &RunState,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn yunta_core::port::ProviderRuntime,
 ) -> Result<Option<(Unit, Lease, Continuing)>, RunError> {
     let Some(record) = state.tasks.get(&task.id) else {
         return Ok(None);
@@ -107,7 +107,7 @@ pub(super) struct BatchDispatchEnv<'a> {
     /// what evidence alone never grants it.
     pub(super) batch: &'a [&'a Task],
     pub(super) base_commit: &'a CommitSha,
-    pub(super) adapter: &'a dyn yunta_core::port::Adapter,
+    pub(super) adapter: &'a dyn yunta_core::port::ProviderRuntime,
     pub(super) scope_expansion: Option<&'a yunta_core::ScopeExpansion>,
     pub(super) grants: &'a GrantWindow,
     pub(super) cancel: &'a tokio_util::sync::CancellationToken,
@@ -151,7 +151,7 @@ pub(super) async fn dispatch_task_in_isolation<'a>(
     )
     .await?;
 
-    let report = match run_cycle(ctx, node, env, task, instruction, &unit, resume).await {
+    let report = match Box::pin(run_cycle(ctx, node, env, task, instruction, &unit, resume)).await {
         Ok(report) => report,
         Err(error) => {
             // A session the engine could not stop may still write in this
@@ -250,55 +250,58 @@ async fn run_cycle(
     unit: &Unit,
     resume: Option<Continuing>,
 ) -> Result<TaskCycleReport, RunError> {
-    let BatchDispatchEnv {
-        state,
-        batch,
-        adapter,
-        scope_expansion,
-        grants,
-        cancel,
-        setup,
-        ..
-    } = *env;
-    let beside = beside_of(batch, state, task);
+    let beside = beside_of(env.batch, env.state, task);
+    let already_granted = env.state.grants.reach_for(&task.id);
     let budget = ctx.session_budget().await?;
-    Ok(run_task(
+    let carry = env
+        .state
+        .tasks
+        .get(&task.id)
+        .and_then(|record| record.left_work.as_ref())
+        .map(|(_, work)| work)
+        .filter(|_| resume.is_none());
+    let attempt_env = AttemptEnv {
+        adapter: env.adapter,
+        node,
+        unit,
+        budget,
+        memo: &ctx.memo,
+        history: &env.state.tasks,
+        supervision: ctx.supervision(env.cancel),
+        carry,
+        resume,
+    };
+    let governance = cycle_governance(ctx, node, env, task, &already_granted, &beside);
+    Ok(Box::pin(run_task(
         task,
         instruction,
-        AttemptEnv {
-            adapter,
-            node,
-            unit,
-            budget,
-            memo: &ctx.memo,
-            history: &state.tasks,
-            supervision: ctx.supervision(cancel),
-            // A task a person reopened to continue carries the work it
-            // continues from on the reopening itself — unless the session
-            // that left it picks it back up in the unit that holds it.
-            carry: state
-                .tasks
-                .get(&task.id)
-                .and_then(|record| record.left_work.as_ref())
-                .map(|(_, work)| work)
-                .filter(|_| resume.is_none()),
-            resume,
-        },
-        ScopeGovernance {
-            permissions: ctx.manifest.config.permissions.as_ref(),
-            profile: crate::run::node_exec::session_profile(node),
-            scope_expansion,
-            max_expansion_files: ctx.manifest.config.resolved_max_expansion_files(),
-            grants,
-            protected: protection_of(ctx, state, &task.id),
-            already_granted_paths: &state.grants.reach_for(&task.id),
-            beside: &beside,
-        },
+        attempt_env,
+        governance,
         Some((ctx as &dyn crate::task_cycle::SessionObserver, &node.id)),
-        cancel,
-        setup,
-    )
+        env.cancel,
+        env.setup,
+    ))
     .await?)
+}
+
+fn cycle_governance<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &Node,
+    env: &'a BatchDispatchEnv<'_>,
+    task: &Task,
+    already_granted_paths: &'a [ScopeGlob],
+    beside: &'a [ScopeGlob],
+) -> ScopeGovernance<'a> {
+    ScopeGovernance {
+        permissions: ctx.manifest.config.permissions.as_ref(),
+        profile: crate::run::node_exec::session_profile(node),
+        scope_expansion: env.scope_expansion,
+        max_expansion_files: ctx.manifest.config.resolved_max_expansion_files(),
+        grants: env.grants,
+        protected: protection_of(ctx, env.state, &task.id),
+        already_granted_paths,
+        beside,
+    }
 }
 
 /// What a blocked task's last attempt left in its unit, committed on the

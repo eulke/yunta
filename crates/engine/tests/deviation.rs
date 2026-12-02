@@ -180,11 +180,10 @@ async fn a_departure_sent_back_resumes_the_session_with_what_the_person_said() {
     assert_eq!(state.tasks.status("greet"), Some(TaskStatus::Done));
     assert_eq!(task_sessions(&bench), 2);
     assert_eq!(bench.mock().resumes_seen().len(), 1, "the same session");
-    let resumed = bench.mock().requests_seen().last().cloned().unwrap();
+    let resumed = bench.mock().prompts_seen().last().cloned().unwrap();
     assert!(
-        resumed.prompt.contains("say good night without the clock"),
-        "{}",
-        resumed.prompt
+        resumed.contains("say good night without the clock"),
+        "{resumed}"
     );
 }
 
@@ -267,7 +266,7 @@ async fn a_node_reading_the_departures_sees_each_one_and_its_answer_and_nothing_
         .await;
 
     assert_eq!(terminal, RunTerminal::Finished);
-    let read = bench.mock().requests_seen().last().cloned().unwrap().prompt;
+    let read = bench.mock().prompts_seen().last().cloned().unwrap();
     assert!(read.contains("\"deviation_declared\""), "{read}");
     assert!(read.contains("\"deviation_resolved\""), "{read}");
     assert!(

@@ -20,7 +20,7 @@
    + fix-lint             1m31s  |
    + tests                1m04s  |
    + ship                    0s  |
- * / pr                          |
+ * \ pr                          |
                                  |
                                  |
                                  |
@@ -31,6 +31,6 @@
                                  |
                                  |
                                  |
- 27.1M tokens __.._#___._____ ; 1h12m at work ; 39m51s waiting on you
+ 27.1M tokens __.._#___._____ ; 1h08m at work ; 39m51s waiting on you
  + Recorded: approve. On to `pr`.
  j k node ; s stats ; g graph ; q field, it keeps going                                             / anything ; ? keys

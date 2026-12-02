@@ -234,11 +234,10 @@ async fn a_spec_that_names_a_file_the_run_already_holds_is_refused_saying_which(
 fn task_prompt(bench: &Bench) -> String {
     bench
         .mock()
-        .requests_seen()
+        .prompts_seen()
         .into_iter()
-        .find(|request| request.prompt.contains("Implement your task"))
+        .find(|prompt| prompt.contains("Implement your task"))
         .expect("a task session opened")
-        .prompt
 }
 
 #[tokio::test]

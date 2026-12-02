@@ -208,6 +208,11 @@ pub struct PgidRegistration<'a> {
 }
 
 impl PgidRegistration<'_> {
+    /// The registered process-group id.
+    pub fn pgid(&self) -> Pid {
+        self.pgid
+    }
+
     /// Leaves the group registered after this guard is gone. The engine could
     /// not stop the group, so it may still run: the registry keeps it past the
     /// engine's exit while it runs, and a separate `yunta close` still finds it.
@@ -223,6 +228,25 @@ impl PgidRegistration<'_> {
             self.registry.add(*group);
         }
         self.keep();
+    }
+}
+
+/// Leaves `registration` (if present) and every group in `others` registered
+/// in `registry` when a stop failed.
+pub fn keep_groups(
+    registry: Option<&ProcessRegistry>,
+    registration: Option<PgidRegistration<'_>>,
+    others: &[Pid],
+) {
+    match registration {
+        Some(reg) => reg.keep_with(others),
+        None => {
+            if let Some(registry) = registry {
+                for group in others {
+                    registry.add(*group);
+                }
+            }
+        }
     }
 }
 

@@ -44,14 +44,12 @@ sessions:
 
 /// A pooled bench whose CLI runs tools and declares nothing else, so the build a
 /// session writes outside its task's scope lands as scripted. A build is a
-/// command's output, which no fence judges, so the bench declares none. It keeps
-/// its stops honoured, which a loop needs before a check accepts it.
+/// command's output, which no fence judges, so the bench declares none.
 fn pooled_unfenced() -> Bench {
     Bench::new()
         .pooled()
         .with_capabilities(yunta_core::Capabilities {
             run_tools: true,
-            stop_refusals: true,
             ..Default::default()
         })
 }
@@ -210,7 +208,6 @@ async fn a_promoted_run_hands_over_the_checkout_it_moved_to() {
         .with_workflow("follows", &child)
         .with_capabilities(yunta_core::Capabilities {
             run_tools: true,
-            stop_refusals: true,
             ..Default::default()
         });
     ignore(&bench, "target/\n");

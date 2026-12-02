@@ -50,7 +50,6 @@ fn stats(nodes: Vec<NodeStat>) -> RunStats {
         asleep: Duration::ZERO,
         time: Default::default(),
         people_by_node: BTreeMap::new(),
-        rails: BTreeMap::new(),
         nodes,
         unknown_kinds: Vec::new(),
         artifact_submissions: yunta_replay::Submissions {
@@ -135,7 +134,6 @@ fn a_fact_with_nothing_to_say_is_not_a_row() {
         findings: Default::default(),
         findings_effective: 0,
         findings_settled: 0,
-        rails: BTreeMap::new(),
         ..stats(Vec::new())
     };
     let text = render(&quiet, &Look::plain());
@@ -158,7 +156,6 @@ fn a_fact_with_nothing_to_say_is_not_a_row() {
 fn the_cache_rate_above_one_reads_as_a_multiple() {
     let cached = RunStats {
         cache_rate: Some(1.4),
-        rails: BTreeMap::new(),
         ..stats(Vec::new())
     };
     let text = render(&cached, &Look::plain());
@@ -201,7 +198,6 @@ fn golden_run() -> RunStats {
         cache_rate: Some(1.4),
         total_tokens: spend.so_far(),
         spend,
-        rails: BTreeMap::new(),
         wall_clock: Some(Duration::from_secs(450)),
         ..stats(vec![
             node_stat("plan", 4_000, 40),
@@ -345,14 +341,11 @@ fn asked_run(attempts: u32) -> (RunStats, Vec<NodeFrame>) {
         runner: Some(yunta_core::RunnerName::from("reviewer")),
         ..node_stat("approve-plan", 0, 2)
     };
-    let mut before_write = yunta_core::rail::timing::Histogram::default();
-    before_write.observe(Duration::from_millis(3));
     let run = RunStats {
         people_by_node: BTreeMap::from([(
             yunta_core::NodeId::from("approve-plan"),
             Duration::from_secs(23_220),
         )]),
-        rails: BTreeMap::from([(yunta_core::rail::RailEvent::BeforeWrite, before_write)]),
         ..stats(vec![plan, implement, approve])
     };
     let frames = vec![
@@ -454,21 +447,16 @@ fn a_node_that_spent_nothing_says_no_tokens() {
     );
 }
 
-/// The whole story adds the rails, each node's blocked share and its
-/// models; a glance leaves all three out.
+/// The whole story adds each node's blocked share and its models; a glance
+/// leaves both out.
 #[test]
-fn the_whole_story_adds_the_rails_the_blocked_share_and_the_models() {
+fn the_whole_story_adds_the_blocked_share_and_the_models() {
     let (run, frames) = asked_run(2);
     let look = unicode(120);
     let glance = lines_at(&run, &frames, Depth::Glance, &look).join("\n");
-    assert!(!glance.contains("rails:"), "{glance}");
     assert!(!glance.contains("blocked"), "{glance}");
     assert!(!glance.contains("haiku-5"), "{glance}");
     let full = lines_at(&run, &frames, Depth::Full, &look);
-    assert!(
-        full.iter().any(|line| line.as_str() == "rails:"),
-        "{full:?}"
-    );
     let rows = rows_under(&full, "nodes:");
     assert!(!rows[0].contains("blocked"), "{}", rows[0]);
     assert_eq!(rows[1].trim(), "19% blocked · haiku-5", "{}", rows[1]);

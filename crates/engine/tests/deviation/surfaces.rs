@@ -78,10 +78,9 @@ async fn a_departure_owed_without_a_terminal_is_sent_back_from_the_parked_menu_w
 
     assert_eq!(terminal, RunTerminal::Finished);
     assert_eq!(state.tasks.status("greet"), Some(TaskStatus::Done));
-    let resumed = bench.mock().requests_seen().last().cloned().unwrap();
+    let resumed = bench.mock().prompts_seen().last().cloned().unwrap();
     assert!(
-        resumed.prompt.contains("say good night without the clock"),
-        "{}",
-        resumed.prompt
+        resumed.contains("say good night without the clock"),
+        "{resumed}"
     );
 }

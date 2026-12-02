@@ -3,11 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use yunta_core::port::{AgentSession, SessionRequest};
+use yunta_core::port::{AgentSession, SessionOpenRequest, Turn};
 use yunta_core::process::mark::MARK_VAR;
 use yunta_core::{AdapterSettings, Pid, Secret};
-use yunta_testkit_core::adapter::{child_pid_fifo, drain, drain_for_exit};
-use yunta_testkit_core::adapter::{grandchild_pid, wait_until_gone, write_lines};
+use yunta_testkit_core::adapter::{
+    child_pid_fifo, drain_for_exit, drain_turn, grandchild_pid, turn_request, wait_until_gone,
+    write_lines,
+};
 
 use super::cases::fresh;
 use super::subject::Subject;
@@ -19,15 +21,28 @@ const GRACE: Duration = Duration::from_secs(30);
 const LEAVES_WITHIN: Duration = Duration::from_secs(5);
 
 /// Sets one knob of the scripted CLI in the session's environment.
-fn knob(subject: &dyn Subject, req: &mut SessionRequest, name: &str, value: impl ToString) {
+fn knob(subject: &dyn Subject, req: &mut SessionOpenRequest, name: &str, value: impl ToString) {
     let key = subject.stub_var(name);
     req.env.plain.insert(key, value.to_string());
 }
 
-/// Spawns a session of the subject's CLI and returns it live.
-async fn spawn_live(subject: &dyn Subject, req: SessionRequest) -> Box<dyn AgentSession> {
+/// Opens a session of the subject's CLI and starts its first turn live.
+async fn spawn_live_with(
+    subject: &dyn Subject,
+    req: SessionOpenRequest,
+    prompt: &str,
+) -> (Box<dyn AgentSession>, Box<dyn Turn>) {
     let adapter = subject.adapter(AdapterSettings::default());
-    adapter.spawn(req).await.unwrap()
+    let mut session = adapter.open_session(req).await.unwrap();
+    let turn = session.send_turn(turn_request(prompt)).await.unwrap();
+    (session, turn)
+}
+
+async fn spawn_live(
+    subject: &dyn Subject,
+    req: SessionOpenRequest,
+) -> (Box<dyn AgentSession>, Box<dyn Turn>) {
+    spawn_live_with(subject, req, "do the thing").await
 }
 
 /// Killing a session takes its whole process tree down, grandchildren included.
@@ -36,7 +51,7 @@ pub async fn kill_terminates_the_whole_process_tree_including_grandchildren(subj
     let pid_file = child_pid_fifo(dir.path());
     knob(subject, &mut req, "CHILD_PID_FILE", pid_file.display());
     knob(subject, &mut req, "HANG", 1);
-    let mut session = spawn_live(subject, req).await;
+    let (mut session, _turn) = spawn_live(subject, req).await;
     let grandchild: i32 = grandchild_pid(&pid_file).await.parse().unwrap();
     session.kill().await.unwrap();
     wait_until_gone(Pid::try_from(grandchild).unwrap()).await;
@@ -53,7 +68,8 @@ pub async fn a_dead_sessions_stderr_tail_never_carries_a_value_from_its_env(subj
     let said = write_lines(dir.path(), "stderr.txt", &[line.as_str()]);
     knob(subject, &mut req, "STDERR_FILE", said.display());
     knob(subject, &mut req, "EXIT", 1);
-    let session = spawn_live(subject, req).await;
+    let adapter = subject.adapter(AdapterSettings::default());
+    let session = adapter.open_session(req).await.unwrap();
     let (_, exit) = drain_for_exit(session).await.unwrap();
     let tail = exit.expect("the session ended with a process").stderr_tail;
     assert_eq!(tail, ["auth failed for bearer [redacted]"]);
@@ -63,12 +79,12 @@ pub async fn a_dead_sessions_stderr_tail_never_carries_a_value_from_its_env(subj
 pub async fn prompt_travels_by_stdin_never_argv(subject: &dyn Subject) {
     let (dir, mut req) = fresh();
     let prompt = "the whole brief, with a --flag-looking line";
-    req.prompt = prompt.to_string();
     let args = dir.path().join("args.txt");
     let stdin = dir.path().join("stdin.txt");
     knob(subject, &mut req, "ARGS_FILE", args.display());
     knob(subject, &mut req, "STDIN_FILE", stdin.display());
-    drain(spawn_live(subject, req).await).await;
+    let (_session, turn) = spawn_live_with(subject, req, prompt).await;
+    drain_turn(turn).await;
     let argv = tokio::fs::read_to_string(&args).await.unwrap();
     assert!(!argv.contains("the whole brief"), "{argv}");
     let read = tokio::fs::read_to_string(&stdin).await.unwrap();
@@ -82,7 +98,8 @@ pub async fn the_clis_environment_carries_the_sessions_mark(subject: &dyn Subjec
     let environment = dir.path().join("env.txt");
     knob(subject, &mut req, "ENV_FILE", environment.display());
     let mark = format!("{MARK_VAR}={}", req.mark.as_str());
-    drain(spawn_live(subject, req).await).await;
+    let (_session, turn) = spawn_live(subject, req).await;
+    drain_turn(turn).await;
     let read = tokio::fs::read_to_string(&environment).await.unwrap();
     assert!(
         read.lines().any(|line| line == mark),
@@ -117,7 +134,7 @@ pub async fn a_command_in_a_group_of_its_own_is_gone_after_kill(subject: &dyn Su
     let fifo = child_pid_fifo(dir.path());
     knob(subject, &mut req, "GROUP_CHILD", fifo.display());
     knob(subject, &mut req, "LINGER", 1);
-    let mut session = spawn_live(subject, req).await;
+    let (mut session, _turn) = spawn_live(subject, req).await;
     let command = started(&fifo).await;
     session.kill().await.unwrap();
     wait_until_gone(command.0).await;
@@ -134,7 +151,7 @@ pub async fn a_command_in_a_group_of_its_own_is_gone_after_interrupt_and_kill(
     let fifo = child_pid_fifo(dir.path());
     knob(subject, &mut req, "GROUP_CHILD", fifo.display());
     knob(subject, &mut req, "LINGER", 1);
-    let mut session = spawn_live(subject, req).await;
+    let (mut session, _turn) = spawn_live(subject, req).await;
     let command = started(&fifo).await;
     session.interrupt().await.unwrap();
     session.allow_exit(GRACE).await;
@@ -149,7 +166,7 @@ pub async fn an_orphaned_command_is_gone_after_kill(subject: &dyn Subject) {
     let fifo = child_pid_fifo(dir.path());
     knob(subject, &mut req, "ORPHAN_CHILD", fifo.display());
     knob(subject, &mut req, "LINGER", 1);
-    let mut session = spawn_live(subject, req).await;
+    let (mut session, _turn) = spawn_live(subject, req).await;
     let command = started(&fifo).await;
     session.kill().await.unwrap();
     wait_until_gone(command.0).await;
@@ -161,9 +178,10 @@ pub async fn an_orphaned_command_is_gone_once_its_stream_ends(subject: &dyn Subj
     let (dir, mut req) = fresh();
     let fifo = child_pid_fifo(dir.path());
     knob(subject, &mut req, "ORPHAN_CHILD", fifo.display());
-    let session = spawn_live(subject, req).await;
+    let (mut session, turn) = spawn_live(subject, req).await;
     let command = started(&fifo).await;
-    drain_for_exit(session).await.unwrap();
+    drain_turn(turn).await;
+    let _ = session.exit().await.unwrap();
     wait_until_gone(command.0).await;
 }
 
@@ -173,7 +191,7 @@ pub async fn an_interrupted_session_that_leaves_ends_its_grace_at_once(subject: 
     let pid_file = child_pid_fifo(dir.path());
     knob(subject, &mut req, "CHILD_PID_FILE", pid_file.display());
     knob(subject, &mut req, "LINGER", 1);
-    let mut session = spawn_live(subject, req).await;
+    let (mut session, _turn) = spawn_live(subject, req).await;
     grandchild_pid(&pid_file).await;
     session.interrupt().await.unwrap();
     let started = Instant::now();

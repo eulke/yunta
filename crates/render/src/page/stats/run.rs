@@ -40,9 +40,8 @@ pub struct Stats<'a> {
 /// Where a run's stats are read, and how much they tell there: a run's screen tells its
 /// facts, where its time went and who spent it; a printed page adds what only a page has
 /// room for (what it cost, the host asleep, the answers, the kinds left unread, the checks a
-/// red criterion had already decided, its nodes), and at `--full` what is the run's own
-/// business, its rails and each node's blocked share and models. Not the receipt's
-/// `Told`, which words a receipt's rows.
+/// red criterion had already decided, its nodes), and at `--full` each node's blocked share
+/// and models. Not the receipt's `Told`, which words a receipt's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatsTold {
     OnScreen,
@@ -53,9 +52,10 @@ impl Page for Stats<'_> {
     /// The whole `yunta stats <run_id>` block: the run's headline and
     /// furrow, where most of its time went, its facts — a row each that
     /// has something to say — then where its time went and who spent it,
-    /// and after them what the printed page adds: at `--full` its rails,
-    /// and its nodes. On a run's screen, the facts only a page has room for,
-    /// the checks a red criterion decided, the rails and the nodes stay out.
+    /// and after them what the printed page adds: its nodes (at `--full`
+    /// with each node's blocked share and models). On a run's screen, the
+    /// facts only a page has room for, the checks a red criterion decided,
+    /// and the nodes stay out.
     ///
     /// A block rather than a run of `println!`s: what this command says
     /// about a run is one thing a test reads whole, and a number nobody can
@@ -69,20 +69,16 @@ impl Page for Stats<'_> {
             .with(Furrow(furrow))
             .with_all(gist.map(|gist| Gist::new(gist).into()))
             .with(self.facts(look));
-        let StatsTold::Printed(depth) = self.told else {
+        let StatsTold::Printed(_depth) = self.told else {
             return doc
                 .with(Block::Lines(super::time::render(&stats.time, look)))
                 .with(Block::Lines(spent_lines(stats, look)));
         };
         let mut time = super::time::render(&stats.time, look);
         time.extend(super::time::decided(&stats.time));
-        let mut doc = doc
-            .with(Block::Lines(time))
-            .with(Block::Lines(spent_lines(stats, look)));
-        if depth.reaches(Depth::Full) {
-            doc = doc.with(Block::Lines(super::time::rail_latency(&stats.rails, look)));
-        }
-        doc.with(Block::Lines(self.nodes_lines(look)))
+        doc.with(Block::Lines(time))
+            .with(Block::Lines(spent_lines(stats, look)))
+            .with(Block::Lines(self.nodes_lines(look)))
     }
 }
 

@@ -7,7 +7,7 @@
                          │ You never have to remember more than this.                         │
    ✓ grill               │                                                                    │anner on mock/gpt-6-luna
    ✓ brief               │ /          anything: only what can be done here, with its command  │
- ▸ ⠹ plan                │ n          start a new run, wherever no prompt stands              │
+ ▸ ⠋ plan                │ n          start a new run, wherever no prompt stands              │
    ◌ spec                │ j k        move; the footer always says what they move             │
    ◌ approve-plan        │ pgup pgdn  scroll the pane a page at a time                        │
    ◌ implement           │ enter      open, answer, confirm                                   │

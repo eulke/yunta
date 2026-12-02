@@ -31,10 +31,10 @@ impl HeldTo {
 
     /// The globs the session may write under the worktree, when anything
     /// holds it to some.
-    pub(super) fn scope(&self) -> Option<&[ScopeGlob]> {
+    pub(super) fn scope(&self) -> Option<Vec<ScopeGlob>> {
         match self {
-            HeldTo::Task(task) => Some(&task.scope),
-            HeldTo::NodeScope(access) => Some(&access.scope),
+            HeldTo::Task(task) => Some(task.scope()),
+            HeldTo::NodeScope(access) => Some(access.scope()),
             HeldTo::Nothing => None,
         }
     }

@@ -1,11 +1,9 @@
-//! What the engine answers a hook, at each moment a session asks.
+//! What the engine answers a write hook before a session writes.
 //!
-//! Each moment has one typed answer. The engine decides it, and the
-//! adapter's codec writes it in the shape its CLI reads. A write refusal
-//! is the text a model reads as a refusal, so it always leads with the
-//! fence's marker and always names its reason.
-
-use std::path::PathBuf;
+//! The engine decides the answer, and the adapter's codec writes it in the
+//! shape its CLI reads. A write refusal is the text a model reads as a
+//! refusal, so it always leads with the fence's marker and always names its
+//! reason.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,7 +12,7 @@ use thiserror::Error;
 use crate::fence::Refusal;
 use crate::port::session::{HookReply, RailCodec};
 use crate::rail::RailEvent;
-use crate::{CommandName, ToolNaming};
+use crate::ToolNaming;
 
 /// Leads every write refusal; the fence module re-exports it.
 pub const REFUSAL_MARKER: &str = "yunta: write refused: ";
@@ -82,52 +80,12 @@ pub enum WriteAnswer {
     Refuse { reason: WriteRefusal },
 }
 
-/// What the engine answers after a write, once its formatters have run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "answer", rename_all = "snake_case")]
-pub enum FormatAnswer {
-    /// Go on: no formatter had anything the model must read.
-    Proceed,
-    /// Go on, and know this: `notes` is what the model reads.
-    Tell { notes: Vec<FormatNote> },
-}
-
-/// What the engine answers when a session is about to stop.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "answer", rename_all = "snake_case")]
-pub enum StopAnswer {
-    /// Let the session stop.
-    Proceed,
-    /// Keep working; `reason` is what the model reads.
-    Refuse { reason: String },
-}
-
-/// Data, not prose: `Display` in `message.rs` writes what the model reads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "note", rename_all = "snake_case")]
-pub enum FormatNote {
-    /// The formatter changed these files.
-    Changed {
-        run: CommandName,
-        paths: Vec<PathBuf>,
-    },
-    /// The formatter exited with `exit_code`; `printed` holds the last
-    /// lines it wrote, redacted.
-    Failed {
-        run: CommandName,
-        exit_code: i32,
-        printed: Vec<String>,
-    },
-    /// The formatter ran past its bound and was stopped after `after_ms`.
-    TimedOut { run: CommandName, after_ms: u64 },
-}
-
 /// One moment's answer: what a hook answers when it could not ask, and
 /// what the CLI's codec writes back for the answer.
 pub trait HookAnswer: Serialize + DeserializeOwned + Sized {
     /// The moment this answer belongs to.
     const MOMENT: RailEvent;
-    /// What a hook answers when it could not ask: a write refuses, the others proceed.
+    /// What a hook answers when it could not ask: a write refuses.
     fn unasked(why: &str) -> Self;
     /// The bytes this CLI reads for this answer at this moment.
     fn reply(&self, codec: &dyn RailCodec) -> HookReply;
@@ -147,32 +105,10 @@ impl HookAnswer for WriteAnswer {
     }
 }
 
-impl HookAnswer for FormatAnswer {
-    const MOMENT: RailEvent = RailEvent::AfterWrite;
-
-    fn unasked(_why: &str) -> Self {
-        FormatAnswer::Proceed
-    }
-
-    fn reply(&self, codec: &dyn RailCodec) -> HookReply {
-        codec.after_write(self)
-    }
-}
-
-impl HookAnswer for StopAnswer {
-    const MOMENT: RailEvent = RailEvent::BeforeStop;
-
-    fn unasked(_why: &str) -> Self {
-        StopAnswer::Proceed
-    }
-
-    fn reply(&self, codec: &dyn RailCodec) -> HookReply {
-        codec.before_stop(self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::fence::Advice;
 

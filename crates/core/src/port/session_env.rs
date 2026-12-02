@@ -1,6 +1,6 @@
-//! What a session's CLI is handed beside its prompt: the environment it runs
+//! What a session's CLI is handed: the environment it runs
 //! in, and where its run's tools listen. Both travel in the session's request
-//! ([`SessionRequest`](super::SessionRequest)), and `session` re-exports them
+//! ([`SessionOpenRequest`](super::SessionOpenRequest)), and `session` re-exports them
 //! where they have always been read.
 
 use std::collections::BTreeMap;
@@ -8,6 +8,9 @@ use std::time::Duration;
 
 use super::session::Budget;
 use crate::Secret;
+
+/// One hour in seconds, used as the run-tool call timeout when a session runs without a time bound.
+const UNSET_CALL_TIMEOUT_SECS: u64 = 3_600;
 
 /// A session's environment, in two maps by what a log may carry: `plain`
 /// for shared directories and engine settings, `secret` for declared
@@ -59,6 +62,6 @@ impl RunToolsEndpoint {
     pub fn call_timeout(budget: &Budget) -> Duration {
         budget
             .timeout
-            .unwrap_or(Duration::from_secs(crate::rail::window::UNSET_WINDOW_SECS))
+            .unwrap_or(Duration::from_secs(UNSET_CALL_TIMEOUT_SECS))
     }
 }

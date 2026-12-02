@@ -34,9 +34,9 @@ fn fixture(first: &str) -> String {
         "tasks:\n{}",
         task_yaml("task-h", "h", "a.rs", "sh check.sh")
     ));
+    let indented: String = first.lines().map(|line| format!("    {line}\n")).collect();
     fixture.push_str(&format!(
-        "  - match_prompt_contains: \"task-h\"\n{first}    outcome: {{ type: completed, summary: did-h }}\n\
-         \x20 - match_prompt_contains: \"was granted\"\n    effects:\n      - {{ path: b.rs, content: \"b\" }}\n    outcome: {{ type: completed, summary: did-b }}\n"
+        "  - match_prompt_contains: \"task-h\"\n    turns:\n      -\n{indented}        outcome: {{ type: completed, summary: did-h }}\n      - effects:\n          - {{ path: b.rs, content: \"b\" }}\n        outcome: {{ type: completed, summary: did-b }}\n      - effects:\n          - {{ path: b.rs, content: \"b\" }}\n        outcome: {{ type: completed, summary: did-b-after-grant }}\n"
     ));
     fixture
 }

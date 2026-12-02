@@ -5,7 +5,7 @@
  ==== =======
  nothing needs you: it is moving
 
- * / plan                        | plan ; prompt                                             planner on mock/mock-model
+ * | plan                        | plan ; prompt                                             planner on mock/mock-model
    @ approve-plan                |
                                  | what it hands over
   f follow what it is doing      | . tasks  not yet

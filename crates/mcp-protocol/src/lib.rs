@@ -9,7 +9,10 @@
 //! drift out of the era its own clients speak. A crate of its own, so a
 //! server reads the shape without reaching into the other's.
 
-use rmcp::model::{CacheScope, ListToolsResult, Tool};
+pub use rmcp::model::{
+    CacheScope, ListResourcesResult, ListToolsResult, ReadResourceRequestParams,
+    ReadResourceResult, Resource, ResourceContents, Tool,
+};
 
 /// `tools`, as a list result every client this server admits to serving
 /// can read.
@@ -30,4 +33,44 @@ pub fn tool_list(tools: Vec<Tool>) -> ListToolsResult {
     ListToolsResult::with_all_items(tools)
         .with_ttl_ms(0)
         .with_cache_scope(CacheScope::Private)
+}
+
+/// `resources`, as a list result with immediate-staleness and private-scope
+/// cache hints for per-session resources.
+pub fn resource_list(resources: Vec<Resource>) -> ListResourcesResult {
+    ListResourcesResult::with_all_items(resources)
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private)
+}
+
+/// `contents`, as a read-resource result with immediate-staleness and
+/// private-scope cache hints for per-session resources.
+pub fn resource_read(contents: Vec<ResourceContents>) -> ReadResourceResult {
+    ReadResourceResult::new(contents)
+        .with_ttl_ms(0)
+        .with_cache_scope(CacheScope::Private)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_list_and_read_carry_private_zero_ttl_cache_hints() {
+        let listed = resource_list(vec![Resource::new(
+            "skill://demo/SKILL.md",
+            "demo/SKILL.md",
+        )]);
+        assert_eq!(listed.resources.len(), 1);
+        assert_eq!(listed.ttl_ms, Some(0));
+        assert_eq!(listed.cache_scope, Some(CacheScope::Private));
+
+        let read = resource_read(vec![ResourceContents::text(
+            "body",
+            "skill://demo/SKILL.md",
+        )]);
+        assert_eq!(read.contents.len(), 1);
+        assert_eq!(read.ttl_ms, Some(0));
+        assert_eq!(read.cache_scope, Some(CacheScope::Private));
+    }
 }

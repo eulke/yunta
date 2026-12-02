@@ -208,7 +208,7 @@ impl ToolsHost {
         cwd: PathBuf,
     ) -> RunToolsSession {
         let access = NodeScopeAccess {
-            scope,
+            scope: Arc::new(std::sync::RwLock::new(scope)),
             may_ask,
             staged: Arc::new(OnceLock::from(Vec::new())),
             protected: Arc::new(Protected::default()),
@@ -221,7 +221,7 @@ impl ToolsHost {
     /// declared, and the run's default expansion.
     pub fn task_access(&self, task: Task, unit: Unit) -> TaskAccess {
         TaskAccess {
-            scope: task.scope.clone(),
+            scope: Arc::new(std::sync::RwLock::new(task.scope.clone())),
             task,
             unit,
             cancel: CancellationToken::new(),
@@ -281,6 +281,7 @@ impl ToolsHost {
                 // The tools as a client calls them directly, by their
                 // own names.
                 naming: yunta_core::ToolNaming::Bare,
+                skills: Vec::new(),
             },
             (task.map(Arc::new), node_scope.map(Arc::new)),
             cwd,

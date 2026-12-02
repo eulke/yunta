@@ -1,11 +1,11 @@
 //! The one door a session opens through.
 //!
-//! A `SessionRequest` is the whole contract between the engine and an
-//! adapter: what to run, on which model, which skills, which tools, and
-//! what it may write and reach. Written in two places it
-//! became two contracts — a task session that reached its node's model
-//! and agent only by accident, and a typed-artifact gate that guarded
-//! prompt nodes and not loop nodes.
+//! A `SessionOpenRequest` is the whole contract between the engine and a
+//! provider runtime: what to run, on which model, which skills, which tools,
+//! and what it may write and reach. Written in two places it became two
+//! contracts — a task session that reached its node's model and agent only
+//! by accident, and a typed-artifact gate that guarded prompt nodes and not
+//! loop nodes.
 //!
 //! So it is written here, once. [`SessionPlan`] carries what is this
 //! session's alone; [`SessionSetup`] carries what its node resolved for
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use yunta_core::fence::{Advice, Fence};
-use yunta_core::port::{Adapter, Budget, PermissionProfile, SessionRequest};
+use yunta_core::port::{Budget, PermissionProfile, ProviderRuntime, SessionOpenRequest};
 use yunta_core::{Confinement, ConfinementInput, Node, Unbuildable};
 
 use crate::run::node_exec::NodeEnd;
@@ -49,30 +49,46 @@ pub(crate) async fn resolve_setup(
         Ok(agent) => agent,
         Err(end) => return Ok(Err(end)),
     };
-    let run_tools = match tools_access(ctx, node, adapter.as_ref()).await? {
+    let run_tools = match tools_access(ctx, node, adapter.as_ref(), &skills.serve).await? {
         Ok(access) => access,
         Err(end) => return Ok(Err(end)),
     };
     state_run_wide_absences(ctx, node, adapter.as_ref()).await?;
     let node_scope = super::node_scope::session_access(ctx, node).await?;
-    Ok(Ok(SessionSetup {
+    Ok(Ok(assemble_setup(
+        ctx, node, chosen, skills, agent, run_tools, node_scope,
+    )))
+}
+
+fn assemble_setup(
+    ctx: &crate::run::RunCtx<'_>,
+    node: &Node,
+    chosen: &yunta_core::RunnerCandidate,
+    skills: skills::ResolvedSkills,
+    agent: Option<yunta_core::agent::AgentDefinition>,
+    run_tools: Option<crate::run_tools::RunToolsAccess>,
+    node_scope: Option<std::sync::Arc<crate::run_tools::NodeScopeAccess>>,
+) -> SessionSetup {
+    SessionSetup {
         protected: ctx.protected(),
         git_register: ctx
             .manifest
             .project
             .as_ref()
-            .map(|project| project.git_common_dir.clone()),
+            .map(|p| p.git_common_dir.clone()),
         shared_dirs: ctx
             .manifest
             .config
             .shared_dirs()
-            .map(|(_, dir)| dir.to_path_buf())
+            .map(|(_, d)| d.to_path_buf())
             .collect(),
         plan: None,
         spec: None,
         held: Vec::new(),
         superseded: Default::default(),
-        skills,
+        skills: skills.mount,
+        mcp_skills: skills.serve,
+        formatters: ctx.run_tools_host.formatters().to_vec(),
         adapter_settings: ctx.adapter_settings(&chosen.adapter),
         env: SessionSetup::secrets_env(&ctx.manifest.config, &*ctx.secrets),
         search_path: ctx.search_path().clone(),
@@ -88,7 +104,7 @@ pub(crate) async fn resolve_setup(
         artifact_dir: crate::run::node_exec::artifact_dir(ctx, node),
         run_tools_required: mandatory_tools(ctx, node),
         node_scope,
-    }))
+    }
 }
 
 /// The two capabilities whose absence is the run's condition rather
@@ -100,7 +116,7 @@ pub(crate) async fn resolve_setup(
 async fn state_run_wide_absences(
     ctx: &crate::run::RunCtx<'_>,
     node: &Node,
-    adapter: &dyn Adapter,
+    adapter: &dyn ProviderRuntime,
 ) -> Result<(), crate::run::RunError> {
     if declares_edit_scope(node) {
         crate::run::capability::require(ctx, adapter, yunta_core::Capability::Fence, node).await?;
@@ -138,7 +154,8 @@ fn declares_edit_scope(node: &Node) -> bool {
 async fn tools_access(
     ctx: &crate::run::RunCtx<'_>,
     node: &Node,
-    adapter: &dyn Adapter,
+    adapter: &dyn ProviderRuntime,
+    skills: &[(yunta_core::SkillName, PathBuf)],
 ) -> Result<Result<Option<crate::run_tools::RunToolsAccess>, NodeEnd>, crate::run::RunError> {
     // A node that cannot proceed without them never degrades: the
     // refusal names what has no other way in. Every other node takes the
@@ -157,6 +174,7 @@ async fn tools_access(
             node_kind: node.kind.clone(),
             declared: crate::run::node_exec::declared_artifacts(ctx, node),
             naming: adapter.capabilities().tool_naming,
+            skills: skills.to_vec(),
         })))
 }
 
@@ -170,26 +188,6 @@ fn mandatory_tools(
         ctx.run_tools_host.is_blackboard_member(&node.id),
         &crate::run::node_exec::declared_artifacts(ctx, node),
     )
-}
-
-/// The request the plan built, told `prompt` instead: what a session
-/// picked back up is told in place of its brief, and what a fresh one is
-/// told when the conversation cannot be picked up. Everything else the
-/// plan decided stands.
-pub(crate) fn with_prompt(
-    request: yunta_core::port::SessionRequest,
-    prompt: String,
-) -> yunta_core::port::SessionRequest {
-    yunta_core::port::SessionRequest { prompt, ..request }
-}
-
-/// `request` with `budget` instead of its own: what a session picked back
-/// up has left of what it was given.
-pub(crate) fn with_budget(
-    request: yunta_core::port::SessionRequest,
-    budget: yunta_core::port::Budget,
-) -> yunta_core::port::SessionRequest {
-    yunta_core::port::SessionRequest { budget, ..request }
 }
 
 /// What one session is: its prompt, where it works, and the decisions
@@ -229,10 +227,14 @@ pub(crate) enum OpenSessionError {
     AlreadyStaged,
 }
 
-/// A session opened and waiting on its dispatch: the request to hand the
-/// adapter, and the tools listener that must outlive the dispatch.
+/// A session opened and waiting on its dispatch: the opening request,
+/// rendered initial turn prompt, resolved fence and confinement, and the
+/// tools listener that must outlive the dispatch.
 pub(crate) struct OpenedSession {
-    pub request: SessionRequest,
+    pub request: SessionOpenRequest,
+    pub prompt: String,
+    pub fence: Fence,
+    pub confinement: Confinement,
     /// Held by the caller across the dispatch and dropped with it: the
     /// listener dies when the session does.
     pub run_tools: Option<RunToolsSession>,
@@ -250,7 +252,7 @@ pub(crate) struct OpenedSession {
 pub(crate) async fn open_session(
     setup: &SessionSetup,
     plan: SessionPlan<'_>,
-    adapter: &dyn Adapter,
+    adapter: &dyn ProviderRuntime,
     observer: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
 ) -> Result<OpenedSession, OpenSessionError> {
     let held_to = HeldTo::of(setup, &plan);
@@ -258,45 +260,58 @@ pub(crate) async fn open_session(
     let run_tools = mount_tools(setup, &plan, &held_to, adapter, observer).await?;
     let scratch_dir = scratch_dir(setup, &plan);
     let fence = fence(&plan, &held_to, run_tools.as_ref());
-    // No hook can ask before the session is dispatched, so the fence its
-    // writes are judged against is in place before the first one does.
     if let Some(session) = &run_tools {
         session.rails().fence(fence.clone(), confinement.clone());
     }
+    let prompt = told(setup, plan.prompt, run_tools.as_ref(), plan.task.as_deref());
+    let request = build_open_request(
+        setup,
+        plan.cwd,
+        plan.budget,
+        &confinement,
+        &fence,
+        run_tools.as_ref(),
+        scratch_dir,
+    );
+    record_staged(&held_to, adapter, &request)?;
+    Ok(OpenedSession {
+        request,
+        prompt,
+        fence,
+        confinement,
+        run_tools,
+    })
+}
 
-    let request = SessionRequest {
-        prompt: told(setup, plan.prompt, run_tools.as_ref(), plan.task.as_deref()),
-        cwd: plan.cwd,
+fn build_open_request(
+    setup: &SessionSetup,
+    cwd: PathBuf,
+    budget: yunta_core::port::Budget,
+    confinement: &yunta_core::Confinement,
+    fence: &Fence,
+    run_tools: Option<&RunToolsSession>,
+    scratch_dir: PathBuf,
+) -> SessionOpenRequest {
+    SessionOpenRequest {
+        cwd,
         model: setup.chosen.model.clone(),
         agent: setup.agent.clone(),
         effort: setup.chosen.effort,
-        // Only a session the engine listens to can be told what was
-        // formatted.
-        formats: run_tools.is_some()
-            && setup
-                .run_tools
-                .as_ref()
-                .is_some_and(|access| access.host.formats()),
         cli_config: setup.cli_config,
-        confinement,
+        confinement: confinement.clone(),
         env: setup.env.clone(),
         search_path: setup.search_path.clone(),
-        fence,
+        fence: fence.clone(),
         rail_command: setup.rail_command.clone(),
-        rail: run_tools.as_ref().map(RunToolsSession::rail_endpoint),
-        budget: plan.budget,
+        rail: run_tools.map(RunToolsSession::rail_endpoint),
+        budget,
         adapter_settings: setup.adapter_settings.clone(),
         skills: setup.skills.clone(),
-        run_tools_endpoint: run_tools.as_ref().map(|session| session.endpoint.clone()),
-        // The file this node closes on is written from what its
-        // sessions hand over, so a session that has one to write is
-        // told where it belongs.
+        run_tools_endpoint: run_tools.map(|session| session.endpoint.clone()),
         artifact_dir: setup.artifact_dir.clone(),
         scratch_dir,
         mark: yunta_core::process::mark::SessionMark::new(&setup.run),
-    };
-    record_staged(&held_to, adapter, &request)?;
-    Ok(OpenedSession { request, run_tools })
+    }
 }
 
 /// Records the paths the adapter stages for its own mechanics. They are known
@@ -304,8 +319,8 @@ pub(crate) async fn open_session(
 /// a check the session asks for leaves out exactly what its close will.
 fn record_staged(
     held_to: &HeldTo,
-    adapter: &dyn Adapter,
-    request: &SessionRequest,
+    adapter: &dyn ProviderRuntime,
+    request: &SessionOpenRequest,
 ) -> Result<(), OpenSessionError> {
     if let Some(staged) = held_to.staged() {
         let recorded = staged.set(adapter.staged_paths(request));
@@ -353,7 +368,7 @@ fn confine(
     setup: &SessionSetup,
     plan: &SessionPlan<'_>,
     held_to: &HeldTo,
-    adapter: &dyn Adapter,
+    adapter: &dyn ProviderRuntime,
 ) -> Result<Confinement, OpenSessionError> {
     Confinement::of(ConfinementInput {
         profile: plan.profile,
@@ -381,7 +396,8 @@ fn fence(plan: &SessionPlan<'_>, held_to: &HeldTo, run_tools: Option<&RunToolsSe
     } else {
         Advice::ReportFinding
     };
-    Fence::for_session(plan.profile, held_to.scope(), &[], advice)
+    let scope = held_to.scope();
+    Fence::for_session(plan.profile, scope.as_deref(), &[], advice)
 }
 
 /// Where this session may drop its own scaffolding. Concurrent sessions
@@ -406,7 +422,7 @@ async fn mount_tools(
     setup: &SessionSetup,
     plan: &SessionPlan<'_>,
     held_to: &HeldTo,
-    adapter: &dyn Adapter,
+    adapter: &dyn ProviderRuntime,
     observer: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
 ) -> Result<Option<RunToolsSession>, OpenSessionError> {
     let Some(access) = &setup.run_tools else {

@@ -21,7 +21,7 @@ async fn a_write_the_engine_cannot_be_asked_about_is_refused_not_a_failed_sessio
         url: format!("http://{nobody}/rail"),
         token: Secret::new("t".to_string()),
     });
-    let events = drain(fixture.spawn(req).await.unwrap()).await;
+    let events = drain(fixture.open_session(req).await.unwrap()).await;
     assert!(
         !matches!(events.last(), Some(AgentEvent::Failed { .. })),
         "{events:?}"

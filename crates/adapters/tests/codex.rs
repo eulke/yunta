@@ -14,12 +14,12 @@ use futures::StreamExt;
 
 use yunta_adapters::CodexAdapter;
 use yunta_core::events::{FailureCause, RefusalCause, SessionEnd};
-use yunta_core::port::{Adapter, AgentEvent, PermissionProfile};
+use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime, SessionOpenRequest};
 use yunta_core::Pid;
 use yunta_core::{AdapterSettings, EditSandbox, SessionId};
 use yunta_testkit_core::adapter::{
-    child_pid_fifo, confine, drain, drain_for_exit, grandchild_pid, request, wait_until_gone,
-    write_lines,
+    child_pid_fifo, confine, drain, drain_for_exit, drain_turn, grandchild_pid, request,
+    turn_request, wait_until_gone, write_lines,
 };
 
 #[path = "codex/refusals.rs"]
@@ -75,7 +75,7 @@ async fn a_command_execution_item_maps_to_tool_use_showing_its_program_and_subco
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -104,7 +104,7 @@ async fn a_file_change_item_maps_to_tool_use_digesting_its_first_path() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -132,7 +132,7 @@ async fn an_mcp_tool_call_item_maps_to_tool_use_digesting_its_server_and_tool() 
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -163,7 +163,7 @@ async fn rejected_run_tool_calls_report_only_a_known_tool() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let events = drain(adapter().spawn(req).await.unwrap()).await;
+    let events = drain(adapter().open_session(req).await.unwrap()).await;
     let rejected: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -195,7 +195,7 @@ async fn a_web_search_item_maps_to_tool_use_digesting_its_query() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -224,7 +224,7 @@ async fn a_reasoning_item_is_never_surfaced() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert_eq!(
@@ -254,7 +254,7 @@ async fn a_session_that_dies_before_its_first_event_reports_its_exit_and_its_las
     req.env
         .plain
         .insert("CODEX_STUB_EXIT".to_string(), "2".to_string());
-    let (events, exit) = drain_for_exit(adapter().spawn(req).await.unwrap())
+    let (events, exit) = drain_for_exit(adapter().open_session(req).await.unwrap())
         .await
         .unwrap();
 
@@ -284,7 +284,11 @@ async fn a_dead_sessions_process_group_is_gone_once_its_exit_is_collected() {
     req.env
         .plain
         .insert("CODEX_STUB_HANG".to_string(), "1".to_string());
-    let mut session = adapter().spawn(req).await.unwrap();
+    let mut session = adapter().open_session(req).await.unwrap();
+    let _turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
     let grandchild: i32 = grandchild_pid(&child_pid_file).await.parse().unwrap();
 
     assert!(
@@ -303,8 +307,12 @@ async fn a_lingering_codex_stub_keeps_its_stream_open() {
     req.env
         .plain
         .insert("CODEX_STUB_LINGER".to_string(), "1".to_string());
-    let mut session = adapter().spawn(req).await.unwrap();
-    let next = tokio::time::timeout(Duration::from_millis(500), session.events().next()).await;
+    let mut session = adapter().open_session(req).await.unwrap();
+    let mut turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let next = tokio::time::timeout(Duration::from_millis(500), turn.events().next()).await;
     assert!(
         next.is_err(),
         "the stub is still running, so its stream is open"
@@ -331,7 +339,7 @@ async fn a_named_agent_s_instructions_reach_the_cli_as_developer_instructions() 
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let _ = drain(adapter().spawn(req).await.unwrap()).await;
+    let _ = drain(adapter().open_session(req).await.unwrap()).await;
 
     let args = tokio::fs::read_to_string(&args_file).await.unwrap();
     let assignment = args
@@ -362,7 +370,7 @@ async fn the_mark_reaches_codex_commands_through_its_shell_environment_policy() 
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let _ = drain(adapter().spawn(req).await.unwrap()).await;
+    let _ = drain(adapter().open_session(req).await.unwrap()).await;
 
     let args = tokio::fs::read_to_string(&args_file).await.unwrap();
     let assignment = args
@@ -402,8 +410,12 @@ async fn a_skill_is_mounted_where_the_cli_finds_it_and_taken_back_after() {
     );
     // The session holds its mount until it is released, so the link is read
     // while the session is still alive.
-    let mut session = adapter().spawn(req).await.unwrap();
-    let events: Vec<AgentEvent> = session.events().collect().await;
+    let mut session = adapter().open_session(req).await.unwrap();
+    let turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let events = drain_turn(turn).await;
     assert!(!events.is_empty());
     let link = tokio::fs::read_link(cwd.join(&staged[0])).await.unwrap();
     assert_eq!(link, skill);
@@ -427,8 +439,12 @@ async fn a_mount_taken_back_keeps_the_project_s_own_agents_files() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let mut session = adapter().spawn(req).await.unwrap();
-    let _: Vec<AgentEvent> = session.events().collect().await;
+    let mut session = adapter().open_session(req).await.unwrap();
+    let turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let _ = drain_turn(turn).await;
     session.release().await.unwrap();
 
     assert_eq!(
@@ -447,7 +463,7 @@ async fn a_codex_launch_refused_for_its_hook_stages_no_skill() {
     let mut req = request(cwd.clone());
     req.skills = vec![skill];
     req.rail_command = None;
-    assert!(adapter().spawn(req).await.is_err());
+    assert!(adapter().open_session(req).await.is_err());
     assert!(
         !cwd.join(".agents").exists(),
         "a refused launch leaves no skill link"
@@ -465,7 +481,12 @@ async fn a_session_that_fails_to_open_leaves_no_skill_link() {
     });
     let mut req = request(cwd.clone());
     req.skills = vec![skill];
-    assert!(missing.spawn(req).await.is_err());
+    let mut session = missing.open_session(req).await.unwrap();
+    assert!(session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .is_err());
+    drop(session);
     assert!(std::fs::symlink_metadata(cwd.join(".agents/skills/grill")).is_err());
 }
 
@@ -482,7 +503,7 @@ async fn a_codex_session_reports_no_model_from_its_stream() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert!(
@@ -512,7 +533,7 @@ async fn capability_permission_profiles_map_to_their_own_sandbox_modes() {
             "CODEX_STUB_LINES_FILE".to_string(),
             lines.display().to_string(),
         );
-        let session = adapter().spawn(req).await.unwrap();
+        let session = adapter().open_session(req).await.unwrap();
         let _ = drain(session).await;
 
         let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -540,7 +561,7 @@ async fn model_is_passed_through_as_its_own_flag() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -569,7 +590,7 @@ async fn capability_resume_session_passes_the_thread_id_to_the_resume_subcommand
     );
     req.effort = Some(yunta_core::Effort::Xhigh);
     let session_id = SessionId::from("thread-to-resume");
-    let session = adapter().resume(&session_id, req).await.unwrap();
+    let session = adapter().resume_session(&session_id, req).await.unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -622,7 +643,7 @@ async fn resume_places_every_parent_option_before_the_subcommand() {
         lines.display().to_string(),
     );
     let session = adapter()
-        .resume(&SessionId::from("thread-to-resume"), req)
+        .resume_session(&SessionId::from("thread-to-resume"), req)
         .await
         .unwrap();
     let events = drain(session).await;
@@ -779,7 +800,7 @@ async fn argv_of(
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter.spawn(req).await.unwrap();
+    let session = adapter.open_session(req).await.unwrap();
     let _ = drain(session).await;
     std::fs::read_to_string(&args_file)
         .unwrap()
@@ -865,7 +886,7 @@ async fn events_of(lines: &[&str]) -> Vec<AgentEvent> {
 /// The same, for a request a test shaped itself.
 async fn events_with(
     dir: &tempfile::TempDir,
-    mut req: yunta_core::port::SessionRequest,
+    mut req: SessionOpenRequest,
     lines: &[&str],
 ) -> Vec<AgentEvent> {
     let lines = write_lines(dir.path(), "lines.jsonl", lines);
@@ -873,7 +894,7 @@ async fn events_with(
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     drain(session).await
 }
 
@@ -916,7 +937,7 @@ async fn a_writable_root_with_toml_metacharacters_reaches_the_cli_whole() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
     let args = std::fs::read_to_string(&args_file).unwrap();
 
@@ -948,7 +969,7 @@ async fn the_per_run_tools_reach_the_session_with_the_token_only_in_the_environm
         "CODEX_STUB_ENV_FILE".to_string(),
         env_file.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
     let args = std::fs::read_to_string(&args_file).unwrap();
     let env = std::fs::read_to_string(&env_file).unwrap();
@@ -991,7 +1012,7 @@ async fn no_per_run_endpoint_configures_no_server() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
     assert!(
         !std::fs::read_to_string(&args_file)
@@ -1019,7 +1040,7 @@ async fn the_per_run_server_never_shares_the_control_planes_name() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
     let args = std::fs::read_to_string(&args_file).unwrap();
 
@@ -1051,7 +1072,7 @@ async fn no_dead_config_override_reaches_the_cli() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
