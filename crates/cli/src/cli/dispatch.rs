@@ -320,8 +320,20 @@ async fn pack_command(shell: &Shell, action: PackAction, look: &Look) -> Result<
             global,
             pack,
             r#ref,
+            from,
             yes,
-        } => commands::pack::update(shell, scope(global), &pack, &r#ref, yes, look).await,
+        } => {
+            commands::pack::update(
+                shell,
+                scope(global),
+                &pack,
+                r#ref.as_deref(),
+                from.as_deref(),
+                yes,
+                look,
+            )
+            .await
+        }
         PackAction::New { pack } => commands::pack::new_pack(shell, &pack, look).await,
         PackAction::Remove { global, pack } => {
             commands::pack::remove(shell, scope(global), &pack, look).await

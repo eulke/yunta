@@ -90,11 +90,25 @@ impl SetupStage {
         }
     }
 
-    /// Escape on the pack's audit, or while a copy of the project's own is fetched: the rows
-    /// as they stood.
+    /// Opens full error details and recovery options for an unreachable setup pack.
+    pub(super) fn opening_out_of_reach(&mut self) -> Vec<Want> {
+        if let Setting::Rows(rows) = std::mem::replace(&mut self.setting, Setting::Unfound) {
+            self.setting = Setting::OutOfReach {
+                rows,
+                scroll: Scroll::default(),
+            };
+            self.said = None;
+        }
+        Vec::new()
+    }
+
+    /// Escape on the pack's audit, out-of-reach details, or while a copy of the project's
+    /// own is fetched: the rows as they stood.
     pub(super) fn back_to_the_rows(&mut self) {
         match std::mem::replace(&mut self.setting, Setting::Unfound) {
-            Setting::Audit { rows, .. } | Setting::Fetching { rows } => {
+            Setting::Audit { rows, .. }
+            | Setting::OutOfReach { rows, .. }
+            | Setting::Fetching { rows } => {
                 self.setting = Setting::Rows(rows);
             }
             other => self.setting = other,
@@ -217,6 +231,7 @@ impl SetupStage {
             Setting::Unfound
             | Setting::Rows(_)
             | Setting::Audit { .. }
+            | Setting::OutOfReach { .. }
             | Setting::Written { .. } => Vec::new(),
         }
     }

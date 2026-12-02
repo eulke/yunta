@@ -138,34 +138,129 @@ pub struct PackContents {
     pub docs: Vec<String>,
 }
 
-/// One `yunta.lock` entry: `{pack, ref, commit hash, content
-/// hash}`. Nothing auto-updates — `update` always names an exact target
-/// ref — so this is purely the record of exactly what got vendored, and
-/// what an offline `add`/CI verifies the vendoring on disk against.
+/// Where a vendored pack was fetched from: a git repository, a compressed tar
+/// archive, or a local directory. Each variant carries only the fields that
+/// belong to that transport, with no optional git fields on non-git origins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackOrigin {
+    /// Cloned from a git repository at `source`, optionally inside `directory`,
+    /// resolved from `ref` to `commit`.
+    Git {
+        /// Canonical repository URL or path without `@<ref>` or `//<directory>`.
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+        /// The ref `add`/`update` was asked to install (tag, branch, or commit).
+        r#ref: String,
+        /// The exact commit `ref` resolved to at install time.
+        commit: CommitSha,
+    },
+    /// Extracted from a `.tar.gz`/`.tgz` archive at `source`, optionally inside
+    /// `directory`, verified by `archive_sha256`.
+    Archive {
+        /// Canonical archive URL or file path without `//<directory>`.
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        directory: Option<String>,
+        /// SHA-256 of the compressed archive bytes fetched.
+        archive_sha256: ContentHash,
+    },
+    /// Copied from a local directory on disk without requiring `.git`.
+    Directory {
+        /// Local directory path the pack was vendored from.
+        path: std::path::PathBuf,
+    },
+}
+
+impl PackOrigin {
+    /// The git commit id when this pack came from a git origin.
+    pub fn commit(&self) -> Option<&CommitSha> {
+        match self {
+            PackOrigin::Git { commit, .. } => Some(commit),
+            PackOrigin::Archive { .. } | PackOrigin::Directory { .. } => None,
+        }
+    }
+
+    /// The git ref asked for when this pack came from a git origin.
+    pub fn reference(&self) -> Option<&str> {
+        match self {
+            PackOrigin::Git { r#ref, .. } => Some(r#ref.as_str()),
+            PackOrigin::Archive { .. } | PackOrigin::Directory { .. } => None,
+        }
+    }
+
+    /// The subdirectory inside the source repository or archive, if any.
+    pub fn directory(&self) -> Option<&str> {
+        match self {
+            PackOrigin::Git { directory, .. } | PackOrigin::Archive { directory, .. } => {
+                directory.as_deref()
+            }
+            PackOrigin::Directory { .. } => None,
+        }
+    }
+
+    /// The archive SHA-256 digest when this pack came from an archive origin.
+    pub fn archive_sha256(&self) -> Option<&ContentHash> {
+        match self {
+            PackOrigin::Archive { archive_sha256, .. } => Some(archive_sha256),
+            PackOrigin::Git { .. } | PackOrigin::Directory { .. } => None,
+        }
+    }
+
+    /// The local directory path when this pack came from a directory origin.
+    pub fn directory_path(&self) -> Option<&std::path::Path> {
+        match self {
+            PackOrigin::Directory { path } => Some(path.as_path()),
+            PackOrigin::Git { .. } | PackOrigin::Archive { .. } => None,
+        }
+    }
+
+    /// Canonical source specifier recorded for this origin, including
+    /// `//<directory>` when present.
+    pub fn source_spec(&self) -> String {
+        match self {
+            PackOrigin::Git {
+                source, directory, ..
+            }
+            | PackOrigin::Archive {
+                source, directory, ..
+            } => match directory {
+                Some(dir) => format!("{source}//{dir}"),
+                None => source.clone(),
+            },
+            PackOrigin::Directory { path } => path.display().to_string(),
+        }
+    }
+
+    /// Compact human-readable provenance summary for pack listings.
+    pub fn lock_summary(&self) -> String {
+        match self {
+            PackOrigin::Git { r#ref, commit, .. } => {
+                format!("{} ({})", r#ref, commit.abbreviated())
+            }
+            PackOrigin::Archive { archive_sha256, .. } => {
+                format!("archive ({})", archive_sha256.abbreviated())
+            }
+            PackOrigin::Directory { path } => format!("directory ({})", path.display()),
+        }
+    }
+}
+
+/// One `yunta.lock` entry: `{pack, origin, content hash}`. Nothing
+/// auto-updates — `update` always fetches an explicit target — so this is
+/// purely the record of exactly what got vendored, and what an offline
+/// verification checks the vendoring on disk against.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PackLockEntry {
     pub publisher: Publisher,
     pub name: PackName,
-    /// Where the pack was fetched from, without its ref:
-    /// `<repository>[//<directory>]`, the repository as git cloned it (a
-    /// bare `host/path` with `https://` put before it), then the directory
-    /// the pack stands at inside it, where that is not its root. An update
-    /// clones from it again, so only the ref changes. The file is committed
-    /// and a pull request can edit it, so an update reads it as it reads a
-    /// source a person names, refusing one that is no place to fetch from.
-    pub source: String,
-    /// The ref `add`/`update` was told to install (a tag, branch or
-    /// commit-ish) — what a human reads to know what was asked for.
-    pub r#ref: String,
-    /// The exact commit the ref resolved to at install time — what was
-    /// actually cloned, independent of whether `ref` later moves (a
-    /// branch does; a tag by convention shouldn't, but nothing here
-    /// trusts that).
-    pub commit: CommitSha,
+    /// Transport-specific provenance for where the pack came from.
+    pub origin: PackOrigin,
     /// Content hash of the vendored tree (sha256 over sorted
     /// relative-path + file-content pairs, `.git` excluded) — what an
-    /// offline `add`/CI verifies the vendoring on disk against,
-    /// independent of git metadata surviving the copy.
+    /// offline verification checks the vendoring on disk against,
+    /// independent of transport metadata surviving the copy.
     pub content_hash: ContentHash,
 }
 
@@ -190,10 +285,9 @@ impl PackLock {
 }
 
 impl crate::persisted::Persisted for PackLock {
-    /// 1 from the first version that stamps one. A lock written before
-    /// this reads as 0, which is older than this binary and therefore
-    /// readable — which is what tolerance means here.
-    const SCHEMA_VERSION: u32 = 1;
+    /// Version 2 introduces discriminated `origin` provenance (`git`,
+    /// `archive`, `directory`) as a clean break from flat v1 entries.
+    const SCHEMA_VERSION: u32 = 2;
     const NAME: &'static str = "pack lock";
 }
 

@@ -208,3 +208,36 @@ async fn among_the_users_packs_every_project_writes_alone_and_this_project_fetch
         "{page}"
     );
 }
+
+/// When `yunta/fragua` is already among the user's packs and the upstream git source is
+/// unreachable, choosing `this project` promotes locally from the user store without any
+/// network clone.
+#[tokio::test]
+async fn among_the_users_this_project_promotes_locally_when_upstream_is_out_of_reach() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
+    let repo = never_set_up(root.path());
+    let reachable = reaching(&repo, root.path(), reference.reached());
+    installed(&reachable, PackScope::User).await;
+    let unreachable = super::out_of_reach(&repo, root.path());
+    let performer = Arc::new(Performer::new(unreachable, Channel::Tty));
+    let (opened, asked) = State::opened(now());
+    let (mut state, _) = drive(opened, asked, &performer, &[]).await;
+    assert!(workflow_row(&state).contains("among the user's packs"));
+    going(&mut state, Stroke::Left);
+    let (state, surfaced) = drive(
+        state,
+        Vec::new(),
+        &performer,
+        &[Stroke::Enter, Stroke::Enter, Stroke::Enter],
+    )
+    .await;
+    assert!(surfaced.is_empty(), "{surfaced:?}");
+    assert!(repo.join(".yunta/packs/yunta/fragua/pack.yaml").is_file());
+    assert!(repo.join(".yunta/yunta.lock").is_file());
+    assert!(
+        main_region(&state).contains("pack yunta/fragua"),
+        "{}",
+        main_region(&state)
+    );
+}

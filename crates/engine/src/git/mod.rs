@@ -55,6 +55,8 @@ use mutation::held_for;
 /// and commits from user hooks, signing, submodule recursion and background
 /// daemons. [`RemotePush`](GitMode::RemotePush) leaves `pre-push` hooks active
 /// so tools such as `git-lfs` run when a branch is pushed.
+/// [`PackFetch`](GitMode::PackFetch) extends [`Engine`](GitMode::Engine) with
+/// non-interactive credential and low-speed timeouts for pack clones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitMode {
     /// Hermetic local execution: hooks, commit signing, submodule recursion,
@@ -63,6 +65,9 @@ pub enum GitMode {
     /// Remote push: keeps `pre-push` hooks active while suppressing
     /// background upkeep.
     RemotePush,
+    /// Pack fetch: hermetic engine settings plus non-interactive credential
+    /// prompts and HTTP low-speed timeout bounds.
+    PackFetch,
 }
 
 /// Config overrides applied to every [`GitMode::Engine`] invocation.
@@ -79,17 +84,42 @@ const ENGINE_CONFIG: &[(&str, &str)] = &[
 /// so `pre-push` runs, while preventing background upkeep from holding pipes.
 const REMOTE_PUSH_CONFIG: &[(&str, &str)] = &[("gc.auto", "0"), ("maintenance.auto", "false")];
 
+/// Config overrides applied to [`GitMode::PackFetch`]: preserves hermeticity
+/// and fails fast on credential prompts or stalled HTTP connections.
+const PACK_FETCH_CONFIG: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("commit.gpgsign", "false"),
+    ("submodule.recurse", "false"),
+    ("core.fsmonitor", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("credential.interactive", "never"),
+    ("http.lowSpeedLimit", "1000"),
+    ("http.lowSpeedTime", "30"),
+];
+
 impl GitMode {
     fn config_args(self) -> &'static [(&'static str, &'static str)] {
         match self {
             GitMode::Engine => ENGINE_CONFIG,
             GitMode::RemotePush => REMOTE_PUSH_CONFIG,
+            GitMode::PackFetch => PACK_FETCH_CONFIG,
+        }
+    }
+
+    fn env_vars(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            GitMode::PackFetch => &[("GIT_TERMINAL_PROMPT", "0")],
+            GitMode::Engine | GitMode::RemotePush => &[],
         }
     }
 
     fn apply(self, mut command: GovernedCommand) -> GovernedCommand {
         for (key, value) in self.config_args() {
             command = command.arg("-c").arg(format!("{key}={value}"));
+        }
+        for (key, value) in self.env_vars() {
+            command = command.env(*key, *value);
         }
         command
     }

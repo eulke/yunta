@@ -103,3 +103,35 @@ async fn remote_push_mode_preserves_hooks_path_and_suppresses_upkeep() {
     assert_eq!(gc.trim(), "0");
     assert_eq!(maintenance.trim(), "false");
 }
+
+/// `GitMode::PackFetch` applies all hermetic engine overrides plus fast-fail
+/// credential and HTTP low-speed bounds and `GIT_TERMINAL_PROMPT=0` env.
+#[tokio::test]
+async fn pack_fetch_mode_applies_hardened_config_and_terminal_prompt_env() {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let supervision = Supervision::outside_any_run(&cancel, &yunta_testkit_core::FixedClock);
+    let repo = tempfile::tempdir().unwrap();
+    yunta_testkit::init_repo(repo.path());
+    yunta_testkit::git(repo.path(), &["config", "core.hooksPath", ".git/hooks"]);
+    yunta_testkit::git(repo.path(), &["config", "credential.interactive", "auto"]);
+    yunta_testkit::git(repo.path(), &["config", "http.lowSpeedLimit", "0"]);
+
+    for (key, expected) in PACK_FETCH_CONFIG {
+        let got = read_in(
+            GitMode::PackFetch,
+            repo.path(),
+            &["config", "--get", key],
+            supervision,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.trim(), *expected, "{key}");
+    }
+
+    assert_eq!(
+        GitMode::PackFetch.env_vars(),
+        &[("GIT_TERMINAL_PROMPT", "0")]
+    );
+    assert!(GitMode::Engine.env_vars().is_empty());
+    assert!(GitMode::RemotePush.env_vars().is_empty());
+}

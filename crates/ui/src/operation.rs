@@ -235,11 +235,12 @@ pub enum PackOperation {
     /// store, as `yunta pack add` fetches it: the performer holds the copy its audit
     /// reads under this work's ticket, for its install to vendor.
     Fetch { source: String, scope: PackScope },
-    /// `reference` of the installed `pack` fetched to update it to, as `yunta pack
-    /// update` fetches it, its copy held as a fetch's is.
+    /// `reference` or `from` source of the installed `pack` fetched to update it to,
+    /// as `yunta pack update` fetches it, its copy held as a fetch's is.
     FetchUpdate {
         pack: PackRef,
-        reference: String,
+        reference: Option<String>,
+        from: Option<String>,
         scope: PackScope,
     },
     /// The pack held under `held`, the ticket that fetched it, installed from the

@@ -71,15 +71,11 @@ impl VendoredPack {
         }
     }
 
-    /// What its row says: the ref and commit its lock records, how its tree
-    /// stands against them, and, where it is shadowed, that the project reads
+    /// What its row says: the origin its lock records, how its tree
+    /// stands against it, and, where it is shadowed, that the project reads
     /// its own copy.
     fn said(&self) -> String {
-        let installed = format!(
-            "{} ({})",
-            self.locked.r#ref,
-            self.locked.commit.abbreviated()
-        );
+        let installed = self.locked.origin.lock_summary();
         let tree = match &self.tree {
             VendoredTree::AsLocked => format!("{installed}, as its lock records it"),
             VendoredTree::Modified => {

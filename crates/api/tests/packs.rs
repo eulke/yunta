@@ -15,7 +15,8 @@ use yunta_core::pace::Pace;
 use yunta_core::persisted::PersistedDoc;
 use yunta_core::refusal::PackRefusal;
 use yunta_core::{
-    sha256_hex, Env, PackLock, PackLockEntry, PackRef, PackScope, ProcessSecrets, SystemIdSource,
+    sha256_hex, Env, PackLock, PackLockEntry, PackOrigin, PackRef, PackScope, ProcessSecrets,
+    SystemIdSource,
 };
 use yunta_engine::lock::{self, Acquired, Contention, SystemProbe};
 use yunta_render::refusal::Refused;
@@ -24,8 +25,12 @@ use yunta_testkit_core::{FixedClock, FIXED_VERSION};
 
 #[path = "packs/at_a_directory.rs"]
 mod at_a_directory;
+#[path = "packs/mirrors_and_updates.rs"]
+mod mirrors_and_updates;
 #[path = "packs/reaching_past.rs"]
 mod reaching_past;
+#[path = "packs/transports.rs"]
+mod transports;
 
 /// How long the test gives the install to write before it looks: many polls
 /// of a waiting pack command, and far longer than a local clone, vendor and
@@ -133,7 +138,7 @@ async fn an_update_that_finds_its_pack_removed_is_refused_and_writes_nothing() {
         .unwrap();
     let pack = fetched.install(&quiet, &stop).await.unwrap().pack;
     let update = packs
-        .fetch_update(&pack, "HEAD", false, &stop)
+        .fetch_update(&pack, Some("HEAD"), None, false, &stop)
         .await
         .unwrap();
     packs.remove(&pack, &quiet, &stop).await.unwrap();
@@ -299,9 +304,12 @@ fn other_entry() -> (PackRef, PackLockEntry) {
     let entry = PackLockEntry {
         publisher: pack.publisher().clone(),
         name: pack.name().clone(),
-        source: "https://example.com/other/notes-pack".to_string(),
-        r#ref: "main".to_string(),
-        commit: "0123456789abcdef0123456789abcdef01234567".parse().unwrap(),
+        origin: PackOrigin::Git {
+            source: "https://example.com/other/notes-pack".to_string(),
+            directory: None,
+            r#ref: "main".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".parse().unwrap(),
+        },
         content_hash: sha256_hex(b"notes"),
     };
     (pack, entry)

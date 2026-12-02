@@ -9,49 +9,37 @@
 //! policy the config sets (`permissions.packs`: a publisher allow-list, and
 //! `executors: allow|prompt|deny`) refuses first, then the audit is read for
 //! a person, then their confirmation, then the pack is vendored through a
-//! staging directory and recorded in the lock, written atomically. `prompt`,
-//! the default, waits on a person's confirmation after the audit has shown
-//! exactly what the executors are; `deny` refuses even with it; `allow`
-//! installs without asking. An update is held to the same gates, since a new
-//! ref is where new executor code first appears. Nothing of the pack runs
-//! here, and a failure at any step leaves the store as it was.
-//!
-//! This project's packs belong to its repository, not to its state: listing
-//! or removing one reads no state root. The user's are the state root's, so an
-//! environment that names none has none. A new pack is scaffolded beside the
-//! working directory, in no store. Where a pack is fetched from, a repository
-//! and the directory inside it the pack stands at, is `source`; what the
-//! mechanics are is `vendor`; the policy is `policy`; what an installed pack
-//! needs from the project is `needs`; a new pack's skeleton is `scaffold`; a
-//! pack fetched, before it is installed, is `fetched`; the packs held from a
-//! read of the lock to its write are `held`.
+//! staging directory and recorded in the lock, written atomically. Nothing
+//! of the pack runs here, and a failure at any step leaves the store as it was.
 
 mod fetched;
 mod held;
+mod installed;
+mod mirrors;
 mod needs;
 mod policy;
 mod scaffold;
 mod source;
+mod transport;
 mod vendor;
 
 use std::path::{Path, PathBuf};
 
-use yunta_core::refusal::{PackRefusal, PackVerb};
-use yunta_core::{
-    CommitSha, ContentHash, PackAudit, PackLock, PackLockEntry, PackManifest, PackRef, PackScope,
-    PackStore,
-};
-use yunta_engine::PackTree;
-use yunta_render::page::pack::{Cases, Listed, Needs, VendoredPack, VendoredTree};
+use yunta_core::refusal::{NonGitOrigin, PackRefusal, PackVerb};
+use yunta_core::{PackLockEntry, PackManifest, PackOrigin, PackRef, PackScope, PackStore};
+use yunta_render::page::pack::{Listed, VendoredPack};
 use yunta_render::refusal::Refused;
 
 use crate::project::ProjectError;
-use crate::{Error, Failure, Project, Remarks, Stop, Workspace};
+use crate::{Error, Failure, Remarks, Stop, Workspace};
 pub use fetched::FetchedPack;
 use fetched::Installing;
 use held::held;
+use installed::{vendor_and_lock, vendored_tree};
+pub use installed::{AuditedPack, InstalledPack};
 use policy::PackPolicy;
-use source::{Checkout, Cloned, PackSource};
+use source::PackSource;
+use transport::{copy_local_directory, Materialized};
 use vendor::{PackError, Swap};
 
 pub use scaffold::ScaffoldedPack;
@@ -81,84 +69,115 @@ pub struct Packs<'w> {
 }
 
 impl<'w> Packs<'w> {
-    /// Fetches the pack `source` names, `<repository>[//<directory>][@<ref>]`,
-    /// to install it: the repository cloned, the pack's directory found in it,
-    /// its tree walked and its manifest read there, then refused before
-    /// anything is shown when it is installed already, its schema range leaves
-    /// this binary out, its publisher is not allowed or its executors are
-    /// denied. A repository or a ref that begins with `-` is refused before
-    /// anything is cloned; a directory that would lead out of the clone, or
-    /// that the repository does not hold, and a pack whose tree holds a
-    /// symbolic link, before anything of it is read. `confirmed` is the
-    /// person's confirmation of what it executes, given ahead.
+    /// Fetches the pack `source` names (`<source>[//<directory>][@<ref>]`)
+    /// through the matching transport (`Git`, `Archive`, or `Directory`) after
+    /// applying machine-only `packs.mirrors`, validates its tree and manifest,
+    /// checks store presence and policy, and returns a [`FetchedPack`].
     pub async fn fetch(
         &self,
         source: &str,
         confirmed: bool,
         stop: &Stop,
     ) -> Result<FetchedPack, Error> {
-        let (named, reference) = PackSource::named(source)?;
-        let checkout = reference.map_or(Checkout::Landed, Checkout::Ref);
-        self.fetch_checking_out(named, checkout, confirmed, stop)
-            .await
+        let (parsed, reference) = PackSource::named_at(
+            source,
+            &self.workspace.dir,
+            self.workspace.env.home.as_deref(),
+        )?;
+        let reference = reference.map(str::to_string);
+        let resolved = parsed.resolve(
+            reference.as_deref(),
+            &self.workspace.dir,
+            &self.workspace.env,
+        )?;
+        self.fetch_resolved(resolved, false, confirmed, stop).await
     }
 
-    /// Fetches the pack `source` names as [`Packs::fetch`] does, its ref a tag
-    /// known to be one, as a setup's is: the tag alone is cloned, at depth one.
+    /// Fetches `source` with a known release tag cloned at depth one.
     pub(crate) async fn fetch_tagged(
         &self,
         source: &str,
         stop: &Stop,
     ) -> Result<FetchedPack, Error> {
-        let (named, reference) = PackSource::named(source)?;
-        let checkout = reference.map_or(Checkout::Landed, Checkout::Tag);
-        self.fetch_checking_out(named, checkout, false, stop).await
+        let (parsed, reference) = PackSource::named_at(
+            source,
+            &self.workspace.dir,
+            self.workspace.env.home.as_deref(),
+        )?;
+        let reference = reference.map(str::to_string);
+        let resolved = parsed.resolve(
+            reference.as_deref(),
+            &self.workspace.dir,
+            &self.workspace.env,
+        )?;
+        self.fetch_resolved(resolved, true, false, stop).await
     }
 
-    /// Fetches the pack `source` names with `checkout` checked out, as
-    /// [`Packs::fetch`] says.
-    async fn fetch_checking_out(
+    /// Promotes an already-installed user pack directory into this store
+    /// locally without any network call, reusing verified lock provenance when
+    /// its content hash still matches.
+    pub(crate) async fn promote_local_user_pack(
         &self,
-        source: PackSource,
-        checkout: Checkout<'_>,
+        pack: &PackRef,
+        user_store: &PackStore,
+    ) -> Result<FetchedPack, Error> {
+        let user_pack_dir = user_store.pack_dir(pack);
+        let named = pack.to_string();
+        let origin = verified_user_origin(user_store, pack, &user_pack_dir);
+        let dir_for_task = user_pack_dir.clone();
+        let (temp, tree) =
+            transport::join_blocking(move || copy_local_directory(&dir_for_task, &named)).await?;
+        let materialized = Materialized::new(temp, tree, origin);
+        let manifest = vendor::read_manifest(materialized.tree().root()).map_err(failed)?;
+        if manifest.reference() != *pack {
+            return Err(refused(PackRefusal::AnotherPack {
+                pack: pack.clone(),
+                reference: "local".to_string(),
+                cloned_from: user_pack_dir.display().to_string(),
+                is: manifest.reference(),
+            }));
+        }
+        self.admit_install(materialized, manifest, false)
+    }
+
+    async fn fetch_resolved(
+        &self,
+        resolved: source::ResolvedSource,
+        tagged: bool,
         confirmed: bool,
         stop: &Stop,
     ) -> Result<FetchedPack, Error> {
         let supervision = self.workspace.supervision(stop);
-        let from = &self.workspace.dir;
-        let cloned = source.cloned(checkout, from, supervision).await?;
-        let manifest = vendor::read_manifest(cloned.tree().root()).map_err(failed)?;
+        let materialized =
+            transport::materialize(resolved, tagged, &self.workspace.dir, supervision, stop)
+                .await?;
+        let manifest = vendor::read_manifest(materialized.tree().root()).map_err(failed)?;
+        self.admit_install(materialized, manifest, confirmed)
+    }
+
+    fn admit_install(
+        &self,
+        materialized: Materialized,
+        manifest: PackManifest,
+        confirmed: bool,
+    ) -> Result<FetchedPack, Error> {
         let pack = manifest.reference();
         refuse_vendored(&self.store, &pack)?;
-        // Policy first: a refused publisher or denied executors leave no
-        // decision for a person to make, so the audit is never shown.
         policy::admit_schema(&manifest)?;
         let policy = PackPolicy::of(self.workspace, self.store.scope())?;
         policy.admit_publisher(&manifest.publisher)?;
         policy.refuse_denied(&manifest, PackVerb::Install)?;
-        let reference = match checkout {
-            Checkout::Landed => None,
-            Checkout::Ref(reference) | Checkout::Tag(reference) => Some(reference.to_string()),
-        };
-        let installing = Installing::Added {
-            source: source.recorded(),
-            reference,
-        };
-        Ok(self.fetched(cloned, manifest, policy, confirmed, installing))
+        Ok(self.fetched(materialized, manifest, policy, confirmed, Installing::Added))
     }
 
-    /// Fetches `reference` of the installed `pack` to update it to: cloned
-    /// from the source its lock records, and read from the directory it
-    /// names there, and refused before anything is shown when the lock does
-    /// not name it, the source its lock records or the ref begins with `-`,
-    /// the directory leads out of the clone or is gone, the tree there holds a
-    /// symbolic link, the ref is another pack, its schema range leaves this
-    /// binary out, its publisher is no longer allowed or its executors are
-    /// denied.
+    /// Fetches an update for installed `pack`, using an optional target
+    /// `reference` and/or `--from <source>` replacement across `Git`,
+    /// `Archive`, `Directory`, and relocated mirrors.
     pub async fn fetch_update(
         &self,
         pack: &PackRef,
-        reference: &str,
+        reference: Option<&str>,
+        from: Option<&str>,
         confirmed: bool,
         stop: &Stop,
     ) -> Result<FetchedPack, Error> {
@@ -170,38 +189,88 @@ impl<'w> Packs<'w> {
                 found_in: found_elsewhere(self.workspace, &self.store, pack),
             }));
         };
-        let source = PackSource::read(&entry.source)?;
-        let checkout = Checkout::Ref(source.reference(reference)?);
+        let (resolved, label) = self.resolve_update_source(pack, &entry, reference, from)?;
+        let source_label = resolved.named.clone();
         let supervision = self.workspace.supervision(stop);
-        let from = &self.workspace.dir;
-        let cloned = source.cloned(checkout, from, supervision).await?;
-        let manifest = vendor::read_manifest(cloned.tree().root()).map_err(failed)?;
+        let materialized =
+            transport::materialize(resolved, false, &self.workspace.dir, supervision, stop).await?;
+        let manifest = vendor::read_manifest(materialized.tree().root()).map_err(failed)?;
         if manifest.reference() != *pack {
             return Err(refused(PackRefusal::AnotherPack {
                 pack: pack.clone(),
-                reference: reference.to_string(),
-                cloned_from: entry.source,
+                reference: label,
+                cloned_from: source_label,
                 is: manifest.reference(),
             }));
         }
-        // The same gates as an install: an allow-list narrowed since the
-        // install stops pulling from a publisher it no longer trusts.
         policy::admit_schema(&manifest)?;
         let policy = PackPolicy::of(self.workspace, self.store.scope())?;
         policy.admit_publisher(pack.publisher())?;
         policy.refuse_denied(&manifest, PackVerb::Update)?;
-        let installing = Installing::Updated {
-            source: entry.source,
-            reference: reference.to_string(),
+        Ok(self.fetched(
+            materialized,
+            manifest,
+            policy,
+            confirmed,
+            Installing::Updated,
+        ))
+    }
+
+    fn resolve_update_source(
+        &self,
+        pack: &PackRef,
+        entry: &PackLockEntry,
+        reference: Option<&str>,
+        from: Option<&str>,
+    ) -> Result<(source::ResolvedSource, String), Error> {
+        if let Some(raw_from) = from {
+            let (parsed, from_ref) = PackSource::named_at(
+                raw_from,
+                &self.workspace.dir,
+                self.workspace.env.home.as_deref(),
+            )?;
+            let from_ref = from_ref.map(str::to_string);
+            let effective = merge_update_refs(pack, &parsed, reference, from_ref.as_deref())?;
+            let label = effective.clone().unwrap_or_else(|| raw_from.to_string());
+            let resolved = parsed.resolve(
+                effective.as_deref(),
+                &self.workspace.dir,
+                &self.workspace.env,
+            )?;
+            return Ok((resolved, label));
+        }
+        let (source, directory) = match &entry.origin {
+            PackOrigin::Git {
+                source, directory, ..
+            } => (source, directory.as_deref()),
+            PackOrigin::Archive { .. } => {
+                return Err(refused(PackRefusal::UpdateNeedsSource {
+                    pack: pack.clone(),
+                    origin: NonGitOrigin::Archive,
+                }))
+            }
+            PackOrigin::Directory { .. } => {
+                return Err(refused(PackRefusal::UpdateNeedsSource {
+                    pack: pack.clone(),
+                    origin: NonGitOrigin::Directory,
+                }))
+            }
         };
-        Ok(self.fetched(cloned, manifest, policy, confirmed, installing))
+        let Some(ref_str) = reference else {
+            return Err(refused(PackRefusal::UpdateRequiresRef {
+                pack: pack.clone(),
+            }));
+        };
+        let parsed = PackSource::from_lock(source, directory)?;
+        let ref_checked = parsed.reference(ref_str)?.to_string();
+        let resolved =
+            parsed.resolve(Some(&ref_checked), &self.workspace.dir, &self.workspace.env)?;
+        Ok((resolved, ref_checked))
     }
 
     /// Removes the installed `pack`: its lock entry first, then its tree,
     /// moved aside and deleted only once the lock without it is written, so
-    /// a failed write puts it back. The packs are held from the read of the
-    /// lock to its write. A tree that stays on disk is said through
-    /// `remarks`.
+    /// a failed write puts it back.
     pub async fn remove(
         &self,
         pack: &PackRef,
@@ -230,9 +299,7 @@ impl<'w> Packs<'w> {
     }
 
     /// The packs the lock holds, each as its vendored tree stands against
-    /// the content the lock recorded, hashed again rather than trusted, and
-    /// whether the project the workspace works in reads a copy of its own
-    /// instead; or that none is installed.
+    /// the content the lock recorded, hashed again rather than trusted.
     pub async fn list(&self, stop: &Stop) -> Result<Listed, Error> {
         let store = &self.store;
         let (scope, lock) = (store.scope(), vendor::load_lock(store).map_err(failed)?);
@@ -257,12 +324,7 @@ impl<'w> Packs<'w> {
         Ok(Listed::Locked { scope, packs, lock })
     }
 
-    /// The installed `pack`'s audit, read, never run: every command, context
-    /// source, permission, agent, `mcp` server, executor and path a scope
-    /// names, and each workflow's whole prompt, read through its tree walked,
-    /// which a symbolic link in it fails; then whether it ships cases of its
-    /// own, each run on it. Refused when it is not vendored in this store.
-    /// What its cases' runs say is said through `remarks`.
+    /// The installed `pack`'s audit, read, never run.
     pub async fn audit(
         &self,
         pack: &PackRef,
@@ -285,10 +347,6 @@ impl<'w> Packs<'w> {
         Ok(AuditedPack { audit, cases })
     }
 
-    /// The project's store, where a copy of a pack there shadows this store's whole: for the
-    /// user's packs, the store of the project the workspace works in, where it works in a
-    /// repository and that store is not this one; none for this project's own packs, and
-    /// none outside a repository, where no project reads them.
     async fn shadowing(&self, stop: &Stop) -> Result<Option<PackStore>, Error> {
         if self.store.scope() == PackScope::Project {
             return Ok(None);
@@ -301,17 +359,14 @@ impl<'w> Packs<'w> {
         Ok(in_a_repository.map(|_| project))
     }
 
-    /// Whether this store vendors `pack` already, read here with nothing fetched: what an
-    /// add of it is refused for once fetched, which a caller that knows the pack's name reads
-    /// first, a setup among them.
+    /// Whether this store vendors `pack` already, read here with nothing fetched.
     pub fn vendors(&self, pack: &PackRef) -> bool {
         vendored(&self.store, pack).is_some()
     }
 
-    /// A fetched pack, ready to be audited by a person and installed.
     fn fetched(
         &self,
-        cloned: Cloned,
+        materialized: Materialized,
         manifest: PackManifest,
         policy: PackPolicy,
         confirmed: bool,
@@ -319,13 +374,56 @@ impl<'w> Packs<'w> {
     ) -> FetchedPack {
         let (workspace, store) = (self.workspace.clone(), self.store.clone());
         FetchedPack::new(
-            workspace, store, cloned, manifest, policy, confirmed, installing,
+            workspace,
+            store,
+            materialized,
+            manifest,
+            policy,
+            confirmed,
+            installing,
         )
     }
 }
 
-/// Refused when `pack` is vendored in `store` already: what an add is judged
-/// on when it is fetched, and again once the packs are held.
+fn merge_update_refs(
+    pack: &PackRef,
+    parsed: &PackSource,
+    reference: Option<&str>,
+    from_ref: Option<&str>,
+) -> Result<Option<String>, Error> {
+    if let Some(r) = reference {
+        parsed.reference(r)?;
+    }
+    match (reference, from_ref) {
+        (Some(r1), Some(r2)) if r1 != r2 => Err(refused(PackRefusal::ConflictingUpdateRef {
+            pack: pack.clone(),
+            reference: r1.to_string(),
+            from_reference: r2.to_string(),
+        })),
+        (Some(r), _) => Ok(Some(r.to_string())),
+        (None, Some(r)) => Ok(Some(r.to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn verified_user_origin(
+    user_store: &PackStore,
+    pack: &PackRef,
+    user_pack_dir: &Path,
+) -> PackOrigin {
+    if let Ok(lock) = vendor::load_lock(user_store) {
+        if let Some(entry) = lock.packs.get(pack) {
+            if vendor::hash_tree(user_pack_dir).ok() == Some(entry.content_hash.clone()) {
+                return entry.origin.clone();
+            }
+        }
+    }
+    PackOrigin::Directory {
+        path: user_pack_dir.to_path_buf(),
+    }
+}
+
+/// Refused when `pack` is vendored in `store` already.
 fn refuse_vendored(store: &PackStore, pack: &PackRef) -> Result<(), Error> {
     match vendored(store, pack) {
         Some(at) => Err(refused(PackRefusal::AlreadyInstalled {
@@ -337,15 +435,11 @@ fn refuse_vendored(store: &PackStore, pack: &PackRef) -> Result<(), Error> {
     }
 }
 
-/// Where `pack` stands vendored in `store`, where it does.
 fn vendored(store: &PackStore, pack: &PackRef) -> Option<PathBuf> {
     let at = store.pack_dir(pack);
     at.exists().then_some(at)
 }
 
-/// The other store, when `pack` is vendored there and not in `store`: where a
-/// command about a pack `store` lacks was meant to act. A workspace whose
-/// environment names no state root has no other store to look in.
 fn found_elsewhere(workspace: &Workspace, store: &PackStore, pack: &PackRef) -> Option<PackScope> {
     let other = match store.scope() {
         PackScope::Project => PackStore::of_user(&workspace.env)?,
@@ -354,98 +448,10 @@ fn found_elsewhere(workspace: &Workspace, store: &PackStore, pack: &PackRef) -> 
     other.pack_dir(pack).is_dir().then(|| other.scope())
 }
 
-/// A pack vendored in a store and recorded in its lock.
-pub struct InstalledPack {
-    workspace: Workspace,
-    pub pack: PackRef,
-    pub manifest: PackManifest,
-    /// The commit its tree was vendored from.
-    pub commit: CommitSha,
-    /// The ref the lock records it at.
-    pub reference: String,
-    /// Where it is vendored.
-    pub dir: PathBuf,
-}
-
-impl InstalledPack {
-    /// The pack's own cases, counted, none of them run: what an install
-    /// says when nothing of the pack is to run.
-    pub fn shipped_cases(&self) -> Cases {
-        crate::cases::shipped(&self.dir)
-    }
-
-    /// The pack's own cases, each run on its vendored copy, after the
-    /// install and never as part of deciding it. What their runs say is said
-    /// through `remarks`.
-    pub async fn run_cases(&self, remarks: &dyn Remarks, stop: &Stop) -> Cases {
-        self.workspace.cases_run(&self.dir, remarks, stop).await
-    }
-
-    /// What the pack's workflows need from `project`, the one it was
-    /// installed in, that its config does not declare, each once, and what
-    /// its repository was detected to have.
-    pub async fn needs(&self, project: &Project, stop: &Stop) -> Result<Needs, Error> {
-        needs::unmet(project, &self.dir, &self.manifest, stop).await
-    }
-}
-
-/// An installed pack's audit, and what its own cases did.
-#[derive(Debug)]
-pub struct AuditedPack {
-    pub audit: PackAudit,
-    pub cases: Cases,
-}
-
-/// Vendors `clone`, the pack's tree in its clone, as `pack` in `store`
-/// through a staging directory and records it in `lock` with the entry
-/// `entry` makes of its content hash, the lock written atomically. A tree that
-/// cannot be vendored leaves the installed pack and the lock exactly as they
-/// were, and a failure after the swap puts the installed pack back. Answers
-/// where the pack is.
-fn vendor_and_lock(
-    store: &PackStore,
-    clone: &PackTree,
-    pack: &PackRef,
-    mut lock: PackLock,
-    entry: impl FnOnce(ContentHash) -> PackLockEntry,
-    remarks: &dyn Remarks,
-) -> Result<PathBuf, PackError> {
-    let at = store.pack_dir(pack);
-    let staging = vendor::staging_dir(store, pack);
-    let swap = vendor::vendor_into_place(clone, &staging, &at)?;
-    let content_hash = match vendor::hash_tree(&at) {
-        Ok(hash) => hash,
-        Err(cause) => return Err(vendor::with_cleanup(cause, swap.undo())),
-    };
-    lock.packs.insert(pack.clone(), entry(content_hash));
-    if let Err(cause) = vendor::save_lock(store, &lock) {
-        return Err(vendor::with_cleanup(cause, swap.undo()));
-    }
-    swap.commit(remarks);
-    Ok(at)
-}
-
-/// How the vendored tree at `at` stands against its lock `entry`: whether
-/// its files still hash to the recorded content, or why they cannot be read.
-fn vendored_tree(at: &Path, entry: &PackLockEntry) -> VendoredTree {
-    match vendor::hash_tree(at) {
-        Ok(hash) if hash == entry.content_hash => VendoredTree::AsLocked,
-        Ok(_) => VendoredTree::Modified,
-        // Only a directory that is not there counts as missing.
-        Err(PackError::Read { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
-            VendoredTree::Missing
-        }
-        Err(error) => VendoredTree::Unreadable(yunta_core::describe(&error)),
-    }
-}
-
-/// A pack command `refusal` refuses, as the API returns it.
 fn refused(refusal: PackRefusal) -> Error {
     Refused::Pack(Box::new(refusal)).into()
 }
 
-/// What failed fetching, vendoring or recording a pack, below the API; a git
-/// the caller's stop cancelled is the stop, as every git the API asks is.
 fn failed(error: PackError) -> Error {
     match error {
         PackError::Git(git) => git.into(),

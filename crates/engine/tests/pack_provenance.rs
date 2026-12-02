@@ -88,9 +88,10 @@ async fn a_pack_origin_workflow_also_freezes_the_locked_commit_when_one_exists()
     write(&pack_dir.join("review.yaml"), LEAF);
     write(
         &repo.path().join(".yunta/yunta.lock"),
-        "packs:\n  acme/review-pack:\n    publisher: acme\n    name: review-pack\n    \
-         source: https://example.invalid/acme/review-pack\n    ref: v1.2.3\n    \
-         commit: abcdef0123456789abcdef0123456789abcdef01\n    content_hash: 4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226\n",
+        "schema_version: 2\npacks:\n  acme/review-pack:\n    publisher: acme\n    name: review-pack\n    \
+         origin:\n      kind: git\n      source: https://example.invalid/acme/review-pack\n      \
+         ref: v1.2.3\n      commit: abcdef0123456789abcdef0123456789abcdef01\n    \
+         content_hash: 4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226\n",
     );
 
     let workflow = yunta_core::yaml::parse(LEAF).unwrap();
@@ -219,8 +220,9 @@ async fn a_lock_a_newer_binary_wrote_is_a_gap_and_names_no_commit() {
     write(
         &repo.path().join(".yunta/yunta.lock"),
         "schema_version: 99\npacks:\n  acme/review-pack:\n    publisher: acme\n    \
-         name: review-pack\n    source: https://example.invalid/acme/review-pack\n    \
-         ref: v1.2.3\n    commit: abcdef0123456789abcdef0123456789abcdef01\n    \
+         name: review-pack\n    origin:\n      kind: git\n      \
+         source: https://example.invalid/acme/review-pack\n      ref: v1.2.3\n      \
+         commit: abcdef0123456789abcdef0123456789abcdef01\n    \
          content_hash: 4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226\n",
     );
 
@@ -255,4 +257,43 @@ async fn a_lock_a_newer_binary_wrote_is_a_gap_and_names_no_commit() {
     assert!(manifest.provenance_gaps[0]
         .file
         .ends_with(".yunta/yunta.lock"));
+}
+
+#[tokio::test]
+async fn an_archive_or_directory_pack_freezes_no_commit_and_no_gap() {
+    let owner = Owner::new();
+    let repo = tempfile::tempdir().unwrap();
+    init_repo(repo.path());
+    let pack_dir = repo.path().join(".yunta/packs/acme/review-pack");
+    write(
+        &pack_dir.join("pack.yaml"),
+        "name: review-pack\npublisher: acme\nversion: 1.2.3\ndeclares:\n  \
+         permissions: read-only\ncontents:\n  workflows: [review.yaml]\n",
+    );
+    write(&pack_dir.join("review.yaml"), LEAF);
+    write(
+        &repo.path().join(".yunta/yunta.lock"),
+        "schema_version: 2\npacks:\n  acme/review-pack:\n    publisher: acme\n    name: review-pack\n    \
+         origin:\n      kind: archive\n      source: https://example.invalid/acme/review-pack.tar.gz\n      \
+         archive_sha256: 4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226\n    \
+         content_hash: 4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226\n",
+    );
+
+    let workflow = yunta_core::yaml::parse(LEAF).unwrap();
+    let manifest = build_manifest(
+        &workflow,
+        &ConfigLayer::default(),
+        &pack_dir,
+        repo.path(),
+        &HashMap::new(),
+        owner.supervision(),
+        None,
+    )
+    .await
+    .unwrap()
+    .manifest;
+
+    let provenance = manifest.pack.expect("pack-origin workflow freezes pack");
+    assert!(provenance.commit.is_none());
+    assert!(manifest.provenance_gaps.is_empty());
 }

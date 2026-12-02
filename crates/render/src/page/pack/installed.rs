@@ -1,22 +1,22 @@
 //! What `pack add` answers with once the pack is vendored: the pack, its
-//! version and commit, where it is, what its own cases say, and what its
+//! version and origin, where it is, what its own cases say, and what its
 //! workflows need from the project, with what the repository was detected
 //! to answer for each.
 
 use surco::components::{Fields, Furrow, Headline, Said};
 use surco::doc::{Block, Doc};
 use surco::look::Look;
-use yunta_core::{CommitSha, ConfigKey, Detected, NodeId, PackManifest};
+use yunta_core::{ConfigKey, Detected, NodeId, PackManifest, PackOrigin};
 
 use super::Cases;
 use crate::declare;
 use crate::page::Page;
 
-/// What an install answers with: the pack, its version and commit, where it
+/// What an install answers with: the pack, its version and origin, where it
 /// is, what its own cases say, and what it needs from this project.
 pub struct Installed<'a> {
     pub manifest: &'a PackManifest,
-    pub commit: &'a CommitSha,
+    pub origin: &'a PackOrigin,
     /// Where the pack is vendored, as a reader in this directory names it.
     pub at: &'a str,
     pub cases: &'a Cases,
@@ -30,7 +30,7 @@ impl Page for Installed<'_> {
         let pack = format!("pack {}", self.manifest.reference());
         let headline = Headline::new(self.cases.mark(), pack, "installed")
             .fact(self.manifest.version.to_string())
-            .fact(self.commit.abbreviated());
+            .fact(super::origin_fact(self.origin));
         Doc::new()
             .with(headline)
             .with(Furrow(Vec::new()))

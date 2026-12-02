@@ -42,6 +42,7 @@ use super::Page;
 use offered::{where_it_goes, OfferedPack, FOR_EVERY_PROJECT};
 
 pub(super) mod offered;
+pub(super) mod out_of_reach;
 mod roles;
 use crate::prompt::{BASE_BRANCH, PROJECT_NAME};
 
@@ -81,9 +82,11 @@ pub enum Pointed<'a> {
     Base(Option<Typing>),
     /// A role, by its runner, its adapter being chosen where it is open.
     Role(&'a RunnerName, Option<Choosing<'a>>),
-    /// The pack's row, where it offers a choice of where the pack goes, the store chosen
-    /// where it is open.
+    /// The pack's row, where it offers where the pack goes, the store chosen
+    /// where it is open, or opens out-of-reach details.
     Workflow(Option<PackScope>),
+    /// The recovery guidance row under an unreachable pack.
+    Recover,
     /// The row that writes.
     Write,
 }
@@ -225,6 +228,9 @@ impl Setup<'_> {
     /// The row of the pack a setup installs.
     pub(crate) const WORKFLOW: &'static str = "workflow";
 
+    /// The row of recovery guidance under an unreachable pack.
+    pub(crate) const RECOVER: &'static str = "recover";
+
     /// The words before a role's candidates after its first, on a setup's rows and on
     /// what `init` says it declared.
     pub(super) const THEN: &'static str = "then";
@@ -280,7 +286,8 @@ impl Setup<'_> {
                 Self::CONFIG
             ),
             Some(
-                OfferedPack::Installed(_)
+                OfferedPack::Fetching(_)
+                | OfferedPack::Installed(_)
                 | OfferedPack::AmongTheUsers { .. }
                 | OfferedPack::OutOfReach { .. },
             )
@@ -336,6 +343,7 @@ impl Setup<'_> {
         let (pointed, typing, kept) = match (&fact.row, &self.pointed) {
             (Some(FactRow::Name), Some(Pointed::Name(typing))) => (true, typing, self.name),
             (Some(FactRow::Base), Some(Pointed::Base(typing))) => (true, typing, self.base_branch),
+            (Some(FactRow::Recover), Some(Pointed::Recover)) => (true, &None, ""),
             _ => (false, &None, ""),
         };
         let typed = typing.as_ref().map(|typing| TypedInPlace {
@@ -387,10 +395,10 @@ impl Setup<'_> {
                 .map(|repo| holds(Self::FORGE, &from_origin(repo))),
             Some(changes(FactRow::Base, self.base_branch)),
             Some(self.committer.fact()),
-            self.pack.map(OfferedPack::fact),
         ]
         .into_iter()
         .flatten()
+        .chain(self.pack.into_iter().flat_map(OfferedPack::facts))
         .collect()
     }
 }
@@ -410,6 +418,7 @@ enum FactRow {
     Name,
     Base,
     Workflow,
+    Recover,
 }
 
 impl FactRow {
@@ -419,6 +428,7 @@ impl FactRow {
             FactRow::Name => PROJECT_NAME,
             FactRow::Base => BASE_BRANCH,
             FactRow::Workflow => Setup::WORKFLOW,
+            FactRow::Recover => Setup::RECOVER,
         }
     }
 }

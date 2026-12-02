@@ -133,6 +133,15 @@ pub fn setup_row_legend() -> Legend {
         .key("q", LEAVES_NOTHING_WRITTEN)
 }
 
+/// The keys of a setup with its pointer on an unreachable pack's workflow or recovery row:
+/// `j k` step along its rows, `enter` opens full details, and `q` leaves with nothing written.
+pub fn setup_details_legend() -> Legend {
+    Legend::new()
+        .key("j k", "step")
+        .key(ENTER, "details")
+        .key("q", LEAVES_NOTHING_WRITTEN)
+}
+
 /// The keys of the pack's row being changed in place: the arrows choose where the pack goes,
 /// this project or every project, `enter` takes the one chosen, and Escape gives the row back
 /// as it stood, `kept`.

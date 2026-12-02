@@ -24,6 +24,7 @@ pub(super) fn spawn_leader(
         .args(&command.args)
         .current_dir(&command.cwd)
         .envs(supervision.env.iter().map(|(k, v)| (k, v)))
+        .envs(command.env.iter().map(|(k, v)| (k, v)))
         .stdin(if command.stdin.is_some() {
             Stdio::piped()
         } else {

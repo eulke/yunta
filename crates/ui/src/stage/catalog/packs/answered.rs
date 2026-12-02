@@ -26,9 +26,9 @@ impl PacksView {
                     self.shown = PacksShown::Installed(installed);
                 }
             }
-            PackOutcome::Updated { pack, to, commit } => {
+            PackOutcome::Updated { pack, to, origin } => {
                 if self.awaits_the_install() {
-                    self.shown = PacksShown::Updated { pack, to, commit };
+                    self.shown = PacksShown::Updated { pack, to, origin };
                 }
             }
         }

@@ -38,8 +38,10 @@ pub(super) struct Rows {
 pub(super) enum SetupRow {
     Name,
     Base,
-    /// The pack's row, where it offers where the pack goes.
+    /// The pack's row, where it offers where the pack goes or out-of-reach details.
     Workflow,
+    /// The recovery guidance row under an unreachable pack.
+    Recover,
     Role(RunnerName),
     Write,
 }
@@ -67,6 +69,8 @@ pub(super) enum Pressed {
     Stays,
     /// A model typed that is no model's name: it is said, and the line stays.
     Refused(String),
+    /// The unreachable pack's detail page, opened from `workflow` or `recover`.
+    Details,
     /// The row that writes, taken.
     Write,
     /// To the run the attention row names, in the setup's place.
@@ -155,10 +159,17 @@ impl Rows {
     /// pack's where it offers where the pack goes, each role proposed, the row that writes.
     fn changing_rows(&self) -> Vec<SetupRow> {
         let roles = self.proposing().proposed.roles().to_vec();
-        let workflow = self.goes().map(|_| SetupRow::Workflow);
+        let pack_rows: Vec<SetupRow> = if self.found.out_of_reach(self.goes()).is_some() {
+            vec![SetupRow::Workflow, SetupRow::Recover]
+        } else {
+            self.goes()
+                .into_iter()
+                .map(|_| SetupRow::Workflow)
+                .collect()
+        };
         [SetupRow::Name, SetupRow::Base]
             .into_iter()
-            .chain(workflow)
+            .chain(pack_rows)
             .chain(roles.into_iter().map(SetupRow::Role))
             .chain([SetupRow::Write])
             .collect()
@@ -170,6 +181,11 @@ impl Rows {
         let kept = self.kept();
         match (&self.changing, &self.pointed) {
             (None, SetupRow::Write) => yunta_render::screen::setup_legend(),
+            (None, SetupRow::Workflow | SetupRow::Recover)
+                if self.found.out_of_reach(self.goes()).is_some() =>
+            {
+                yunta_render::screen::setup_details_legend()
+            }
             (None, _) => yunta_render::screen::setup_row_legend(),
             (
                 Some(Changing::Role {
@@ -197,6 +213,7 @@ impl Rows {
             SetupRow::Name => !self.name.is_empty(),
             SetupRow::Base => !self.base_branch.is_empty(),
             SetupRow::Workflow => self.goes.is_some(),
+            SetupRow::Recover => false,
             SetupRow::Role(runner) => self.runners.iter().any(|answer| &answer.runner == runner),
             SetupRow::Write => false,
         };
@@ -260,6 +277,10 @@ impl Rows {
             SetupRow::Name | SetupRow::Base => {
                 self.changing = Some(Changing::Typed(TypedLine::default()));
             }
+            SetupRow::Workflow if self.found.out_of_reach(self.goes()).is_some() => {
+                return Pressed::Details;
+            }
+            SetupRow::Recover => return Pressed::Details,
             SetupRow::Workflow => {
                 if let Some(chosen) = self.goes() {
                     self.changing = Some(Changing::Workflow { chosen });

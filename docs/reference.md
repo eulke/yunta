@@ -138,6 +138,10 @@ pricing:                            # optional; without it stats and the receipt
   claude-opus-4-8: { cost_per_1k_tokens: 0.015 }
   claude-sonnet-4-6: { cost_per_1k_tokens: 0.003 }
 
+packs:                              # machine-only pack source prefix mirrors (org and user layers)
+  mirrors:
+    "https://github.com/acme/": "https://git.internal.example/acme/"
+
 secrets:                            # names of environment variables, never their values
   - GITHUB_TOKEN
 ```

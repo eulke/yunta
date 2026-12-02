@@ -1,4 +1,4 @@
-use super::{split_directory, split_source_and_ref, PackSource};
+use super::{is_loopback_http, split_directory, split_source_and_ref, PackSource};
 
 /// A pin follows the source's path, after its last `@`.
 #[test]
@@ -81,4 +81,20 @@ fn a_recorded_source_reads_back_as_itself() {
         Some("https://github.com/acme/review-pack".to_string())
     );
     assert_eq!(named("../mono//"), Some("../mono".to_string()));
+}
+
+#[test]
+fn loopback_http_rejects_userinfo_bypass_and_accepts_ipv6_loopback() {
+    assert!(is_loopback_http("http://127.0.0.1:8080/pack.tar.gz"));
+    assert!(is_loopback_http("http://localhost/pack.tar.gz"));
+    assert!(is_loopback_http("http://[::1]:8080/pack.tar.gz"));
+    assert!(is_loopback_http("http://[::1]/pack.tar.gz"));
+
+    assert!(!is_loopback_http(
+        "http://localhost:pass@nonexistent.example/pack.tar.gz"
+    ));
+    assert!(!is_loopback_http("http://127.0.0.1:x@evil.com/pack.tar.gz"));
+    assert!(!is_loopback_http("http://[::1]@evil.com/pack.tar.gz"));
+    assert!(!is_loopback_http("http://example.com/pack.tar.gz"));
+    assert!(!is_loopback_http("https://localhost/pack.tar.gz"));
 }

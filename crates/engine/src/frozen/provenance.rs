@@ -79,7 +79,11 @@ async fn locked_commit(
     };
     match yunta_core::PackLock::read(text.as_bytes()) {
         Ok(lock) => {
-            let commit = lock.doc.packs.get(pack).map(|entry| entry.commit.clone());
+            let commit = lock
+                .doc
+                .packs
+                .get(pack)
+                .and_then(|entry| entry.origin.commit().cloned());
             (commit, None)
         }
         Err(error) => (None, Some(gap(repo, &file, &error))),

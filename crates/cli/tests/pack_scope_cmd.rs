@@ -313,7 +313,12 @@ fn a_pack_at_a_directory_of_its_repository_at_a_ref_installs_for_every_project()
     assert!(!installed.join("README.md").exists());
     assert!(!repo.join(".yunta/packs").exists());
     let lock = std::fs::read_to_string(home.join("yunta.lock")).unwrap();
-    assert!(lock.contains(&source) && lock.contains("v1.0.0"), "{lock}");
+    assert!(
+        lock.contains(&monorepo.display().to_string())
+            && lock.contains("directory: packs/review")
+            && lock.contains("v1.0.0"),
+        "{lock}"
+    );
     let audited = yunta_in!(
         &repo,
         &home,

@@ -6,22 +6,28 @@
 
 use std::path::Path;
 
-use surco::components::Survey;
-use surco::doc::Doc;
+use surco::components::{Horizon, Measure, Note, Region, Survey, Wordmark};
+use surco::doc::{Block, Doc};
+use surco::line::Tone;
 use surco::look::Look;
 use yunta_api::{
     Committer, FieldReach, InitializedProject, ProjectDraft, ProjectSetup, RunnerDeclaration,
 };
-use yunta_core::{PackScope, RunnerName};
+use yunta_core::{PackName, PackRef, PackScope, Publisher, RunnerName};
 use yunta_render::page::pack::Inventory;
 use yunta_render::page::{
-    Candidates, Choosing, CommitsAs, OfferedPack, Page, Pointed, ProposedCandidate, ProposedRole,
-    RepositoryPast, Setup, Typing,
+    Candidates, Choosing, CommitsAs, OfferedPack, PackOutOfReach, Page, Pointed, ProposedCandidate,
+    ProposedRole, RepositoryPast, Setup, Typing,
 };
 
 use super::rows::{Changing, Rows, SetupRow};
 use super::Found;
 use crate::{FollowedRuns, PackInstalled, SetupPackFetch};
+
+/// The cells the setup's rows stand in, centred on a wider screen: a role's first candidate
+/// in its own column of 32 and the others after it, beside the widest label, as the design
+/// sets them.
+const MEASURE: usize = 92;
 
 /// The cells inside a screen's margins from which a role's candidates after its first stand
 /// on its row: a screen 100 cells wide inside its margins, 102 columns, as every region beside
@@ -38,8 +44,9 @@ pub(super) fn found(
     (found, goes): (&Found, Option<PackScope>),
     setup: &ProjectSetup,
     past: Option<RepositoryPast>,
-    (pointed, changing): (Option<&SetupRow>, Option<&Changing>),
+    opened: (Option<&SetupRow>, Option<&Changing>),
     look: &Look,
+    show_fetching: bool,
 ) -> Survey {
     let candidates = match look.width.cells() >= EVERY_CANDIDATE_FROM {
         true => Candidates::Every,
@@ -48,6 +55,35 @@ pub(super) fn found(
     let draft = found.proposing(goes);
     let roles = proposed_roles(&draft, setup);
     let answering = found.draft.answering();
+    let pointed = pointed_row(opened, &answering);
+    let fragua = PackRef::new(
+        Publisher::from_static("yunta"),
+        PackName::from_static("fragua"),
+    );
+    let pack = match (found.pack.as_deref(), show_fetching) {
+        (Some(pack), _) => Some(offered(pack, found, goes)),
+        (None, true) => Some(OfferedPack::Fetching(&fragua)),
+        (None, false) => None,
+    };
+    Setup {
+        past,
+        name: &setup.name,
+        base_branch: &setup.base_branch,
+        detected: &draft.detected,
+        committer: commits_as(&found.committer),
+        pack,
+        probed: &draft.probed,
+        roles: &roles,
+        pointed,
+    }
+    .survey(look, candidates)
+}
+
+/// Maps the pointed setup row and any in-place editor state into render's `Pointed`.
+fn pointed_row<'a>(
+    (pointed, changing): (Option<&'a SetupRow>, Option<&'a Changing>),
+    answering: &'a [&'a yunta_core::AdapterId],
+) -> Option<Pointed<'a>> {
     let typing = |line: &crate::prompt::TypedLine| {
         let (before, after) = line.split();
         Typing { before, after }
@@ -61,32 +97,21 @@ pub(super) fn found(
             chosen,
             model,
             on_the_model,
-        }) => Choosing::among(&answering, *chosen, typing(model), *on_the_model),
+        }) => Choosing::among(answering, *chosen, typing(model), *on_the_model),
         Some(Changing::Typed(_) | Changing::Workflow { .. }) | None => None,
     };
     let going = match changing {
         Some(Changing::Workflow { chosen }) => Some(*chosen),
         Some(Changing::Typed(_) | Changing::Role { .. }) | None => None,
     };
-    let pointed = pointed.map(|row| match row {
+    pointed.map(|row| match row {
         SetupRow::Name => Pointed::Name(typed),
         SetupRow::Base => Pointed::Base(typed),
         SetupRow::Workflow => Pointed::Workflow(going),
+        SetupRow::Recover => Pointed::Recover,
         SetupRow::Role(runner) => Pointed::Role(runner, choosing),
         SetupRow::Write => Pointed::Write,
-    });
-    Setup {
-        past,
-        name: &setup.name,
-        base_branch: &setup.base_branch,
-        detected: &draft.detected,
-        committer: commits_as(&found.committer),
-        pack: found.pack.as_deref().map(|pack| offered(pack, found, goes)),
-        probed: &draft.probed,
-        roles: &roles,
-        pointed,
-    }
-    .survey(look, candidates)
+    })
 }
 
 /// Whether the rows' pointer, and the row it opened in place, stand on them: on the rows, where
@@ -110,7 +135,7 @@ pub(super) fn rows_found(
         Pointer::Hidden => (None, None),
     };
     let answered = (&rows.found, rows.goes());
-    found(answered, &rows.setup(), past, opened, look)
+    found(answered, &rows.setup(), past, opened, look, true)
 }
 
 /// Who git commits as, as a setup's row says it: by name, or what git said where it names no
@@ -202,6 +227,25 @@ pub(super) fn audited(found: &Found, goes: Option<PackScope>, look: &Look) -> Do
     }
 }
 
+/// Full error details and recovery commands for an unreachable setup pack.
+pub(super) fn out_of_reach_page(found: &Found, goes: Option<PackScope>, look: &Look) -> Doc {
+    match found.out_of_reach(goes) {
+        Some((pack, why)) => PackOutOfReach { pack, why }.document(look),
+        None => Doc::new(),
+    }
+}
+
+/// Builds the `Setting::Finding` document with an explicit fetch-in-flight note when the pack
+/// fetch has not landed yet.
+pub(super) fn finding_doc(fetch_in_flight: bool, said: impl Iterator<Item = Note>) -> Doc {
+    let finding = Note(yunta_render::screen::FINDING_WHAT_IT_RUNS.to_string());
+    let fetching = fetch_in_flight.then(|| Note(yunta_render::screen::fetching("yunta/fragua")));
+    Doc::new()
+        .with(finding)
+        .with_all(fetching.into_iter().map(Into::into))
+        .with_all(said.map(Into::into))
+}
+
 /// The page of what was written into `repo`: where the pack was `installed` with it, the page
 /// `yunta pack add` ends with, what the pack still needs from the project among it; the page
 /// `init` ends with otherwise.
@@ -226,4 +270,25 @@ pub(super) fn past(followed: &FollowedRuns) -> Option<RepositoryPast> {
         true => RepositoryPast::Used,
         false => RepositoryPast::NeverUsed,
     })
+}
+
+/// Frames the setup's survey and notes between the wordmark and faint horizon at [`MEASURE`].
+pub(super) fn survey_region(survey: Survey, said: Vec<Note>) -> Region {
+    let doc = Doc::new()
+        .with(Wordmark)
+        .with(Block::Survey(survey))
+        .with_all(said.into_iter().map(Into::into))
+        .with(Horizon { tone: Tone::Faint });
+    Region::new(doc).measured(Measure::of(MEASURE))
+}
+
+/// Prepends the pack-fetching note ahead of any prior messages while fetching a local copy.
+pub(super) fn fetching_notes(
+    pack: Option<&SetupPackFetch>,
+    said: impl Iterator<Item = Note>,
+) -> Vec<Note> {
+    let fetching = pack
+        .map(SetupPackFetch::pack)
+        .map(|pack| Note(yunta_render::screen::fetching(&pack.to_string())));
+    fetching.into_iter().chain(said).collect()
 }

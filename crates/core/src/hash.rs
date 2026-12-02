@@ -117,6 +117,27 @@ impl ContentHash {
     }
 }
 
+/// Incremental SHA-256 hasher producing a [`ContentHash`] over streamed bytes.
+#[derive(Debug, Default, Clone)]
+pub struct Sha256Hasher(Sha256);
+
+impl Sha256Hasher {
+    /// A fresh hasher with no bytes fed yet.
+    pub fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    /// Feeds `bytes` into the digest.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// Finalizes the digest as a lowercase-hex [`ContentHash`].
+    pub fn finish(self) -> ContentHash {
+        ContentHash(Cow::Owned(lower_hex(&self.0.finalize())))
+    }
+}
+
 impl CommitSha {
     /// A commit id from its raw bytes, hex-encoded — `N` bytes render as
     /// `2 * N` digits, so any length git can print (4 to 32 bytes) is a

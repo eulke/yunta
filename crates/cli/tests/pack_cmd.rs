@@ -212,8 +212,9 @@ fn add_vendors_the_pack_and_writes_a_lock_entry() {
     let entry = &lock["packs"]["acme/review-pack"];
     assert_eq!(entry["publisher"], "acme");
     assert_eq!(entry["name"], "review-pack");
-    assert_eq!(entry["ref"], INITIAL_BRANCH);
-    assert!(entry["commit"].as_str().unwrap().len() >= 7);
+    assert_eq!(entry["origin"]["kind"], "git");
+    assert_eq!(entry["origin"]["ref"], INITIAL_BRANCH);
+    assert!(entry["origin"]["commit"].as_str().unwrap().len() >= 7);
     assert!(!entry["content_hash"].as_str().unwrap().is_empty());
 }
 
@@ -228,7 +229,7 @@ fn add_with_an_explicit_ref_pins_and_records_it() {
     let lock: yunta_core::yaml::Value =
         yunta_core::yaml::parse(&std::fs::read_to_string(repo.join(".yunta/yunta.lock")).unwrap())
             .unwrap();
-    assert_eq!(lock["packs"]["acme/review-pack"]["ref"], "v1.0.0");
+    assert_eq!(lock["packs"]["acme/review-pack"]["origin"]["ref"], "v1.0.0");
 }
 
 #[test]
@@ -354,7 +355,7 @@ fn update_revendors_at_the_new_ref_and_keeps_the_remembered_source() {
     let lock: yunta_core::yaml::Value =
         yunta_core::yaml::parse(&std::fs::read_to_string(repo.join(".yunta/yunta.lock")).unwrap())
             .unwrap();
-    assert_eq!(lock["packs"]["acme/review-pack"]["ref"], "v2.0.0");
+    assert_eq!(lock["packs"]["acme/review-pack"]["origin"]["ref"], "v2.0.0");
 }
 
 /// A pack at a directory of a larger repository, named
@@ -403,9 +404,14 @@ fn a_pack_added_from_a_directory_of_its_repository_updates_from_there() {
         yunta_core::yaml::parse(&std::fs::read_to_string(repo.join(".yunta/yunta.lock")).unwrap())
             .unwrap();
     let entry = &lock["packs"]["acme/review-pack"];
-    assert_eq!(entry["source"], source.as_str());
-    assert_eq!(entry["ref"], later.as_str());
-    assert_eq!(entry["commit"], later.as_str());
+    assert_eq!(entry["origin"]["kind"], "git");
+    assert_eq!(
+        entry["origin"]["source"],
+        format!("file://{}", monorepo.display()).as_str()
+    );
+    assert_eq!(entry["origin"]["directory"], "packs/demo");
+    assert_eq!(entry["origin"]["ref"], later.as_str());
+    assert_eq!(entry["origin"]["commit"], later.as_str());
 }
 
 #[test]

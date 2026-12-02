@@ -32,36 +32,71 @@ yet finds no such tag, and the setup says why and writes the config alone.
 
 ```bash
 yunta pack add github.com/acme/review-pack@v1.2.0
+yunta pack add https://releases.example.com/packs/review-pack-v1.2.0.tar.gz
+yunta pack add ../local-unpacked-pack
 yunta pack list
 yunta pack update acme/review-pack v1.3.0
+yunta pack update acme/review-pack --from https://releases.example.com/packs/review-pack-v1.3.0.tar.gz
 yunta pack remove acme/review-pack
 ```
 
-`add` clones the ref, vendors it to `.yunta/packs/<publisher>/<name>/`
-(checked into the repo alongside the team's own code — a pack's contents are
-versioned with your history, not fetched fresh on every checkout), and
-records `{source, ref, commit, content hash}` in `.yunta/yunta.lock`. Nothing
-updates itself: `update` always names an exact target ref, and fetches it
-again from the source the lock records. `list` re-hashes what's actually
-vendored on disk against the lock and says so if they've drifted — an
-offline, no-network way to confirm the vendoring hasn't been tampered with or
-gone stale.
+`add` fetches the pack through one of three transports — Git (`@<ref>`), a
+`.tar.gz`/`.tgz` archive (local file path or `https://`, with `http://` allowed
+only on loopback hosts), or an unpacked local directory (no `.git` required) —
+vendors it to `.yunta/packs/<publisher>/<name>/` (checked into the repo
+alongside the team's own code — a pack's contents are versioned with your
+history, not fetched fresh on every checkout), and records `{origin,
+content_hash}` in `.yunta/yunta.lock` (schema version 2). Nothing updates
+itself: `update` moves git-installed packs to a target `<ref>` (or a relocated
+`--from <source>`) and moves archive or directory packs with `--from <source>`.
+`list` re-hashes what's actually vendored on disk against `content_hash` in the
+lock and says so if they've drifted — an offline, no-network way to confirm the
+vendoring hasn't been tampered with or gone stale.
 
-A pack that stands at a directory of a larger repository is named with that
-directory after a `//`, `<repository>//<directory>[@ref]`:
+Git fetches run non-interactively with hooks disabled and low-speed timeouts
+(`GIT_TERMINAL_PROMPT=0`, `credential.interactive=never`,
+`core.hooksPath=/dev/null`, `http.lowSpeedLimit=1000`,
+`http.lowSpeedTime=30`) so blocked networks fail fast instead of hanging.
+Archive downloads require HTTPS off loopback (redirects to off-loopback
+`http://` are refused) and bound size (`64 MiB` compressed, `4096` files, `16
+MiB` per file). Every transport rejects symbolic links, hardlinks, special files,
+absolute or `..` traversal paths, and `.git` directories before anything is
+audited or vendored.
+
+A pack that stands at a directory of a larger repository or archive is named
+with that directory after a `//`, `<source>//<directory>[@ref]`:
 
 ```bash
 yunta pack add github.com/acme/packs//review@v1.2.0
+yunta pack add https://releases.example.com/packs/bundle.tgz//review
 ```
 
-The whole repository is cloned and the ref checked out, then only that
-directory is read, audited, hashed and vendored, exactly as a pack at a
-repository's root is; nothing outside it reaches your repo. The directory is
-named from the repository's root: one written absolute or with a `..`, one
-reached through a symbolic link, or one the repository does not hold at that
-ref is refused, naming the source and why. A repository or a ref that begins
-with `-`, which git would read as an option, is refused before anything is
-cloned, a source in `yunta.lock` that `update` reads back among them.
+Only that directory is read, audited, hashed and vendored, exactly as a pack at
+a source's root is; nothing outside it reaches your repo. The directory is named
+from the source's root: one written absolute or with a `..`, one reached
+through a symbolic link, or one the source does not hold is refused, naming the
+source and why. A repository or a ref that begins with `-`, which git would
+read as an option, is refused before anything is cloned, a source in
+`yunta.lock` that `update` reads back among them.
+
+### Corporate mirrors (`packs.mirrors`)
+
+Environments behind firewalls or internal artifact proxies can rewrite source
+URL prefixes in machine-only configuration (`/etc/yunta/config.yaml` and
+`~/.yunta/config.yaml`, `org` winning over `user`):
+
+```yaml
+packs:
+  mirrors:
+    "https://github.com/acme/": "https://git.internal.example/acme/"
+```
+
+Mirror targets can point to an internal git server, an HTTPS tarball in an
+artifact registry, or a local directory. `packs.mirrors` is ignored when
+declared inside a repository's `.yunta/config.yaml`, and `yunta.lock` always
+records the canonical source alongside the verified origin (`git` with
+`{source, directory?, ref, commit}`, `archive` with `{source, directory?,
+archive_sha256}`, or `directory` with `{path}`).
 
 `add`, `update` and `remove` hold `.yunta/yunta.lock.held` from the moment
 they read the lock to the moment they write it back, so two pack commands
@@ -156,12 +191,12 @@ it. It refuses nothing for it; `yunta check` and `yunta doctor` say the same
 later.
 
 Starting a run from a pack's own workflow freezes exactly which pack version
-produced it — publisher, name, the pack's own semver, and the exact commit
-`yunta.lock` recorded, all in the run's manifest from the moment it's
-created. `yunta pack update` afterward changes nothing about a run already in
-flight: `resume` only ever re-reads that manifest, never the vendored pack on
-disk again, the same immutability every other frozen field (`workflow`,
-prompts, config) already has.
+produced it — publisher, name, the pack's own semver, and the commit recorded
+in `yunta.lock` when the pack came from git — all in the run's manifest from
+the moment it's created. `yunta pack update` afterward changes nothing about a
+run already in flight: `resume` only ever re-reads that manifest, never the
+vendored pack on disk again, the same immutability every other frozen field
+(`workflow`, prompts, config) already has.
 
 ## Packs for every project
 
@@ -171,6 +206,7 @@ A pack you want in every project installs once, among the user's packs:
 yunta pack add --global github.com/acme/review-pack@v1.2.0
 yunta pack list --global
 yunta pack update --global acme/review-pack v1.3.0
+yunta pack update --global acme/review-pack --from ../review-pack.tar.gz
 yunta pack audit --global acme/review-pack
 yunta pack remove --global acme/review-pack
 ```
@@ -205,18 +241,23 @@ Every project reads its own packs first, then the user's:
   repository nothing is marked.
 
 Setting a repository up offers its pack, `yunta/fragua`, for this project or
-for every project. Where the user's packs hold it already, the setup reads it
-there and fetches nothing: it proposes that copy's roles and writes the
+for every project. While the fetch is in flight, the setup shows that
+`yunta/fragua` is being fetched; if it is out of reach, `workflow` shows why
+and `recover` points to `packs.mirrors`, `.tar.gz`/`.tgz` archives, or a
+local directory, with `Enter` opening full error details and recovery
+commands. Where the user's packs hold it already, the setup reads it there
+and fetches nothing: it proposes that copy's roles and writes the
 configuration alone, as `yunta init` does with no `yunta pack add` before it,
-unless you choose this project, which installs a copy of the repository's own.
-Where neither store holds it, every project installs it among the user's packs
-as `yunta pack add --global --yes` does.
+unless you choose this project, which promotes a copy locally from the user's
+store through the full audit and lock pipeline with no network clone. Where
+neither store holds it, every project installs it among the user's packs as
+`yunta pack add --global --yes` does.
 
 A pack is judged by its own manifest wherever it is installed. `yunta check`
 holds a user's pack's workflows to the ceiling its own `declares:` sets and to
 its own `requires:`, a prompt file that leaves the pack is refused, and a run
 born from one of its workflows freezes the pack's version from its manifest and
-its commit from the user's lock. `yunta doctor` checks the `requires:` of every
+its provenance from the user's lock. `yunta doctor` checks the `requires:` of every
 pack the project reads, its own and the user's, and names a user's one so:
 `pack acme/review-pack among the user's packs`.
 
@@ -442,9 +483,8 @@ they pass, so a clean `yunta test` locally is exactly what a consumer sees
 with `yunta pack add --run-tests`.
 
 To see the full audit inventory — and exercise the real install path — before
-publishing anywhere, `yunta pack add` accepts a local path (it's still a
-`git clone` under the hood, so the source just needs to be a git repo, not a
-pushed one):
+publishing anywhere, `yunta pack add` accepts any unpacked local directory (no
+`.git` needed), a `.tar.gz`/`.tgz` archive, or a local git repo:
 
 ```bash
 cd some-scratch-project
@@ -453,12 +493,14 @@ yunta pack add ../my-pack
 
 ## Publishing a pack
 
-There's no pack registry yet (v1 doesn't have one) — a pack's source is
-whatever `yunta pack add` can `git clone`: a bare `host/path` shorthand
-(`github.com/acme/review-pack`, `https://` is assumed), a full URL, an SSH
-shorthand (`git@github.com:acme/review-pack`), or a local path — followed by
-`//<directory>` when the pack stands below the repository's root. "Publishing"
-today means: push the pack's repo somewhere reachable, and tag a release.
+There's no pack registry yet (v1 doesn't have one) — a pack's source can be a
+git repository (bare `host/path` shorthand like `github.com/acme/review-pack`
+assuming `https://`, full URL, SSH `git@github.com:acme/review-pack`, or local
+path), a `.tar.gz`/`.tgz` archive (HTTPS URL or local path), or an unpacked
+local directory — followed by `//<directory>` for git and archive sources when
+the pack stands below the root. "Publishing" today means: tag a release in a
+git repo, publish a release tarball, or distribute an archive/directory for
+internal mirrors.
 
 A few conventions worth following, since consumers will `add`/`update`
 against exactly what you do here:

@@ -1,6 +1,8 @@
 //! `pack.yaml` — schema and parsing.
 
-use yunta_core::{NodePermissions, PackLock, PackLockEntry, PackManifest, PackRef};
+use std::path::PathBuf;
+
+use yunta_core::{NodePermissions, PackLock, PackLockEntry, PackManifest, PackOrigin, PackRef};
 
 #[test]
 fn the_reference_pack_parses_and_round_trips() {
@@ -104,24 +106,94 @@ version: 0.1.0
 #[test]
 fn yunta_lock_round_trips_and_keys_by_publisher_slash_name() {
     let mut lock = PackLock::default();
-    let key: PackRef = "acme/review-pack".parse().unwrap();
-    assert_eq!(key.to_string(), "acme/review-pack");
+    let git_key: PackRef = "acme/review-pack".parse().unwrap();
+    assert_eq!(git_key.to_string(), "acme/review-pack");
     lock.packs.insert(
-        key.clone(),
+        git_key.clone(),
         PackLockEntry {
             publisher: "acme".into(),
             name: "review-pack".into(),
-            source: "https://github.com/acme/review-pack".to_string(),
-            r#ref: "v1.2.0".to_string(),
-            commit: "abc123def456".into(),
+            origin: PackOrigin::Git {
+                source: "https://github.com/acme/review-pack".to_string(),
+                directory: Some("packs/review".to_string()),
+                r#ref: "v1.2.0".to_string(),
+                commit: "abc123def456".into(),
+            },
             content_hash: yunta_core::sha256_hex(b"deadbeef"),
         },
     );
-
     let yaml = yunta_core::yaml::to_string(&lock).unwrap();
     let reparsed: PackLock = yunta_core::yaml::parse(&yaml).unwrap();
     assert_eq!(lock, reparsed);
-    assert_eq!(reparsed.packs[&key].commit, "abc123def456");
+    assert_eq!(
+        reparsed.packs[&git_key].origin.commit().map(|c| c.as_str()),
+        Some("abc123def456")
+    );
+    assert_eq!(
+        reparsed.packs[&git_key].origin.source_spec(),
+        "https://github.com/acme/review-pack//packs/review"
+    );
+}
+
+#[test]
+fn archive_and_directory_pack_origins_round_trip() {
+    let mut lock = PackLock::default();
+    let archive_key: PackRef = "acme/archive-pack".parse().unwrap();
+    let dir_key: PackRef = "acme/dir-pack".parse().unwrap();
+    lock.packs.insert(
+        archive_key.clone(),
+        PackLockEntry {
+            publisher: "acme".into(),
+            name: "archive-pack".into(),
+            origin: PackOrigin::Archive {
+                source: "https://artifacts.example.com/archive-pack.tar.gz".to_string(),
+                directory: None,
+                archive_sha256: yunta_core::sha256_hex(b"tarball"),
+            },
+            content_hash: yunta_core::sha256_hex(b"extracted"),
+        },
+    );
+    lock.packs.insert(
+        dir_key.clone(),
+        PackLockEntry {
+            publisher: "acme".into(),
+            name: "dir-pack".into(),
+            origin: PackOrigin::Directory {
+                path: PathBuf::from("/opt/packs/dir-pack"),
+            },
+            content_hash: yunta_core::sha256_hex(b"dir-content"),
+        },
+    );
+    let reparsed: PackLock =
+        yunta_core::yaml::parse(&yunta_core::yaml::to_string(&lock).unwrap()).unwrap();
+    assert_eq!(lock, reparsed);
+    assert_eq!(
+        reparsed.packs[&archive_key].origin.archive_sha256(),
+        Some(&yunta_core::sha256_hex(b"tarball"))
+    );
+    assert_eq!(
+        reparsed.packs[&dir_key].origin.directory_path(),
+        Some(std::path::Path::new("/opt/packs/dir-pack"))
+    );
+}
+
+#[test]
+fn v1_flat_pack_lock_entry_is_refused() {
+    let v1 = "\
+schema_version: 1
+packs:
+  acme/review-pack:
+    publisher: acme
+    name: review-pack
+    source: https://github.com/acme/review-pack
+    ref: v1.2.0
+    commit: abc123def456
+    content_hash: 4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226
+";
+    assert!(
+        PackLock::read(v1.as_bytes()).is_err(),
+        "clean break: flat v1 lock entry must fail to parse"
+    );
 }
 
 /// `yunta_schema:` is a comparator range, and one nobody can evaluate

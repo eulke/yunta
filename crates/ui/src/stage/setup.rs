@@ -67,9 +67,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use surco::components::{Horizon, Laid, Legend, Measure, Note, Region, Screen, Wordmark};
-use surco::doc::{Block, Doc};
-use surco::line::Tone;
+use surco::components::{Laid, Legend, Note, Region, Screen};
+use surco::doc::Doc;
 use surco::look::Look;
 use yunta_api::{Committer, InitializedProject, ProjectDraft, ProjectSetup};
 use yunta_core::PackScope;
@@ -84,13 +83,11 @@ use crate::{
     FollowedRuns, InstallsThePack, Operation, Outcome, PackInstalled, SetupPackFetch, Ticket,
 };
 use found::Found;
-use pages::{audited, found, past, rows_found, written, Pointer};
+use pages::{
+    audited, fetching_notes, finding_doc, found, out_of_reach_page, past, rows_found,
+    survey_region, written, Pointer,
+};
 use rows::{Changing, Pressed, Rows};
-
-/// The cells the setup's rows stand in, centred on a wider screen: a role's first candidate
-/// in its own column of 32 and the others after it, beside the widest label, as the design
-/// sets them.
-const MEASURE: usize = 92;
 
 /// A repository being set up.
 #[derive(Debug, Clone)]
@@ -121,6 +118,8 @@ enum Setting {
     /// The audit of the pack the write installs, read before its install is confirmed, where
     /// a person scrolled it; the rows kept as they stood, which `esc` goes back to.
     Audit { rows: Box<Rows>, scroll: Scroll },
+    /// Full fetch error details and recovery options for an unreachable pack.
+    OutOfReach { rows: Box<Rows>, scroll: Scroll },
     /// The setup answered, being written, the pack installed with it as `pack` says.
     Writing {
         found: Box<Found>,
@@ -168,6 +167,7 @@ impl SetupStage {
             Setting::Unfound
             | Setting::Rows(_)
             | Setting::Audit { .. }
+            | Setting::OutOfReach { .. }
             | Setting::Written { .. } => None,
         }
     }
@@ -177,9 +177,10 @@ impl SetupStage {
     /// was fetched before the project was detected. What leaving the stage lets go.
     pub(crate) fn held(&self) -> Option<Ticket> {
         match &self.setting {
-            Setting::Rows(rows) | Setting::Fetching { rows } | Setting::Audit { rows, .. } => {
-                Some(rows.found.held)
-            }
+            Setting::Rows(rows)
+            | Setting::Fetching { rows }
+            | Setting::Audit { rows, .. }
+            | Setting::OutOfReach { rows, .. } => Some(rows.found.held),
             Setting::Finding {
                 fetched: Some((held, fetched)),
             } => writing::held_copy(*held, fetched),
@@ -207,7 +208,10 @@ impl SetupStage {
             yunta_render::screen::YUNTA.to_string(),
             yunta_render::screen::SETUP.to_string(),
         ];
-        if let Setting::Audit { rows, .. } | Setting::Fetching { rows } = &self.setting {
+        if let Setting::Audit { rows, .. }
+        | Setting::Fetching { rows }
+        | Setting::OutOfReach { rows, .. } = &self.setting
+        {
             let pack = rows.found.pack.as_deref().map(SetupPackFetch::pack);
             screen.trail.extend(pack.map(ToString::to_string));
         }
@@ -236,33 +240,37 @@ impl SetupStage {
     fn region(&self, look: &Look, past: Option<RepositoryPast>) -> Region {
         let said = self.said.iter().map(|said| Note(said.clone()));
         let (survey, said) = match &self.setting {
-            Setting::Rows(rows) => {
-                let survey = rows_found(rows, Pointer::Shown, past, look);
-                (survey, said.collect())
-            }
-            Setting::Fetching { rows } => {
-                let survey = rows_found(rows, Pointer::Hidden, past, look);
-                let pack = rows.found.pack.as_deref().map(SetupPackFetch::pack);
-                let fetching = pack.map(|pack| yunta_render::screen::fetching(&pack.to_string()));
-                (survey, fetching.into_iter().map(Note).chain(said).collect())
-            }
+            Setting::Rows(rows) => (rows_found(rows, Pointer::Shown, past, look), said.collect()),
+            Setting::Fetching { rows } => (
+                rows_found(rows, Pointer::Hidden, past, look),
+                fetching_notes(rows.found.pack.as_deref(), said),
+            ),
             Setting::Writing {
                 found: what,
                 setup,
                 pack,
-            } => {
-                let answered = (&**what, pack.goes());
-                let survey = found(answered, setup, past, (None, None), look);
-                let writing = yunta_render::screen::WRITING_THE_SETUP.to_string();
-                (survey, vec![Note(writing)])
-            }
-            Setting::Finding { .. } => {
-                let finding = Note(yunta_render::screen::FINDING_WHAT_IT_RUNS.to_string());
-                return Region::new(Doc::new().with(finding).with_all(said.map(Into::into)));
+            } => (
+                found(
+                    (&**what, pack.goes()),
+                    setup,
+                    past,
+                    (None, None),
+                    look,
+                    false,
+                ),
+                vec![Note(yunta_render::screen::WRITING_THE_SETUP.to_string())],
+            ),
+            Setting::Finding { fetched } => {
+                return Region::new(finding_doc(fetched.is_none(), said));
             }
             Setting::Unfound => return Region::new(Doc::new().with_all(said.map(Into::into))),
             Setting::Audit { rows, scroll } => {
                 let page = audited(&rows.found, rows.goes(), look).with_all(said.map(Into::into));
+                return Region::of_a_page(page).in_sight(scroll.sight());
+            }
+            Setting::OutOfReach { rows, scroll } => {
+                let page = out_of_reach_page(&rows.found, rows.goes(), look)
+                    .with_all(said.map(Into::into));
                 return Region::of_a_page(page).in_sight(scroll.sight());
             }
             Setting::Written {
@@ -275,12 +283,7 @@ impl SetupStage {
                 return Region::of_a_page(page.with_all(said.map(Into::into)));
             }
         };
-        let doc = Doc::new()
-            .with(Wordmark)
-            .with(Block::Survey(survey))
-            .with_all(said.into_iter().map(Into::into))
-            .with(Horizon { tone: Tone::Faint });
-        Region::new(doc).measured(Measure::of(MEASURE))
+        survey_region(survey, said)
     }
 
     /// The keys the screen lists: leaving while nothing is found; on the rows, those of the
@@ -299,6 +302,11 @@ impl SetupStage {
                 false,
             )),
             Setting::Audit { .. } => Some(yunta_render::screen::setup_audit_legend()),
+            Setting::OutOfReach { .. } => Some(yunta_render::screen::page_legend(
+                yunta_render::screen::PageRead::Scrolled,
+                Legend::new(),
+                false,
+            )),
             Setting::Writing { .. } => None,
             Setting::Written { .. } => Some(yunta_render::screen::written_legend()),
         }
@@ -326,24 +334,14 @@ impl SetupStage {
                     self.said = Some(said);
                     Vec::new()
                 }
+                Pressed::Details => self.opening_out_of_reach(),
                 Pressed::Write => self.on_the_write_row(),
                 Pressed::Attend => attending_from_a_setup(followed, now),
                 Pressed::Leave => vec![Want::Leave],
             },
-            Setting::Audit { scroll, .. } => match stroke {
-                stroke if Scroll::moves_by(stroke) => {
-                    scroll.pressed(stroke);
-                    Vec::new()
-                }
-                Stroke::Enter => self.confirming(),
-                Stroke::Decline => {
-                    self.back_to_the_rows();
-                    Vec::new()
-                }
-                Stroke::Insert('a') => attending_from_a_setup(followed, now),
-                Stroke::Insert('q') | Stroke::Interrupt => vec![Want::Leave],
-                _ => Vec::new(),
-            },
+            Setting::Audit { .. } | Setting::OutOfReach { .. } => {
+                self.pressed_on_subpage(stroke, followed, now)
+            }
             Setting::Fetching { .. } => self.pressed_while_fetching(stroke),
             Setting::Written { .. } => keys::pressed_on_what_was_written(stroke, followed),
             Setting::Finding { .. } | Setting::Unfound => match stroke {
@@ -366,6 +364,7 @@ impl SetupStage {
             | Setting::Unfound
             | Setting::Fetching { .. }
             | Setting::Audit { .. }
+            | Setting::OutOfReach { .. }
             | Setting::Writing { .. }
             | Setting::Written { .. } => false,
         }
@@ -374,7 +373,9 @@ impl SetupStage {
     /// What a surface laid out of the screen's region, which the keys that scroll the pack's
     /// audit move from.
     pub(crate) fn laid(&mut self, laid: Laid) {
-        if let Setting::Audit { scroll, .. } = &mut self.setting {
+        if let Setting::Audit { scroll, .. } | Setting::OutOfReach { scroll, .. } =
+            &mut self.setting
+        {
             scroll.laid(laid);
         }
     }
@@ -479,7 +480,10 @@ impl SetupStage {
                 return copy.map(Want::Release).into_iter().collect();
             }
             Setting::Fetching { .. } => self.copy_landed(fetched),
-            Setting::Audit { .. } | Setting::Writing { .. } | Setting::Written { .. } => {}
+            Setting::Audit { .. }
+            | Setting::OutOfReach { .. }
+            | Setting::Writing { .. }
+            | Setting::Written { .. } => {}
         }
         Vec::new()
     }
