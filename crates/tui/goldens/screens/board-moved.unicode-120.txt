@@ -7,10 +7,10 @@
 
    ✓ grill                  36s  │ implement · loop                                         executor on mock/gpt-6-luna
    ✓ brief                  22s  │
-   ✓ plan                 6m25s  │ ⠼ global-pack-install  Add explicit global pack install target · attempt 1
+   ✓ plan                 6m25s  │ ⠋ global-pack-install  Add explicit global pack install target · attempt 1
    ✓ spec                13m53s  │
    ✓ approve-plan        10m05s  │   proved   red
- ▸ ⠼ implement                   │   by      cargo test --workspace --test pack_global_spec global_pack_commands_use_t…
+ ▸ ⠋ implement                   │   by      cargo test --workspace --test pack_global_spec global_pack_commands_use_t…
     └─ ● global-pack-install     │   keeps   lint, green at the baseline
    ◌ review@reviewer             │
    ◌ review@reviewer-alt         │   its scope

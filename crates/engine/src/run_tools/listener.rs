@@ -53,6 +53,8 @@ pub struct RunToolsSession {
     /// The tools this session is served, in the order it reads them.
     offered: Vec<RunTool>,
     shutdown: CancellationToken,
+    /// Cancels running tool commands when the task cancels or the listener drops.
+    tool_stop: CancellationToken,
     /// Stops the server task, whose watcher owns the task itself.
     server: AbortHandle,
 }
@@ -103,6 +105,7 @@ impl RunToolsSession {
 
 impl Drop for RunToolsSession {
     fn drop(&mut self) {
+        self.tool_stop.cancel();
         self.shutdown.cancel();
         self.server.abort();
     }
@@ -123,14 +126,11 @@ pub async fn open_session_listener(
     let token = yunta_core::Secret::from(mint_token());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let url = format!("http://127.0.0.1:{port}/mcp");
-    let rail_url = format!("http://127.0.0.1:{port}{}", yunta_core::rail::ROUTE);
-    // What a tool runs for a task session stops with the task, and with the listener.
-    let shutdown = task
+    let shutdown = CancellationToken::new();
+    let tool_stop = task
         .as_ref()
-        .map_or_else(CancellationToken::new, |t| t.cancel.child_token());
+        .map_or_else(|| shutdown.child_token(), |t| t.cancel.child_token());
     let access = redacting(access, &token);
-
     let naming = access.naming;
     let rails = Arc::new(super::rail::SessionRails::default());
     let listed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -139,7 +139,7 @@ pub async fn open_session_listener(
         access,
         (task, node_scope),
         cwd,
-        shutdown.clone(),
+        tool_stop.clone(),
         Arc::clone(&rails),
         Arc::clone(&listed),
         Arc::clone(&arrivals),
@@ -151,11 +151,11 @@ pub async fn open_session_listener(
     );
     Ok(RunToolsSession {
         endpoint: RunToolsEndpoint {
-            url,
+            url: format!("http://127.0.0.1:{port}/mcp"),
             token: token.clone(),
         },
         rail: yunta_core::rail::RailEndpoint {
-            url: rail_url,
+            url: format!("http://127.0.0.1:{port}{}", yunta_core::rail::ROUTE),
             token,
         },
         rails,
@@ -164,6 +164,7 @@ pub async fn open_session_listener(
         naming,
         offered,
         shutdown,
+        tool_stop,
         server,
     })
 }

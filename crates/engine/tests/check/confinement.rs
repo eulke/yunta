@@ -117,7 +117,7 @@ fn an_edit_node_closing_the_network_under_a_danger_full_access_adapter_is_refuse
     let refused_under = |edit_sandbox: yunta_core::EditSandbox| {
         check_against(&wf, &config, &|_| {
             Some(AdapterFacts {
-                capabilities: only(yunta_core::Capability::StopRefusals),
+                capabilities: yunta_core::Capabilities::default(),
                 edit_sandbox,
             })
         })

@@ -1,26 +1,19 @@
-//! The rail: what a session's CLI asks the engine while it works.
+//! The rail: what a session's CLI asks the engine before a write.
 //!
-//! A CLI runs a hook at a few moments of a session — before a write,
-//! after one, before it stops. Each hook is this binary's `rail`
+//! A CLI runs a hook before a write. Each hook is this binary's `rail`
 //! subcommand: the adapter's codec reads what the CLI sent into a
 //! [`RailCall`], the call goes to the engine over the session's own
 //! listener, and the codec writes the engine's answer back in the shape
-//! that CLI reads. Each moment has its own answer type (see [`answer`]),
-//! so a write's answer cannot be read as a stop's. The hook decides
-//! nothing: the engine judges, and records what it judged, so every
-//! adapter's session is ruled and logged the same way.
+//! that CLI reads. The hook decides nothing: the engine judges, and
+//! records what it judged, so every adapter's session is ruled and logged
+//! the same way.
 //!
 //! [`hook::settle`] turns a hook's call into its answer. When the engine
-//! cannot be asked, the moment's own policy answers: a write is refused,
-//! and anything else goes on, because the attempt's close still judges the
-//! work. A failure the engine can record reaches its log. The windows that
-//! bound each call are in [`window`], and the timing a session keeps is in
-//! [`timing`].
+//! cannot be asked, the write is refused. A failure the engine can record
+//! reaches its log. The windows that bound each call are in [`window`].
 
 pub mod answer;
 pub mod hook;
-pub mod message;
-pub mod timing;
 pub mod window;
 
 use std::fmt;
@@ -54,26 +47,16 @@ pub const ROUTE: &str = "/rail";
 pub enum RailEvent {
     /// A file tool is about to write.
     BeforeWrite,
-    /// A file tool wrote.
-    AfterWrite,
-    /// The session is about to end its turn, and with it its work.
-    BeforeStop,
 }
 
 impl RailEvent {
     /// Every event, in the order a session meets them.
-    pub const ALL: [RailEvent; 3] = [
-        RailEvent::BeforeWrite,
-        RailEvent::AfterWrite,
-        RailEvent::BeforeStop,
-    ];
+    pub const ALL: [RailEvent; 1] = [RailEvent::BeforeWrite];
 
     /// The word the subcommand and the route take.
     pub fn as_str(self) -> &'static str {
         match self {
             RailEvent::BeforeWrite => "before-write",
-            RailEvent::AfterWrite => "after-write",
-            RailEvent::BeforeStop => "before-stop",
         }
     }
 }
@@ -118,10 +101,6 @@ pub enum RailAct {
     /// Every path one call is about to write, as the CLI named them:
     /// absolute, or relative to the session's working directory.
     BeforeWrite { paths: Vec<PathBuf> },
-    /// Every path one call wrote, named as for [`RailAct::BeforeWrite`].
-    AfterWrite { paths: Vec<PathBuf> },
-    /// The session would end here.
-    BeforeStop,
 }
 
 impl RailAct {
@@ -129,8 +108,6 @@ impl RailAct {
     pub fn moment(&self) -> RailEvent {
         match self {
             RailAct::BeforeWrite { .. } => RailEvent::BeforeWrite,
-            RailAct::AfterWrite { .. } => RailEvent::AfterWrite,
-            RailAct::BeforeStop => RailEvent::BeforeStop,
         }
     }
 }
@@ -207,7 +184,10 @@ mod tests {
 
     #[test]
     fn a_call_without_a_model_reads_as_none() {
-        let wire = serde_json::json!({ "session_id": "s-1", "act": { "event": "before-stop" } });
+        let wire = serde_json::json!({
+            "session_id": "s-1",
+            "act": { "event": "before-write", "paths": ["src/a.rs"] }
+        });
         let call: RailCall = serde_json::from_value(wire).unwrap();
         assert_eq!(call.model, None);
     }

@@ -11,7 +11,7 @@ use yunta_core::durable::{self, Durability};
 use yunta_core::events::FailureCause;
 use yunta_core::fence::Coverage;
 use yunta_core::port::session::SessionEnv;
-use yunta_core::port::{RailCodec, SessionRequest};
+use yunta_core::port::{RailCodec, SessionOpenRequest};
 use yunta_core::process::subprocess::LineParser;
 use yunta_core::rail::{RailCommand, RailEndpoint, RailEvent};
 use yunta_core::{
@@ -39,7 +39,7 @@ impl DialectName {
     pub(crate) fn plan(
         self,
         settings: &AdapterSettings,
-        req: &SessionRequest,
+        req: &SessionOpenRequest,
         resume: Option<&SessionId>,
     ) -> Result<Plan> {
         match self {
@@ -120,17 +120,15 @@ impl DialectName {
         }
     }
 
-    /// The reader of this CLI's stream, for a session launched with `plan`.
-    pub(crate) fn reader(self, plan: &Plan) -> Box<dyn LineParser> {
+    /// The reader of this CLI's stream from explicit `coverage` and `checkout`.
+    pub(crate) fn reader_parts(
+        self,
+        coverage: Coverage,
+        checkout: Checkout,
+    ) -> Box<dyn LineParser> {
         match self {
-            Self::ClaudeCode => Box::new(claude_code::ClaudeParser::new(
-                plan.coverage.clone(),
-                plan.checkout.clone(),
-            )),
-            Self::Codex => Box::new(codex::CodexParser::new(
-                plan.coverage.clone(),
-                plan.checkout.clone(),
-            )),
+            Self::ClaudeCode => Box::new(claude_code::ClaudeParser::new(coverage, checkout)),
+            Self::Codex => Box::new(codex::CodexParser::new(coverage, checkout)),
         }
     }
 
@@ -200,7 +198,7 @@ impl Plan {
 /// a session whose hooks cannot reach the engine opens nothing.
 pub(crate) fn require_hook<'a>(
     id: &AdapterId,
-    req: &'a SessionRequest,
+    req: &'a SessionOpenRequest,
 ) -> Result<(&'a RailCommand, &'a RailEndpoint)> {
     match (&req.rail_command, &req.rail) {
         (Some(command), Some(endpoint)) => Ok((command, endpoint)),

@@ -860,7 +860,9 @@ async fn a_fresh_session_replacing_an_interrupted_one_opens_on_an_empty_staging(
     let fixture = r#"
 dialect: claude-code
 sessions:
-  - outcome: { type: completed, summary: "started over" }
+  - turns:
+      - outcome: { type: completed, summary: "started over" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#;
     let (terminal, events, adapter) = resume_orphan_with_mock(Orphan {
         workflow: RESUME_ARTIFACT_WORKFLOW,
@@ -1195,7 +1197,8 @@ nodes:
     );
 
     // And the three that are the session's own.
-    assert_ne!(prompt.prompt, task.prompt);
+    let prompts = bench.mock().prompts_seen();
+    assert_ne!(prompts[0], prompts[1]);
     assert_ne!(prompt.cwd, task.cwd, "a task works in its own worktree");
     assert_ne!(
         prompt.scratch_dir, task.scratch_dir,
@@ -1226,9 +1229,8 @@ async fn a_task_session_reads_its_task_through_its_tools_and_its_check_is_the_cl
 
     let brief = bench
         .mock()
-        .requests_seen()
+        .prompts_seen()
         .into_iter()
-        .map(|request| request.prompt)
         .find(|prompt| prompt.contains("task-1"))
         .expect("the task session's brief");
     assert!(brief.contains("Your task: `task-1` (Write a1)."), "{brief}");

@@ -4,29 +4,41 @@
 use std::path::PathBuf;
 
 use yunta_core::events::Failure;
-use yunta_core::port::Adapter;
-use yunta_core::Node;
+use yunta_core::port::ProviderRuntime;
+use yunta_core::{Node, SkillName};
 
 use crate::frozen::{FrozenError, Source};
 use crate::run::node_exec::NodeEnd;
 
-/// The skill directories this node's sessions mount. The names are the
-/// node's own plus the config's `skills.always`, and each one resolves
-/// through the run's frozen set, so a skill edited mid-run mounts as it was
-/// at birth. A name the run did not freeze, or whose frozen file no longer
-/// matches its hash, fails the node; mounting is the adapter's, and an
-/// adapter without the capability degrades with an event rather than
-/// failing — a skill is added instruction, never correctness.
+/// Resolved skill directories for one node: `mount` for native adapter
+/// mounting (when `Capability::Skills` holds) and `serve` for MCP resource
+/// delivery on `SessionTools`.
+pub(in crate::run::session_plan) struct ResolvedSkills {
+    pub(in crate::run::session_plan) mount: Vec<PathBuf>,
+    pub(in crate::run::session_plan) serve: Vec<(SkillName, PathBuf)>,
+}
+
+/// The skill directories this node's sessions mount and serve. The names
+/// are the node's own plus the config's `skills.always`, and each one
+/// resolves through the run's frozen set, so a skill edited mid-run is
+/// delivered as it was at birth. A name the run did not freeze, or whose
+/// frozen file no longer matches its hash, fails the node; native mounting
+/// without the capability degrades with an event rather than failing —
+/// MCP resource delivery still serves every resolved skill.
 pub(super) async fn mount_skills(
     ctx: &crate::run::RunCtx<'_>,
     node: &Node,
-    adapter: &dyn Adapter,
-) -> Result<Result<Vec<PathBuf>, NodeEnd>, crate::run::RunError> {
+    adapter: &dyn ProviderRuntime,
+) -> Result<Result<ResolvedSkills, NodeEnd>, crate::run::RunError> {
     let source = Source::of(ctx.manifest, ctx.run_dir, ctx.worktree, ctx.ambient);
-    let mut skills = Vec::new();
+    let mut dirs = Vec::new();
+    let mut serve = Vec::new();
     for name in crate::skills::skill_names(&ctx.manifest.config, &ctx.manifest.workflow, node) {
         match source.skill_dir(&name).await {
-            Ok(dir) => skills.push(dir),
+            Ok(dir) => {
+                dirs.push(dir.clone());
+                serve.push((name, dir));
+            }
             // A name that resolves to no directory is a skill the run does not hold.
             Err(FrozenError::Unresolved(_)) => {
                 let searched = searched_roots(ctx, &name);
@@ -45,18 +57,18 @@ pub(super) async fn mount_skills(
         }
     }
     // A node that mounts none asked for nothing, so nothing is missing.
-    if skills.is_empty() {
-        return Ok(Ok(skills));
+    if dirs.is_empty() {
+        return Ok(Ok(ResolvedSkills { mount: dirs, serve }));
     }
-    Ok(Ok(
+    let mount =
         match crate::run::capability::require(ctx, adapter, yunta_core::Capability::Skills, node)
             .await?
         {
-            crate::run::capability::Decision::Granted => skills,
+            crate::run::capability::Decision::Granted => dirs,
             crate::run::capability::Decision::Degraded => Vec::new(),
             crate::run::capability::Decision::Refused(error) => return Err(error),
-        },
-    ))
+        };
+    Ok(Ok(ResolvedSkills { mount, serve }))
 }
 
 /// The directories a skill name that resolves to nothing was searched under.

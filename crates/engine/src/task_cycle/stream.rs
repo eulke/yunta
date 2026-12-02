@@ -13,6 +13,7 @@
 
 mod token_cap;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use futures::stream::BoxStream;
@@ -20,15 +21,15 @@ use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{
     EventPayload, Failure, FailureCause, RefusalCause, RunToolFailedPayload, RunToolFailureCause,
-    SessionEvent, Timed, TokenUsage,
+    SessionEvent, Timed, TokenUsage, ToolAction,
 };
-use yunta_core::port::{Adapter, AgentEvent, AgentOutcome, AgentSession, Budget};
+use yunta_core::port::{AgentEvent, AgentOutcome, Budget, ProviderRuntime, Turn};
 use yunta_storage::StorageError;
 
 use super::dispatch::{DispatchError, Opening};
 use super::session::SessionObserver;
 use super::DispatchOutcome;
-use crate::run_tools::{Arrivals, RunToolError, SessionRails};
+use crate::run_tools::{Arrivals, SessionRails};
 
 /// Records that a session's run tools never reached it: one that was
 /// offered its tools, opened, and never listed them or called one, which
@@ -68,7 +69,7 @@ pub(crate) async fn read_refusals(
 /// shares: the session's terms, and the totals its events are recorded
 /// against. Grouped so the read loop hands them over as a unit.
 pub(super) struct AgentEventCtx<'a> {
-    pub(super) adapter: &'a dyn Adapter,
+    pub(super) adapter: &'a dyn ProviderRuntime,
     pub(super) requested_agent: &'a Option<yunta_core::AgentName>,
     pub(super) requested_effort: Option<yunta_core::Effort>,
     pub(super) max_tokens: Option<u64>,
@@ -79,6 +80,10 @@ pub(super) struct AgentEventCtx<'a> {
     /// The session the stream opened, once it has. A run tool failure
     /// before that belongs to no session and is not recorded.
     pub(super) opened: &'a mut Option<yunta_core::SessionId>,
+    /// Every distinct session id opened in this dispatch, in order.
+    pub(super) sessions: &'a mut Vec<yunta_core::SessionId>,
+    /// Paths targeted by `Write` or `Edit` tool calls across turns.
+    pub(super) written_targets: &'a mut Vec<PathBuf>,
     /// How much of this session's writes its adapter's fence covered, as the
     /// opening reported it.
     pub(super) fence: &'a mut Option<yunta_core::fence::Coverage>,
@@ -104,46 +109,45 @@ pub(super) struct AgentEventCtx<'a> {
 
 /// What one session's stream is read against: the adapter its events come
 /// from, where they are recorded, and the terms the session was opened on.
-pub(super) struct Terms<'a> {
-    pub(super) adapter: &'a dyn Adapter,
-    pub(super) audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
-    pub(super) agent: Option<yunta_core::AgentName>,
-    pub(super) effort: Option<yunta_core::Effort>,
-    pub(super) budget: Budget,
-    pub(super) confinement: yunta_core::events::ConfinementRecord,
+pub(crate) struct Terms<'a> {
+    pub(crate) adapter: &'a dyn ProviderRuntime,
+    pub(crate) audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
+    pub(crate) agent: Option<yunta_core::AgentName>,
+    pub(crate) effort: Option<yunta_core::Effort>,
+    pub(crate) budget: Budget,
+    pub(crate) confinement: yunta_core::events::ConfinementRecord,
     /// Whether the adapter counts the token cap while the session runs, as
     /// `counts_tokens_mid_session` answers it once for the session.
-    pub(super) counts_cap_mid_session: bool,
+    pub(crate) counts_cap_mid_session: bool,
     /// What takes every secret the session holds out of what it says,
     /// built from its request before the request is handed to the adapter.
-    pub(super) redactor: yunta_core::Redactor,
+    pub(crate) redactor: yunta_core::Redactor,
 }
 
-/// What a session's stream folds into while it is read.
+/// What a session's turns fold into while they are read.
 #[derive(Default)]
-pub(super) struct Totals {
-    pub(super) tokens: TokenUsage,
-    pub(super) opened: Option<yunta_core::SessionId>,
+pub(crate) struct Totals {
+    pub(crate) tokens: TokenUsage,
+    pub(crate) opened: Option<yunta_core::SessionId>,
+    pub(crate) sessions: Vec<yunta_core::SessionId>,
+    pub(crate) written_targets: Vec<PathBuf>,
     /// How much of the session's writes its adapter's fence covered, as the
     /// opening reported it.
-    pub(super) fence: Option<yunta_core::fence::Coverage>,
+    pub(crate) fence: Option<yunta_core::fence::Coverage>,
     /// The confinement the session was opened under, which `fence` is read beside.
-    pub(super) confinement: Option<yunta_core::events::ConfinementRecord>,
-    pub(super) cut_off: bool,
+    pub(crate) confinement: Option<yunta_core::events::ConfinementRecord>,
+    pub(crate) cut_off: bool,
 }
 
-/// Reads the session's stream to its end: each event is folded into the log
-/// and the totals as it arrives, until the stream ends, a stop it asked for
-/// ends it, a budget cuts it off, or the attempt is cancelled. Returns the
+/// Reads one turn's stream to its end: each event is folded into the log
+/// and the totals as it arrives, until the stream ends, a terminal outcome
+/// arrives, a budget cuts it off, or the attempt is cancelled. Returns the
 /// outcome the stream stopped on, if it stopped on one, and whether the read
 /// was cancelled.
-///
-/// The next event is asked for only once the last is on the log: the mock
-/// adapter reads that ask as everything said before it being logged, and
-/// places a session's next call only then.
-pub(super) async fn read_stream(
-    session: &mut dyn AgentSession,
+pub(super) async fn read_turn_stream(
+    turn: &mut dyn Turn,
     cancel: &CancellationToken,
+    deadline: Option<(tokio::time::Instant, Duration)>,
     terms: &Terms<'_>,
     opening: Opening<'_>,
     continues: Option<&yunta_core::SessionId>,
@@ -151,10 +155,6 @@ pub(super) async fn read_stream(
 ) -> Result<(Option<DispatchOutcome>, bool), DispatchError> {
     // A session with no run tools has no call that reached a server.
     let no_run_tools = Arrivals::default();
-    let deadline = terms
-        .budget
-        .timeout
-        .map(|timeout| (tokio::time::Instant::now() + timeout, timeout));
     let mut ctx = AgentEventCtx {
         adapter: terms.adapter,
         requested_agent: &terms.agent,
@@ -164,6 +164,8 @@ pub(super) async fn read_stream(
         audit: terms.audit,
         tokens: &mut totals.tokens,
         opened: &mut totals.opened,
+        sessions: &mut totals.sessions,
+        written_targets: &mut totals.written_targets,
         fence: &mut totals.fence,
         fence_confinement: &mut totals.confinement,
         cut_off: &mut totals.cut_off,
@@ -174,13 +176,18 @@ pub(super) async fn read_stream(
         confinement: terms.confinement.clone(),
         redactor: &terms.redactor,
     };
-    let mut stream = session.events();
+    let mut stream = turn.events();
     loop {
         let event = match next_event(&mut stream, cancel, deadline).await {
             Next::Event(event) => event,
             Next::Ended => return Ok((None, false)),
             Next::Cancelled => return Ok((None, true)),
-            Next::TimedOut(timeout) => return Ok((Some(timed_out(timeout)), false)),
+            Next::TimedOut(timeout) => {
+                return Ok((
+                    Some(timed_out(terms.budget.timeout.unwrap_or(timeout))),
+                    false,
+                ))
+            }
         };
         if let Some(outcome) = apply_agent_event(&mut ctx, event).await? {
             return Ok((Some(outcome), false));
@@ -225,7 +232,7 @@ async fn next_event(
 
 /// The stop a session that ran past its timeout earns: a budget stop naming
 /// the timeout it ran past.
-fn timed_out(timeout: Duration) -> DispatchOutcome {
+pub(super) fn timed_out(timeout: Duration) -> DispatchOutcome {
     DispatchOutcome::BudgetExceeded {
         cause: Failure::TimedOut {
             after_ms: yunta_core::units::whole_millis(timeout),
@@ -279,17 +286,23 @@ pub(super) async fn apply_agent_event(
     Ok(None)
 }
 
-/// Records a session's opening: the session it is, the coverage its fence
-/// reports, and the confinement it was opened under.
+/// Records a session's opening once per distinct session id: the session
+/// it is, the coverage its fence reports, and the confinement it was opened under.
 async fn session_opened(
     ctx: &mut AgentEventCtx<'_>,
     session_id: yunta_core::SessionId,
     model: Option<yunta_core::ModelName>,
     fence: Option<yunta_core::fence::Coverage>,
 ) -> Result<(), DispatchError> {
+    if ctx.opened.as_ref() == Some(&session_id) {
+        return Ok(());
+    }
     // The session this attempt is running: what a write it refuses is
     // recorded against.
     *ctx.opened = Some(session_id.clone());
+    if !ctx.sessions.contains(&session_id) {
+        ctx.sessions.push(session_id.clone());
+    }
     ctx.fence.clone_from(&fence);
     *ctx.fence_confinement = Some(ctx.confinement.clone());
     // The rail answers for the session this stream opened last.
@@ -344,13 +357,22 @@ async fn rejected_tool(
 }
 
 /// Records a tool the session called, what the call acted on, and the
-/// session it was made in.
+/// session it was made in. Also captures write/edit targets for between-turn
+/// formatting.
 async fn tool_use(
-    ctx: &AgentEventCtx<'_>,
+    ctx: &mut AgentEventCtx<'_>,
     name: String,
     action: yunta_core::events::ToolAction,
     target: yunta_core::events::ToolTarget,
 ) -> Result<(), DispatchError> {
+    if matches!(action, ToolAction::Write | ToolAction::Edit) {
+        if let Some(display) = target.display() {
+            let path = PathBuf::from(display);
+            if !ctx.written_targets.contains(&path) {
+                ctx.written_targets.push(path);
+            }
+        }
+    }
     emit_audit(
         ctx.audit,
         EventPayload::Session(SessionEvent::Message(
@@ -421,7 +443,7 @@ async fn note(ctx: &AgentEventCtx<'_>, text: String) -> Result<(), DispatchError
 /// Whether the adapter counts the token cap while the session runs, so the
 /// stream stops the session the moment the total passes the cap. An adapter
 /// that does not is read once, when the session closes.
-pub(super) fn counts_tokens_mid_session(adapter: &dyn Adapter) -> bool {
+pub(super) fn counts_tokens_mid_session(adapter: &dyn ProviderRuntime) -> bool {
     adapter
         .capabilities()
         .declares(yunta_core::Capability::MidSessionTokenCap)
@@ -436,21 +458,5 @@ pub(super) async fn emit_audit(
     match audit {
         Some((observer, node_id)) => observer.record(node_id, payload).await.map(|_| ()),
         None => Ok(()),
-    }
-}
-
-/// Writes the summary of the calls a session's rail answered, once the session
-/// has ended. A summary the log does not take is kept with the rail's
-/// unrecorded error, since the session's outcome is decided already.
-pub(super) async fn record_rail_summary(terms: &Terms<'_>, rails: Option<&SessionRails>) {
-    let Some(rails) = rails else {
-        return;
-    };
-    let Some(summary) = rails.take_summary() else {
-        return;
-    };
-    let payload = EventPayload::Session(SessionEvent::RailSummary(summary));
-    if let Err(error) = emit_audit(terms.audit, payload).await {
-        rails.left_unrecorded(RunToolError::from(error));
     }
 }

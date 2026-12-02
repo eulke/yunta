@@ -109,12 +109,12 @@ fn page(node: &str, seq: u64, driven: Driven) -> Node {
 #[test]
 fn a_nodes_page_matches_its_goldens_in_each_way_a_node_stands() {
     let cases = [
-        ("working", page("plan", 42, Driven::Alive)),
-        ("loop", page("implement", 99, Driven::Alive)),
-        ("finished", page("brief", 42, Driven::Alive)),
-        ("failed", page("lint", 234, Driven::Alive)),
-        ("waiting", page("grill", 19, Driven::Parked)),
-        ("never-ran", page("spec", 42, Driven::Alive)),
+        ("working", page("plan", 40, Driven::Alive)),
+        ("loop", page("implement", 95, Driven::Alive)),
+        ("finished", page("brief", 40, Driven::Alive)),
+        ("failed", page("lint", 221, Driven::Alive)),
+        ("waiting", page("grill", 18, Driven::Parked)),
+        ("never-ran", page("spec", 40, Driven::Alive)),
     ];
     for (name, page) in &cases {
         for environment in &ENVIRONMENTS {

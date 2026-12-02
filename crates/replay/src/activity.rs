@@ -8,10 +8,8 @@
 use std::collections::BTreeMap;
 
 use yunta_core::events::{
-    ArtifactEvent, EventPayload, FindingEvent, SessionEvent, StoredEvent, SubmissionOutcome,
+    ArtifactEvent, EventPayload, FindingEvent, StoredEvent, SubmissionOutcome,
 };
-use yunta_core::rail::timing::Histogram;
-use yunta_core::rail::RailEvent;
 use yunta_core::NodeId;
 
 /// Whole documents sessions offered, by what the engine answered.
@@ -35,23 +33,21 @@ pub struct FindingActivity {
 }
 
 /// The submissions and finding calls a log carries, for the run and for
-/// each node that made one, and the rail's call timings merged per moment.
+/// each node that made one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Activity {
     pub(crate) submissions: Submissions,
     pub(crate) submissions_by_node: BTreeMap<NodeId, Submissions>,
     pub(crate) findings: FindingActivity,
     pub(crate) findings_by_node: BTreeMap<NodeId, FindingActivity>,
-    /// How long the rail's calls took at each moment, over every session's summary.
-    pub(crate) rails: BTreeMap<RailEvent, Histogram>,
     /// How many events each node's envelope names, whatever they are: what a live
     /// view turns by, so a frame of it comes from the log and from no clock.
     pub(crate) events_by_node: BTreeMap<NodeId, u64>,
 }
 
 impl Activity {
-    /// Counts `event` when it is a submission or a finding call, and merges
-    /// a session's rail summary. Every other kind is nothing to count here.
+    /// Counts `event` when it is a submission or a finding call. Every other
+    /// kind is nothing to count here.
     pub(crate) fn apply(&mut self, event: &StoredEvent) {
         let node = event.node_id.as_ref();
         if let Some(id) = node {
@@ -90,11 +86,6 @@ impl Activity {
             }
             Some(EventPayload::Findings(FindingEvent::Proved(_))) => {
                 self.count_finding(node, |f| &mut f.proved)
-            }
-            Some(EventPayload::Session(SessionEvent::RailSummary(p))) => {
-                for (moment, took) in &p.moments {
-                    self.rails.entry(*moment).or_default().merge(took);
-                }
             }
             _ => {}
         }

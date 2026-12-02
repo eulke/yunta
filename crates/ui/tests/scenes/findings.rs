@@ -11,16 +11,16 @@ use yunta_testkit_ui::screens::run::{self, RunScreen};
 use yunta_ui::prompt::Stroke;
 
 /// Where the design's run stands once `review@reviewer` posted the first finding.
-const FIRST_POSTED: u64 = 191;
+const FIRST_POSTED: u64 = 182;
 
 /// Once `review@reviewer-alt` posted its second, the run's third.
-const THIRD_POSTED: u64 = 196;
+const THIRD_POSTED: u64 = 187;
 
 /// Once `conform` posted its blocking one, the run's fourth and last.
-const FOURTH_POSTED: u64 = 199;
+const FOURTH_POSTED: u64 = 190;
 
 /// Once `fix-findings` answered the last of the four.
-const ALL_ANSWERED: u64 = 229;
+const ALL_ANSWERED: u64 = 217;
 
 /// What `screen`'s pane says of the run's findings, in plain glyphs: the heading it is
 /// titled by, how many rows its list holds, and the row the finding pointer stands on. None

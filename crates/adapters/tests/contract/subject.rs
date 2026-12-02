@@ -8,27 +8,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use serde_json::{json, Value};
 use tokio::signal::unix::{signal, Signal, SignalKind};
-use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter, MockAdapter, MockFixture};
-use yunta_core::port::{Adapter, AgentEvent, SessionRequest};
+use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter, MockAdapter};
+use yunta_core::port::{AgentEvent, ProviderRuntime, SessionOpenRequest};
 use yunta_core::rail::RailEvent;
 use yunta_core::{AdapterSettings, Capabilities, FenceLevel, RunTool, ToolNaming};
-use yunta_testkit_core::adapter::{drain, write_lines};
+use yunta_testkit_core::adapter::{drain_turn, turn_request, write_lines};
 use yunta_testkit_core::stubs;
 
+use super::read_back::{mock_fixture, read_claude, read_codex};
 use super::wire;
-
-/// The text a CLI prints for the turn it takes after the engine refuses its
-/// stop. The harness writes it, and the stubs recognise a turn by it.
-pub const STOP_TURN: &str = "a refused stop, and the work goes on: ";
-
-/// The hook events a CLI's settings name, each with the engine's rail event.
-const HOOK_EVENTS: [(&str, RailEvent); 3] = [
-    ("PreToolUse", RailEvent::BeforeWrite),
-    ("Stop", RailEvent::BeforeStop),
-    ("PostToolUse", RailEvent::AfterWrite),
-];
 
 /// What one played session produced: the events its adapter emitted, the
 /// argv its CLI was launched with, and the worktree it ran in.
@@ -91,11 +80,6 @@ pub enum Step {
         output: u64,
         cached: Option<u64>,
     },
-    /// The engine refused the CLI's stop; the CLI takes one more turn on
-    /// `reason`.
-    StopRefused {
-        reason: String,
-    },
     /// The lines of every kind the CLI prints that its stream reader does not
     /// read, each as the CLI writes it, which a reader must tolerate.
     UnknownLine,
@@ -127,12 +111,33 @@ pub trait Subject: Sync {
     /// The name a case reports under: `claude_code`, `codex` or `mock`.
     fn name(&self) -> &'static str;
 
-    /// The adapter this subject plays, built from `settings`.
-    fn adapter(&self, settings: AdapterSettings) -> Box<dyn Adapter>;
+    /// The runtime this subject plays, built from `settings`.
+    fn adapter(&self, settings: AdapterSettings) -> Box<dyn ProviderRuntime>;
+
+    /// Plays `script` in `cwd` with `prompt`: the events the adapter emits,
+    /// and the argv it was given.
+    async fn play_with_prompt(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        prompt: &str,
+        script: &Script,
+    ) -> Played;
 
     /// Plays `script` in `cwd`: the events the adapter emits, and the argv
     /// it was given.
-    async fn play(&self, cwd: &Path, req: SessionRequest, script: &Script) -> Played;
+    async fn play(&self, cwd: &Path, req: SessionOpenRequest, script: &Script) -> Played {
+        self.play_with_prompt(cwd, req, "do the thing", script)
+            .await
+    }
+
+    /// Plays multiple sequential turns on a single opened `AgentSession`.
+    async fn play_turns(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        turns: &[Script],
+    ) -> Vec<Played>;
 
     /// What a played session asks of its CLI, read back from its argv and
     /// from the worktree it ran in.
@@ -164,17 +169,61 @@ impl Subject for MockSubject {
         "mock"
     }
 
-    fn adapter(&self, settings: AdapterSettings) -> Box<dyn Adapter> {
-        Box::new(MockAdapter::with_settings(mock_fixture(&idle()), settings))
+    fn adapter(&self, settings: AdapterSettings) -> Box<dyn ProviderRuntime> {
+        Box::new(MockAdapter::with_settings(
+            mock_fixture(&[idle()]),
+            settings,
+        ))
     }
 
-    async fn play(&self, cwd: &Path, req: SessionRequest, script: &Script) -> Played {
-        let mock = MockAdapter::new(mock_fixture(script));
-        let session = mock.spawn(req).await.expect("the scripted session opens");
-        let events = drain(session).await;
+    async fn play_with_prompt(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        prompt: &str,
+        script: &Script,
+    ) -> Played {
+        let mock = MockAdapter::new(mock_fixture(std::slice::from_ref(script)));
+        let mut session = mock
+            .open_session(req)
+            .await
+            .expect("the scripted session opens");
+        let turn = session
+            .send_turn(turn_request(prompt))
+            .await
+            .expect("the turn starts");
+        let events = drain_turn(turn).await;
         let argv = mock.argvs_seen().into_iter().next().unwrap_or_default();
         let cwd = cwd.to_path_buf();
         Played { events, argv, cwd }
+    }
+
+    async fn play_turns(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        turns: &[Script],
+    ) -> Vec<Played> {
+        let mock = MockAdapter::new(mock_fixture(turns));
+        let mut session = mock
+            .open_session(req)
+            .await
+            .expect("the scripted session opens");
+        let argv = mock.argvs_seen().into_iter().next().unwrap_or_default();
+        let mut played = Vec::with_capacity(turns.len());
+        for i in 0..turns.len() {
+            let turn = session
+                .send_turn(turn_request(format!("turn {}", i + 1)))
+                .await
+                .expect("the turn starts");
+            let events = drain_turn(turn).await;
+            played.push(Played {
+                events,
+                argv: argv.clone(),
+                cwd: cwd.to_path_buf(),
+            });
+        }
+        played
     }
 
     fn read_back(&self, played: &Played) -> Asks {
@@ -200,7 +249,7 @@ impl Subject for ClaudeCodeSubject {
         "claude_code"
     }
 
-    fn adapter(&self, mut settings: AdapterSettings) -> Box<dyn Adapter> {
+    fn adapter(&self, mut settings: AdapterSettings) -> Box<dyn ProviderRuntime> {
         catch_interrupt();
         if settings.binary.is_none() {
             settings.binary = Some(stubs::claude_code());
@@ -208,8 +257,28 @@ impl Subject for ClaudeCodeSubject {
         Box::new(ClaudeCodeAdapter::new(&settings))
     }
 
-    async fn play(&self, cwd: &Path, req: SessionRequest, script: &Script) -> Played {
-        play_stub(self, cwd, req, &wire::claude_lines(script)).await
+    async fn play_with_prompt(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        prompt: &str,
+        script: &Script,
+    ) -> Played {
+        play_stub(self, cwd, req, prompt, &[wire::claude_lines(script)])
+            .await
+            .into_iter()
+            .next()
+            .expect("one turn played")
+    }
+
+    async fn play_turns(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        turns: &[Script],
+    ) -> Vec<Played> {
+        let turn_lines: Vec<Vec<String>> = turns.iter().map(wire::claude_lines).collect();
+        play_stub(self, cwd, req, "turn", &turn_lines).await
     }
 
     fn read_back(&self, played: &Played) -> Asks {
@@ -235,7 +304,7 @@ impl Subject for CodexSubject {
         "codex"
     }
 
-    fn adapter(&self, mut settings: AdapterSettings) -> Box<dyn Adapter> {
+    fn adapter(&self, mut settings: AdapterSettings) -> Box<dyn ProviderRuntime> {
         catch_interrupt();
         if settings.binary.is_none() {
             settings.binary = Some(stubs::codex());
@@ -243,8 +312,28 @@ impl Subject for CodexSubject {
         Box::new(CodexAdapter::new(&settings))
     }
 
-    async fn play(&self, cwd: &Path, req: SessionRequest, script: &Script) -> Played {
-        play_stub(self, cwd, req, &wire::codex_lines(script)).await
+    async fn play_with_prompt(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        prompt: &str,
+        script: &Script,
+    ) -> Played {
+        play_stub(self, cwd, req, prompt, &[wire::codex_lines(script)])
+            .await
+            .into_iter()
+            .next()
+            .expect("one turn played")
+    }
+
+    async fn play_turns(
+        &self,
+        cwd: &Path,
+        req: SessionOpenRequest,
+        turns: &[Script],
+    ) -> Vec<Played> {
+        let turn_lines: Vec<Vec<String>> = turns.iter().map(wire::codex_lines).collect();
+        play_stub(self, cwd, req, "turn", &turn_lines).await
     }
 
     fn read_back(&self, played: &Played) -> Asks {
@@ -277,7 +366,6 @@ pub(super) fn claude_capabilities() -> Capabilities {
         run_tools: true,
         network_isolation: true,
         tool_naming: ToolNaming::McpPrefixed,
-        stop_refusals: true,
         mid_session_token_cap: true,
     }
 }
@@ -292,16 +380,17 @@ fn codex_capabilities() -> Capabilities {
     }
 }
 
-/// Plays `lines` through the subject's scripted CLI, which streams them from a
-/// file and records its argv in another, both reached through the subject's knobs.
+/// Plays one or more turns through the subject's scripted CLI, which streams
+/// them from a file and records its argv in another, both reached through the
+/// subject's knobs.
 async fn play_stub(
     subject: &dyn Subject,
     cwd: &Path,
-    mut req: SessionRequest,
-    lines: &[String],
-) -> Played {
-    let borrowed: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let lines_file = write_lines(cwd, "contract-lines.jsonl", &borrowed);
+    mut req: SessionOpenRequest,
+    prompt_prefix: &str,
+    turns: &[Vec<String>],
+) -> Vec<Played> {
+    let lines_file = cwd.join("contract-lines.jsonl");
     let args_file = cwd.join("contract-args.txt");
     req.env.plain.insert(
         subject.stub_var("LINES_FILE"),
@@ -311,32 +400,37 @@ async fn play_stub(
         subject.stub_var("ARGS_FILE"),
         args_file.display().to_string(),
     );
-    let session = subject
+    let mut session = subject
         .adapter(AdapterSettings::default())
-        .spawn(req)
+        .open_session(req)
         .await
         .expect("the scripted session opens");
-    let events = drain(session).await;
-    let argv: Vec<String> = std::fs::read_to_string(&args_file)
-        .expect("the stub records its argv")
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let cwd = cwd.to_path_buf();
-    Played { events, argv, cwd }
-}
-
-/// The fixture that plays `script` as one session of the claude-code
-/// dialect, written as YAML and read back by the mock's own parser.
-fn mock_fixture(script: &Script) -> MockFixture {
-    let steps: Vec<Value> = script.steps.iter().map(wire::mock_step).collect();
-    let mut session = json!({ "steps": steps, "outcome": wire::mock_outcome(&script.outcome) });
-    if let Some(model) = &script.model {
-        session["model"] = json!(model);
+    let mut played = Vec::with_capacity(turns.len());
+    for (idx, lines) in turns.iter().enumerate() {
+        let borrowed: Vec<&str> = lines.iter().map(String::as_str).collect();
+        write_lines(cwd, "contract-lines.jsonl", &borrowed);
+        let prompt = if turns.len() == 1 {
+            prompt_prefix.to_string()
+        } else {
+            format!("{prompt_prefix} {}", idx + 1)
+        };
+        let turn = session
+            .send_turn(turn_request(prompt))
+            .await
+            .expect("the turn starts");
+        let events = drain_turn(turn).await;
+        let argv: Vec<String> = std::fs::read_to_string(&args_file)
+            .expect("the stub records its argv")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        played.push(Played {
+            events,
+            argv,
+            cwd: cwd.to_path_buf(),
+        });
     }
-    let document = json!({ "dialect": "claude-code", "sessions": [session] });
-    let yaml = yunta_core::yaml::to_string(&document).expect("the script renders as YAML");
-    MockFixture::parse_without_a_run(&yaml).expect("the script is a fixture")
+    played
 }
 
 /// A script that completes at once, for a subject asked only for its adapter.
@@ -346,116 +440,6 @@ fn idle() -> Script {
         steps: Vec::new(),
         outcome: Outcome::Completed("ok".to_string()),
     }
-}
-
-/// What a claude-code session asks, read back from its flags and from the
-/// `--settings` document that carries its hooks and sandbox.
-///
-/// A CLI given no sandbox runs its commands unconfined, with the network open.
-/// A sandbox that denies the worktree is `read-only`; any other is `workspace-write`.
-fn read_claude(played: &Played) -> Asks {
-    let argv = &played.argv;
-    let settings: Value = serde_json::from_str(
-        flag_value(argv, "--settings").expect("the hooks travel in --settings"),
-    )
-    .expect("--settings is JSON");
-    let sandbox = settings.get("sandbox");
-    let worktree = json!(played.cwd);
-    let denies_worktree = sandbox
-        .and_then(|sandbox| sandbox.pointer("/filesystem/denyWrite"))
-        .and_then(Value::as_array)
-        .is_some_and(|denied| denied.contains(&worktree));
-    let mode = match sandbox {
-        None => "danger-full-access",
-        Some(_) if denies_worktree => "read-only",
-        Some(_) => "workspace-write",
-    };
-    let network =
-        sandbox.is_none_or(|sandbox| sandbox.pointer("/network/allowedDomains").is_some());
-    let hooks: Vec<(RailEvent, u64)> = HOOK_EVENTS
-        .iter()
-        .filter_map(|(key, event)| {
-            let group = settings.get("hooks")?.get(*key)?.get(0)?;
-            let timeout = group.get("hooks")?.get(0)?.get("timeout")?.as_u64()?;
-            Some((*event, timeout))
-        })
-        .collect();
-    let instructions = flag_value(argv, "--append-system-prompt-file")
-        .map(|path| std::fs::read_to_string(path).expect("the agent's instructions were written"));
-    Asks {
-        sandbox: Some(mode.to_string()),
-        network,
-        hooks,
-        effort: flag_value(argv, "--effort").map(str::to_string),
-        model: flag_value(argv, "--model").map(str::to_string),
-        isolated: argv.windows(2).any(
-            |pair| matches!(pair, [flag, value] if flag == "--setting-sources" && value.is_empty()),
-        ) && argv.iter().any(|arg| arg == "--strict-mcp-config"),
-        instructions,
-    }
-}
-
-/// What a codex session asks, read back from its flags and from its `-c`
-/// overrides, which are TOML assignments read together as one document.
-///
-/// A confined session names its permissions profile, whose base says what its
-/// commands write and whose switch says whether they reach the network; an
-/// unconfined one passes `--sandbox danger-full-access`.
-fn read_codex(played: &Played) -> Asks {
-    let argv = &played.argv;
-    let overrides: Vec<&str> = argv
-        .windows(2)
-        .filter_map(|pair| match pair {
-            [flag, value] if flag == "-c" => Some(value.as_str()),
-            _ => None,
-        })
-        .collect();
-    let config: toml::Table =
-        toml::from_str(&overrides.join("\n")).expect("the -c overrides read as TOML");
-    let text = |key: &str| {
-        config
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .map(str::to_string)
-    };
-    let hooks_table = config.get("hooks").and_then(toml::Value::as_table);
-    let hooks = HOOK_EVENTS
-        .iter()
-        .filter_map(|(key, event)| {
-            let group = hooks_table?.get(*key)?.as_array()?.first()?.as_table()?;
-            let handler = group.get("hooks")?.as_array()?.first()?.as_table()?;
-            let timeout = handler.get("timeout")?.as_integer()?;
-            Some((*event, u64::try_from(timeout).ok()?))
-        })
-        .collect();
-    let permissions = config.get("permissions");
-    let profile = permissions.and_then(|table| table.get("yunta-session"));
-    let enabled = profile
-        .and_then(|table| table.get("network")?.get("enabled"))
-        .and_then(toml::Value::as_bool);
-    let base = profile.and_then(|table| table.get("extends"));
-    let sandbox = flag_value(argv, "--sandbox").or(match base.and_then(toml::Value::as_str) {
-        Some(":read-only") => Some("read-only"),
-        Some(":workspace") => Some("workspace-write"),
-        _ => None,
-    });
-    Asks {
-        sandbox: sandbox.map(str::to_string),
-        // A session with no profile is the unconfined one, and its network is open.
-        network: enabled.unwrap_or(true),
-        hooks,
-        effort: text("model_reasoning_effort"),
-        model: flag_value(argv, "--model").map(str::to_string),
-        isolated: argv.iter().any(|arg| arg == "--ignore-user-config")
-            && argv.iter().any(|arg| arg == "--ignore-rules"),
-        instructions: text("developer_instructions"),
-    }
-}
-
-/// The value of the flag `name` in `argv`: the argument after it.
-fn flag_value<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
-    let at = argv.iter().position(|arg| arg == name)?;
-    argv.get(at + 1).map(String::as_str)
 }
 
 /// The SIGINT listener this binary keeps for its whole life.

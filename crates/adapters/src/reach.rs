@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use yunta_core::port::SessionRequest;
+use yunta_core::port::SessionOpenRequest;
 
 /// The proxies every CLI here honors, in the order they are looked at.
 pub(crate) const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
@@ -19,7 +19,7 @@ pub(crate) const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PRO
 /// shell had for the variables the session's CLI inherits; `base_var` is
 /// the variable that moves the CLI's service; `host` is the service's own.
 pub(crate) async fn answers(
-    req: &SessionRequest,
+    req: &SessionOpenRequest,
     shell: &BTreeMap<String, String>,
     base_var: &str,
     host: &str,
@@ -41,7 +41,7 @@ pub(crate) async fn answers(
 /// `name` as the session's environment sets it: what the run hands the
 /// session in either of its maps, then what it inherits from the shell.
 pub(crate) fn var(
-    req: &SessionRequest,
+    req: &SessionOpenRequest,
     shell: &BTreeMap<String, String>,
     name: &str,
 ) -> Option<String> {
@@ -64,14 +64,14 @@ fn endpoint(url: &str) -> Option<(String, u16)> {
 #[cfg(test)]
 mod tests {
     use super::{endpoint, PROXY_VARS};
-    use yunta_core::port::Adapter;
+    use yunta_core::port::ProviderRuntime;
 
     /// A proxy the probe honors is one the shell captures for every
     /// adapter, or the probe would look past the proxy its CLI goes through.
     #[test]
     fn every_adapter_names_the_proxies_its_probe_honors() {
         let settings = yunta_core::AdapterSettings::default();
-        let adapters: [Box<dyn Adapter>; 2] = [
+        let adapters: [Box<dyn ProviderRuntime>; 2] = [
             Box::new(crate::ClaudeCodeAdapter::new(&settings)),
             Box::new(crate::CodexAdapter::new(&settings)),
         ];

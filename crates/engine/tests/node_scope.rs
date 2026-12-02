@@ -262,9 +262,11 @@ nodes:
     let fixture = r#"
 dialect: claude-code
 sessions:
-  - effects:
-      - { path: Cargo.toml, content: "[lib]" }
-    outcome: { type: completed, summary: "fixed" }
+  - turns:
+      - effects:
+          - { path: Cargo.toml, content: "[lib]" }
+        outcome: { type: completed, summary: "fixed" }
+      - outcome: { type: completed, summary: "unchanged" }
   - effects:
       - { path: Cargo.toml, content: "[lib]" }
     outcome: { type: completed, summary: "fixed" }
@@ -433,10 +435,10 @@ async fn a_granted_request_resumes_the_node_session_that_asked() {
         "{}",
         resumed.cwd.display()
     );
+    let resumed_prompt = bench.mock().prompts_seen().last().cloned().unwrap();
     assert!(
-        resumed.prompt.contains("was granted: Cargo.toml")
-            && resumed.prompt.contains("yunta_check_scope"),
-        "{}",
-        resumed.prompt
+        resumed_prompt.contains("was granted: Cargo.toml")
+            && resumed_prompt.contains("yunta_check_scope"),
+        "{resumed_prompt}"
     );
 }

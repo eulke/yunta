@@ -49,11 +49,10 @@ fn every_capability_is_a_field_an_adapter_can_declare() {
 }
 
 /// Only what a workflow's own declarations need is refused, and at
-/// `check`: a permission profile, an agent, the run tools a document, a
-/// task or a blackboard reaches the engine through, and a session's stop,
-/// which a node that opens a session needs the CLI to keep going through
-/// after two refused stops. Everything else has a stated fallback, so a
-/// missing capability never stops a run that already started.
+/// `check`: a permission profile, an agent, and the run tools a document,
+/// a task or a blackboard reaches the engine through. Everything else has a
+/// stated fallback, so a missing capability never stops a run that already
+/// started.
 #[test]
 fn the_only_capabilities_a_check_refuses_are_the_ones_a_workflow_declares_a_need_for() {
     let refused: Vec<Capability> = POLICY
@@ -67,20 +66,17 @@ fn the_only_capabilities_a_check_refuses_are_the_ones_a_workflow_declares_a_need
             Capability::PermissionProfiles,
             Capability::CustomAgents,
             Capability::RunTools,
-            Capability::StopRefusals,
         ],
         "a workflow that names a permission profile, an agent, or what only \
-         the run tools carry says so before a run is born; a session whose \
-         CLI does not keep going after two refused stops is refused at check \
-         the same way; everything else degrades"
+         the run tools carry says so before a run is born; everything else degrades"
     );
 }
 
-/// The closed set has ten capabilities, and the mid-session token cap is
+/// The closed set has nine capabilities, and the mid-session token cap is
 /// one of them: a capability the set does not name is one nothing checks.
 #[test]
-fn the_closed_set_has_ten_capabilities_and_the_token_cap_is_one() {
-    assert_eq!(Capability::ALL.len(), 10);
+fn the_closed_set_has_nine_capabilities_and_the_token_cap_is_one() {
+    assert_eq!(Capability::ALL.len(), 9);
     assert!(Capability::ALL.contains(&Capability::MidSessionTokenCap));
 }
 
@@ -93,5 +89,17 @@ fn declares_answers_the_mid_session_token_cap_from_its_own_field() {
         ..Capabilities::default()
     };
     assert!(declared.declares(Capability::MidSessionTokenCap));
-    assert!(!declared.declares(Capability::StopRefusals));
+    assert!(!declared.declares(Capability::RunTools));
+}
+
+/// Historical logs that still carry `"stop_refusals": true` continue to
+/// deserialize cleanly while ignoring the retired field.
+#[test]
+fn a_historical_capabilities_object_with_stop_refusals_reads() {
+    let parsed: Capabilities = serde_json::from_value(serde_json::json!({
+        "stop_refusals": true,
+        "run_tools": true
+    }))
+    .unwrap();
+    assert!(parsed.run_tools);
 }

@@ -51,6 +51,7 @@ mod loop_exec;
 mod node_artifacts;
 mod node_close;
 pub(crate) mod node_exec;
+pub(crate) mod node_judge;
 mod node_scope;
 mod node_start;
 mod owed_scope;
@@ -58,6 +59,8 @@ mod parallel_exec;
 mod pause;
 mod promote;
 mod prompt_exec;
+mod prompt_stretch;
+mod prompt_turns;
 pub(crate) mod protected;
 mod pull_request_exec;
 mod questions_exec;
@@ -79,7 +82,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{Failure, PauseReason};
-use yunta_core::port::{Adapter, Forge, ForgeError, HumanInteraction, RunObserver};
+use yunta_core::port::{Forge, ForgeError, HumanInteraction, ProviderRuntime, RunObserver};
 use yunta_core::{
     AdapterError, AdapterId, Clock, IdSource, Manifest, ModeName, NodeId, RunId, WorkflowName,
 };
@@ -393,7 +396,7 @@ pub struct RunEnv<'a> {
     /// names its run's directory, so a run is never driven under another's claim.
     pub hold: &'a crate::run_hold::RunHold,
     pub worktree: &'a Path,
-    pub adapters: &'a HashMap<AdapterId, Arc<dyn Adapter>>,
+    pub adapters: &'a HashMap<AdapterId, Arc<dyn ProviderRuntime>>,
     pub storage: &'a AsyncStorage,
     pub clock: Arc<dyn Clock>,
     /// Mints the ids of the runs this one gives birth to — its

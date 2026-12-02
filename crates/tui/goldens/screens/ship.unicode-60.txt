@@ -9,6 +9,6 @@
  ▎ ◆ Create the PR?                                    ship
  ▎ ▸ approve  On to `pr`: opens the pull request on github…
  ▎   abort    Pause here: nothing runs; this decision stay…
- 27.1M tokens · 1h12m at work · 39m51s waiting on you
+ 27.1M tokens · 1h08m at work · 39m51s waiting on you
 
  j k choose · enter answer · n add a note · … · ? keys

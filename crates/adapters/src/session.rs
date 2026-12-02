@@ -1,12 +1,11 @@
 //! What every adapter in this crate shares: reading its own settings,
-//! handing a prompt to a CLI that already runs, naming what a tool
-//! acted on without repeating the thing itself, and the replies a hook
-//! leaves for the CLI that runs it.
+//! naming what a tool acted on without repeating the thing itself, and the
+//! reply a write hook leaves for the CLI that runs it.
 //!
 //! The port these adapters implement is `yunta_core::port`.
 
 use yunta_core::port::HookReply;
-use yunta_core::rail::answer::{FormatAnswer, StopAnswer, WriteAnswer};
+use yunta_core::rail::answer::WriteAnswer;
 use yunta_core::{AdapterError, AdapterId, Result};
 
 /// Reads an adapter's `adapter_settings` map into its typed settings:
@@ -42,33 +41,6 @@ fn goes_on() -> HookReply {
     }
 }
 
-/// What a hook after a write answers to tell the model something about
-/// it: the context both CLIs add to what the model reads next.
-pub(crate) fn told_after_write(context: &str) -> HookReply {
-    let said = serde_json::json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PostToolUse",
-            "additionalContext": context,
-        }
-    });
-    HookReply {
-        stdout: said.to_string().into_bytes(),
-        stderr: Vec::new(),
-        exit: 0,
-    }
-}
-
-/// What a stop hook answers to keep a session working: the decision both
-/// CLIs read on stdout, with the reason the model is shown.
-pub(crate) fn kept_working(reason: &str) -> HookReply {
-    let said = serde_json::json!({ "decision": "block", "reason": reason });
-    HookReply {
-        stdout: said.to_string().into_bytes(),
-        stderr: Vec::new(),
-        exit: 0,
-    }
-}
-
 /// What a write hook answers to the engine's verdict on a write: nothing
 /// when the write may go on, and the refusal's text on stderr with exit 2
 /// when it may not, which both CLIs read as a denial.
@@ -80,29 +52,6 @@ pub(crate) fn before_write_reply(answer: &WriteAnswer) -> HookReply {
             stderr: String::from(reason.clone()).into_bytes(),
             exit: 2,
         },
-    }
-}
-
-/// What an after-write hook answers to the notes the engine made of a
-/// write: nothing when it has none, and otherwise each note's text, told
-/// to the model as one context.
-pub(crate) fn after_write_reply(answer: &FormatAnswer) -> HookReply {
-    match answer {
-        FormatAnswer::Proceed => goes_on(),
-        FormatAnswer::Tell { notes } => {
-            let texts: Vec<String> = notes.iter().map(ToString::to_string).collect();
-            told_after_write(&texts.join("\n\n"))
-        }
-    }
-}
-
-/// What a stop hook answers to the engine's judgement of a stop: nothing
-/// when the stop may go on, and the reason that keeps the session working
-/// when it may not.
-pub(crate) fn before_stop_reply(answer: &StopAnswer) -> HookReply {
-    match answer {
-        StopAnswer::Proceed => goes_on(),
-        StopAnswer::Refuse { reason } => kept_working(reason),
     }
 }
 

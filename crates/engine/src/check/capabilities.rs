@@ -4,14 +4,11 @@
 //! Three of a node's declarations are the adapter's to honor or not:
 //! `permissions:` needs `permission_profiles`, `agent:` needs
 //! `custom_agents`, and what a session can only hand over or read through
-//! the engine — a document, a task, a blackboard — needs `run_tools`. A
-//! prompt or loop also needs `stop_refusals`: the engine may refuse a
-//! session's stop, and the CLI must keep the session going past it. None
+//! the engine — a document, a task, a blackboard — needs `run_tools`. None
 //! has a fallback — a session that silently ignored the profile it was
-//! given would edit under permissions nobody granted, one without the run
-//! tools has no way to hand over what it declared, and one that ends at a
-//! refused stop leaves its work short — so the workflow is refused here
-//! rather than at the node that would have run without it.
+//! given would edit under permissions nobody granted, and one without the
+//! run tools has no way to hand over what it declared — so the workflow is
+//! refused here rather than at the node that would have run without it.
 //!
 //! An `edit` session's `sandbox` is the adapter's setting, not a capability:
 //! under a read-only one the session is given no network, so a node that
@@ -70,7 +67,6 @@ pub(crate) fn check_adapter_capabilities(
                 errors,
             );
         }
-        check_stop_refusals(node, &adapters, declared, errors);
     }
 }
 
@@ -132,26 +128,6 @@ fn check_network_under_read_only(
         errors.push(CheckError::NetworkOpenUnderReadOnly {
             node: node.id.clone(),
         });
-    }
-}
-
-/// A prompt or loop node runs a session whose stop the engine can refuse,
-/// so one of its candidate adapters must keep such a session going.
-fn check_stop_refusals(
-    node: &Node,
-    adapters: &[AdapterId],
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
-    errors: &mut Vec<CheckError>,
-) {
-    if node.opens_session() {
-        refuse_if_none_can(
-            node,
-            adapters,
-            declared,
-            Capability::StopRefusals,
-            &format!("kind: {}", node.kind.kind_name()),
-            errors,
-        );
     }
 }
 

@@ -5,7 +5,8 @@ use yunta_core::port::session::SessionEnv;
 use yunta_core::port::AgentEvent;
 use yunta_core::process::mark::SessionMark;
 use yunta_core::process::signal::{liveness, signal_process, Liveness, Signal};
-use yunta_core::process::subprocess::{self, Launch, LineParser};
+use yunta_core::process::stream::StreamGuard;
+use yunta_core::process::subprocess::{self, Launch, LaunchInput, LineParser};
 use yunta_core::process::SearchPath;
 use yunta_core::{AdapterId, Pid, RunId};
 use yunta_testkit_core::adapter::{child_pid_fifo, grandchild_pid, wait_until_gone};
@@ -38,8 +39,9 @@ async fn a_failed_reader_does_not_make_the_kill_of_a_closed_group_fail() {
         mark: &yunta_core::process::mark::SessionMark::new(&yunta_core::RunId::from(
             "01HZYXW8M6D4V2T0R9Q7P5N3K3",
         )),
-        prompt: "",
+        input: LaunchInput::OneShot(""),
         parser: Box::new(FailsOnFirstLine),
+        guard: StreamGuard::default(),
         held: None,
     })
     .await
@@ -109,8 +111,9 @@ async fn a_dropped_session_leaves_no_command_behind() {
         cwd: dir.path(),
         env: &env,
         mark: &mark,
-        prompt: "",
+        input: LaunchInput::OneShot(""),
         parser: Box::new(ReadsNothing),
+        guard: StreamGuard::default(),
         held: None,
     })
     .await

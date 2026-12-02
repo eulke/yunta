@@ -93,24 +93,18 @@ async fn the_planner_is_told_the_suite_it_extends_and_a_plan_that_does_is_taken(
         refused(&bench)
     );
 
-    let requests = bench.mock().requests_seen();
-    let planner = requests
+    let prompts = bench.mock().prompts_seen();
+    let planner = prompts
         .iter()
-        .find(|request| request.prompt.contains("Hand over the tasks document."))
+        .find(|prompt| prompt.contains("Hand over the tasks document."))
         .expect("the planner's session");
     assert!(
-        planner
-            .prompt
-            .contains("This run measures its suite with `sh suite.sh --all`"),
-        "{}",
-        planner.prompt
+        planner.contains("This run measures its suite with `sh suite.sh --all`"),
+        "{planner}"
     );
     // A form to fill in, not a sentence to copy into the command.
     assert!(
-        planner
-            .prompt
-            .contains("extends it (`sh suite.sh --all <selector>`"),
-        "{}",
-        planner.prompt
+        planner.contains("extends it (`sh suite.sh --all <selector>`"),
+        "{planner}"
     );
 }

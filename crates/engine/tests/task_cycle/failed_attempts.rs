@@ -20,37 +20,35 @@ async fn a_red_attempt_blocks_the_task_without_opening_another_session() {
     );
     // Three scripted, so a cycle that opened more would find them.
     let adapter = scripted(
-        r#"
-dialect: claude-code
-sessions:
-  - outcome: { type: completed, summary: "attempt 1" }
-  - outcome: { type: completed, summary: "attempt 2" }
-  - outcome: { type: completed, summary: "attempt 3" }
-"#,
+        "dialect: claude-code\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: \"attempt 1\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n  - outcome: { type: completed, summary: \"attempt 2\" }\n  - outcome: { type: completed, summary: \"attempt 3\" }\n",
     );
-
+    let (cancel, setup, node) = (
+        tokio_util::sync::CancellationToken::new(),
+        bare_setup(run.path()),
+        build_node(),
+    );
+    let env = AttemptEnv {
+        node: &node,
+        adapter: &adapter,
+        unit: &unit,
+        budget: Budget::default(),
+        memo: &memo,
+        history: &unpriced(),
+        supervision: owner.supervision(),
+        carry: None,
+        resume: None,
+    };
     let report = run_task(
         &t,
         "Implement your task.",
-        AttemptEnv {
-            node: &build_node(),
-            adapter: &adapter,
-            unit: &unit,
-            budget: Budget::default(),
-            memo: &memo,
-            history: &unpriced(),
-            supervision: owner.supervision(),
-            carry: None,
-            resume: None,
-        },
+        env,
         ungoverned(&GrantWindow::seeded(0)),
         None,
-        &tokio_util::sync::CancellationToken::new(),
-        &bare_setup(run.path()),
+        &cancel,
+        &setup,
     )
     .await
     .unwrap();
-
     assert!(matches!(
         report.outcome,
         TaskOutcome::Blocked {
@@ -72,7 +70,9 @@ async fn a_blocked_task_says_what_its_red_criterion_printed_last() {
         r#"
 dialect: claude-code
 sessions:
-  - outcome: { type: completed, summary: "attempt 1" }
+  - turns:
+      - outcome: { type: completed, summary: "attempt 1" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#,
     );
     let report = run_once(&owner, &unit, run.path(), &t, &adapter, Budget::default()).await;

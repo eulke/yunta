@@ -39,22 +39,6 @@ impl NodeRecord {
         }
     }
 
-    /// The model the rail heard for an open session that opened without
-    /// one. A model the session reported at its opening stays as it is.
-    fn heard_model(&mut self, p: &crate::events::RailSummaryPayload) {
-        let open = self
-            .sessions
-            .iter_mut()
-            .find(|open| open.session_id == p.session_id);
-        let Some(open) = open.filter(|open| open.model.is_none()) else {
-            return;
-        };
-        open.model = p.model.clone();
-        if let Some(model) = &p.model {
-            self.ran_on(model);
-        }
-    }
-
     /// A model one of this node's sessions reported, kept once.
     fn ran_on(&mut self, model: &crate::ids::ModelName) {
         if !self.models.contains(model) {
@@ -145,14 +129,6 @@ pub struct RefusedWrite {
     pub target: crate::events::ToolTarget,
 }
 
-/// One stop sent back to the work: which session asked, and the state of
-/// its work it was refused at.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RefusedStop {
-    pub session_id: crate::ids::SessionId,
-    pub state: crate::ContentHash,
-}
-
 /// One tool call, as `agent_message` recorded it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
@@ -171,23 +147,6 @@ pub struct ToolCall {
 }
 
 impl NodeLedger {
-    /// Whether `session` of `node` was already sent back from a stop with
-    /// its work at `state`: a stop is refused once for one state, so a
-    /// session that cannot do better is never held in place.
-    pub fn stop_refused_on(
-        &self,
-        node: &crate::ids::NodeId,
-        session: &crate::ids::SessionId,
-        state: &crate::ContentHash,
-    ) -> bool {
-        self.per_node.get(node).is_some_and(|record| {
-            record
-                .stops_refused
-                .iter()
-                .any(|stop| &stop.session_id == session && &stop.state == state)
-        })
-    }
-
     /// Folds a session-domain event onto the node that wrote it: a
     /// session belongs to the attempt that opened it, so what is open
     /// and what it has spent is part of that node's record. A session
@@ -216,17 +175,7 @@ impl NodeLedger {
                 session_id: p.session_id.clone(),
                 target: p.target.clone(),
             }),
-            SessionEvent::StopRefused(p) => record.stops_refused.push(RefusedStop {
-                session_id: p.session_id.clone(),
-                state: p.state.clone(),
-            }),
             SessionEvent::RunToolFailed(p) => record.last_tool_failure = Some(p.clone()),
-            // What was formatted is `stats`' and the chronicle's to read.
-            SessionEvent::WriteFormatted(_) => {}
-            // A failed rail call is audit only: the log keeps it, and no
-            // node's state reads it.
-            SessionEvent::RailFailed(_) => {}
-            SessionEvent::RailSummary(p) => record.heard_model(p),
             // The refusal itself reaches a reader through the log; for the
             // node it is a moment of activity and nothing more.
             SessionEvent::RunToolRefused(_) => {}

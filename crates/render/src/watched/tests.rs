@@ -439,7 +439,7 @@ fn fraguas_stretches_are_named_by_the_rule_with_or_without_a_run() {
     let workflow = fragua();
     let ids: Vec<&str> = workflow.iter_nodes().map(|node| node.id.as_str()).collect();
     assert_eq!(stretch_names(&ids), FRAGUA_NAMES);
-    let (frame, _, _, _) = designed_at(42);
+    let (frame, _, _, _) = designed_at(40);
     let ribbon = ribbon(&frame, Motion::Still);
     let named: Vec<&str> = ribbon
         .stretches
@@ -460,7 +460,7 @@ fn headline_drawn(headline: Headline, cells: usize) -> String {
 /// as long, said as any open run's.
 #[test]
 fn the_headline_says_how_long_an_open_run_stood_and_how_long_a_closed_one_took() {
-    let (at_work, times, _, _) = designed_at(42);
+    let (at_work, times, _, _) = designed_at(40);
     let open = headline_drawn(headline(&at_work, &times), 118);
     assert!(
         open.starts_with("● fragua (standard) · running · for 7m34s "),
@@ -470,7 +470,7 @@ fn the_headline_says_how_long_an_open_run_stood_and_how_long_a_closed_one_took()
         open.ends_with(" Q78GRR") && open.chars().count() == 118,
         "{open}"
     );
-    let (finished, times, _, _) = designed_at(276);
+    let (finished, times, _, _) = designed_at(262);
     let closed = headline_drawn(headline(&finished, &times), 118);
     assert!(
         closed.starts_with("✓ fragua (standard) · finished · in 1h52m "),

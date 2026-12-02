@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use yunta_core::port::RunToolsEndpoint;
 use yunta_core::RunTool;
 
-use super::subject::{claude_capabilities, Outcome, Script, Step, STOP_TURN};
+use super::subject::{claude_capabilities, Outcome, Script, Step};
 
 /// The session id a Claude stream opens with.
 const CLAUDE_SESSION: &str = "contract-session";
@@ -82,11 +82,6 @@ fn claude_step(step: &Step, n: usize) -> Vec<Value> {
             "error": "overloaded",
             "session_id": CLAUDE_SESSION,
         })],
-        Step::StopRefused { reason } => {
-            vec![claude_message(
-                json!({ "content": [text_block(&format!("{STOP_TURN}{reason}"))] }),
-            )]
-        }
         Step::UnknownLine => claude_unread(),
         Step::ToolUse { name, target } => {
             vec![claude_call(n, name, json!({ "command": target }))]
@@ -197,7 +192,6 @@ fn codex_step(step: &Step) -> Vec<Value> {
             "type": "error",
             "message": "Reconnecting... 2/5 (stream disconnected before completion)",
         })],
-        Step::StopRefused { reason } => vec![agent_message(&format!("{STOP_TURN}{reason}"))],
         Step::UnknownLine => codex_unread(),
         Step::ToolUse { target, .. } => vec![completed_item(json!({
             "type": "command_execution",
@@ -298,9 +292,6 @@ pub(super) fn mock_step(step: &Step) -> Value {
         Step::Note(text) => json!({ "type": "note", "text": text }),
         Step::Reasoning(text) => json!({ "type": "reasoning", "text": text }),
         Step::RetryNotice => json!({ "type": "retry_notice" }),
-        Step::StopRefused { reason } => {
-            json!({ "type": "note", "text": format!("{STOP_TURN}{reason}") })
-        }
         Step::ToolUse { name, target } => {
             json!({ "type": "tool_use", "name": name, "target": target })
         }

@@ -284,7 +284,11 @@ async fn an_agent_that_claims_success_without_meeting_criteria_never_reaches_don
     // agent's self-report, decides done.
     let adapter = scripted(
         r#"dialect: claude-code
-outcome: { type: completed, summary: "all done, trust me" }"#,
+sessions:
+  - turns:
+      - outcome: { type: completed, summary: "all done, trust me" }
+      - outcome: { type: completed, summary: "unchanged" }
+"#,
     );
 
     let report = run_task(
@@ -412,32 +416,32 @@ async fn an_edit_outside_scope_is_a_violation_even_if_criteria_pass() {
         vec![cmd("test -f marker.txt")],
     );
     let adapter = scripted(
-        r#"dialect: claude-code
-effects:
-  - { path: marker.txt, content: "in scope\n" }
-  - { path: elsewhere.txt, content: "not allowed here\n" }
-outcome: { type: completed, summary: "done" }
-"#,
+        "dialect: claude-code\nsessions:\n  - turns:\n      - effects:\n          - { path: marker.txt, content: \"in scope\\n\" }\n          - { path: elsewhere.txt, content: \"not allowed here\\n\" }\n        outcome: { type: completed, summary: \"done\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n",
     );
-
+    let (node, cancel, setup) = (
+        build_node(),
+        tokio_util::sync::CancellationToken::new(),
+        bare_setup(run.path()),
+    );
+    let env = AttemptEnv {
+        node: &node,
+        adapter: &adapter,
+        unit: &unit,
+        budget: Budget::default(),
+        memo: &memo,
+        history: &unpriced(),
+        supervision: owner.supervision(),
+        carry: None,
+        resume: None,
+    };
     let report = run_task(
         &t,
         "Implement your task.",
-        AttemptEnv {
-            node: &build_node(),
-            adapter: &adapter,
-            unit: &unit,
-            budget: Budget::default(),
-            memo: &memo,
-            history: &unpriced(),
-            supervision: owner.supervision(),
-            carry: None,
-            resume: None,
-        },
+        env,
         ungoverned(&GrantWindow::seeded(0)),
         None,
-        &tokio_util::sync::CancellationToken::new(),
-        &bare_setup(run.path()),
+        &cancel,
+        &setup,
     )
     .await
     .unwrap();

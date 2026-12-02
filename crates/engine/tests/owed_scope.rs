@@ -34,7 +34,7 @@ fn asking_then(tasks: &[&str], more: &str) -> (String, String) {
         "  - match_prompt_contains: \"task-h\"\n    effects:\n      - {{ path: a.txt, content: \"a\" }}\n{more}    outcome: {{ type: completed, summary: did-h }}\n"
     ));
     fixture.push_str(
-        "  - match_prompt_contains: \"task-h\"\n    effects:\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-b }\n",
+        "  - match_prompt_contains: \"was granted: b.txt\"\n    effects:\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-b }\n",
     );
     // Sessions a refusal opens to re-run the task inside its own scope.
     for _ in 0..3 {

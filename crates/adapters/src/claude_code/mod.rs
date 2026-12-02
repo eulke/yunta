@@ -4,9 +4,8 @@
 //! onto the CLI's own flags (`permissions.rs`).
 //!
 //! Its fence judges each tool call: the `--settings` a launch passes install
-//! the hooks that ask the engine before every writing tool, before the
-//! session stops, and after a write the run formats (`rail.rs`), and the
-//! fence's roots reach the CLI as `--add-dir`. The same settings hold the
+//! the hook that asks the engine before every writing tool (`rail.rs`), and
+//! the fence's roots reach the CLI as `--add-dir`. The same settings hold the
 //! sandbox a confined session's commands run in, which fails the session
 //! rather than run a command unconfined. An agent's instructions are read
 //! from a file of the session's scratch, and the run's tools are an HTTP
@@ -21,6 +20,7 @@
 mod parse;
 mod permissions;
 pub(crate) mod rail;
+mod session;
 pub(crate) mod settings;
 pub(crate) mod wire;
 
@@ -35,15 +35,16 @@ use yunta_core::{
 use yunta_core::fence::Coverage;
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{
-    Adapter, AgentEvent, AgentSession, ProbeReport, RunToolsEndpoint, SessionRequest,
+    AgentEvent, AgentSession, ProbeReport, ProviderRuntime, RunToolsEndpoint, SessionOpenRequest,
 };
-use yunta_core::process::subprocess::{self, Launch, LineParser};
+use yunta_core::process::subprocess::{self, LineParser};
 use yunta_core::process::SearchPath;
 use yunta_core::rail::RailCommand;
 
 use crate::action::Checkout;
 use crate::dialect::{require_hook, Plan};
 use crate::mount::MountPlan;
+use session::ClaudeSession;
 
 /// The id config names this adapter by.
 pub static ID: AdapterId = AdapterId::from_static("claude-code");
@@ -56,17 +57,13 @@ const SKILLS_MOUNT: &str = ".claude/skills";
 /// instructions.
 const AGENT_FILE: &str = "agent.md";
 
-/// The variable the CLI reads its cap on how many times in a row a stop
-/// hook may keep the session working from; `0` lifts it.
-const STOP_BLOCK_CAP: &str = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP";
-
 /// One launch as data, planned without writing anything: what the CLI is
 /// asked, the environment it runs in, the files it reads from its scratch
 /// directory, the mounts it stages, and how much of the session the fence
 /// covers. The real launch and the mock both plan a session this way.
 pub(crate) fn plan(
     settings: &AdapterSettings,
-    req: &SessionRequest,
+    req: &SessionOpenRequest,
     resume: Option<&SessionId>,
 ) -> Result<Plan> {
     read_settings(settings)?;
@@ -102,7 +99,7 @@ fn read_settings(settings: &AdapterSettings) -> Result<settings::ClaudeSettings>
 /// The files a launch writes into the session's scratch directory, with the
 /// bytes each holds: the per-run tool config when there is a server to
 /// reach, and the agent's instructions when the session works as an agent.
-fn scratch_files(req: &SessionRequest) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+fn scratch_files(req: &SessionOpenRequest) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let mut files = Vec::new();
     if let Some(endpoint) = &req.run_tools_endpoint {
         files.push((mcp_config_path(req), mcp_config_bytes(req, endpoint)?));
@@ -119,11 +116,11 @@ fn scratch_files(req: &SessionRequest) -> Result<Vec<(PathBuf, Vec<u8>)>> {
 /// there would read as the agent's own work. That directory is this
 /// session's alone, so the file is named for what it is rather than for
 /// anything that makes it unique.
-fn mcp_config_path(req: &SessionRequest) -> PathBuf {
+fn mcp_config_path(req: &SessionOpenRequest) -> PathBuf {
     req.scratch_dir.join(RunToolsEndpoint::CONFIG_FILE)
 }
 
-fn agent_path(req: &SessionRequest) -> PathBuf {
+fn agent_path(req: &SessionOpenRequest) -> PathBuf {
     req.scratch_dir.join(AGENT_FILE)
 }
 
@@ -133,7 +130,7 @@ fn agent_path(req: &SessionRequest) -> PathBuf {
 /// standing between any local process and this node's tools. The file is
 /// written whole and private from its first byte, so no other user reads
 /// the token, not even for a moment.
-fn mcp_config_bytes(req: &SessionRequest, endpoint: &RunToolsEndpoint) -> Result<Vec<u8>> {
+fn mcp_config_bytes(req: &SessionOpenRequest, endpoint: &RunToolsEndpoint) -> Result<Vec<u8>> {
     let config = serde_json::json!({
         "mcpServers": {
             RunToolsEndpoint::SERVER_NAME: {
@@ -155,7 +152,7 @@ fn mcp_config_bytes(req: &SessionRequest, endpoint: &RunToolsEndpoint) -> Result
 /// The arguments of one launch. The prompt is not among them: it arrives on
 /// stdin, where `-p` reads it, so nothing of it shows in the process list.
 fn launch_args(
-    req: &SessionRequest,
+    req: &SessionOpenRequest,
     resume: Option<&SessionId>,
     command: &RailCommand,
     sandbox: Option<serde_json::Value>,
@@ -181,7 +178,7 @@ fn launch_args(
 
 /// The arguments that open the CLI's stream, and say which session, model,
 /// effort and agent it runs under.
-fn session_args(req: &SessionRequest, resume: Option<&SessionId>) -> Vec<String> {
+fn session_args(req: &SessionOpenRequest, resume: Option<&SessionId>) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         "--output-format".to_string(),
@@ -219,7 +216,7 @@ fn session_args(req: &SessionRequest, resume: Option<&SessionId>) -> Vec<String>
 /// before this runs when there is no hook to run, so a session never opens
 /// without one.
 fn fence_args(
-    req: &SessionRequest,
+    req: &SessionOpenRequest,
     command: &RailCommand,
     sandbox: Option<serde_json::Value>,
 ) -> Vec<String> {
@@ -229,30 +226,20 @@ fn fence_args(
         args.push(root.display().to_string());
     }
     args.push("--settings".to_string());
-    args.push(rail::settings_json(
-        command,
-        sandbox,
-        RunToolsEndpoint::call_timeout(&req.budget),
-        req.formats,
-    ));
+    args.push(rail::settings_json(command, sandbox));
     args
 }
 
-/// The environment one session's CLI runs in: the request's own, where the
-/// hooks reach the engine, and the stop cap. The address is not a secret;
-/// the credential is, and goes in `secret`.
-fn session_env(req: &SessionRequest) -> SessionEnv {
+/// The environment one session's CLI runs in: the request's own, and where
+/// the hooks reach the engine. The address is not a secret; the credential
+/// is, and goes in `secret`.
+fn session_env(req: &SessionOpenRequest) -> SessionEnv {
     let mut env = req.env.clone();
     // Where the hooks reach the engine travels in the child's own
     // environment, which is how a hook this CLI runs inherits it.
     if let Some(rail) = &req.rail {
         rail.hand_to(&mut env);
     }
-    // The engine sends a stop back at most once for one state of the
-    // work, so the CLI's own cap on how often a stop hook may do so
-    // would only cut that judgement short.
-    env.plain
-        .insert(STOP_BLOCK_CAP.to_string(), "0".to_string());
     env
 }
 
@@ -316,27 +303,21 @@ impl ClaudeCodeAdapter {
         }
     }
 
-    async fn launch(
+    fn open_with(
         &self,
-        req: SessionRequest,
+        req: SessionOpenRequest,
         resume: Option<&SessionId>,
     ) -> Result<Box<dyn AgentSession>> {
         let planned = plan(&self.raw, &req, resume)?;
         planned.write_scratch(&ID)?;
         let mounts = planned.mounts.install(&ID)?;
-        subprocess::open(Launch {
-            adapter: &ID,
-            binary: &self.binary,
-            search_path: &req.search_path,
-            args: planned.args,
-            cwd: &req.cwd,
-            env: &planned.env,
-            mark: &req.mark,
-            prompt: &req.prompt,
-            parser: Box::new(ClaudeParser::new(planned.coverage, planned.checkout)),
-            held: Some(Box::new(mounts)),
-        })
-        .await
+        Ok(Box::new(ClaudeSession::new(
+            self.binary.clone(),
+            self.raw.clone(),
+            req,
+            resume,
+            mounts,
+        )))
     }
 }
 
@@ -362,11 +343,6 @@ pub(crate) fn capabilities() -> Capabilities {
         // Commands run in the CLI's own sandbox, which keeps the
         // network closed unless the session's request opens it.
         network_isolation: true,
-        // The stop hook answers a refused stop with the reason to keep
-        // working, and the CLI's own cap on how often that may happen is
-        // lifted (see `session_env`), so two refusals in a row over
-        // different states both reach the CLI.
-        stop_refusals: true,
         // The CLI lists an MCP server's tools as `mcp__<server>__<tool>`
         // in its own init line, and that is the only name a call
         // reaches them by.
@@ -399,12 +375,12 @@ pub(crate) fn edit_sandbox(settings: &AdapterSettings) -> EditSandbox {
 }
 
 #[async_trait]
-impl Adapter for ClaudeCodeAdapter {
+impl ProviderRuntime for ClaudeCodeAdapter {
     fn id(&self) -> &'static AdapterId {
         &ID
     }
 
-    fn staged_paths(&self, req: &SessionRequest) -> Vec<PathBuf> {
+    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
         plan(&self.raw, req, None)
             .map(|planned| planned.mounts.staged())
             .unwrap_or_default()
@@ -453,7 +429,7 @@ impl Adapter for ClaudeCodeAdapter {
     /// one this cannot locate.
     async fn reachable(
         &self,
-        req: &SessionRequest,
+        req: &SessionOpenRequest,
         shell: &std::collections::BTreeMap<String, String>,
     ) -> Option<bool> {
         let routed = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]
@@ -465,16 +441,16 @@ impl Adapter for ClaudeCodeAdapter {
         crate::reach::answers(req, shell, "ANTHROPIC_BASE_URL", "api.anthropic.com").await
     }
 
-    async fn spawn(&self, req: SessionRequest) -> Result<Box<dyn AgentSession>> {
-        self.launch(req, None).await
+    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>> {
+        self.open_with(req, None)
     }
 
-    async fn resume(
+    async fn resume_session(
         &self,
         session: &SessionId,
-        req: SessionRequest,
+        req: SessionOpenRequest,
     ) -> Result<Box<dyn AgentSession>> {
-        self.launch(req, Some(session)).await
+        self.open_with(req, Some(session))
     }
 }
 

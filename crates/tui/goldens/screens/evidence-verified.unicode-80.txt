@@ -2,7 +2,7 @@
 ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄
  ✓ run Q78GRR · intact
 
-   ✓ chain    intact: 276 events verified
+   ✓ chain    intact: 262 events verified
    ✓ objects  intact: 8 artifacts verified
 
 

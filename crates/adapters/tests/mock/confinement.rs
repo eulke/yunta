@@ -20,7 +20,7 @@ async fn a_mock_full_session_reports_its_commands_unconfined() {
         true,
     )
     .unwrap();
-    let events = drain(mock.spawn(req).await.unwrap()).await;
+    let events = drain(mock.open_session(req).await.unwrap()).await;
     let Some(AgentEvent::SessionOpened { fence, .. }) = events.first() else {
         panic!("{events:?}")
     };

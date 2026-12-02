@@ -1,27 +1,33 @@
-//! The sentences a session reads when its stop is refused: what stands
-//! between its work and its close, numbered, and how to go on.
+//! The sentences a session reads when a turn ends with unfinished work
+//! or formatter failures: what stands between its work and its close,
+//! numbered, and how to go on.
 
 use surco::text::listed;
 use yunta_core::diagnostic::ArtifactFailure;
 use yunta_core::expansion::Decision;
+use yunta_core::FormatNote;
 
 use super::verdicts::failure_heading;
 use crate::process::Printed;
 use crate::run_tools::verdicts::{numbered, Reply};
 use crate::task_cycle::{CriterionRun, Judgement};
 
-/// What a session is told when its work would not close, and how to go on:
-/// the problems standing in the way, numbered, then the fix. `request_tool`
-/// names the tool that asks for scope; it is empty when the session is not
-/// offered that tool, and the sentence that names it is then left out. A
-/// request the project denied is named as denied, since its answer was given
-/// in the call that made it.
-pub(crate) fn stop_unfinished(judgement: &Judgement, request_tool: &str) -> String {
+/// What a session is told when its work would not close or formatters
+/// failed, and how to go on: the problems standing in the way, numbered,
+/// then the fix. `request_tool` names the tool that asks for scope; it is
+/// empty when the session is not offered that tool, and the sentence that
+/// names it is then left out. A request the project denied is named as
+/// denied, since its answer was given in the call that made it.
+pub(crate) fn stop_unfinished(
+    judgement: &Judgement,
+    request_tool: &str,
+    format_notes: &[FormatNote],
+) -> String {
     let mut text = Reply::new(
         "yunta: not done yet; this is your work judged as the engine will judge it when your \
          session ends, and it would not close:",
     )
-    .problems(stop_problems(judgement))
+    .problems(stop_problems(judgement, format_notes))
     .text();
     text.push_str("\n\nFix what fails, then finish.");
     match judgement.request.as_ref().map(|outcome| &outcome.decision) {
@@ -53,8 +59,10 @@ fn red_problem(run: &CriterionRun) -> String {
 
 /// What stands between the work and its close, one problem each, in the
 /// order the session reads them: the criteria that are red, the guards
-/// waiting on them, the paths outside the scope, and the documents a node owes.
-fn stop_problems(judgement: &Judgement) -> Vec<String> {
+/// waiting on them, the paths outside the scope, the documents a node owes,
+/// and any formatter notes (failed, timed out, or changed when accompanying
+/// a refusal).
+fn stop_problems(judgement: &Judgement, format_notes: &[FormatNote]) -> Vec<String> {
     let mut problems: Vec<String> = judgement
         .criteria
         .iter()
@@ -85,6 +93,16 @@ fn stop_problems(judgement: &Judgement) -> Vec<String> {
             .iter()
             .map(|fault| document_problem(&fault.spec, &fault.failure)),
     );
+    for note in format_notes {
+        match note {
+            FormatNote::Failed { .. } | FormatNote::TimedOut { .. } => {
+                problems.push(note.to_string());
+            }
+            FormatNote::Changed { .. } => {
+                problems.push(note.to_string());
+            }
+        }
+    }
     problems
 }
 
@@ -103,7 +121,7 @@ mod tests {
     use std::path::PathBuf;
 
     use yunta_core::expansion::{Decision, Denial};
-    use yunta_core::RunTool;
+    use yunta_core::{FormatNote, RunTool};
 
     use super::stop_unfinished;
     use crate::process::Printed;
@@ -144,7 +162,7 @@ mod tests {
     #[test]
     fn a_red_criterion_is_told_with_the_last_lines_it_printed() {
         let request_tool = RunTool::RequestScopeExpansion.name();
-        let text = stop_unfinished(&judged("missing a.txt", None, &[]), request_tool);
+        let text = stop_unfinished(&judged("missing a.txt", None, &[]), request_tool, &[]);
         assert!(
             text.contains("`test -f a.txt` exits 1, and must exit 0"),
             "{text}"
@@ -164,11 +182,30 @@ mod tests {
         let text = stop_unfinished(
             &judged("missing a.txt", Some(denied), &["b.txt"]),
             request_tool,
+            &[],
         );
         assert!(
             text.contains("Your request was denied in its call: scope_expansion mode is deny"),
             "{text}"
         );
         assert!(!text.contains("the engine answers it once"), "{text}");
+    }
+
+    #[test]
+    fn format_notes_appear_in_stop_feedback() {
+        let notes = vec![
+            FormatNote::Changed {
+                run: yunta_core::CommandName::from("fmt"),
+                paths: vec![PathBuf::from("a.rs")],
+            },
+            FormatNote::Failed {
+                run: yunta_core::CommandName::from("fmt"),
+                exit_code: 2,
+                printed: vec!["syntax error".to_string()],
+            },
+        ];
+        let text = stop_unfinished(&judged("missing a.txt", None, &[]), "", &notes);
+        assert!(text.contains("syntax error"), "{text}");
+        assert!(text.contains("a.rs"), "{text}");
     }
 }

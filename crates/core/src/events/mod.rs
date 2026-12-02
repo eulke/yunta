@@ -104,7 +104,7 @@ pub use unknown::UnknownKindCount;
 
 // Re-exported for convenience: `agent_session_opened`'s payload uses this
 // type, but it is defined at the crate root (`capabilities.rs`) since the
-// `Adapter` trait shares the same definition.
+// `ProviderRuntime` trait shares the same definition.
 pub use crate::Capabilities;
 
 use serde::{Deserialize, Serialize};

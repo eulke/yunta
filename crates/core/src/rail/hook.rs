@@ -269,7 +269,6 @@ impl From<Wait> for Limit {
     fn from(wait: Wait) -> Self {
         match wait {
             Wait::Write(budget) => Limit::Window(budget),
-            Wait::Judgement => Limit::Open,
         }
     }
 }
@@ -376,44 +375,29 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::rail::answer::{StopAnswer, WriteAnswer};
+    use crate::rail::answer::WriteAnswer;
     use crate::rail::RailAct;
-    use crate::Secret;
 
     #[test]
     fn an_answer_reads_out_of_a_plain_or_chunked_response() {
         let plain = b"HTTP/1.1 200 OK\r\ncontent-length: 20\r\n\r\n{\"answer\":\"proceed\"}";
-        assert_eq!(answer_of::<StopAnswer>(plain).unwrap(), StopAnswer::Proceed);
+        assert_eq!(
+            answer_of::<WriteAnswer>(plain).unwrap(),
+            WriteAnswer::Proceed
+        );
         let chunked = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
                         14\r\n{\"answer\":\"proceed\"}\r\n0\r\n\r\n";
         assert_eq!(
-            answer_of::<StopAnswer>(chunked).unwrap(),
-            StopAnswer::Proceed
+            answer_of::<WriteAnswer>(chunked).unwrap(),
+            WriteAnswer::Proceed
         );
     }
 
     #[test]
     fn a_refused_status_is_refused_with_its_code() {
         let refused = b"HTTP/1.1 401 Unauthorized\r\n\r\n";
-        let failure = failure_of(answer_of::<StopAnswer>(refused).unwrap_err());
+        let failure = failure_of(answer_of::<WriteAnswer>(refused).unwrap_err());
         assert!(matches!(failure, RailFailure::Refused(401)), "{failure}");
-    }
-
-    #[test]
-    fn a_call_is_answered_only_at_its_own_moment() {
-        let endpoint = RailEndpoint {
-            url: "http://127.0.0.1:9/rail".to_string(),
-            token: Secret::new("t".to_string()),
-        };
-        let call = RailCall {
-            session_id: "s-1".parse().unwrap(),
-            act: RailAct::AfterWrite { paths: Vec::new() },
-            model: None,
-        };
-        let failure = endpoint
-            .ask::<WriteAnswer>(&call, Wait::Judgement)
-            .unwrap_err();
-        assert!(matches!(failure, RailFailure::Undecodable(_)), "{failure}");
     }
 
     #[test]
@@ -428,13 +412,6 @@ mod tests {
         let wait = Wait::Write(AskBudget::from_process_start(Instant::now()));
         let refused = settle::<WriteAnswer>(Err(RailFailure::NoEngine), Ok(write), wait);
         assert!(matches!(refused, WriteAnswer::Refuse { .. }));
-        let stop = RailCall {
-            session_id: "s-1".parse().unwrap(),
-            act: RailAct::BeforeStop,
-            model: None,
-        };
-        let stopped = settle::<StopAnswer>(Err(RailFailure::TimedOut), Ok(stop), Wait::Judgement);
-        assert_eq!(stopped, StopAnswer::Proceed);
     }
 
     #[test]

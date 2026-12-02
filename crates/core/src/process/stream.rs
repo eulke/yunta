@@ -9,6 +9,14 @@
 use crate::events::{FailureCause, RefusalCause};
 use crate::port::{AgentError, AgentEvent};
 
+/// Outcome of feeding one event through [`StreamGuard::step`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamDecision {
+    Admit(AgentEvent),
+    Skip,
+    Closed,
+}
+
 /// Holds one stream to the protocol while its events are read: the first
 /// event that is not a session opening fails the stream, and a terminal
 /// event closes it.
@@ -19,6 +27,42 @@ pub struct StreamGuard {
 }
 
 impl StreamGuard {
+    /// A guard for a follow-up turn on an already-opened session.
+    ///
+    /// Events after `opened: true` are admitted without requiring another
+    /// [`AgentEvent::SessionOpened`]. [`Self::step`] drops any duplicate
+    /// `SessionOpened`, whereas [`Self::admit`] passes it through so `None`
+    /// from `admit` always means the stream has ended.
+    pub fn continuing() -> Self {
+        Self {
+            opened: true,
+            closed: false,
+        }
+    }
+
+    /// Resets a closed guard after a turn completes on a persistent
+    /// multi-turn stream, keeping the session marked as already opened.
+    pub fn reset_turn(&mut self) {
+        self.opened = true;
+        self.closed = false;
+    }
+
+    /// Admits one parsed event, or returns [`StreamDecision::Skip`] for a
+    /// duplicate [`AgentEvent::SessionOpened`] after the session is open, or
+    /// [`StreamDecision::Closed`] once the stream has ended.
+    pub fn step(&mut self, event: AgentEvent, cli: &str) -> StreamDecision {
+        if self.closed {
+            return StreamDecision::Closed;
+        }
+        if self.opened && matches!(event, AgentEvent::SessionOpened { .. }) {
+            return StreamDecision::Skip;
+        }
+        match self.admit(event, cli) {
+            Some(event) => StreamDecision::Admit(event),
+            None => StreamDecision::Closed,
+        }
+    }
+
     /// Admits one parsed event, or returns what replaces it; `None` once the
     /// stream has ended.
     pub fn admit(&mut self, event: AgentEvent, cli: &str) -> Option<AgentEvent> {
@@ -120,5 +164,20 @@ mod tests {
             text: "working".to_string(),
         };
         assert_eq!(guard.admit(note.clone(), "probe"), Some(note));
+    }
+
+    /// A continuing guard admits events without a second opening and skips
+    /// duplicate openings via `step`.
+    #[test]
+    fn continuing_guard_admits_work_without_opening_and_skips_duplicate_open() {
+        let mut guard = StreamGuard::continuing();
+        assert_eq!(guard.step(opened(), "probe"), StreamDecision::Skip);
+        let note = AgentEvent::Note {
+            text: "turn 2".to_string(),
+        };
+        assert_eq!(
+            guard.step(note.clone(), "probe"),
+            StreamDecision::Admit(note)
+        );
     }
 }

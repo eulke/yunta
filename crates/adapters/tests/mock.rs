@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use yunta_core::fence::{Advice, Fence, Verdict};
 use yunta_core::process::SearchPath;
-use yunta_core::rail::answer::{FormatAnswer, StopAnswer, WriteAnswer, WriteRefusal};
+use yunta_core::rail::answer::{WriteAnswer, WriteRefusal};
 use yunta_core::rail::{RailAct, RailCall, RailEndpoint};
 
 use axum::extract::State;
@@ -23,15 +23,15 @@ use yunta_adapters::{
 };
 use yunta_core::events::{Claim, FailureCause, GateFolder, RefusalCause};
 use yunta_core::port::{
-    Adapter, AgentEvent, Forge, ForgeError, GateDecision, PermissionProfile, ProbeReport,
+    AgentEvent, Forge, ForgeError, GateDecision, PermissionProfile, ProbeReport, ProviderRuntime,
     PublishRequest, PullRequestRef, PullRequestRequest, ReviewOutcome, RunToolsEndpoint,
-    SessionRequest,
+    SessionOpenRequest,
 };
 use yunta_core::{
     AdapterSettings, Capabilities, Capability, Confinement, EditSandbox, FenceLevel, NodeId, RunId,
     RunTool, Secret, SessionId, ToolNaming,
 };
-use yunta_testkit_core::adapter::{confine, drain, request};
+use yunta_testkit_core::adapter::{confine, drain, drain_turn, request, turn_request};
 
 #[path = "mock/outcomes.rs"]
 mod outcomes;
@@ -66,6 +66,9 @@ mod retry;
 #[path = "mock/held.rs"]
 mod held;
 
+#[path = "mock/turns.rs"]
+mod turns;
+
 use rail::judged;
 
 #[tokio::test]
@@ -82,7 +85,7 @@ steps:
     .unwrap();
 
     let session = fixture
-        .spawn(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()))
         .await
         .unwrap();
     let events = drain(session).await;
@@ -113,7 +116,12 @@ outcome: { type: failed, message: "401 Unauthorized" }
     )
     .unwrap();
 
-    let events = drain(mock.spawn(request(dir.path().to_path_buf())).await.unwrap()).await;
+    let events = drain(
+        mock.open_session(request(dir.path().to_path_buf()))
+            .await
+            .unwrap(),
+    )
+    .await;
 
     let Some(AgentEvent::Failed { cause, .. }) = events.last() else {
         panic!("a failed session: {events:?}")
@@ -135,7 +143,7 @@ async fn a_scripted_session_ends_with_one_terminal_event_and_nothing_after_it() 
         ))
         .unwrap();
         let session = fixture
-            .spawn(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()))
             .await
             .unwrap();
         let events = drain(session).await;
@@ -185,7 +193,7 @@ async fn probe_reports_healthy() {
 
 #[tokio::test]
 async fn resume_serves_the_next_script_under_the_same_session_id() {
-    // The mock's resume is scripted like spawn, but the stream
+    // The mock's resume is scripted like open_session, but the stream
     // reports the identity being continued — and records the ask, so
     // engine tests can prove the right conversation was picked up.
     let fixture =
@@ -193,14 +201,19 @@ async fn resume_serves_the_next_script_under_the_same_session_id() {
             .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut session = fixture
-        .resume(
+        .resume_session(
             &SessionId::from("some-session"),
             request(dir.path().to_path_buf()),
         )
         .await
         .unwrap();
+    assert_eq!(session.session_id(), Some(&SessionId::from("some-session")));
 
-    let first = session.events().next().await.unwrap();
+    let mut turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let first = turn.events().next().await.unwrap();
     match first {
         AgentEvent::SessionOpened { session_id, .. } => {
             assert_eq!(session_id, SessionId::from("some-session"));
@@ -244,7 +257,7 @@ sessions:
 
     let first = drain(
         adapter
-            .spawn(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()))
             .await
             .unwrap(),
     )
@@ -256,7 +269,7 @@ sessions:
 
     let second = drain(
         adapter
-            .spawn(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()))
             .await
             .unwrap(),
     )
@@ -279,11 +292,14 @@ sessions:
     )
     .unwrap();
 
-    let _ = adapter
-        .spawn(request(dir.path().to_path_buf()))
+    let _session = adapter
+        .open_session(request(dir.path().to_path_buf()))
         .await
         .unwrap();
-    match adapter.spawn(request(dir.path().to_path_buf())).await {
+    match adapter
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+    {
         Ok(_) => panic!("expected the exhausted fixture to refuse the spawn"),
         Err(err) => assert!(err.to_string().contains("exhausted"), "got: {err}"),
     }
@@ -306,7 +322,7 @@ sessions:
 
     drain(
         adapter
-            .spawn(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
             .await
             .unwrap(),
     )
@@ -316,7 +332,7 @@ sessions:
 
     drain(
         adapter
-            .spawn(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
             .await
             .unwrap(),
     )
@@ -331,70 +347,58 @@ async fn a_single_session_fixture_still_scripts_exactly_one_spawn() {
         MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: completed, summary: ok }")
             .unwrap();
 
-    let _ = adapter
-        .spawn(request(dir.path().to_path_buf()))
+    let _session = adapter
+        .open_session(request(dir.path().to_path_buf()))
         .await
         .unwrap();
-    match adapter.spawn(request(dir.path().to_path_buf())).await {
+    match adapter
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+    {
         Ok(_) => panic!("expected the exhausted fixture to refuse the spawn"),
         Err(err) => assert!(err.to_string().contains("exhausted"), "got: {err}"),
     }
 }
 
-fn prompt_request(cwd: PathBuf, prompt: &str) -> SessionRequest {
-    SessionRequest {
-        prompt: prompt.to_string(),
-        ..request(cwd)
-    }
-}
-
 #[tokio::test]
 async fn match_prompt_contains_picks_the_right_script_out_of_call_order() {
-    // Concurrent task dispatch means spawn() calls no longer land
-    // in fixture-declaration order — a script that names which request
-    // it belongs to must be selectable regardless of when it's called.
-    // Each request gets its OWN cwd (as real per-task worktrees would),
-    // so the assertions can tell whose effect actually landed where.
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let fixture = r#"
 dialect: claude-code
 sessions:
   - match_prompt_contains: "task-b"
-    effects:
-      - { path: b.txt, content: "b" }
+    effects: [{ path: b.txt, content: "b" }]
     outcome: { type: completed, summary: did-b }
   - match_prompt_contains: "task-a"
-    effects:
-      - { path: a.txt, content: "a" }
+    effects: [{ path: a.txt, content: "a" }]
     outcome: { type: completed, summary: did-a }
 "#;
     let adapter = MockAdapter::from_yaml(fixture).unwrap();
-
-    // Spawned in the OPPOSITE order the fixture declares them.
-    let prompt_a = prompt_request(dir_a.path().to_path_buf(), "do task-a now");
-    let session_a = adapter
-        .spawn(judged(prompt_a, &adapter).await)
+    let mut session_a = adapter
+        .open_session(judged(request(dir_a.path().to_path_buf()), &adapter).await)
         .await
         .unwrap();
-    drain(session_a).await;
-    let prompt_b = prompt_request(dir_b.path().to_path_buf(), "do task-b now");
-    let session_b = adapter
-        .spawn(judged(prompt_b, &adapter).await)
+    let mut session_b = adapter
+        .open_session(judged(request(dir_b.path().to_path_buf()), &adapter).await)
         .await
         .unwrap();
-    drain(session_b).await;
-
-    assert!(
-        dir_a.path().join("a.txt").exists(),
-        "task-a's request must get task-a's own script, not whatever spawned first"
-    );
-    assert!(
-        !dir_a.path().join("b.txt").exists(),
-        "task-a's cwd must never see task-b's effect"
-    );
-    assert!(dir_b.path().join("b.txt").exists(), "task-b's own effect");
-    assert!(!dir_b.path().join("a.txt").exists());
+    drain_turn(
+        session_a
+            .send_turn(turn_request("do task-a now"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    drain_turn(
+        session_b
+            .send_turn(turn_request("do task-b now"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(dir_a.path().join("a.txt").exists() && !dir_a.path().join("b.txt").exists());
+    assert!(dir_b.path().join("b.txt").exists() && !dir_b.path().join("a.txt").exists());
 }
 
 #[tokio::test]
@@ -408,14 +412,14 @@ sessions:
 "#;
     let adapter = MockAdapter::from_yaml(fixture).unwrap();
 
-    let first = adapter
-        .spawn(prompt_request(dir.path().to_path_buf(), "do task-a"))
+    let mut first = adapter
+        .open_session(request(dir.path().to_path_buf()))
         .await
         .unwrap();
-    drain(first).await;
+    drain_turn(first.send_turn(turn_request("do task-a")).await.unwrap()).await;
 
     match adapter
-        .spawn(prompt_request(dir.path().to_path_buf(), "do task-a again"))
+        .open_session(request(dir.path().to_path_buf()))
         .await
     {
         Ok(_) => panic!("the matching script was already consumed"),
@@ -442,7 +446,7 @@ sessions:
 
     drain(
         adapter
-            .spawn(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
             .await
             .unwrap(),
     )
@@ -450,7 +454,7 @@ sessions:
     assert!(dir.path().join("first.txt").exists());
     drain(
         adapter
-            .spawn(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
             .await
             .unwrap(),
     )

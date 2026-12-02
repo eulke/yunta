@@ -105,7 +105,7 @@ impl GitHubForgeConfig {
 /// reference config's opaque `adapter_settings` map — this is
 /// only for what has NO portable expression; model/agent/permissions
 /// are typed request fields precisely so this stays small. Passed
-/// through to `SessionRequest.adapter_settings` untouched; the adapter
+/// through to `SessionOpenRequest.adapter_settings` untouched; the adapter
 /// validates what it can in `probe()` and rejects what it doesn't know.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]

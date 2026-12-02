@@ -16,9 +16,9 @@ use yunta_testkit_ui::screens::run::{self, RunScreen};
 use yunta_ui::prompt::Stroke;
 use yunta_ui::{Stage, State};
 
-/// Where the design's run stands ten moments past the target `chronicle`'s cut, at seq 104:
+/// Where the design's run stands eight events past the target `chronicle`'s cut, at seq 100:
 /// `implement`'s task asking for a path outside its scope, the run still at work.
-const TEN_MOMENTS_ON: u64 = 114;
+const TEN_MOMENTS_ON: u64 = 108;
 
 /// The rows a terminal gives the chronicle's region: its heading, the row that counts the
 /// moments above its window, and six of them.
@@ -88,7 +88,7 @@ async fn the_palettes_chronicle_row_opens_it_at_its_end_and_it_stays_there_as_it
     let lines = laid_out(&mut screen);
     assert_eq!(
         lines.first().map(String::as_str),
-        Some("its whole chronicle · 104 moments")
+        Some("its whole chronicle · 100 moments")
     );
     assert_eq!(
         lines.last().map(String::as_str),
@@ -100,7 +100,7 @@ async fn the_palettes_chronicle_row_opens_it_at_its_end_and_it_stays_there_as_it
     let lines = laid_out(&mut screen);
     assert_eq!(
         lines.first().map(String::as_str),
-        Some("its whole chronicle · 114 moments")
+        Some("its whole chronicle · 108 moments")
     );
     assert_eq!(
         lines.last().map(String::as_str),

@@ -6,7 +6,7 @@
 
  implement · loop                                   executor on mock/gpt-6-luna
 
- ⠼ global-pack-install  Add explicit global pack install target · attempt 1
+ ⠋ global-pack-install  Add explicit global pack install target · attempt 1
 
    proved   red
    by      cargo test --workspace --test pack_global_spec global_pack_commands…

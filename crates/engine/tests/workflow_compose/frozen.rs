@@ -60,12 +60,7 @@ fn workflow(text: &str) -> Workflow {
 
 /// The prompt each session of a run was sent, in the order the mock saw them.
 fn prompts_sent(bench: &Bench) -> Vec<String> {
-    bench
-        .mock()
-        .requests_seen()
-        .into_iter()
-        .map(|request| request.prompt)
-        .collect()
+    bench.mock().prompts_seen()
 }
 
 #[tokio::test]

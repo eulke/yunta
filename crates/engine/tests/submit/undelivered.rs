@@ -10,7 +10,9 @@ async fn a_document_never_submitted_fails_the_node_with_no_second_session() {
     let fixture = r#"
 dialect: claude-code
 sessions:
-  - outcome: { type: completed, summary: "said it was done" }
+  - turns:
+      - outcome: { type: completed, summary: "said it was done" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#;
     let RunReport { terminal, state } = bench.run(PLAN_NODE, fixture).await;
     assert!(matches!(terminal, RunTerminal::Paused { .. }), "{state:?}");

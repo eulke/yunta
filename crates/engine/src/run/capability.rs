@@ -6,7 +6,7 @@
 //! another, and the sentence a degradation records is the same wherever
 //! it happens.
 
-use yunta_core::port::{absence_of, Absence, Adapter};
+use yunta_core::port::{absence_of, Absence, ProviderRuntime};
 use yunta_core::{Capability, Node};
 
 use super::{RunCtx, RunError};
@@ -36,7 +36,7 @@ pub(crate) enum Decision {
 /// the first did not.
 pub(crate) async fn require(
     ctx: &RunCtx<'_>,
-    adapter: &dyn Adapter,
+    adapter: &dyn ProviderRuntime,
     capability: Capability,
     node: &Node,
 ) -> Result<Decision, RunError> {

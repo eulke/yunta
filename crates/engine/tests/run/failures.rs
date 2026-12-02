@@ -26,7 +26,9 @@ nodes:
     let fixture = r#"
 dialect: claude-code
 sessions:
-  - outcome: { type: completed, summary: "trust me, it is written" }
+  - turns:
+      - outcome: { type: completed, summary: "trust me, it is written" }
+      - outcome: { type: completed, summary: "still nothing" }
 "#;
 
     let RunReport { terminal, state } = bench.run(workflow, fixture).await;

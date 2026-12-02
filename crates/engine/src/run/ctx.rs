@@ -15,7 +15,7 @@ use yunta_core::events::{
     FindingPostedPayload, FindingSays, FindingSeverity, HumanChoice, StoredEvent,
 };
 use yunta_core::fence::Coverage;
-use yunta_core::port::{Adapter, Forge, HumanInteraction, RunObserver};
+use yunta_core::port::{Forge, HumanInteraction, ProviderRuntime, RunObserver};
 use yunta_core::protected::Protected;
 use yunta_core::{AdapterId, Clock, FindingId, IdSource, Location, Manifest, NodeId, RunId, Seq};
 use yunta_storage::AsyncStorage;
@@ -34,7 +34,7 @@ pub(crate) struct RunCtx<'a> {
     pub manifest: &'a Manifest,
     pub run_dir: &'a Path,
     pub worktree: &'a Path,
-    pub adapters: &'a HashMap<AdapterId, Arc<dyn Adapter>>,
+    pub adapters: &'a HashMap<AdapterId, Arc<dyn ProviderRuntime>>,
     pub storage: &'a AsyncStorage,
     pub clock: Arc<dyn Clock>,
     pub ids: &'a dyn IdSource,

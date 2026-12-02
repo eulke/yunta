@@ -35,7 +35,10 @@ fn kept_logs() -> Vec<(String, Vec<StoredEvent>)> {
             let text = std::fs::read_to_string(&path).unwrap();
             let events = text
                 .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
+                .map(|line| serde_json::from_str::<StoredEvent>(line).unwrap())
+                // Earlier binaries wrote event kinds that are now read as unknown;
+                // only known events can be appended again as drafts.
+                .filter(|event| event.payload().is_some())
                 .collect();
             (name, events)
         })

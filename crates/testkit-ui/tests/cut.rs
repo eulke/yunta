@@ -30,7 +30,7 @@ use yunta_testkit_ui::designed;
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// The seq the design's run parks at on its plan's gate.
-const PLANS_GATE: u64 = 78;
+const PLANS_GATE: u64 = 74;
 
 /// How many target screens the targets' tasks write, the user's packs and the setup for every
 /// project among them.

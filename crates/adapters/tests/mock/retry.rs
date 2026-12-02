@@ -3,7 +3,7 @@
 //! says.
 
 use yunta_adapters::MockAdapter;
-use yunta_core::port::{Adapter, AgentEvent};
+use yunta_core::port::{AgentEvent, ProviderRuntime};
 use yunta_testkit_core::adapter::{drain, request};
 
 /// Under each dialect, a session that retries and then completes ends
@@ -17,7 +17,12 @@ async fn a_mock_session_that_retries_completes_in_either_dialect() {
         ))
         .unwrap_or_else(|error| panic!("{dialect}: {error}"));
 
-        let events = drain(mock.spawn(request(dir.path().to_path_buf())).await.unwrap()).await;
+        let events = drain(
+            mock.open_session(request(dir.path().to_path_buf()))
+                .await
+                .unwrap(),
+        )
+        .await;
 
         assert!(
             !events

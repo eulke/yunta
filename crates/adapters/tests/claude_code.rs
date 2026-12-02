@@ -4,7 +4,7 @@
 //! is whether the real CLI's actual output matches what the stub
 //! scripts: a check run by hand against the real CLI covers that instead.
 //!
-//! Stub configuration travels through `SessionRequest.env.plain` (the
+//! Stub configuration travels through `SessionOpenRequest.env.plain` (the
 //! child process's own environment), never by mutating the process
 //! environment in a test — cargo runs tests concurrently in one process,
 //! and a process-global env var would race across them. A credential
@@ -15,12 +15,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use yunta_core::fence::{Advice, Fence};
 
-use futures::StreamExt;
 use yunta_adapters::ClaudeCodeAdapter;
-use yunta_core::port::{Adapter, AgentEvent, PermissionProfile, SessionRequest};
+use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime, SessionOpenRequest};
 use yunta_core::{AdapterSettings, EditSandbox, SessionId};
 use yunta_testkit_core::adapter::{
-    child_pid_fifo, confine, drain, grandchild_pid, request, write_lines,
+    child_pid_fifo, confine, drain, drain_turn, grandchild_pid, request, turn_request, write_lines,
 };
 
 #[path = "claude_code/refusals.rs"]
@@ -78,7 +77,7 @@ async fn a_tool_use_block_maps_to_tool_use_digesting_its_target() {
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -111,7 +110,7 @@ async fn capability_permission_profiles_give_read_only_the_non_mutating_tools() 
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -157,7 +156,7 @@ async fn capability_permission_profiles_leave_full_the_whole_tool_set_unattended
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
 
     let args = std::fs::read_to_string(&args_file).unwrap();
@@ -233,7 +232,7 @@ async fn capability_resume_session_passes_the_session_id_to_the_resume_flag() {
     );
     req.effort = Some(yunta_core::Effort::Xhigh);
     let session_id = SessionId::from("sess-to-resume");
-    let session = adapter().resume(&session_id, req).await.unwrap();
+    let session = adapter().resume_session(&session_id, req).await.unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -264,7 +263,11 @@ async fn an_interrupted_session_that_stays_is_given_the_whole_grace() {
     req.env
         .plain
         .insert("CLAUDE_STUB_HANG".to_string(), "1".to_string());
-    let mut session = adapter().spawn(req).await.unwrap();
+    let mut session = adapter().open_session(req).await.unwrap();
+    let _turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
     grandchild_pid(&child_pid_file).await;
 
     session.interrupt().await.unwrap();
@@ -314,11 +317,16 @@ async fn dropping_a_session_kills_its_process_tree() {
     req.env
         .plain
         .insert("CLAUDE_STUB_HANG".to_string(), "1".to_string());
-    let session = adapter().spawn(req).await.unwrap();
+    let mut session = adapter().open_session(req).await.unwrap();
+    let _turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
     let grandchild_pid = grandchild_pid(&child_pid_file).await;
 
     // No kill(), no interrupt(): the session goes out of scope — what
     // an early return or a panic in the engine looks like from here.
+    drop(_turn);
     drop(session);
 
     assert!(
@@ -350,7 +358,7 @@ async fn non_utf8_output_does_not_end_the_session() {
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let events = drain(session).await;
 
     assert!(matches!(events[0], AgentEvent::SessionOpened { .. }));
@@ -388,7 +396,7 @@ async fn capability_permission_profiles_give_edit_a_bounded_tool_set() {
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -423,7 +431,7 @@ async fn capability_skills_are_staged_into_the_clis_discovery_directory() {
 
     let mut req = request(cwd.clone());
     req.skills = vec![skill.clone()];
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     // The link belongs to the session: it is there while the session lives,
     // and the session takes it away when it is dropped.
     let staged = cwd.join(".claude/skills/grill");
@@ -452,8 +460,12 @@ async fn a_skill_mount_is_gone_once_its_session_ends() {
 
     let mut req = request(cwd.clone());
     req.skills = vec![skill.clone()];
-    let mut session = adapter().spawn(req).await.unwrap();
-    let _events: Vec<AgentEvent> = session.events().collect().await;
+    let mut session = adapter().open_session(req).await.unwrap();
+    let turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let _events = drain_turn(turn).await;
     session.release().await.unwrap();
 
     assert!(
@@ -491,7 +503,12 @@ async fn a_session_that_fails_to_open_leaves_no_skill_link() {
     });
     let mut req = request(cwd.clone());
     req.skills = vec![skill];
-    assert!(missing.spawn(req).await.is_err());
+    let mut session = missing.open_session(req).await.unwrap();
+    assert!(session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .is_err());
+    drop(session);
     assert!(std::fs::symlink_metadata(cwd.join(".claude/skills/grill")).is_err());
 }
 
@@ -512,7 +529,7 @@ async fn a_claude_launch_that_fails_while_writing_its_agent_leaves_no_skill_link
     );
     req.scratch_dir = dir.path().join("scratch-is-a-file");
     std::fs::write(&req.scratch_dir, "x").unwrap();
-    assert!(adapter().spawn(req).await.is_err());
+    assert!(adapter().open_session(req).await.is_err());
     assert!(std::fs::symlink_metadata(cwd.join(".claude/skills/grill")).is_err());
 }
 
@@ -529,7 +546,7 @@ async fn events_of(lines: &[&str]) -> Vec<AgentEvent> {
 /// The same, for a request a test shaped itself.
 async fn spawn_with(
     dir: &tempfile::TempDir,
-    mut req: SessionRequest,
+    mut req: SessionOpenRequest,
     lines: &[&str],
 ) -> Vec<AgentEvent> {
     let lines = write_lines(dir.path(), "lines.jsonl", lines);
@@ -537,12 +554,12 @@ async fn spawn_with(
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     drain(session).await
 }
 
 /// Helper: spawn with the stub, return the argv it was launched with.
-async fn argv_for(dir: &std::path::Path, mut req: SessionRequest) -> Vec<String> {
+async fn argv_for(dir: &std::path::Path, mut req: SessionOpenRequest) -> Vec<String> {
     let args_file = dir.join("args.txt");
     let lines = write_lines(dir, "lines.jsonl", &[]);
     req.env.plain.insert(
@@ -553,7 +570,7 @@ async fn argv_for(dir: &std::path::Path, mut req: SessionRequest) -> Vec<String>
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().spawn(req).await.unwrap();
+    let session = adapter().open_session(req).await.unwrap();
     let _ = drain(session).await;
     std::fs::read_to_string(&args_file)
         .unwrap()
@@ -608,41 +625,6 @@ async fn a_claude_session_installs_the_fence_by_settings_and_add_dir_and_nothing
     assert!(
         !dir.path().join(".claude").exists(),
         "nothing of the session's configuration lands under the worktree"
-    );
-}
-
-/// Before the session ends its turn, the CLI asks the engine, and waits
-/// for it as long as a call that runs the task's checks may take; the
-/// CLI's own cap on how often a stop is sent back is lifted, because the
-/// engine sends one back at most once for one state of the work.
-#[tokio::test]
-async fn a_claude_session_asks_the_engine_before_it_stops() {
-    let dir = tempfile::tempdir().unwrap();
-    let env_file = dir.path().join("env.txt");
-    let mut req = request(dir.path().to_path_buf());
-    req.budget.timeout = Some(std::time::Duration::from_secs(1500));
-    req.env.plain.insert(
-        "CLAUDE_STUB_ENV_FILE".to_string(),
-        env_file.display().to_string(),
-    );
-    let args = argv_for(dir.path(), req).await;
-
-    let settings = args
-        .iter()
-        .position(|a| a == "--settings")
-        .map(|pos| args[pos + 1].clone())
-        .unwrap();
-    let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
-    let stop = &settings["hooks"]["Stop"][0]["hooks"][0];
-    assert!(stop["command"]
-        .as_str()
-        .is_some_and(|command| command.ends_with("rail claude-code before-stop")));
-    assert_eq!(stop["timeout"], 1500);
-    let env = tokio::fs::read_to_string(&env_file).await.unwrap();
-    assert!(
-        env.lines()
-            .any(|line| line == "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=0"),
-        "{env}"
     );
 }
 

@@ -102,13 +102,10 @@ pub(crate) fn open(session_id: &SessionId, _model: Option<&ModelName>) -> Vec<St
 }
 
 /// The stdin a hook of this CLI is sent for `event`: the session it belongs
-/// to and, for a write, the `apply_patch` call that names `path`.
+/// to and the `apply_patch` call that names `path`.
 pub(crate) fn hook_stdin(event: RailEvent, session: &SessionId, path: &Path) -> Vec<u8> {
     let call = match event {
-        RailEvent::BeforeStop => {
-            json!({ "session_id": session.as_str(), "hook_event_name": "Stop" })
-        }
-        RailEvent::BeforeWrite | RailEvent::AfterWrite => json!({
+        RailEvent::BeforeWrite => json!({
             "session_id": session.as_str(),
             "tool_name": "apply_patch",
             "tool_input": { "command": patch_naming(path) },
