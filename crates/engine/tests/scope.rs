@@ -13,11 +13,6 @@ use yunta_testkit::Owner;
 
 /// The audit every case here runs: from the tree the checkout stands at
 /// now, which for a repository with nothing dirty is where it began.
-///
-/// The private index goes in a directory of its own — outside the
-/// checkout, because an index kept inside the tree it measures ends up
-/// in the diff it produces, and its own per-call path, because two
-/// captures sharing one index fight over its lock.
 async fn from_here(
     dir: &std::path::Path,
     scope: &[yunta_core::ScopeGlob],
@@ -33,8 +28,6 @@ async fn from_here(
             WorktreeError::Git(git) => ScopeCheckError::Git(git),
             error => ScopeCheckError::Worktree(error),
         })?;
-    let scratch = tempfile::tempdir().expect("a scratch outside the checkout");
-    let index = scratch.path().join("index");
     // Nothing is protected here: these cases judge the scope alone.
     let protected = yunta_core::protected::Protected::default();
     let ceiling = yunta_engine::Ceiling {
@@ -42,7 +35,7 @@ async fn from_here(
         protected: &protected,
         closing: yunta_core::protected::Closing::Every,
     };
-    audit(dir, &from, &index, ceiling, staged, owner.supervision()).await
+    audit(dir, &from, ceiling, staged, owner.supervision()).await
 }
 
 fn setup_repo(dir: &std::path::Path) {

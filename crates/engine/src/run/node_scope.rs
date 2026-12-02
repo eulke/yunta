@@ -26,12 +26,11 @@ use crate::scope_expansion::{
     consume_request, read_request, ScopeExpansionError, ScopeExpansionRequest,
 };
 use crate::task_cycle::{judge, JudgeEnv, Refusals, Settle, Sitting, Work};
-use crate::worktree::UnitId;
 
 /// What a node's session works to, when the node declares a scope and is
 /// not read-only: its effective scope as the log stands when the attempt
-/// begins, where a check keeps its index, whether a person may widen it on
-/// this run, and what the run protects from it.
+/// begins, whether a person may widen it on this run, and what the run
+/// protects from it.
 pub(super) async fn session_access(
     ctx: &RunCtx<'_>,
     node: &Node,
@@ -44,8 +43,6 @@ pub(super) async fn session_access(
     Ok(crate::node_scope_in_force(node, &state).map(|scope| {
         Arc::new(NodeScopeAccess {
             scope,
-            index: crate::run_dir::index_for(ctx.run_dir, &UnitId::Node(node.id.clone()))
-                .with_extension("check"),
             may_ask: super::schedule::person_may_grant_scope(&ctx.manifest.config),
             protected: Arc::new(protected),
             staged: Default::default(),
@@ -133,8 +130,7 @@ async fn audited_diff(
     let judged = judged_by(&ctx.protected(), &view.state, node);
     let closing = closing_of(node);
     let Some(from) = view.state.nodes.from_tree(&node.id).cloned() else {
-        let index = crate::run_dir::index_for(ctx.run_dir, &UnitId::Node(node.id.clone()));
-        return untreed_protection(ctx, &index, &judged, closing, staged)
+        return untreed_protection(ctx, &judged, closing, staged)
             .await
             .map(Some);
     };
@@ -195,7 +191,6 @@ async fn node_audit(
 /// [`untreed_base`](super::shared_tree::untreed_base) names.
 async fn untreed_protection(
     ctx: &RunCtx<'_>,
-    index: &std::path::Path,
     judged: &Protected,
     closing: yunta_core::protected::Closing,
     staged: &[PathBuf],
@@ -204,7 +199,6 @@ async fn untreed_protection(
     Ok(crate::scope::protection_audit(
         ctx.worktree,
         base.as_str(),
-        index,
         judged,
         closing,
         staged,

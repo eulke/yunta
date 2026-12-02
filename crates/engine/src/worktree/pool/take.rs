@@ -65,22 +65,45 @@ impl CheckoutPool {
 /// refuse every git after it. Nothing else runs git in a checkout while it is
 /// held, so a lock found now is nobody's. One that will not go is met by the
 /// next git, which says so.
+///
+/// Reads `.git` directly so taking a held checkout spends no extra git
+/// subprocess; falls back to `git rev-parse --git-path index.lock` when `.git`
+/// cannot be read directly.
 async fn clear_stopped_git(
     checkout: &Path,
     supervision: Supervision<'_>,
 ) -> Result<(), WorktreeError> {
-    let lock = crate::git::read(
-        checkout,
-        &["rev-parse", "--git-path", "index.lock"],
-        supervision,
-    )
-    .await?;
-    if let Err(error) = tokio::fs::remove_file(checkout.join(lock.trim())).await {
+    let lock_path = match dot_git_index_lock(checkout).await {
+        Some(path) => path,
+        None => {
+            let lock = crate::git::read(
+                checkout,
+                &["rev-parse", "--git-path", "index.lock"],
+                supervision,
+            )
+            .await?;
+            checkout.join(lock.trim())
+        }
+    };
+    if let Err(error) = tokio::fs::remove_file(&lock_path).await {
         if error.kind() != std::io::ErrorKind::NotFound {
             tracing::warn!(%error, "failed to clear a stopped git's index lock");
         }
     }
     Ok(())
+}
+
+/// Resolves `index.lock` directly from `checkout/.git` without spawning git.
+async fn dot_git_index_lock(checkout: &Path) -> Option<std::path::PathBuf> {
+    let dot_git = checkout.join(".git");
+    if let Ok(pointer) = tokio::fs::read_to_string(&dot_git).await {
+        let admin = pointer.strip_prefix("gitdir:")?.trim();
+        return Some(checkout.join(admin).join("index.lock"));
+    }
+    if tokio::fs::metadata(&dot_git).await.ok()?.is_dir() {
+        return Some(dot_git.join("index.lock"));
+    }
+    None
 }
 
 /// `ranked` with its best few told apart by how many paths separate each
@@ -161,11 +184,22 @@ async fn distance(
     target: &CommitSha,
     supervision: Supervision<'_>,
 ) -> Result<usize, WorktreeError> {
-    let names = crate::git::read(
+    let bytes = crate::git::read_bytes(
         checkout,
-        &["diff", "--name-only", "HEAD", target.as_str()],
+        &[
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD",
+            target.as_str(),
+        ],
         supervision,
     )
     .await?;
-    Ok(names.lines().count())
+    Ok(bytes
+        .split(|byte| *byte == 0)
+        .filter(|s| !s.is_empty())
+        .count())
 }

@@ -18,6 +18,8 @@ use yunta_engine::process::Supervision;
 use yunta_engine::scope_expansion::ScopeExpansionError;
 use yunta_engine::{RunError, ScopeCheckError, WorktreeError};
 
+#[path = "git/mode.rs"]
+mod mode;
 #[path = "git/numstat.rs"]
 mod numstat;
 

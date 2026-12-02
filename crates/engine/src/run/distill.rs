@@ -264,8 +264,12 @@ async fn commit_and_maybe_push(ctx: &RunCtx<'_>) -> Result<(), RunError> {
     // `push -u`); otherwise the commit rides the local branch, which
     // cleanup's `-d` refuses to delete unmerged.
     let upstream = has_upstream(ctx.worktree, supervision).await?;
-    if upstream && !ran(ctx.worktree, &["push"], supervision).await? {
-        return distill_failed(ctx, "distill-push", DistillStep::Push).await;
+    if upstream {
+        match crate::git::push_upstream(ctx.worktree, supervision).await {
+            Ok(()) => {}
+            Err(error) if error.cancelled() => return Err(error.into()),
+            Err(_) => return distill_failed(ctx, "distill-push", DistillStep::Push).await,
+        }
     }
     Ok(())
 }

@@ -202,22 +202,28 @@ async fn diff_paths(
     cwd: &Path,
     supervision: Supervision<'_>,
 ) -> Result<Vec<std::path::PathBuf>, ScopeExpansionError> {
-    let mut paths: Vec<std::path::PathBuf> =
-        crate::git::read(cwd, &["diff", "--name-only", "HEAD"], supervision)
-            .await?
-            .lines()
-            .map(std::path::PathBuf::from)
-            .collect();
-    paths.extend(
-        crate::git::read(
-            cwd,
-            &["ls-files", "--others", "--exclude-standard"],
-            supervision,
-        )
-        .await?
-        .lines()
-        .map(std::path::PathBuf::from),
-    );
+    let tracked = crate::git::read_bytes(
+        cwd,
+        &[
+            "diff",
+            "--no-relative",
+            "--no-renames",
+            "--no-ext-diff",
+            "--name-only",
+            "-z",
+            "HEAD",
+        ],
+        supervision,
+    )
+    .await?;
+    let untracked = crate::git::read_bytes(
+        cwd,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+        supervision,
+    )
+    .await?;
+    let mut paths = crate::scope::nul_separated_paths(&tracked);
+    paths.extend(crate::scope::nul_separated_paths(&untracked));
     paths.sort();
     paths.dedup();
     Ok(paths)
@@ -429,5 +435,37 @@ mod tests {
             CALLER
         ));
         assert!(!locates("driving:3 failed", CALLER));
+    }
+
+    #[tokio::test]
+    async fn diff_paths_ignores_stat_dirty_files_and_diff_relative_config() {
+        let cancel = CancellationToken::new();
+        let supervision = Supervision::outside_any_run(&cancel, &yunta_testkit_core::FixedClock);
+        let dir = checkout(&[]);
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("stat_only.rs"), "unchanged\n").unwrap();
+        yunta_testkit::git(dir.path(), &["add", "-A"]);
+        yunta_testkit::git(dir.path(), &["commit", "-q", "-m", "tracked"]);
+
+        std::fs::write(dir.path().join("stat_only.rs"), "unchanged\n").unwrap();
+        std::fs::write(dir.path().join("sub/real.rs"), "changed\n").unwrap();
+        yunta_testkit::git(dir.path(), &["config", "diff.relative", "true"]);
+        yunta_testkit::git(dir.path(), &["config", "diff.renames", "true"]);
+
+        let protected = Protected::default();
+        let paths = [ScopeGlob::from("**/*.rs")];
+        let (decision, _) = expand(
+            red_request(&paths),
+            &Bounds {
+                max_files: 1,
+                ..rules(&protected)
+            },
+            &GrantWindow::seeded(0),
+            dir.path(),
+            supervision,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(decision, Decision::Grant { .. }), "{decision:?}");
     }
 }

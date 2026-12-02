@@ -1,10 +1,11 @@
 //! Adding a checkout to the pool, when none of those it keeps fits its
 //! next user.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use super::prepared::PreparedCheckout;
 use super::slot::{self, clearable, SLOT};
-use super::{CheckoutPool, Fresh, Lease, Located};
+use super::{CheckoutPool, Fresh, Located};
 use crate::git::{self, MutationLock};
 use crate::lock::Contention;
 use crate::process::Supervision;
@@ -12,14 +13,14 @@ use crate::worktree::WorktreeError;
 
 impl CheckoutPool {
     /// Adds a checkout to the pool under the lowest number nobody uses,
-    /// held for its caller.
+    /// held for its caller and verified clean.
     pub(super) async fn add(
         &self,
         listed: std::collections::HashSet<u32>,
         repo: &Path,
         fresh: Fresh<'_>,
         supervision: Supervision<'_>,
-    ) -> Result<(PathBuf, Lease), WorktreeError> {
+    ) -> Result<PreparedCheckout, WorktreeError> {
         let Located { home, common_dir } = self.located(supervision).await?;
         let home = home.clone();
         create_home(&home).await?;
@@ -55,7 +56,7 @@ impl CheckoutPool {
             // A checkout just added holds its source and no build.
             super::space::emptied(&home, number, supervision.clock.now());
             let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
-            return Ok((path, lease));
+            return PreparedCheckout::prepare(path, lease, &self.pathspecs(), supervision).await;
         }
     }
 }

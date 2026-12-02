@@ -1,6 +1,6 @@
-//! How much a change is, as git counts it: `diff --numstat` from one commit
-//! or tree to another, a renamed file counted once and a binary file as a
-//! file with no lines.
+//! How much a change is, as git counts it: `diff-tree -r --numstat`
+//! from one commit or tree to another, a renamed file counted once and a
+//! binary file as a file with no lines.
 
 use std::path::Path;
 
@@ -14,7 +14,7 @@ use super::{read_bytes, GitError};
 /// for at a glance, the rest said as one sum.
 const LARGEST_FILES: usize = 4;
 
-/// A change as `diff --numstat` counts it.
+/// A change as `diff-tree -r --numstat` counts it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Numstat {
     /// How many files the change touches.
@@ -36,7 +36,15 @@ pub async fn numstat(
     to: &str,
     sup: Supervision<'_>,
 ) -> Result<Numstat, GitError> {
-    let args = ["diff", "--numstat", "-z", "--find-renames", from, to];
+    let args = [
+        "diff-tree",
+        "-r",
+        "--numstat",
+        "-z",
+        "--find-renames",
+        from,
+        to,
+    ];
     let printed = read_bytes(dir, &args, sup).await?;
     Ok(counted(&printed))
 }

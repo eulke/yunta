@@ -9,6 +9,7 @@
 
 mod lock;
 mod mutation;
+mod none_case_collision;
 mod unit;
 
 use std::path::Path;

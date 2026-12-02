@@ -16,8 +16,6 @@ use std::path::{Path, PathBuf};
 
 use yunta_core::NodeId;
 
-use crate::worktree::UnitId;
-
 /// The run directory's working space: everything the engine and its
 /// sessions need on disk while a run is alive, and nothing a reader of
 /// the run resolves anything through.
@@ -73,21 +71,6 @@ pub fn worktrees_root(manifest: &yunta_core::Manifest, run_dir: &Path) -> PathBu
 /// names, and a lineage whose root declared no suite has none at all.
 pub(crate) fn baseline_dir(run_dir: &Path) -> PathBuf {
     run_dir.join("baseline")
-}
-
-/// The private git index one unit of work captures its tree through.
-///
-/// Under the run's scratch and never in the checkout, and named by the
-/// unit rather than by the directory: two units working in one tree at
-/// the same moment share the `cwd` and must not share the index, so what
-/// makes the path unique is whose capture it is. A [`UnitId`] renders
-/// its kind as well as its id, because a node and a task of one run may
-/// be called the same thing and still run side by side.
-pub fn index_for(run_dir: &Path, who: &UnitId) -> PathBuf {
-    run_dir
-        .join(SCRATCH_DIR)
-        .join("index")
-        .join(yunta_core::sha256_hex(who.to_string().as_bytes()).as_str())
 }
 
 /// Everything the baseline suite wrote on the run's first wake.

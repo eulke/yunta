@@ -5,11 +5,13 @@
 use std::path::{Path, PathBuf};
 
 use super::super::WorktreeError;
+use super::prepared::PreparedCheckout;
 use super::{slot, CheckoutPool};
 use crate::git::{self, Effect};
 use crate::lock::Contention;
 use crate::process::Supervision;
 use crate::scope_expansion::SCOPE_EXPANSION_REQUEST_FILE;
+use yunta_core::protected::Pathspecs;
 
 /// Gives back every checkout the units of `run_id` were kept in, as the run
 /// ends: a clean one is kept for nobody, and the refs whose work is in
@@ -90,10 +92,12 @@ pub async fn still_the_runs(
 
 /// Hands the checkout a run worked in to the run that carries on from it:
 /// the successor's branch is cut where the predecessor's tree stands, in
-/// the same checkout, so nothing it built has to be built again.
+/// the same checkout, so nothing it built has to be built again, and
+/// cleans any leftover protected or request files in place.
 pub async fn hand_over_run_checkout(
     tree: &Path,
     successor: &yunta_core::RunId,
+    covered: &Pathspecs,
     supervision: Supervision<'_>,
 ) -> Result<(), WorktreeError> {
     let branch = successor.branch();
@@ -104,6 +108,7 @@ pub async fn hand_over_run_checkout(
         supervision,
     )
     .await?;
+    PreparedCheckout::clean_in_place(tree, covered, supervision).await?;
     Ok(())
 }
 

@@ -13,30 +13,38 @@ use std::path::Path;
 
 use yunta_core::{InvalidId, TestFile, TreeId};
 
-use super::capture::private_index;
 use super::WorktreeError;
 use crate::git::{self, Effect};
 use crate::process::Supervision;
 
 /// `from` with `files` laid over it, as a tree of `repo`'s object
-/// database: built through the private `index`, touching no checkout.
+/// database: built through an ephemeral private index, touching no checkout.
 ///
 /// Each file is hashed as `git add` would hash it at its own path, so the
 /// tree is the one a checkout holding `from` and those files captures.
 pub async fn tree_with(
     repo: &Path,
-    index: &Path,
     from: &TreeId,
     files: &[TestFile],
     supervision: Supervision<'_>,
 ) -> Result<TreeId, WorktreeError> {
-    let index = private_index(index).await?;
+    let staging = tempfile::tempdir().map_err(|source| WorktreeError::Io {
+        action: "create a temporary index directory".to_string(),
+        path: repo.to_path_buf(),
+        source,
+    })?;
+    let index =
+        std::path::absolute(staging.path().join("index")).map_err(|source| WorktreeError::Io {
+            action: "resolve the temporary index path".to_string(),
+            path: staging.path().join("index"),
+            source,
+        })?;
     let mut env: Vec<(String, String)> = supervision.env.to_vec();
     env.push(("GIT_INDEX_FILE".to_string(), index.display().to_string()));
     let private = supervision.with_env(&env);
     let read_tree = ["read-tree", from.as_str()];
     git::change(repo, Effect::Objects, &read_tree, private).await?;
-    let scratch = index.with_extension("blob");
+    let scratch = staging.path().join("blob");
     for file in files {
         lay_file(repo, &scratch, file, supervision, private).await?;
     }

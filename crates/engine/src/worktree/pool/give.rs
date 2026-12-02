@@ -103,5 +103,6 @@ pub async fn clear_work(
     )
     .await?;
     clean_covered(checkout, covered, supervision).await?;
+    super::prepared::remove_request_file(checkout).await?;
     Ok(())
 }

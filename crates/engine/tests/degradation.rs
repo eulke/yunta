@@ -8,7 +8,7 @@ use yunta_core::events::FindingEvent;
 use yunta_core::events::{EventPayload, Finding, FindingCause, FindingSays, StoredEvent};
 use yunta_core::port::{Policy, PolicyApplied};
 use yunta_engine::{RunReport, RunTerminal};
-use yunta_testkit::{git, Bench, MOCK_CONFIG};
+use yunta_testkit::{Bench, MOCK_CONFIG};
 
 /// The finding with `id`, or `None` — findings are the engine's own
 /// record of a degradation, so a test asserts one is present by id.
@@ -105,16 +105,16 @@ on_finish:
 
 #[tokio::test]
 async fn a_failed_distill_commit_is_recorded_as_a_finding() {
-    // A failing `pre-commit` hook makes distill's `git commit` fail; the
-    // files stay on disk and the failure is a finding on the log.
-    let bench = Bench::new();
-    let hooks = bench.worktree.join(".git-hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    yunta_testkit_core::program::write(&hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
-    git(
-        &bench.worktree,
-        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    // A `git` invocation that refuses `commit` makes distill's commit fail;
+    // the files stay on disk and the failure is a finding on the log.
+    let stub = tempfile::tempdir().unwrap();
+    let vars = yunta_testkit::stubs::git(stub.path());
+    let script = format!(
+        "#!/bin/sh\nwhile [ \"$1\" = -c ]; do shift 2; done\nif [ \"$1\" = commit ]; then\n  echo refused >&2\n  exit 1\nfi\nexec \"${{{}}}\" \"$@\"\n",
+        yunta_testkit::stubs::GIT_REAL
     );
+    yunta_testkit_core::program::write(&stub.path().join("bin/git"), &script);
+    let bench = Bench::new().with_subprocess_vars(vars);
 
     let workflow = r#"
 name: degradation
@@ -133,7 +133,7 @@ on_finish:
     assert!(matches!(terminal, RunTerminal::Finished));
     assert!(
         finding(&bench.events(), "distill-commit").is_some(),
-        "a distill commit blocked by a failing hook must be a finding"
+        "a refused distill commit must be a finding"
     );
 }
 

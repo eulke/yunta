@@ -77,8 +77,6 @@ fn task_access(params: &AttemptParams<'_>, attempt: u32) -> Arc<TaskAccess> {
         scope: scope_in_force(params.task, params.already_granted_paths),
         protected: Arc::new(params.protected.clone()),
         unit: params.unit.clone(),
-        index: crate::run_dir::index_for(&params.setup.run_dir, &params.unit.who)
-            .with_extension("check"),
         cancel: params.supervision.cancel.clone(),
         staged: Default::default(),
         checks: Default::default(),

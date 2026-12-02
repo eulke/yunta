@@ -66,7 +66,7 @@ pub(super) async fn laid(
         }
         false => None,
     };
-    let unit = overlaid(task, unit, files, setup, supervision).await?;
+    let unit = overlaid(task, unit, files, supervision).await?;
     // Carried work brings the files with it, so they go in after it.
     if !carried {
         write(task, &unit, setup).await?;
@@ -94,14 +94,12 @@ async fn overlaid(
     task: &Task,
     unit: &Unit,
     files: &[TestFile],
-    setup: &SessionSetup,
     supervision: Supervision<'_>,
 ) -> Result<Unit, TaskCycleError> {
     if files.is_empty() {
         return Ok(unit.clone());
     }
-    let index = crate::run_dir::index_for(&setup.run_dir, &unit.who).with_extension("spec");
-    let from = crate::worktree::tree_with(&unit.worktree, &index, &unit.from, files, supervision)
+    let from = crate::worktree::tree_with(&unit.worktree, &unit.from, files, supervision)
         .await
         .map_err(|source| failed(task, source))?;
     Ok(Unit {
