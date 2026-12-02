@@ -29,8 +29,10 @@ use yunta_core::events::ArtifactId;
 use yunta_core::events::NodeEvent;
 use yunta_core::{ArtifactKind, ContentHash, NodeId};
 
+pub(super) use self::drift::{fail_drift_after_start, fail_pre_session_drift};
 use self::questions::ask_round;
 
+mod drift;
 mod questions;
 
 /// The child run a `kind: workflow` node closes on: what it produced is

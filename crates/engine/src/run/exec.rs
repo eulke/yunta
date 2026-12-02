@@ -57,6 +57,10 @@ struct Scheduling {
     spec: Option<ContentHash>,
 }
 
+type RunDriven<'a> = Pin<Box<dyn Future<Output = Result<RunReport, RunError>> + Send + 'a>>;
+type DrivenStep<'a> = Pin<Box<dyn Future<Output = Result<Driven, RunError>> + Send + 'a>>;
+type Started<'a> = Pin<Box<dyn Future<Output = Result<Startup<'a>, RunError>> + Send + 'a>>;
+
 /// [`execute_run`](super::execute_run) with an explicit composition depth:
 /// `workflow_exec` re-enters here for each child run, one level deeper —
 /// the recursion "a parent's resume recursively resumes orphaned
@@ -78,7 +82,7 @@ pub(crate) async fn execute_run_at_depth(
     let log = ready.ctx.log();
     tokio::select! {
         biased;
-        report = Box::pin(drive_where_it_works(&ready)) => report,
+        report = drive_where_it_works(&ready) => report,
         stopped = ready.ctx.awake.watch(&log) => match stopped {
             Ok(never) => match never {},
             Err(error) => Err(error.into()),
@@ -103,20 +107,22 @@ impl Driven {
 
 /// Drives the run in the checkout it works in, and on in each one it
 /// moves into: what the invocation holds carries over every move.
-async fn drive_where_it_works(ready: &Ready<'_>) -> Result<RunReport, RunError> {
-    let mut moved: Option<PathBuf> = None;
-    loop {
-        let driven = {
-            let there = moved
-                .as_deref()
-                .map(|checkout| ready.ctx.moved_to(checkout));
-            Box::pin(drive(there.as_ref().unwrap_or(&ready.ctx), ready)).await?
-        };
-        match driven {
-            Driven::Stopped(report) => return Ok(*report),
-            Driven::Moved(checkout) => moved = Some(checkout),
+fn drive_where_it_works<'a>(ready: &'a Ready<'_>) -> RunDriven<'a> {
+    Box::pin(async move {
+        let mut moved: Option<PathBuf> = None;
+        loop {
+            let driven = {
+                let there = moved
+                    .as_deref()
+                    .map(|checkout| ready.ctx.moved_to(checkout));
+                drive(there.as_ref().unwrap_or(&ready.ctx), ready).await?
+            };
+            match driven {
+                Driven::Stopped(report) => return Ok(*report),
+                Driven::Moved(checkout) => moved = Some(checkout),
+            }
         }
-    }
+    })
 }
 
 /// The scheduler loop: replays the log, asks what is next, and runs it
@@ -129,54 +135,56 @@ async fn drive_where_it_works(ready: &Ready<'_>) -> Result<RunReport, RunError> 
 /// step ends the invocation, a measurement still under way stops,
 /// records nothing, and the next wake takes it again. A run moves only
 /// while nothing measures, so no move stops one.
-async fn drive(ctx: &RunCtx<'_>, ready: &Ready<'_>) -> Result<Driven, RunError> {
-    let root_cancel = &ready.root_cancel;
-    let mode_name = &ready.mode_name;
-    let mut scheduling = ready.scheduling.lock().await;
-    let mut aside = super::aside::Aside::new(root_cancel);
-    let ended = loop {
-        // A Ctrl-C (or any root cancellation) between scheduler
-        // steps pauses here; one that lands mid-batch is honored by the
-        // per-node child tokens below, whose failed nodes land in the
-        // log first and then reach this same check.
-        if root_cancel.is_cancelled() {
-            aside.stop().await;
-            break pause(ctx, PauseReason::Cancelled)
-                .await
-                .map(Driven::stopped);
-        }
-        // One read and one replay per iteration: the decision and every
-        // handler that needs the run's state read the same derivation.
-        let state = read_state(ctx, &mut scheduling).await?;
-        if let Some(owed) = schedule::owed_baseline(&state, &scheduling.policy) {
-            if scheduling.policy.measures_aside {
-                aside.start(ctx, owed);
+fn drive<'a>(ctx: &'a RunCtx<'_>, ready: &'a Ready<'_>) -> DrivenStep<'a> {
+    Box::pin(async move {
+        let root_cancel = &ready.root_cancel;
+        let mode_name = &ready.mode_name;
+        let mut scheduling = ready.scheduling.lock().await;
+        let mut aside = super::aside::Aside::new(root_cancel);
+        let ended = loop {
+            // A Ctrl-C (or any root cancellation) between scheduler
+            // steps pauses here; one that lands mid-batch is honored by the
+            // per-node child tokens below, whose failed nodes land in the
+            // log first and then reach this same check.
+            if root_cancel.is_cancelled() {
+                aside.stop().await;
+                break pause(ctx, PauseReason::Cancelled)
+                    .await
+                    .map(Driven::stopped);
             }
-        }
-        let decision = schedule::decide(&ctx.manifest.workflow, &state, &scheduling.policy);
-        if matches!(decision, Decision::MeasureBaseline { .. }) && aside.finish().await? {
-            continue;
-        }
-        let measuring = !aside.idle();
-        let moved = moves_before(ctx, &state, &scheduling.policy, measuring, &decision).await?;
-        if let Some(checkout) = moved {
-            break Ok(Driven::Moved(checkout));
-        }
-        match aside
-            .beside(take_step(ctx, &state, mode_name, decision))
-            .await
-        {
-            Ok(Some(report)) => break Ok(Driven::stopped(report)),
-            Ok(None) => {}
-            // A cancellation that reached the step's own git said so on
-            // the way out; it is the same Ctrl-C the loop's next turn
-            // reads, and it pauses the run the same way.
-            Err(RunError::Cancelled) if root_cancel.is_cancelled() => {}
-            Err(error) => break Err(error),
-        }
-    };
-    aside.stop().await;
-    ended
+            // One read and one replay per iteration: the decision and every
+            // handler that needs the run's state read the same derivation.
+            let state = read_state(ctx, &mut scheduling).await?;
+            if let Some(owed) = schedule::owed_baseline(&state, &scheduling.policy) {
+                if scheduling.policy.measures_aside {
+                    aside.start(ctx, owed);
+                }
+            }
+            let decision = schedule::decide(&ctx.manifest.workflow, &state, &scheduling.policy);
+            if matches!(decision, Decision::MeasureBaseline { .. }) && aside.finish().await? {
+                continue;
+            }
+            let measuring = !aside.idle();
+            let moved = moves_before(ctx, &state, &scheduling.policy, measuring, &decision).await?;
+            if let Some(checkout) = moved {
+                break Ok(Driven::Moved(checkout));
+            }
+            match aside
+                .beside(take_step(ctx, &state, mode_name, decision))
+                .await
+            {
+                Ok(Some(report)) => break Ok(Driven::stopped(report)),
+                Ok(None) => {}
+                // A cancellation that reached the step's own git said so on
+                // the way out; it is the same Ctrl-C the loop's next turn
+                // reads, and it pauses the run the same way.
+                Err(RunError::Cancelled) if root_cancel.is_cancelled() => {}
+                Err(error) => break Err(error),
+            }
+        };
+        aside.stop().await;
+        ended
+    })
 }
 
 /// One read and one replay of the run's log, which the decision and every
@@ -353,65 +361,67 @@ async fn registry_unwritten(
 /// history describes, records a resume and any deferred registry-write
 /// finding, rechecks approved gates, and freezes the mode — everything
 /// that happens once per invocation, before the scheduler loop.
-async fn start(env: RunEnv<'_>, depth: u32) -> Result<Startup<'_>, RunError> {
-    let (ctx, root_cancel, registry_error) = super::invocation::build_ctx(env, depth)?;
+fn start<'a>(env: RunEnv<'a>, depth: u32) -> Started<'a> {
+    Box::pin(async move {
+        let (ctx, root_cancel, registry_error) = super::invocation::build_ctx(env, depth)?;
 
-    let view = ctx.run_view().await?;
-    if view.events.is_empty() {
-        return Err(RunError::UnknownRun {
-            run_id: ctx.run_id.clone(),
-        });
-    }
-    if view.state.run.finished().is_some() {
-        // Re-executing a finished run is a no-op, not an error — the log
-        // already has its ending.
-        return Ok(Startup::Over(Box::new(RunReport {
-            terminal: RunTerminal::Finished,
-            state: *view.state,
-        })));
-    }
-    super::invocation::share_dirs(&ctx.manifest.config).await?;
-    if view.state.woken() {
-        // An invocation already worked on this run — this one is a
-        // resume. A birth writes as many events as the run was born
-        // holding, so what separates the two is what the log says
-        // happened, never how much of it there is.
-        super::wake::resume(&ctx, &view).await?;
-        if let Some(stopped) = super::budget::take_cap_answer(&ctx, &view.state).await? {
-            return Ok(Startup::Over(Box::new(stopped)));
+        let view = ctx.run_view().await?;
+        if view.events.is_empty() {
+            return Err(RunError::UnknownRun {
+                run_id: ctx.run_id.clone(),
+            });
         }
-        // What earlier invocations answered stays answered for the trees
-        // they named, as long as the commands still run as they did.
-        let woken = ctx.run_view().await?;
-        ctx.memo.seed(&woken.events, &woken.state.run);
-    }
+        if view.state.run.finished().is_some() {
+            // Re-executing a finished run is a no-op, not an error — the log
+            // already has its ending.
+            return Ok(Startup::Over(Box::new(RunReport {
+                terminal: RunTerminal::Finished,
+                state: *view.state,
+            })));
+        }
+        super::invocation::share_dirs(&ctx.manifest.config).await?;
+        if view.state.woken() {
+            // An invocation already worked on this run — this one is a
+            // resume. A birth writes as many events as the run was born
+            // holding, so what separates the two is what the log says
+            // happened, never how much of it there is.
+            super::wake::resume(&ctx, &view).await?;
+            if let Some(stopped) = super::budget::take_cap_answer(&ctx, &view.state).await? {
+                return Ok(Startup::Over(Box::new(stopped)));
+            }
+            // What earlier invocations answered stays answered for the trees
+            // they named, as long as the commands still run as they did.
+            let woken = ctx.run_view().await?;
+            ctx.memo.seed(&woken.events, &woken.state.run);
+        }
 
-    // "On wake" means once per invocation, not once per scheduling
-    // iteration — done here, before the loop, so both the very first
-    // `yunta run` call and every later `yunta resume` do this exactly
-    // once. Placed *after* the "already `run_finished`" early return
-    // above, deliberately: a genuinely finished run is immutable —
-    // nothing reopens it, ever — so a stale approval only matters, and is
-    // only ever rechecked, while the run still has unresolved work of its
-    // own keeping it open.
-    if let Some(error) = registry_error {
-        registry_unwritten(&ctx, error).await?;
-    }
+        // "On wake" means once per invocation, not once per scheduling
+        // iteration — done here, before the loop, so both the very first
+        // `yunta run` call and every later `yunta resume` do this exactly
+        // once. Placed *after* the "already `run_finished`" early return
+        // above, deliberately: a genuinely finished run is immutable —
+        // nothing reopens it, ever — so a stale approval only matters, and is
+        // only ever rechecked, while the run still has unresolved work of its
+        // own keeping it open.
+        if let Some(error) = registry_error {
+            registry_unwritten(&ctx, error).await?;
+        }
 
-    gate_exec::recheck_approved_gates(&ctx, ctx.forge).await?;
+        gate_exec::recheck_approved_gates(&ctx, ctx.forge).await?;
 
-    // The mode is frozen once, in `run_created` (`events[0]` — never
-    // absent, checked above), and never re-resolved — a resume reads the
-    // same name back off the log's state, same "resolved once, reused
-    // forever" discipline runner resolution already follows.
-    let mode_name = view.state.run.mode().clone();
-    let scheduling = scheduling_of(&ctx, &view, &mode_name).await?;
-    Ok(Startup::Ready(Box::new(Ready {
-        ctx,
-        root_cancel,
-        mode_name,
-        scheduling: tokio::sync::Mutex::new(scheduling),
-    })))
+        // The mode is frozen once, in `run_created` (`events[0]` — never
+        // absent, checked above), and never re-resolved — a resume reads the
+        // same name back off the log's state, same "resolved once, reused
+        // forever" discipline runner resolution already follows.
+        let mode_name = view.state.run.mode().clone();
+        let scheduling = scheduling_of(&ctx, &view, &mode_name).await?;
+        Ok(Startup::Ready(Box::new(Ready {
+            ctx,
+            root_cancel,
+            mode_name,
+            scheduling: tokio::sync::Mutex::new(scheduling),
+        })))
+    })
 }
 
 /// Reads what no session of the run may write from the events the wake

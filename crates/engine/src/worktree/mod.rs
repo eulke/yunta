@@ -59,6 +59,7 @@ pub use integrity::{RunWorktree, WorktreeIntegrity};
 pub(crate) use listing::checkouts;
 pub use old_layouts::{remove_old_checkouts, OldCheckout};
 pub use overlay::{remove_files, tree_with, write_files};
+pub(crate) use pool::verify_round_trip;
 pub use pool::{
     adopt_unit_branches, adoptable_unit_branches, clear_work, forget_attempts, forget_run_units,
     hand_over_run_checkout, pool_home, release_run_checkout, release_unit_checkouts,

@@ -13,12 +13,35 @@ use crate::worktree::WorktreeError;
 
 impl CheckoutPool {
     /// Adds a checkout to the pool under the lowest number nobody uses,
-    /// held for its caller and verified clean.
+    /// held for its caller and verified clean (including `HEAD` round-trip).
     pub(super) async fn add(
         &self,
         listed: std::collections::HashSet<u32>,
         repo: &Path,
         fresh: Fresh<'_>,
+        supervision: Supervision<'_>,
+    ) -> Result<PreparedCheckout, WorktreeError> {
+        self.add_with(listed, repo, fresh, true, supervision).await
+    }
+
+    /// Adds a checkout to the pool under the lowest number nobody uses,
+    /// held for its caller and cleaned without verifying `HEAD` round-trip.
+    pub(super) async fn add_clean(
+        &self,
+        listed: std::collections::HashSet<u32>,
+        repo: &Path,
+        fresh: Fresh<'_>,
+        supervision: Supervision<'_>,
+    ) -> Result<PreparedCheckout, WorktreeError> {
+        self.add_with(listed, repo, fresh, false, supervision).await
+    }
+
+    async fn add_with(
+        &self,
+        listed: std::collections::HashSet<u32>,
+        repo: &Path,
+        fresh: Fresh<'_>,
+        verify: bool,
         supervision: Supervision<'_>,
     ) -> Result<PreparedCheckout, WorktreeError> {
         let Located { home, common_dir } = self.located(supervision).await?;
@@ -56,7 +79,11 @@ impl CheckoutPool {
             // A checkout just added holds its source and no build.
             super::space::emptied(&home, number, supervision.clock.now());
             let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
-            return PreparedCheckout::prepare(path, lease, &self.pathspecs(), supervision).await;
+            return if verify {
+                PreparedCheckout::prepare(path, lease, &self.pathspecs(), supervision).await
+            } else {
+                PreparedCheckout::prepare_clean(path, lease, &self.pathspecs(), supervision).await
+            };
         }
     }
 }

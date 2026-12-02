@@ -89,6 +89,7 @@ pub(super) fn denied(failure: &Failure) -> String {
     let Failure::PathsDenied {
         denied_paths: paths,
         reasons,
+        returned_to_pool,
     } = failure
     else {
         unreachable!("routed here only for a denied path")
@@ -101,8 +102,15 @@ pub(super) fn denied(failure: &Failure) -> String {
             None => path.display().to_string(),
         })
         .collect();
-    format!(
-        "wrote what no session of the run may write: {}; undo those changes",
-        listed.join(", ")
-    )
+    if *returned_to_pool {
+        format!(
+            "wrote what no session of the run may write: {}",
+            listed.join(", ")
+        )
+    } else {
+        format!(
+            "wrote what no session of the run may write: {}; undo those changes",
+            listed.join(", ")
+        )
+    }
 }

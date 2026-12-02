@@ -36,6 +36,9 @@ pub fn headline(failure: &Failure) -> String {
         Failure::ScopeViolated { outside_scope } if outside_scope.len() > 1 => {
             scope::violated_headline(outside_scope)
         }
+        Failure::CheckoutDrift { checkout_drift } if checkout_drift.files.len() > 1 => {
+            engine::checkout_drift_headline(&checkout_drift.files, &checkout_drift.reason)
+        }
         Failure::Red { red } => command::red_headline(red),
         Failure::ChildFailed {
             child_run,
@@ -63,6 +66,9 @@ pub fn detail(failure: &Failure) -> Vec<String> {
         Failure::Artifacts { artifacts } => artifact::detail(artifacts),
         Failure::ScopeViolated { outside_scope } if outside_scope.len() > 1 => {
             scope::violated_detail(outside_scope)
+        }
+        Failure::CheckoutDrift { checkout_drift } if checkout_drift.files.len() > 1 => {
+            scope::violated_detail(&checkout_drift.files)
         }
         Failure::ScopeOwed { owed } => owed.iter().map(scope::owed_line).collect(),
         Failure::Red {
@@ -156,6 +162,9 @@ pub fn sentence(failure: &Failure) -> String {
         Failure::LoopStalled { .. } => loops::loop_stalled(),
         Failure::NoTasksDocument { .. } => loops::no_tasks_document(),
         Failure::RunnerUnresolved { .. } => setup::runner_unresolved(failure),
+        Failure::CheckoutDrift { checkout_drift } => {
+            engine::checkout_drift(&checkout_drift.files, &checkout_drift.reason)
+        }
     }
 }
 

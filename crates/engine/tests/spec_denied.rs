@@ -332,4 +332,20 @@ async fn a_node_offers_no_grant_for_an_approved_test() {
         .await;
     let menu = menu_of(&bench).await;
     assert!(!menu.iter().any(|id| id.starts_with("grant")), "{menu:?}");
+
+    let (_, escalation) = current_escalation(
+        &bench.manifest(),
+        &bench.run_dir(),
+        &yunta_replay::RunState::replay(&bench.events()),
+    )
+    .await
+    .unwrap()
+    .expect("a failed node is a pause with a menu");
+    let Some(yunta_core::events::Menu::Failure(failure_menu)) = escalation.menu() else {
+        panic!("expected failure menu");
+    };
+    assert_eq!(
+        failure_menu.stuck,
+        Some(yunta_core::events::Stuck::ApprovedTest)
+    );
 }

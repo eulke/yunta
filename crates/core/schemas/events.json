@@ -1088,6 +1088,25 @@
         }
       ]
     },
+    "CheckoutDrift": {
+      "description": "A freshly cleaned checkout failed to round-trip `HEAD` before any session\nran in it: which paths drifted from `HEAD`, and the git mismatch reason.",
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "files",
+        "reason"
+      ]
+    },
     "ChildRefusal": {
       "description": "Why a composed workflow the run could not start.",
       "oneOf": [
@@ -4274,7 +4293,7 @@
           ]
         },
         {
-          "description": "The work reached paths no session of the run may write, each with\nthe reason it is protected: `reasons` lines up with `denied_paths`\nby index. No failure widens them: a person grants an instruction file\nonly to a session that asks for it, so the work goes, or the project\nchanges its config.",
+          "description": "The work reached paths no session of the run may write, each with\nthe reason it is protected: `reasons` lines up with `denied_paths`\nby index. `returned_to_pool` is true when the failure occurred in a\nunit checkout that is returned to the pool rather than the user's\ncheckout. No failure widens them: a person grants an instruction file\nonly to a session that asks for it, so the work goes, or the project\nchanges its config.",
           "type": "object",
           "properties": {
             "denied_paths": {
@@ -4289,6 +4308,9 @@
               "items": {
                 "$ref": "#/$defs/Protection"
               }
+            },
+            "returned_to_pool": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -4920,6 +4942,18 @@
           "required": [
             "runner",
             "runner_refusal"
+          ]
+        },
+        {
+          "description": "A freshly cleaned checkout failed to round-trip its own `HEAD` before\nany session ran in it: `checkout_drift` names the drifted paths and git reason.",
+          "type": "object",
+          "properties": {
+            "checkout_drift": {
+              "$ref": "#/$defs/CheckoutDrift"
+            }
+          },
+          "required": [
+            "checkout_drift"
           ]
         },
         {
@@ -7195,7 +7229,7 @@
           ]
         },
         {
-          "description": "The work reached paths no session of the run may write, each with\nthe reason it is protected: `reasons` lines up with `denied_paths`\nby index. No failure widens them: a person grants an instruction file\nonly to a session that asks for it, so the work goes, or the project\nchanges its config.",
+          "description": "The work reached paths no session of the run may write, each with\nthe reason it is protected: `reasons` lines up with `denied_paths`\nby index. `returned_to_pool` is true when the failure occurred in a\nunit checkout that is returned to the pool rather than the user's\ncheckout. No failure widens them: a person grants an instruction file\nonly to a session that asks for it, so the work goes, or the project\nchanges its config.",
           "type": "object",
           "properties": {
             "denied_paths": {
@@ -7210,6 +7244,9 @@
               "items": {
                 "$ref": "#/$defs/Protection"
               }
+            },
+            "returned_to_pool": {
+              "type": "boolean"
             }
           },
           "required": [
@@ -7841,6 +7878,18 @@
           "required": [
             "runner",
             "runner_refusal"
+          ]
+        },
+        {
+          "description": "A freshly cleaned checkout failed to round-trip its own `HEAD` before\nany session ran in it: `checkout_drift` names the drifted paths and git reason.",
+          "type": "object",
+          "properties": {
+            "checkout_drift": {
+              "$ref": "#/$defs/CheckoutDrift"
+            }
+          },
+          "required": [
+            "checkout_drift"
           ]
         },
         {
@@ -11379,48 +11428,21 @@
       ]
     },
     "Stuck": {
-      "description": "Why a failure offers no remedy.",
-      "oneOf": [
-        {
-          "description": "The config the run froze at birth lacks what this needs; a new run under a config that declares it is the way out.",
-          "type": "string",
-          "const": "frozen_config"
-        },
-        {
-          "description": "A file the run froze at birth no longer holds the bytes it froze: the\nrun reads its copy, so a new run is the way out.",
-          "type": "string",
-          "const": "frozen_input"
-        },
-        {
-          "description": "The project's permissions deny the work.",
-          "type": "string",
-          "const": "project_denies"
-        },
-        {
-          "description": "The scope needs a grant this run will not give.",
-          "type": "string",
-          "const": "no_grant"
-        },
-        {
-          "description": "The same check on the same tree answers the same: the tree has to change first.",
-          "type": "string",
-          "const": "tree_unchanged"
-        },
-        {
-          "description": "A person's decision is owed before the node can go on.",
-          "type": "string",
-          "const": "owed"
-        },
-        {
-          "description": "The refusal says the same to every attempt.",
-          "type": "string",
-          "const": "final"
-        },
-        {
-          "description": "A declared criterion no work of the plan can pass: the plan has to change.",
-          "type": "string",
-          "const": "criteria_wrong"
-        }
+      "description": "Why a failure offers no remedy.\n\n- `frozen_config`: the config the run froze at birth lacks what this needs; a new run under a config that declares it is the way out.\n- `frozen_input`: a file the run froze at birth no longer holds the bytes it froze: the run reads its copy, so a new run is the way out.\n- `project_denies`: the project's permissions (`permissions.paths.deny` or command rules) deny the work.\n- `agent_config`: an agent CLI's own configuration cannot be written by any session.\n- `agent_instructions`: an agent instruction file (`AGENTS.md` or `CLAUDE.md`) can only be granted by a person.\n- `approved_test`: a test a person approved cannot be overwritten by a session.\n- `git_register`: the run's git register (`.git`) cannot be written by a session.\n- `no_grant`: the scope needs a grant this run will not give.\n- `tree_unchanged`: the same check on the same tree answers the same: the tree has to change first.\n- `owed`: a person's decision is owed before the node can go on.\n- `final`: the refusal says the same to every attempt.\n- `criteria_wrong`: a declared criterion no work of the plan can pass: the plan has to change.",
+      "type": "string",
+      "enum": [
+        "frozen_config",
+        "frozen_input",
+        "project_denies",
+        "agent_config",
+        "agent_instructions",
+        "approved_test",
+        "git_register",
+        "no_grant",
+        "tree_unchanged",
+        "owed",
+        "final",
+        "criteria_wrong"
       ]
     },
     "SubmissionOutcome": {

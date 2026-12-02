@@ -40,6 +40,20 @@ impl PreparedCheckout {
         Ok(Self { path, lease })
     }
 
+    /// Enforces the pool's clean-checkout postcondition on `path` (`clean -q
+    /// -ffd`, `clean_covered`, and scope-request removal) without running the
+    /// `HEAD` round-trip check; used for run checkouts whose pre-session drift
+    /// check runs at node execution start once a run log exists.
+    pub(super) async fn prepare_clean(
+        path: PathBuf,
+        lease: Lease,
+        covered: &Pathspecs,
+        supervision: Supervision<'_>,
+    ) -> Result<Self, WorktreeError> {
+        Self::clean_only(&path, covered, supervision).await?;
+        Ok(Self { path, lease })
+    }
+
     /// Switches `checkout` onto `branch` (cut anew at `base`) or detaches it
     /// at `base`, then enforces [`prepare`](Self::prepare).
     pub(super) async fn reset_to(
@@ -50,14 +64,37 @@ impl PreparedCheckout {
         covered: &Pathspecs,
         supervision: Supervision<'_>,
     ) -> Result<Self, WorktreeError> {
+        Self::switch_to(&checkout, branch, base, supervision).await?;
+        Self::prepare(checkout, lease, covered, supervision).await
+    }
+
+    /// Switches `checkout` onto `branch` (cut anew at `base`), then enforces
+    /// [`prepare_clean`](Self::prepare_clean).
+    pub(super) async fn reset_run_to(
+        checkout: PathBuf,
+        lease: Lease,
+        branch: &str,
+        base: &CommitSha,
+        covered: &Pathspecs,
+        supervision: Supervision<'_>,
+    ) -> Result<Self, WorktreeError> {
+        Self::switch_to(&checkout, Some(branch), base, supervision).await?;
+        Self::prepare_clean(checkout, lease, covered, supervision).await
+    }
+
+    async fn switch_to(
+        checkout: &Path,
+        branch: Option<&str>,
+        base: &CommitSha,
+        supervision: Supervision<'_>,
+    ) -> Result<(), WorktreeError> {
         let mut switch = vec!["switch", "--discard-changes", "-q"];
         match branch {
             Some(branch) => switch.extend(["-C", branch]),
             None => switch.push("--detach"),
         }
         switch.push(base.as_str());
-        Self::switch_discarding_changes(&checkout, &switch, supervision).await?;
-        Self::prepare(checkout, lease, covered, supervision).await
+        Self::switch_discarding_changes(checkout, &switch, supervision).await
     }
 
     /// Runs `git switch --discard-changes` on `checkout`, mapping required
@@ -102,6 +139,16 @@ impl PreparedCheckout {
         covered: &Pathspecs,
         supervision: Supervision<'_>,
     ) -> Result<(), WorktreeError> {
+        Self::clean_only(checkout, covered, supervision).await?;
+        verify_round_trip(checkout, supervision).await?;
+        Ok(())
+    }
+
+    async fn clean_only(
+        checkout: &Path,
+        covered: &Pathspecs,
+        supervision: Supervision<'_>,
+    ) -> Result<(), WorktreeError> {
         git::change(
             checkout,
             Effect::Checkout,
@@ -111,7 +158,6 @@ impl PreparedCheckout {
         .await?;
         clean_covered(checkout, covered, supervision).await?;
         remove_request_file(checkout).await?;
-        verify_round_trip(checkout, supervision).await?;
         Ok(())
     }
 
@@ -134,7 +180,7 @@ pub(super) async fn remove_request_file(checkout: &Path) -> Result<(), WorktreeE
 }
 
 /// Verifies a freshly cleaned checkout round-trips its own `HEAD`.
-async fn verify_round_trip(
+pub(crate) async fn verify_round_trip(
     checkout: &Path,
     supervision: Supervision<'_>,
 ) -> Result<(), WorktreeError> {
@@ -164,25 +210,27 @@ async fn verify_round_trip(
 /// Extracts drifted file paths when `git status` fails because a required
 /// clean, smudge, or external filter exited non-zero. Returns `None` for any
 /// other git error.
-pub(super) async fn filter_failure_files(
-    checkout: &Path,
-    git_err: &git::GitError,
-    supervision: Supervision<'_>,
-) -> Option<Vec<PathBuf>> {
-    let git::Cause::Exit { stderr, .. } = &git_err.cause else {
-        return None;
-    };
-    if !stderr.contains("clean filter")
-        && !stderr.contains("smudge filter")
-        && !stderr.contains("external filter")
-    {
-        return None;
-    }
-    let mut files = parse_filter_failure_paths(stderr);
-    if files.is_empty() {
-        files = filtered_tracked_files(checkout, supervision).await;
-    }
-    Some(files)
+pub(super) fn filter_failure_files<'a>(
+    checkout: &'a Path,
+    git_err: &'a git::GitError,
+    supervision: Supervision<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<PathBuf>>> + Send + 'a>> {
+    Box::pin(async move {
+        let git::Cause::Exit { stderr, .. } = &git_err.cause else {
+            return None;
+        };
+        if !stderr.contains("clean filter")
+            && !stderr.contains("smudge filter")
+            && !stderr.contains("external filter")
+        {
+            return None;
+        }
+        let mut files = parse_filter_failure_paths(stderr);
+        if files.is_empty() {
+            files = filtered_tracked_files(checkout, supervision).await;
+        }
+        Some(files)
+    })
 }
 
 fn filter_failure_reason(git_err: &git::GitError) -> &'static str {
@@ -261,28 +309,30 @@ fn parse_check_attr_z_filter(bytes: &[u8]) -> Vec<PathBuf> {
 
 /// Classifies why a freshly cleaned checkout fails to round-trip `HEAD`. Runs
 /// only on the error path so clean checkouts pay zero extra git calls.
-pub(super) async fn classify_drift(
-    checkout: &Path,
-    files: &[PathBuf],
-    supervision: Supervision<'_>,
-) -> String {
-    if has_case_collision(checkout, files, supervision).await {
-        return "case collision on a case-insensitive filesystem".to_string();
-    }
-    let sample: Vec<&str> = files
-        .iter()
-        .take(CLASSIFY_PATH_LIMIT)
-        .filter_map(|path| path.to_str())
-        .collect();
-    if !sample.is_empty() {
-        if has_eol_mismatch(checkout, &sample, supervision).await {
-            return "line ending mismatch between HEAD and git attributes".to_string();
+pub(super) fn classify_drift<'a>(
+    checkout: &'a Path,
+    files: &'a [PathBuf],
+    supervision: Supervision<'a>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + 'a>> {
+    Box::pin(async move {
+        if has_case_collision(checkout, files, supervision).await {
+            return "case collision on a case-insensitive filesystem".to_string();
         }
-        if has_clean_filter(checkout, &sample, supervision).await {
-            return "clean filter modifies checked-out content".to_string();
+        let sample: Vec<&str> = files
+            .iter()
+            .take(CLASSIFY_PATH_LIMIT)
+            .filter_map(|path| path.to_str())
+            .collect();
+        if !sample.is_empty() {
+            if has_eol_mismatch(checkout, &sample, supervision).await {
+                return "line ending mismatch between HEAD and git attributes".to_string();
+            }
+            if has_clean_filter(checkout, &sample, supervision).await {
+                return "clean filter modifies checked-out content".to_string();
+            }
         }
-    }
-    "working tree differs from HEAD immediately after clean checkout".to_string()
+        "working tree differs from HEAD immediately after clean checkout".to_string()
+    })
 }
 
 pub(super) async fn head_paths_by_lower(

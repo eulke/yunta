@@ -1,10 +1,61 @@
 //! The one `node_started` this engine writes, and the tree the attempt
 //! begins from.
 
-use yunta_core::events::{EventPayload, NodeEvent, NodeStartedPayload};
-use yunta_core::{CommitSha, Node, NodeScope, ScopeGlob, TreeId};
+use yunta_core::events::{EventPayload, Failure, NodeEvent, NodeStartedPayload};
+use yunta_core::{CommitSha, Isolation, Node, NodeId, NodeScope, ScopeGlob, TreeId};
+use yunta_replay::RunState;
 
-use super::{RunCtx, RunError};
+use super::{find_node, RunCtx, RunError};
+
+/// Checks whether a freshly opened `Isolation::Worktree` run checkout fails to
+/// round-trip `HEAD` before any node in `batch` executes or edits the tree.
+///
+/// Built in a plain function returning `Pin<Box<...>>` so `steps::execute_batch`
+/// never carries this frame inline in composed runs.
+pub(super) fn batch_drift_failed<'a>(
+    ctx: &'a RunCtx<'_>,
+    state: &'a RunState,
+    batch: &'a [(NodeId, u32)],
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RunError>> + Send + 'a>> {
+    Box::pin(async move {
+        if ctx.manifest.isolation != Isolation::Worktree
+            || !never_ran_work(state)
+            || !ctx.pool.keeps(ctx.worktree, ctx.root_supervision()).await
+        {
+            return Ok(false);
+        }
+        let Some((first_id, first_attempt)) = batch.first() else {
+            return Ok(false);
+        };
+        let first_node = find_node(&ctx.manifest.workflow, first_id)?;
+        match crate::worktree::verify_round_trip(ctx.worktree, ctx.root_supervision()).await {
+            Ok(()) => Ok(false),
+            Err(crate::worktree::WorktreeError::CheckoutDrift { files, reason, .. }) => {
+                super::node_close::fail_pre_session_drift(
+                    ctx,
+                    first_node,
+                    *first_attempt,
+                    files,
+                    reason,
+                )
+                .await?;
+                Ok(true)
+            }
+            Err(other) => Err(other.into()),
+        }
+    })
+}
+
+fn never_ran_work(state: &RunState) -> bool {
+    state.nodes.values().all(|record| {
+        record.open_since.is_none()
+            && record.last_finished.is_none()
+            && record
+                .failures
+                .iter()
+                .all(|failure| matches!(failure, Failure::CheckoutDrift { .. }))
+    })
+}
 
 /// Writes the one `node_started` this engine ever writes, with the tree
 /// the attempt begins from.

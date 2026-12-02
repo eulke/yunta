@@ -3,13 +3,14 @@ use crate::events::{CriterionResult, LimitSource, RedCheck, SessionRefusal, Unpa
 use crate::ids::{AdapterId, TaskId};
 
 /// The facts of a failure at `failed_at` with nothing else moved: no
-/// continuation, no grant and an unchanged tree.
+/// continuation, no grant, an unchanged tree and a writable node.
 fn facts_at(failed_at: Timestamp) -> Facts {
     Facts {
         failed_at,
         continuable: false,
         may_grant: false,
         tree_moved: false,
+        read_only: false,
     }
 }
 
@@ -330,6 +331,42 @@ fn a_carried_stop_is_stuck_on_the_tree_until_the_tree_moved() {
     assert_eq!(
         carried.remedies(&moved),
         retry_waiting_for(Precondition::TreeChanged)
+    );
+}
+
+#[test]
+fn read_only_environmental_and_scope_failures_offer_outside_retry() {
+    let failed_at = "2026-10-10T12:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let read_only = Facts {
+        read_only: true,
+        ..facts_at(failed_at)
+    };
+    let drift = Failure::checkout_drift(
+        vec!["f.txt".into()],
+        "line ending mismatch between HEAD and git attributes",
+    );
+    let scope = Failure::scope_violated(vec!["outside.txt".into()]);
+    let denied =
+        Failure::paths_denied_in_unit(vec![".git/config".into()], vec![Protection::GitRegister]);
+
+    for failure in [&drift, &scope, &denied] {
+        assert_eq!(
+            failure.remedies(&read_only),
+            retry_waiting_for(Precondition::OutsideTreeChanged),
+            "{failure:?}"
+        );
+    }
+    assert_eq!(
+        drift.remedies(&facts_at(failed_at)),
+        retry_waiting_for(Precondition::OutsideTreeChanged)
+    );
+    assert_eq!(
+        scope.remedies(&facts_at(failed_at)),
+        Outlook::Stuck(Stuck::NoGrant)
+    );
+    assert_eq!(
+        denied.remedies(&facts_at(failed_at)),
+        Outlook::Stuck(Stuck::GitRegister)
     );
 }
 

@@ -83,8 +83,8 @@ pub async fn still_the_runs(
     run_id: &yunta_core::RunId,
     supervision: Supervision<'_>,
 ) -> Result<bool, WorktreeError> {
-    let status = git::tree_state(tree, &[], supervision).await?;
-    let on = status.branch.as_deref().unwrap_or_default();
+    let branch = git::read(tree, &["branch", "--show-current"], supervision).await?;
+    let on = branch.trim();
     Ok(on == run_id.branch()
         || !(on.is_empty() || on.starts_with(&format!("{}/", yunta_core::RunId::BRANCHES)))
             && !super::super::is_legacy_unit_branch(on))

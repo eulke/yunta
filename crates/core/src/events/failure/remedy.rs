@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{Surprise, TaskCause, TaskStop};
+use crate::protected::Protection;
 use crate::reserved::ReservedOption;
 use crate::NonEmpty;
 
@@ -45,25 +46,33 @@ pub enum Precondition {
 }
 
 /// Why a failure offers no remedy.
+///
+/// - `frozen_config`: the config the run froze at birth lacks what this needs; a new run under a config that declares it is the way out.
+/// - `frozen_input`: a file the run froze at birth no longer holds the bytes it froze: the run reads its copy, so a new run is the way out.
+/// - `project_denies`: the project's permissions (`permissions.paths.deny` or command rules) deny the work.
+/// - `agent_config`: an agent CLI's own configuration cannot be written by any session.
+/// - `agent_instructions`: an agent instruction file (`AGENTS.md` or `CLAUDE.md`) can only be granted by a person.
+/// - `approved_test`: a test a person approved cannot be overwritten by a session.
+/// - `git_register`: the run's git register (`.git`) cannot be written by a session.
+/// - `no_grant`: the scope needs a grant this run will not give.
+/// - `tree_unchanged`: the same check on the same tree answers the same: the tree has to change first.
+/// - `owed`: a person's decision is owed before the node can go on.
+/// - `final`: the refusal says the same to every attempt.
+/// - `criteria_wrong`: a declared criterion no work of the plan can pass: the plan has to change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Stuck {
-    /// The config the run froze at birth lacks what this needs; a new run under a config that declares it is the way out.
     FrozenConfig,
-    /// A file the run froze at birth no longer holds the bytes it froze: the
-    /// run reads its copy, so a new run is the way out.
     FrozenInput,
-    /// The project's permissions deny the work.
     ProjectDenies,
-    /// The scope needs a grant this run will not give.
+    AgentConfig,
+    AgentInstructions,
+    ApprovedTest,
+    GitRegister,
     NoGrant,
-    /// The same check on the same tree answers the same: the tree has to change first.
     TreeUnchanged,
-    /// A person's decision is owed before the node can go on.
     Owed,
-    /// The refusal says the same to every attempt.
     Final,
-    /// A declared criterion no work of the plan can pass: the plan has to change.
     CriteriaWrong,
 }
 
@@ -89,6 +98,8 @@ pub struct Facts {
     pub may_grant: bool,
     /// Whether the run's tree moved since the node's last failed attempt.
     pub tree_moved: bool,
+    /// Whether the failed node does not write to the worktree (`read-only`).
+    pub read_only: bool,
 }
 
 impl Failure {
@@ -106,9 +117,9 @@ impl Failure {
                 Outlook::Stuck(Stuck::FrozenConfig)
             }
             Failure::FrozenInput { .. } => Outlook::Stuck(Stuck::FrozenInput),
-            Failure::PathsDenied { .. } | Failure::CommandDenied { .. } => {
-                Outlook::Stuck(Stuck::ProjectDenies)
-            }
+            Failure::CheckoutDrift { .. } => outside(),
+            Failure::PathsDenied { reasons, .. } => paths_denied_outlook(reasons, facts),
+            Failure::CommandDenied { .. } => Outlook::Stuck(Stuck::ProjectDenies),
             Failure::PlanUnpassable { .. } => Outlook::Stuck(Stuck::CriteriaWrong),
             Failure::GateChose { .. } | Failure::TestsAccepted { .. } => {
                 Outlook::Stuck(Stuck::Final)
@@ -122,7 +133,7 @@ impl Failure {
             Failure::TasksStopped { stopped } => stopped_outlook(stopped, facts),
             Failure::Red { .. } | Failure::Artifacts { .. } => tree_outlook(facts),
             Failure::Unchanged { unchanged } => unchanged_outlook(unchanged, facts),
-            Failure::ScopeViolated { .. } => scope_outlook(facts),
+            Failure::ScopeViolated { .. } => scope_violated_outlook(facts),
             Failure::ScopeRequested { .. } => scope_outlook(facts),
             Failure::Exited { .. } => retry(exited_precondition(facts)),
             Failure::RunnerUnresolved { runner_refusal, .. } => runner_outlook(runner_refusal),
@@ -140,6 +151,43 @@ impl Failure {
             Failure::ChangesRequested { .. } | Failure::PullRequestClosed { .. } => outside(),
             Failure::LoopStalled { .. } | Failure::NoTasksDocument { .. } => outside(),
         }
+    }
+}
+
+/// What a denied path leaves open: `read-only` failures retry on outside changes;
+/// writable nodes map their protection reason to a distinct `Stuck`.
+fn paths_denied_outlook(reasons: &[Protection], facts: &Facts) -> Outlook {
+    if facts.read_only {
+        outside()
+    } else {
+        Outlook::Stuck(stuck_for_protection(reasons))
+    }
+}
+
+/// What a scope violation leaves open: `read-only` failures retry on outside changes;
+/// writable nodes check whether a grant is allowed.
+fn scope_violated_outlook(facts: &Facts) -> Outlook {
+    if facts.read_only {
+        outside()
+    } else {
+        scope_outlook(facts)
+    }
+}
+
+/// Maps the strongest protection reason on a `PathsDenied` failure to its `Stuck` reason.
+/// Ungrantable protections outrank `AgentInstructions` when mixed; empty reasons default
+/// to `ProjectDenies`.
+fn stuck_for_protection(reasons: &[Protection]) -> Stuck {
+    match reasons
+        .iter()
+        .copied()
+        .min_by_key(|reason| (reason.person_may_grant(), *reason))
+    {
+        None | Some(Protection::ProjectDeny) => Stuck::ProjectDenies,
+        Some(Protection::AgentConfig) => Stuck::AgentConfig,
+        Some(Protection::AgentInstructions) => Stuck::AgentInstructions,
+        Some(Protection::ApprovedTest) => Stuck::ApprovedTest,
+        Some(Protection::GitRegister) => Stuck::GitRegister,
     }
 }
 
