@@ -6,11 +6,11 @@ use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{
-    AccountLimit, Failure, FailureCause, LimitSource, SessionRefusal, TokenUsage,
+    AccountLimit, Failure, FailureCause, LimitSource, RefusalCause, SessionRefusal, TokenUsage,
 };
 use yunta_core::fence::Fence;
 use yunta_core::port::{AgentError, ProviderRuntime};
-use yunta_core::{AdapterId, Node};
+use yunta_core::{AdapterError, AdapterId, Node};
 
 use crate::run_tools::{unrecorded_storage_cause, RunToolsSession};
 use crate::task_cycle::{
@@ -33,7 +33,11 @@ pub(super) async fn dispatch_node_session(
     opened: OpenedSession,
     cancel: &CancellationToken,
 ) -> Result<Step<(Dispatched, Vec<PathBuf>)>, RunError> {
-    let continuing = ctx.unit.and_then(|mine| mine.continues);
+    let owned_continuing = match ctx.unit {
+        Some(mine) => mine.continues.cloned(),
+        None => super::continuation::continuation(ctx, node).await?,
+    };
+    let continuing = owned_continuing.as_ref();
     let staged = adapter.staged_paths(&opened.request);
     let (mut state, run_tools, request) =
         prepare_stretch(ctx, node, adapter, opened, continuing).await?;
@@ -210,7 +214,7 @@ async fn handle_stretch_end(
         }
         Ok(None) => Ok(Some(Step::Ended(cancelled_end(ctx, node).await?))),
         Err(NodeLoopError::Dispatch(err)) => Ok(Some(Step::Ended(
-            dispatch_failed(ctx, node, err.with_earlier_spend(state.earlier_tokens)).await?,
+            dispatch_failed(ctx, node, adapter.id(), err, state.earlier_tokens).await?,
         ))),
         Err(NodeLoopError::Run(err)) => Err(err),
     }
@@ -243,9 +247,11 @@ async fn finish_session_stretch(
 async fn dispatch_failed(
     ctx: &RunCtx<'_>,
     node: &Node,
+    adapter_id: &AdapterId,
     error: DispatchError,
+    earlier_tokens: TokenUsage,
 ) -> Result<NodeEnd, RunError> {
-    match error {
+    match error.with_earlier_spend(earlier_tokens) {
         DispatchError::NotStopped {
             detail,
             release,
@@ -255,10 +261,21 @@ async fn dispatch_failed(
             let failure = not_stopped_failure(&detail, release.as_deref());
             super::node_close::fail_unstopped(ctx, node, failure, tokens).await
         }
-        DispatchError::Adapter(source) | DispatchError::Release(source) => Err(RunError::Spawn {
-            node: node.id.clone(),
-            source,
-        }),
+        DispatchError::Adapter(source) | DispatchError::Release(source) => {
+            let failure = match source {
+                AdapterError::FenceUnbuildable { source, .. } => Failure::Confinement {
+                    confinement: source,
+                },
+                other => Failure::SessionRefused {
+                    session_refused: SessionRefusal {
+                        adapter: adapter_id.clone(),
+                        cause: RefusalCause::Final,
+                        message: yunta_core::describe(&other),
+                    },
+                },
+            };
+            super::node_close::fail_with_tokens(ctx, node, failure, earlier_tokens).await
+        }
         DispatchError::Audit(source) => Err(RunError::Storage(source)),
     }
 }

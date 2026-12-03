@@ -238,6 +238,8 @@ async fn cancel_calls_turn_cancel_then_interrupt_allow_exit_and_kill_fallback() 
     let started = Arc::new(Notify::new());
     let mut plan = SessionPlan::from_turns(vec![TurnStep {
         hang_until_cancel: true,
+        ignore_rpc_cancel: false,
+        emit_cancelled_end_on_rpc_cancel: false,
         on_stream_start: Some(Arc::clone(&started)),
         action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
     }]);
@@ -257,6 +259,42 @@ async fn cancel_calls_turn_cancel_then_interrupt_allow_exit_and_kill_fallback() 
     assert_eq!(runtime.counters.allow_exits.load(Ordering::SeqCst), 1);
     assert_eq!(runtime.counters.kills.load(Ordering::SeqCst), 1);
     assert_eq!(runtime.counters.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancel_drains_turn_events_after_rpc_cancel_before_interrupt_fallback() {
+    let task = simple_task(&["a.txt"], "test -f a.txt");
+    let started = Arc::new(Notify::new());
+    let mut plan = SessionPlan::from_turns(vec![TurnStep {
+        hang_until_cancel: true,
+        ignore_rpc_cancel: false,
+        emit_cancelled_end_on_rpc_cancel: true,
+        on_stream_start: Some(Arc::clone(&started)),
+        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+    }]);
+    plan.ignore_interrupt = true;
+    let runtime = ScriptedRuntime::new(vec![plan]);
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        started.notified().await;
+        cancel_trigger.cancel();
+    });
+    let (report, _) = drive_task(&task, &*runtime, ScopeExpansionMode::Deny, false, &cancel).await;
+
+    assert!(matches!(report.outcome, TaskOutcome::Interrupted));
+    let order = runtime.counters.call_order.lock().unwrap().clone();
+    assert_eq!(
+        order,
+        vec![
+            "turn_cancel",
+            "turn_drained",
+            "interrupt",
+            "allow_exit",
+            "kill",
+            "release",
+        ]
+    );
 }
 
 #[tokio::test]
@@ -297,6 +335,8 @@ async fn stop_active_turn_not_stopped_still_releases_and_merges_release_error() 
     let started = Arc::new(Notify::new());
     let mut plan = SessionPlan::from_turns(vec![TurnStep {
         hang_until_cancel: true,
+        ignore_rpc_cancel: false,
+        emit_cancelled_end_on_rpc_cancel: false,
         on_stream_start: Some(Arc::clone(&started)),
         action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
     }]);
@@ -347,4 +387,33 @@ async fn send_turn_error_kills_and_releases_session_before_returning() {
     );
     assert_eq!(runtime.counters.kills.load(Ordering::SeqCst), 1);
     assert_eq!(runtime.counters.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn cancel_escalates_after_grace_when_turn_ignores_rpc_cancel() {
+    let task = simple_task(&["a.txt"], "test -f a.txt");
+    let started = Arc::new(Notify::new());
+    let mut plan = SessionPlan::from_turns(vec![TurnStep {
+        hang_until_cancel: true,
+        ignore_rpc_cancel: true,
+        emit_cancelled_end_on_rpc_cancel: true,
+        on_stream_start: Some(Arc::clone(&started)),
+        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+    }]);
+    plan.ignore_interrupt = true;
+    let runtime = ScriptedRuntime::new(vec![plan]);
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        started.notified().await;
+        cancel_trigger.cancel();
+    });
+    let (report, _) = drive_task(&task, &*runtime, ScopeExpansionMode::Deny, false, &cancel).await;
+
+    assert!(matches!(report.outcome, TaskOutcome::Interrupted));
+    let order = runtime.counters.call_order.lock().unwrap().clone();
+    assert_eq!(
+        order,
+        vec!["turn_cancel", "interrupt", "allow_exit", "kill", "release",]
+    );
 }

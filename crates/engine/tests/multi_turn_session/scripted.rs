@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +33,8 @@ pub(super) type TurnFuture = Pin<Box<dyn Future<Output = Vec<AgentEvent>> + Send
 
 pub(super) struct TurnStep {
     pub(super) hang_until_cancel: bool,
+    pub(super) ignore_rpc_cancel: bool,
+    pub(super) emit_cancelled_end_on_rpc_cancel: bool,
     pub(super) on_stream_start: Option<Arc<Notify>>,
     pub(super) action: Box<dyn FnOnce(SessionOpenRequest, TurnRequest) -> TurnFuture + Send>,
 }
@@ -43,6 +45,8 @@ impl TurnStep {
     ) -> Self {
         Self {
             hang_until_cancel: false,
+            ignore_rpc_cancel: false,
+            emit_cancelled_end_on_rpc_cancel: false,
             on_stream_start: None,
             action: Box::new(f),
         }
@@ -232,7 +236,10 @@ impl AgentSession for ScriptedSession {
             turn_req: Some(turn),
             action: Some(step.action),
             hang_until_cancel: step.hang_until_cancel,
+            ignore_rpc_cancel: step.ignore_rpc_cancel,
+            emit_cancelled_end_on_rpc_cancel: step.emit_cancelled_end_on_rpc_cancel,
             on_stream_start: step.on_stream_start,
+            rpc_cancelled: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
             kill_notify: Arc::clone(&self.kill_notify),
             counters: Arc::clone(&self.counters),
@@ -241,6 +248,7 @@ impl AgentSession for ScriptedSession {
 
     async fn interrupt(&mut self) -> Result<()> {
         self.counters.interrupts.fetch_add(1, Ordering::SeqCst);
+        self.counters.call_order.lock().unwrap().push("interrupt");
         if !self.plan.ignore_interrupt {
             self.interrupt_notify.notify_waiters();
         }
@@ -249,6 +257,7 @@ impl AgentSession for ScriptedSession {
 
     async fn allow_exit(&mut self, _grace: Duration) {
         self.counters.allow_exits.fetch_add(1, Ordering::SeqCst);
+        self.counters.call_order.lock().unwrap().push("allow_exit");
     }
 
     async fn kill(&mut self) -> Result<()> {
@@ -291,7 +300,10 @@ struct ScriptedTurn {
     turn_req: Option<TurnRequest>,
     action: Option<Box<dyn FnOnce(SessionOpenRequest, TurnRequest) -> TurnFuture + Send>>,
     hang_until_cancel: bool,
+    ignore_rpc_cancel: bool,
+    emit_cancelled_end_on_rpc_cancel: bool,
     on_stream_start: Option<Arc<Notify>>,
+    rpc_cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     kill_notify: Arc<Notify>,
     counters: Arc<ScriptedCounters>,
@@ -300,6 +312,29 @@ struct ScriptedTurn {
 #[async_trait]
 impl Turn for ScriptedTurn {
     fn events(&mut self) -> BoxStream<'_, AgentEvent> {
+        if self.emit_cancelled_end_on_rpc_cancel && self.action.is_none() {
+            let counters = Arc::clone(&self.counters);
+            let rpc_cancelled = Arc::clone(&self.rpc_cancelled);
+            let cancel_notify = Arc::clone(&self.cancel_notify);
+            let ignore_rpc_cancel = self.ignore_rpc_cancel;
+            return Box::pin(stream::once(async move {
+                if ignore_rpc_cancel {
+                    futures::future::pending::<()>().await;
+                } else {
+                    if !rpc_cancelled.load(Ordering::SeqCst) {
+                        cancel_notify.notified().await;
+                    }
+                    // Yield once to simulate an async RPC cancel acknowledgement from the child.
+                    tokio::task::yield_now().await;
+                    counters.call_order.lock().unwrap().push("turn_drained");
+                }
+                yunta_core::port::AgentEvent::Completed {
+                    result: yunta_core::port::AgentOutcome {
+                        summary: "cancelled".to_string(),
+                    },
+                }
+            }));
+        }
         let emit_open = self.emit_open;
         self.emit_open = false;
         let session_id = self.session_id.clone();
@@ -343,6 +378,8 @@ impl Turn for ScriptedTurn {
 
     async fn cancel(&mut self) -> Result<()> {
         self.counters.turn_cancels.fetch_add(1, Ordering::SeqCst);
+        self.counters.call_order.lock().unwrap().push("turn_cancel");
+        self.rpc_cancelled.store(true, Ordering::SeqCst);
         self.cancel_notify.notify_waiters();
         Ok(())
     }

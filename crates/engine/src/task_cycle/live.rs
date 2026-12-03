@@ -3,12 +3,13 @@
 //! `Away::reconnect` with `resume_session` fallback, and cleanly closes the
 //! session when done.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{FailureCause, RefusalCause, ServiceUnreachablePayload};
 use yunta_core::port::{
-    AgentSession, Budget, ProviderRuntime, SessionOpenRequest, Turn, TurnRequest,
+    AgentEvent, AgentSession, Budget, ProviderRuntime, SessionOpenRequest, Turn, TurnRequest,
 };
 use yunta_core::{AdapterError, Capability, SessionId};
 
@@ -18,6 +19,10 @@ use super::dispatch::{
 use super::session::{end_running, open_live_session, SessionObserver, INTERRUPT_GRACE_PERIOD};
 use super::stream::{read_turn_stream, Terms, Totals};
 use super::DispatchOutcome;
+
+/// Grace window after an RPC `turn.cancel()` for the turn stream to finish
+/// cleanly before dropping the turn and escalating to `SIGINT` and `kill`.
+const CANCEL_TURN_GRACE_PERIOD: Duration = Duration::from_millis(500);
 
 /// Outcome of driving one turn (including any `Away::reconnect` recovery).
 pub(crate) struct TurnRun {
@@ -165,10 +170,19 @@ impl<'a> LiveSession<'a> {
         cancelled: bool,
         terminal: Option<DispatchOutcome>,
     ) -> Result<TurnStep, DispatchError> {
-        match tokio::time::timeout(INTERRUPT_GRACE_PERIOD, turn.cancel()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%error, "turn.cancel failed during shutdown"),
-            Err(_) => tracing::warn!("turn.cancel timed out before interrupt fallback"),
+        let cancel_ok = match tokio::time::timeout(INTERRUPT_GRACE_PERIOD, turn.cancel()).await {
+            Ok(Ok(())) => true,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "turn.cancel failed during shutdown");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("turn.cancel timed out before interrupt fallback");
+                false
+            }
+        };
+        if cancel_ok {
+            drain_turn_after_cancel(&mut *turn).await;
         }
         drop(turn);
         if let Err(source) = end_running(&mut *self.session).await {
@@ -359,6 +373,25 @@ impl TurnRun {
 enum OpenTurn {
     Turn(Box<dyn Turn>),
     Resumed,
+}
+
+async fn drain_turn_after_cancel(turn: &mut dyn Turn) {
+    let mut stream = turn.events();
+    if tokio::time::timeout(CANCEL_TURN_GRACE_PERIOD, async {
+        while let Some(event) = stream.next().await {
+            if matches!(
+                event,
+                AgentEvent::Completed { .. } | AgentEvent::Failed { .. }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .is_err()
+    {
+        tracing::debug!("turn stream did not close within cancel grace before interrupt fallback");
+    }
 }
 
 enum TurnStep {

@@ -1623,3 +1623,37 @@ sessions:
         read.confinement.roots
     );
 }
+
+#[tokio::test]
+async fn a_prompt_node_whose_session_fails_to_dispatch_records_node_failed_and_pauses() {
+    let bench = Bench::new();
+    let RunReport { terminal, state } = bench
+        .try_run(
+            SESSION_EVENTS_WORKFLOW,
+            "dialect: claude-code\nsessions: []\n",
+        )
+        .await
+        .expect("dispatch failure must record node_failed and pause instead of aborting the run");
+
+    assert!(
+        matches!(
+            terminal,
+            RunTerminal::Paused {
+                reason: yunta_core::events::PauseReason::NodeFailed { .. }
+            }
+        ),
+        "expected pause on NodeFailed, got {terminal:?}"
+    );
+    let work: yunta_core::NodeId = "work".parse().unwrap();
+    assert!(
+        matches!(
+            state.nodes.state(&work),
+            Some(NodeState::Failed {
+                failure: Failure::SessionRefused { .. },
+                ..
+            })
+        ),
+        "expected node `work` failed with SessionRefused, got {:?}",
+        state.nodes.state(&work)
+    );
+}
