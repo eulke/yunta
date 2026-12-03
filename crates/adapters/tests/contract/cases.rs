@@ -4,15 +4,12 @@
 //! process cases need a live CLI process, so only the real subjects expand them.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
-use futures::StreamExt;
 use yunta_core::agent::AgentDefinition;
 use yunta_core::events::{FailureCause, RefusalCause};
 use yunta_core::fence::Coverage;
 use yunta_core::port::PermissionProfile::{Edit, Full, ReadOnly};
-use yunta_core::port::{AgentEvent, ProbeReport};
-use yunta_core::port::{RunToolsEndpoint, SessionRequest};
+use yunta_core::port::{AgentEvent, ProbeReport, SessionOpenRequest};
 use yunta_core::process::SearchPath;
 use yunta_core::rail::RailEvent;
 use yunta_core::{
@@ -20,26 +17,23 @@ use yunta_core::{
     FenceLevel,
 };
 use yunta_core::{ModelName, RunTool};
-use yunta_testkit_core::adapter::{confine, request};
+use yunta_testkit_core::adapter::{confine, drain_turn, request, turn_request};
 
-use super::subject::{Outcome, Played, Script, Step, Subject, STOP_TURN};
+use super::subject::{Outcome, Played, Script, Step, Subject};
 
 /// The timeout, in seconds, every hook the adapters install carries. The
 /// adapters' own constant is crate-private, so the contract repeats it here.
 const HOOK_TIMEOUT_SECS: u64 = 10;
 
-/// A budget timeout no CLI picks by default, so the stop hook must carry it.
-const BUDGET_SECS: u64 = 1500;
-
 /// A fresh worktree and the baseline request a case changes one field of.
-pub(super) fn fresh() -> (tempfile::TempDir, SessionRequest) {
+pub(super) fn fresh() -> (tempfile::TempDir, SessionOpenRequest) {
     let dir = tempfile::tempdir().unwrap();
     let req = request(dir.path().to_path_buf());
     (dir, req)
 }
 
 /// A script of `steps` that ends with `outcome`.
-fn script(steps: Vec<Step>, outcome: Outcome) -> Script {
+pub(super) fn script(steps: Vec<Step>, outcome: Outcome) -> Script {
     Script {
         model: None,
         steps,
@@ -56,7 +50,7 @@ pub(super) fn completed(steps: Vec<Step>) -> Script {
 async fn run(
     subject: &dyn Subject,
     steps: Vec<Step>,
-    edit: impl FnOnce(&mut SessionRequest),
+    edit: impl FnOnce(&mut SessionOpenRequest),
 ) -> Played {
     let (dir, mut req) = fresh();
     edit(&mut req);
@@ -194,7 +188,11 @@ pub async fn a_launch_without_a_hook_opens_nothing_and_stages_nothing(subject: &
         }
         let adapter = subject.adapter(AdapterSettings::default());
         assert!(adapter.staged_paths(&req).is_empty(), "{unset}");
-        let refused = adapter.spawn(req).await.err().expect("a session opened");
+        let refused = adapter
+            .open_session(req)
+            .await
+            .err()
+            .expect("a session opened");
         let text = yunta_core::describe(&refused);
         let unbuildable = matches!(refused, AdapterError::FenceUnbuildable { .. });
         assert!(unbuildable, "{unset}: {text}");
@@ -204,23 +202,13 @@ pub async fn a_launch_without_a_hook_opens_nothing_and_stages_nothing(subject: &
     }
 }
 
-/// A launch installs its write and stop hooks, and the after-write hook when formats are on.
+/// A launch installs only its pre-write hook.
 pub async fn launch_installs_the_hooks_it_needs(subject: &dyn Subject) {
-    for formats in [false, true] {
-        let (dir, mut req) = fresh();
-        req.formats = formats;
-        req.budget.timeout = Some(Duration::from_secs(BUDGET_SECS));
-        let stop = RunToolsEndpoint::call_timeout(&req.budget).as_secs();
-        let write = (RailEvent::BeforeWrite, HOOK_TIMEOUT_SECS);
-        let mut expected = vec![write, (RailEvent::BeforeStop, stop)];
-        if formats {
-            expected.push((RailEvent::AfterWrite, HOOK_TIMEOUT_SECS));
-        }
-        let played = subject.play(dir.path(), req, &completed(Vec::new())).await;
-        let hooks = subject.read_back(&played).hooks;
-        let same = hooks.len() == expected.len() && expected.iter().all(|h| hooks.contains(h));
-        assert!(same, "expected {expected:?}, got {hooks:?}");
-    }
+    let (dir, req) = fresh();
+    let expected = [(RailEvent::BeforeWrite, HOOK_TIMEOUT_SECS)];
+    let played = subject.play(dir.path(), req, &completed(Vec::new())).await;
+    let hooks = subject.read_back(&played).hooks;
+    assert_eq!(hooks, expected, "expected {expected:?}, got {hooks:?}");
 }
 
 /// A usage the CLI reports is counted once, and a count it leaves out stays absent.
@@ -275,10 +263,14 @@ pub async fn skills_are_staged_and_taken_back(subject: &dyn Subject) {
     assert_eq!(staged.len(), 1, "{staged:?}");
     let link = dir.path().join(&staged[0]);
     let top = dir.path().join(staged[0].components().next().unwrap());
-    let mut session = adapter.spawn(req).await.unwrap();
+    let mut session = adapter.open_session(req).await.unwrap();
     let target = tokio::fs::read_link(&link).await.unwrap();
     assert_eq!(target, skill, "linked while the session lives");
-    session.events().count().await;
+    let turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let _ = drain_turn(turn).await;
     session.release().await.unwrap();
     let gone = tokio::fs::symlink_metadata(&link).await.is_err() && !top.exists();
     assert!(gone, "the mount outlived its session");
@@ -392,7 +384,7 @@ pub async fn a_session_never_opens_under_unreadable_settings(subject: &dyn Subje
         adapter_settings: Some(raw),
         ..Default::default()
     };
-    let Err(error) = subject.adapter(settings).spawn(req).await else {
+    let Err(error) = subject.adapter(settings).open_session(req).await else {
         panic!("a session opened under unreadable settings");
     };
     let text = yunta_core::describe(&error);
@@ -417,28 +409,6 @@ pub async fn an_unknown_adapter_setting_is_reported_by_probe(subject: &dyn Subje
     let words = ["sandbx", "adapter_settings", "sandbox"];
     let named = words.iter().all(|word| text.contains(*word));
     assert!(named, "{text}");
-}
-
-/// Two refused stops in a row, over two states of the work, keep the session going to its end.
-pub async fn two_refused_stops_in_a_row_keep_the_session_alive(subject: &dyn Subject) {
-    let reasons = ["the unit tests are red", "the linter reports a warning"];
-    let steps = reasons.map(|reason| Step::StopRefused {
-        reason: reason.into(),
-    });
-    let played = run(subject, steps.into(), |_| {}).await;
-    let turns: Vec<&str> = played
-        .events
-        .iter()
-        .filter_map(|event| match event {
-            AgentEvent::Note { text } => text.strip_prefix(STOP_TURN),
-            _ => None,
-        })
-        .collect();
-    let ended = matches!(played.events.last(), Some(AgentEvent::Completed { .. }));
-    let kept = turns == reasons && ended;
-    let adapter = subject.adapter(AdapterSettings::default());
-    let declared = adapter.capabilities().stop_refusals;
-    assert_eq!(declared, kept, "{}: {:?}", subject.name(), played.events);
 }
 
 /// The probe reports the version the subject's CLI prints, and the CLI is healthy.
@@ -487,10 +457,15 @@ pub async fn a_tool_use_never_persists_the_command_it_ran(subject: &dyn Subject)
 
 /// The prompt reaches the CLI off its argument list, so no argument carries any of it.
 pub async fn the_prompt_never_reaches_argv(subject: &dyn Subject) {
-    let played = run(subject, Vec::new(), |req| {
-        req.prompt = "the whole brief, with a --flag-looking line".to_string();
-    })
-    .await;
+    let (dir, req) = fresh();
+    let played = subject
+        .play_with_prompt(
+            dir.path(),
+            req,
+            "the whole brief, with a --flag-looking line",
+            &completed(Vec::new()),
+        )
+        .await;
     let argv = &played.argv;
     let carried = argv.iter().any(|arg| arg.contains("the whole brief"));
     assert!(!carried, "{argv:?}");

@@ -329,7 +329,7 @@ async fn asked_at_a_terminal_and_two_decisions() -> field::FieldScreen {
     let cut = Cut::of(&[
         Shown::at(Built::AskedElsewhere, 6).asking("ship"),
         Shown::at(Built::Blocked, 6),
-        Shown::at(Built::Designed, 263),
+        Shown::at(Built::Designed, 249),
     ])
     .await;
     field::over(cut).await

@@ -120,7 +120,7 @@ pub enum DispatchOutcome {
     /// The engine cut the session via `interrupt` → `kill`:
     /// the token count from `Usage` events or the timeout
     /// demanded it, independent of whether the adapter itself honored
-    /// `SessionRequest.budget`. `cause` is the budget the session ran past.
+    /// the turn's budget. `cause` is the budget the session ran past.
     BudgetExceeded {
         cause: Failure,
     },

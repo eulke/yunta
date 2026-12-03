@@ -33,6 +33,9 @@ pub enum FixtureError {
     /// report what its CLI never says.
     #[error("the outcome names a limit's reset, which this CLI never prints")]
     UnprintedReset,
+    /// A session's `turns` or top-level outcome shape is invalid.
+    #[error("{0}")]
+    Turns(String),
     /// The claims file a mock keeps for its run is not one this fixture can
     /// continue: it cannot be read, it is not a ledger, or it claims a script
     /// the fixture does not hold.

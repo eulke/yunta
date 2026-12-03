@@ -270,13 +270,12 @@ async fn a_correction_resumes_the_planner_with_the_persons_words() {
     let opened = opened(&bench);
     assert_eq!(opened.len(), 2, "{opened:?}");
     assert_eq!(opened[1].continues.as_ref(), Some(&opened[0].session_id));
-    let resumed = bench.mock().requests_seen()[1].clone();
+    let resumed = bench.mock().prompts_seen()[1].clone();
     assert!(
-        resumed.prompt.contains(SAID)
-            && resumed.prompt.contains("approve-plan")
-            && !resumed.prompt.contains("Hand over the tasks document."),
-        "the session is told the review, not the brief again: {}",
-        resumed.prompt
+        resumed.contains(SAID)
+            && resumed.contains("approve-plan")
+            && !resumed.contains("Hand over the tasks document."),
+        "the session is told the review, not the brief again: {resumed}"
     );
     let rerouted = bench.events().iter().any(|event| {
         matches!(
@@ -309,13 +308,12 @@ async fn without_a_resumable_session_a_fresh_planner_reads_the_review_and_its_pl
     assert_eq!(terminal, RunTerminal::Finished);
     let opened = opened(&bench);
     assert_eq!(opened[1].continues, None);
-    let fresh = bench.mock().requests_seen()[1].clone();
+    let fresh = bench.mock().prompts_seen()[1].clone();
     assert!(
-        fresh.prompt.contains("Hand over the tasks document.")
-            && fresh.prompt.contains(SAID)
-            && fresh.prompt.contains("artifacts/plan/tasks.yaml"),
-        "a fresh session gets the brief, the review and where its plan is: {}",
-        fresh.prompt
+        fresh.contains("Hand over the tasks document.")
+            && fresh.contains(SAID)
+            && fresh.contains("artifacts/plan/tasks.yaml"),
+        "a fresh session gets the brief, the review and where its plan is: {fresh}"
     );
     let degraded = bench.events().iter().any(|event| {
         matches!(

@@ -4,12 +4,7 @@
 //! the call as JSON on stdin, the patch in `tool_input.command`. One patch
 //! can add, change, delete and move several files, so every path it names
 //! is asked about at once. Exit 2 with the reason on stderr refuses the
-//! patch, and the model reads the reason; exit 0 lets it through. A
-//! `PostToolUse` hook after the same patch hands the model
-//! `additionalContext` when the engine has something to say about what it
-//! wrote. Its
-//! `Stop` hook runs when the session would end its turn, and
-//! `{"decision":"block"}` with a reason on stdout keeps it working.
+//! patch, and the model reads the reason; exit 0 lets it through.
 //!
 //! The hook reaches the CLI as a `-c` override, and Codex runs a hook from
 //! an override only once it is trusted. The trust is the hook's own hash,
@@ -22,8 +17,8 @@ use std::path::PathBuf;
 use serde_json::Value;
 use toml::{Table, Value as Toml};
 use yunta_core::port::{CodecError, HookReply, RailCodec};
-use yunta_core::rail::answer::{FormatAnswer, StopAnswer, WriteAnswer};
-use yunta_core::rail::window::{hook_seconds, write_hook_cli_seconds};
+use yunta_core::rail::answer::WriteAnswer;
+use yunta_core::rail::window::write_hook_cli_seconds;
 use yunta_core::rail::{RailAct, RailCall, RailCommand, RailEvent};
 use yunta_core::{ModelName, SessionId};
 
@@ -54,8 +49,7 @@ impl RailCodec for CodexRailCodec {
             .and_then(Value::as_str)
             .and_then(|model| model.parse::<ModelName>().ok());
         let act = match event {
-            RailEvent::BeforeStop => RailAct::BeforeStop,
-            RailEvent::BeforeWrite | RailEvent::AfterWrite => {
+            RailEvent::BeforeWrite => {
                 let patch = call
                     .get("tool_input")
                     .and_then(|input| input.get("command"))
@@ -65,10 +59,7 @@ impl RailCodec for CodexRailCodec {
                 if paths.is_empty() {
                     return Err(CodecError::MissingField("a file the patch names"));
                 }
-                match event {
-                    RailEvent::AfterWrite => RailAct::AfterWrite { paths },
-                    _ => RailAct::BeforeWrite { paths },
-                }
+                RailAct::BeforeWrite { paths }
             }
         };
         Ok(RailCall {
@@ -80,14 +71,6 @@ impl RailCodec for CodexRailCodec {
 
     fn before_write(&self, answer: &WriteAnswer) -> HookReply {
         crate::session::before_write_reply(answer)
-    }
-
-    fn after_write(&self, answer: &FormatAnswer) -> HookReply {
-        crate::session::after_write_reply(answer)
-    }
-
-    fn before_stop(&self, answer: &StopAnswer) -> HookReply {
-        crate::session::before_stop_reply(answer)
     }
 }
 
@@ -124,18 +107,11 @@ struct Hook {
     timeout: u64,
 }
 
-/// The `-c` overrides that install the hooks and trust them. The stop
-/// hook waits for the engine as long as `judging` allows: judging the
-/// work runs its checks. The hook after a patch is installed only when the
-/// engine `formats` what it wrote.
-pub(super) fn hook_overrides(
-    command: &RailCommand,
-    judging: std::time::Duration,
-    formats: bool,
-) -> Vec<String> {
+/// The `-c` overrides that install the write hook and trust it.
+pub(super) fn hook_overrides(command: &RailCommand) -> Vec<String> {
     let mut trust = Table::new();
     let mut overrides = Vec::new();
-    for hook in installed(judging, formats) {
+    for hook in installed() {
         let argv = command
             .argv(&super::ID, hook.rail)
             .iter()
@@ -162,34 +138,15 @@ pub(super) fn hook_overrides(
         .collect()
 }
 
-/// The hooks a session gets: before a patch and before a stop always,
-/// after a patch when the engine formats what it wrote.
-fn installed(judging: std::time::Duration, formats: bool) -> Vec<Hook> {
-    let patching = |event, key, rail| Hook {
-        event,
-        key,
+/// The hook a session gets: before each patch.
+fn installed() -> Vec<Hook> {
+    vec![Hook {
+        event: "PreToolUse",
+        key: "pre_tool_use",
         matcher: Some(WRITING_TOOL),
-        rail,
+        rail: RailEvent::BeforeWrite,
         timeout: u64::from(write_hook_cli_seconds()),
-    };
-    let mut hooks = vec![
-        patching("PreToolUse", "pre_tool_use", RailEvent::BeforeWrite),
-        Hook {
-            event: "Stop",
-            key: "stop",
-            matcher: None,
-            rail: RailEvent::BeforeStop,
-            timeout: hook_seconds(judging),
-        },
-    ];
-    if formats {
-        hooks.push(patching(
-            "PostToolUse",
-            "post_tool_use",
-            RailEvent::AfterWrite,
-        ));
-    }
-    hooks
+    }]
 }
 
 /// `hook`'s one group as the CLI's config reads it: its matcher, and its
@@ -338,13 +295,8 @@ mod tests {
     }
 
     #[test]
-    fn the_overrides_read_back_as_the_hooks_and_their_trust() {
-        let judging = std::time::Duration::from_secs(900);
-        let args = hook_overrides(
-            &RailCommand::new(PathBuf::from("/bin/yunta")),
-            judging,
-            false,
-        );
+    fn the_overrides_read_back_as_the_write_hook_and_its_trust() {
+        let args = hook_overrides(&RailCommand::new(PathBuf::from("/bin/yunta")));
         let assignments: Vec<&String> = args.iter().skip(1).step_by(2).collect();
         let hooks: toml::Table = toml::from_str(assignments[0]).unwrap();
         let group = &hooks["hooks"]["PreToolUse"][0];
@@ -353,68 +305,17 @@ mod tests {
             group["hooks"][0]["command"].as_str(),
             Some("/bin/yunta rail codex before-write")
         );
-        let stops: toml::Table = toml::from_str(assignments[1]).unwrap();
-        let group = &stops["hooks"]["Stop"][0];
-        assert!(group.get("matcher").is_none());
-        assert_eq!(
-            group["hooks"][0]["command"].as_str(),
-            Some("/bin/yunta rail codex before-stop")
-        );
-        assert_eq!(group["hooks"][0]["timeout"].as_integer(), Some(900));
-        let state: toml::Table = toml::from_str(assignments[2]).unwrap();
+        assert!(assignments
+            .iter()
+            .all(|arg| !arg.contains("Stop") && !arg.contains("PostToolUse")));
+        let state: toml::Table = toml::from_str(assignments[1]).unwrap();
         let trusted = |key: &str| {
             state["hooks"]["state"][format!("/<session-flags>/config.toml:{key}:0:0").as_str()]
                 ["trusted_hash"]
                 .as_str()
                 .map(str::to_string)
         };
-        assert_eq!(
-            trusted("stop"),
-            Some(trusted_hash(
-                "stop",
-                None,
-                "/bin/yunta rail codex before-stop",
-                900
-            ))
-        );
         assert!(trusted("pre_tool_use").is_some_and(|hash| hash.starts_with("sha256:")));
-    }
-
-    #[test]
-    fn the_hook_after_a_patch_is_installed_and_trusted_only_when_the_engine_formats() {
-        let command = RailCommand::new(PathBuf::from("/bin/yunta"));
-        let judging = std::time::Duration::from_secs(60);
-        let formatting = hook_overrides(&command, judging, true);
-        let quiet = hook_overrides(&command, judging, false);
-        assert!(!quiet
-            .iter()
-            .any(|arg| arg.starts_with("hooks.PostToolUse=")));
-        let after = formatting
-            .iter()
-            .find(|arg| arg.starts_with("hooks.PostToolUse="))
-            .expect("the hook after a patch is installed");
-        let after: toml::Table = toml::from_str(after).unwrap();
-        let group = &after["hooks"]["PostToolUse"][0];
-        assert_eq!(group["matcher"].as_str(), Some("apply_patch"));
-        assert_eq!(
-            group["hooks"][0]["command"].as_str(),
-            Some("/bin/yunta rail codex after-write")
-        );
-        let state = formatting
-            .iter()
-            .find(|arg| arg.starts_with("hooks.state="))
-            .unwrap();
-        assert!(state.contains("/<session-flags>/config.toml:post_tool_use:0:0"));
-    }
-
-    #[test]
-    fn a_refused_stop_keeps_the_session_working_with_the_reason() {
-        let reply = CodexRailCodec.before_stop(&StopAnswer::Refuse {
-            reason: "a criterion is red".to_string(),
-        });
-        let said: Value = serde_json::from_slice(&reply.stdout).unwrap();
-        assert_eq!((reply.exit, said["decision"].as_str()), (0, Some("block")));
-        assert_eq!(said["reason"], "a criterion is red");
     }
 
     #[test]

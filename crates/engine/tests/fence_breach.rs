@@ -32,9 +32,12 @@ nodes:
     // which this CLI lets through.
     let fixture = r#"
 dialect: claude-code
-effects:
-  - { path: b.txt, content: "outside the scope\n" }
-outcome: { type: completed, summary: "done" }
+sessions:
+  - turns:
+      - effects:
+          - { path: b.txt, content: "outside the scope\n" }
+        outcome: { type: completed, summary: "done" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#;
     let RunReport { terminal, .. } = bench.run(workflow, fixture).await;
     assert!(
@@ -82,9 +85,12 @@ nodes:
     // which this CLI lets through.
     let fixture = r#"
 dialect: claude-code
-effects:
-  - { path: b.txt, content: "outside the scope\n" }
-outcome: { type: completed, summary: "done" }
+sessions:
+  - turns:
+      - effects:
+          - { path: b.txt, content: "outside the scope\n" }
+        outcome: { type: completed, summary: "done" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#;
     let RunReport { terminal, .. } = bench.run(workflow, fixture).await;
     assert!(
@@ -120,9 +126,12 @@ nodes:
 "#;
     let fixture = r#"
 dialect: claude-code
-effects:
-  - { path: b.txt, content: "outside the scope\n" }
-outcome: { type: completed, summary: "done" }
+sessions:
+  - turns:
+      - effects:
+          - { path: b.txt, content: "outside the scope\n" }
+        outcome: { type: completed, summary: "done" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#;
     let RunReport { terminal, .. } = bench.run(workflow, fixture).await;
     assert!(

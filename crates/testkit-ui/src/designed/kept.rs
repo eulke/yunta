@@ -19,7 +19,7 @@
 //!   while it moves (the lint and the suite a node runs) carry their time as
 //!   their node's span; no command whose `duration_ms` the log holds is held
 //!   while the clock moves, so each reads `0`, the time the clock moved under
-//!   it. Every rail call a session made falls in the histogram's first bucket.
+//!   it.
 
 use std::path::{Path, PathBuf};
 
@@ -147,12 +147,11 @@ fn places(place: &Path) -> Vec<String> {
 /// One event of the log, what the machine's own clock timed in it read as the
 /// run's clock read it. An event that holds no such time is kept as written.
 fn unclocked(line: &str) -> String {
-    let rail = line.contains("\"kind\":\"rail_summary\"");
-    if !rail && !line.contains("\"duration_ms\":") {
+    if !line.contains("\"duration_ms\":") {
         return line.to_string();
     }
     let mut event: Value = serde_json::from_str(line).expect("an event of the log");
-    untimed(&mut event, rail);
+    untimed(&mut event);
     serde_json::to_string(&event).expect("an event, written again")
 }
 
@@ -181,27 +180,19 @@ fn roomed(value: &mut Value) {
     }
 }
 
-/// `value` with every `duration_ms` at zero and, in a rail's summary, every
-/// histogram's calls in its first bucket.
-fn untimed(value: &mut Value, rail: bool) {
+/// `value` with every `duration_ms` at zero.
+fn untimed(value: &mut Value) {
     match value {
         Value::Object(fields) => {
-            if rail {
-                if let (Some(count), Some(buckets)) =
-                    (fields.get("count").cloned(), fields.get_mut("buckets"))
-                {
-                    *buckets = serde_json::json!({ "0": count });
-                }
-            }
             for (key, field) in fields.iter_mut() {
                 if key == "duration_ms" && field.is_number() {
                     *field = Value::from(0);
-                } else if key != "buckets" {
-                    untimed(field, rail);
+                } else {
+                    untimed(field);
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(|item| untimed(item, rail)),
+        Value::Array(items) => items.iter_mut().for_each(untimed),
         _ => {}
     }
 }

@@ -10,10 +10,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use yunta_core::fence::REFUSAL_MARKER;
-use yunta_core::rail::answer::{FormatAnswer, FormatNote, StopAnswer, WriteAnswer, WriteRefusal};
+use yunta_core::rail::answer::{WriteAnswer, WriteRefusal};
 use yunta_core::rail::window::{AskBudget, Wait};
 use yunta_core::rail::{RailAct, RailCall, RailEndpoint, TOKEN_VAR, URL_VAR};
-use yunta_core::{CommandName, Secret};
+use yunta_core::Secret;
 use yunta_testkit::after;
 
 const TOKEN: &str = "the-session-token";
@@ -82,9 +82,7 @@ fn request(stream: &std::net::TcpStream) -> (String, bool, Option<RailCall>) {
 }
 
 /// The engine's rule at each moment: a write under `src/` goes on and any
-/// other is refused; a write that landed is told what its formatter
-/// changed; a stop is sent back to its work. Each answer is serialized the
-/// way the engine sends it.
+/// other is refused. Each answer is serialized the way the engine sends it.
 fn answer(call: Option<RailCall>) -> serde_json::Value {
     let value = match call.map(|call| call.act) {
         Some(RailAct::BeforeWrite { paths })
@@ -95,15 +93,6 @@ fn answer(call: Option<RailCall>) -> serde_json::Value {
         {
             serde_json::to_value(WriteAnswer::Proceed)
         }
-        Some(RailAct::AfterWrite { paths }) => serde_json::to_value(FormatAnswer::Tell {
-            notes: vec![FormatNote::Changed {
-                run: CommandName::from_static("rustfmt"),
-                paths,
-            }],
-        }),
-        Some(RailAct::BeforeStop) => serde_json::to_value(StopAnswer::Refuse {
-            reason: "the work is not finished, so the session goes on.".to_string(),
-        }),
         _ => serde_json::to_value(WriteAnswer::Refuse {
             reason: WriteRefusal::try_from(format!(
                 "{REFUSAL_MARKER}docs/readme.md is outside this session's scope."
@@ -286,72 +275,6 @@ fn a_codex_patch_with_one_path_outside_is_refused_whole() {
             paths: vec!["src/a.rs".into(), "docs/readme.md".into()]
         }
     );
-}
-
-/// A stop the engine sends back keeps the session working: both CLIs read
-/// the decision on stdout, with the engine's reason for the model.
-#[test]
-fn a_refused_stop_is_a_block_decision_on_stdout_for_every_adapter() {
-    for adapter in ["claude-code", "codex"] {
-        let (url, heard) = engine();
-        let stop = r#"{"session_id":"s-1","hook_event_name":"Stop","stop_hook_active":false}"#;
-
-        let out = hook_at(adapter, "before-stop", Some((&url, TOKEN)), stop);
-
-        assert_eq!(out.status.code(), Some(0), "{adapter}");
-        let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(said["decision"], "block", "{adapter}");
-        assert!(said["reason"]
-            .as_str()
-            .is_some_and(|reason| !reason.is_empty()));
-        let (path, call) = heard.recv().expect("the engine was asked");
-        assert_eq!(path, "/rail/before-stop");
-        assert_eq!(call.map(|call| call.act), Some(RailAct::BeforeStop));
-    }
-}
-
-/// A stop hook that cannot ask lets the session stop: the attempt's close
-/// still judges the work.
-#[test]
-fn a_stop_hook_that_cannot_ask_lets_the_session_stop() {
-    let stop = r#"{"session_id":"s-1","hook_event_name":"Stop"}"#;
-    let out = hook_at("codex", "before-stop", None, stop);
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty());
-}
-
-/// What the engine says after a write reaches the model as context, on
-/// both CLIs; a hook after a write that cannot ask says nothing.
-#[test]
-fn what_the_engine_says_after_a_write_is_context_for_every_adapter() {
-    for (adapter, call) in [
-        ("claude-code", writing("/work/task-1/docs/readme.md")),
-        (
-            "codex",
-            serde_json::json!({
-                "session_id": "s-1",
-                "tool_name": "apply_patch",
-                "tool_input": { "command": "*** Begin Patch\n*** Add File: docs/readme.md\n+a\n*** End Patch" },
-            })
-            .to_string(),
-        ),
-    ] {
-        let (url, heard) = engine();
-
-        let out = hook_at(adapter, "after-write", Some((&url, TOKEN)), &call);
-
-        assert_eq!(out.status.code(), Some(0), "{adapter}");
-        let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(said["hookSpecificOutput"]["hookEventName"], "PostToolUse");
-        assert!(said["hookSpecificOutput"]["additionalContext"]
-            .as_str()
-            .is_some_and(|context| !context.is_empty()));
-        let (path, _) = heard.recv().expect("the engine was asked");
-        assert_eq!(path, "/rail/after-write");
-    }
-    let out = hook_at("claude-code", "after-write", None, &writing("a.rs"));
-    assert_eq!(out.status.code(), Some(0));
-    assert!(out.stdout.is_empty());
 }
 
 /// The window is one total, not one per read: a server that keeps the

@@ -110,7 +110,6 @@ fn every_stretch_of_a_run_is_the_time_of_one_thing() {
             checks: Duration::from_secs(100),
             decided_checks: Duration::from_secs(80),
             working: Duration::from_secs(30),
-            rails: Duration::ZERO,
             people: Duration::from_secs(90 + 300),
             offline: Duration::ZERO,
             parked: Duration::from_secs(1000),
@@ -340,7 +339,7 @@ fn an_attempt_still_open_at_a_broken_log_stops_at_its_last_event() {
     let events = log(&[
         (0, None, CREATED),
         (0, Some("a"), STARTED),
-        (45, Some("a"), FORMATTED),
+        (45, Some("a"), SESSION_NOTE),
         // Node b never started, so its finish is refused and the log breaks.
         (60, Some("b"), FINISHED),
     ]);
@@ -361,7 +360,7 @@ fn an_attempt_still_open_at_a_finished_run_stops_at_its_close() {
     let events = log(&[
         (0, None, CREATED),
         (0, Some("a"), STARTED),
-        (45, Some("a"), FORMATTED),
+        (45, Some("a"), SESSION_NOTE),
         (45, None, RUN_FINISHED),
     ]);
     let state = RunState::replay(&events);
@@ -373,6 +372,7 @@ fn an_attempt_still_open_at_a_finished_run_stops_at_its_close() {
     assert_eq!(stats.nodes[0].open_attempt, Some(Duration::from_secs(45)));
 }
 
+const SESSION_NOTE: &str = r#"{"kind":"agent_message","message_type":"note","text":"working"}"#;
 const CUT_OFF: &str = r#"{"kind":"service_unreachable","session_id":"s1","message":"API Error: Can't reach the API server (ENOTFOUND)"}"#;
 const BACK: &str = r#"{"kind":"service_reachable","waited_ms":60000}"#;
 
@@ -390,28 +390,6 @@ fn unreachable_time_is_not_working() {
 
     assert_eq!(time.offline, Duration::from_secs(60));
     assert_eq!(time.working, Duration::from_secs(20));
-}
-
-const FORMATTED: &str = r#"{"kind":"write_formatted","session_id":"s1","run":"format","paths":["a.rs"],"changed":["a.rs"],"exit_code":0,"duration_ms":2000}"#;
-
-/// What sessions waited while what they wrote was formatted is its own
-/// share, by each format's measure, taken out of the working time it
-/// was spent inside.
-#[test]
-fn formatting_what_a_session_wrote_is_its_own_share_of_the_working_time() {
-    let events = log(&[
-        (0, None, CREATED),
-        (0, Some("a"), STARTED),
-        (40, Some("a"), FORMATTED),
-        (60, Some("a"), FORMATTED),
-        (100, Some("a"), FINISHED),
-    ]);
-
-    let time = time_of(&events);
-
-    assert_eq!(time.rails, Duration::from_secs(4));
-    assert_eq!(time.working, Duration::from_secs(96));
-    assert_eq!(time.total(), Duration::from_secs(100));
 }
 
 /// An event under a kind this binary does not know, written as JSON the way

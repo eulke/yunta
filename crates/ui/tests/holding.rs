@@ -41,15 +41,15 @@ use yunta_ui::{Grounds, Input, Operation, Request, Scene, ScrolledTo, State};
 
 /// Where the design's run stands once `implement`, at work at the target `board`, made four
 /// calls more: a usage, then the four calls, an event each.
-const FOUR_CALLS_ON: u64 = 104;
+const FOUR_CALLS_ON: u64 = 100;
 
 /// Where the design's run parks on the scope `implement`'s task asks for, a decision with a
 /// card of its own.
-const THE_SCOPE_ASKED: u64 = 118;
+const THE_SCOPE_ASKED: u64 = 112;
 
 /// Where the design's run stands once its last gate, parked on at the target `ship`, logs
 /// that it waits on the person: news of the same pause.
-const THE_GATE_WAITS: u64 = 264;
+const THE_GATE_WAITS: u64 = 250;
 
 /// Where the design's run stands once `plan`, at work at the target `palette`, made six more
 /// moves of its own: a usage, three calls, a note and a call.

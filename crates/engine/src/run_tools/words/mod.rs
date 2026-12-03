@@ -33,7 +33,7 @@ pub(crate) use notice::{
     review_fresh_text, scope_answer_text, scope_read_node_text, scope_read_task_text, task_text,
 };
 pub(crate) use scope::request_next;
-pub(crate) use session::{known_list, task_brief, tool_error, unknown_tool};
+pub(crate) use session::{known_list, skill_instructions, task_brief, tool_error, unknown_tool};
 pub(crate) use stop::stop_unfinished;
 pub(crate) use submission::{
     accepted, artifact_verdict, document_missing, failing_now, report_each_finding,

@@ -124,11 +124,11 @@ async fn the_history_a_node_reads_carries_the_answers() {
 
     let read = bench
         .mock()
-        .requests_seen()
+        .prompts_seen()
         .into_iter()
-        .find(|request| request.prompt.contains("Read the findings"))
+        .find(|prompt| prompt.contains("Read the findings"))
         .expect("the reader ran");
-    assert!(read.prompt.contains("finding_answered"), "{}", read.prompt);
+    assert!(read.contains("finding_answered"), "{read}");
 }
 
 #[tokio::test]

@@ -1,16 +1,18 @@
 //! The port an engine calls an agent CLI through.
 //!
-//! The engine knows an adapter by this trait, the request it hands over
+//! The engine knows an adapter by these traits, the requests it hands over
 //! and the events it reads back — never by a binary name, a flag or a
 //! path. Which is why the port lives here, in the crate every other one
 //! depends on, rather than beside the adapters that implement it: the
 //! compiler is what keeps a concrete CLI out of the engine.
 //!
-//! Two traits: an [`Adapter`] is the factory that opens and resumes
-//! sessions, its capabilities fixed once it is built; an [`AgentSession`]
-//! is one session while it lives — its stream, and the stops that end it.
-//! What the engine has to remember of a session travels in that stream's
-//! events, so it never asks an adapter what an earlier session did.
+//! Three traits: a [`ProviderRuntime`] owns any runtime-wide process and
+//! opens, loads, or resumes logical sessions, its capabilities fixed once
+//! it is built; an [`AgentSession`] is one logical session across turns
+//! (`send_turn`) and process supervision; and a [`Turn`] streams one
+//! turn's [`AgentEvent`]s and can cancel it. What the engine has to
+//! remember of a session travels in those streams' events, so it never
+//! asks a runtime what an earlier session did.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -19,10 +21,7 @@ pub use super::session_env::{RunToolsEndpoint, SessionEnv};
 use crate::confinement::{Confinement, EditSandbox};
 use crate::events::SessionExit;
 use crate::fence::{Coverage, Fence};
-use crate::rail::{
-    answer::{FormatAnswer, StopAnswer, WriteAnswer},
-    RailCall, RailCommand, RailEndpoint, RailEvent,
-};
+use crate::rail::{answer::WriteAnswer, RailCall, RailCommand, RailEndpoint, RailEvent};
 use crate::{AdapterError, AdapterId, Capabilities, Capability, ModelName, Pid, Result, SessionId};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -47,13 +46,10 @@ pub struct Budget {
     pub timeout: Option<Duration>,
 }
 
-/// A session request the engine hands to an adapter to open.
+/// A session-opening request the engine hands to a [`ProviderRuntime`]
+/// to open, load, or resume a logical session.
 #[derive(Debug, Clone)]
-pub struct SessionRequest {
-    /// Already rendered by the engine — templates resolved. An adapter
-    /// hands it to its CLI on stdin, never in an argument any process of
-    /// the machine can list.
-    pub prompt: String,
+pub struct SessionOpenRequest {
     /// The run's worktree.
     pub cwd: PathBuf,
     pub model: Option<ModelName>,
@@ -69,9 +65,6 @@ pub struct SessionRequest {
     /// through `Confinement::of`; every adapter maps it exactly or refuses
     /// it with `Unbuildable`.
     pub confinement: Confinement,
-    /// Whether the engine formats what this session writes, the moment it
-    /// writes it: the adapter installs the hook that tells it only then.
-    pub formats: bool,
     /// Whose configuration of the CLI the session loads beside what the
     /// run mounts: the person's own, or none but the run's.
     pub cli_config: crate::CliConfig,
@@ -150,8 +143,18 @@ pub struct SessionRequest {
     pub mark: crate::process::mark::SessionMark,
 }
 
-/// What [`Adapter::probe`] found: whether the adapter can open sessions, as
-/// far as asking its CLI for its version tells.
+/// A per-turn prompt and remaining budget handed to [`AgentSession::send_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRequest {
+    /// Already rendered by the engine — templates resolved. A runtime
+    /// hands it to its CLI on stdin or over JSON-RPC, never in an
+    /// argument any process of the machine can list.
+    pub prompt: String,
+    pub budget: Budget,
+}
+
+/// What [`ProviderRuntime::probe`] found: whether the runtime can open
+/// sessions, as far as asking its CLI for its version tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeReport {
     /// The adapter can open sessions; `version` is what its CLI
@@ -275,12 +278,14 @@ pub enum AgentEvent {
     },
 }
 
-/// Converts a session request into a stream of typed events — nothing
-/// more. It reads no workflow, runs no criterion and decides no retry, so a
-/// new CLI is one more translation. `id()`/`capabilities()` are sync:
-/// capabilities are fixed at construction and never require I/O to report.
+/// Drives one configured provider or adapter: probes availability,
+/// owns any runtime-wide persistent process, and opens, loads, or resumes
+/// logical sessions. It reads no workflow, runs no criterion, and decides
+/// no retry, so a new CLI or protocol is one more implementation.
+/// `id()`/`capabilities()` are sync: capabilities are fixed at
+/// construction and never require I/O to report.
 #[async_trait]
-pub trait Adapter: Send + Sync {
+pub trait ProviderRuntime: Send + Sync {
     fn id(&self) -> &'static AdapterId;
 
     fn capabilities(&self) -> Capabilities;
@@ -296,7 +301,7 @@ pub trait Adapter: Send + Sync {
     /// for the adapter's own mechanics — a mount, a settings file —
     /// never the agent's work. The engine's scope check leaves exactly
     /// these out. Default: nothing.
-    fn staged_paths(&self, _req: &SessionRequest) -> Vec<PathBuf> {
+    fn staged_paths(&self, _req: &SessionOpenRequest) -> Vec<PathBuf> {
         Vec::new()
     }
 
@@ -328,8 +333,6 @@ pub trait Adapter: Send + Sync {
         None
     }
 
-    async fn spawn(&self, req: SessionRequest) -> Result<Box<dyn AgentSession>>;
-
     /// The variables this adapter's CLI reaches its service by — a
     /// proxy, a base URL — which the shell captures for [`Self::reachable`].
     /// Default: none.
@@ -345,38 +348,74 @@ pub trait Adapter: Send + Sync {
     /// back up. Default: cannot tell.
     async fn reachable(
         &self,
-        _req: &SessionRequest,
+        _req: &SessionOpenRequest,
         _shell: &std::collections::BTreeMap<String, String>,
     ) -> Option<bool> {
         None
     }
 
-    /// Default: unsupported. Only called if `capabilities().resume_session`.
-    async fn resume(
+    /// Opens a fresh logical session for `req`.
+    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>>;
+
+    /// Loads an existing session by `session` id. Default delegates to
+    /// [`Self::resume_session`].
+    async fn load_session(
+        &self,
+        session: &SessionId,
+        req: SessionOpenRequest,
+    ) -> Result<Box<dyn AgentSession>> {
+        self.resume_session(session, req).await
+    }
+
+    /// Resumes an existing session by `session` id. Default: unsupported.
+    /// Only called when `capabilities().resume_session` holds.
+    async fn resume_session(
         &self,
         _session: &SessionId,
-        _req: SessionRequest,
+        _req: SessionOpenRequest,
     ) -> Result<Box<dyn AgentSession>> {
         Err(AdapterError::Unsupported {
             adapter: self.id().clone(),
             what: Capability::ResumeSession,
         })
     }
+
+    /// Shuts down any runtime-wide persistent process owned by this runtime.
+    async fn shutdown(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// OS process-group id of any runtime-wide persistent process, if one
+    /// is running.
+    fn pgid(&self) -> Option<Pid> {
+        None
+    }
 }
 
+/// One logical session across multiple turns (`send_turn`) and process
+/// supervision.
 #[async_trait]
-pub trait AgentSession: Send {
-    /// Terminates with exactly one `Completed` or `Failed` — or ends
-    /// without either, which is a session that died. The adapter never
-    /// invents a terminal for that case: the engine asks [`Self::exit`]
-    /// how the process went and records the death with that answer.
-    fn events(&mut self) -> BoxStream<'_, AgentEvent>;
+pub trait AgentSession: Send + Sync {
+    /// The session's identifier once known (immediately when assigned at
+    /// `open_session`, or once Turn 1 emits `AgentEvent::SessionOpened`).
+    fn session_id(&self) -> Option<&SessionId> {
+        None
+    }
+
+    /// Starts one turn on this session and returns its event stream and
+    /// cancellation handle.
+    async fn send_turn(&mut self, turn: TurnRequest) -> Result<Box<dyn Turn>>;
 
     /// Ordered termination (Esc/SIGINT-equivalent) — the agent may still
     /// close cleanly. It begins the session's end, so what the CLI started
     /// outside its own group is closed first, while the CLI still lives to
     /// lead to it.
     async fn interrupt(&mut self) -> Result<()>;
+
+    /// Gives the session's process up to `grace` to exit on its own after
+    /// an interrupt, answering the moment it does. A session with no
+    /// process of its own has nothing to wait for and answers at once.
+    async fn allow_exit(&mut self, _grace: Duration) {}
 
     /// Forceful termination of everything the session runs: every process
     /// group under its CLI's, found while the CLI lives, the CLI's own
@@ -386,11 +425,6 @@ pub trait AgentSession: Send {
     /// reaches. An error means the engine cannot tell the session stopped;
     /// [`AdapterError::NotClosed`] names each group that may still run.
     async fn kill(&mut self) -> Result<()>;
-
-    /// Gives the session's process up to `grace` to exit on its own after
-    /// an interrupt, answering the moment it does. A session with no
-    /// process of its own has nothing to wait for and answers at once.
-    async fn allow_exit(&mut self, _grace: Duration) {}
 
     /// The OS process-group id of the session's subprocess tree, when
     /// the adapter runs one — what the engine registers in
@@ -420,6 +454,20 @@ pub trait AgentSession: Send {
     }
 }
 
+/// One turn's event stream and cancellation handle.
+///
+/// The stream terminates with `AgentEvent::Completed` or
+/// `AgentEvent::Failed`, or ends without either when the underlying session
+/// dies mid-turn.
+#[async_trait]
+pub trait Turn: Send {
+    fn events(&mut self) -> BoxStream<'_, AgentEvent>;
+
+    /// Requests cancellation of this turn (via RPC cancel when supported, or
+    /// signal interrupt).
+    async fn cancel(&mut self) -> Result<()>;
+}
+
 /// What one CLI's hooks send and expect back. The adapter writes only
 /// this: what the engine answers is the engine's, the same for every
 /// adapter.
@@ -431,12 +479,6 @@ pub trait RailCodec: Send + Sync {
 
     /// The engine's answer to a write, in the shape this CLI reads.
     fn before_write(&self, answer: &WriteAnswer) -> HookReply;
-
-    /// The engine's answer after a write, in the shape this CLI reads.
-    fn after_write(&self, answer: &FormatAnswer) -> HookReply;
-
-    /// The engine's answer when the session would stop, in the shape this CLI reads.
-    fn before_stop(&self, answer: &StopAnswer) -> HookReply;
 }
 
 /// What the hook process leaves behind: a CLI reads the exit code, the

@@ -1,109 +1,221 @@
 //! Starting a CLI session: the child in its own process group, its three
-//! pipes, the reader that parses what it says, and the drain that keeps
-//! the tail of its stderr.
+//! pipes, the reader that parses what it says or forwards raw lines, and
+//! the drain that keeps the tail of its stderr.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{write_prompt, Launch, LineParser, SubprocessSession};
+use super::{
+    write_prompt, Held, Launch, LaunchInput, LineParser, StdioLaunch, SubprocessHandle,
+    SubprocessSession,
+};
 use crate::events::TAIL_LINES;
-use crate::port::{AgentEvent, AgentSession};
+use crate::port::session::SessionEnv;
+use crate::port::AgentEvent;
 use crate::process::lines::LineReader;
-use crate::process::stream::StreamGuard;
-use crate::{AdapterError, AdapterId, Pid, Redactor, Result};
+use crate::process::mark::SessionMark;
+use crate::process::stream::{StreamDecision, StreamGuard};
+use crate::process::SearchPath;
+use crate::{AdapterError, AdapterId, Pid, Redactor, Result, SessionId};
 
-/// Starts the CLI, found on the launch's search path, and hands back the
-/// session that owns it. The readers run before the prompt is written, so a
-/// CLI that talks before it listens cannot deadlock the exchange.
-pub async fn open(launch: Launch<'_>) -> Result<Box<dyn AgentSession>> {
-    let adapter = launch.adapter;
+struct SpawnSpec<'a> {
+    adapter: &'static AdapterId,
+    binary: &'a Path,
+    search_path: &'a SearchPath,
+    args: &'a [String],
+    cwd: &'a Path,
+    env: &'a SessionEnv,
+    mark: &'a SessionMark,
+    held: Option<Box<dyn Held>>,
+}
+
+struct SpawnedProcess {
+    handle: SubprocessHandle,
+    pgid: Pid,
+    reaped: Arc<AtomicBool>,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+}
+
+fn build_handle(spec: SpawnSpec<'_>) -> Result<SpawnedProcess> {
     let started = std::time::SystemTime::now();
-    let program = program(&launch)?;
-    let mut child = spawn_child(&launch, &program)?;
-    let pgid = child
-        .id()
-        .and_then(|id| Pid::try_from(id).ok())
-        .ok_or_else(|| AdapterError::Adapter {
-            adapter: adapter.clone(),
-            message: format!(
-                "`{}` exited before it could be tracked",
-                launch.binary.display()
-            ),
-        })?;
-    let (stdin, stdout, stderr) = take_pipes(&mut child, &launch)?;
-
-    let (tx, rx) = mpsc::unbounded_channel();
-    let reader = spawn_reader(stdout, launch.parser, adapter, tx);
-    // The tail is shared with the session: the drain writes it as the
-    // child speaks, and `exit` reads it once the child is gone, which is
-    // the only moment anybody asks.
+    let program = program(spec.adapter, spec.binary, spec.cwd, spec.search_path)?;
+    let mut child = spawn_child(
+        spec.adapter,
+        &program,
+        spec.binary,
+        spec.args,
+        spec.cwd,
+        spec.env,
+        spec.mark,
+    )?;
+    let pgid = child_pgid(&child, spec.adapter, spec.binary)?;
+    let (stdin, stdout, stderr) = take_pipes(&mut child, spec.adapter, spec.binary)?;
     let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(TAIL_LINES)));
-    // The child's environment is where this system puts its secrets, and a
-    // CLI that fails at startup is the one liable to echo what it was given
-    // back at stderr: the tail keeps no value of `secret`.
-    let redactor = Redactor::of_values(launch.env.secret.values().cloned());
-    let stderr_drain = drain_stderr(stderr, redactor, adapter, Arc::clone(&stderr_tail));
-    // Owned before the prompt goes out: a failed write drops the
-    // session, and the drop takes the tree with it.
-    let session = SubprocessSession {
-        adapter,
+    let redactor = Redactor::of_values(spec.env.secret.values().cloned());
+    let stderr_drain = drain_stderr(stderr, redactor, spec.adapter, Arc::clone(&stderr_tail));
+    let reaped = Arc::new(AtomicBool::new(false));
+    let handle = SubprocessHandle {
+        adapter: spec.adapter,
         child,
         pgid,
-        reaped: false,
-        reader,
-        stderr_drain,
+        reaped: Arc::clone(&reaped),
+        reader: None,
+        stderr_drain: Some(stderr_drain),
         stderr_tail,
-        receiver: Some(rx),
-        held: launch.held,
-        mark: launch.mark.clone(),
+        held: spec.held,
+        mark: spec.mark.clone(),
         started,
         swept: false,
         unclosed: None,
     };
-    write_prompt(stdin, launch.prompt, adapter).await?;
-    Ok(Box::new(session))
+    Ok(SpawnedProcess {
+        handle,
+        pgid,
+        reaped,
+        stdin,
+        stdout,
+    })
+}
+
+/// Starts the CLI, found on the launch's search path, and hands back the
+/// session that owns it. The readers run before the prompt is written, so a
+/// CLI that talks before it listens cannot deadlock the exchange.
+pub async fn open(launch: Launch<'_>) -> Result<SubprocessSession> {
+    let adapter = launch.adapter;
+    let persistent = matches!(launch.input, LaunchInput::Persistent);
+    let mut spawned = build_handle(SpawnSpec {
+        adapter,
+        binary: launch.binary,
+        search_path: launch.search_path,
+        args: &launch.args,
+        cwd: launch.cwd,
+        env: launch.env,
+        mark: launch.mark,
+        held: launch.held,
+    })?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    let session_id = Arc::new(OnceLock::new());
+    spawned.handle.reader = Some(spawn_reader(
+        spawned.stdout,
+        launch.parser,
+        launch.guard,
+        persistent,
+        adapter,
+        tx,
+        Arc::clone(&session_id),
+    ));
+    let stdin = match launch.input {
+        LaunchInput::OneShot(prompt) => {
+            // Owned by `handle` before the prompt goes out: a failed write
+            // drops the handle, and the drop takes the tree with it.
+            if let Err(err) = write_prompt(spawned.stdin, prompt, adapter).await {
+                drop(spawned.handle);
+                return Err(err);
+            }
+            None
+        }
+        LaunchInput::Persistent => Some(spawned.stdin),
+    };
+    Ok(SubprocessSession {
+        adapter,
+        pgid: spawned.pgid,
+        reaped: spawned.reaped,
+        handle: Arc::new(tokio::sync::Mutex::new(spawned.handle)),
+        stdin,
+        receiver: Arc::new(tokio::sync::Mutex::new(rx)),
+        session_id,
+        persistent,
+        one_shot_taken: false,
+    })
+}
+
+/// Spawns a persistent bidirectional stdio process and returns its
+/// lifecycle handle, open stdin writer, and raw stdout line receiver.
+pub async fn spawn_stdio(
+    launch: StdioLaunch<'_>,
+) -> Result<(
+    SubprocessHandle,
+    ChildStdin,
+    mpsc::UnboundedReceiver<String>,
+)> {
+    let mut spawned = build_handle(SpawnSpec {
+        adapter: launch.adapter,
+        binary: launch.binary,
+        search_path: launch.search_path,
+        args: &launch.args,
+        cwd: launch.cwd,
+        env: launch.env,
+        mark: launch.mark,
+        held: launch.held,
+    })?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    spawned.handle.reader = Some(spawn_line_reader(spawned.stdout, tx));
+    Ok((spawned.handle, spawned.stdin, rx))
+}
+
+fn child_pgid(child: &Child, adapter: &'static AdapterId, binary: &Path) -> Result<Pid> {
+    child
+        .id()
+        .and_then(|id| Pid::try_from(id).ok())
+        .ok_or_else(|| AdapterError::Adapter {
+            adapter: adapter.clone(),
+            message: format!("`{}` exited before it could be tracked", binary.display()),
+        })
 }
 
 /// Where the launch's CLI runs from: its binary, found on its search path, or, named
 /// by a path relative to where the session runs, the file there, started by that whole
 /// path so the process it starts reads it as it was found; refused where it is not
 /// there.
-fn program(launch: &Launch<'_>) -> Result<std::path::PathBuf> {
-    let binary = match launch.binary.components().count() > 1 && launch.binary.is_relative() {
-        true => launch.cwd.join(launch.binary),
-        false => launch.binary.to_path_buf(),
+fn program(
+    adapter: &'static AdapterId,
+    binary: &Path,
+    cwd: &Path,
+    search_path: &SearchPath,
+) -> Result<std::path::PathBuf> {
+    let resolved = match binary.components().count() > 1 && binary.is_relative() {
+        true => cwd.join(binary),
+        false => binary.to_path_buf(),
     };
-    launch
-        .search_path
-        .find(&binary)
+    search_path
+        .find(&resolved)
         .ok_or_else(|| AdapterError::Adapter {
-            adapter: launch.adapter.clone(),
-            message: super::absent(launch.binary),
+            adapter: adapter.clone(),
+            message: super::absent(binary),
         })
 }
 
 /// The CLI's process, `program`, with its arguments and environment and its
-/// three pipes open, in a process group of its own. Killed with the session
+/// three pipes open, in a process group of its own. Killed with the handle
 /// that holds it.
-fn spawn_child(launch: &Launch<'_>, program: &std::path::Path) -> Result<Child> {
+fn spawn_child(
+    adapter: &'static AdapterId,
+    program: &Path,
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &SessionEnv,
+    mark: &SessionMark,
+) -> Result<Child> {
     let mut std_cmd = std::process::Command::new(program);
     std_cmd
-        .args(&launch.args)
-        .current_dir(launch.cwd)
-        .envs(&launch.env.plain)
+        .args(args)
+        .current_dir(cwd)
+        .envs(&env.plain)
         .envs(
-            launch
-                .env
-                .secret
+            env.secret
                 .iter()
                 .map(|(name, value)| (name, value.expose())),
         )
-        .env(crate::process::mark::MARK_VAR, launch.mark.as_str())
+        .env(crate::process::mark::MARK_VAR, mark.as_str())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -121,8 +233,8 @@ fn spawn_child(launch: &Launch<'_>, program: &std::path::Path) -> Result<Child> 
         .kill_on_drop(true)
         .spawn()
         .map_err(|source| AdapterError::AdapterIo {
-            adapter: launch.adapter.clone(),
-            action: format!("spawn `{}`", launch.binary.display()),
+            adapter: adapter.clone(),
+            action: format!("spawn `{}`", binary.display()),
             source,
         })
 }
@@ -131,11 +243,12 @@ fn spawn_child(launch: &Launch<'_>, program: &std::path::Path) -> Result<Child> 
 /// is an adapter error that names it.
 fn take_pipes(
     child: &mut Child,
-    launch: &Launch<'_>,
+    adapter: &'static AdapterId,
+    binary: &Path,
 ) -> Result<(ChildStdin, ChildStdout, ChildStderr)> {
     let missing_pipe = |name: &str| AdapterError::Adapter {
-        adapter: launch.adapter.clone(),
-        message: format!("`{}` has no {name} pipe", launch.binary.display()),
+        adapter: adapter.clone(),
+        message: format!("`{}` has no {name} pipe", binary.display()),
     };
     let stdin = child.stdin.take().ok_or_else(|| missing_pipe("stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| missing_pipe("stdout"))?;
@@ -143,30 +256,57 @@ fn take_pipes(
     Ok((stdin, stdout, stderr))
 }
 
+/// Forwards raw stdout lines into `tx` until EOF or the receiver drops.
+fn spawn_line_reader(stdout: ChildStdout, tx: mpsc::UnboundedSender<String>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = LineReader::new(stdout);
+        while let Some(line) = lines.next_line().await {
+            if tx.send(line).is_err() {
+                return;
+            }
+        }
+    })
+}
+
 /// Parses the CLI's stdout line by line into events and sends them to the
-/// session, until a terminal event or a line the guard refuses ends it.
+/// session. In one-shot mode, stops after the first terminal event; in
+/// persistent mode, resets the guard between turns until stdout reaches EOF.
 fn spawn_reader(
     stdout: ChildStdout,
     mut parser: Box<dyn LineParser>,
+    mut guard: StreamGuard,
+    persistent: bool,
     adapter: &'static AdapterId,
     tx: mpsc::UnboundedSender<AgentEvent>,
+    session_id_slot: Arc<OnceLock<SessionId>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = LineReader::new(stdout);
-        let mut guard = StreamGuard::default();
         while let Some(line) = lines.next_line().await {
             for event in parser.parse(&line) {
-                let Some(event) = guard.admit(event, adapter.as_str()) else {
-                    return;
+                let event = match guard.step(event, adapter.as_str()) {
+                    StreamDecision::Admit(event) => event,
+                    StreamDecision::Skip => continue,
+                    StreamDecision::Closed => return,
                 };
+                if let AgentEvent::SessionOpened { session_id, .. } = &event {
+                    session_id_slot.get_or_init(|| session_id.clone());
+                }
                 let terminal = matches!(
                     event,
                     AgentEvent::Completed { .. } | AgentEvent::Failed { .. }
                 );
-                if tx.send(event).is_err() || terminal {
-                    // Exactly one terminal event: nothing after it is
-                    // part of the session.
+                if tx.send(event).is_err() {
                     return;
+                }
+                if terminal {
+                    if persistent {
+                        guard.reset_turn();
+                    } else {
+                        // Exactly one terminal event for one-shot launches:
+                        // nothing after it belongs to the session.
+                        return;
+                    }
                 }
             }
         }

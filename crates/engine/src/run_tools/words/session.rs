@@ -231,3 +231,16 @@ pub(crate) fn task_brief(instruction: &str, task: &Task) -> String {
         task.id, task.title
     )
 }
+
+/// Instructions advertising skills served as MCP resources for this session.
+pub(crate) fn skill_instructions(skills: &[(yunta_core::SkillName, std::path::PathBuf)]) -> String {
+    let entries: Vec<String> = skills
+        .iter()
+        .map(|(name, _)| format!("- `skill://{name}/SKILL.md`"))
+        .collect();
+    format!(
+        "This session provides frozen skills as MCP resources. Read each skill before acting \
+         by calling MCP `read_resource` on its URI (and `list_resources` for supporting files):\n{}",
+        entries.join("\n")
+    )
+}

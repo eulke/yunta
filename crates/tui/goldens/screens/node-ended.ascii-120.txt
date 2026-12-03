@@ -7,7 +7,7 @@
 
    + grill                  36s  | brief ; prompt                                            planner on mock/gpt-6-luna
  * + brief                  22s  |
-   - plan                        |   stands       finished
+   | plan                        |   stands       finished
    . spec                        |   took         22s
    . approve-plan                |   tokens       112k tokens
    . implement                   |

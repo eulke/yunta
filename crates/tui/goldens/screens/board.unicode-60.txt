@@ -4,7 +4,7 @@
  ━━ ━━ ━━ ━━ ━━ ━━ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄
  nothing needs you: it is moving
  implement · loop               executor on mock/gpt-6-luna
- ⠏ global-pack-install  Add explicit global pack install t…
+ ⠴ global-pack-install  Add explicit global pack install t…
    what it is doing · 8 calls
    … 10 above
    edit    crates/cli/src/commands/pack.rs

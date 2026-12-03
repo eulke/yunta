@@ -31,8 +31,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use yunta_core::events::{
     CriterionResult, CriterionType, EventPayload, GateLedger, NodeEvent, NodeLedger, PauseReason,
-    Phase, RunEvent, RunLedger, RunPhaseRaw, SessionEvent, StoredEvent, Suspensions, TaskEvent,
-    TaskLedger,
+    Phase, RunEvent, RunLedger, RunPhaseRaw, StoredEvent, Suspensions, TaskEvent, TaskLedger,
 };
 use yunta_core::NodeId;
 
@@ -42,10 +41,6 @@ pub struct TimeSpent {
     /// A node's attempt open with nothing else holding it: sessions at
     /// work, and the engine's own steps inside a node.
     pub working: Duration,
-    /// What sessions waited while the engine formatted what they wrote,
-    /// by each format's own measure: taken out of `working`, where it
-    /// was spent.
-    pub rails: Duration,
     /// Criteria and suites the engine ran on a task's tree: before and
     /// after its attempts, and while its session waited on a check.
     pub checks: Duration,
@@ -70,7 +65,6 @@ impl TimeSpent {
     /// Every stretch, counted once.
     pub fn total(&self) -> Duration {
         self.working
-            + self.rails
             + self.checks
             + self.measuring
             + self.people
@@ -86,14 +80,11 @@ impl TimeSpent {
 pub struct Timeline {
     first_at: Option<Timestamp>,
     last_at: Option<Timestamp>,
-    /// The stretches booked so far, by bucket. Write-formatting time is
-    /// not in here: it leaves `working` when the clock is read.
+    /// The stretches booked so far, by bucket.
     booked: TimeSpent,
     /// The person's time booked so far, credited to each node a person was
     /// asked about across each stretch.
     people_at: BTreeMap<NodeId, Duration>,
-    /// How long sessions waited while what they wrote was formatted.
-    formatted: Duration,
 }
 
 impl Timeline {
@@ -142,13 +133,11 @@ impl Timeline {
         }
         self.last_at = Some(event.timestamp);
         self.booked.decided_checks += decided(event);
-        self.formatted += formatting(event);
     }
 
     /// Where the wall-clock went up to `until`: the booked stretches, and
     /// the stretch from the last applied event to `until`, classified by
-    /// what `open` holds now. Write-formatting time comes out of working
-    /// time, where it was spent.
+    /// what `open` holds now.
     pub(crate) fn spent(
         &self,
         open: &Open,
@@ -159,9 +148,6 @@ impl Timeline {
         if let (Some(last), Some(until)) = (self.last_at, until) {
             *spent.slot(Share::across(open)) += asleep.awake_between(last, until);
         }
-        let rails = self.formatted.min(spent.working);
-        spent.rails = rails;
-        spent.working -= rails;
         spent
     }
 
@@ -300,16 +286,6 @@ impl TimeSpent {
 fn credit(people: &mut BTreeMap<NodeId, Duration>, open: &Open, stretch: Duration) {
     for node in &open.asked {
         *people.entry(node.clone()).or_default() += stretch;
-    }
-}
-
-/// How long the format `event` records took; nothing for any other event.
-fn formatting(event: &StoredEvent) -> Duration {
-    match event.payload() {
-        Some(EventPayload::Session(SessionEvent::WriteFormatted(formatted))) => {
-            Duration::from_millis(formatted.duration_ms)
-        }
-        _ => Duration::ZERO,
     }
 }
 

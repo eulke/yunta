@@ -72,12 +72,12 @@ fn a_done_task_carries_its_commit_and_nothing_else_does() {
 }
 
 #[test]
-fn there_are_exactly_64_kinds_with_distinct_names() {
+fn there_are_exactly_60_kinds_with_distinct_names() {
     let kinds = all_kinds();
-    assert_eq!(kinds.len(), 64);
+    assert_eq!(kinds.len(), 60);
 
     let names: std::collections::HashSet<&str> = kinds.iter().map(|k| k.kind_name()).collect();
-    assert_eq!(names.len(), 64, "expected 64 distinct kind names");
+    assert_eq!(names.len(), 60, "expected 60 distinct kind names");
 }
 
 /// A node that asked nothing did not ask: the fact refuses to exist, so
@@ -171,10 +171,6 @@ const KIND_NAMES: &[&str] = &[
     "child_run_finished",
     "capability_degraded",
     "write_refused",
-    "stop_refused",
-    "write_formatted",
-    "rail_failed",
-    "rail_summary",
     "run_tool_failed",
     "run_tool_refused",
     "service_unreachable",
@@ -460,18 +456,6 @@ fn write_refused_is_a_session_kind_that_moves_the_ledger() {
     );
     let event = EventPayload::Session(yunta_core::events::SessionEvent::WriteRefused(refused));
     assert_eq!(event.kind_name(), "write_refused");
-}
-
-#[test]
-fn a_write_formatted_line_from_before_the_output_field_reads() {
-    // Guard: a line written before the new fields existed still reads.
-    let line = r#"{"kind":"write_formatted","session_id":"s-1","run":"upper","paths":["a.txt"],"exit_code":0,"duration_ms":12}"#;
-    match serde_json::from_str::<EventPayload>(line).unwrap() {
-        EventPayload::Session(SessionEvent::WriteFormatted(formatted)) => {
-            assert_eq!((formatted.exit_code, formatted.duration_ms), (0, 12))
-        }
-        other => panic!("read as {other:?}"),
-    }
 }
 
 /// A log written before the fence existed carries `edit_hooks`, and a

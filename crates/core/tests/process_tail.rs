@@ -4,7 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::AgentEvent;
-use yunta_core::process::subprocess::{self, Launch, LineParser};
+use yunta_core::process::stream::StreamGuard;
+use yunta_core::process::subprocess::{self, Launch, LaunchInput, LineParser};
 use yunta_core::process::SearchPath;
 use yunta_core::AdapterId;
 
@@ -33,8 +34,9 @@ async fn a_launch_value_that_is_not_declared_stays_out_of_the_stderr_tail() {
         mark: &yunta_core::process::mark::SessionMark::new(&yunta_core::RunId::from(
             "01HZYXW8M6D4V2T0R9Q7P5N3K4",
         )),
-        prompt: "",
+        input: LaunchInput::OneShot(""),
         parser: Box::new(Quiet),
+        guard: StreamGuard::default(),
         held: None,
     })
     .await

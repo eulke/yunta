@@ -43,7 +43,7 @@ pub(super) async fn session_access(
     let protected = judged_by(&ctx.protected(), &state, node);
     Ok(crate::node_scope_in_force(node, &state).map(|scope| {
         Arc::new(NodeScopeAccess {
-            scope,
+            scope: Arc::new(std::sync::RwLock::new(scope)),
             index: crate::run_dir::index_for(ctx.run_dir, &UnitId::Node(node.id.clone()))
                 .with_extension("check"),
             may_ask: super::schedule::person_may_grant_scope(&ctx.manifest.config),

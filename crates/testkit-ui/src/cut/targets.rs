@@ -3,22 +3,22 @@
 //! and the keys pressed from there; or the place of the test home it opens in
 //! ([`crate::home`]).
 //!
-//! The design's run stands at the moments its frames are drawn at: `plan` at work (42),
-//! its tasks accepted (53), the round asked (19), the plan's gate (78), the scope asked
-//! (118) and answered (120), `implement` at work (99, 104), three reviewers at work with
-//! the four findings posted and none answered (200), two findings answered (225), `tests`
-//! at work (250), failed and asked about at the terminal of the engine that drives it
-//! (251), its failure asked again once the tree moved (254), `ship` (263), where its
-//! numbers and its graph stand too, and its end (276). A small run stands at its end, but
-//! where its scene is a moment before: two tasks at work at once (24), `plan` at work again
-//! after it was sent back (25), the round asked again once its answers were refused (14),
+//! The design's run stands at the moments its frames are drawn at: `plan` at work (40),
+//! its tasks accepted (51), the round asked (18), the plan's gate (74), the scope asked
+//! (112) and answered (114), `implement` at work (95, 100), three reviewers at work with
+//! the four findings posted and none answered (191), two findings answered (213), `tests`
+//! at work (236), failed and asked about at the terminal of the engine that drives it
+//! (237), its failure asked again once the tree moved (240), `ship` (249), where its
+//! numbers and its graph stand too, and its end (262). A small run stands at its end, but
+//! where its scene is a moment before: two tasks at work at once (23), `plan` at work again
+//! after it was sent back (24), the round asked again once its answers were refused (13),
 //! and a question open at the terminal of the engine that asks it, before its answer (6).
 //! A run at work is driven by an engine of the test's process; a parked or ended run has
 //! none.
 //!
 //! Keys that record an answer leave the cut at the pause, and say where the log then goes
 //! on to ([`TargetCut::goes_on_to`]): the answer on the log, then the run on to its next
-//! node's start, `implement` again (123), `tests` again (258) and `pr` (273), driven by the
+//! node's start, `implement` again (117), `tests` again (244) and `pr` (259), driven by the
 //! engine it is handed on to. A screen of a run the person leads is reached by the keys
 //! that take the lead, moving along its nodes; where the run then closes promoted, the
 //! cut stands before the close (8), and its log goes on to it (9) once the person took the
@@ -251,52 +251,52 @@ const fn design(seq: u64) -> Shown {
 }
 
 /// The design's run with `plan` at work, three calls made.
-const AT_WORK: Shown = design(42).alive();
+const AT_WORK: Shown = design(40).alive();
 /// `plan` once its tasks are accepted and submitted.
-const TASKS_ACCEPTED: Shown = design(53).alive();
+const TASKS_ACCEPTED: Shown = design(51).alive();
 /// `tests`, the suite, at work.
-const CHECK_AT_WORK: Shown = design(250).alive();
+const CHECK_AT_WORK: Shown = design(236).alive();
 /// The round `grill` asks.
-const ROUND: Shown = design(19);
+const ROUND: Shown = design(18);
 /// The plan's gate.
-const PLANS_GATE: Shown = design(78);
+const PLANS_GATE: Shown = design(74);
 /// The scope `implement`'s task asks for.
-const SCOPE: Shown = design(118);
+const SCOPE: Shown = design(112);
 /// The scope granted, the run not yet woken.
-const SCOPE_ANSWERED: Shown = design(120);
+const SCOPE_ANSWERED: Shown = design(114);
 /// `implement` at work on its task, eight calls made.
-const BUILDING: Shown = design(99).alive();
+const BUILDING: Shown = design(95).alive();
 /// `implement` four calls on.
-const BUILDING_ON: Shown = design(104).alive();
+const BUILDING_ON: Shown = design(100).alive();
 /// Three reviewers at work, the four findings posted, the one that blocks among them, none
 /// answered yet.
-const REVIEWING: Shown = design(200).alive();
+const REVIEWING: Shown = design(191).alive();
 /// `fix-findings` at work, two of the four findings answered.
-const ANSWERING: Shown = design(225).alive();
+const ANSWERING: Shown = design(213).alive();
 /// The suite's failure, asked again once the tree moved.
-const FAILURE: Shown = design(254);
+const FAILURE: Shown = design(240);
 /// The suite failed, asked about at the terminal of the engine that drives the run.
-const ASKING_AT_TESTS: Shown = design(251).asking("tests");
+const ASKING_AT_TESTS: Shown = design(237).asking("tests");
 /// The last gate.
-const SHIP: Shown = design(263);
+const SHIP: Shown = design(249);
 /// The run finished.
-const FINISHED: Shown = design(276);
+const FINISHED: Shown = design(262);
 
 /// Where the design's run goes on to once its scope is granted: `implement` started again,
 /// the session picked back up with the path granted.
-const IMPLEMENT_AGAIN: u64 = 123;
+const IMPLEMENT_AGAIN: u64 = 117;
 /// Where it goes on to once its failure is answered `retry`: `tests` started again on the
 /// tree the person edited.
-const TESTS_AGAIN: u64 = 258;
+const TESTS_AGAIN: u64 = 244;
 /// Where it goes on to once its last gate is approved: `pr` started.
-const PR_STARTED: u64 = 273;
+const PR_STARTED: u64 = 259;
 
 /// The runs every run's screen stands beside in its field, older than every run a screen
 /// shows: the first of each kind the design's own field lists, one that needs the person,
 /// its `grill` failed forty days before the design's run, and one stalled eleven days. The
 /// tally counts them, and the attention row names the one that waits.
 pub const BESIDE: [Shown; 2] = [
-    Shown::at(Built::NotLoggedIn, 7),
+    Shown::at(Built::NotLoggedIn, 6),
     Shown::at(Built::LongStalled, 2).gone(),
 ];
 
@@ -309,13 +309,13 @@ const FIELD: &[Shown] = &[
     ASKING_AT_TESTS,
     BESIDE[0],
     Shown::at(Built::ConsoleGate, 5),
-    Shown::at(Built::TokenCap, 9),
+    Shown::at(Built::TokenCap, 8),
     Shown::at(Built::Blocked, 6),
     BESIDE[1],
     Shown::at(Built::Stopped, 3),
-    Shown::at(Built::Aborted, 16),
-    Shown::at(Built::TwoTasks, 24).alive(),
-    Shown::at(Built::Reported, 14),
+    Shown::at(Built::Aborted, 15),
+    Shown::at(Built::TwoTasks, 23).alive(),
+    Shown::at(Built::Reported, 13),
     Shown::at(Built::Failed, 5),
     Shown::at(Built::Orphans, 4).unread(),
     Shown::at(Built::Created, 1).elsewhere(),
@@ -325,8 +325,8 @@ const FIELD: &[Shown] = &[
 /// and the design's own, its third; a gate with no plan, which needs the person; and a
 /// stalled run.
 pub const WITH_FRAGUA: &[Shown] = &[
-    Shown::at(Built::Past, 72),
-    design(276),
+    Shown::at(Built::Past, 67),
+    design(262),
     Shown::at(Built::ConsoleGate, 5),
     Shown::at(Built::Stalled, 2).gone(),
 ];
@@ -352,7 +352,7 @@ pub const TARGET_CUTS: &[TargetCut] = &[
     TargetCut::run("wakes-alone", Shown::at(Built::WakesAlone, 7)),
     TargetCut::run("board", BUILDING),
     TargetCut::run("board-moved", BUILDING_ON),
-    TargetCut::run("board-tasks", Shown::at(Built::TwoTasks, 24).alive()),
+    TargetCut::run("board-tasks", Shown::at(Built::TwoTasks, 23).alive()),
     TargetCut::run("findings", REVIEWING),
     TargetCut::run("findings-answered", ANSWERING),
     TargetCut::run("feed-back", BUILDING_ON).pressing(&["up", "up", "up"]),
@@ -360,12 +360,12 @@ pub const TARGET_CUTS: &[TargetCut] = &[
     TargetCut::run("node-needs-you", SCOPE).pressing(&["esc"]),
     TargetCut::run("node-ended", AT_WORK).at_node("brief"),
     TargetCut::run("node-never-ran", AT_WORK).at_node("spec"),
-    TargetCut::run("node-sent-back", Shown::at(Built::SentBack, 25).alive()).at_node("plan"),
+    TargetCut::run("node-sent-back", Shown::at(Built::SentBack, 24).alive()).at_node("plan"),
     TargetCut::run("node-skipped", Shown::at(Built::ModeSkips, 7)).at_node("extra"),
     // A decision in place.
     TargetCut::run("round", ROUND),
     TargetCut::run("round-answered", ROUND).pressing(&["enter"]),
-    TargetCut::run("round-refused", Shown::at(Built::Refused, 14)).pressing(&[RELEASE_TYPED]),
+    TargetCut::run("round-refused", Shown::at(Built::Refused, 13)).pressing(&[RELEASE_TYPED]),
     TargetCut::run("round-aside", ROUND).pressing(&["esc"]),
     TargetCut::run("desk", PLANS_GATE),
     TargetCut::run("desk-confirm", PLANS_GATE).pressing(&["1"]),
@@ -373,12 +373,12 @@ pub const TARGET_CUTS: &[TargetCut] = &[
     TargetCut::run("desk-proof", PLANS_GATE).pressing(&["p"]),
     TargetCut::run("desk-decided", PLANS_GATE).pressing(&["d"]),
     TargetCut::run("desk-change", PLANS_GATE).pressing(&["k"]),
-    TargetCut::run("card", Shown::at(Built::NotesGate, 11)),
+    TargetCut::run("card", Shown::at(Built::NotesGate, 10)),
     TargetCut::run("card-words", SCOPE).pressing(&["n"]),
     TargetCut::run("card-recorded", SHIP)
         .pressing(&["enter"])
         .going_on_to(PR_STARTED),
-    TargetCut::run("card-unread", Shown::at(Built::Unread, 25)),
+    TargetCut::run("card-unread", Shown::at(Built::Unread, 23)),
     TargetCut::run("failure", FAILURE),
     TargetCut::run("failure-recorded", FAILURE)
         .pressing(&["enter"])
@@ -387,9 +387,9 @@ pub const TARGET_CUTS: &[TargetCut] = &[
     TargetCut::run("scope-recorded", SCOPE)
         .pressing(&["enter"])
         .going_on_to(IMPLEMENT_AGAIN),
-    TargetCut::run("departure", Shown::at(Built::Departure, 25)),
-    TargetCut::run("budget", Shown::at(Built::TokenCap, 9)),
-    TargetCut::run("loop-cap", Shown::at(Built::LoopCap, 35)),
+    TargetCut::run("departure", Shown::at(Built::Departure, 23)),
+    TargetCut::run("budget", Shown::at(Built::TokenCap, 8)),
+    TargetCut::run("loop-cap", Shown::at(Built::LoopCap, 32)),
     TargetCut::run("ship", SHIP),
     // Where a run stands.
     TargetCut::run("standstill", Shown::at(Built::NoMenu, 7)),
@@ -404,7 +404,7 @@ pub const TARGET_CUTS: &[TargetCut] = &[
         Shown::at(Built::AskedElsewhere, 6).asking("ship"),
     ),
     TargetCut::run("receipt", FINISHED),
-    TargetCut::run("reported", Shown::at(Built::Reported, 14)),
+    TargetCut::run("reported", Shown::at(Built::Reported, 13)),
     TargetCut::run("failed", Shown::at(Built::Failed, 5)),
     TargetCut::run("promoted", Shown::at(Built::Promoted, 8))
         .pressing(&["j", "k"])

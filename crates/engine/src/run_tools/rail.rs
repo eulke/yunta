@@ -1,35 +1,29 @@
-//! What the engine answers a session's hooks.
+//! What the engine answers a session's write hook.
 //!
 //! A CLI's hook asks before a write; the answer comes from the session's
 //! own fence, judged here, and every refusal is on the log before the
 //! hook hears it — so a refused write is recorded the same way whichever
 //! CLI made it, and whatever that CLI does or does not print about it.
-//! After a write, what it wrote is formatted (`format`); before the
-//! session stops, its work is judged (`stop`).
 //!
 //! A call is answered under the session that owns the listener it reached,
-//! never under a session its body names, and its answer is timed for the
-//! session's summary. A failure of the rail is recorded under that session,
-//! or kept as unrecorded when the log does not take it.
+//! never under a session its body names. A failure of the rail is logged
+//! with `tracing::warn!` under that session.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::watch;
 use yunta_core::events::{
-    EventPayload, RailFailedPayload, SessionEvent, StoredEvent, ToolTarget, WriteRefusedPayload,
+    EventPayload, SessionEvent, StoredEvent, ToolTarget, WriteRefusedPayload,
 };
 use yunta_core::fence::{Fence, Refusal, Verdict};
-use yunta_core::rail::answer::{FormatAnswer, HookAnswer, StopAnswer, WriteAnswer, WriteRefusal};
+use yunta_core::rail::answer::{HookAnswer, WriteAnswer, WriteRefusal};
 use yunta_core::rail::hook::{RailFailureCause, RailReport};
-use yunta_core::rail::timing::{Histogram, RailSummaryPayload};
 use yunta_core::rail::{RailAct, RailCall, RailEvent, ROUTE};
-use yunta_core::{Confinement, ModelName, SessionId, Unredactable};
+use yunta_core::{Confinement, SessionId, Unredactable};
 use yunta_storage::StorageError;
 
 use super::session::{RunToolError, SessionTools};
@@ -37,14 +31,14 @@ use super::session::{RunToolError, SessionTools};
 /// What one session's hooks are judged against, the session they are
 /// answered under, and the refusal the log could not keep, if one was.
 ///
-/// The fence and the confinement are set once the session's request is
-/// built, which is before the session is dispatched and so before any hook
-/// can ask.
+/// The fence and the confinement are set before the session is dispatched
+/// and may be widened in place when the engine grants additional scope
+/// between turns of a live session.
 #[derive(Default)]
 pub struct SessionRails {
-    fence: OnceLock<Fence>,
+    fence: Arc<RwLock<Option<Fence>>>,
     /// What the session may write and reach, which its fence is judged beside.
-    confinement: OnceLock<Confinement>,
+    confinement: Arc<RwLock<Option<Confinement>>>,
     /// The most recent refusal whose log append failed. The engine answered
     /// it all the same; the attempt that dispatched the session reads it
     /// and fails with the storage cause.
@@ -52,20 +46,29 @@ pub struct SessionRails {
     /// The session the stream opened last on this listener: a resumed
     /// session replaces the one it continues.
     owner: watch::Sender<Option<SessionId>>,
-    /// The first model a hook call named, which the session's summary reports.
-    model: OnceLock<ModelName>,
-    /// How long each moment's answers took, kept for the session's summary
-    /// and never written to the log.
-    timings: Mutex<BTreeMap<RailEvent, Histogram>>,
 }
 
 impl SessionRails {
     /// Holds the session to `fence`, judged beside `confinement`. A second
-    /// pair is ignored: the one a session was opened with is the one it is
-    /// judged against.
+    /// call leaves the existing values untouched; use [`Self::set_fence`] to
+    /// widen the fence in place on a live session.
     pub fn fence(&self, fence: Fence, confinement: Confinement) {
-        self.fence.get_or_init(|| fence);
-        self.confinement.get_or_init(|| confinement);
+        let mut guard = self.fence.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(fence);
+        }
+        drop(guard);
+        let mut conf = self.confinement.write().unwrap_or_else(|e| e.into_inner());
+        if conf.is_none() {
+            *conf = Some(confinement);
+        }
+    }
+
+    /// Replaces the active fence in place after an engine scope grant on a
+    /// live session so subsequent write hooks immediately see the widened
+    /// scope.
+    pub(crate) fn set_fence(&self, fence: Fence) {
+        *self.fence.write().unwrap_or_else(|e| e.into_inner()) = Some(fence);
     }
 
     /// Names the session this listener serves. The stream calls it at each opening.
@@ -73,9 +76,19 @@ impl SessionRails {
         self.owner.send_replace(Some(session));
     }
 
-    /// The fence and the confinement the session was opened with, once set.
-    pub(super) fn fence_of(&self) -> Option<(&Fence, &Confinement)> {
-        Some((self.fence.get()?, self.confinement.get()?))
+    /// The fence and the confinement the session holds now, once set.
+    pub(super) fn fence_of(&self) -> Option<(Fence, Confinement)> {
+        let fence = self
+            .fence
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let confinement = self
+            .confinement
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        Some((fence, confinement))
     }
 
     /// The session this listener serves, waiting until the stream opens one.
@@ -91,23 +104,6 @@ impl SessionRails {
         self.owner.borrow().clone()
     }
 
-    /// Keeps the first model a hook call named.
-    pub(super) fn hear_model(&self, model: Option<&ModelName>) {
-        if let Some(model) = model {
-            self.model.get_or_init(|| model.clone());
-        }
-    }
-
-    /// Adds the time one moment's answer took to that moment's histogram.
-    pub(super) fn observe(&self, event: RailEvent, took: Duration) {
-        self.timings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(event)
-            .or_default()
-            .observe(took);
-    }
-
     /// The refusal whose log append failed, taken: read once the session
     /// has ended.
     pub(crate) fn take_unrecorded(&self) -> Option<RunToolError> {
@@ -120,19 +116,6 @@ impl SessionRails {
     /// Keeps `error` as the refusal whose log append failed.
     pub(crate) fn left_unrecorded(&self, error: RunToolError) {
         *self.unrecorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-    }
-
-    /// The summary of this session's rail calls: the session they were
-    /// answered under, the first model they named, and how long each moment
-    /// took. `None` when no session has opened on this listener.
-    pub(crate) fn take_summary(&self) -> Option<RailSummaryPayload> {
-        let session_id = self.current_owner()?;
-        let moments = std::mem::take(&mut *self.timings.lock().unwrap_or_else(|e| e.into_inner()));
-        Some(RailSummaryPayload {
-            session_id,
-            model: self.model.get().cloned(),
-            moments,
-        })
     }
 }
 
@@ -152,7 +135,7 @@ impl SessionTools {
         };
         let mut refusals: Vec<Refusal> = Vec::new();
         for path in paths {
-            let Verdict::Refused(refusal) = fence.judge(&self.cwd, path, confinement) else {
+            let Verdict::Refused(refusal) = fence.judge(&self.cwd, path, &confinement) else {
                 continue;
             };
             let target = shown(&refusal.target, &self.cwd);
@@ -170,24 +153,21 @@ impl SessionTools {
         }
     }
 
-    /// Records a failure of the rail under `session`, when one is known, at
-    /// the moment it happened. A log that does not take the record keeps the
-    /// error as unrecorded.
+    /// Logs a failure of the rail under `session`, when one is known, at
+    /// the moment it happened.
     pub(super) async fn failed(
         &self,
         session: Option<&SessionId>,
         event: Option<RailEvent>,
         cause: RailFailureCause,
     ) {
-        let payload = RailFailedPayload {
-            session_id: session.cloned(),
-            event,
-            cause,
-        };
-        let payload = EventPayload::Session(SessionEvent::RailFailed(payload));
-        if let Err(error) = self.append(payload).await {
-            self.rails.left_unrecorded(error);
-        }
+        tracing::warn!(
+            node = %self.node,
+            session_id = ?session,
+            event = ?event,
+            cause = cause.as_str(),
+            "rail call failed"
+        );
     }
 }
 
@@ -227,20 +207,14 @@ async fn answer_moment(
     let Some(call) = read else {
         return unreadable(tools, undecodable, Some(moment)).await;
     };
-    tools.rails.hear_model(call.model.as_ref());
     let Some(session) = tools.rails.owner().await else {
         return unasked_response(&call.act);
     };
-    let started = Instant::now();
-    let response = match call.act {
+    match call.act {
         RailAct::BeforeWrite { paths } => {
             json_response(&tools.before_write(&session, &paths).await)
         }
-        RailAct::AfterWrite { paths } => json_response(&tools.after_write(&session, &paths).await),
-        RailAct::BeforeStop => json_response(&tools.before_stop(&session).await),
-    };
-    tools.rails.observe(moment, started.elapsed());
-    response
+    }
 }
 
 /// `400` for a call that does not read as its route's moment. The first
@@ -279,8 +253,6 @@ fn unasked_response(act: &RailAct) -> Response {
     const WHY: &str = "this listener serves no session";
     match act {
         RailAct::BeforeWrite { .. } => json_response(&WriteAnswer::unasked(WHY)),
-        RailAct::AfterWrite { .. } => json_response(&FormatAnswer::unasked(WHY)),
-        RailAct::BeforeStop => json_response(&StopAnswer::unasked(WHY)),
     }
 }
 

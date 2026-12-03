@@ -1,37 +1,40 @@
-//! One attempt of a task: the session it opens, the scope check on what
-//! it changed, and what it tells `run_task` to do next.
+//! One attempt of a task: opening a live `AgentSession`, driving its
+//! between-turn formatter and criterion/scope loop in place, and reporting
+//! what `run_task` does next.
 
 use std::path::PathBuf;
-use yunta_core::ScopeGlob;
+use yunta_core::{ContentHash, ScopeGlob};
 
 use tokio_util::sync::CancellationToken;
-use yunta_core::events::{
-    AccountLimit, CriterionResult, CriterionUnpassablePayload, FailureCause, LimitSource, Phase,
-    RefusalCause, SessionDeath, SessionRefusal, TaskCause,
-};
+use yunta_core::events::TokenUsage;
 use yunta_core::expansion::Decision;
-use yunta_core::port::{Adapter, Budget, PermissionProfile};
-use yunta_core::protected::{Closing, Protected};
-use yunta_core::{AdapterId, SessionId, Task};
+use yunta_core::fence::Fence;
+use yunta_core::port::{Budget, PermissionProfile, ProviderRuntime};
+use yunta_core::protected::Protected;
+use yunta_core::{FormatNote, RunTool, Task};
 
-use super::criteria::could_not_run;
-use super::judge::{judge, scope_in_force, JudgeEnv, Judgement, Refusals, Settle, Sitting, Work};
+use super::attempt_turns::{
+    apply_in_place_grant, capture_turn_start, close_interrupted, close_non_completed,
+    record_grant_turn, run_between_turns_format, settle_if_requested,
+};
+pub(super) use super::attempt_verdict::failure_stop;
+use super::attempt_verdict::{delta_tokens, interrupted, judge_attempt, verdict};
+use super::dispatch::{DispatchError, Opening, Resume};
+use super::judge::{format_notes_require_turn, state_with_format_notes, Judgement, Settle};
+use super::live::LiveSession;
 use super::memo::Memo;
-use super::open::open_and_dispatch;
-use super::record::{Checked, Recorder};
+use super::open::{check_run_tools, check_unrecorded_rail, map_dispatch_error, prepare_attempt};
+use super::record::Recorder;
 use super::session::{SessionObserver, SessionSetup};
 use super::{AttemptRecord, DispatchOutcome, TaskCycleError, TaskOutcome};
 use crate::process::Supervision;
-use crate::run_tools::TaskAccess;
-use crate::scope_expansion::{consume_request, read_request, ScopeExpansionOutcome};
+use crate::run_tools::{RunToolsSession, TaskAccess};
 
-/// Everything one attempt of [`run_task`](super::run_task) reads: the per-cycle context that
-/// never changes between attempts, so an attempt takes just this and its
-/// number.
+/// Everything one attempt of [`run_task`](super::run_task) reads.
 pub(super) struct AttemptParams<'a> {
     pub(super) task: &'a Task,
     pub(super) instruction: &'a str,
-    pub(super) adapter: &'a dyn Adapter,
+    pub(super) adapter: &'a dyn ProviderRuntime,
     pub(super) node: &'a yunta_core::Node,
     pub(super) unit: &'a crate::worktree::Unit,
     pub(super) budget: Budget,
@@ -40,16 +43,9 @@ pub(super) struct AttemptParams<'a> {
     pub(super) scope_expansion: Option<&'a yunta_core::ScopeExpansion>,
     pub(super) max_expansion_files: usize,
     pub(super) grants: &'a crate::scope_expansion::GrantWindow,
-    /// Every path granted before this attempt: on the log when the cycle
-    /// began, and what the engine granted in the cycle's earlier attempts.
     pub(super) already_granted_paths: &'a [ScopeGlob],
-    /// What the other tasks of the batch may write.
     pub(super) beside: &'a [ScopeGlob],
-    /// What no session of the run may write, as this task's lifted set
-    /// judges it: never written, never granted.
     pub(super) protected: &'a Protected,
-    /// The session this attempt picks back up, and the answer it is told,
-    /// instead of opening a fresh one.
     pub(super) resume: Option<&'a super::Continuing>,
     pub(super) audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
     pub(super) cancel: &'a CancellationToken,
@@ -65,396 +61,421 @@ pub(super) enum AttemptStep {
         outcome: TaskOutcome,
         needs_human_decision: bool,
     },
-    /// Not settled, and the engine widened the task's scope during this
-    /// attempt — record it and dispatch another, which is the first that
-    /// may write what the grant allows.
-    Again(AttemptRecord),
-    /// Not settled, and no grant: record it. `run_task` decides between
-    /// another attempt and the end of the cycle.
+    /// Not settled: record it. `run_task` decides between another attempt
+    /// (when a fresh session is owed) and the end of the cycle.
     Unmet(AttemptRecord),
 }
 
-/// One attempt of the task cycle: opens a fresh session (run tools an offer
-/// that degrades, never a contract), dispatches it, then verifies the result
-/// the engine's own way — the agent's `Completed` never counts, only re-run
-/// criteria and a clean scope diff. Returns what the adapter staged this
-/// attempt alongside the step [`run_task`](super::run_task) acts on.
+/// Mutable state maintained across turns of one live `AgentSession`.
+pub(super) struct TurnLoopState {
+    pub(super) turn_prompt: String,
+    pub(super) last_refused_state: Option<ContentHash>,
+    pub(super) granted: Vec<ScopeGlob>,
+    pub(super) fence: Fence,
+    pub(super) confinement: yunta_core::Confinement,
+    pub(super) extra_records: Vec<AttemptRecord>,
+    pub(super) prev_tokens: TokenUsage,
+    pub(super) next_attempt_no: u32,
+}
+
+impl TurnLoopState {
+    fn new(
+        params: &AttemptParams<'_>,
+        attempt: u32,
+        turn_prompt: String,
+        fence: Fence,
+        confinement: yunta_core::Confinement,
+    ) -> Self {
+        Self {
+            turn_prompt,
+            last_refused_state: None,
+            granted: params.already_granted_paths.to_vec(),
+            fence,
+            confinement,
+            extra_records: Vec::new(),
+            prev_tokens: TokenUsage::default(),
+            next_attempt_no: attempt,
+        }
+    }
+}
+
+struct TurnCtx<'a> {
+    params: &'a AttemptParams<'a>,
+    recorder: &'a Recorder<'a>,
+    access: &'a TaskAccess,
+    run_tools: Option<&'a RunToolsSession>,
+    last_staged: &'a [PathBuf],
+}
+
+/// Runs one attempt of the task cycle on a live `AgentSession`, driving the
+/// in-engine between-turn formatter, criterion/scope judgement, and in-place
+/// `Decision::Grant` loop until the task passes, stops without progress, or
+/// ends on an unrecoverable failure.
 pub(super) async fn run_one_attempt(
     params: &AttemptParams<'_>,
     recorder: Recorder<'_>,
     attempt: u32,
-) -> Result<(Vec<PathBuf>, AttemptStep), TaskCycleError> {
-    let (last_staged, dispatched, access) = open_and_dispatch(params, attempt).await?;
-    // The session the attempt ends in is the one a next attempt picks back up.
-    let session = dispatched.sessions.last().cloned();
-    // A cancelled dispatch ends the cycle right here — no post-check, no
-    // verdict, no retry. The attempt is on record; what the cancellation
-    // means for the task is the caller's decision, because only it knows
-    // which token fired.
-    //
-    // The token is read as well as the outcome: a `join: any` sibling can
-    // win between the session closing and the verdict starting, and every
-    // subprocess the verdict would run is already governed by that same
-    // token — so running it would only produce a "killed before it could
-    // answer" to interpret as a failure. This attempt lost; it did not
-    // fail.
-    let cancelled = matches!(dispatched.outcome, DispatchOutcome::Cancelled)
-        || params.supervision.cancel.is_cancelled();
-    if cancelled {
-        return interrupted(&recorder, attempt, session, dispatched.tokens, last_staged).await;
-    }
-
-    let Some(judgement) =
-        judge_attempt(params, &access, &dispatched.sessions, &last_staged).await?
-    else {
-        return interrupted(&recorder, attempt, session, dispatched.tokens, last_staged).await;
-    };
-    verdict(
+) -> Result<(Vec<PathBuf>, Vec<AttemptRecord>, AttemptStep), TaskCycleError> {
+    let prepared = prepare_attempt(params, attempt).await?;
+    let run_tools = prepared.opened.run_tools;
+    let Some(live) = open_attempt_session(
         params,
-        recorder,
+        prepared.opened.request,
+        prepared.initial_prompt,
+        &prepared.brief,
+        run_tools.as_ref(),
+    )
+    .await?
+    else {
+        let step = interrupted(
+            &recorder,
+            attempt,
+            None,
+            TokenUsage::default(),
+            prepared.last_staged.clone(),
+        )
+        .await?;
+        return Ok((prepared.last_staged, Vec::new(), step));
+    };
+    let state = TurnLoopState::new(
+        params,
         attempt,
+        live.initial_prompt.clone(),
+        prepared.opened.fence,
+        prepared.opened.confinement,
+    );
+    let cx = TurnCtx {
+        params,
+        recorder: &recorder,
+        access: &prepared.access,
+        run_tools: run_tools.as_ref(),
+        last_staged: &prepared.last_staged,
+    };
+    Box::pin(drive_live_turns(&cx, live, state)).await
+}
+
+async fn open_attempt_session<'a>(
+    params: &'a AttemptParams<'a>,
+    request: yunta_core::port::SessionOpenRequest,
+    initial_prompt: String,
+    brief: &'a str,
+    run_tools: Option<&'a RunToolsSession>,
+) -> Result<Option<LiveSession<'a>>, TaskCycleError> {
+    let opening = Opening {
+        task: Some(&params.task.id),
+        arrivals: run_tools.map(RunToolsSession::arrivals),
+        rails: run_tools.map(RunToolsSession::rails),
+        resume: params.resume.map(|c| Resume {
+            session: &c.session,
+            fresh_prompt: Some(brief),
+        }),
+    };
+    LiveSession::open(
+        params.adapter,
+        request,
+        initial_prompt,
+        params.cancel,
+        params.audit,
+        opening,
+    )
+    .await
+    .map_err(|e| map_dispatch_error(&params.task.id, e))
+}
+
+async fn drive_live_turns(
+    cx: &TurnCtx<'_>,
+    mut live: LiveSession<'_>,
+    mut state: TurnLoopState,
+) -> Result<(Vec<PathBuf>, Vec<AttemptRecord>, AttemptStep), TaskCycleError> {
+    loop {
+        let control = match Box::pin(step_live_turn(cx, &mut live, &mut state)).await {
+            Ok(control) => control,
+            Err(err) => {
+                close_on_loop_error(live, false).await;
+                return Err(err);
+            }
+        };
+        match control {
+            TurnLoopControl::Continue => continue,
+            TurnLoopControl::Stop(stop) => {
+                let step = finish_turn_loop(cx, live, &state, stop).await?;
+                return Ok((cx.last_staged.to_vec(), state.extra_records, step));
+            }
+        }
+    }
+}
+
+async fn finish_turn_loop(
+    cx: &TurnCtx<'_>,
+    live: LiveSession<'_>,
+    state: &TurnLoopState,
+    stop: TurnLoopStop,
+) -> Result<AttemptStep, TaskCycleError> {
+    match stop {
+        TurnLoopStop::DispatchError(err) => {
+            if !matches!(err, DispatchError::NotStopped { .. }) {
+                close_on_loop_error(live, false).await;
+            }
+            Err(map_dispatch_error(&cx.params.task.id, err))
+        }
+        TurnLoopStop::RailError(err, stopped) => {
+            close_on_loop_error(live, stopped).await;
+            Err(err)
+        }
+        TurnLoopStop::Interrupted(stopped) => {
+            Box::pin(close_interrupted(
+                cx.params,
+                cx.recorder,
+                cx.run_tools,
+                cx.last_staged,
+                live,
+                stopped,
+                state,
+            ))
+            .await
+        }
+        TurnLoopStop::NonCompleted(outcome, stopped) => {
+            Box::pin(close_non_completed(
+                cx.params,
+                cx.recorder,
+                cx.access,
+                cx.run_tools,
+                cx.last_staged,
+                live,
+                outcome,
+                stopped,
+                state,
+            ))
+            .await
+        }
+        TurnLoopStop::Verdict(summary, judgement) => {
+            Box::pin(close_with_verdict(cx, live, state, summary, *judgement)).await
+        }
+    }
+}
+
+async fn close_on_loop_error(live: LiveSession<'_>, stopped: bool) {
+    if let Err(close_err) = live.close(DispatchOutcome::Cancelled, stopped).await {
+        tracing::warn!(error = %close_err, "failed to close live session after error");
+    }
+}
+
+enum TurnLoopControl {
+    Continue,
+    Stop(TurnLoopStop),
+}
+
+enum TurnLoopStop {
+    DispatchError(DispatchError),
+    RailError(TaskCycleError, bool),
+    Interrupted(bool),
+    NonCompleted(DispatchOutcome, bool),
+    Verdict(String, Box<Judgement>),
+}
+
+async fn step_live_turn(
+    cx: &TurnCtx<'_>,
+    live: &mut LiveSession<'_>,
+    state: &mut TurnLoopState,
+) -> Result<TurnLoopControl, TaskCycleError> {
+    let turn_start_tree = capture_turn_start(cx.params).await;
+    let turn_run = match live.run_turn(state.turn_prompt.clone()).await {
+        Ok(turn_run) => turn_run,
+        Err(err) => return Ok(TurnLoopControl::Stop(TurnLoopStop::DispatchError(err))),
+    };
+    if let Err(err) = check_unrecorded_rail(cx.params, cx.run_tools) {
+        return Ok(TurnLoopControl::Stop(TurnLoopStop::RailError(
+            err,
+            turn_run.stopped_already,
+        )));
+    }
+    if matches!(turn_run.outcome, DispatchOutcome::Cancelled)
+        || cx.params.supervision.cancel.is_cancelled()
+    {
+        return Ok(TurnLoopControl::Stop(TurnLoopStop::Interrupted(
+            turn_run.stopped_already,
+        )));
+    }
+    let DispatchOutcome::Completed { summary } = turn_run.outcome else {
+        return Ok(TurnLoopControl::Stop(TurnLoopStop::NonCompleted(
+            turn_run.outcome,
+            turn_run.stopped_already,
+        )));
+    };
+    finish_completed_live_turn(cx, live, state, turn_start_tree.as_ref(), summary).await
+}
+
+async fn finish_completed_live_turn(
+    cx: &TurnCtx<'_>,
+    live: &mut LiveSession<'_>,
+    state: &mut TurnLoopState,
+    turn_start_tree: Option<&yunta_core::TreeId>,
+    summary: String,
+) -> Result<TurnLoopControl, TaskCycleError> {
+    let format_notes = Box::pin(run_between_turns_format(
+        cx.params,
+        live,
+        state,
+        turn_start_tree,
+    ))
+    .await;
+    let Some(judgement) = Box::pin(judge_attempt(
+        cx.params,
+        cx.access,
+        &state.granted,
+        &live.totals.sessions,
+        cx.last_staged,
+        Settle::Dry,
+    ))
+    .await?
+    else {
+        return Ok(TurnLoopControl::Stop(TurnLoopStop::Interrupted(false)));
+    };
+    Ok(
+        match Box::pin(decide_turn_next(cx, live, state, judgement, &format_notes)).await? {
+            TurnNext::Continue => TurnLoopControl::Continue,
+            TurnNext::Finish(judgement) => {
+                TurnLoopControl::Stop(TurnLoopStop::Verdict(summary, judgement))
+            }
+        },
+    )
+}
+
+async fn close_with_verdict(
+    cx: &TurnCtx<'_>,
+    live: LiveSession<'_>,
+    state: &TurnLoopState,
+    summary: String,
+    judgement: Judgement,
+) -> Result<AttemptStep, TaskCycleError> {
+    let dispatched = live
+        .close(DispatchOutcome::Completed { summary }, false)
+        .await
+        .map_err(|e| map_dispatch_error(&cx.params.task.id, e))?;
+    check_run_tools(cx.params, cx.run_tools, &dispatched).await?;
+    let tokens = delta_tokens(dispatched.tokens, state.prev_tokens);
+    verdict(
+        cx.params,
+        cx.recorder,
+        state.next_attempt_no,
         dispatched,
-        last_staged,
+        tokens,
+        cx.last_staged,
         judgement,
     )
     .await
 }
 
-/// Records what the judgement found on the log, then the attempt as a record,
-/// and returns the step the cycle takes next from it.
-async fn verdict(
-    params: &AttemptParams<'_>,
-    recorder: Recorder<'_>,
-    attempt: u32,
-    dispatched: super::Dispatched,
-    last_staged: Vec<PathBuf>,
-    judgement: Judgement,
-) -> Result<(Vec<PathBuf>, AttemptStep), TaskCycleError> {
-    let succeeded = judgement.closes();
-    let withdrawn = withdrawn_of(succeeded, judgement.request.as_ref());
-    let Judgement {
-        criteria: post_runs,
-        waiting,
-        scope,
-        request: expansion_outcome,
-        unpassable,
-        ..
-    } = judgement;
-    // On the log before anything else happens to this task, so the next
-    // attempt's session can read why this one did not close.
-    let Checked {
-        seq: recorded,
-        results: post_results,
-    } = recorder.post_check(&post_runs, &waiting).await?;
-    recorder.scope(&scope).await?;
-    // The same, for a session that never reported anything at all: it
-    // left no work behind and said how its process went, and the next
-    // attempt would open the same session against the same
-    // configuration. Captured here for the same reason.
-    let session_death = session_death_of(&dispatched.outcome, params.adapter.id());
-    let record = AttemptRecord {
-        attempt,
-        session: dispatched.sessions.last().cloned(),
-        dispatch: dispatched.outcome,
-        tokens: dispatched.tokens,
-        fence_breach: crate::scope::fence_breach(
-            dispatched.fence.as_ref(),
-            dispatched.confinement.as_ref(),
-            &scope,
-        ),
-        post_check: post_runs,
-        post_results,
-        scope,
-        succeeded,
-        scope_expansion: expansion_outcome,
-        withdrawn,
-        recorded,
-    };
-    if record.request_settled() {
-        consume_request(params.unit.worktree.as_path())
-            .await
-            .map_err(|source| TaskCycleError::ScopeExpansion {
-                task: params.task.id.clone(),
-                source,
-            })?;
-    }
-    step_of(params, last_staged, record, unpassable, session_death).await
+enum TurnNext {
+    Continue,
+    Finish(Box<Judgement>),
 }
 
-/// Judges the work an attempt's session left against the scope in force and
-/// the request the session made. `None` when a cancellation landed while the
-/// work was judged: nothing a cut judgement answered is a verdict on the task.
-async fn judge_attempt(
-    params: &AttemptParams<'_>,
-    access: &TaskAccess,
-    sessions: &[SessionId],
-    staged: &[PathBuf],
-) -> Result<Option<Judgement>, TaskCycleError> {
-    // The request the session left is read here and decided by the judgement
-    // on the tree the session left. Nothing is consumed until it is settled.
-    let request = read_request(params.unit.worktree.as_path())
-        .await
-        .map_err(|source| TaskCycleError::ScopeExpansion {
-            task: params.task.id.clone(),
-            source,
-        })?;
-    let declared = access.declared.lock().await.clone();
-    let in_force = scope_in_force(params.task, params.already_granted_paths);
-    let refused = refused_of(params.audit, sessions);
-    // The final diff is evaluated against the declared scope plus any
-    // authorized expansions — never against a denied or escalated request's
-    // paths.
-    let judged = judge(
-        Sitting {
-            work: Work {
-                checkout: params.unit.worktree.as_path(),
-                from: &params.unit.from,
-                staged,
-            },
-            task: Some(params.task),
-            scope: &in_force,
-            request: request.as_ref(),
-            refused,
-            window: Some(params.grants),
-            bounds: Some(access.scope_bounds()),
-            declared: declared.as_ref(),
-            documents: None,
-            env: JudgeEnv {
-                memo: params.memo,
-                protected: params.protected,
-                closing: Closing::Every,
-                supervision: params.supervision,
-            },
-        },
+async fn decide_turn_next(
+    cx: &TurnCtx<'_>,
+    live: &mut LiveSession<'_>,
+    state: &mut TurnLoopState,
+    judgement: Judgement,
+    format_notes: &[FormatNote],
+) -> Result<TurnNext, TaskCycleError> {
+    let needs_fmt_turn = format_notes_require_turn(format_notes);
+    if judgement.closes() && !needs_fmt_turn {
+        return finish_settled(cx, live, state, judgement).await;
+    }
+    if matches!(
+        judgement.request.as_ref().map(|o| &o.decision),
+        Some(Decision::Grant { .. })
+    ) {
+        if let Some(next) = try_in_place_grant(cx, live, state, format_notes).await? {
+            return Ok(next);
+        }
+    }
+    if let Some(prompt) = feedback_turn_prompt(
+        &judgement,
+        cx.run_tools,
+        live,
+        state,
+        format_notes,
+        needs_fmt_turn,
+    ) {
+        state.turn_prompt = prompt;
+        return Ok(TurnNext::Continue);
+    }
+    finish_settled(cx, live, state, judgement).await
+}
+
+async fn finish_settled(
+    cx: &TurnCtx<'_>,
+    live: &LiveSession<'_>,
+    state: &TurnLoopState,
+    judgement: Judgement,
+) -> Result<TurnNext, TaskCycleError> {
+    let final_judgement = settle_if_requested(
+        cx.params,
+        cx.access,
+        &state.granted,
+        &live.totals.sessions,
+        cx.last_staged,
+        judgement,
+    )
+    .await?;
+    Ok(TurnNext::Finish(Box::new(final_judgement)))
+}
+
+fn feedback_turn_prompt(
+    judgement: &Judgement,
+    run_tools: Option<&RunToolsSession>,
+    live: &LiveSession<'_>,
+    state: &mut TurnLoopState,
+    format_notes: &[FormatNote],
+    needs_fmt_turn: bool,
+) -> Option<String> {
+    if !judgement.holds_a_stop() && !needs_fmt_turn {
+        return None;
+    }
+    let hash = state_with_format_notes(judgement, format_notes);
+    if state.last_refused_state.as_ref() == Some(&hash) {
+        return None;
+    }
+    state.last_refused_state = Some(hash);
+    let request_tool = run_tools
+        .map(|rt| rt.called(RunTool::RequestScopeExpansion))
+        .unwrap_or_default();
+    let text = crate::run_tools::words::stop_unfinished(judgement, &request_tool, format_notes);
+    Some(live.redact(&text))
+}
+
+async fn try_in_place_grant(
+    cx: &TurnCtx<'_>,
+    live: &mut LiveSession<'_>,
+    state: &mut TurnLoopState,
+    format_notes: &[FormatNote],
+) -> Result<Option<TurnNext>, TaskCycleError> {
+    let Some(committed) = judge_attempt(
+        cx.params,
+        cx.access,
+        &state.granted,
+        &live.totals.sessions,
+        cx.last_staged,
         Settle::Commit,
     )
-    .await;
-    // A cancellation that lands while the work is judged — a check waiting
-    // for the measurement, a criterion running — cuts the attempt the same
-    // way: nothing it answered is a verdict on the task.
-    if params.supervision.cancel.is_cancelled() {
+    .await?
+    else {
         return Ok(None);
-    }
-    judged.map(Some)
-}
-
-/// Where the judgement reads the refused writes a red criterion may locate: the
-/// observer of an audited node, with the sessions the attempt opened.
-fn refused_of<'a>(
-    audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
-    sessions: &'a [SessionId],
-) -> Refusals<'a> {
-    match audit {
-        Some((observer, node)) => Refusals::Observer {
-            observer,
-            node,
-            sessions,
-        },
-        None => Refusals::None,
-    }
-}
-
-/// The step an attempt tells the cycle to take next, from what its judgement
-/// and its dispatch left: the cycle closes, stops on a cause no retry can pass,
-/// or goes on to another attempt.
-async fn step_of(
-    params: &AttemptParams<'_>,
-    last_staged: Vec<PathBuf>,
-    record: AttemptRecord,
-    unpassable: Option<CriterionUnpassablePayload>,
-    session_death: Option<SessionDeath>,
-) -> Result<(Vec<PathBuf>, AttemptStep), TaskCycleError> {
-    if record.succeeded {
-        return Ok(stop(last_staged, record, TaskOutcome::Done));
-    }
-    // A criterion the session declared impossible ends the cycle before any
-    // retry: no session on this tree could pass it, and no person decides it.
-    if let Some(declared) = unpassable {
-        let cause = TaskCause::CriterionUnpassable { declared };
-        return Ok(stop(last_staged, record, TaskOutcome::Blocked { cause }));
-    }
-    match unclosed_cause(params.adapter.id(), &record, session_death) {
-        // A session whose conversation outgrew the context window leaves its
-        // work to the cycle, which owes it one fresh session (`fresh_session_owed`).
-        Some(TaskCause::SessionRefused(SessionRefusal {
-            cause: RefusalCause::ContextExhausted,
-            ..
-        })) => return Ok((last_staged, AttemptStep::Unmet(record))),
-        Some(cause) => {
-            return stop_unclosed(params.unit, params.task, last_staged, record, cause).await
-        }
-        None => {}
-    }
-    // A grant the engine made itself is the one thing that changes what
-    // the next session can do: the fence refused the write in this one.
-    let granted = record
-        .scope_expansion
-        .as_ref()
-        .is_some_and(|outcome| matches!(outcome.decision, Decision::Grant { .. }));
-    Ok((
-        last_staged,
-        match granted {
-            true => AttemptStep::Again(record),
-            false => AttemptStep::Unmet(record),
-        },
-    ))
-}
-
-/// The cause an attempt that did not close stops the cycle on, if one does.
-fn unclosed_cause(
-    adapter: &AdapterId,
-    record: &AttemptRecord,
-    session_death: Option<SessionDeath>,
-) -> Option<TaskCause> {
-    // A criterion that never answered is the environment's, not the
-    // work's: the next session would change the tree, never whether the
-    // engine can run the command. The cycle stops here and says which.
-    let unrunnable: Vec<CriterionResult> = record
-        .post_results
-        .iter()
-        .filter(|result| could_not_run(result.exit_code).is_some())
-        .cloned()
-        .collect();
-    if !unrunnable.is_empty() {
-        return Some(TaskCause::Unrunnable { runs: unrunnable });
-    }
-    // A session that died says so instead of leaving the tail to report
-    // criteria that were never run.
-    if let Some(died) = session_death {
-        return Some(TaskCause::SessionDied(died));
-    }
-    // A session that refused the request, or whose account reached its
-    // limit, ends the cycle here, with the criteria judged above: the
-    // engine never trusts the session's own verdict, and no other session
-    // is opened on the same request.
-    failure_stop(adapter, &record.dispatch)
-}
-
-/// The death of a session that ended without reporting anything: it left no
-/// work behind and said how its process went, and the next attempt would open
-/// the same session against the same configuration. `None` for every other end.
-fn session_death_of(dispatch: &DispatchOutcome, adapter: &AdapterId) -> Option<SessionDeath> {
-    match dispatch {
-        DispatchOutcome::Crashed { exit } => Some(SessionDeath {
-            adapter: adapter.clone(),
-            exit: exit.clone(),
-        }),
-        _ => None,
-    }
-}
-
-/// The cause a session that ended in a failure stops the cycle with: its
-/// refusal, or its account's limit, with the message the adapter gave. `None`
-/// for every other end.
-pub(super) fn failure_stop(adapter: &AdapterId, dispatch: &DispatchOutcome) -> Option<TaskCause> {
-    let DispatchOutcome::Failed { error, cause } = dispatch else {
-        return None;
     };
-    let message = yunta_core::describe(error);
-    Some(match cause {
-        FailureCause::Refused(cause) => TaskCause::SessionRefused(SessionRefusal {
-            adapter: adapter.clone(),
-            cause: cause.clone(),
-            message,
-        }),
-        FailureCause::Limit { resets_at } => TaskCause::SessionLimited(AccountLimit {
-            source: LimitSource::Session {
-                adapter: adapter.clone(),
-            },
-            resets_at: *resets_at,
-            message,
-        }),
-    })
-}
-
-/// The paths an escalation leaves unanswered when its task closes: nobody
-/// decides it once the task is done, so it is withdrawn. `None` for any
-/// other request, and for an attempt that did not close.
-fn withdrawn_of(
-    succeeded: bool,
-    outcome: Option<&ScopeExpansionOutcome>,
-) -> Option<Vec<ScopeGlob>> {
-    match outcome.map(|outcome| &outcome.decision) {
-        Some(Decision::Escalate { paths, .. }) if succeeded => Some(paths.clone()),
-        _ => None,
+    if let Some(Decision::Grant { paths, .. }) = committed.request.as_ref().map(|o| &o.decision) {
+        let granted_paths = paths.clone();
+        record_grant_turn(cx.params, cx.recorder, live, state, committed).await?;
+        apply_in_place_grant(
+            cx.params,
+            cx.access,
+            cx.run_tools,
+            live,
+            state,
+            granted_paths,
+            format_notes,
+        );
+        return Ok(Some(TurnNext::Continue));
     }
-}
-
-/// The step that ends the cycle with `outcome`. No person decides an attempt
-/// that stops here, so the step never asks for one.
-fn stop(
-    last_staged: Vec<PathBuf>,
-    record: AttemptRecord,
-    outcome: TaskOutcome,
-) -> (Vec<PathBuf>, AttemptStep) {
-    let step = AttemptStep::Stop {
-        record,
-        outcome,
-        needs_human_decision: false,
-    };
-    (last_staged, step)
-}
-
-/// The step that ends the cycle without closing its task, for a cause the
-/// attempt cannot be retried past. A request the attempt left pending is owed
-/// a person's decision there, as it is when a cycle ends unclosed: the request
-/// leaves the checkout and the cycle reports `ScopeDecisionOwed`.
-async fn stop_unclosed(
-    unit: &crate::worktree::Unit,
-    task: &Task,
-    last_staged: Vec<PathBuf>,
-    record: AttemptRecord,
-    cause: TaskCause,
-) -> Result<(Vec<PathBuf>, AttemptStep), TaskCycleError> {
-    if !record.escalated() {
-        return Ok(stop(last_staged, record, TaskOutcome::Blocked { cause }));
-    }
-    consume_request(unit.worktree.as_path())
-        .await
-        .map_err(|source| TaskCycleError::ScopeExpansion {
-            task: task.id.clone(),
-            source,
-        })?;
-    let step = AttemptStep::Stop {
-        record,
-        outcome: TaskOutcome::Blocked {
-            cause: TaskCause::ScopeDecisionOwed,
-        },
-        needs_human_decision: true,
-    };
-    Ok((last_staged, step))
-}
-
-/// An attempt a cancellation cut: nothing was checked, and the log says so in
-/// the attempt's own place — an empty post-check and an empty scope audit.
-/// What the cancellation means for the task is the caller's decision, because
-/// only it knows which token fired.
-async fn interrupted(
-    recorder: &Recorder<'_>,
-    attempt: u32,
-    session: Option<yunta_core::SessionId>,
-    tokens: yunta_core::events::TokenUsage,
-    last_staged: Vec<PathBuf>,
-) -> Result<(Vec<PathBuf>, AttemptStep), TaskCycleError> {
-    let scope = crate::scope::ScopeCheckResult::default();
-    let Checked {
-        seq: recorded,
-        results: post_results,
-    } = recorder.criteria(Phase::Post, &[]).await?;
-    recorder.scope(&scope).await?;
-    let record = AttemptRecord {
-        attempt,
-        session,
-        dispatch: DispatchOutcome::Cancelled,
-        tokens,
-        fence_breach: None,
-        post_check: Vec::new(),
-        post_results,
-        scope,
-        succeeded: false,
-        scope_expansion: None,
-        withdrawn: None,
-        recorded,
-    };
-    Ok(stop(last_staged, record, TaskOutcome::Interrupted))
+    Ok(Some(TurnNext::Finish(Box::new(committed))))
 }

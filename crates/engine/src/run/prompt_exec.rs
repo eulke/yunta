@@ -1,34 +1,26 @@
-//! `kind: prompt` — one agent session: its prompt, its runner, the
-//! per-run tools it may mount, and the orphaned session it may resume.
+//! `kind: prompt` — one agent node: its context, its prompt, a live
+//! `AgentSession` with an in-engine between-turn formatter and judgement
+//! loop, and the close that verifies what it declared.
 
 use std::path::PathBuf;
 
 use tokio_util::sync::CancellationToken;
-use yunta_core::events::EventPayload;
-use yunta_core::events::Failure;
-use yunta_core::events::NodeOutcome;
-use yunta_core::events::OrphanedSession;
 use yunta_core::events::{
-    AccountLimit, EngineError, EngineStep, FailureCause, LimitSource, SessionRefusal,
+    EngineError, EngineStep, EventPayload, Failure, NodeOutcome, OrphanedSession, SessionEvent,
 };
-use yunta_core::port::{AgentError, SessionRequest};
-use yunta_core::{AdapterId, Node, PromptSource};
+use yunta_core::port::ProviderRuntime;
+use yunta_core::{Node, PromptSource};
 
-use crate::run_dir::Opening;
-use crate::run_tools::{unrecorded_storage_cause, RunToolsSession};
-use crate::task_cycle::{
-    dispatch_session, not_stopped_failure, DispatchError, DispatchOutcome, Dispatched, SessionSetup,
-};
+use crate::run_dir::Opening as StagingOpening;
+use crate::task_cycle::{DispatchOutcome, Dispatched, SessionSetup};
 
-use super::node_close::{
-    close_node, fail_unstopped, fail_with_staged, fail_with_tokens_staged, Close,
-};
+use super::node_close::{close_node, fail_with_staged, fail_with_tokens_staged, Close};
 use super::node_exec::{cancelled_end, open_staging, render_or_fail, session_profile, NodeEnd};
+use super::prompt_stretch::{dispatch_node_session, session_failure};
 use super::runner_resolve::{report_declarative_network, resolve_node_runner};
 use super::session_plan::{OpenSessionError, OpenedSession};
 use super::step::Step;
 use super::{RunCtx, RunError};
-use yunta_core::events::SessionEvent;
 
 /// The node's prompt text: frozen file content from the manifest when the
 /// workflow declared `{file: ...}`, the inline string otherwise — never a
@@ -79,13 +71,10 @@ async fn assemble_prompt(
 
 /// The session an orphaned node picks back up under
 /// `on_interrupt: resume_session`, if any.
-///
-/// Anything less than a clean resume — no capability, no recorded
-/// session — degrades to a fresh session WITH an event, never silently.
 async fn resume_target(
     ctx: &RunCtx<'_>,
     node: &Node,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn ProviderRuntime,
 ) -> Result<Option<yunta_core::SessionId>, RunError> {
     let policy = node
         .on_interrupt
@@ -94,8 +83,6 @@ async fn resume_target(
         return Ok(None);
     }
     let state = ctx.run_view().await?.state;
-    // A session that worked in the run's own tree started in the checkout
-    // the run left behind when it woke somewhere else.
     let left_behind = !crate::audits(node) && state.run.moved_on_waking();
     let orphaned = state
         .nodes
@@ -116,10 +103,6 @@ async fn resume_target(
                 crate::run::capability::Decision::Refused(error) => return Err(error),
             }
         }
-        // The capability is not what is missing here — there is nothing
-        // to resume, or nothing to resume from where the run now works.
-        // The run still says so, with the same fallback it took, so a
-        // reader knows the interrupted node started over.
         Some(_) => starts_over(ctx, node, adapter).await?,
         None => {}
     }
@@ -131,7 +114,7 @@ async fn resume_target(
 async fn starts_over(
     ctx: &RunCtx<'_>,
     node: &Node,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn ProviderRuntime,
 ) -> Result<(), RunError> {
     ctx.emit(
         Some(&node.id),
@@ -147,16 +130,14 @@ async fn starts_over(
     Ok(())
 }
 
-/// One `kind: prompt` node: its context, its prompt, one session, and
-/// the close that verifies what it declared.
+/// One `kind: prompt` node: its context, its prompt, its multi-turn session,
+/// and the close that verifies what it declared.
 pub(super) async fn execute_prompt(
     ctx: &RunCtx<'_>,
     node: &Node,
     prompt: &PromptSource,
     cancel: &CancellationToken,
 ) -> Result<NodeEnd, RunError> {
-    // The runner first: what the session is shown names the run's tools
-    // the way its CLI does, and only the runner says which CLI that is.
     let chosen = match resolve_node_runner(ctx, node).await? {
         Step::Value(chosen) => chosen,
         Step::Ended(end) => return Ok(end),
@@ -177,23 +158,28 @@ pub(super) async fn execute_prompt(
         Ok(opened) => opened,
         Err(end) => return Ok(end),
     };
-    let (dispatched, staged) =
-        match dispatch_node_session(ctx, node, adapter.as_ref(), opened, cancel).await? {
-            Step::Value(session) => session,
-            Step::Ended(end) => return Ok(end),
-        };
+    let (dispatched, staged) = match Box::pin(dispatch_node_session(
+        ctx,
+        node,
+        adapter.as_ref(),
+        &setup,
+        opened,
+        cancel,
+    ))
+    .await?
+    {
+        Step::Value(session) => session,
+        Step::Ended(end) => return Ok(end),
+    };
     close_on_outcome(ctx, node, adapter.as_ref(), dispatched, &staged).await
 }
 
-/// The node's one session, opened on its adapter. A session the engine cannot
-/// confine, and a node that cannot proceed without the run tools it declared,
-/// are both refused here, before a token is spent, and the node ends on the
-/// cause.
+/// The node's session parameters and run-tools listener, opened on its runtime.
 async fn open_node_session(
     ctx: &RunCtx<'_>,
     node: &Node,
     setup: &SessionSetup,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn ProviderRuntime,
     rendered: String,
 ) -> Result<Result<OpenedSession, NodeEnd>, RunError> {
     let opened = super::session_plan::open_session(
@@ -212,20 +198,14 @@ async fn open_node_session(
     .await;
     match opened {
         Ok(opened) => Ok(Ok(opened)),
-        // A node that cannot proceed without the run tools it declared:
-        // refused before a token is spent, naming what has no way in.
         Err(OpenSessionError::RunTools(error)) => {
             let failure = error.failure();
             Ok(Err(super::node_close::fail(ctx, node, failure).await?))
         }
-        // A session the engine cannot confine is refused the same way, naming
-        // what the confinement could not hold.
         Err(OpenSessionError::Confinement(confinement)) => {
             let failure = Failure::Confinement { confinement };
             Ok(Err(super::node_close::fail(ctx, node, failure).await?))
         }
-        // A session that finds its staged record already taken is an engine
-        // fault: the node closes naming it, with no token spent.
         Err(OpenSessionError::AlreadyStaged) => {
             let failure = Failure::EngineFailed {
                 engine_error: EngineError::Step {
@@ -239,98 +219,14 @@ async fn open_node_session(
     }
 }
 
-/// The one session of an attempt, dispatched: how it resumes, what it is told,
-/// the staging it writes into, and the drive to its outcome. Returns what the
-/// session ended on and the files its adapter staged for itself, or the node's
-/// end when the session could not be stopped.
-async fn dispatch_node_session(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    adapter: &dyn yunta_core::port::Adapter,
-    opened: OpenedSession,
-    cancel: &CancellationToken,
-) -> Result<Step<(Dispatched, Vec<PathBuf>)>, RunError> {
-    let OpenedSession { request, run_tools } = opened;
-    let continuing = ctx.unit.and_then(|mine| mine.continues);
-    let resume_session = resume_and_stage(ctx, node, adapter, continuing).await?;
-    let staged = adapter.staged_paths(&request);
-    let (request, brief) =
-        attempt_request(ctx, node, request, run_tools.as_ref(), continuing).await?;
-    let dispatched = match dispatch_session(
-        adapter,
-        request,
-        cancel,
-        Some((ctx as &dyn crate::task_cycle::SessionObserver, &node.id)),
-        attempt_opening(
-            run_tools.as_ref(),
-            resume_session.as_ref(),
-            continuing,
-            &brief,
-        ),
-    )
-    .await
-    {
-        Ok(dispatched) => dispatched,
-        Err(error) => return Ok(Step::Ended(dispatch_failed(ctx, node, error).await?)),
-    };
-    crate::task_cycle::record_unlisted_tools(
-        Some((ctx as &dyn crate::task_cycle::SessionObserver, &node.id)),
-        adapter.id(),
-        run_tools.as_ref(),
-        &dispatched,
-    )
-    .await
-    .map_err(RunError::Storage)?;
-    // A refusal the engine answered and could not write fails the node with
-    // the storage cause the log gave it, as an attempt fails.
-    let unrecorded = run_tools
-        .as_ref()
-        .and_then(|session| unrecorded_storage_cause(session.rails()));
-    if let Some(source) = unrecorded {
-        return Err(RunError::Storage(source));
-    }
-    Ok(Step::Value((dispatched, staged)))
-}
-
-/// The end of a dispatch that failed. A session the engine could not stop ends
-/// the node with that fact and with what the session spent, not with a run
-/// error; every other failure is the run's.
-async fn dispatch_failed(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    error: DispatchError,
-) -> Result<NodeEnd, RunError> {
-    match error {
-        DispatchError::NotStopped {
-            detail,
-            release,
-            tokens,
-            ..
-        } => {
-            let failure = not_stopped_failure(&detail, release.as_deref());
-            fail_unstopped(ctx, node, failure, tokens).await
-        }
-        DispatchError::Adapter(source) | DispatchError::Release(source) => Err(RunError::Spawn {
-            node: node.id.clone(),
-            source,
-        }),
-        DispatchError::Audit(source) => Err(RunError::Storage(source)),
-    }
-}
-
 /// The session an attempt picks back up, if it picks one up, and the staging
-/// it writes into. A session continuing here keeps what it wrote, and any
-/// other session opens on nothing, so no earlier attempt's file closes this
-/// one. Only here is the answer known: it takes the node's policy, the log,
-/// and the runner this node just resolved.
-async fn resume_and_stage(
+/// it writes into.
+pub(super) async fn resume_and_stage(
     ctx: &RunCtx<'_>,
     node: &Node,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn ProviderRuntime,
     continuing: Option<&crate::task_cycle::Continuing>,
 ) -> Result<Option<yunta_core::SessionId>, RunError> {
-    // An attempt picking up the session a person answered resumes it, told
-    // the answer; an interrupted one resumes under its policy.
     let resume_session = match continuing {
         Some(continuing) => Some(continuing.session.clone()),
         None => resume_target(ctx, node, adapter).await?,
@@ -339,77 +235,44 @@ async fn resume_and_stage(
         ctx,
         node,
         match resume_session {
-            Some(_) => Opening::ContinuedSession,
-            None => Opening::Fresh,
+            Some(_) => StagingOpening::ContinuedSession,
+            None => StagingOpening::Fresh,
         },
     )
     .await?;
     Ok(resume_session)
 }
 
-/// The request one attempt hands over, and the brief it is told. A fresh
-/// session a person sent back here is told why, and a session picked back up
-/// is told the answer to what it asked.
-async fn attempt_request(
+/// The initial prompt one attempt hands over, and the brief it falls back to
+/// if a resumed session cannot be picked up.
+pub(super) async fn attempt_prompts(
     ctx: &RunCtx<'_>,
     node: &Node,
-    request: SessionRequest,
-    run_tools: Option<&RunToolsSession>,
+    rendered_prompt: String,
+    run_tools: Option<&crate::run_tools::RunToolsSession>,
     continuing: Option<&crate::task_cycle::Continuing>,
-) -> Result<(SessionRequest, String), RunError> {
-    // A fresh session a person sent back here is told why — their review, or
-    // the tests it wrote that they accepted are wrong — and where what the
-    // node handed over is: a session picked back up has both already, and is
-    // told only the answer.
+) -> Result<(String, String), RunError> {
     let sent_back = super::continuation::sent_back(ctx, &node.id).await?;
     let brief = match &sent_back {
-        Some(notice) => format!("{}{notice}", request.prompt),
-        None => request.prompt.clone(),
+        Some(notice) => format!("{rendered_prompt}{notice}"),
+        None => rendered_prompt,
     };
-    let request = match continuing {
-        Some(continuing) => super::session_plan::with_prompt(
-            request,
-            crate::run_tools::continuation_notice(
-                run_tools,
-                &continuing.answer,
-                crate::run_tools::Asker::Node,
-            ),
+    let initial = match continuing {
+        Some(continuing) => crate::run_tools::continuation_notice(
+            run_tools,
+            &continuing.answer,
+            crate::run_tools::Asker::Node,
         ),
-        None if sent_back.is_some() => super::session_plan::with_prompt(request, brief.clone()),
-        None => request,
+        None => brief.clone(),
     };
-    Ok((request, brief))
+    Ok((initial, brief))
 }
 
-/// How the attempt's session opens: the run tools whose calls say what reached
-/// the server, and the conversation it picks back up, with the brief a fresh
-/// session would be given.
-fn attempt_opening<'a>(
-    run_tools: Option<&'a RunToolsSession>,
-    resume: Option<&'a yunta_core::SessionId>,
-    continuing: Option<&crate::task_cycle::Continuing>,
-    brief: &'a str,
-) -> crate::task_cycle::Opening<'a> {
-    crate::task_cycle::Opening {
-        task: None,
-        arrivals: run_tools.map(RunToolsSession::arrivals),
-        rails: run_tools.map(RunToolsSession::rails),
-        // A continued session has the brief to fall back on; an
-        // interrupted one was already checked to be resumable.
-        resume: resume.map(|session| crate::task_cycle::Resume {
-            session,
-            fresh_prompt: continuing.map(|_| brief),
-        }),
-    }
-}
-
-/// How an attempt's one session ended, closed into the node: the summary a
-/// completed session leaves, or the failure, the budget stop, or the
-/// cancellation that ended it otherwise.
+/// How an attempt's session ended, closed into the node.
 async fn close_on_outcome(
     ctx: &RunCtx<'_>,
     node: &Node,
-    adapter: &dyn yunta_core::port::Adapter,
+    adapter: &dyn ProviderRuntime,
     dispatched: Dispatched,
     staged: &[PathBuf],
 ) -> Result<NodeEnd, RunError> {
@@ -425,10 +288,6 @@ async fn close_on_outcome(
             let failure = session_failure(adapter.id(), error, cause);
             fail_with_staged(ctx, node, failure, tokens, staged).await
         }
-        // No terminal event means the engine records the death — the
-        // adapter never invents a terminal of its own — with how the
-        // process went, which is what a reader needs to tell a CLI that
-        // refused its configuration from one that merely stopped.
         DispatchOutcome::Crashed { exit } => {
             let death = Failure::session_died(adapter.id().clone(), exit);
             fail_with_staged(ctx, node, death, tokens, staged).await
@@ -437,29 +296,5 @@ async fn close_on_outcome(
             fail_with_tokens_staged(ctx, node, cause, tokens, staged).await
         }
         DispatchOutcome::Cancelled => cancelled_end(ctx, node).await,
-    }
-}
-
-/// The failure a session that failed on its own leaves on its node: the
-/// account's limit the adapter named, or the refusal it gave, each with
-/// the adapter's own message.
-fn session_failure(adapter: &AdapterId, error: AgentError, cause: FailureCause) -> Failure {
-    match cause {
-        FailureCause::Limit { resets_at } => Failure::Limit {
-            limit: AccountLimit {
-                source: LimitSource::Session {
-                    adapter: adapter.clone(),
-                },
-                resets_at,
-                message: error.message,
-            },
-        },
-        FailureCause::Refused(cause) => Failure::SessionRefused {
-            session_refused: SessionRefusal {
-                adapter: adapter.clone(),
-                cause,
-                message: error.message,
-            },
-        },
     }
 }

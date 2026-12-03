@@ -31,6 +31,6 @@
                                  | global-pack-install post: 1 criterion ; red ; `cargo test --workspace --test pack...
                                  | global-pack-install asks for crates/cli/src/commands/pack_audit.rs
                                  | failed: 1 request owes a person's decision about scope: task `global-pack-install...
- 14.1M tokens __:._#_________ ; 49m36s at work ; 25m05s waiting on you
+ 14.1M tokens __:._#_________ ; 48m37s at work ; 25m05s waiting on you
  ? Q78GRR needs you: a task asks to touch a path outside its scope  ; a go there
  j k node ; f follow it ; s stats ; q field                                                         / anything ; ? keys

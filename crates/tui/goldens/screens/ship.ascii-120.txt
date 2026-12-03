@@ -31,6 +31,6 @@
                                  | |
                                  | | * approve  On to `pr`: opens the pull request on github eulke/yunta
                                  | |   abort    Pause here: nothing runs; this decision stays open
- 27.1M tokens __.._#___._____ ; 1h12m at work ; 39m51s waiting on you
+ 27.1M tokens __.._#___._____ ; 1h08m at work ; 39m51s waiting on you
 
  j k choose ; enter answer ; n add a note ; r read the plan ; esc leave it waiting                  / anything ; ? keys

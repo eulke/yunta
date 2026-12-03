@@ -42,16 +42,23 @@ async fn a_call_that_does_not_read_or_bears_no_token_is_recorded_once_per_cause(
         let unsigned = post_rail(&stranger, "/rail/before-write", "{}");
         assert!(unsigned.starts_with("HTTP/1.1 401"), "{unsigned}");
     }
+    let before_stop = post_rail(&endpoint, "/rail/before-stop", "{}");
+    assert!(before_stop.starts_with("HTTP/1.1 404"), "{before_stop}");
+    let after_write = post_rail(&endpoint, "/rail/after-write", "{}");
+    assert!(after_write.starts_with("HTTP/1.1 404"), "{after_write}");
     let recorded = host
         .events()
         .iter()
         .filter(|event| {
             event
                 .payload()
-                .is_some_and(|p| p.kind_name() == "rail_failed")
+                .is_some_and(|p| p.kind_name() == "write_refused")
         })
         .count();
-    assert_eq!(recorded, 2, "one 400 and one 401, each once");
+    assert_eq!(
+        recorded, 0,
+        "unreadable/unsigned calls do not record refusals"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

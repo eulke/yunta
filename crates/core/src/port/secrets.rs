@@ -1,10 +1,10 @@
 //! What a session holds that no reader may be shown, gathered into the one
 //! redactor that takes it out of what the session says.
 
-use super::SessionRequest;
+use super::SessionOpenRequest;
 use crate::Redactor;
 
-impl SessionRequest {
+impl SessionOpenRequest {
     /// Takes out of a session's words every secret the session holds: each
     /// declared secret its environment binds, the token of its run tools, and
     /// the token its hooks reach the engine with. The adapter puts the hooks'

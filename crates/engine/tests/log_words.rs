@@ -181,9 +181,8 @@ async fn a_scope_request_put_to_a_person_keeps_its_paths_as_data() {
     );
     let mut fixture = plan_session(&tasks);
     fixture.push_str(&requesting_session("task-h"));
-    for _ in 0..2 {
-        fixture.push_str("  - match_prompt_contains: \"task-h\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-h }\n");
-    }
+    fixture.push_str("  - match_prompt_contains: \"task-h\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-h }\n");
+    fixture.push_str("  - match_prompt_contains: \"was granted: b.txt\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-h }\n");
     let person = ScriptedInteraction::new(yunta_core::events::HumanChoice {
         option: "grant".into(),
         by: "lead".into(),

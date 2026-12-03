@@ -7,7 +7,7 @@
 
    + grill                  36s  | spec ; prompt                                             planner on mock/gpt-6-luna
    + brief                  22s  |
-   - plan                        |   It has not run yet.
+   | plan                        |   It has not run yet.
  * . spec                        |
    . approve-plan                |
    . implement                   |

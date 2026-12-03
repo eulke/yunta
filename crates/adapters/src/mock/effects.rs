@@ -6,27 +6,24 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use yunta_core::fence::{Fence, Verdict};
-use yunta_core::port::SessionRequest;
-use yunta_core::rail::answer::{FormatAnswer, HookAnswer, WriteAnswer};
+use yunta_core::port::SessionOpenRequest;
+use yunta_core::rail::answer::{HookAnswer, WriteAnswer};
 use yunta_core::rail::hook::{settle, RailFailure};
 use yunta_core::rail::window::{AskBudget, Wait};
 use yunta_core::rail::{RailEndpoint, RailEvent};
 use yunta_core::{AdapterError, FenceLevel, Result, SessionId};
 
-use super::fixture::{MockEffect, SessionScript, Via};
-use super::{MockAdapter, ID};
+use super::fixture::{MockEffect, Via};
+use super::ID;
 use crate::dialect::DialectName;
 
-/// A session's effects, each asked of the engine before it is written, as
+/// A turn's effects, each asked of the engine before it is written, as
 /// the CLI's own write hook asks.
 pub(super) struct Asked {
     pub(super) dialect: DialectName,
     pub(super) rail: RailEndpoint,
     pub(super) cwd: PathBuf,
     pub(super) effects: Vec<MockEffect>,
-    /// Whether the engine formats what is written: each write that lands
-    /// is then told to it, as a CLI's after-write hook does.
-    pub(super) formats: bool,
 }
 
 impl Asked {
@@ -53,20 +50,16 @@ impl Asked {
                 continue;
             }
             write_effect(&self.cwd, effect).map_err(|e| e.to_string())?;
-            if self.formats {
-                ask_hook::<FormatAnswer>(self.dialect, &self.rail, session, &effect.path).await;
-            }
         }
         Ok(())
     }
 }
 
-/// Asks the engine about one moment of a session, as its CLI's hook asks: the
-/// stdin the CLI sends is decoded by the dialect's codec, and the engine's
-/// answer is settled as the real hook settles it, within the moment's window.
-/// A write's answer is due within the write window and a stop's within the
-/// judgement. A call that cannot be asked gets the moment's unasked answer,
-/// so no moment fails the session.
+/// Asks the engine about a write, as its CLI's hook asks: the stdin the CLI
+/// sends is decoded by the dialect's codec, and the engine's answer is
+/// settled as the real hook settles it, within the write window. A call
+/// that cannot be asked gets the moment's unasked answer, so no write fails
+/// the session.
 pub(super) async fn ask_hook<A: HookAnswer + Send + 'static>(
     dialect: DialectName,
     rail: &RailEndpoint,
@@ -85,10 +78,7 @@ pub(super) async fn ask_hook<A: HookAnswer + Send + 'static>(
         )),
     };
     let wait = match A::MOMENT {
-        RailEvent::BeforeStop => Wait::Judgement,
-        RailEvent::BeforeWrite | RailEvent::AfterWrite => {
-            Wait::Write(AskBudget::from_process_start(Instant::now()))
-        }
+        RailEvent::BeforeWrite => Wait::Write(AskBudget::from_process_start(Instant::now())),
     };
     let rail = rail.clone();
     tokio::task::spawn_blocking(move || settle::<A>(Ok(&rail), call, wait))
@@ -96,56 +86,58 @@ pub(super) async fn ask_hook<A: HookAnswer + Send + 'static>(
         .unwrap_or_else(|e| A::unasked(&format!("the {} hook did not finish: {e}", A::MOMENT)))
 }
 
-impl MockAdapter {
-    /// Whether an effect lands. A command effect lands by the confinement's
-    /// judgement of its write by directory, as a filesystem sandbox judges it.
-    /// A tool effect under a filesystem fence lands by the same judgement of
-    /// its path: that sandbox knows nothing of globs, so no scope is judged
-    /// here. A fence judged per tool call, or none at all, lets a tool effect
-    /// land, and the engine's rail or its post-check judges what follows.
-    fn lands(&self, req: &SessionRequest, effect: &MockEffect) -> bool {
-        match effect.via {
-            Via::Command => req
-                .confinement
-                .command_may_write(&req.cwd, &req.cwd.join(&effect.path)),
-            Via::Tool => match self.capabilities.fence {
-                FenceLevel::None | FenceLevel::ToolCalls => true,
-                FenceLevel::Filesystem => matches!(
-                    Fence::everything(req.fence.advice).judge(
-                        &req.cwd,
-                        &effect.path,
-                        &req.confinement
-                    ),
-                    Verdict::Allowed
-                ),
-            },
-        }
+/// Whether an effect lands. A command effect lands by the confinement's
+/// judgement of its write by directory, as a filesystem sandbox judges it.
+/// A tool effect under a filesystem fence lands by the same judgement of
+/// its path: that sandbox knows nothing of globs, so no scope is judged
+/// here. A fence judged per tool call, or none at all, lets a tool effect
+/// land, and the engine's rail or its post-check judges what follows.
+fn lands(req: &SessionOpenRequest, fence_level: FenceLevel, effect: &MockEffect) -> bool {
+    match effect.via {
+        Via::Command => req
+            .confinement
+            .command_may_write(&req.cwd, &req.cwd.join(&effect.path)),
+        Via::Tool => match fence_level {
+            FenceLevel::None | FenceLevel::ToolCalls => true,
+            FenceLevel::Filesystem => matches!(
+                Fence::everything(req.fence.advice).judge(&req.cwd, &effect.path, &req.confinement),
+                Verdict::Allowed
+            ),
+        },
     }
+}
 
-    /// The effects a session that asks the engine per write is handed: every
-    /// tool effect, which the rail judges as it is asked, and each command
-    /// effect that lands, since no hook sees a command's write.
-    pub(super) fn landing(&self, req: &SessionRequest, effects: &[MockEffect]) -> Vec<MockEffect> {
-        effects
-            .iter()
-            .filter(|effect| effect.via == Via::Tool || self.lands(req, effect))
-            .cloned()
-            .collect()
-    }
+/// The effects a session that asks the engine per write is handed: every
+/// tool effect, which the rail judges as it is asked, and each command
+/// effect that lands, since no hook sees a command's write.
+pub(super) fn landing(
+    req: &SessionOpenRequest,
+    fence_level: FenceLevel,
+    effects: &[MockEffect],
+) -> Vec<MockEffect> {
+    effects
+        .iter()
+        .filter(|effect| effect.via == Via::Tool || lands(req, fence_level, effect))
+        .cloned()
+        .collect()
+}
 
-    /// Applies one session's effects under the request's `cwd`, leaving out
-    /// the ones that do not land: a write the fence or the confinement refuses
-    /// is blocked before it lands. A refused write is reported by nothing, as
-    /// a CLI's own sandbox reports nothing.
-    pub(super) fn apply_effects(&self, script: &SessionScript, req: &SessionRequest) -> Result<()> {
-        for effect in &script.effects {
-            if !self.lands(req, effect) {
-                continue;
-            }
-            write_effect(&req.cwd, effect)?;
+/// Applies one turn's effects under the request's `cwd`, leaving out
+/// the ones that do not land: a write the fence or the confinement refuses
+/// is blocked before it lands. A refused write is reported by nothing, as
+/// a CLI's own sandbox reports nothing.
+pub(super) fn apply_effects(
+    effects: &[MockEffect],
+    req: &SessionOpenRequest,
+    fence_level: FenceLevel,
+) -> Result<()> {
+    for effect in effects {
+        if !lands(req, fence_level, effect) {
+            continue;
         }
-        Ok(())
+        write_effect(&req.cwd, effect)?;
     }
+    Ok(())
 }
 
 /// Writes one scripted effect under `cwd`, creating what it lies under.

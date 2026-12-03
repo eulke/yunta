@@ -10,8 +10,6 @@ use super::*;
 async fn judging_rail(judge: Judge) -> RailEndpoint {
     let app = Router::new()
         .route("/rail/before-write", post(judge_write))
-        .route("/rail/after-write", post(judge_after_write))
-        .route("/rail/before-stop", post(judge_before_stop))
         .with_state(judge);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -37,9 +35,7 @@ struct Judge {
 /// path it names, judged under the confinement, and the reason is the engine's
 /// own wording of those refusals.
 async fn judge_write(State(judge): State<Judge>, Json(call): Json<RailCall>) -> Json<WriteAnswer> {
-    let RailAct::BeforeWrite { paths } = call.act else {
-        return Json(WriteAnswer::Proceed);
-    };
+    let RailAct::BeforeWrite { paths } = call.act;
     let refusals: Vec<_> = paths
         .iter()
         .filter_map(
@@ -55,20 +51,13 @@ async fn judge_write(State(judge): State<Judge>, Json(call): Json<RailCall>) -> 
     })
 }
 
-/// The judge formats nothing, so no write is told anything after it lands.
-async fn judge_after_write(Json(_): Json<RailCall>) -> Json<FormatAnswer> {
-    Json(FormatAnswer::Proceed)
-}
-
-/// The judge lets every stop go on.
-async fn judge_before_stop(Json(_): Json<RailCall>) -> Json<StopAnswer> {
-    Json(StopAnswer::Proceed)
-}
-
 /// The request with its hooks pointed at a judge of its own fence, which names
 /// tools as `adapter` does. A session scripted to write asks before each
 /// write, as a CLI's write hook does, and a write the fence refuses is not made.
-pub(super) async fn judged(mut req: SessionRequest, adapter: &MockAdapter) -> SessionRequest {
+pub(super) async fn judged(
+    mut req: SessionOpenRequest,
+    adapter: &MockAdapter,
+) -> SessionOpenRequest {
     let judge = Judge {
         fence: req.fence.clone(),
         worktree: req.cwd.clone(),
@@ -109,7 +98,10 @@ outcome: { type: completed, summary: "done" }
         true,
     )
     .unwrap();
-    let session = fixture.spawn(judged(req, &fixture).await).await.unwrap();
+    let session = fixture
+        .open_session(judged(req, &fixture).await)
+        .await
+        .unwrap();
     drain(session).await;
 
     assert!(dir.path().join("src/lib.rs").exists());
@@ -145,7 +137,10 @@ outcome: { type: completed, summary: "done" }
         true,
     )
     .unwrap();
-    let session = fixture.spawn(judged(req, &fixture).await).await.unwrap();
+    let session = fixture
+        .open_session(judged(req, &fixture).await)
+        .await
+        .unwrap();
     drain(session).await;
 
     assert!(dir.path().join("src/lib.rs").exists());
@@ -162,7 +157,7 @@ async fn mock_refuses_a_tool_call_fence_it_cannot_build() {
     let mut req = request(dir.path().to_path_buf());
     req.rail = None;
     assert!(
-        mock.spawn(req).await.is_err(),
+        mock.open_session(req).await.is_err(),
         "a tool-call fence without a hook opens nothing"
     );
 }
@@ -191,7 +186,7 @@ outcome: {{ type: completed, summary: "done" }}
     });
 
     let session = fixture
-        .spawn(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()))
         .await
         .unwrap();
     let events = drain(session).await;

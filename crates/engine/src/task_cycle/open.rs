@@ -1,80 +1,121 @@
 //! Opening one attempt's session: the run-tools listener it is given, the
-//! brief it starts from, and the dispatch that drives it to a terminal outcome.
+//! brief it starts from, and post-dispatch run-tools checks.
 
 use std::path::PathBuf;
-use std::sync::Arc;
-
-use yunta_core::port::SessionRequest;
+use std::sync::{Arc, RwLock};
 
 use super::attempt::AttemptParams;
-use super::dispatch::{dispatch_session, DispatchError};
+use super::dispatch::{DispatchError, Dispatched};
 use super::judge::scope_in_force;
 use super::TaskCycleError;
 use crate::run::session_plan::OpenedSession;
 use crate::run_tools::{unrecorded_storage_cause, RunToolsSession, TaskAccess};
 
-/// Opens a fresh session for one attempt and drives it to a terminal
-/// outcome: a per-attempt run-tools listener (its bind failure degrades to
-/// no tools, recorded, never fatal), the task's brief, and the dispatch
-/// itself. Returns what the adapter staged, the dispatch outcome, the
-/// tokens it spent, and the task access its run tools answered from.
-pub(super) async fn open_and_dispatch(
+/// Everything prepared for an attempt before opening `LiveSession`.
+pub(super) struct PreparedAttempt {
+    pub(super) last_staged: Vec<PathBuf>,
+    pub(super) access: Arc<TaskAccess>,
+    pub(super) opened: OpenedSession,
+    pub(super) brief: String,
+    pub(super) initial_prompt: String,
+}
+
+/// Builds `TaskAccess`, opens the per-attempt run-tools listener, and computes
+/// the opening request and turn-1 prompt.
+pub(super) async fn prepare_attempt(
     params: &AttemptParams<'_>,
     attempt: u32,
-) -> Result<(Vec<PathBuf>, super::Dispatched, Arc<TaskAccess>), TaskCycleError> {
+) -> Result<PreparedAttempt, TaskCycleError> {
     let access = task_access(params, attempt);
-    let OpenedSession { request, run_tools } = open_the_session(params, &access).await?;
-    let last_staged = params.adapter.staged_paths(&request);
-    // A session picked back up is told the answer to what it asked, not
-    // the brief again; the brief is what a fresh session gets when the
-    // adapter cannot pick the conversation up.
-    let brief = request.prompt.clone();
-    let request = match params.resume {
-        Some(continuing) => crate::run::session_plan::with_prompt(
-            request,
-            crate::run_tools::continuation_notice(
-                run_tools.as_ref(),
-                &continuing.answer,
-                crate::run_tools::Asker::Task,
-            ),
+    let opened = open_the_session(params, &access).await?;
+    let last_staged = params.adapter.staged_paths(&opened.request);
+    let brief = opened.prompt.clone();
+    let initial_prompt = match params.resume {
+        Some(continuing) => crate::run_tools::continuation_notice(
+            opened.run_tools.as_ref(),
+            &continuing.answer,
+            crate::run_tools::Asker::Task,
         ),
-        None => request,
+        None => brief.clone(),
     };
-    let dispatched = dispatch(params, request, &brief, run_tools.as_ref()).await?;
-    // A refusal the engine answered and could not write fails the attempt
-    // with the storage cause the log gave it.
-    let unrecorded = run_tools
-        .as_ref()
-        .and_then(|session| unrecorded_storage_cause(session.rails()));
+    Ok(PreparedAttempt {
+        last_staged,
+        access,
+        opened,
+        brief,
+        initial_prompt,
+    })
+}
+
+/// Verifies no rail refusal failed to append and records unlisted tools if any
+/// session opened without listing its MCP tools.
+pub(super) async fn check_run_tools(
+    params: &AttemptParams<'_>,
+    run_tools: Option<&RunToolsSession>,
+    dispatched: &Dispatched,
+) -> Result<(), TaskCycleError> {
+    check_unrecorded_rail(params, run_tools)?;
+    super::record_unlisted_tools(params.audit, params.adapter.id(), run_tools, dispatched)
+        .await
+        .map_err(|source| TaskCycleError::Audit {
+            task: params.task.id.clone(),
+            source,
+        })
+}
+
+/// Verifies no rail refusal failed to append to the run's log.
+pub(super) fn check_unrecorded_rail(
+    params: &AttemptParams<'_>,
+    run_tools: Option<&RunToolsSession>,
+) -> Result<(), TaskCycleError> {
+    let unrecorded = run_tools.and_then(|session| unrecorded_storage_cause(session.rails()));
     if let Some(source) = unrecorded {
         return Err(TaskCycleError::Audit {
             task: params.task.id.clone(),
             source,
         });
     }
-    super::record_unlisted_tools(
-        params.audit,
-        params.adapter.id(),
-        run_tools.as_ref(),
-        &dispatched,
-    )
-    .await
-    .map_err(|source| TaskCycleError::Audit {
-        task: params.task.id.clone(),
-        source,
-    })?;
-    Ok((last_staged, dispatched, access))
+    Ok(())
+}
+
+/// Maps a [`DispatchError`] onto [`TaskCycleError`] for `task`.
+pub(super) fn map_dispatch_error(
+    task: &yunta_core::TaskId,
+    error: DispatchError,
+) -> TaskCycleError {
+    match error {
+        DispatchError::Adapter(source) | DispatchError::Release(source) => TaskCycleError::Spawn {
+            task: task.clone(),
+            source,
+        },
+        DispatchError::Audit(source) => TaskCycleError::Audit {
+            task: task.clone(),
+            source,
+        },
+        DispatchError::NotStopped {
+            detail,
+            release,
+            tokens,
+            ..
+        } => TaskCycleError::NotStopped {
+            task: task.clone(),
+            detail,
+            release,
+            tokens,
+        },
+    }
 }
 
 /// The task access one attempt's session answers its tools from: the task the
 /// cycle holds, the scope it is held to (declared plus everything granted
-/// before this attempt), and the unit it works in. A check stages its diff
-/// through an index of its own, never the close's. The declaration starts
-/// empty: a session declares at most one criterion.
+/// before this attempt), and the unit it works in.
 fn task_access(params: &AttemptParams<'_>, attempt: u32) -> Arc<TaskAccess> {
     Arc::new(TaskAccess {
         task: params.task.clone(),
-        scope: scope_in_force(params.task, params.already_granted_paths),
+        scope: Arc::new(RwLock::new(scope_in_force(
+            params.task,
+            params.already_granted_paths,
+        ))),
         protected: Arc::new(params.protected.clone()),
         unit: params.unit.clone(),
         index: crate::run_dir::index_for(&params.setup.run_dir, &params.unit.who)
@@ -90,8 +131,7 @@ fn task_access(params: &AttemptParams<'_>, attempt: u32) -> Arc<TaskAccess> {
 }
 
 /// Opens the attempt's session through the one door every session has: the
-/// per-attempt listener (mandatory for a task session, which reads its task
-/// through it), the brief, and the request itself.
+/// per-attempt listener, the brief, and the request itself.
 async fn open_the_session(
     params: &AttemptParams<'_>,
     access: &Arc<TaskAccess>,
@@ -130,55 +170,6 @@ async fn open_the_session(
                 task: params.task.id.clone(),
             }
         }
-    })
-}
-
-/// Drives the opened session to its terminal outcome. A session picked back
-/// up is resumed; a fresh one is handed `brief`, which is also what it is
-/// told when the adapter cannot resume the conversation.
-async fn dispatch(
-    params: &AttemptParams<'_>,
-    request: SessionRequest,
-    brief: &str,
-    run_tools: Option<&RunToolsSession>,
-) -> Result<super::Dispatched, TaskCycleError> {
-    let opening = crate::task_cycle::Opening {
-        task: Some(&params.task.id),
-        arrivals: run_tools.map(RunToolsSession::arrivals),
-        rails: run_tools.map(RunToolsSession::rails),
-        resume: params.resume.map(|continuing| crate::task_cycle::Resume {
-            session: &continuing.session,
-            fresh_prompt: Some(brief),
-        }),
-    };
-    dispatch_session(
-        params.adapter,
-        request,
-        params.cancel,
-        params.audit,
-        opening,
-    )
-    .await
-    .map_err(|error| match error {
-        DispatchError::Adapter(source) | DispatchError::Release(source) => TaskCycleError::Spawn {
-            task: params.task.id.clone(),
-            source,
-        },
-        DispatchError::Audit(source) => TaskCycleError::Audit {
-            task: params.task.id.clone(),
-            source,
-        },
-        DispatchError::NotStopped {
-            detail,
-            release,
-            tokens,
-            ..
-        } => TaskCycleError::NotStopped {
-            task: params.task.id.clone(),
-            detail,
-            release,
-            tokens,
-        },
     })
 }
 

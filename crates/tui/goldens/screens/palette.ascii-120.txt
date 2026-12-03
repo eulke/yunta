@@ -7,7 +7,7 @@
 
    + grill        . what do you want to do? ---------------------------------------------------------.n mock/gpt-6-luna
    + brief        | * type to filter                                                                 |
- * - plan         |                                                                                  |
+ * | plan         |                                                                                  |
    . spec         |* stop it and everything under it         c     yunta cancel Q78GRR               |
    . approve-plan |  what it cost, and where its time went   s     yunta stats Q78GRR                |
    . implement    |  draw its graph                          g     yunta graph --run Q78GRR          |

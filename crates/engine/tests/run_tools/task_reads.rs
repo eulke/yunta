@@ -157,8 +157,8 @@ async fn a_task_session_reads_its_task_and_every_cycle_it_ran_from_the_run() {
     let host = ToolsHost::over(BLACKBOARD_WORKFLOW);
     two_cycles_of_one_attempt_each(&host);
 
-    let mut access = host.task_access(greeting_task(), unit_at(host.attempt_dir()));
-    access.scope.push("docs/**".into());
+    let access = host.task_access(greeting_task(), unit_at(host.attempt_dir()));
+    access.widen_scope(&["docs/**".into()]);
     let session = host.task_session("implement", access).await;
     let client = client_for(&session, None).await.unwrap();
     let (is_error, text) = call(&client, "yunta_task", json!({})).await;

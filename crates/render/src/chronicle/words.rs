@@ -211,21 +211,10 @@ fn session_words(happening: &session::happening::Happening, sep: char) -> String
             policy,
         } => super::capability_words::degraded(capability, adapter, policy),
         H::Refused(target) => format!("write refused: {}", crate::target::line(target)),
-        H::StopRefused(why) => stop_refused(why),
-        H::Formatted {
-            run,
-            changed,
-            exit_code,
-            timed_out,
-        } => super::format_words::formatted(run, changed, *exit_code, *timed_out),
         H::RunToolFailed { tool, cause } => run_tool_call(*tool, "failed", cause.as_str()),
         H::RunToolRefused { tool, reason } => run_tool_call(*tool, "refused", reason.as_str()),
         H::CutOff { message } => service_words(Some(message), None),
         H::Reconnected { waited } => service_words(None, Some(*waited)),
-        H::RailFailed { event, cause } => super::rail_words::rail_failed(*event, *cause),
-        H::RailSummary { model, moments } => {
-            super::rail_words::rail_summary(model.as_ref(), moments)
-        }
         H::BestEffortFailed { step, cause } => best_effort(*step, cause),
     }
 }
@@ -264,15 +253,6 @@ fn opened(
         said.push_str(&format!(" {sep} {}", fence_covered(coverage)));
     }
     said
-}
-
-/// A stop sent back to the work, and what kept the work from closing.
-fn stop_refused(why: &[yunta_core::events::StopRefusal]) -> String {
-    let why: Vec<String> = why
-        .iter()
-        .map(|why| why.as_str().replace('_', " "))
-        .collect();
-    format!("sent back to its work before stopping: {}", why.join(", "))
 }
 
 /// A session losing its service, saying what its CLI said, or finding it

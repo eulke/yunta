@@ -45,6 +45,7 @@
 //! an answer takes, with [`notice`] choosing what a session is told ahead of
 //! any call it makes.
 
+mod access;
 mod answer;
 mod blackboard;
 pub mod catalog;
@@ -52,6 +53,7 @@ mod deviation;
 mod error;
 mod findable;
 mod findings;
+mod format;
 mod handover;
 mod host;
 mod listener;
@@ -59,19 +61,19 @@ mod notice;
 mod rail;
 mod scope;
 mod session;
-mod stop;
 mod submission;
+mod task_sheet;
 mod tasks;
 mod verdicts;
 mod watch;
 pub(crate) mod words;
 
 pub use blackboard::consolidate_blackboard;
+pub(crate) use error::RunToolError;
+pub(crate) use format::{format_between_turns, BetweenTurnsFormat};
 pub use host::{
     Formatter, HostOf, NodeScopeAccess, RunToolsAccess, RunToolsHost, TaskAccess, TaskExpansion,
 };
-mod format;
-pub(crate) use error::RunToolError;
 pub(crate) use listener::run_tools_unreachable;
 pub use listener::{open_session_listener, RunToolsSession};
 pub(crate) use notice::{

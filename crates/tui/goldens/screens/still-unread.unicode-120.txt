@@ -31,6 +31,6 @@
                                  │   global-pack-install post: 1 criterion · red · `cargo test --workspace --test pack…
                                  │   global-pack-install asks for crates/cli/src/commands/pack_audit.rs
                                  │   failed: 1 request owes a person's decision about scope: task `global-pack-install…
- 14.1M tokens ▁▁▃▂▁█▁▁▁▁▁▁▁▁▁ · 49m36s at work · 25m05s waiting on you
+ 14.1M tokens ▁▁▃▂▁█▁▁▁▁▁▁▁▁▁ · 48m37s at work · 25m05s waiting on you
  ◆ EZRPE9 needs you: node `grill` failed: session `mock` refused the request (its credential was refused…  · a go there
  j k node · s stats · g graph · q field                                                             / anything · ? keys

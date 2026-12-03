@@ -8,7 +8,7 @@
   needs you, oldest first  | /      anything: only what can be done here, with its command  |  reroute
     ? EZRPE9 quick     = . | n      start a new run, wherever no prompt stands              |  26.1M in / 1.06M out
     ? C0NS0E default   == .| j k    move; the footer always says what they move             |  (25M cached)
-    ? T0KENS default   == .| enter  open, answer, confirm                                   |  1h12m at work, 38m51s
+    ? T0KENS default   == .| enter  open, answer, confirm                                   |  1h07m at work, 38m51s
     ? B10CKD default   == .| space  mark it                                                 |  waiting on you
                            | x      close the marked, or the pointed, once confirmed        |  implement 41m05s, spec
   stalled                  | r      resume it                                               |  13m53s, plan 6m25s

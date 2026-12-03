@@ -26,7 +26,9 @@ nodes:
 const MISSES: &str = "\
 dialect: claude-code
 sessions:
-  - outcome: { type: completed, summary: missed }
+  - turns:
+      - outcome: { type: completed, summary: missed }
+      - outcome: { type: completed, summary: unchanged }
 ";
 
 /// One attempt that writes it.
@@ -153,11 +155,17 @@ nodes:
 const DOES_ITS_PART: &str = "\
 dialect: claude-code
 sessions:
-  - effects:
-      - { path: made.txt, content: made }
-    outcome: { type: completed, summary: made }
-  - outcome: { type: completed, summary: nothing more to do }
-  - outcome: { type: completed, summary: nothing more to do }
+  - turns:
+      - effects:
+          - { path: made.txt, content: made }
+        outcome: { type: completed, summary: made }
+      - outcome: { type: completed, summary: unchanged }
+  - turns:
+      - outcome: { type: completed, summary: nothing more to do }
+      - outcome: { type: completed, summary: unchanged }
+  - turns:
+      - outcome: { type: completed, summary: nothing more to do }
+      - outcome: { type: completed, summary: unchanged }
 ";
 
 async fn options(bench: &Bench) -> Vec<String> {

@@ -1,18 +1,13 @@
 //! What a session-level event says happened, read as a person reads it.
 
-use std::collections::BTreeMap;
-
 use super::NoteDigest;
 use crate::best_effort::BestEffortStep;
 use crate::events::{
-    AgentMessagePayload, AgentMessageType, LoggedWords, RailFailedPayload, RailSummaryPayload,
-    RunToolFailedPayload, RunToolRefusedPayload, SessionEvent, ToolAction, ToolTarget,
+    AgentMessagePayload, AgentMessageType, LoggedWords, RunToolFailedPayload,
+    RunToolRefusedPayload, SessionEvent, ToolAction, ToolTarget,
 };
 use crate::fence::Coverage;
 use crate::port::PolicyApplied;
-use crate::rail::hook::RailFailureCause;
-use crate::rail::timing::Histogram;
-use crate::rail::RailEvent;
 use crate::{AdapterId, AgentName, Capability, ModelName, SessionId};
 
 /// One thing that happened inside a node's session.
@@ -56,28 +51,6 @@ pub enum Happening {
     },
     /// A write the fence turned down, and what it would have touched.
     Refused(ToolTarget),
-    /// A stop sent back to the work, and what kept that work from closing.
-    StopRefused(Vec<crate::events::StopRefusal>),
-    /// What a session wrote, formatted: by which command, what it changed,
-    /// how the command exited, and whether it was stopped at its bound.
-    Formatted {
-        run: crate::ids::CommandName,
-        changed: Vec<std::path::PathBuf>,
-        exit_code: i32,
-        timed_out: bool,
-    },
-    /// A failure of the rail: the moment it was for, when one could be
-    /// read, and its cause.
-    RailFailed {
-        event: Option<RailEvent>,
-        cause: RailFailureCause,
-    },
-    /// What the rail heard of a session: its model, and how long each
-    /// moment's calls took.
-    RailSummary {
-        model: Option<ModelName>,
-        moments: BTreeMap<RailEvent, Histogram>,
-    },
     /// A best-effort step the run went on past, with the cause its source
     /// gave for the failure.
     BestEffortFailed { step: BestEffortStep, cause: String },
@@ -112,15 +85,6 @@ impl From<&SessionEvent> for Happening {
                 policy: p.policy.clone(),
             },
             SessionEvent::WriteRefused(p) => Happening::Refused(p.target.clone()),
-            SessionEvent::StopRefused(p) => Happening::StopRefused(p.why.clone()),
-            SessionEvent::WriteFormatted(p) => Happening::Formatted {
-                run: p.run.clone(),
-                changed: p.changed.clone(),
-                exit_code: p.exit_code,
-                timed_out: p.timed_out,
-            },
-            SessionEvent::RailFailed(p) => p.into(),
-            SessionEvent::RailSummary(p) => p.into(),
             SessionEvent::RunToolFailed(p) => p.into(),
             SessionEvent::RunToolRefused(p) => p.into(),
             SessionEvent::ServiceUnreachable(p) => Happening::CutOff {
@@ -155,24 +119,6 @@ impl From<&AgentMessagePayload> for Happening {
                 input_tokens: payload.input_tokens,
                 output_tokens: payload.output_tokens,
             },
-        }
-    }
-}
-
-impl From<&RailFailedPayload> for Happening {
-    fn from(payload: &RailFailedPayload) -> Self {
-        Happening::RailFailed {
-            event: payload.event,
-            cause: payload.cause,
-        }
-    }
-}
-
-impl From<&RailSummaryPayload> for Happening {
-    fn from(payload: &RailSummaryPayload) -> Self {
-        Happening::RailSummary {
-            model: payload.model.clone(),
-            moments: payload.moments.clone(),
         }
     }
 }

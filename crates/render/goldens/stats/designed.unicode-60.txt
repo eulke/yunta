@@ -1,6 +1,6 @@
 ◆ fragua (standard) · needs you · 1h52m so far      Q78GRR
 ━━━ ━━━ ━━━ ━━━ ━━━ ━━━ ━━━ ━━ ━━━ ━━━ ━━━ ━━━ ━━━ ━━━ ┄┄┄
-  65% of it was agents and the engine at work.
+  61% of it was agents and the engine at work.
 
   task cost    27.1M tokens per verified task, 1 task done
   rework       37% of tokens went to retries and reroutes
@@ -12,7 +12,7 @@
 
 where its time went
 ██████████████████████████████████████████████████████████
-● working 1h12m · ● waiting on you 39m51s
+● working 1h08m · ● checks 4m34s · ● waiting on you 39m51s
 
 who spent it
 executor      ████████████████████████████  21.2M tokens

@@ -4,7 +4,7 @@ use yunta_core::port::RunToolsEndpoint;
 use yunta_core::Secret;
 use yunta_testkit_core::adapter::request;
 
-/// A session request carries three secrets — the environment a child is
+/// A session open request carries three secrets — the environment a child is
 /// given, the bearer token of its per-run endpoint and the same token its
 /// hooks reach the engine with — and its `Debug`
 /// is the likeliest place for either to escape: a trace line, a panic

@@ -104,7 +104,6 @@ pub struct RunStatsJson {
 #[derive(Serialize)]
 pub struct TimeJson {
     working_secs: f64,
-    rails_secs: f64,
     checks_secs: f64,
     decided_checks_secs: f64,
     measuring_secs: f64,
@@ -119,7 +118,6 @@ impl TimeJson {
     pub fn of(time: &yunta_replay::TimeSpent) -> Self {
         TimeJson {
             working_secs: time.working.as_secs_f64(),
-            rails_secs: time.rails.as_secs_f64(),
             checks_secs: time.checks.as_secs_f64(),
             decided_checks_secs: time.decided_checks.as_secs_f64(),
             measuring_secs: time.measuring.as_secs_f64(),
@@ -376,6 +374,11 @@ mod tests {
             value.get("tokens_input").is_none(),
             "one shape for one figure: {value}"
         );
+        assert!(
+            value["time"].get("rails_secs").is_none(),
+            "removed rail timing stays out of stats json: {value}"
+        );
+        assert!(value["time"].get("working_secs").is_some());
     }
 
     /// A node with no time and no tokens: the test reads only what a person
