@@ -14,7 +14,7 @@ use yunta_core::SessionId;
 
 use super::handlers::{self, HandlerCtx};
 use super::parse::TurnParser;
-use super::wire::{self, parse_incoming, Incoming, RpcError};
+use super::wire::{self, parse_incoming, Incoming, ParsedLine, RpcError};
 
 pub(super) struct OutboundLine {
     pub line: String,
@@ -135,18 +135,24 @@ pub(super) async fn run_router(
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
     broker: Arc<dyn PolicyBroker>,
 ) {
+    let mut protocol_error: Option<String> = None;
     while let Some(line) = stdout_rx.recv().await {
-        let Some(frame) = parse_incoming(&line) else {
-            continue;
-        };
-        match frame {
-            Incoming::Response { id, outcome } => handle_response(&state, id, outcome),
-            Incoming::Notification { method, params } => {
+        match parse_incoming(&line) {
+            ParsedLine::Ignore => continue,
+            ParsedLine::Invalid(reason) => {
+                tracing::warn!(%reason, "ACP protocol framing error; closing router");
+                protocol_error = Some(reason);
+                break;
+            }
+            ParsedLine::Frame(Incoming::Response { id, outcome }) => {
+                handle_response(&state, id, outcome);
+            }
+            ParsedLine::Frame(Incoming::Notification { method, params }) => {
                 if method == "session/update" {
                     handle_update(&state, &params, &broker).await;
                 }
             }
-            Incoming::Request { id, method, params } => {
+            ParsedLine::Frame(Incoming::Request { id, method, params }) => {
                 spawn_request_handler(
                     &handler_ctx_slot,
                     &handler_tasks,
@@ -158,10 +164,30 @@ pub(super) async fn run_router(
             }
         }
     }
+    close_router(&state, protocol_error);
+}
+
+fn close_router(state: &Arc<Mutex<RouterState>>, protocol_error: Option<String>) {
     let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
     guard.stdout_closed = true;
-    guard.pending_rpcs.clear();
-    guard.active_turn = None;
+    if let Some(reason) = protocol_error {
+        for (_, waiter) in guard.pending_rpcs.drain() {
+            // best-effort: RPC waiter may have been dropped on timeout or abort
+            let _ = waiter.send(Err(RpcError {
+                code: wire::ERR_PARSE_ERROR,
+                message: reason.clone(),
+            }));
+        }
+        if let Some(mut turn) = guard.active_turn.take() {
+            if let Some(ev) = turn.parser.fail_from_protocol_error(&reason) {
+                // best-effort: turn event stream may already be dropped by caller
+                let _ = turn.tx.send(ev);
+            }
+        }
+    } else {
+        guard.pending_rpcs.clear();
+        guard.active_turn = None;
+    }
 }
 
 fn handle_response(

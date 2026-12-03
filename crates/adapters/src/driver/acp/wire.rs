@@ -15,6 +15,8 @@ pub(super) const ERR_INVALID_PARAMS: i64 = -32602;
 pub(super) const ERR_METHOD_NOT_FOUND: i64 = -32601;
 /// JSON-RPC error code when a requested session, file, or terminal is missing.
 pub(super) const ERR_RESOURCE_NOT_FOUND: i64 = -32002;
+/// JSON-RPC parse error code for malformed incoming frames.
+pub(super) const ERR_PARSE_ERROR: i64 = -32700;
 /// JSON-RPC server error code returned when PolicyBroker denies an operation.
 pub(super) const ERR_POLICY_DENIED: i64 = -32000;
 
@@ -48,37 +50,78 @@ pub(super) enum Incoming {
     },
 }
 
-/// Decodes one stdout JSON line; returns `None` for non-JSON or unrecognized shapes.
-pub(super) fn parse_incoming(line: &str) -> Option<Incoming> {
-    let value: Value = serde_json::from_str(line).ok()?;
-    let obj = value.as_object()?;
-    if let Some(method) = obj.get("method").and_then(Value::as_str) {
-        let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        return match obj.get("id").filter(|id| !id.is_null()) {
-            Some(id) => Some(Incoming::Request {
-                id: id.clone(),
-                method: method.to_string(),
-                params,
-            }),
-            None => Some(Incoming::Notification {
-                method: method.to_string(),
-                params,
-            }),
-        };
+/// Result of decoding one ACP stdout line.
+#[derive(Debug)]
+pub(super) enum ParsedLine {
+    /// Blank line or plain-text banner that does not open JSON framing.
+    Ignore,
+    /// Valid JSON-RPC 2.0 frame.
+    Frame(Incoming),
+    /// Malformed JSON or invalid JSON-RPC frame structure.
+    Invalid(String),
+}
+
+/// Decodes one stdout line, ignoring blank or plain-text banner lines and
+/// rejecting malformed JSON or invalid JSON-RPC frames.
+pub(super) fn parse_incoming(line: &str) -> ParsedLine {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return ParsedLine::Ignore;
     }
-    let id = obj.get("id").and_then(Value::as_u64)?;
+    let value: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(err) => return ParsedLine::Invalid(format!("malformed ACP JSON line: {err}")),
+    };
+    let Some(obj) = value.as_object() else {
+        return ParsedLine::Invalid("ACP stdout JSON value must be an object".to_string());
+    };
+    if let Some(method_val) = obj.get("method") {
+        return parse_method_frame(obj, method_val);
+    }
+    parse_response_frame(obj)
+}
+
+fn parse_method_frame(obj: &serde_json::Map<String, Value>, method_val: &Value) -> ParsedLine {
+    let Some(method) = method_val.as_str() else {
+        return ParsedLine::Invalid("ACP JSON-RPC frame `method` must be a string".to_string());
+    };
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    match obj.get("id").filter(|id| !id.is_null()) {
+        Some(id) => ParsedLine::Frame(Incoming::Request {
+            id: id.clone(),
+            method: method.to_string(),
+            params,
+        }),
+        None => ParsedLine::Frame(Incoming::Notification {
+            method: method.to_string(),
+            params,
+        }),
+    }
+}
+
+fn parse_response_frame(obj: &serde_json::Map<String, Value>) -> ParsedLine {
+    let Some(id) = obj.get("id").and_then(Value::as_u64) else {
+        return ParsedLine::Invalid(
+            "ACP JSON-RPC frame missing `method` or numeric `id`".to_string(),
+        );
+    };
     if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
         let error = serde_json::from_value::<RpcError>(err_val.clone()).unwrap_or(RpcError {
             code: ERR_POLICY_DENIED,
             message: err_val.to_string(),
         });
-        return Some(Incoming::Response {
+        return ParsedLine::Frame(Incoming::Response {
             id,
             outcome: Err(error),
         });
     }
+    if !obj.contains_key("result") && !obj.contains_key("error") {
+        return ParsedLine::Invalid(
+            "ACP JSON-RPC response missing `result` and `error`".to_string(),
+        );
+    }
     let result = obj.get("result").cloned().unwrap_or(Value::Null);
-    Some(Incoming::Response {
+    ParsedLine::Frame(Incoming::Response {
         id,
         outcome: Ok(result),
     })
@@ -203,6 +246,14 @@ pub(super) fn parse_init_result(
     })
 }
 
+fn bool_cap(caps: &Value, keys: &[&str], allowed: bool) -> bool {
+    let flag = keys
+        .iter()
+        .find_map(|key| caps.get(*key))
+        .and_then(Value::as_bool);
+    !matches!(flag, Some(false)) && allowed
+}
+
 fn derive_capabilities(
     protocol_version: u64,
     caps_obj: &Value,
@@ -219,30 +270,42 @@ fn derive_capabilities(
     } else {
         FenceLevel::None
     };
-    let usage_flag = caps_obj
-        .get("usageReporting")
-        .or_else(|| caps_obj.get("usage_reporting"))
-        .or_else(|| caps_obj.get("usage"))
-        .and_then(Value::as_bool);
-    let usage_reporting = !matches!(usage_flag, Some(false)) && minimum.usage_reporting;
-    let mid_flag = caps_obj
-        .get("midSessionTokenCap")
-        .or_else(|| caps_obj.get("mid_session_token_cap"))
-        .and_then(Value::as_bool);
-    let mid_session_token_cap =
-        !matches!(mid_flag, Some(false)) && usage_reporting && minimum.mid_session_token_cap;
-    let skills_flag = caps_obj.get("skills").and_then(Value::as_bool);
-    let skills = !matches!(skills_flag, Some(false)) && run_tools && minimum.skills;
+    let usage_reporting = bool_cap(
+        caps_obj,
+        &["usageReporting", "usage_reporting", "usage"],
+        minimum.usage_reporting,
+    );
+    let mid_session_token_cap = bool_cap(
+        caps_obj,
+        &["midSessionTokenCap", "mid_session_token_cap"],
+        usage_reporting && minimum.mid_session_token_cap,
+    );
+    let skills = bool_cap(caps_obj, &["skills"], run_tools && minimum.skills);
+    let permission_profiles = bool_cap(
+        caps_obj,
+        &["permissionProfiles", "permission_profiles"],
+        minimum.permission_profiles,
+    );
+    let custom_agents = bool_cap(
+        caps_obj,
+        &["customAgents", "custom_agents"],
+        minimum.custom_agents,
+    );
+    let network_isolation = bool_cap(
+        caps_obj,
+        &["networkIsolation", "network_isolation"],
+        minimum.network_isolation,
+    );
 
     Capabilities {
         resume_session,
         fence,
-        permission_profiles: minimum.permission_profiles,
-        custom_agents: minimum.custom_agents,
+        permission_profiles,
+        custom_agents,
         usage_reporting,
         skills,
         run_tools,
-        network_isolation: minimum.network_isolation,
+        network_isolation,
         mid_session_token_cap,
         tool_naming: minimum.tool_naming,
     }
@@ -333,4 +396,79 @@ pub(super) fn extract_locations(value: &Value) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_incoming_ignores_banners_and_rejects_malformed_json_frames() {
+        assert!(matches!(parse_incoming(""), ParsedLine::Ignore));
+        assert!(matches!(
+            parse_incoming("ACP server listening"),
+            ParsedLine::Ignore
+        ));
+        assert!(matches!(
+            parse_incoming("{not-valid-json"),
+            ParsedLine::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_incoming("[1, 2, 3]"),
+            ParsedLine::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_incoming(r#"{"jsonrpc":"2.0"}"#),
+            ParsedLine::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_incoming(r#"{"jsonrpc":"2.0","id":1}"#),
+            ParsedLine::Invalid(_)
+        ));
+        assert!(matches!(
+            parse_incoming(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
+            ParsedLine::Frame(Incoming::Response { id: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn parse_init_result_honors_permission_profiles_custom_agents_and_network_isolation() {
+        let minimum = Capabilities {
+            network_isolation: true,
+            permission_profiles: true,
+            custom_agents: true,
+            ..Capabilities::default()
+        };
+        let off = parse_init_result(
+            &json!({
+                "protocolVersion": 2,
+                "capabilities": {
+                    "permission_profiles": false,
+                    "custom_agents": false,
+                    "network_isolation": false,
+                }
+            }),
+            minimum,
+        )
+        .unwrap();
+        assert!(!off.capabilities.permission_profiles);
+        assert!(!off.capabilities.custom_agents);
+        assert!(!off.capabilities.network_isolation);
+
+        let camel_off = parse_init_result(
+            &json!({
+                "protocolVersion": 2,
+                "capabilities": {
+                    "permissionProfiles": false,
+                    "customAgents": false,
+                    "networkIsolation": false,
+                }
+            }),
+            minimum,
+        )
+        .unwrap();
+        assert!(!camel_off.capabilities.permission_profiles);
+        assert!(!camel_off.capabilities.custom_agents);
+        assert!(!camel_off.capabilities.network_isolation);
+    }
 }

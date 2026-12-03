@@ -157,6 +157,15 @@ impl TurnParser {
         })
     }
 
+    /// Converts a framing or transport protocol error into a terminal `Failed` event.
+    pub(super) fn fail_from_protocol_error(&mut self, message: &str) -> Option<AgentEvent> {
+        let cause = failure::classify(message);
+        self.admit(AgentEvent::Failed {
+            error: AgentError::message(message.to_string()),
+            cause,
+        })
+    }
+
     fn handle_tool_call(&mut self, update: &Value) -> Option<AgentEvent> {
         let call_id = update.get("toolCallId").and_then(Value::as_str);
         if let Some(id) = call_id {

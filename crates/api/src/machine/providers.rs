@@ -2,13 +2,15 @@
 //! declaration of what a real invocation can run on, merging built-in providers
 //! with `config.providers`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use yunta_adapters::{build_runtime, CLAUDE_CODE_ID, CODEX_ID};
-use yunta_core::check::AdapterFacts;
+use yunta_adapters::{build_runtime, CLAUDE_CODE_ID, CODEX_ID, MOCK_ID};
+use yunta_core::check::{AdapterFacts, CheckError};
 use yunta_core::port::ProviderRuntime;
-use yunta_core::{ConfigLayer, ProviderConfig, ProviderId, ProviderProtocol};
+use yunta_core::{
+    AdapterError, ConfigLayer, ProviderConfig, ProviderId, ProviderProtocol, RunnerName, Workflow,
+};
 
 /// The providers a run executes its sessions on, by the name `runners:`
 /// reaches each one under. Named beside the function that builds it, so
@@ -192,6 +194,139 @@ fn offered(config: &ConfigLayer) -> Vec<Arc<dyn ProviderRuntime>> {
         .collect()
 }
 
+/// Validates every `providers:` entry's `protocol` and `settings`, and checks
+/// that every candidate `provider` in runners referenced by `workflow`
+/// resolves to a built-in provider (`claude-code`, `codex`, `mock`) or a
+/// configured `providers:` entry.
+pub fn check_providers(workflow: &Workflow, config: &ConfigLayer) -> Vec<CheckError> {
+    let mut errors = Vec::new();
+    let known: BTreeMap<ProviderId, ProviderConfig> =
+        merged_provider_configs(config).into_iter().collect();
+    let mut known_ids: Vec<String> = known.keys().map(ToString::to_string).collect();
+    if !known.contains_key(&MOCK_ID) {
+        known_ids.push(MOCK_ID.to_string());
+    }
+    let mut validated = validate_configured_providers(config, &known, &mut errors);
+    validate_runner_providers(
+        workflow,
+        config,
+        &known,
+        &known_ids,
+        &mut validated,
+        &mut errors,
+    );
+    errors
+}
+
+fn validate_configured_providers(
+    config: &ConfigLayer,
+    known: &BTreeMap<ProviderId, ProviderConfig>,
+    errors: &mut Vec<CheckError>,
+) -> HashSet<ProviderId> {
+    let mut validated = HashSet::new();
+    for id in config.providers.iter().flat_map(|map| map.keys()) {
+        if let Some(cfg) = known.get(id) {
+            validated.insert(id.clone());
+            if let Err(detail) = validate_one_provider(id, cfg) {
+                errors.push(CheckError::InvalidProviderConfig {
+                    provider: id.clone(),
+                    detail,
+                });
+            }
+        }
+    }
+    validated
+}
+
+fn validate_runner_providers(
+    workflow: &Workflow,
+    config: &ConfigLayer,
+    known: &BTreeMap<ProviderId, ProviderConfig>,
+    known_ids: &[String],
+    validated: &mut HashSet<ProviderId>,
+    errors: &mut Vec<CheckError>,
+) {
+    let Some(runners) = config.runners.as_ref() else {
+        return;
+    };
+    for node in workflow.iter_nodes() {
+        let names: Vec<&RunnerName> = if !node.runners.is_empty() {
+            node.runners.iter().collect()
+        } else {
+            config.runner_role(node).into_iter().collect()
+        };
+        for runner in names {
+            for candidate in runners.get(runner).into_iter().flatten() {
+                check_candidate(
+                    node,
+                    runner,
+                    &candidate.provider,
+                    known,
+                    known_ids,
+                    validated,
+                    errors,
+                );
+            }
+        }
+    }
+}
+
+fn check_candidate(
+    node: &yunta_core::Node,
+    runner: &RunnerName,
+    provider: &ProviderId,
+    known: &BTreeMap<ProviderId, ProviderConfig>,
+    known_ids: &[String],
+    validated: &mut HashSet<ProviderId>,
+    errors: &mut Vec<CheckError>,
+) {
+    if *provider == MOCK_ID && !known.contains_key(provider) {
+        return;
+    }
+    let Some(cfg) = known.get(provider) else {
+        let near = surco::text::nearest(provider.as_str(), known_ids.iter().map(String::as_str))
+            .map(str::to_string);
+        errors.push(CheckError::UnknownProvider {
+            node: node.id.clone(),
+            runner: runner.clone(),
+            provider: provider.clone(),
+            near,
+        });
+        return;
+    };
+    if validated.insert(provider.clone()) {
+        if let Err(detail) = validate_one_provider(provider, cfg) {
+            errors.push(CheckError::InvalidProviderConfig {
+                provider: provider.clone(),
+                detail,
+            });
+        }
+    }
+}
+
+fn validate_one_provider(id: &ProviderId, cfg: &ProviderConfig) -> std::result::Result<(), String> {
+    let runtime = build_runtime(id.clone(), cfg).map_err(adapter_detail)?;
+    runtime.validate_settings().map_err(adapter_detail)
+}
+
+fn adapter_detail(err: AdapterError) -> String {
+    match err {
+        AdapterError::UnknownSetting { key, known, .. } => format!(
+            "unknown setting `{key}` in `settings`; it reads {}",
+            if known.is_empty() {
+                "no settings at all".to_string()
+            } else {
+                format!("only: {}", known.join(", "))
+            }
+        ),
+        AdapterError::UnreadableSettings { detail, .. } => {
+            format!("cannot read its `settings`: {detail}")
+        }
+        AdapterError::Adapter { message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,5 +409,31 @@ runners:
                 .any(|adapter| *adapter.id() == example),
             "`{example}` is offered as an example and is not built"
         );
+    }
+
+    #[test]
+    fn check_providers_refuses_undefined_provider_and_unknown_setting() {
+        let wf: Workflow = yunta_core::yaml::parse(
+            "name: wf\nnodes:\n  - id: w\n    kind: prompt\n    runner: executor\n    prompt: hi\n",
+        )
+        .unwrap();
+        let bad_provider =
+            ConfigLayer::read("runners:\n  executor:\n    - { provider: ghost-provider }\n")
+                .unwrap();
+        let errs = check_providers(&wf, &bad_provider);
+        assert!(matches!(
+            errs.as_slice(),
+            [CheckError::UnknownProvider { provider, .. }] if provider.as_str() == "ghost-provider"
+        ));
+
+        let bad_setting = ConfigLayer::read(
+            "providers:\n  custom:\n    protocol: acp\n    command: /bin/true\n    settings:\n      bogus: true\nrunners:\n  executor:\n    - { provider: custom }\n",
+        )
+        .unwrap();
+        let errs = check_providers(&wf, &bad_setting);
+        assert!(matches!(
+            errs.as_slice(),
+            [CheckError::InvalidProviderConfig { provider, .. }] if provider.as_str() == "custom"
+        ));
     }
 }

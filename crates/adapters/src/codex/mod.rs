@@ -396,6 +396,10 @@ impl ProtocolDriver for CodexAdapter {
         ]
     }
 
+    fn validate_settings(&self) -> Result<()> {
+        settings::CodexSettings::read(&self.id, &self.raw).map(|_| ())
+    }
+
     async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
         if let Err(e) = &self.settings {
             return Err(AdapterError::Adapter {

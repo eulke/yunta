@@ -414,6 +414,10 @@ impl ProtocolDriver for ClaudeCodeAdapter {
         ]
     }
 
+    fn validate_settings(&self) -> Result<()> {
+        read_settings(&self.id, &self.raw).map(|_| ())
+    }
+
     async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
         if let Err(e) = &self.settings {
             return Err(AdapterError::Adapter {

@@ -27,6 +27,7 @@ impl CheckError {
                 node: id, field, ..
             } => declared_node(id).key(field.as_str()),
             CheckError::UnknownRunner { node: id, .. }
+            | CheckError::UnknownProvider { node: id, .. }
             | CheckError::RunnerHasNoCandidates { node: id, .. } => declared_node(id).key("runner"),
             CheckError::Unset { node: id, key, .. } => unset(id, key),
             CheckError::ContextFileUnreachable { node: id, .. }

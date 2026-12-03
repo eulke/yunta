@@ -332,6 +332,11 @@ pub trait ProviderRuntime: Send + Sync {
         &[]
     }
 
+    /// Validates `providers.<id>.settings` without spawning a subprocess.
+    fn validate_settings(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether the service a session opened for `req` talks to answers
     /// from this machine now — `None` when the adapter cannot tell where
     /// that service is. `shell` is what the shell had for

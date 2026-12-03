@@ -169,6 +169,10 @@ impl ProtocolDriver for AcpDriver {
             .unwrap_or_default()
     }
 
+    fn validate_settings(&self) -> Result<()> {
+        AcpSettings::read(&self.id, &self.raw).map(|_| ())
+    }
+
     async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
         if let Err(e) = &self.settings {
             return Err(AdapterError::Adapter {
@@ -239,6 +243,10 @@ impl ProviderRuntime for AcpDriver {
 
     fn service_vars(&self) -> &'static [&'static str] {
         ProtocolDriver::service_vars(self)
+    }
+
+    fn validate_settings(&self) -> Result<()> {
+        ProtocolDriver::validate_settings(self)
     }
 
     async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {

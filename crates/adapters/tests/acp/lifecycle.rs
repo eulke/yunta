@@ -297,3 +297,41 @@ async fn turn_cancel_flushes_and_allows_subsequent_events_drain() {
         .iter()
         .any(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("session/cancel")));
 }
+
+#[tokio::test]
+async fn mid_turn_malformed_json_fails_turn_cleanly_without_hanging() {
+    use yunta_core::{ProviderConfig, ProviderId, ProviderProtocol};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = dir.path().join("bad_acp.py");
+    let script = concat!(
+        "#!/usr/bin/env python3\n",
+        "import json, sys\n",
+        "for line in sys.stdin:\n",
+        "    msg = json.loads(line)\n",
+        "    m, rid = msg.get('method'), msg.get('id')\n",
+        "    if m == 'initialize':\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':2,'capabilities':{}}}), flush=True)\n",
+        "    elif m == 'session/new':\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'sessionId':'s-bad'}}), flush=True)\n",
+        "    elif m == 'session/prompt':\n",
+        "        print(json.dumps({'jsonrpc':'2.0','id':rid,'result':{'messageId':'m1'}}), flush=True)\n",
+        "        print('{not-valid-json', flush=True)\n",
+    );
+    yunta_testkit_core::program::write(&fake, script);
+    let driver = yunta_adapters::AcpDriver::new(
+        ProviderId::from("bad-acp"),
+        &ProviderConfig {
+            protocol: Some(ProviderProtocol::Acp),
+            command: Some(fake),
+            ..Default::default()
+        },
+    );
+    let req = yunta_testkit_core::adapter::request(dir.path().to_path_buf());
+    let mut session = driver.open_session(req, allow_all_broker()).await.unwrap();
+    let turn = session.send_turn(turn_request("hi")).await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(5), drain_turn(turn))
+        .await
+        .expect("malformed JSON must fail turn without waiting for process exit");
+    close_session(session).await;
+    assert!(matches!(events.last(), Some(AgentEvent::Failed { .. })));
+}

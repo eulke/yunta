@@ -12,9 +12,9 @@ mod serving;
 pub use detection::{adapters_for, fix_for, in_files, in_repo, probe_known_adapters, suggestions};
 pub(crate) use doctor::pool_kept;
 pub use fixture::read_fixture;
-pub(crate) use providers::pinnable_adapter_ids;
 pub use providers::{
     built_adapter, built_adapter_ids, built_adapters, declared_facts, first_built_adapter,
     real_adapters, scripts_sessions, service_vars, Adapters,
 };
+pub(crate) use providers::{check_providers, pinnable_adapter_ids};
 pub use serving::servable;

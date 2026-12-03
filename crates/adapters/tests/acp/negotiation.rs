@@ -373,3 +373,32 @@ async fn v2_snake_case_capabilities_and_skills_false_are_honored() {
     assert!(caps2.usage_reporting);
     assert!(!caps2.mid_session_token_cap);
 }
+
+#[tokio::test]
+async fn v2_false_permission_profiles_custom_agents_and_network_isolation_are_honored() {
+    let caps = open_v2_caps(
+        json!({
+            "permission_profiles": false,
+            "custom_agents": false,
+            "network_isolation": false
+        }),
+        "rpc_caps_off_snake.jsonl",
+    )
+    .await;
+    assert!(!caps.permission_profiles);
+    assert!(!caps.custom_agents);
+    assert!(!caps.network_isolation);
+
+    let camel = open_v2_caps(
+        json!({
+            "permissionProfiles": false,
+            "customAgents": false,
+            "networkIsolation": false
+        }),
+        "rpc_caps_off_camel.jsonl",
+    )
+    .await;
+    assert!(!camel.permission_profiles);
+    assert!(!camel.custom_agents);
+    assert!(!camel.network_isolation);
+}

@@ -57,6 +57,11 @@ impl RpcClient<'_> {
                 .router_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if guard.stdout_closed {
+                return Err(RpcCallError::Transport(format!(
+                    "ACP stdout closed before `{method}` could be sent"
+                )));
+            }
             guard.pending_rpcs.insert(rpc_id, tx);
         }
         let line = request_line(rpc_id, method, params);

@@ -357,3 +357,45 @@ fn three_unknown_keys_and_a_bad_runner_are_reported_together() {
         "a typo of a declared runner is not offered as one to declare: {said}"
     );
 }
+
+#[test]
+fn check_refuses_runner_referencing_undefined_provider() {
+    let project = Checkout::new()
+        .file(
+            ".yunta/config.yaml",
+            "runners:\n  executor:\n    - { provider: ghost-provider }\n",
+        )
+        .file(
+            "workflow.yaml",
+            "name: fixture\nnodes:\n  - id: work\n    kind: prompt\n    runner: executor\n    prompt: hi\n",
+        );
+
+    let output = yunta_at!(project, &["check", "workflow.yaml"]);
+    assert!(!output.status.success());
+    let said = unwrapped(&stderr(&output));
+    assert!(
+        said.contains("ghost-provider") && said.contains("neither built in nor defined"),
+        "{said}"
+    );
+}
+
+#[test]
+fn check_refuses_unknown_setting_on_configured_provider() {
+    let project = Checkout::new()
+        .file(
+            ".yunta/config.yaml",
+            "providers:\n  custom-acp:\n    protocol: acp\n    command: /bin/true\n    settings:\n      bogus_key: true\nrunners:\n  executor:\n    - { provider: custom-acp }\n",
+        )
+        .file(
+            "workflow.yaml",
+            "name: fixture\nnodes:\n  - id: work\n    kind: prompt\n    runner: executor\n    prompt: hi\n",
+        );
+
+    let output = yunta_at!(project, &["check", "workflow.yaml"]);
+    assert!(!output.status.success());
+    let said = unwrapped(&stderr(&output));
+    assert!(
+        said.contains("unknown setting `bogus_key`") && said.contains("custom-acp"),
+        "{said}"
+    );
+}

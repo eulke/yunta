@@ -61,6 +61,11 @@ pub trait ProtocolDriver: Send + Sync {
         &[]
     }
 
+    /// Validates `providers.<id>.settings` without spawning a subprocess.
+    fn validate_settings(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Probes binary availability and validates provider settings without
     /// opening a session.
     async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport>;
@@ -153,6 +158,10 @@ impl ProviderRuntime for DriverRuntime {
 
     fn service_vars(&self) -> &'static [&'static str] {
         self.0.service_vars()
+    }
+
+    fn validate_settings(&self) -> Result<()> {
+        self.0.validate_settings()
     }
 
     async fn reachable(

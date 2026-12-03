@@ -241,6 +241,11 @@ impl ProtocolDriver for MockDriver {
         MountPlan::of(".claude/skills", req).staged()
     }
 
+    fn validate_settings(&self) -> Result<()> {
+        typed_settings::<MockSettings>(&self.id, self.config.settings.as_ref(), KNOWN_SETTINGS)
+            .map(|_| ())
+    }
+
     async fn probe(&self, _search_path: &SearchPath) -> Result<ProbeReport> {
         typed_settings::<MockSettings>(&self.id, self.config.settings.as_ref(), KNOWN_SETTINGS)?;
         Ok(ProbeReport::Healthy {
