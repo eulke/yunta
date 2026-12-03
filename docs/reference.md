@@ -36,28 +36,40 @@ forge:                              # where a run opens its pull requests
 
 runners:                            # the names nodes ask for, each an ordered list of candidates
   planner:
-    - { adapter: claude-code, model: claude-opus-4-8, effort: high }
-    - { adapter: codex, model: gpt-5-codex, effort: high }
+    - { provider: claude-code, model: claude-opus-4-8, effort: high }
+    - { provider: codex, model: gpt-5-codex, effort: high }
                                     # effort: low | medium | high | xhigh, how long the model
                                     # reasons; absent leaves it to the CLI, and a node's wins
   executor:
-    - { adapter: claude-code, model: claude-sonnet-4-6 }
+    - { provider: claude-code, model: claude-sonnet-4-6 }
   reviewer:
-    - { adapter: claude-code, model: claude-sonnet-4-6, agent: benito }
+    - { provider: claude-code, model: claude-sonnet-4-6, agent: benito }
   reviewer-alt:
-    - { adapter: codex, model: gpt-5-codex }
+    - { provider: codex, model: gpt-5-codex }
   mechanical:
-    - { adapter: claude-code, model: claude-haiku-4-5 }
+    - { provider: claude-code, model: claude-haiku-4-5 }
 
-adapters:
+providers:
   claude-code:
-    binary: ~/.local/bin/claude     # a local override, kept in the user layer
+    protocol: claude_control        # acp | claude_control | codex_app_server | mock
+    command: ~/.local/bin/claude    # a local override, kept in the user layer
   codex:
-    binary: /usr/local/bin/codex
-    adapter_settings: { sandbox: workspace-write }
+    protocol: codex_app_server
+    command: /usr/local/bin/codex
+    args: ["--no-alt-screen"]
+    env: { CODEX_QUIET_MODE: "1" }
+    protected_paths: [".codex/**"]
+    settings: { sandbox: workspace-write }
                                     # what an edit session's commands may write: workspace-write
                                     # (the default), read-only, or danger-full-access, which
                                     # needs the node's network open
+  kimi:
+    protocol: acp
+    command: kimi
+    args: ["acp"]
+    env: { KIMI_NO_BANNER: "1" }
+    protected_paths: [".kimi/**"]
+    settings: { sandbox: workspace-write }
 
 defaults:
   runner: executor                  # the runner a node without `runner:` uses
@@ -520,7 +532,7 @@ the catalog of workflows: it asks `list_workflows`, which is always current.
   and `codex` receive it as `--model`. Absent, the candidate leaves the model to
   its CLI, which runs on its own default: the session is opened with no model
   named, and the model it reports is the one `yunta stats` and the receipt name
-  (`- { adapter: claude-code }`).
+  (`- { provider: claude-code }`).
 - **`effort:`**, on a runner's candidate or on a node, whose own wins: `low`,
   `medium`, `high` or `xhigh`, the levels every CLI accepts. `claude-code`
   receives it as `--effort` and `codex` as `-c model_reasoning_effort`, a

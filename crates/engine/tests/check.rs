@@ -219,7 +219,7 @@ fn input_spec(yaml: &str) -> yunta_core::InputSpec {
 fn config_with_runner(runner: &str, candidates: usize) -> ConfigLayer {
     let list = (0..candidates)
         .map(|_| RunnerCandidate {
-            adapter: "mock".into(),
+            provider: "mock".into(),
             model: Some("mock-model".into()),
             agent: None,
             effort: None,
@@ -279,7 +279,7 @@ fn on_failure_goto_never_counts_as_a_depends_on_cycle() {
     config.runners.as_mut().unwrap().insert(
         "mechanical".into(),
         vec![RunnerCandidate {
-            adapter: "mock".into(),
+            provider: "mock".into(),
             model: Some("mock-model".into()),
             agent: None,
             effort: None,
@@ -714,7 +714,7 @@ fn context_on_a_prompt_node_is_never_an_error() {
             runners: Some(BTreeMap::from([(
                 "planner".into(),
                 vec![RunnerCandidate {
-                    adapter: "mock".into(),
+                    provider: "mock".into(),
                     model: Some("mock-model".into()),
                     agent: None,
                     effort: None,
@@ -757,7 +757,7 @@ fn a_context_artifact_reference_creates_an_implicit_dependency_cycle_check() {
             runners: Some(BTreeMap::from([(
                 "planner".into(),
                 vec![RunnerCandidate {
-                    adapter: "mock".into(),
+                    provider: "mock".into(),
                     model: Some("mock-model".into()),
                     agent: None,
                     effort: None,
@@ -2160,13 +2160,13 @@ fn a_fan_out_is_refused_only_when_no_candidate_can_do_it() {
             "planner".into(),
             vec![
                 RunnerCandidate {
-                    adapter: "plain".into(),
+                    provider: "plain".into(),
                     model: Some("m".into()),
                     agent: None,
                     effort: None,
                 },
                 RunnerCandidate {
-                    adapter: "fancy".into(),
+                    provider: "fancy".into(),
                     model: Some("m".into()),
                     agent: None,
                     effort: None,
@@ -2320,7 +2320,7 @@ nodes:
     nodes:
       - { id: review, kind: prompt, prompt: "review it" }
 "#;
-    let runners = "runners: { executor: [{ adapter: mock, model: mock-model }] }";
+    let runners = "runners: { executor: [{ provider: mock, model: mock-model }] }";
     assert_eq!(
         unset_keys(yaml, runners),
         vec![
@@ -2366,7 +2366,7 @@ fn the_refusal_names_the_node_and_what_to_declare() {
 
 /// The runner every session in this section opens on, so the only
 /// refusals left are the ones under test.
-const SOURCES_CONFIG: &str = "runners: { r: [{ adapter: mock, model: mock-model }] }";
+const SOURCES_CONFIG: &str = "runners: { r: [{ provider: mock, model: mock-model }] }";
 
 fn source_errors(yaml: &str) -> Vec<CheckError> {
     source_errors_mounted(yaml, &[])
@@ -2777,7 +2777,7 @@ nodes:
     mounts:
       - artifact: { node: plan, kind: tasks }
 "#;
-    let config = "runners: { r: [{ adapter: mock, model: mock-model }] }";
+    let config = "runners: { r: [{ provider: mock, model: mock-model }] }";
     assert_eq!(refs_errors(parent, &[("a", child)], config), Vec::new());
 
     let unmounted = parent.replace(

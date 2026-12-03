@@ -51,7 +51,6 @@ fn session(breaks: bool) -> String {
     };
     format!(
         "\
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -116,7 +115,6 @@ async fn every_task_is_checked_against_the_lineage_suite_before_and_after_its_wo
 async fn a_post_check_records_the_suite_waiting_while_the_task_s_criterion_is_red() {
     let bench = Bench::new();
     let sessions = "\
-dialect: claude-code
 sessions:
   - turns:
       - outcome: { type: completed, summary: nothing made }

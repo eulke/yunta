@@ -174,7 +174,7 @@ mod tests {
         let unchanged = TaskCycleError::Spawn {
             task: TaskId::from_static("write-tests"),
             source: AdapterError::Adapter {
-                adapter: yunta_core::AdapterId::from_static("mock"),
+                adapter: yunta_core::ProviderId::from_static("mock"),
                 message: "refused".to_string(),
             },
         };

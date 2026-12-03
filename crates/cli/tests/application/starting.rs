@@ -274,7 +274,7 @@ fn a_new_run_from_the_field_starts_what_its_rows_chose_and_goes_on_once_the_appl
     // The runners name the adapter chosen, as admission asks of a run pinned to one; the
     // workflows run no session, so none is opened on it.
     let config = format!(
-        "defaults:\n  isolation: none\nrunners:\n  executor:\n    - {{ adapter: {adapter}, model: any }}\n"
+        "defaults:\n  isolation: none\nrunners:\n  executor:\n    - {{ provider: {adapter}, model: any }}\n"
     );
     let checkout = Checkout::new()
         .config(&config)

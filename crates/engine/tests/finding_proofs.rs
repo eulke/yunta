@@ -27,8 +27,7 @@ fn reporting(cmd: &str, accepted: bool) -> String {
         "        expect: refused\n"
     };
     format!(
-        "dialect: claude-code
-sessions:
+        "sessions:
   - steps:
       - type: run_tool
         tool: yunta_post_finding
@@ -118,8 +117,7 @@ nodes:
 /// `answer`.
 fn fixing(effects: &str, answer: &str) -> String {
     format!(
-        "dialect: claude-code
-sessions:
+        "sessions:
   - match_prompt_contains: \"Review the change\"
     steps:
       - type: run_tool

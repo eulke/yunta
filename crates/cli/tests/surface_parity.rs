@@ -13,7 +13,7 @@ defaults:
   isolation: none
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 ";
 
 const FINISHED: &str = "\
@@ -268,7 +268,6 @@ nodes:
 ";
 
 const SPENDS: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 25, output_tokens: 0 }
@@ -346,7 +345,6 @@ async fn over_mcp(checkout: &Checkout, run: &str) -> Value {
 /// The sessions of [`SPENDING`] when the first goes past its share of a cap of 100, as a
 /// real session does, and is cut.
 const CUT: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 60, output_tokens: 0 }

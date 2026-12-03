@@ -96,10 +96,10 @@ fn yunta_run_actually_spawns_the_real_claude_code_adapter() {
             r#"
 runners:
   executor:
-    - {{ adapter: claude-code, model: some-model }}
-adapters:
+    - {{ provider: claude-code, model: some-model }}
+providers:
   claude-code:
-    binary: {binary}
+    command: {binary}
 "#,
             binary = claude_code_stub().display()
         ),

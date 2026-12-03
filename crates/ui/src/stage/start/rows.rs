@@ -5,7 +5,7 @@
 //! name where it still reads; and the row admission's refusal names.
 
 use yunta_core::inputs::InputsProblem;
-use yunta_core::{AdapterId, InputName, InputSpec, ModeName, Workflow};
+use yunta_core::{InputName, InputSpec, ModeName, ProviderId, Workflow};
 use yunta_render::page::{Catalog, ReadableWorkflow};
 use yunta_render::refusal::Refused;
 
@@ -233,7 +233,7 @@ pub(super) fn declared_modes(workflow: &Workflow) -> Option<Vec<ModeName>> {
 /// none is named, then each adapter a run of `catalog` can be pinned to, in the order this
 /// binary builds them: none but the first where the runners name none, or until the catalog is
 /// read.
-pub(super) fn adapters(catalog: Option<&Catalog>) -> Vec<Option<AdapterId>> {
+pub(super) fn adapters(catalog: Option<&Catalog>) -> Vec<Option<ProviderId>> {
     let pinnable = catalog.into_iter().flat_map(|catalog| &catalog.pinnable);
     std::iter::once(None)
         .chain(pinnable.cloned().map(Some))

@@ -17,7 +17,7 @@ use super::live::LiveSession;
 use super::open::{check_run_tools, map_dispatch_error};
 use super::record::Recorder;
 use super::{DispatchOutcome, TaskCycleError};
-use crate::run_tools::{BetweenTurnsFormat, RunToolsSession, TaskAccess};
+use crate::run_tools::{BetweenTurnsFormat, EnginePolicyBroker, RunToolsSession, TaskAccess};
 
 pub(super) async fn settle_if_requested(
     params: &AttemptParams<'_>,
@@ -70,9 +70,11 @@ pub(super) async fn record_grant_turn(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_in_place_grant(
     params: &AttemptParams<'_>,
     access: &TaskAccess,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     live: &LiveSession<'_>,
     state: &mut TurnLoopState,
@@ -87,9 +89,7 @@ pub(super) fn apply_in_place_grant(
         Advice::ReportFinding
     };
     let new_fence = Fence::for_session(params.profile, Some(&access.scope()), &[], advice);
-    if let Some(rt) = run_tools {
-        rt.rails().set_fence(new_fence.clone());
-    }
+    policy.set_fence(new_fence.clone());
     state.fence = new_fence;
     state.last_refused_state = None;
     let mut notice = crate::run_tools::continuation_notice(
@@ -120,16 +120,23 @@ pub(super) async fn capture_turn_start(params: &AttemptParams<'_>) -> Option<yun
 
 pub(super) async fn run_between_turns_format(
     params: &AttemptParams<'_>,
+    policy: &EnginePolicyBroker,
     live: &LiveSession<'_>,
     state: &TurnLoopState,
     turn_start_tree: Option<&yunta_core::TreeId>,
 ) -> Vec<FormatNote> {
+    let mut written_targets = live.totals.written_targets.clone();
+    for path in policy.take_written_paths() {
+        if !written_targets.contains(&path) {
+            written_targets.push(path);
+        }
+    }
     crate::run_tools::format_between_turns(BetweenTurnsFormat {
         formatters: &params.setup.formatters,
         cwd: params.unit.worktree.as_path(),
         fence: &state.fence,
         confinement: &state.confinement,
-        written_targets: &live.totals.written_targets,
+        written_targets: &written_targets,
         turn_start_tree,
         pathspecs: &params.protected.pathspecs(),
         redactor: &live.terms.redactor,
@@ -138,9 +145,11 @@ pub(super) async fn run_between_turns_format(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn close_interrupted(
     params: &AttemptParams<'_>,
     recorder: &Recorder<'_>,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     last_staged: &[PathBuf],
     live: LiveSession<'_>,
@@ -151,7 +160,7 @@ pub(super) async fn close_interrupted(
         .close(DispatchOutcome::Cancelled, stopped_already)
         .await
         .map_err(|e| map_dispatch_error(&params.task.id, e))?;
-    check_run_tools(params, run_tools, &dispatched).await?;
+    check_run_tools(params, policy, run_tools, &dispatched).await?;
     let tokens = delta_tokens(dispatched.tokens, state.prev_tokens);
     interrupted(
         recorder,
@@ -168,6 +177,7 @@ pub(super) async fn close_non_completed(
     params: &AttemptParams<'_>,
     recorder: &Recorder<'_>,
     access: &TaskAccess,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     last_staged: &[PathBuf],
     live: LiveSession<'_>,
@@ -179,7 +189,7 @@ pub(super) async fn close_non_completed(
         .close(outcome, stopped_already)
         .await
         .map_err(|e| map_dispatch_error(&params.task.id, e))?;
-    check_run_tools(params, run_tools, &dispatched).await?;
+    check_run_tools(params, policy, run_tools, &dispatched).await?;
     let Some(judgement) = judge_attempt(
         params,
         access,

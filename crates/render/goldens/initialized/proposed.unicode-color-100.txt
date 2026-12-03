@@ -18,7 +18,7 @@
 ␛[2m`claude-code`, `codex`):␛[0m
   runners:
     implementer:
-      - { adapter: <adapter> }
+      - { provider: <provider> }
   defaults:
     runner: implementer
 

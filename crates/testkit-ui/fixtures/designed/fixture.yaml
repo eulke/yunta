@@ -4,7 +4,6 @@
 # moments the recorder chooses and nothing it says races another session.
 # Each usage reads 96% of its input from the cache, as the design's numbers
 # show it: the cache is a part of the input, never added to it.
-dialect: claude-code
 sessions:
   - match_prompt_contains: "only a person can decide"
     model: gpt-6-luna

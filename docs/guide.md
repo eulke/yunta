@@ -124,16 +124,15 @@ failure goes straight to the run's `defaults.on_failure`.
 ## Scope and permissions
 
 `scope: [globs]` on a `prompt` or `loop` node bounds what its sessions may write, at
-two moments. While a session works, its fence refuses a file-tool write outside
-`scope` before it happens: the CLI's hook asks the run's engine about each write, and
-the agent is told why and what to do instead — ask for more scope, or report a
-finding (see [What a session may write](adapters.md#what-a-session-may-write)). After
+two moments. While a session works, drivers that enforce tool-call fences ask the
+run's in-memory policy broker before a write happens, and the agent is told why and
+what to do instead — ask for more scope, or report a finding (see
+[What a session may write](adapters.md#what-a-session-may-write)). After
 the session closes, the engine diffs what actually changed against those globs, and
 an edit outside `scope` fails the node — not a warning, not something the agent can
-talk its way past. That diff is the guarantee: the fence judges the CLI's file tools,
-while a session's commands are confined by directory, so a command of an `edit`
-session can still write outside `scope` inside its checkout, and the node fails
-afterward for it.
+talk its way past. That diff is the guarantee: a session's commands are confined by
+directory, so a command of an `edit` session or a filesystem-fenced CLI can still
+write outside `scope` inside its checkout, and the node fails afterward for it.
 
 `scope: run` declares a node's reach without naming a path: it may change what the
 run has changed since its base, as that stands when the node starts. It is the scope
@@ -322,14 +321,7 @@ records exit code `-2` and `timed_out: true`. When the command changes a file, t
 session is told to read it again before editing it; when it fails, what it
 printed. Otherwise the session hears nothing. Each format is on the log as
 `write_formatted`, with its duration and the output it printed, redacted and
-stored under its content hash. `yunta stats` shows the time sessions waited for
-formatting as `rails`, and the p50 and p95 of each moment's answers, read from
-each session's `rail_summary`.
-
-A write's hooks give the engine 7 seconds from the start of their own process to
-answer. A before-write that is not answered in time is refused, with the reason;
-an after-write that is not answered tells the session nothing. Either way the log
-records `rail_failed` with the cause `timeout`.
+stored under its content hash.
 
 `yunta init` writes `commands:` for what it finds in the repository: the
 scripts a `package.json` declares for `lint`, `typecheck`, `test`, `format` and

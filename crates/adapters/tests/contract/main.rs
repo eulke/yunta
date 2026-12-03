@@ -5,6 +5,7 @@
 //! The process cases need a process of their own to kill, interrupt or read
 //! the stderr of, so only the real subjects run them.
 
+mod acp_subject;
 mod actions;
 mod cases;
 mod process;
@@ -15,12 +16,13 @@ mod subject;
 mod turns;
 mod wire;
 
+use acp_subject::AcpSubject;
 use subject::{ClaudeCodeSubject, CodexSubject, MockSubject};
 
 /// Expands every contract case as a test of one module: `<module>::<case>`.
-/// A subject given a process macro runs its process cases too.
+/// A subject given process macros runs its process cases too.
 macro_rules! adapter_contract {
-    ($module:ident, $subject:expr $(, $process:ident)?) => {
+    ($module:ident, $subject:expr $(, $process:ident)*) => {
         mod $module {
             use super::*;
 
@@ -40,13 +42,8 @@ macro_rules! adapter_contract {
             }
 
             #[tokio::test]
-            async fn a_launch_without_a_hook_opens_nothing_and_stages_nothing() {
-                cases::a_launch_without_a_hook_opens_nothing_and_stages_nothing(&$subject).await
-            }
-
-            #[tokio::test]
-            async fn launch_installs_the_hooks_it_needs() {
-                cases::launch_installs_the_hooks_it_needs(&$subject).await
+            async fn no_legacy_rail_hooks_are_installed() {
+                cases::no_legacy_rail_hooks_are_installed(&$subject).await
             }
 
             #[tokio::test]
@@ -65,28 +62,8 @@ macro_rules! adapter_contract {
             }
 
             #[tokio::test]
-            async fn a_named_agent_reaches_the_cli() {
-                cases::a_named_agent_reaches_the_cli(&$subject).await
-            }
-
-            #[tokio::test]
-            async fn effort_reaches_the_cli_or_is_left_to_it() {
-                cases::effort_reaches_the_cli_or_is_left_to_it(&$subject).await
-            }
-
-            #[tokio::test]
-            async fn isolated_session_loads_no_user_config() {
-                cases::isolated_session_loads_no_user_config(&$subject).await
-            }
-
-            #[tokio::test]
-            async fn network_opens_only_under_workspace_write() {
-                cases::network_opens_only_under_workspace_write(&$subject).await
-            }
-
-            #[tokio::test]
-            async fn fence_level_and_rail_codec_agree() {
-                cases::fence_level_and_rail_codec_agree(&$subject).await
+            async fn tiered_capabilities_minimum_matches_capabilities() {
+                cases::tiered_capabilities_minimum_matches_capabilities(&$subject).await
             }
 
             #[tokio::test]
@@ -157,7 +134,7 @@ macro_rules! adapter_contract {
                 retry::a_retry_notice_ends_nothing(&$subject).await
             }
 
-            $( $process!($subject); )?
+            $( $process!($subject); )*
         }
     };
 }
@@ -166,6 +143,11 @@ macro_rules! adapter_contract {
 macro_rules! process_cases {
     ($subject:expr) => {
         #[tokio::test]
+        async fn a_named_agent_reaches_the_cli() {
+            cases::a_named_agent_reaches_the_cli(&$subject).await
+        }
+
+        #[tokio::test]
         async fn kill_terminates_the_whole_process_tree_including_grandchildren() {
             process::kill_terminates_the_whole_process_tree_including_grandchildren(&$subject).await
         }
@@ -173,11 +155,6 @@ macro_rules! process_cases {
         #[tokio::test]
         async fn a_dead_sessions_stderr_tail_never_carries_a_value_from_its_env() {
             process::a_dead_sessions_stderr_tail_never_carries_a_value_from_its_env(&$subject).await
-        }
-
-        #[tokio::test]
-        async fn prompt_travels_by_stdin_never_argv() {
-            process::prompt_travels_by_stdin_never_argv(&$subject).await
         }
 
         #[tokio::test]
@@ -213,7 +190,38 @@ macro_rules! process_cases {
     };
 }
 
+/// CLI-flag and raw-stdin cases specific to one-shot flag-configured CLIs.
+macro_rules! cli_flag_cases {
+    ($subject:expr) => {
+        #[tokio::test]
+        async fn effort_reaches_the_cli_or_is_left_to_it() {
+            cases::effort_reaches_the_cli_or_is_left_to_it(&$subject).await
+        }
+
+        #[tokio::test]
+        async fn isolated_session_loads_no_user_config() {
+            cases::isolated_session_loads_no_user_config(&$subject).await
+        }
+
+        #[tokio::test]
+        async fn network_opens_only_under_workspace_write() {
+            cases::network_opens_only_under_workspace_write(&$subject).await
+        }
+
+        #[tokio::test]
+        async fn prompt_travels_by_stdin_never_argv() {
+            process::prompt_travels_by_stdin_never_argv(&$subject).await
+        }
+    };
+}
+
 // The mock has no process to kill, so it runs no process case.
 adapter_contract!(mock, MockSubject);
-adapter_contract!(claude_code, ClaudeCodeSubject, process_cases);
-adapter_contract!(codex, CodexSubject, process_cases);
+adapter_contract!(
+    claude_code,
+    ClaudeCodeSubject,
+    process_cases,
+    cli_flag_cases
+);
+adapter_contract!(codex, CodexSubject, process_cases, cli_flag_cases);
+adapter_contract!(acp, AcpSubject, process_cases);

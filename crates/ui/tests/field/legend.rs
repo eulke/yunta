@@ -14,7 +14,7 @@ use super::support::{on_the_field, performer_in};
 use super::{pressed, FIRST};
 
 /// A mock fixture with no sessions: the finished run opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The design's five keys of the field, in a repository where a run can be asked for.
 const FIVE_KEYS: &str = "j k move · enter open · n new run · x close · q quit";

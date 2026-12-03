@@ -241,7 +241,7 @@ async fn checkout_drift_is_detected_for_crlf_under_eol_lf_and_aborts_before_sess
     commit_eol_crlf_drift(&bench.worktree);
     let workflow = "name: drift\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
     let report = bench
-        .try_run(workflow, "dialect: claude-code\nsessions: []\n")
+        .try_run(workflow, "sessions: []\n")
         .await
         .expect("pooled run records pre-session drift on log");
     assert_pooled_drift(&bench, report, Some("f.txt"), "line ending");
@@ -275,7 +275,7 @@ async fn checkout_drift_aborts_loop_and_broken_clean_filter_with_zero_tokens() {
     commit_broken_clean_filter_drift(&bench.worktree);
     let workflow = "name: loop-drift\nnodes:\n  - { id: work, kind: loop, runner: executor, until: all_tasks_complete, prompt: \"Do it.\" }\n";
     let report = bench
-        .try_run(workflow, "dialect: claude-code\nsessions: []\n")
+        .try_run(workflow, "sessions: []\n")
         .await
         .expect("pooled loop run records pre-session drift on log");
     assert_pooled_drift(&bench, report, Some("g.txt"), "clean filter");
@@ -357,7 +357,7 @@ async fn checkout_drift_detects_apfs_case_collision_before_session() {
 
     let workflow = "name: case\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
     let report = bench
-        .try_run(workflow, "dialect: claude-code\nsessions: []\n")
+        .try_run(workflow, "sessions: []\n")
         .await
         .expect("pooled case collision records pre-session drift on log");
     assert_pooled_drift(&bench, report, None, "case collision");

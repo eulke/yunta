@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use yunta_adapters::MockAdapter;
+use yunta_adapters::MockDriver;
 use yunta_core::events::{Failure, FindingEvent, NodeEvent, SessionEvent};
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::Bench;
@@ -34,7 +34,6 @@ nodes:
 /// questions — one `choice`, one optional `text` — over through
 /// `yunta_submit_questions`, and the engine writes `questions.yaml`.
 pub const QUESTIONS_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -119,9 +118,9 @@ pub fn max_open_nodes(events: &[yunta_core::events::StoredEvent]) -> usize {
 pub const CONFIG_WITH_BASELINE: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 baseline:
   suite: "cat marker.txt"
 "#;
@@ -129,9 +128,9 @@ baseline:
 pub const CONFIG_WITH_COVERAGE: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 coverage:
   cmd: "cat coverage.txt"
   threshold: 80.0
@@ -140,9 +139,9 @@ coverage:
 pub const CONFIG_WITH_EXECUTOR: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 skills:
   executors:
     - { name: probe, kind: binary, path: probe.py }
@@ -162,9 +161,9 @@ pub fn write_executable_script(path: &std::path::Path, contents: &str) {
 pub const CONFIG_WITH_DENY: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 permissions:
   commands:
     deny: ["*forbidden-marker*"]
@@ -193,10 +192,7 @@ pub fn tasks_session(tasks: &str, summary: &str) -> String {
 /// submits through, and the planner's own session handing `tasks` over.
 /// Executor sessions a test appends land after it, in dispatch order.
 pub fn plan_session(tasks: &str) -> String {
-    format!(
-        "dialect: claude-code\nsessions:\n{}",
-        tasks_session(tasks, "planned")
-    )
+    format!("sessions:\n{}", tasks_session(tasks, "planned"))
 }
 
 /// One session posting each `(id, severity, title, location, detail)`
@@ -215,7 +211,7 @@ pub fn review_session(findings: &[(&str, &str, &str, &str, &str)]) -> String {
         })
         .collect();
     format!(
-        "dialect: claude-code\nsessions:\n  - steps:\n{steps}\
+        "sessions:\n  - steps:\n{steps}\
          \x20   outcome: {{ type: completed, summary: \"reviewed\" }}\n"
     )
 }
@@ -437,7 +433,7 @@ pub async fn run_stable_first(
 ) {
     std::fs::write(bench.worktree.join("stable.txt"), "STABLE-CONTENT\n").unwrap();
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - effects:\n      - {{ path: \"{}/brief.md\", content: \"FIXED-BRIEF-CONTENT\" }}\n    outcome: {{ type: completed, summary: grilled }}\n  - match_prompt_contains: \"{volatile_command_output}\"\n    outcome: {{ type: completed, summary: planned }}\n",
+        "sessions:\n  - effects:\n      - {{ path: \"{}/brief.md\", content: \"FIXED-BRIEF-CONTENT\" }}\n    outcome: {{ type: completed, summary: grilled }}\n  - match_prompt_contains: \"{volatile_command_output}\"\n    outcome: {{ type: completed, summary: planned }}\n",
         bench.staging("grill").display(),
     );
     let workflow = stable_first_workflow(volatile_command_output);
@@ -516,7 +512,6 @@ nodes:
 "#;
 
 pub const HOPELESS_UNTIL_RETRIED_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "did nothing useful" }
   - effects:
@@ -611,7 +606,7 @@ pub fn plan_run_count(worktree: &std::path::Path) -> usize {
 pub const BUDGET_CONFIG: &str = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   max_tokens_per_run: 100
 "#;
@@ -640,7 +635,6 @@ nodes:
 /// nodes); sessions 2 and 3 (the corrective, then `first`'s retry) only
 /// ever run if a human lets the run continue past the cap.
 pub const BUDGET_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 150, output_tokens: 50 }
@@ -674,9 +668,9 @@ nodes:
 pub const LOOP_CAP_CONFIG: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   max_loop_iterations: 2
 "#;
@@ -743,7 +737,7 @@ nodes:
 pub const SKILLS_CONFIG: &str = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 skills:
   paths: [.yunta/skills]
   always: [conventions]
@@ -796,7 +790,6 @@ on_finish:
 pub fn distill_fixture(bench: &Bench) -> String {
     format!(
         r#"
-dialect: claude-code
 sessions:
   - effects:
       - {{ path: "{artifacts}/plan.md", content: "DISTILLED-MARKER: the durable decision\n" }}
@@ -837,7 +830,7 @@ pub async fn resume_orphan_with_mock(
 ) -> (
     RunTerminal,
     Vec<yunta_core::events::StoredEvent>,
-    Arc<MockAdapter>,
+    Arc<MockDriver>,
 ) {
     let Orphan {
         workflow,

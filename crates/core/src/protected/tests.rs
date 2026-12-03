@@ -124,3 +124,25 @@ fn the_set_is_stored_as_its_entries_and_grants_and_built_again_on_read() {
     assert_eq!(read, lifted);
     assert_eq!(read.reason_of(Path::new("AGENTS.md")), None);
 }
+
+#[test]
+fn extra_provider_protected_paths_compose_with_defaults_and_link_roots() {
+    let extra = [ScopeGlob::from(".kimi/**"), ScopeGlob::from(".claude/**")];
+    let set = Protected::with_agent_config(&[], &[], &extra).unwrap();
+    assert_eq!(
+        set.reason_of(Path::new(".kimi/mcp.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".kimi")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".claude/settings.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert!(set
+        .pathspecs()
+        .rooted
+        .contains(&":(glob).kimi/**".to_string()));
+}

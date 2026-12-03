@@ -48,7 +48,7 @@ fn copy_dir(src: &Path, dst: &Path) {
 /// in.
 fn setup_project() -> Checkout {
     let project = Checkout::new().config(
-        "runners:\n  executor:\n    - { adapter: mock, model: mock-model }\n  reviewer:\n    - { adapter: mock, model: mock-model }\n  reviewer-alt:\n    - { adapter: mock, model: mock-model }\n",
+        "runners:\n  executor:\n    - { provider: mock, model: mock-model }\n  reviewer:\n    - { provider: mock, model: mock-model }\n  reviewer-alt:\n    - { provider: mock, model: mock-model }\n",
     );
     std::fs::create_dir_all(project.repo.join("src")).unwrap();
     project.committed()
@@ -95,7 +95,7 @@ fn yunta_fragua_installs_and_checks_every_declared_mode_through_the_real_pack_pi
     let config_path = project.repo.join(".yunta/config.yaml");
     std::fs::write(
         &config_path,
-        "runners:\n  planner:\n    - { adapter: mock, model: mock-model }\n  executor:\n    - { adapter: mock, model: mock-model }\n  mechanical:\n    - { adapter: mock, model: mock-model }\n  reviewer:\n    - { adapter: mock, model: mock-model }\n  reviewer-alt:\n    - { adapter: mock, model: mock-model }\nproject:\n  base_branch: master\nbaseline:\n  suite: \"true\"\nforge:\n  github: { repo: acme/web, token_env: ACME_TOKEN }\n",
+        "runners:\n  planner:\n    - { provider: mock, model: mock-model }\n  executor:\n    - { provider: mock, model: mock-model }\n  mechanical:\n    - { provider: mock, model: mock-model }\n  reviewer:\n    - { provider: mock, model: mock-model }\n  reviewer-alt:\n    - { provider: mock, model: mock-model }\nproject:\n  base_branch: master\nbaseline:\n  suite: \"true\"\nforge:\n  github: { repo: acme/web, token_env: ACME_TOKEN }\n",
     )
     .unwrap();
     git(&project.repo, &["add", "."]);

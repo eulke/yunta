@@ -17,7 +17,7 @@ nodes:
     let RunReport { terminal, .. } = bench
         .run_with_config(
             workflow,
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             "defaults:\n  on_failure: abort\n",
         )
         .await;

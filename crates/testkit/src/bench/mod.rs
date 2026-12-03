@@ -21,9 +21,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use tempfile::TempDir;
-use yunta_adapters::MockAdapter;
+use yunta_adapters::MockDriver;
 use yunta_core::port::{ProviderRuntime, RunObserver};
-use yunta_core::{AdapterId, Capabilities, Clock, RunAdapter, RunId};
+use yunta_core::{Capabilities, Clock, ProviderId, RunAdapter, RunId};
 use yunta_engine::BirthArtifact;
 use yunta_storage::Storage;
 use yunta_testkit_core::{FixedClock, SeqIdSource};
@@ -33,9 +33,9 @@ use yunta_testkit_core::{FixedClock, SeqIdSource};
 pub const MOCK_CONFIG: &str = "\
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 ";
 
 /// A single run's world: a fresh temp repo, its runs root, and an open
@@ -85,7 +85,7 @@ pub struct Bench {
     /// from two different runs.
     driven: std::sync::Mutex<Option<Driven>>,
     /// What every mock this bench creates answers with, when a test narrows
-    /// it; `None` keeps each fixture's dialect.
+    /// it; `None` keeps the mock driver defaults.
     capabilities: Option<Capabilities>,
 }
 
@@ -119,10 +119,10 @@ pub(super) struct Driven {
     run_dir: std::path::PathBuf,
     /// The checkout the run works in.
     tree: std::path::PathBuf,
-    adapters: HashMap<AdapterId, Arc<dyn ProviderRuntime>>,
+    adapters: HashMap<ProviderId, Arc<dyn ProviderRuntime>>,
     /// The adapter the run used, so a test can ask what each session was
     /// actually handed.
-    mock: Arc<MockAdapter>,
+    mock: Arc<MockDriver>,
 }
 
 impl Default for Bench {
@@ -142,6 +142,31 @@ impl Bench {
         static MADE: AtomicU32 = AtomicU32::new(0);
         let n = MADE.fetch_add(1, Ordering::Relaxed);
         Self::with_run_id(&format!("run-{}-{n}", std::process::id()))
+    }
+
+    /// Runs `workflow_yaml` with runtimes built from `config_yaml`'s declared
+    /// `providers:` via `yunta_adapters::build_runtime`, rather than
+    /// substituting mocks.
+    pub async fn run_with_providers(
+        &self,
+        workflow_yaml: &str,
+        config_yaml: &str,
+    ) -> yunta_engine::RunReport {
+        self.create(workflow_yaml, "sessions: []\n", config_yaml)
+            .await;
+        let config = yunta_core::ConfigLayer::read(config_yaml).expect("parse config");
+        let mut adapters = HashMap::new();
+        for (id, provider_cfg) in config.providers.unwrap_or_default() {
+            let runtime = yunta_adapters::build_runtime(id.clone(), &provider_cfg)
+                .expect("build provider runtime");
+            adapters.insert(id, runtime);
+        }
+        {
+            let mut driven = self.driven.lock().expect("the bench's own lock");
+            let driven = driven.as_mut().expect("a run to wake");
+            driven.adapters = adapters;
+        }
+        self.wake().await
     }
 
     /// A bench whose run carries a caller-chosen id — for a test that reads
@@ -244,15 +269,15 @@ impl Bench {
         self
     }
 
-    /// Starts the run on `adapter`, as `yunta run --adapter` does: the
+    /// Starts the run on `adapter`, as `yunta run --provider` does: the
     /// manifest pins every runner to that adapter's candidates.
     pub fn with_adapter(mut self, adapter: &str) -> Self {
-        self.adapter = Some(RunAdapter::Named(AdapterId::from(adapter)));
+        self.adapter = Some(RunAdapter::Named(ProviderId::from(adapter)));
         self
     }
 
     /// Runs every fixture's mock as a narrower CLI: it answers with
-    /// `capabilities` instead of its dialect's.
+    /// `capabilities` instead of its default capabilities.
     pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
         self.capabilities = Some(capabilities);
         self

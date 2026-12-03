@@ -11,7 +11,9 @@ use yunta_core::fence::{Advice, Fence};
 use yunta_core::port::Budget;
 use yunta_core::{ContentHash, FormatNote, Node, RunTool};
 
-use crate::run_tools::{unrecorded_storage_cause, BetweenTurnsFormat, RunToolsSession};
+use crate::run_tools::{
+    unrecorded_storage_cause, BetweenTurnsFormat, EnginePolicyBroker, RunToolsSession,
+};
 use crate::task_cycle::{
     format_notes_require_turn, state_with_format_notes, DispatchError, DispatchOutcome, Dispatched,
     Documents, LiveSession, SessionSetup,
@@ -66,6 +68,7 @@ struct NodeTurnCtx<'a> {
     ctx: &'a RunCtx<'a>,
     node: &'a Node,
     setup: &'a SessionSetup,
+    policy: &'a EnginePolicyBroker,
     run_tools: Option<&'a RunToolsSession>,
     staged: &'a [PathBuf],
     cancel: &'a CancellationToken,
@@ -76,6 +79,7 @@ pub(super) async fn drive_node_turns(
     ctx: &RunCtx<'_>,
     node: &Node,
     setup: &SessionSetup,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     staged: &[PathBuf],
     cancel: &CancellationToken,
@@ -86,6 +90,7 @@ pub(super) async fn drive_node_turns(
         ctx,
         node,
         setup,
+        policy,
         run_tools,
         staged,
         cancel,
@@ -129,7 +134,7 @@ async fn finish_node_loop(
                 NodeSessionEnd::Done(dispatched)
             })
         }
-        NodeTurnStop::RailError(source, stopped_already) => {
+        NodeTurnStop::PolicyError(source, stopped_already) => {
             close_node_on_error(live, stopped_already).await;
             Err(NodeLoopError::Run(RunError::Storage(source)))
         }
@@ -157,7 +162,7 @@ enum NodeTurnStop {
         stopped_already: bool,
         exhausted: bool,
     },
-    RailError(yunta_storage::StorageError, bool),
+    PolicyError(yunta_storage::StorageError, bool),
 }
 
 async fn step_node_turn(
@@ -171,11 +176,8 @@ async fn step_node_turn(
         Ok(turn_run) => turn_run,
         Err(err) => return Ok(NodeTurnControl::Stop(NodeTurnStop::DispatchError(err))),
     };
-    if let Some(source) = cx
-        .run_tools
-        .and_then(|s| unrecorded_storage_cause(s.rails()))
-    {
-        return Ok(NodeTurnControl::Stop(NodeTurnStop::RailError(
+    if let Some(source) = unrecorded_storage_cause(Some(cx.policy), cx.run_tools) {
+        return Ok(NodeTurnControl::Stop(NodeTurnStop::PolicyError(
             source,
             turn_run.stopped_already,
         )));
@@ -202,15 +204,23 @@ async fn finish_completed_node_turn(
     turn_start_tree: Option<&yunta_core::TreeId>,
     summary: String,
 ) -> Result<NodeTurnControl, NodeLoopError> {
-    let format_notes =
-        run_node_between_turns_format(cx.ctx, cx.setup, live, state, turn_start_tree, cx.cancel)
-            .await;
+    let format_notes = run_node_between_turns_format(
+        cx.ctx,
+        cx.setup,
+        cx.policy,
+        live,
+        state,
+        turn_start_tree,
+        cx.cancel,
+    )
+    .await;
     let judgement =
         judge_node_in_loop(cx.ctx, cx.node, cx.setup, state, cx.staged, cx.cancel).await?;
     Ok(
         match next_node_turn_prompt(
             cx.node,
             cx.setup,
+            cx.policy,
             cx.run_tools,
             live,
             state,
@@ -274,17 +284,24 @@ async fn capture_node_turn_start(
 async fn run_node_between_turns_format(
     ctx: &RunCtx<'_>,
     setup: &SessionSetup,
+    policy: &EnginePolicyBroker,
     live: &LiveSession<'_>,
     state: &NodeLoopState,
     turn_start_tree: Option<&yunta_core::TreeId>,
     cancel: &CancellationToken,
 ) -> Vec<FormatNote> {
+    let mut written_targets = live.totals.written_targets.clone();
+    for path in policy.take_written_paths() {
+        if !written_targets.contains(&path) {
+            written_targets.push(path);
+        }
+    }
     crate::run_tools::format_between_turns(BetweenTurnsFormat {
         formatters: ctx.run_tools_host.formatters(),
         cwd: ctx.worktree,
         fence: &state.fence,
         confinement: &state.confinement,
-        written_targets: &live.totals.written_targets,
+        written_targets: &written_targets,
         turn_start_tree,
         pathspecs: &setup.protected.pathspecs(),
         redactor: &live.terms.redactor,
@@ -336,9 +353,11 @@ async fn judge_node_in_loop(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn next_node_turn_prompt(
     node: &Node,
     setup: &SessionSetup,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     live: &LiveSession<'_>,
     state: &mut NodeLoopState,
@@ -350,7 +369,8 @@ fn next_node_turn_prompt(
         return None;
     }
     if let Some(Decision::Grant { paths, .. }) = judgement.request.as_ref().map(|o| &o.decision) {
-        let notice = widen_node_scope_in_place(node, setup, run_tools, state, paths, format_notes);
+        let notice =
+            widen_node_scope_in_place(node, setup, policy, run_tools, state, paths, format_notes);
         return Some(live.redact(&notice));
     }
     if judgement.holds_a_stop() || needs_fmt_turn {
@@ -371,6 +391,7 @@ fn next_node_turn_prompt(
 fn widen_node_scope_in_place(
     node: &Node,
     setup: &SessionSetup,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     state: &mut NodeLoopState,
     paths: &[yunta_core::ScopeGlob],
@@ -385,9 +406,7 @@ fn widen_node_scope_in_place(
         };
         let new_fence =
             Fence::for_session(session_profile(node), Some(&access.scope()), &[], advice);
-        if let Some(rt) = run_tools {
-            rt.rails().set_fence(new_fence.clone());
-        }
+        policy.set_fence(new_fence.clone());
         state.fence = new_fence;
     }
     state.last_refused_state = None;

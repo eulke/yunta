@@ -16,7 +16,7 @@ use common::*;
 
 const WORKFLOW: &str = "name: retried\ninputs:\n  tasks: { type: document, kind: tasks }\nnodes:\n  - id: implement\n    kind: loop\n    runner: executor\n    until: all_tasks_complete\n    prompt: \"Do your task.\"\n";
 
-const FIXTURE: &str = "dialect: claude-code\nsessions:\n  - match_prompt_contains: \"task-h\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n    outcome: { type: completed, summary: did-h }\n";
+const FIXTURE: &str = "sessions:\n  - match_prompt_contains: \"task-h\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n    outcome: { type: completed, summary: did-h }\n";
 
 /// A run whose one task is held to a guard that reads `ready`, outside
 /// its tree, and to one that always passes; it parks with the first red.
@@ -153,7 +153,7 @@ async fn a_red_guard_offers_a_retry_that_waits_for_something_outside_the_tree() 
     );
 }
 
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 const ASKS_ONCE: &str = "name: asked\nnodes:\n  - id: approve\n    kind: gate\n    assignee: lead\n    message: \"Go?\"\n    options: [go, stop]\n";
 

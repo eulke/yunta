@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use crate::{AdapterError, AdapterId, Pid};
+use crate::{AdapterError, Pid, ProviderId};
 use nix::errno::Errno;
 use nix::sys::signal;
 pub use nix::sys::signal::Signal;
@@ -45,9 +45,9 @@ impl SignalError {
         self.source == Errno::ESRCH
     }
 
-    /// The refusal as an adapter's own error, the `errno` travelling as
+    /// The refusal as a provider's own error, the `errno` travelling as
     /// the OS error it is.
-    pub fn into_adapter_error(self, adapter: &AdapterId) -> AdapterError {
+    pub fn into_adapter_error(self, adapter: &ProviderId) -> AdapterError {
         AdapterError::AdapterIo {
             adapter: adapter.clone(),
             action: format!("send {} to the session's {}", self.signal, self.target),

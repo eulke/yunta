@@ -90,13 +90,13 @@ fn exempt(path: &Path, list: &[&str]) -> bool {
 /// `ledger` names a fold of the log and nothing else, so it counts only
 /// where it stands in front of the tasks it used to name — `TaskLedger`,
 /// the fold, is what the word is for. `role:` is the retired spelling of
-/// `runner:`; `driver` and `backend` are what an adapter is not, except
-/// in `crates/storage`, which really does choose between database
-/// backends, and in `crates/tui`, where a backend is what Ratatui draws a
-/// frame on; `plugin` is what a pack and an executor are not; `subagente`
-/// is what a named agent is not; `fence hook`, `fencehook` and
-/// `yunta fence` are the old names of the rail; and a word with a hyphen
-/// in `re-route` is the old spelling of `reroute`.
+/// `runner:`; `backend` is what an adapter is not, except in
+/// `crates/storage`, which really does choose between database backends,
+/// and in `crates/tui`, where a backend is what Ratatui draws a frame on;
+/// `plugin` is what a pack and an executor are not; `subagente` is what a
+/// named agent is not; `fence hook`, `fencehook` and `yunta fence` are
+/// the old names of the rail; and a word with a hyphen in `re-route` is
+/// the old spelling of `reroute`.
 pub fn banned_vocabulary(root: &Path) -> usize {
     vocabulary_corpus(root)
         .iter()
@@ -125,7 +125,7 @@ fn names_by_a_retired_word(line: &str, wraps_a_backend: bool) -> bool {
     ]
     .to_vec();
     if !wraps_a_backend {
-        words.extend(["driver", "backend"]);
+        words.push("backend");
     }
     words.iter().any(|word| contains_word(&low, word))
 }

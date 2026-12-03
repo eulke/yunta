@@ -29,7 +29,7 @@ nodes:
     run: "true"
 "#;
 
-const FIXTURE: &str = "dialect: claude-code\nsessions: []\n";
+const FIXTURE: &str = "sessions: []\n";
 
 #[tokio::test]
 async fn alpha_mode_skips_the_excluded_node_and_still_finishes() {

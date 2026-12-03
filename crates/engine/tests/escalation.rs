@@ -18,7 +18,7 @@ use common::*;
 mod refused;
 
 /// A claude-code fixture that scripts no session, so a run reaches only its gates.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The frozen manifest of a run parked with `NoInteraction` alongside its
 /// log — exactly the two inputs a separate `resolve_gate` invocation
@@ -48,8 +48,7 @@ nodes:
     prompt: "Try to fix it."
 "#;
 
-const HOPELESS_UNTIL_RETRIED_FIXTURE: &str = r#"dialect: claude-code
-sessions:
+const HOPELESS_UNTIL_RETRIED_FIXTURE: &str = r#"sessions:
   - outcome: { type: completed, summary: "did nothing useful" }
 "#;
 
@@ -137,8 +136,7 @@ async fn reconstructs_an_internal_gate_escalation_with_its_declared_options() {
 // --- resolve_gate writes ONLY the decision; the engine
 // consumes it on wake through its one existing consequence path.
 
-const RETRY_FIX_FIXTURE: &str = r#"dialect: claude-code
-sessions:
+const RETRY_FIX_FIXTURE: &str = r#"sessions:
   - effects:
       - { path: fixed.txt, content: "fixed" }
     outcome: { type: completed, summary: "actually fixed it this time" }
@@ -377,8 +375,7 @@ async fn live_and_pre_seeded_retry_reach_the_same_final_state() {
         }
     }
 
-    const TWO_SESSION_FIXTURE: &str = r#"dialect: claude-code
-sessions:
+    const TWO_SESSION_FIXTURE: &str = r#"sessions:
   - outcome: { type: completed, summary: "did nothing useful" }
   - effects:
       - { path: fixed.txt, content: "fixed" }

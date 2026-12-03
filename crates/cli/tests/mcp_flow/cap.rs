@@ -20,7 +20,6 @@ nodes:
 /// Each of the first three sessions spends what it may: the cap is spent with `more` left,
 /// so the run itself stops on it.
 const ON_THE_CAP: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 25, output_tokens: 0 }
@@ -39,7 +38,6 @@ sessions:
 /// The first session spends past its 25, as a real one does, and is cut. What follows
 /// finishes the chain once the cap is lifted.
 const CUT_AT_ITS_SHARE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 60, output_tokens: 0 }

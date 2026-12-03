@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{AdapterId, CommandName, GitHubRepo};
+use crate::{CommandName, GitHubRepo, ProviderId};
 
 /// What one repository was found to have.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -42,7 +42,7 @@ pub struct Ecosystem {
 /// What probing one adapter a build knows found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbedAdapter {
-    pub id: AdapterId,
+    pub id: ProviderId,
     pub healthy: bool,
     /// The version a healthy one reported, or why one is not.
     pub detail: String,
@@ -54,9 +54,9 @@ pub struct ProbedAdapter {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MachineAdapters {
     /// The ones that answered healthy.
-    pub healthy: Vec<AdapterId>,
+    pub healthy: Vec<ProviderId>,
     /// Every adapter the build knows, healthy or not.
-    pub known: Vec<AdapterId>,
+    pub known: Vec<ProviderId>,
 }
 
 impl MachineAdapters {

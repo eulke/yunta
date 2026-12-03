@@ -347,9 +347,9 @@ impl RunnerName {
 }
 
 string_id!(
-    /// An adapter's id as config names it (`claude-code`, `codex`,
-    /// `mock`): `^[A-Za-z][A-Za-z0-9_-]*$`.
-    AdapterId, what = "adapter id", rule = NAME_RULE, check = is_name
+    /// A provider's id as config names it (`claude-code`, `codex`,
+    /// `mock`, or a configured provider): `^[A-Za-z][A-Za-z0-9_-]*$`.
+    ProviderId, what = "provider id", rule = NAME_RULE, check = is_name
 );
 
 string_id!(

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::HookPhase;
 use crate::hash::ContentHash;
-use crate::ids::AdapterId;
+use crate::ids::ProviderId;
 
 /// How many of the last lines a process printed a failure keeps: enough
 /// to read a compiler's error or a CLI's startup error, and not enough
@@ -78,7 +78,7 @@ pub enum CommandOrigin {
 /// it was, and how its process went, when it had one of its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SessionDeath {
-    pub adapter: AdapterId,
+    pub adapter: ProviderId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<SessionExit>,
 }
@@ -101,7 +101,7 @@ pub struct AccountLimit {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LimitSource {
     /// The account of the session's CLI.
-    Session { adapter: AdapterId },
+    Session { adapter: ProviderId },
     /// The forge's rate limit.
     Forge,
 }

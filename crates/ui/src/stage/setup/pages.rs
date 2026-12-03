@@ -82,7 +82,7 @@ pub(super) fn found(
 /// Maps the pointed setup row and any in-place editor state into render's `Pointed`.
 fn pointed_row<'a>(
     (pointed, changing): (Option<&'a SetupRow>, Option<&'a Changing>),
-    answering: &'a [&'a yunta_core::AdapterId],
+    answering: &'a [&'a yunta_core::ProviderId],
 ) -> Option<Pointed<'a>> {
     let typing = |line: &crate::prompt::TypedLine| {
         let (before, after) = line.split();
@@ -199,7 +199,7 @@ fn proposed_roles<'a>(draft: &'a ProjectDraft, setup: &'a ProjectSetup) -> Vec<P
                 .unwrap_or_default()
                 .iter()
                 .map(|candidate| ProposedCandidate {
-                    adapter: &candidate.adapter,
+                    adapter: &candidate.provider,
                     model: candidate.model.as_ref(),
                 })
                 .collect(),

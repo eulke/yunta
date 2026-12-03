@@ -19,7 +19,6 @@ nodes:
 /// The session behind [`UNSTOPPABLE`]: it reports 200 tokens against a cap of
 /// 100, then hangs, ignoring the interrupt, so the engine must stop it itself.
 const UNSTOPPABLE_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - kill: refuse
     steps:
@@ -30,7 +29,6 @@ sessions:
 /// The session of a second run over the same repository: it spends one
 /// token and completes, so the checkout it takes is the one given back.
 const FINISHING_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 1, output_tokens: 0 }

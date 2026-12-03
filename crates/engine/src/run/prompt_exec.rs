@@ -142,7 +142,7 @@ pub(super) async fn execute_prompt(
         Step::Value(chosen) => chosen,
         Step::Ended(end) => return Ok(end),
     };
-    let adapter = &ctx.adapters[&chosen.adapter];
+    let adapter = &ctx.adapters[&chosen.provider];
     let naming = adapter.capabilities().tool_naming;
     let rendered = match assemble_prompt(ctx, node, prompt, naming, cancel).await? {
         Step::Value(rendered) => rendered,

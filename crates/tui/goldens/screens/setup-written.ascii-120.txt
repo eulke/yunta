@@ -1,6 +1,6 @@
  yunta :: set up                                                                                      nothing needs you
 ........................................................................................................................
- + pack yunta/fragua ; installed ; 0.1.0 ; 9fe5b41307ae
+ + pack yunta/fragua ; installed ; 0.1.0 ; 40d05f1016d7
 
    at           .yunta/packs/yunta/fragua
 

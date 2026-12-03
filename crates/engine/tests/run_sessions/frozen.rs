@@ -18,9 +18,8 @@ async fn an_agent_edited_mid_run_keeps_the_definition_the_run_was_born_with() {
     let bench = Bench::new();
     install_agent(&bench.worktree, "reviewer");
     let workflow = "name: frozen-agent\nnodes:\n  - { id: edit, kind: bash, run: \"echo 'Work as v2.' >> .yunta/agents/reviewer.md\" }\n  - { id: audit, kind: prompt, runner: reviewer, agent: reviewer, prompt: \"Audit.\", depends_on: [edit] }\n";
-    let config = "runners:\n  reviewer:\n    - { adapter: mock, model: m }\n";
-    let fixture =
-        "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: audited }\n";
+    let config = "runners:\n  reviewer:\n    - { provider: mock, model: m }\n";
+    let fixture = "sessions:\n  - outcome: { type: completed, summary: audited }\n";
 
     let RunReport { terminal, .. } = bench.run_with_config(workflow, fixture, config).await;
 
@@ -109,8 +108,8 @@ async fn a_finished_session_whose_kill_fails_ends_its_node_with_session_not_stop
     let bench = Bench::new();
     let workflow =
         "name: done\nnodes:\n  - { id: talk, kind: prompt, runner: executor, prompt: \"x\" }\n";
-    let fixture = "dialect: claude-code\nsessions:\n  - kill: leave_behind\n    steps:\n      - { type: usage, input_tokens: 7, output_tokens: 3 }\n    outcome: { type: completed, summary: done }\n";
-    let config = "runners:\n  executor:\n    - { adapter: mock, model: m }\n";
+    let fixture = "sessions:\n  - kill: leave_behind\n    steps:\n      - { type: usage, input_tokens: 7, output_tokens: 3 }\n    outcome: { type: completed, summary: done }\n";
+    let config = "runners:\n  executor:\n    - { provider: mock, model: m }\n";
 
     bench.run_with_config(workflow, fixture, config).await;
 
@@ -141,8 +140,9 @@ async fn a_session_whose_kill_fails_ends_its_node_with_session_not_stopped() {
     let bench = Bench::new().with_cancel(token.clone());
     let workflow =
         "name: stuck\nnodes:\n  - { id: hang, kind: prompt, runner: executor, prompt: \"x\" }\n";
-    let fixture = "dialect: claude-code\nsessions:\n  - kill: refuse\n    outcome: { type: hang, on_interrupt: ignore }\n";
-    let config = "runners:\n  executor:\n    - { adapter: mock, model: m }\n";
+    let fixture =
+        "sessions:\n  - kill: refuse\n    outcome: { type: hang, on_interrupt: ignore }\n";
+    let config = "runners:\n  executor:\n    - { provider: mock, model: m }\n";
     let (_run, ()) = tokio::join!(
         bench.run_with_config(workflow, fixture, config),
         cancel_once_opened(&bench, &token, "hang", 1),
@@ -167,8 +167,8 @@ async fn a_session_stopped_at_its_token_cap_whose_kill_fails_ends_its_node_with_
         "name: stuck\nnodes:\n  - { id: hang, kind: prompt, runner: executor, prompt: \"x\" }\n";
     // The session reports 200 tokens against a cap of 100, so the engine stops
     // it itself, while the run is live.
-    let fixture = "dialect: claude-code\nsessions:\n  - kill: refuse\n    steps:\n      - { type: usage, input_tokens: 200, output_tokens: 0 }\n    outcome: { type: hang, on_interrupt: ignore }\n";
-    let config = "runners:\n  executor:\n    - { adapter: mock, model: m }\nlimits:\n  max_tokens_per_run: 100\n";
+    let fixture = "sessions:\n  - kill: refuse\n    steps:\n      - { type: usage, input_tokens: 200, output_tokens: 0 }\n    outcome: { type: hang, on_interrupt: ignore }\n";
+    let config = "runners:\n  executor:\n    - { provider: mock, model: m }\nlimits:\n  max_tokens_per_run: 100\n";
     // The terminal is not what the test reads: the node's failure is on the log.
     bench.run_with_config(workflow, fixture, config).await;
 
@@ -189,8 +189,8 @@ async fn a_session_that_cannot_be_stopped_leaves_its_spend_on_the_node() {
     let bench = Bench::new().with_cancel(token.clone());
     let workflow =
         "name: spent\nnodes:\n  - { id: hang, kind: prompt, runner: executor, prompt: \"x\" }\n";
-    let fixture = "dialect: claude-code\nsessions:\n  - kill: refuse\n    steps:\n      - { type: usage, input_tokens: 30, output_tokens: 12 }\n    outcome: { type: hang, on_interrupt: ignore }\n";
-    let config = "runners:\n  executor:\n    - { adapter: mock, model: m }\n";
+    let fixture = "sessions:\n  - kill: refuse\n    steps:\n      - { type: usage, input_tokens: 30, output_tokens: 12 }\n    outcome: { type: hang, on_interrupt: ignore }\n";
+    let config = "runners:\n  executor:\n    - { provider: mock, model: m }\n";
     let (_run, ()) = tokio::join!(
         bench.run_with_config(workflow, fixture, config),
         cancel_once_logged(&bench, &token, "hang", reports_usage, 1),
@@ -403,9 +403,8 @@ async fn a_bench_that_ends_kills_the_process_groups_its_run_registry_names() {
 const WORK_WORKFLOW: &str =
     "name: twice\nnodes:\n  - { id: work, kind: prompt, runner: executor, prompt: work }\n";
 /// A single session that opens and then never ends on its own.
-const HANG_ONCE: &str = "dialect: claude-code\nsessions:\n  - { outcome: { type: hang } }\n";
-const COMPLETE_ONCE: &str =
-    "dialect: claude-code\nsessions:\n  - { outcome: { type: completed, summary: done } }\n";
+const HANG_ONCE: &str = "sessions:\n  - { outcome: { type: hang } }\n";
+const COMPLETE_ONCE: &str = "sessions:\n  - { outcome: { type: completed, summary: done } }\n";
 
 #[tokio::test]
 async fn the_same_node_gets_the_same_confinement_on_two_wakes() {
@@ -462,9 +461,8 @@ async fn an_agent_the_run_no_longer_holds_fails_the_node_that_reads_it() {
     let bench = Bench::new();
     install_agent(&bench.worktree, "reviewer");
     let workflow = "name: frozen-gone\nnodes:\n  - { id: remove, kind: bash, run: \"rm -rf {{run.dir}}/objects\" }\n  - { id: audit, kind: prompt, runner: reviewer, agent: reviewer, prompt: \"Audit.\", depends_on: [remove] }\n";
-    let config = "runners:\n  reviewer:\n    - { adapter: mock, model: m }\n";
-    let fixture =
-        "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: audited }\n";
+    let config = "runners:\n  reviewer:\n    - { provider: mock, model: m }\n";
+    let fixture = "sessions:\n  - outcome: { type: completed, summary: audited }\n";
 
     let RunReport { .. } = bench.run_with_config(workflow, fixture, config).await;
 

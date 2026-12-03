@@ -73,17 +73,12 @@ pub struct Env {
     pub yunta_home: Option<PathBuf>,
     /// `$YUNTA_ORG_CONFIG` — the org config path override.
     pub org_config: Option<PathBuf>,
-    /// `$PATH`: where every program started by its name is found, an
-    /// adapter's CLI among them, unless `subprocess_vars` sets a `PATH` of
+    /// `$PATH`: where every program started by its name is found, a
+    /// provider's CLI among them, unless `subprocess_vars` sets a `PATH` of
     /// its own for what a run's nodes start.
     pub path: SearchPath,
-    /// Where a session's hooks reach the engine
-    /// (`crate::rail::URL_VAR`, `crate::rail::TOKEN_VAR`). Set only in
-    /// the environment an adapter built for its child; every other
-    /// invocation sees `None`.
-    pub rail: Option<crate::rail::RailEndpoint>,
     /// Variables layered onto every subprocess the run spawns (bash nodes,
-    /// hooks, executors) on top of the inherited environment — a test
+    /// executors) on top of the inherited environment — a test
     /// prepends a stub directory to `PATH` here instead of mutating the
     /// process. Empty in production: subprocesses inherit the run's own
     /// environment unchanged.
@@ -121,14 +116,6 @@ impl Env {
             path: var("PATH")
                 .map(|path| SearchPath::of_var(&path))
                 .unwrap_or_default(),
-            rail: var(crate::rail::URL_VAR)
-                .zip(var(crate::rail::TOKEN_VAR))
-                .and_then(|(url, token)| {
-                    Some(crate::rail::RailEndpoint {
-                        url: url.into_string().ok()?,
-                        token: crate::Secret::new(token.into_string().ok()?),
-                    })
-                }),
             subprocess_vars: Vec::new(),
             service: service
                 .iter()
@@ -149,8 +136,8 @@ impl Env {
     /// What a process this environment starts reads at its own edge, as
     /// [`Env::of_vars`] reads it: each variable, with the value this environment
     /// holds, or `None` where it holds none, for the child to go without. A
-    /// service variable it does not hold is not named. The rail's variables are
-    /// not among them: an adapter hands its own child those.
+    /// service variable it does not hold is not named. Session-internal secrets
+    /// are not among them: an adapter hands its own child those.
     pub fn handed_on(&self) -> Vec<(String, Option<OsString>)> {
         let path = |held: &Option<PathBuf>| held.as_ref().map(|path| path.into());
         let text = |held: &Option<String>| held.as_ref().map(OsString::from);

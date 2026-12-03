@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use yunta_core::events::{EventShapeError, *};
 use yunta_core::{
-    AdapterId, Capability, ConfigKey, NonEmpty, QuestionId, Redactor, RunId, ScopeExpansionMode,
+    Capability, ConfigKey, NonEmpty, ProviderId, QuestionId, Redactor, RunId, ScopeExpansionMode,
     ScopeGlob, Secret, TaskId,
 };
 use yunta_testkit_core::all_kinds;

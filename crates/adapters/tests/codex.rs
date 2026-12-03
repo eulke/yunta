@@ -16,10 +16,10 @@ use yunta_adapters::CodexAdapter;
 use yunta_core::events::{FailureCause, RefusalCause, SessionEnd};
 use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime, SessionOpenRequest};
 use yunta_core::Pid;
-use yunta_core::{AdapterSettings, EditSandbox, SessionId};
+use yunta_core::{EditSandbox, ProviderConfig, SessionId};
 use yunta_testkit_core::adapter::{
-    child_pid_fifo, confine, drain, drain_for_exit, drain_turn, grandchild_pid, request,
-    turn_request, wait_until_gone, write_lines,
+    allow_all_broker, child_pid_fifo, confine, drain, drain_for_exit, drain_turn, grandchild_pid,
+    request, turn_request, wait_until_gone, write_lines,
 };
 
 #[path = "codex/refusals.rs"]
@@ -33,9 +33,9 @@ fn stub_path() -> PathBuf {
 }
 
 fn adapter() -> CodexAdapter {
-    CodexAdapter::new(&AdapterSettings {
-        adapter_settings: None,
-        binary: Some(stub_path()),
+    CodexAdapter::new(&ProviderConfig {
+        command: Some(stub_path()),
+        ..ProviderConfig::default()
     })
 }
 
@@ -75,7 +75,10 @@ async fn a_command_execution_item_maps_to_tool_use_showing_its_program_and_subco
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -104,7 +107,10 @@ async fn a_file_change_item_maps_to_tool_use_digesting_its_first_path() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -132,7 +138,10 @@ async fn an_mcp_tool_call_item_maps_to_tool_use_digesting_its_server_and_tool() 
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -163,7 +172,13 @@ async fn rejected_run_tool_calls_report_only_a_known_tool() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let events = drain(adapter().open_session(req).await.unwrap()).await;
+    let events = drain(
+        adapter()
+            .open_session(req, allow_all_broker())
+            .await
+            .unwrap(),
+    )
+    .await;
     let rejected: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -195,7 +210,10 @@ async fn a_web_search_item_maps_to_tool_use_digesting_its_query() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -224,7 +242,10 @@ async fn a_reasoning_item_is_never_surfaced() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert_eq!(
@@ -254,9 +275,14 @@ async fn a_session_that_dies_before_its_first_event_reports_its_exit_and_its_las
     req.env
         .plain
         .insert("CODEX_STUB_EXIT".to_string(), "2".to_string());
-    let (events, exit) = drain_for_exit(adapter().open_session(req).await.unwrap())
-        .await
-        .unwrap();
+    let (events, exit) = drain_for_exit(
+        adapter()
+            .open_session(req, allow_all_broker())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     assert!(events.is_empty(), "the CLI said nothing: {events:?}");
     let exit = exit.expect("a session with a process of its own says how it ended");
@@ -284,7 +310,10 @@ async fn a_dead_sessions_process_group_is_gone_once_its_exit_is_collected() {
     req.env
         .plain
         .insert("CODEX_STUB_HANG".to_string(), "1".to_string());
-    let mut session = adapter().open_session(req).await.unwrap();
+    let mut session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -307,7 +336,10 @@ async fn a_lingering_codex_stub_keeps_its_stream_open() {
     req.env
         .plain
         .insert("CODEX_STUB_LINGER".to_string(), "1".to_string());
-    let mut session = adapter().open_session(req).await.unwrap();
+    let mut session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let mut turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -339,7 +371,13 @@ async fn a_named_agent_s_instructions_reach_the_cli_as_developer_instructions() 
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let _ = drain(adapter().open_session(req).await.unwrap()).await;
+    let _ = drain(
+        adapter()
+            .open_session(req, allow_all_broker())
+            .await
+            .unwrap(),
+    )
+    .await;
 
     let args = tokio::fs::read_to_string(&args_file).await.unwrap();
     let assignment = args
@@ -370,7 +408,13 @@ async fn the_mark_reaches_codex_commands_through_its_shell_environment_policy() 
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let _ = drain(adapter().open_session(req).await.unwrap()).await;
+    let _ = drain(
+        adapter()
+            .open_session(req, allow_all_broker())
+            .await
+            .unwrap(),
+    )
+    .await;
 
     let args = tokio::fs::read_to_string(&args_file).await.unwrap();
     let assignment = args
@@ -410,7 +454,10 @@ async fn a_skill_is_mounted_where_the_cli_finds_it_and_taken_back_after() {
     );
     // The session holds its mount until it is released, so the link is read
     // while the session is still alive.
-    let mut session = adapter().open_session(req).await.unwrap();
+    let mut session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -439,7 +486,10 @@ async fn a_mount_taken_back_keeps_the_project_s_own_agents_files() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let mut session = adapter().open_session(req).await.unwrap();
+    let mut session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -454,16 +504,25 @@ async fn a_mount_taken_back_keeps_the_project_s_own_agents_files() {
     assert!(!cwd.join(".agents/skills").exists());
 }
 
-/// A launch refused for want of its hook mounts nothing: the refusal comes
+/// A launch refused for unreadable settings mounts nothing: the refusal comes
 /// before any skill is linked.
 #[tokio::test]
-async fn a_codex_launch_refused_for_its_hook_stages_no_skill() {
+async fn a_codex_launch_refused_for_unreadable_settings_stages_no_skill() {
     let dir = tempfile::tempdir().unwrap();
     let (skill, cwd) = skill_and_cwd(dir.path());
+    let mut bad = serde_json::Map::new();
+    bad.insert(
+        "sandbox".to_string(),
+        serde_json::Value::from("no-such-mode"),
+    );
+    let broken = CodexAdapter::new(&ProviderConfig {
+        command: Some(stub_path()),
+        settings: Some(bad),
+        ..ProviderConfig::default()
+    });
     let mut req = request(cwd.clone());
     req.skills = vec![skill];
-    req.rail_command = None;
-    assert!(adapter().open_session(req).await.is_err());
+    assert!(broken.open_session(req, allow_all_broker()).await.is_err());
     assert!(
         !cwd.join(".agents").exists(),
         "a refused launch leaves no skill link"
@@ -475,13 +534,13 @@ async fn a_codex_launch_refused_for_its_hook_stages_no_skill() {
 async fn a_session_that_fails_to_open_leaves_no_skill_link() {
     let dir = tempfile::tempdir().unwrap();
     let (skill, cwd) = skill_and_cwd(dir.path());
-    let missing = CodexAdapter::new(&AdapterSettings {
-        adapter_settings: None,
-        binary: Some("/nonexistent/codex".into()),
+    let missing = CodexAdapter::new(&ProviderConfig {
+        command: Some("/nonexistent/codex".into()),
+        ..ProviderConfig::default()
     });
     let mut req = request(cwd.clone());
     req.skills = vec![skill];
-    let mut session = missing.open_session(req).await.unwrap();
+    let mut session = missing.open_session(req, allow_all_broker()).await.unwrap();
     assert!(session
         .send_turn(turn_request("do the thing"))
         .await
@@ -503,7 +562,10 @@ async fn a_codex_session_reports_no_model_from_its_stream() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert!(
@@ -533,7 +595,10 @@ async fn capability_permission_profiles_map_to_their_own_sandbox_modes() {
             "CODEX_STUB_LINES_FILE".to_string(),
             lines.display().to_string(),
         );
-        let session = adapter().open_session(req).await.unwrap();
+        let session = adapter()
+            .open_session(req, allow_all_broker())
+            .await
+            .unwrap();
         let _ = drain(session).await;
 
         let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -561,7 +626,10 @@ async fn model_is_passed_through_as_its_own_flag() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -590,7 +658,10 @@ async fn capability_resume_session_passes_the_thread_id_to_the_resume_subcommand
     );
     req.effort = Some(yunta_core::Effort::Xhigh);
     let session_id = SessionId::from("thread-to-resume");
-    let session = adapter().resume_session(&session_id, req).await.unwrap();
+    let session = adapter()
+        .resume_session(&session_id, req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -643,7 +714,11 @@ async fn resume_places_every_parent_option_before_the_subcommand() {
         lines.display().to_string(),
     );
     let session = adapter()
-        .resume_session(&SessionId::from("thread-to-resume"), req)
+        .resume_session(
+            &SessionId::from("thread-to-resume"),
+            req,
+            allow_all_broker(),
+        )
         .await
         .unwrap();
     let events = drain(session).await;
@@ -741,7 +816,7 @@ fn the_stub_refuses_a_parent_option_after_resume_like_clap_does() {
     );
 }
 
-/// `adapter_settings.sandbox` is the mode the `Edit` profile runs
+/// `settings.sandbox` is the mode the `Edit` profile runs
 /// under; the other two profiles keep their own modes.
 #[tokio::test]
 async fn the_sandbox_setting_governs_the_edit_profile_only() {
@@ -750,9 +825,10 @@ async fn the_sandbox_setting_governs_the_edit_profile_only() {
         "sandbox".to_string(),
         serde_json::Value::from("danger-full-access"),
     );
-    let adapter = CodexAdapter::new(&AdapterSettings {
-        adapter_settings: Some(extra),
-        binary: Some(stub_path()),
+    let adapter = CodexAdapter::new(&ProviderConfig {
+        command: Some(stub_path()),
+        settings: Some(extra),
+        ..ProviderConfig::default()
     });
     for (profile, expected) in [
         (PermissionProfile::ReadOnly, ":read-only"),
@@ -800,7 +876,7 @@ async fn argv_of(
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter.open_session(req).await.unwrap();
+    let session = adapter.open_session(req, allow_all_broker()).await.unwrap();
     let _ = drain(session).await;
     std::fs::read_to_string(&args_file)
         .unwrap()
@@ -825,9 +901,9 @@ fn mode_of(args: &[String]) -> String {
 /// rules; an inheriting one loads them as the CLI always does.
 #[tokio::test]
 async fn an_isolated_session_ignores_the_person_s_own_config_and_rules() {
-    let adapter = CodexAdapter::new(&AdapterSettings {
-        adapter_settings: None,
-        binary: Some(stub_path()),
+    let adapter = CodexAdapter::new(&ProviderConfig {
+        command: Some(stub_path()),
+        ..ProviderConfig::default()
     });
     let isolated = argv_with(
         &adapter,
@@ -894,7 +970,10 @@ async fn events_with(
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     drain(session).await
 }
 
@@ -937,7 +1016,10 @@ async fn a_writable_root_with_toml_metacharacters_reaches_the_cli_whole() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
     let args = std::fs::read_to_string(&args_file).unwrap();
 
@@ -969,7 +1051,8 @@ async fn the_per_run_tools_reach_the_session_with_the_token_only_in_the_environm
         "CODEX_STUB_ENV_FILE".to_string(),
         env_file.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let broker = allow_all_broker();
+    let session = adapter().open_session(req, broker).await.unwrap();
     let _ = drain(session).await;
     let args = std::fs::read_to_string(&args_file).unwrap();
     let env = std::fs::read_to_string(&env_file).unwrap();
@@ -1012,7 +1095,10 @@ async fn no_per_run_endpoint_configures_no_server() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
     assert!(
         !std::fs::read_to_string(&args_file)
@@ -1040,7 +1126,10 @@ async fn the_per_run_server_never_shares_the_control_planes_name() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
     let args = std::fs::read_to_string(&args_file).unwrap();
 
@@ -1072,7 +1161,10 @@ async fn no_dead_config_override_reaches_the_cli() {
         "CODEX_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -1090,24 +1182,13 @@ async fn no_dead_config_override_reaches_the_cli() {
         .iter()
         .filter(|a| a.starts_with("mcp_servers.yunta-run."))
         .collect();
-    assert_eq!(
-        server.len(),
-        4,
-        "the per-run server takes its url, credential variable, approval mode and call \
-         timeout: {args:?}"
-    );
-    assert!(
-        server
-            .iter()
-            .any(|a| a.starts_with("mcp_servers.yunta-run.url=")),
-        "the url selects streamable HTTP: {args:?}"
-    );
-    assert!(
-        server
-            .iter()
-            .any(|a| a.starts_with("mcp_servers.yunta-run.bearer_token_env_var=")),
-        "the credential is named, not inlined: {args:?}"
-    );
+    assert_eq!(server.len(), 4, "per-run server overrides: {args:?}");
+    assert!(server
+        .iter()
+        .any(|a| a.starts_with("mcp_servers.yunta-run.url=")));
+    assert!(server
+        .iter()
+        .any(|a| a.starts_with("mcp_servers.yunta-run.bearer_token_env_var=")));
 }
 
 /// Edits are judged exactly; commands are confined by the sandbox's
@@ -1145,23 +1226,14 @@ async fn a_codex_session_reports_widened_coverage_with_its_roots() {
     );
 }
 
-/// The hook reaches the CLI as an override it trusts in the same call:
-/// no hook of anyone else's runs untrusted to make room for it.
+/// Codex sessions do not emit legacy `hooks.PreToolUse` / `before-write` overrides.
 #[tokio::test]
-async fn a_codex_session_installs_its_write_hook_trusted_and_nothing_more() {
+async fn a_codex_session_installs_no_legacy_write_hook() {
     let args = argv_under(&adapter(), PermissionProfile::Edit).await;
-    let assigned = |key: &str| {
-        args.iter()
-            .find(|arg| arg.starts_with(&format!("{key}=")))
-            .cloned()
-            .unwrap_or_default()
-    };
     assert!(
-        assigned("hooks.PreToolUse").contains("rail codex before-write"),
-        "{args:?}"
-    );
-    assert!(
-        assigned("hooks.state").contains("pre_tool_use:0:0"),
+        !args
+            .iter()
+            .any(|arg| arg.contains("hooks.PreToolUse") || arg.contains("before-write")),
         "{args:?}"
     );
     assert!(

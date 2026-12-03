@@ -164,7 +164,7 @@ async fn a_node_session_without_its_document_is_sent_back_to_hand_it_over() {
         })
         .unwrap();
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - turns:\n      - outcome: {{ type: completed, summary: forgot }}\n      - steps:\n{steps}        outcome: {{ type: completed, summary: planned }}\n"
+        "sessions:\n  - turns:\n      - outcome: {{ type: completed, summary: forgot }}\n      - steps:\n{steps}        outcome: {{ type: completed, summary: planned }}\n"
     );
 
     let RunReport { terminal, state } = bench.run(workflow, &fixture).await;

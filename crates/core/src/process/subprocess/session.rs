@@ -14,12 +14,12 @@ use tokio::sync::mpsc;
 use super::SubprocessHandle;
 use crate::events::SessionExit;
 use crate::port::{AgentEvent, AgentSession, Turn, TurnRequest};
-use crate::{AdapterError, AdapterId, Pid, Result, SessionId};
+use crate::{AdapterError, Pid, ProviderId, Result, SessionId};
 
 /// A live CLI session: the process handle, optional persistent stdin, and
 /// parsed event stream. Dropping it kills the whole process group.
 pub struct SubprocessSession {
-    pub(super) adapter: &'static AdapterId,
+    pub(super) adapter: ProviderId,
     pub(super) pgid: Pid,
     pub(super) reaped: Arc<AtomicBool>,
     pub(super) handle: Arc<tokio::sync::Mutex<SubprocessHandle>>,

@@ -7,15 +7,15 @@ defaults:
   max_parallel_nodes: 3
 runners:
   planner:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   executor:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   mechanical:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   reviewer:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   reviewer-alt:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
 baseline:
   suite: "cargo test --workspace"
   held: [lint]

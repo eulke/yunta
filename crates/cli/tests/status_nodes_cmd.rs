@@ -152,7 +152,6 @@ nodes:
 "#;
 
 const CORRECTED_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -171,7 +170,7 @@ sessions:
 
 fn corrected_submission_run() -> (Checkout, String) {
     let project = Checkout::new()
-        .config("defaults:\n  isolation: none\nrunners:\n  executor:\n    - { adapter: mock, model: mock-model }\n")
+        .config("defaults:\n  isolation: none\nrunners:\n  executor:\n    - { provider: mock, model: mock-model }\n")
         .workflow("wf", CORRECTED_WORKFLOW)
         .file("fixture.yaml", CORRECTED_FIXTURE)
         .committed();
@@ -242,7 +241,6 @@ nodes:
 "#;
 
 const ASKING_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -262,7 +260,7 @@ sessions:
 fn asking_run() -> (Checkout, String, String) {
     let project = Checkout::new()
         .config(
-            "defaults:\n  isolation: none\nrunners:\n  executor:\n    - { adapter: mock, \
+            "defaults:\n  isolation: none\nrunners:\n  executor:\n    - { provider: mock, \
              model: mock-model }\n",
         )
         .workflow("wf", ASKING)
@@ -298,7 +296,6 @@ nodes:
 "#;
 
 const REPLANNED_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -322,7 +319,7 @@ sessions:
 /// A run of `workflow` whose planner works as `fixture` says, and what it printed.
 fn planned(workflow: &str, fixture: &str) -> (Checkout, std::process::Output) {
     let project = Checkout::new()
-        .config("defaults:\n  isolation: none\nrunners:\n  executor:\n    - { adapter: mock, model: mock-model }\n")
+        .config("defaults:\n  isolation: none\nrunners:\n  executor:\n    - { provider: mock, model: mock-model }\n")
         .workflow("wf", workflow)
         .file("fixture.yaml", fixture)
         .committed();

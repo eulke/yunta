@@ -3,14 +3,11 @@
 //! `AgentEvent`s (`parse.rs`), and maps yunta's portable request fields
 //! onto the CLI's own flags (`permissions.rs`).
 //!
-//! Its fence judges each tool call: the `--settings` a launch passes install
-//! the hook that asks the engine before every writing tool (`rail.rs`), and
-//! the fence's roots reach the CLI as `--add-dir`. The same settings hold the
-//! sandbox a confined session's commands run in, which fails the session
-//! rather than run a command unconfined. An agent's instructions are read
-//! from a file of the session's scratch, and the run's tools are an HTTP
-//! server of the session's `--mcp-config` file, which keeps the bearer off
-//! `argv`.
+//! Its fence relies on the CLI's filesystem sandbox (`--add-dir` and
+//! `--settings`), which fails the session rather than run a command
+//! unconfined. An agent's instructions are read from a file of the session's
+//! scratch, and the run's tools are an HTTP server of the session's
+//! `--mcp-config` file, which keeps the bearer off `argv`.
 //!
 //! Never exercised by the automated suite — no real LLM in CI — covered
 //! instead by `crates/adapters/tests/claude_code.rs` and the contract suite
@@ -19,35 +16,35 @@
 
 mod parse;
 mod permissions;
-pub(crate) mod rail;
+mod runtime;
 mod session;
 pub(crate) mod settings;
-pub(crate) mod wire;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use yunta_core::{
-    AdapterError, AdapterId, AdapterSettings, Capabilities, EditSandbox, FenceLevel, Result,
-    ScopeGlob, SessionId, ToolNaming,
+    AdapterError, Capabilities, EditSandbox, FenceLevel, ProviderConfig, ProviderId,
+    ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities, ToolNaming,
 };
 
 use yunta_core::fence::Coverage;
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{
-    AgentEvent, AgentSession, ProbeReport, ProviderRuntime, RunToolsEndpoint, SessionOpenRequest,
+    AgentEvent, AgentSession, PolicyBroker, ProbeReport, RunToolsEndpoint, SessionOpenRequest,
 };
 use yunta_core::process::subprocess::{self, LineParser};
 use yunta_core::process::SearchPath;
-use yunta_core::rail::RailCommand;
 
 use crate::action::Checkout;
-use crate::dialect::{require_hook, Plan};
+use crate::driver::ProtocolDriver;
 use crate::mount::MountPlan;
+use crate::session::Plan;
 use session::ClaudeSession;
 
-/// The id config names this adapter by.
-pub static ID: AdapterId = AdapterId::from_static("claude-code");
+/// The id config names this provider by default.
+pub static ID: ProviderId = ProviderId::from_static("claude-code");
 
 /// The CLI's native skills discovery directory, relative to the session's
 /// working directory.
@@ -60,24 +57,24 @@ const AGENT_FILE: &str = "agent.md";
 /// One launch as data, planned without writing anything: what the CLI is
 /// asked, the environment it runs in, the files it reads from its scratch
 /// directory, the mounts it stages, and how much of the session the fence
-/// covers. The real launch and the mock both plan a session this way.
+/// covers.
 pub(crate) fn plan(
-    settings: &AdapterSettings,
+    id: &ProviderId,
+    config: &ProviderConfig,
     req: &SessionOpenRequest,
     resume: Option<&SessionId>,
 ) -> Result<Plan> {
-    read_settings(settings)?;
-    let (command, _) = require_hook(&ID, req)?;
+    read_settings(id, config)?;
     let conf = &req.confinement;
     let sandbox =
         permissions::settings(conf, &req.cwd).map_err(|source| AdapterError::FenceUnbuildable {
-            adapter: ID.clone(),
+            adapter: id.clone(),
             source,
         })?;
     Ok(Plan {
-        args: launch_args(req, resume, command, sandbox),
-        env: session_env(req),
-        scratch: scratch_files(req)?,
+        args: launch_args(config, req, resume, sandbox),
+        env: session_env(config, req),
+        scratch: scratch_files(id, req)?,
         mounts: MountPlan::of(SKILLS_MOUNT, req),
         coverage: conf.coverage(&req.cwd),
         checkout: Checkout::at(&req.cwd),
@@ -87,10 +84,10 @@ pub(crate) fn plan(
 /// The typed settings a session is planned under. Settings that do not
 /// read refuse the session: a session opened under settings nobody could
 /// parse runs under something nobody asked for, and silently.
-fn read_settings(settings: &AdapterSettings) -> Result<settings::ClaudeSettings> {
-    settings::ClaudeSettings::read(settings).map_err(|unreadable| {
+fn read_settings(id: &ProviderId, config: &ProviderConfig) -> Result<settings::ClaudeSettings> {
+    settings::ClaudeSettings::read(id, config).map_err(|unreadable| {
         AdapterError::UnreadableSettings {
-            adapter: ID.clone(),
+            adapter: id.clone(),
             detail: unreadable.to_string(),
         }
     })
@@ -99,10 +96,10 @@ fn read_settings(settings: &AdapterSettings) -> Result<settings::ClaudeSettings>
 /// The files a launch writes into the session's scratch directory, with the
 /// bytes each holds: the per-run tool config when there is a server to
 /// reach, and the agent's instructions when the session works as an agent.
-fn scratch_files(req: &SessionOpenRequest) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+fn scratch_files(id: &ProviderId, req: &SessionOpenRequest) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let mut files = Vec::new();
     if let Some(endpoint) = &req.run_tools_endpoint {
-        files.push((mcp_config_path(req), mcp_config_bytes(req, endpoint)?));
+        files.push((mcp_config_path(req), mcp_config_bytes(id, req, endpoint)?));
     }
     if let Some(agent) = &req.agent {
         files.push((agent_path(req), agent.instructions.as_bytes().to_vec()));
@@ -130,7 +127,11 @@ fn agent_path(req: &SessionOpenRequest) -> PathBuf {
 /// standing between any local process and this node's tools. The file is
 /// written whole and private from its first byte, so no other user reads
 /// the token, not even for a moment.
-fn mcp_config_bytes(req: &SessionOpenRequest, endpoint: &RunToolsEndpoint) -> Result<Vec<u8>> {
+fn mcp_config_bytes(
+    id: &ProviderId,
+    req: &SessionOpenRequest,
+    endpoint: &RunToolsEndpoint,
+) -> Result<Vec<u8>> {
     let config = serde_json::json!({
         "mcpServers": {
             RunToolsEndpoint::SERVER_NAME: {
@@ -144,7 +145,7 @@ fn mcp_config_bytes(req: &SessionOpenRequest, endpoint: &RunToolsEndpoint) -> Re
         }
     });
     serde_json::to_vec_pretty(&config).map_err(|source| AdapterError::Adapter {
-        adapter: ID.clone(),
+        adapter: id.clone(),
         message: format!("could not render the per-run tool config: {source}"),
     })
 }
@@ -152,17 +153,18 @@ fn mcp_config_bytes(req: &SessionOpenRequest, endpoint: &RunToolsEndpoint) -> Re
 /// The arguments of one launch. The prompt is not among them: it arrives on
 /// stdin, where `-p` reads it, so nothing of it shows in the process list.
 fn launch_args(
+    config: &ProviderConfig,
     req: &SessionOpenRequest,
     resume: Option<&SessionId>,
-    command: &RailCommand,
     sandbox: Option<serde_json::Value>,
 ) -> Vec<String> {
     let mut args = session_args(req, resume);
+    args.extend(config.args.iter().cloned());
     args.extend(permissions::permission_args(
         req.confinement.profile,
         !req.confinement.roots.is_empty(),
     ));
-    args.extend(fence_args(req, command, sandbox));
+    args.extend(fence_args(req, sandbox));
     // An isolated session loads none of the person's own settings, and no
     // MCP server but the run's; its credentials stay theirs.
     if req.cli_config == yunta_core::CliConfig::Isolated {
@@ -206,39 +208,29 @@ fn session_args(req: &SessionOpenRequest, resume: Option<&SessionId>) -> Vec<Str
     args
 }
 
-/// How the fence reaches this CLI: the roots the confinement keeps writable,
-/// and the engine as the hook it asks before every writing tool.
-///
-/// The CLI confines file writes to its working directory, and a root the
-/// confinement keeps writable is never inside it — without this the session
-/// is told to write a file it is then refused permission to create. The
-/// same settings carry the sandbox its commands run in. `plan` refuses
-/// before this runs when there is no hook to run, so a session never opens
-/// without one.
-fn fence_args(
-    req: &SessionOpenRequest,
-    command: &RailCommand,
-    sandbox: Option<serde_json::Value>,
-) -> Vec<String> {
+/// How the fence reaches this CLI: the roots the confinement keeps writable
+/// and the sandbox settings when confinement asks for one.
+fn fence_args(req: &SessionOpenRequest, sandbox: Option<serde_json::Value>) -> Vec<String> {
     let mut args = Vec::new();
     for root in &req.confinement.roots {
         args.push("--add-dir".to_string());
         args.push(root.display().to_string());
     }
-    args.push("--settings".to_string());
-    args.push(rail::settings_json(command, sandbox));
+    if let Some(sandbox) = sandbox {
+        args.push("--settings".to_string());
+        args.push(serde_json::json!({ "sandbox": sandbox }).to_string());
+    }
     args
 }
 
-/// The environment one session's CLI runs in: the request's own, and where
-/// the hooks reach the engine. The address is not a secret; the credential
-/// is, and goes in `secret`.
-fn session_env(req: &SessionOpenRequest) -> SessionEnv {
+/// The environment one session's CLI runs in: `config.env` overlaid with the
+/// session request's environment so declared secrets and `SessionMark` win.
+fn session_env(config: &ProviderConfig, req: &SessionOpenRequest) -> SessionEnv {
     let mut env = req.env.clone();
-    // Where the hooks reach the engine travels in the child's own
-    // environment, which is how a hook this CLI runs inherits it.
-    if let Some(rail) = &req.rail {
-        rail.hand_to(&mut env);
+    for (key, value) in &config.env {
+        env.plain
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
     }
     env
 }
@@ -281,25 +273,30 @@ impl LineParser for ClaudeParser {
 }
 
 pub struct ClaudeCodeAdapter {
+    id: ProviderId,
     binary: PathBuf,
-    /// The settings as the config wrote them. `plan` reads them the way a
-    /// session does, so the real launch and the mock plan alike.
-    raw: AdapterSettings,
-    /// The typed reading of `adapter_settings`, or the error it
+    /// The configuration as the config wrote them.
+    raw: ProviderConfig,
+    /// The typed reading of `settings`, or the error it
     /// produced — reported by `probe()`, where a misconfiguration is
     /// diagnosed before any session is opened.
     settings: Result<settings::ClaudeSettings>,
 }
 
 impl ClaudeCodeAdapter {
-    pub fn new(settings: &AdapterSettings) -> Self {
+    pub fn new(config: &ProviderConfig) -> Self {
+        Self::with_id(ID.clone(), config)
+    }
+
+    pub fn with_id(id: ProviderId, config: &ProviderConfig) -> Self {
         Self {
-            binary: settings
-                .binary
+            binary: config
+                .command
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("claude")),
-            raw: settings.clone(),
-            settings: settings::ClaudeSettings::read(settings),
+            settings: settings::ClaudeSettings::read(&id, config),
+            id,
+            raw: config.clone(),
         }
     }
 
@@ -308,10 +305,11 @@ impl ClaudeCodeAdapter {
         req: SessionOpenRequest,
         resume: Option<&SessionId>,
     ) -> Result<Box<dyn AgentSession>> {
-        let planned = plan(&self.raw, &req, resume)?;
-        planned.write_scratch(&ID)?;
-        let mounts = planned.mounts.install(&ID)?;
+        let planned = plan(&self.id, &self.raw, &req, resume)?;
+        planned.write_scratch(&self.id)?;
+        let mounts = planned.mounts.install(&self.id)?;
         Ok(Box::new(ClaudeSession::new(
+            self.id.clone(),
             self.binary.clone(),
             self.raw.clone(),
             req,
@@ -321,15 +319,12 @@ impl ClaudeCodeAdapter {
     }
 }
 
-/// What this adapter declares about the CLI it drives. The mock answers
-/// with the same set for the same dialect, so a test that narrows it is
-/// narrowing what this adapter does.
+/// What this adapter declares about the CLI it drives.
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities {
         resume_session: true,
-        // Every writing tool goes through a `PreToolUse` hook that
-        // runs the judge before the write happens.
-        fence: FenceLevel::ToolCalls,
+        // Filesystem sandbox confinement until the bidirectional control driver replaces `-p`.
+        fence: FenceLevel::Filesystem,
         permission_profiles: true,
         custom_agents: true,
         usage_reporting: true,
@@ -354,9 +349,8 @@ pub(crate) fn capabilities() -> Capabilities {
 }
 
 /// The trees of a checkout this CLI loads configuration from that runs
-/// code or mounts tools: `.claude/`, with its settings and their hooks,
-/// and the MCP servers in `.mcp.json`. A tree covers every file under
-/// it, including files a session creates later.
+/// code or mounts tools: `.claude/` and `.mcp.json`. A tree covers every file
+/// under it, including files a session creates later.
 pub(crate) fn own_config() -> Vec<ScopeGlob> {
     [".claude/**", ".mcp.json"]
         .into_iter()
@@ -367,49 +361,45 @@ pub(crate) fn own_config() -> Vec<ScopeGlob> {
 /// The `sandbox` an `edit` session's commands run under, as the settings
 /// name it: `workspace-write` when they name none. A setting that does not
 /// read is refused when the session is planned.
-pub(crate) fn edit_sandbox(settings: &AdapterSettings) -> EditSandbox {
-    settings::ClaudeSettings::read(settings)
+pub(crate) fn edit_sandbox(id: &ProviderId, config: &ProviderConfig) -> EditSandbox {
+    settings::ClaudeSettings::read(id, config)
         .ok()
         .and_then(|typed| typed.sandbox)
         .unwrap_or_default()
 }
 
 #[async_trait]
-impl ProviderRuntime for ClaudeCodeAdapter {
-    fn id(&self) -> &'static AdapterId {
-        &ID
+impl ProtocolDriver for ClaudeCodeAdapter {
+    fn id(&self) -> &ProviderId {
+        &self.id
     }
 
-    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
-        plan(&self.raw, req, None)
-            .map(|planned| planned.mounts.staged())
-            .unwrap_or_default()
+    fn protocol(&self) -> ProviderProtocol {
+        ProviderProtocol::ClaudeControl
     }
 
-    fn rail_codec(&self) -> Option<&dyn yunta_core::port::RailCodec> {
-        Some(&rail::ClaudeRailCodec)
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        capabilities()
-    }
-
-    async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
-        if let Err(e) = &self.settings {
-            return Err(AdapterError::Adapter {
-                adapter: ID.clone(),
-                message: e.to_string(),
-            });
-        }
-        Ok(subprocess::probe_version(&self.binary, search_path).await)
+    fn tiered_capabilities(&self) -> TieredCapabilities {
+        TieredCapabilities::fixed(capabilities())
     }
 
     fn own_config(&self) -> Vec<ScopeGlob> {
-        own_config()
+        let mut paths = own_config();
+        for glob in &self.raw.protected_paths {
+            if !paths.contains(glob) {
+                paths.push(glob.clone());
+            }
+        }
+        paths
     }
 
     fn edit_sandbox(&self) -> EditSandbox {
-        edit_sandbox(&self.raw)
+        edit_sandbox(&self.id, &self.raw)
+    }
+
+    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
+        plan(&self.id, &self.raw, req, None)
+            .map(|planned| planned.mounts.staged())
+            .unwrap_or_default()
     }
 
     fn service_vars(&self) -> &'static [&'static str] {
@@ -424,9 +414,16 @@ impl ProviderRuntime for ClaudeCodeAdapter {
         ]
     }
 
-    /// The Anthropic API, or the gateway or proxy the session is pointed
-    /// at. A session routed through a cloud provider's own endpoint is
-    /// one this cannot locate.
+    async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
+        if let Err(e) = &self.settings {
+            return Err(AdapterError::Adapter {
+                adapter: self.id.clone(),
+                message: e.to_string(),
+            });
+        }
+        Ok(subprocess::probe_version(&self.binary, search_path).await)
+    }
+
     async fn reachable(
         &self,
         req: &SessionOpenRequest,
@@ -441,7 +438,11 @@ impl ProviderRuntime for ClaudeCodeAdapter {
         crate::reach::answers(req, shell, "ANTHROPIC_BASE_URL", "api.anthropic.com").await
     }
 
-    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>> {
+    async fn open_session(
+        &self,
+        req: SessionOpenRequest,
+        _broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
         self.open_with(req, None)
     }
 
@@ -449,6 +450,7 @@ impl ProviderRuntime for ClaudeCodeAdapter {
         &self,
         session: &SessionId,
         req: SessionOpenRequest,
+        _broker: Arc<dyn PolicyBroker>,
     ) -> Result<Box<dyn AgentSession>> {
         self.open_with(req, Some(session))
     }

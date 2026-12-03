@@ -59,10 +59,15 @@ pub(crate) fn accepted_spec(artifacts: &ArtifactLedger) -> Option<&ArtifactRef> 
 /// from a partial set.
 fn build(manifest: &Manifest, approved: &[ScopeGlob]) -> Result<Protected, RunError> {
     let links = &manifest.loaded_links;
-    Protected::of_run(manifest.config.denied_paths(), approved, links).map_err(|error| {
-        RunError::Broken {
-            diagnostic: error.to_string(),
-        }
+    let extra_agent_config = manifest.config.provider_protected_paths();
+    Protected::of_run(
+        manifest.config.denied_paths(),
+        approved,
+        &extra_agent_config,
+        links,
+    )
+    .map_err(|error| RunError::Broken {
+        diagnostic: error.to_string(),
     })
 }
 

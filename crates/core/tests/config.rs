@@ -10,18 +10,18 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use yunta_core::{
-    permission_layer_conflicts, AdapterSettings, CommandPermissions, ConfigLayer, DefaultsConfig,
-    ExecutorKind, ExecutorRegistration, GitHubRepo, Isolation, LimitsConfig, McpServerConfig,
-    NetworkPermissions, OnInterrupt, PackExecutorPolicy, PackPermissions, PathsConfig,
-    PermissionsConfig, RunnerCandidate, SkillsConfig, StorageConfig,
+    permission_layer_conflicts, CommandPermissions, ConfigLayer, DefaultsConfig, ExecutorKind,
+    ExecutorRegistration, GitHubRepo, Isolation, LimitsConfig, McpServerConfig, NetworkPermissions,
+    OnInterrupt, PackExecutorPolicy, PackPermissions, PathsConfig, PermissionsConfig,
+    ProviderConfig, RunnerCandidate, SkillsConfig, StorageConfig,
 };
 
 #[path = "config/network.rs"]
 mod network;
 
-fn candidate(adapter: &str, model: &str) -> RunnerCandidate {
+fn candidate(provider: &str, model: &str) -> RunnerCandidate {
     RunnerCandidate {
-        adapter: adapter.into(),
+        provider: provider.into(),
         model: Some(model.into()),
         agent: None,
         effort: None,
@@ -61,21 +61,21 @@ fn repo_replaces_a_runners_array_wholesale_instead_of_concatenating() {
 #[test]
 fn user_wins_over_org_for_a_field_repo_never_sets() {
     let org = ConfigLayer {
-        adapters: Some(BTreeMap::from([(
+        providers: Some(BTreeMap::from([(
             "claude-code".into(),
-            AdapterSettings {
-                binary: Some(PathBuf::from("/usr/bin/claude")),
-                adapter_settings: None,
+            ProviderConfig {
+                command: Some(PathBuf::from("/usr/bin/claude")),
+                ..Default::default()
             },
         )])),
         ..Default::default()
     };
     let user = ConfigLayer {
-        adapters: Some(BTreeMap::from([(
+        providers: Some(BTreeMap::from([(
             "claude-code".into(),
-            AdapterSettings {
-                binary: Some(PathBuf::from("~/.local/bin/claude")),
-                adapter_settings: None,
+            ProviderConfig {
+                command: Some(PathBuf::from("~/.local/bin/claude")),
+                ..Default::default()
             },
         )])),
         ..Default::default()
@@ -83,10 +83,10 @@ fn user_wins_over_org_for_a_field_repo_never_sets() {
     let repo = ConfigLayer::default();
 
     let merged = ConfigLayer::merge_layers([org, user, repo]);
-    let adapters = merged.adapters.unwrap();
+    let providers = merged.providers.unwrap();
 
     assert_eq!(
-        adapters["claude-code"].binary,
+        providers["claude-code"].command,
         Some(PathBuf::from("~/.local/bin/claude"))
     );
 }
@@ -151,7 +151,7 @@ fn repo_over_user_over_org_precedence_holds_for_paths() {
 fn a_group_absent_from_every_layer_stays_none() {
     let merged = ConfigLayer::merge_layers([ConfigLayer::default(), ConfigLayer::default()]);
     assert_eq!(merged.runners, None);
-    assert_eq!(merged.adapters, None);
+    assert_eq!(merged.providers, None);
     assert_eq!(merged.storage, None);
     assert_eq!(merged.paths, None);
 }
@@ -161,14 +161,14 @@ fn parses_the_reference_config_groups_in_scope() {
     let yaml = r#"
 runners:
   planner:
-    - { adapter: claude-code, model: claude-opus-4-8 }
-    - { adapter: codex, model: gpt-5-codex }
+    - { provider: claude-code, model: claude-opus-4-8 }
+    - { provider: codex, model: gpt-5-codex }
   reviewer:
-    - { adapter: claude-code, model: claude-sonnet-4-6, agent: benito }
+    - { provider: claude-code, model: claude-sonnet-4-6, agent: benito }
 
-adapters:
+providers:
   claude-code:
-    binary: ~/.local/bin/claude
+    command: ~/.local/bin/claude
 
 storage:
   path: ~/.yunta/yunta.db
@@ -189,7 +189,7 @@ paths:
         Some("benito")
     );
     assert_eq!(
-        layer.adapters.as_ref().unwrap()["claude-code"].binary,
+        layer.providers.as_ref().unwrap()["claude-code"].command,
         Some(PathBuf::from("~/.local/bin/claude"))
     );
     assert_eq!(layer.storage.as_ref().unwrap().retention_days, Some(90));
@@ -224,7 +224,7 @@ fn an_unknown_isolation_value_is_a_parse_error_not_silently_ignored() {
 fn a_runner_s_effort_is_a_level_every_cli_accepts() {
     let runner = |effort: &str| {
         yunta_core::yaml::parse::<ConfigLayer>(&format!(
-            "runners:\n  thinker:\n    - {{ adapter: codex, model: m, effort: {effort} }}\n"
+            "runners:\n  thinker:\n    - {{ provider: codex, model: m, effort: {effort} }}\n"
         ))
     };
     let layer = runner("xhigh").unwrap();
@@ -237,16 +237,16 @@ fn a_runner_s_effort_is_a_level_every_cli_accepts() {
     }
 }
 
-/// A candidate that names its adapter and no model reads, and is written
-/// back without one: the model is left to that adapter's CLI, as an absent
+/// A candidate that names its provider and no model reads, and is written
+/// back without one: the model is left to that provider's CLI, as an absent
 /// effort is.
 #[test]
 fn a_candidate_that_names_no_model_reads_and_is_written_back_without_one() {
-    let text = "runners:\n  planner:\n    - adapter: claude-code\n";
+    let text = "runners:\n  planner:\n    - provider: claude-code\n";
     let layer = ConfigLayer::read(text).expect("a candidate with no model reads");
     let planner = &layer.runners.as_ref().expect("the runners read")["planner"];
     assert_eq!(planner.len(), 1);
-    assert_eq!(planner[0].adapter.as_str(), "claude-code");
+    assert_eq!(planner[0].provider.as_str(), "claude-code");
 
     let written = yunta_core::yaml::to_string(&layer).expect("the layer is written");
     assert!(
@@ -813,7 +813,7 @@ fn a_layer_softening_the_scope_expansion_ceiling_is_a_conflict() {
 #[test]
 fn a_leading_tilde_expands_against_the_given_home_in_every_path_field() {
     let mut layer: yunta_core::ConfigLayer = yunta_core::yaml::parse(
-        "adapters:\n  claude-code: { binary: ~/bin/claude }\nstorage: { path: ~/state/yunta.db }\n\
+        "providers:\n  claude-code: { command: ~/bin/claude }\nstorage: { path: ~/state/yunta.db }\n\
          paths: { runs: ~/runs, worktrees: \"~\" }\nskills: { paths: [~/skills, ./local] }\n",
     )
     .unwrap();
@@ -821,7 +821,7 @@ fn a_leading_tilde_expands_against_the_given_home_in_every_path_field() {
         .expand_home(Some(std::path::Path::new("/home/ana")))
         .unwrap();
     assert_eq!(
-        layer.adapters.unwrap()["claude-code"].binary.as_deref(),
+        layer.providers.unwrap()["claude-code"].command.as_deref(),
         Some(std::path::Path::new("/home/ana/bin/claude"))
     );
     assert_eq!(

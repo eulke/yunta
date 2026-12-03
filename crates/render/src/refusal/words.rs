@@ -12,7 +12,7 @@ use yunta_core::inputs::InputsProblem;
 use yunta_core::refusal::Unservable;
 use yunta_core::refusal::{AnswersRefusal, CasesRefusal, CloseRefusal, GateRefusal, SetupRefusal};
 use yunta_core::step::{Arg, NextStep, Reach};
-use yunta_core::{AdapterId, OptionId, Pid};
+use yunta_core::{OptionId, Pid, ProviderId};
 use yunta_replay::receipt::ReceiptError;
 
 mod pack;
@@ -130,7 +130,7 @@ pub(super) fn unservable(unservable: &Unservable) -> String {
              names no adapter this binary can run (built: {}). To exercise this\n\
              workflow with the `mock` adapter instead, declare a test case under\n\
              .yunta/tests/ and run `{}`.",
-            surco::text::listed(built.iter().map(AdapterId::as_str)),
+            surco::text::listed(built.iter().map(ProviderId::as_str)),
             command::line(&NextStep::Test { dir: None })
         ),
         Unservable::Unhealthy { adapters } => {
@@ -163,7 +163,7 @@ fn options(offered: &[OptionId]) -> String {
         .join(", ")
 }
 
-fn listed(adapters: &[AdapterId]) -> String {
+fn listed(adapters: &[ProviderId]) -> String {
     if adapters.is_empty() {
         return "none".to_string();
     }

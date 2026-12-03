@@ -100,7 +100,7 @@ pub enum Surprise {
 mod tests {
     use super::*;
     use crate::events::{DeniedBy, DeniedCommand, LimitSource, RefusalCause};
-    use crate::ids::AdapterId;
+    use crate::ids::ProviderId;
 
     /// The command a permission refused, and the pattern of the list that refused it.
     fn denied_rule() -> DeniedRule {
@@ -131,7 +131,7 @@ mod tests {
     /// One cause of every shape a task can stop on.
     fn every_cause() -> Vec<TaskCause> {
         let refusal = SessionRefusal {
-            adapter: AdapterId::from_static("mock"),
+            adapter: ProviderId::from_static("mock"),
             cause: RefusalCause::Authentication,
             message: "Invalid API key".to_string(),
         };
@@ -161,7 +161,7 @@ mod tests {
                 message: "rate limited".to_string(),
             }),
             TaskCause::SessionDied(SessionDeath {
-                adapter: AdapterId::from_static("mock"),
+                adapter: ProviderId::from_static("mock"),
                 exit: None,
             }),
             TaskCause::CarriedWorkNoLongerApplies {

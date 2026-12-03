@@ -35,7 +35,7 @@ use surco::line::{Fill, Line, Tone};
 use surco::look::Look;
 use surco::width::cell_width;
 use yunta_core::{
-    AdapterId, CommandName, Detected, GitHubRepo, ModelName, PackScope, ProbedAdapter, RunnerName,
+    CommandName, Detected, GitHubRepo, ModelName, PackScope, ProbedAdapter, ProviderId, RunnerName,
 };
 
 use super::Page;
@@ -103,7 +103,7 @@ pub struct Typing {
 /// of them chosen ([`Choosing::among`]).
 #[derive(Debug, Clone)]
 pub struct Choosing<'a> {
-    adapters: &'a [&'a AdapterId],
+    adapters: &'a [&'a ProviderId],
     chosen: usize,
     model: Typing,
     on_the_model: bool,
@@ -114,7 +114,7 @@ impl<'a> Choosing<'a> {
     /// keys typing in the box rather than choosing where `on_the_model`; none where `chosen`
     /// stands past them.
     pub fn among(
-        adapters: &'a [&'a AdapterId],
+        adapters: &'a [&'a ProviderId],
         chosen: usize,
         model: Typing,
         on_the_model: bool,
@@ -174,7 +174,7 @@ pub struct ProposedRole<'a> {
 /// `RunnerCandidate`, a runner's candidate as a configuration declares it, model and all.
 #[derive(Debug, Clone, Copy)]
 pub struct ProposedCandidate<'a> {
-    pub adapter: &'a AdapterId,
+    pub adapter: &'a ProviderId,
     pub model: Option<&'a ModelName>,
 }
 

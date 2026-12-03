@@ -8,20 +8,19 @@ use super::*;
 
 /// One scripted session per call, which ignores an ordered stop: each stop
 /// the test tries is tried on a fresh one.
-fn stubborn() -> MockAdapter {
-    MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang, on_interrupt: ignore }")
-        .unwrap()
+fn stubborn() -> MockDriver {
+    MockDriver::from_yaml("outcome: { type: hang, on_interrupt: ignore }").unwrap()
 }
 
 async fn open_turn(
-    adapter: &MockAdapter,
+    adapter: &MockDriver,
     cwd: &Path,
 ) -> (
     Box<dyn yunta_core::port::AgentSession>,
     Box<dyn yunta_core::port::Turn>,
 ) {
     let mut session = adapter
-        .open_session(request(cwd.to_path_buf()))
+        .open_session(request(cwd.to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let turn = session
@@ -59,7 +58,7 @@ async fn interrupt_and_kill_are_observably_different() {
     ));
 
     // A session that honors the ordered stop ends on interrupt alone.
-    let obedient = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
+    let obedient = MockDriver::from_yaml("outcome: { type: hang }").unwrap();
     let (mut session, turn) = open_turn(&obedient, dir.path()).await;
     session.interrupt().await.unwrap();
     let events = tokio::time::timeout(Duration::from_millis(200), drain_turn(turn))
@@ -74,9 +73,8 @@ async fn interrupt_and_kill_are_observably_different() {
 #[tokio::test]
 async fn an_ambiguous_prompt_match_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter = MockAdapter::from_yaml(
+    let adapter = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: review
     outcome: { type: completed, summary: "first" }
@@ -87,7 +85,7 @@ sessions:
     .unwrap();
 
     let mut session = adapter
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let error = session
@@ -105,9 +103,8 @@ sessions:
 #[tokio::test]
 async fn scripts_sharing_one_needle_serve_a_request_s_attempts_in_order() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter = MockAdapter::from_yaml(
+    let adapter = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: review
     outcome: { type: completed, summary: "first" }
@@ -119,7 +116,7 @@ sessions:
 
     for expected in ["first", "second"] {
         let mut session = adapter
-            .open_session(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap();
         let events = drain_turn(
@@ -139,12 +136,12 @@ sessions:
 #[tokio::test]
 async fn session_ids_count_per_adapter_not_per_process() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = "dialect: claude-code\noutcome: { type: completed, summary: \"done\" }";
+    let fixture = "outcome: { type: completed, summary: \"done\" }";
     for _ in 0..2 {
-        let adapter = MockAdapter::from_yaml(fixture).unwrap();
+        let adapter = MockDriver::from_yaml(fixture).unwrap();
         let events = drain(
             adapter
-                .open_session(request(dir.path().to_path_buf()))
+                .open_session(request(dir.path().to_path_buf()), allow_all_broker())
                 .await
                 .unwrap(),
         )
@@ -161,20 +158,18 @@ async fn session_ids_count_per_adapter_not_per_process() {
 
 #[test]
 fn a_script_naming_an_agent_is_refused() {
-    let error = MockAdapter::from_yaml(
-        "dialect: claude-code\nagent: benito\noutcome: { type: completed, summary: \"done\" }",
-    )
-    .err()
-    .expect("`agent` is not a script's field: the request names the agent");
+    let error =
+        MockDriver::from_yaml("agent: benito\noutcome: { type: completed, summary: \"done\" }")
+            .err()
+            .expect("`agent` is not a script's field: the request names the agent");
     assert!(error.to_string().contains("agent"), "{error}");
 }
 
 #[tokio::test]
 async fn unconsumed_names_the_scripts_no_spawn_claimed() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter = MockAdapter::from_yaml(
+    let adapter = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "first" }
   - outcome: { type: completed, summary: "second" }
@@ -186,7 +181,7 @@ sessions:
 
     drain(
         adapter
-            .open_session(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -203,8 +198,8 @@ sessions:
 async fn a_dropped_session_stops_its_player() {
     // One step scheduled far enough ahead that the player is still
     // waiting for it when the session goes away.
-    let adapter = MockAdapter::from_yaml(
-        "dialect: claude-code\nsessions:\n  - steps:\n      - { type: note, text: later, after_ms: 3600000 }\n    \
+    let adapter = MockDriver::from_yaml(
+        "sessions:\n  - steps:\n      - { type: note, text: later, after_ms: 3600000 }\n    \
          outcome: { type: completed, summary: done }\n",
     )
     .unwrap();
@@ -216,7 +211,7 @@ async fn a_dropped_session_stops_its_player() {
 
     let before = alive();
     let mut session = adapter
-        .open_session(request(std::env::temp_dir()))
+        .open_session(request(std::env::temp_dir()), allow_all_broker())
         .await
         .unwrap();
     let mut turn = session
@@ -254,10 +249,8 @@ async fn a_dropped_session_stops_its_player() {
 async fn a_mock_session_stages_the_skill_its_cli_would() {
     let dir = tempfile::tempdir().unwrap();
     let (skill, cwd) = skill_and_cwd(dir.path());
-    let mock = MockAdapter::from_yaml(
-        "dialect: claude-code\nsessions:\n  - outcome: {type: completed, summary: ok}",
-    )
-    .unwrap();
+    let mock =
+        MockDriver::from_yaml("sessions:\n  - outcome: {type: completed, summary: ok}").unwrap();
     let mut req = request(cwd);
     req.skills = vec![skill];
     let staged = mock.staged_paths(&req);
@@ -266,7 +259,7 @@ async fn a_mock_session_stages_the_skill_its_cli_would() {
         "the mock declares the mount its CLI would"
     );
     let link = req.cwd.join(&staged[0]);
-    let session = mock.open_session(req).await.unwrap();
+    let session = mock.open_session(req, allow_all_broker()).await.unwrap();
     assert!(
         link.symlink_metadata().is_ok(),
         "linked while the session lives"
@@ -286,8 +279,8 @@ fn skill_and_cwd(dir: &Path) -> (PathBuf, PathBuf) {
 #[tokio::test]
 async fn a_mock_run_tool_call_ends_within_the_call_timeout() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
-        "dialect: claude-code\nsessions:\n  - steps: [{type: run_tool, tool: yunta_check_artifact}]\n    outcome: {type: completed, summary: ok}",
+    let mock = MockDriver::from_yaml(
+        "sessions:\n  - steps: [{type: run_tool, tool: yunta_check_artifact}]\n    outcome: {type: completed, summary: ok}",
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -302,7 +295,7 @@ async fn a_mock_run_tool_call_ends_within_the_call_timeout() {
         url: format!("http://{addr}/mcp"),
         token: Secret::new("token".to_string()),
     });
-    let mut session = mock.open_session(req).await.unwrap();
+    let mut session = mock.open_session(req, allow_all_broker()).await.unwrap();
     let mut turn_req = turn_request("do the thing");
     turn_req.budget.timeout = Some(Duration::from_millis(300));
     let turn = session.send_turn(turn_req).await.unwrap();
@@ -323,7 +316,6 @@ async fn a_mock_run_tool_call_ends_within_the_call_timeout() {
 #[test]
 fn a_fixture_renders_its_run_paths_wherever_it_is_parsed() {
     let yaml = "\
-dialect: claude-code
 sessions:
   - effects:
       - path: \"{{run.staging}}/grill/brief.md\"
@@ -353,7 +345,6 @@ sessions:
 #[test]
 fn a_fixture_naming_a_run_directory_is_refused_where_there_is_no_run() {
     let yaml = "\
-dialect: claude-code
 sessions:
   - effects:
       - path: \"{{run.staging}}/grill/brief.md\"
@@ -372,24 +363,17 @@ sessions:
 /// fixture could drift from the adapter's, and a test would then claim a
 /// capability the engine never saw.
 #[test]
-fn every_capability_comes_from_the_dialect() {
+fn mock_driver_declares_expected_default_capabilities() {
     let fixture = MockFixture::parse_without_a_run(
-        "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: ok }\n",
+        "sessions:\n  - outcome: { type: completed, summary: ok }\n",
     )
     .unwrap();
-    let declared = MockAdapter::new(fixture).capabilities();
-    let cli = ClaudeCodeAdapter::new(&AdapterSettings::default()).capabilities();
-    for capability in Capability::ALL {
-        assert_eq!(
-            declared.declares(capability),
-            cli.declares(capability),
-            "`{capability}` is declared as the CLI declares it"
-        );
-    }
-    assert_eq!(
-        declared, cli,
-        "the whole set, naming included, is the CLI's"
-    );
+    let driver = MockDriver::new(fixture);
+    let declared = driver.capabilities();
+    assert_eq!(driver.tiered_capabilities().minimum, declared);
+    assert_eq!(declared.fence, FenceLevel::ToolCalls);
+    assert_eq!(declared.tool_naming, ToolNaming::McpPrefixed);
+    assert!(declared.resume_session && declared.run_tools && declared.skills);
 }
 
 /// And a key the fixture does not know is refused, naming it: a fixture is
@@ -397,7 +381,7 @@ fn every_capability_comes_from_the_dialect() {
 #[test]
 fn a_fixture_with_an_unknown_top_level_key_is_refused() {
     let error = MockFixture::parse_without_a_run(
-        "dialect: claude-code\nteleportation: true\nsessions:\n  - outcome: { type: completed, summary: ok }\n",
+        "teleportation: true\nsessions:\n  - outcome: { type: completed, summary: ok }\n",
     )
     .expect_err("an unknown top-level key is refused");
     assert!(
@@ -406,23 +390,21 @@ fn a_fixture_with_an_unknown_top_level_key_is_refused() {
     );
 }
 
-/// A bare protocol name is not a call a CLI makes: a run tool is named the
-/// way the dialect's CLI names it, and a step that writes the bare name is
+/// A bare protocol name is not a call the default mock makes: run tools use
+/// `mcp_prefixed` naming by default, so a step that writes the bare name is
 /// refused when the fixture is read.
 #[test]
-fn a_mock_names_run_tools_the_way_its_cli_does() {
-    let mock = MockAdapter::from_yaml(
-        "dialect: claude-code\nsessions:\n  - outcome: {type: completed, summary: ok}",
-    )
-    .unwrap();
+fn a_mock_names_run_tools_the_way_its_config_says() {
+    let mock =
+        MockDriver::from_yaml("sessions:\n  - outcome: {type: completed, summary: ok}").unwrap();
     assert_ne!(
         mock.capabilities().tool_naming,
         ToolNaming::Bare,
-        "a run-tool fixture names tools the way its CLI does"
+        "a run-tool fixture names tools with mcp_prefixed by default"
     );
-    let bare = "dialect: claude-code\nsessions:\n  - steps: [{type: tool_use, name: yunta_task, target: x}]\n    outcome: {type: completed, summary: ok}";
+    let bare = "sessions:\n  - steps: [{type: tool_use, name: yunta_task, target: x}]\n    outcome: {type: completed, summary: ok}";
     assert!(
         MockFixture::parse_without_a_run(bare).is_err(),
-        "a bare run-tool name is refused on a prefixed CLI"
+        "a bare run-tool name is refused under mcp_prefixed naming"
     );
 }

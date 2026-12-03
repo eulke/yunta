@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use super::permissions::merge_permissions;
 use super::{
-    AdapterSettings, ConfigLayer, DefaultsConfig, LimitsConfig, PacksConfig, PathsConfig,
-    PoolConfig, ProjectConfig, StorageConfig, TerminalConfig,
+    ConfigLayer, DefaultsConfig, LimitsConfig, PacksConfig, PathsConfig, PoolConfig, ProjectConfig,
+    ProviderConfig, StorageConfig, TerminalConfig,
 };
 
 pub(super) fn merge(base: ConfigLayer, more_specific: ConfigLayer) -> ConfigLayer {
@@ -24,10 +24,10 @@ pub(super) fn merge(base: ConfigLayer, more_specific: ConfigLayer) -> ConfigLaye
             secrets
         },
         runners: merge_map_replacing_values(base.runners, more_specific.runners),
-        adapters: merge_map_of_fields(
-            base.adapters,
-            more_specific.adapters,
-            merge_adapter_settings,
+        providers: merge_map_of_fields(
+            base.providers,
+            more_specific.providers,
+            merge_provider_config,
         ),
         mcp_servers: merge_maps(
             base.mcp_servers,
@@ -182,13 +182,26 @@ fn merge_fields<T>(
     }
 }
 
-fn merge_adapter_settings(
-    base: AdapterSettings,
-    more_specific: AdapterSettings,
-) -> AdapterSettings {
-    AdapterSettings {
-        binary: more_specific.binary.or(base.binary),
-        adapter_settings: more_specific.adapter_settings.or(base.adapter_settings),
+fn merge_provider_config(base: ProviderConfig, more_specific: ProviderConfig) -> ProviderConfig {
+    let mut env = base.env;
+    env.extend(more_specific.env);
+    let mut protected_paths = base.protected_paths;
+    for path in more_specific.protected_paths {
+        if !protected_paths.contains(&path) {
+            protected_paths.push(path);
+        }
+    }
+    ProviderConfig {
+        protocol: more_specific.protocol.or(base.protocol),
+        command: more_specific.command.or(base.command),
+        args: if more_specific.args.is_empty() {
+            base.args
+        } else {
+            more_specific.args
+        },
+        env,
+        protected_paths,
+        settings: more_specific.settings.or(base.settings),
     }
 }
 

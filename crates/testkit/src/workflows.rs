@@ -34,7 +34,6 @@ pub const ASKS: &str = "name: asking\nnodes:\n  - id: ask\n    kind: prompt\n   
 /// The mock session that hands one question over, `What changed?`, which is answered
 /// with text.
 pub const HANDS_ONE_QUESTION_OVER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -48,7 +47,7 @@ sessions:
 
 /// The config a repository runs `executor` on the mock adapter with, every node in place.
 pub const EXECUTOR_ON_THE_MOCK: &str = "defaults:\n  isolation: none\nrunners:\n  executor:\n    \
-                      - { adapter: mock, model: mock-model }\n";
+                      - { provider: mock, model: mock-model }\n";
 
 /// A plan, then a gate that shows it: a run parks on `Plan registered. Approve?`, its plan
 /// beside it.
@@ -74,7 +73,6 @@ nodes:
 /// The planner's mock sessions: two tasks handed over, with a decision taken and a risk;
 /// then, planned again, a note.
 pub const PLANNER_HANDS_TWO_TASKS: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -97,7 +95,7 @@ sessions:
 
 /// The config a repository runs `planner` on the mock adapter with, every node in place.
 pub const PLANNER_ON_THE_MOCK: &str = "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-                                       - { adapter: mock, model: mock-model }\n";
+                                       - { provider: mock, model: mock-model }\n";
 
 /// A workflow that takes what was asked for as its request, `ask`, and finishes.
 pub const GREETS: &str = "name: greet\ninputs:\n  ask: { type: string, request: true }\nnodes:\n  \

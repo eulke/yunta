@@ -1,4 +1,4 @@
-//! Multi-turn `turns:` fixture tests for `MockAdapter`.
+//! Multi-turn `turns:` fixture tests for `MockDriver`.
 
 use super::*;
 
@@ -32,9 +32,8 @@ async fn run_one(
 #[tokio::test]
 async fn a_multi_turn_mock_session_plays_turns_in_order_and_rejects_extra_turns() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter = MockAdapter::from_yaml(
+    let adapter = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - turns:
       - effects: [{ path: first.txt, content: "1" }]
@@ -46,10 +45,9 @@ sessions:
 "#,
     )
     .unwrap();
-    let mut session = adapter
-        .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
-        .await
-        .unwrap();
+    let req = request(dir.path().to_path_buf());
+    let broker = judged(&req, &adapter);
+    let mut session = adapter.open_session(req, broker).await.unwrap();
     let sid = session.session_id().cloned().expect("id minted on open");
     let turn1 = run_one(&mut *session, "first prompt").await;
     assert_turn_done(&turn1, true, "turn 1 note", "turn 1 done");
@@ -72,7 +70,6 @@ sessions:
 fn a_session_cannot_declare_both_turns_and_top_level_outcome() {
     let err = MockFixture::parse_without_a_run(
         r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "top" }
     turns:

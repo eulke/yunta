@@ -105,19 +105,19 @@ const CONFIG: &str = r#"project:
   base_branch: main
 runners:
   planner:
-    - { adapter: claude-code, model: claude-opus-4-8 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { provider: claude-code, model: claude-opus-4-8 }
+    - { provider: codex, model: gpt-6-luna }
   executor:
-    - { adapter: claude-code, model: claude-sonnet-4-6 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { provider: claude-code, model: claude-sonnet-4-6 }
+    - { provider: codex, model: gpt-6-luna }
   mechanical:
-    - { adapter: claude-code, model: claude-haiku-4-5 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { provider: claude-code, model: claude-haiku-4-5 }
+    - { provider: codex, model: gpt-6-luna }
   reviewer:
-    - { adapter: claude-code, model: claude-sonnet-4-6 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { provider: claude-code, model: claude-sonnet-4-6 }
+    - { provider: codex, model: gpt-6-luna }
   reviewer-alt:
-    - { adapter: codex, model: gpt-6-luna }
+    - { provider: codex, model: gpt-6-luna }
 baseline:
   suite: "cargo test --workspace"
 forge:
@@ -130,15 +130,15 @@ const ON_THE_MOCK: &str = r#"project:
   base_branch: main
 runners:
   planner:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   executor:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   mechanical:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   reviewer:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
   reviewer-alt:
-    - { adapter: mock, model: gpt-6-luna }
+    - { provider: mock, model: gpt-6-luna }
 baseline:
   suite: "cargo test --workspace"
 forge:
@@ -343,7 +343,7 @@ async fn logged(place: &Place, bench: &Bench, kind: &str, node: Option<&str>) {
 /// over one task, which adds to the library a function whose documentation its criterion
 /// finds, and `implement` adds it.
 fn fixture(run: &Past) -> String {
-    let mut fixture = String::from("dialect: claude-code\nsessions:\n");
+    let mut fixture = String::from("sessions:\n");
     for ((node, prompt), (input, output, _)) in SESSIONS.iter().zip(run.sessions) {
         fixture.push_str(&format!(
             "  - match_prompt_contains: \"{prompt}\"\n    model: {MODEL}\n    steps:\n      \

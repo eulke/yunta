@@ -171,7 +171,7 @@ fn with_cases(root: &Path, named: &[(&str, &str)]) -> PathBuf {
     .expect("its config");
     std::fs::write(
         repo.join(".yunta/tests/fixtures/none.yaml"),
-        "dialect: claude-code\nsessions: []\n",
+        "sessions: []\n",
     )
     .expect("a fixture with no sessions");
     for (name, run) in named {

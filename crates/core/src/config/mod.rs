@@ -38,7 +38,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AdapterId, CommandName, McpServerName, RunnerName, SharedDirVar};
+use crate::ids::{CommandName, McpServerName, ProviderId, RunnerName, SharedDirVar};
 use crate::workflow::{Node, OnInterrupt};
 use env::expand_path;
 use merge::merge;
@@ -54,10 +54,10 @@ pub use permissions::{
 };
 pub use pool::{DiskShare, PoolConfig};
 pub use sections::{
-    is_default_isolation, AdapterSettings, BaselineConfig, CoverageConfig, DefaultOnFailure,
-    DefaultsConfig, ExecutorKind, ExecutorRegistration, ForgeConfig, FormatRule, GitHubForgeConfig,
-    Isolation, LimitsConfig, McpServerConfig, PacksConfig, PathsConfig, PricingEntry,
-    ProjectConfig, RunnerCandidate, SkillsConfig, StorageConfig, TerminalConfig,
+    is_default_isolation, BaselineConfig, CoverageConfig, DefaultOnFailure, DefaultsConfig,
+    ExecutorKind, ExecutorRegistration, ForgeConfig, FormatRule, GitHubForgeConfig, Isolation,
+    LimitsConfig, McpServerConfig, PacksConfig, PathsConfig, PricingEntry, ProjectConfig,
+    ProviderConfig, ProviderProtocol, RunnerCandidate, SkillsConfig, StorageConfig, TerminalConfig,
 };
 
 /// One config layer as parsed from a single file (project/user/org), and
@@ -73,7 +73,7 @@ pub struct ConfigLayer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runners: Option<BTreeMap<RunnerName, Vec<RunnerCandidate>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adapters: Option<BTreeMap<AdapterId, AdapterSettings>>,
+    pub providers: Option<BTreeMap<ProviderId, ProviderConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<BTreeMap<McpServerName, McpServerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -208,8 +208,22 @@ impl ConfigLayer {
         self.commands.as_ref()?.get(name).map(String::as_str)
     }
 
+    /// Checkout-relative globs declared under `providers.*.protected_paths`,
+    /// deduplicated in key order.
+    pub fn provider_protected_paths(&self) -> Vec<crate::ScopeGlob> {
+        let mut paths = Vec::new();
+        for config in self.providers.iter().flatten().map(|(_, config)| config) {
+            for glob in &config.protected_paths {
+                if !paths.contains(glob) {
+                    paths.push(glob.clone());
+                }
+            }
+        }
+        paths
+    }
+
     /// Expands a leading `~` in every path this layer declares —
-    /// `adapters.<id>.binary`, `storage.path`, `paths.runs`,
+    /// `providers.<id>.command`, `storage.path`, `paths.runs`,
     /// `paths.worktrees`, `skills.paths[]`, `shared_dirs.<VAR>` — against
     /// `home`, so no consumer ever sees a literal `~`. `home: None` makes
     /// any such path an error naming the field, and a shared directory
@@ -218,10 +232,10 @@ impl ConfigLayer {
         &mut self,
         home: Option<&std::path::Path>,
     ) -> Result<(), HomeExpansionError> {
-        if let Some(adapters) = &mut self.adapters {
-            for (id, settings) in adapters.iter_mut() {
-                if let Some(binary) = &mut settings.binary {
-                    expand_path(binary, home, &format!("adapters.{id}.binary"))?;
+        if let Some(providers) = &mut self.providers {
+            for (id, settings) in providers.iter_mut() {
+                if let Some(command) = &mut settings.command {
+                    expand_path(command, home, &format!("providers.{id}.command"))?;
                 }
             }
         }

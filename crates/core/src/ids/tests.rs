@@ -79,8 +79,8 @@ fn a_segment_is_a_printable_word_that_names_one_directory() {
 
 #[test]
 fn a_static_identifier_borrows_and_a_parsed_one_owns_but_they_compare_equal() {
-    static STATIC: AdapterId = AdapterId::from_static("codex");
-    let parsed: AdapterId = "codex".parse().unwrap();
+    static STATIC: ProviderId = ProviderId::from_static("codex");
+    let parsed: ProviderId = "codex".parse().unwrap();
     assert_eq!(STATIC, parsed);
     let mut set = std::collections::HashSet::new();
     set.insert(parsed);

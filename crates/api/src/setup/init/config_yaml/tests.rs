@@ -1,5 +1,5 @@
 use yunta_core::{
-    AdapterId, ConfigLayer, Detected, ModelName, NonEmpty, ProbedAdapter, RunnerCandidate,
+    ConfigLayer, Detected, ModelName, NonEmpty, ProbedAdapter, ProviderId, RunnerCandidate,
     RunnerName,
 };
 
@@ -9,7 +9,7 @@ use crate::{ProjectDraft, ProposedRunners, RunnerAnswer};
 /// One adapter this machine answered for.
 fn claude_answered() -> Vec<ProbedAdapter> {
     vec![ProbedAdapter {
-        id: AdapterId::from_static("claude-code"),
+        id: ProviderId::from_static("claude-code"),
         healthy: true,
         detail: "2.1.0".to_string(),
     }]
@@ -98,7 +98,7 @@ fn a_runner_no_adapter_answers_for_is_written_commented_on_an_adapter_alone() {
              # not available: claude-code (not on PATH)\n\
              # runners:\n\
              #   implementer:\n\
-             #     - {{ adapter: {first_built} }}\n\
+             #     - {{ provider: {first_built} }}\n\
              # defaults:\n\
              #   runner: implementer\n"
         )),
@@ -117,7 +117,7 @@ fn a_runner_no_adapter_answers_for_is_written_commented_on_an_adapter_alone() {
 #[test]
 fn a_declared_runner_is_written_and_reads_back() {
     let candidate = RunnerCandidate {
-        adapter: AdapterId::from_static("claude-code"),
+        provider: ProviderId::from_static("claude-code"),
         model: Some("opus,4:1#x".parse::<ModelName>().unwrap()),
         agent: None,
         effort: None,
@@ -143,7 +143,7 @@ fn a_declared_runner_is_written_and_reads_back() {
 fn both_answered() -> Vec<ProbedAdapter> {
     let mut probed = claude_answered();
     probed.push(ProbedAdapter {
-        id: AdapterId::from_static("codex"),
+        id: ProviderId::from_static("codex"),
         healthy: true,
         detail: "0.157.0".to_string(),
     });
@@ -165,7 +165,7 @@ fn draft_on(probed: Vec<ProbedAdapter>) -> ProjectDraft {
 /// `adapter`, with `model` where one is named, as a runner's candidate.
 fn candidate(adapter: &'static str, model: Option<&str>) -> RunnerCandidate {
     RunnerCandidate {
-        adapter: AdapterId::from_static(adapter),
+        provider: ProviderId::from_static(adapter),
         model: model.map(|model| model.parse::<ModelName>().unwrap()),
         agent: None,
         effort: None,
@@ -193,7 +193,7 @@ fn written_for_implementer(
 fn a_role_is_declared_on_every_adapter_that_answers_the_one_picked_first() {
     let on_codex = RunnerAnswer {
         runner: RunnerName::PROPOSED,
-        adapter: AdapterId::from_static("codex"),
+        adapter: ProviderId::from_static("codex"),
         model: Some("gpt-5".parse::<ModelName>().unwrap()),
     };
     assert_eq!(
@@ -205,7 +205,7 @@ fn a_role_is_declared_on_every_adapter_that_answers_the_one_picked_first() {
     );
     let on_claude = RunnerAnswer {
         runner: RunnerName::PROPOSED,
-        adapter: AdapterId::from_static("claude-code"),
+        adapter: ProviderId::from_static("claude-code"),
         model: Some("opus".parse::<ModelName>().unwrap()),
     };
     assert_eq!(
@@ -227,7 +227,7 @@ fn a_role_nobody_answered_is_declared_on_every_adapter_that_answers_in_order() {
     );
     let left = RunnerAnswer {
         runner: RunnerName::PROPOSED,
-        adapter: AdapterId::from_static("claude-code"),
+        adapter: ProviderId::from_static("claude-code"),
         model: None,
     };
     assert_eq!(written_for_implementer(&draft, vec![left]), unasked);
@@ -249,7 +249,7 @@ fn a_repository_with_no_workflow_makes_its_stand_in_role_the_default_runner() {
     assert_eq!(default, Some(RunnerName::PROPOSED), "{yaml}");
     assert!(
         yaml.ends_with(
-            "runners:\n  implementer:\n    - adapter: claude-code\ndefaults:\n  runner: implementer\n"
+            "runners:\n  implementer:\n    - provider: claude-code\ndefaults:\n  runner: implementer\n"
         ),
         "{yaml}"
     );
@@ -277,8 +277,8 @@ fn named_roles_are_declared_in_order_with_a_default_only_where_a_node_names_none
     let every_node_names_one = written(&named(false));
     assert!(
         every_node_names_one.ends_with(
-            "runners:\n  planner:\n    - adapter: claude-code\n  executor:\n    \
-             - adapter: claude-code\n"
+            "runners:\n  planner:\n    - provider: claude-code\n  executor:\n    \
+             - provider: claude-code\n"
         ),
         "{every_node_names_one}"
     );
@@ -303,7 +303,7 @@ fn a_role_answered_with_an_adapter_and_no_model_is_written_declared() {
     };
     let answer = RunnerAnswer {
         runner: RunnerName::PROPOSED,
-        adapter: AdapterId::from_static("claude-code"),
+        adapter: ProviderId::from_static("claude-code"),
         model: None,
     };
     let setup = draft.answered("", "", vec![answer]);
@@ -311,7 +311,7 @@ fn a_role_answered_with_an_adapter_and_no_model_is_written_declared() {
     let config = ConfigLayer::read(&yaml).unwrap();
     let runners = config.runners.expect("the role is declared");
     let on_its_adapter = RunnerCandidate {
-        adapter: AdapterId::from_static("claude-code"),
+        provider: ProviderId::from_static("claude-code"),
         model: None,
         agent: None,
         effort: None,
@@ -322,7 +322,7 @@ fn a_role_answered_with_an_adapter_and_no_model_is_written_declared() {
         "{yaml}"
     );
     assert!(
-        yaml.contains("runners:\n  implementer:\n    - adapter: claude-code\n"),
+        yaml.contains("runners:\n  implementer:\n    - provider: claude-code\n"),
         "{yaml}"
     );
     assert!(!yaml.contains("model"), "{yaml}");

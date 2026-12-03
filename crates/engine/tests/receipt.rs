@@ -39,13 +39,13 @@ mod artifact_problems;
 const CONFIG: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   reviewer:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   reviewer-alt:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 baseline:
   suite: "true"
 "#;

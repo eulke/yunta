@@ -598,7 +598,6 @@ nodes:
 "#;
 
 const SPENDING_FIXTURE: &str = r#"
-dialect: claude-code
 steps:
   - { type: usage, input_tokens: 400, output_tokens: 100 }
 outcome: { type: completed, summary: "thought it through" }
@@ -612,7 +611,7 @@ fn the_budget_warning_survives_quiet_and_the_distribution_does_not() {
     write(
         &repo.join(".yunta/config.yaml"),
         "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-         - { adapter: mock, model: mock-model }\n",
+         - { provider: mock, model: mock-model }\n",
     );
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "runners"]);
@@ -636,7 +635,7 @@ fn the_budget_warning_survives_quiet_and_the_distribution_does_not() {
     write(
         &repo.join(".yunta/config.yaml"),
         "defaults:\n  isolation: none\nlimits:\n  max_tokens_per_run: 1\nrunners:\n  planner:\n    \
-         - { adapter: mock, model: mock-model }\n",
+         - { provider: mock, model: mock-model }\n",
     );
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "budget"]);
@@ -768,7 +767,6 @@ nodes:
 "#;
 
 const FOUND_SOMETHING_BLOCKING: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -795,7 +793,7 @@ fn a_run_that_finished_holding_blocking_findings_is_not_a_success() {
     let home = root.path().join("state");
     write(
         &repo.join(".yunta/config.yaml"),
-        "runners:\n  executor:\n    - { adapter: claude-code, model: claude-model }\n",
+        "runners:\n  executor:\n    - { provider: claude-code, model: claude-model }\n",
     );
     write(&repo.join("wf.yaml"), REVIEWS);
     write(&repo.join("fixture.yaml"), FOUND_SOMETHING_BLOCKING);

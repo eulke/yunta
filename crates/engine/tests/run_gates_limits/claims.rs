@@ -24,7 +24,7 @@ nodes:
 async fn a_gate_whose_shown_fact_is_a_word_of_its_claim_waits_for_a_person() {
     let bench = Bench::new();
     let report = bench
-        .try_run(WORD_CLAIM_WORKFLOW, "dialect: claude-code\nsessions: []\n")
+        .try_run(WORD_CLAIM_WORKFLOW, "sessions: []\n")
         .await
         .expect("a gate with no surface pauses for a person; it does not end the run broken");
 

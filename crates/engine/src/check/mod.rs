@@ -95,7 +95,7 @@ pub(crate) static DEFAULTS: NodeId = NodeId::from_static("defaults");
 pub fn check(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&yunta_core::AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&yunta_core::ProviderId) -> Option<AdapterFacts>,
 ) -> Vec<CheckError> {
     check_mounted(workflow, config, declared, &[])
 }
@@ -106,7 +106,7 @@ pub fn check(
 pub fn check_mounted(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&yunta_core::AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&yunta_core::ProviderId) -> Option<AdapterFacts>,
     mounts: &[yunta_core::MountSpec],
 ) -> Vec<CheckError> {
     // `read` hands back the expanded graph, and this is asked of a
@@ -155,7 +155,7 @@ fn check_as_written(workflow: &Workflow, config: &ConfigLayer, errors: &mut Vec<
 fn check_declarations(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&yunta_core::AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&yunta_core::ProviderId) -> Option<AdapterFacts>,
     mounts: &[yunta_core::MountSpec],
     errors: &mut Vec<CheckError>,
 ) {
@@ -278,7 +278,7 @@ pub fn check_mode_start(workflow: &Workflow, mode: &yunta_core::ModeName) -> Vec
 pub fn check_warnings(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&yunta_core::AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&yunta_core::ProviderId) -> Option<AdapterFacts>,
 ) -> Vec<Caution> {
     let mut warnings = check_reads(workflow, &Birth::of(workflow, &[]), None).warnings;
     collect_parallel_warnings(&workflow.nodes, &mut warnings);

@@ -7,7 +7,6 @@ use super::*;
 async fn agent_messages_are_bounded_summaries_that_never_carry_note_content() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: note, text: "thinking about SECRET-TOKEN-123 carefully" }
@@ -54,7 +53,6 @@ nodes:
 async fn a_tool_call_names_the_session_it_was_made_in() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: tool_use, name: edit, target: first.rs }

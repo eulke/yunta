@@ -4,15 +4,14 @@
 //!
 //! What the run configures reaches the CLI as `-c` overrides of this
 //! invocation alone (`config.rs`), never written to the person's own
-//! `config.toml`. The fence judges each `apply_patch` through hooks those
-//! overrides install and trust (`rail.rs`). A confined session's commands
-//! run under a permission profile of its own (`profile.rs`); the lowest
-//! Codex measured to honor its keys is 0.157.0, so `probe()` reports an
-//! older CLI, or one whose version does not read, as unhealthy. An agent's
-//! instructions join the CLI's own as `developer_instructions`, and the
-//! run's tools are an HTTP server whose bearer the CLI reads from its
-//! environment. Automated tests use a scripted CLI; a live Codex probe is
-//! run separately when the binary and credentials are available.
+//! `config.toml`. A confined session's commands run under a permission profile
+//! of its own (`profile.rs`); the lowest Codex measured to honor its keys is
+//! 0.157.0, so `probe()` reports an older CLI, or one whose version does not
+//! read, as unhealthy. An agent's instructions join the CLI's own as
+//! `developer_instructions`, and the run's tools are an HTTP server whose
+//! bearer the CLI reads from its environment. Automated tests use a scripted
+//! CLI; a live Codex probe is run separately when the binary and credentials
+//! are available.
 //!
 //! **`resume_session` is a fixed `true`, not computed from `probe()`.**
 //! `CodexAdapter::new` is synchronous and `capabilities()` is fixed at
@@ -27,37 +26,35 @@
 mod config;
 mod parse;
 mod profile;
-pub(crate) mod rail;
 mod session;
 pub(crate) mod settings;
-pub(crate) mod wire;
-
-pub(crate) use parse::failure_cause;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use yunta_core::fence::Coverage;
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{
-    AgentEvent, AgentSession, ProbeReport, ProviderRuntime, RunToolsEndpoint, SessionOpenRequest,
+    AgentEvent, AgentSession, PolicyBroker, ProbeReport, ProviderRuntime, RunToolsEndpoint,
+    SessionOpenRequest,
 };
 use yunta_core::process::subprocess::{self, LineParser};
 use yunta_core::process::SearchPath;
-use yunta_core::rail::RailCommand;
 use yunta_core::{
-    AdapterError, AdapterId, AdapterSettings, Capabilities, EditSandbox, FenceLevel, Result,
-    SessionId, ToolNaming,
+    AdapterError, Capabilities, EditSandbox, FenceLevel, ProviderConfig, ProviderId,
+    ProviderProtocol, Result, SessionId, TieredCapabilities, ToolNaming,
 };
 
 use crate::action::Checkout;
-use crate::dialect::{require_hook, Plan};
+use crate::driver::ProtocolDriver;
 use crate::mount::MountPlan;
+use crate::session::Plan;
 use config::ConfigOverride;
 use session::CodexSession;
 
-/// The id config names this adapter by.
-pub static ID: AdapterId = AdapterId::from_static("codex");
+/// The id config names this provider by default.
+pub static ID: ProviderId = ProviderId::from_static("codex");
 
 /// Where the CLI discovers a project's skills, relative to the session's
 /// working directory.
@@ -69,24 +66,30 @@ const SKILLS_MOUNT: &str = ".agents/skills";
 const TOKEN_VAR: &str = "YUNTA_RUN_TOOLS_TOKEN";
 
 pub struct CodexAdapter {
+    id: ProviderId,
     binary: PathBuf,
-    /// The typed reading of `adapter_settings`, or the error it produced —
+    /// The typed reading of `settings`, or the error it produced —
     /// reported by `probe()`, where a misconfiguration is diagnosed before
     /// any session is opened.
     settings: Result<settings::CodexSettings>,
-    /// The settings as written, which every launch plans from.
-    raw: AdapterSettings,
+    /// The provider configuration as written, which every launch plans from.
+    raw: ProviderConfig,
 }
 
 impl CodexAdapter {
-    pub fn new(settings: &AdapterSettings) -> Self {
+    pub fn new(config: &ProviderConfig) -> Self {
+        Self::with_id(ID.clone(), config)
+    }
+
+    pub fn with_id(id: ProviderId, config: &ProviderConfig) -> Self {
         Self {
-            binary: settings
-                .binary
+            binary: config
+                .command
                 .clone()
                 .unwrap_or_else(|| PathBuf::from("codex")),
-            settings: settings::CodexSettings::read(settings),
-            raw: settings.clone(),
+            settings: settings::CodexSettings::read(&id, config),
+            id,
+            raw: config.clone(),
         }
     }
 
@@ -95,10 +98,11 @@ impl CodexAdapter {
         req: SessionOpenRequest,
         resume: Option<&SessionId>,
     ) -> Result<Box<dyn AgentSession>> {
-        let planned = plan(&self.raw, &req, resume)?;
-        planned.write_scratch(&ID)?;
-        let mounts = planned.mounts.install(&ID)?;
+        let planned = plan(&self.id, &self.raw, &req, resume)?;
+        planned.write_scratch(&self.id)?;
+        let mounts = planned.mounts.install(&self.id)?;
         Ok(Box::new(CodexSession::new(
+            self.id.clone(),
             self.binary.clone(),
             self.raw.clone(),
             req,
@@ -110,35 +114,31 @@ impl CodexAdapter {
 
 /// What one launch of this CLI asks for, as data, before anything is
 /// written: its arguments, environment, scratch files, mounts, and the
-/// coverage its sandbox leaves. Pure, so the mock plans its sessions
-/// the same way a real launch does.
+/// coverage its sandbox leaves.
 pub(crate) fn plan(
-    settings: &AdapterSettings,
+    id: &ProviderId,
+    config: &ProviderConfig,
     req: &SessionOpenRequest,
     resume: Option<&SessionId>,
 ) -> Result<Plan> {
     // Settings that do not read fail the session rather than fall back: a
     // `sandbox:` nobody could parse would run the agent under a confinement
     // the team never asked for, and silently.
-    settings::CodexSettings::read(settings).map_err(|unreadable| {
+    settings::CodexSettings::read(id, config).map_err(|unreadable| {
         AdapterError::UnreadableSettings {
-            adapter: ID.clone(),
+            adapter: id.clone(),
             detail: unreadable.to_string(),
         }
     })?;
-    // The engine judges this CLI's edits only through a hook it can run and
-    // a listener the hook can reach. Without both there is no fence to build,
-    // and a session that opens anyway writes wherever its sandbox lets it.
-    let (command, _) = require_hook(&ID, req)?;
     let overrides = profile::overrides(&req.confinement, &req.cwd).map_err(|source| {
         AdapterError::FenceUnbuildable {
-            adapter: ID.clone(),
+            adapter: id.clone(),
             source,
         }
     })?;
     Ok(Plan {
-        args: argv(req, resume, command, overrides),
-        env: session_env(req),
+        args: argv(config, req, resume, overrides),
+        env: session_env(config, req),
         scratch: Vec::new(),
         mounts: MountPlan::of(SKILLS_MOUNT, req),
         coverage: req.confinement.coverage(&req.cwd),
@@ -149,19 +149,19 @@ pub(crate) fn plan(
 /// The arguments one launch passes: the run's flags and configuration, then
 /// the resume, then the marker that reads the prompt from stdin.
 fn argv(
+    config: &ProviderConfig,
     req: &SessionOpenRequest,
     resume: Option<&SessionId>,
-    command: &RailCommand,
     profile_args: Vec<String>,
 ) -> Vec<String> {
     let mut args = vec!["exec".to_string(), "--json".to_string()];
+    args.extend(config.args.iter().cloned());
     if let Some(model) = &req.model {
         args.push("--model".to_string());
         args.push(model.to_string());
     }
     args.extend(profile_args);
     args.extend(config_overrides(req));
-    args.extend(rail::hook_overrides(command));
     // An isolated session loads none of the person's own configuration
     // or rules; its credentials stay theirs.
     if req.cli_config == yunta_core::CliConfig::Isolated {
@@ -183,22 +183,21 @@ fn argv(
     args
 }
 
-/// The environment one session's CLI runs in: the request's own, the
-/// credential the config names, and where the hooks reach the engine.
-/// Credentials go in `secret`, which a log never carries; the rail's
-/// address is not one and goes in `plain`.
-fn session_env(req: &SessionOpenRequest) -> SessionEnv {
+/// The environment one session's CLI runs in: `config.env`, the request's
+/// own, and the bearer variable for run tools. Credentials go in `secret`,
+/// which a log never carries.
+fn session_env(config: &ProviderConfig, req: &SessionOpenRequest) -> SessionEnv {
     let mut env = req.env.clone();
+    for (key, value) in &config.env {
+        env.plain
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
     // The credential the config names, placed where a secret is allowed
     // to travel: the child's own environment.
     if let Some(endpoint) = &req.run_tools_endpoint {
         env.secret
             .insert(TOKEN_VAR.to_string(), endpoint.token.clone());
-    }
-    // Where the hooks reach the engine, inherited by every hook this CLI
-    // runs.
-    if let Some(rail) = &req.rail {
-        rail.hand_to(&mut env);
     }
     env
 }
@@ -300,17 +299,16 @@ impl LineParser for CodexParser {
     }
 }
 
-/// What this CLI declares, which the adapter answers and the mock plays.
+/// What this CLI declares.
 pub(crate) fn capabilities() -> Capabilities {
     Capabilities {
         resume_session: true,
         // Mounted by each launch into the session cwd's own
         // `.agents/skills/` — where the CLI discovers a project's skills.
         skills: true,
-        // Every edit goes through a `PreToolUse` hook that asks the
-        // engine before the patch applies; commands stay confined by the
-        // process's sandbox, which the coverage reports.
-        fence: FenceLevel::ToolCalls,
+        // Commands and edits stay confined by the process's sandbox until the
+        // persistent app-server driver enables in-memory approval callbacks.
+        fence: FenceLevel::Filesystem,
         permission_profiles: true,
         // A named agent's instructions reach the CLI the way a profile
         // carries them, as `developer_instructions`.
@@ -334,7 +332,7 @@ pub(crate) fn capabilities() -> Capabilities {
 }
 
 /// The trees of a checkout this CLI loads its configuration from: the
-/// `.codex/` tree, with its config and hooks, and the skills root under
+/// `.codex/` tree, with its config, and the skills root under
 /// `.agents/`, which is all of that tree it scans. A tree covers every file
 /// under it, including files a session creates later.
 pub(crate) fn own_config() -> Vec<yunta_core::ScopeGlob> {
@@ -347,51 +345,45 @@ pub(crate) fn own_config() -> Vec<yunta_core::ScopeGlob> {
 /// The `sandbox` an `edit` session's commands run under, as the settings
 /// name it: `workspace-write` when they name none. A setting that does not
 /// read is refused when the session is planned.
-pub(crate) fn edit_sandbox(settings: &AdapterSettings) -> EditSandbox {
-    settings::CodexSettings::read(settings)
+pub(crate) fn edit_sandbox(id: &ProviderId, config: &ProviderConfig) -> EditSandbox {
+    settings::CodexSettings::read(id, config)
         .ok()
         .and_then(|typed| typed.sandbox)
         .unwrap_or_default()
 }
 
 #[async_trait]
-impl ProviderRuntime for CodexAdapter {
-    fn id(&self) -> &'static AdapterId {
-        &ID
+impl ProtocolDriver for CodexAdapter {
+    fn id(&self) -> &ProviderId {
+        &self.id
     }
 
-    fn capabilities(&self) -> Capabilities {
-        capabilities()
+    fn protocol(&self) -> ProviderProtocol {
+        ProviderProtocol::CodexAppServer
     }
 
-    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
-        plan(&self.raw, req, None)
-            .map(|plan| plan.mounts.staged())
-            .unwrap_or_default()
-    }
-
-    fn rail_codec(&self) -> Option<&dyn yunta_core::port::RailCodec> {
-        Some(&rail::CodexRailCodec)
-    }
-
-    async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
-        if let Err(e) = &self.settings {
-            return Err(AdapterError::Adapter {
-                adapter: ID.clone(),
-                message: e.to_string(),
-            });
-        }
-        Ok(profile::held_to_floor(
-            subprocess::probe_version(&self.binary, search_path).await,
-        ))
+    fn tiered_capabilities(&self) -> TieredCapabilities {
+        TieredCapabilities::fixed(capabilities())
     }
 
     fn own_config(&self) -> Vec<yunta_core::ScopeGlob> {
-        own_config()
+        let mut paths = own_config();
+        for glob in &self.raw.protected_paths {
+            if !paths.contains(glob) {
+                paths.push(glob.clone());
+            }
+        }
+        paths
     }
 
     fn edit_sandbox(&self) -> EditSandbox {
-        edit_sandbox(&self.raw)
+        edit_sandbox(&self.id, &self.raw)
+    }
+
+    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
+        plan(&self.id, &self.raw, req, None)
+            .map(|plan| plan.mounts.staged())
+            .unwrap_or_default()
     }
 
     fn service_vars(&self) -> &'static [&'static str] {
@@ -404,7 +396,18 @@ impl ProviderRuntime for CodexAdapter {
         ]
     }
 
-    /// The OpenAI API, or the endpoint or proxy the session is pointed at.
+    async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
+        if let Err(e) = &self.settings {
+            return Err(AdapterError::Adapter {
+                adapter: self.id.clone(),
+                message: e.to_string(),
+            });
+        }
+        Ok(profile::held_to_floor(
+            subprocess::probe_version(&self.binary, search_path).await,
+        ))
+    }
+
     async fn reachable(
         &self,
         req: &SessionOpenRequest,
@@ -413,7 +416,11 @@ impl ProviderRuntime for CodexAdapter {
         crate::reach::answers(req, shell, "OPENAI_BASE_URL", "api.openai.com").await
     }
 
-    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>> {
+    async fn open_session(
+        &self,
+        req: SessionOpenRequest,
+        _broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
         self.open_with(req, None)
     }
 
@@ -421,7 +428,68 @@ impl ProviderRuntime for CodexAdapter {
         &self,
         session: &SessionId,
         req: SessionOpenRequest,
+        _broker: Arc<dyn PolicyBroker>,
     ) -> Result<Box<dyn AgentSession>> {
         self.open_with(req, Some(session))
+    }
+}
+
+#[async_trait]
+impl ProviderRuntime for CodexAdapter {
+    fn id(&self) -> &ProviderId {
+        ProtocolDriver::id(self)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        capabilities()
+    }
+
+    fn tiered_capabilities(&self) -> TieredCapabilities {
+        ProtocolDriver::tiered_capabilities(self)
+    }
+
+    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
+        ProtocolDriver::staged_paths(self, req)
+    }
+
+    async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
+        ProtocolDriver::probe(self, search_path).await
+    }
+
+    fn own_config(&self) -> Vec<yunta_core::ScopeGlob> {
+        ProtocolDriver::own_config(self)
+    }
+
+    fn edit_sandbox(&self) -> EditSandbox {
+        ProtocolDriver::edit_sandbox(self)
+    }
+
+    fn service_vars(&self) -> &'static [&'static str] {
+        ProtocolDriver::service_vars(self)
+    }
+
+    async fn reachable(
+        &self,
+        req: &SessionOpenRequest,
+        shell: &std::collections::BTreeMap<String, String>,
+    ) -> Option<bool> {
+        ProtocolDriver::reachable(self, req, shell).await
+    }
+
+    async fn open_session(
+        &self,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
+        ProtocolDriver::open_session(self, req, broker).await
+    }
+
+    async fn resume_session(
+        &self,
+        session: &SessionId,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
+        ProtocolDriver::resume_session(self, session, req, broker).await
     }
 }

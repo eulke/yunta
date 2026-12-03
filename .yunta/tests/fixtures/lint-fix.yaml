@@ -1,3 +1,2 @@
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "the fix round" }

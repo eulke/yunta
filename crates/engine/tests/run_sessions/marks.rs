@@ -12,7 +12,7 @@ nodes:
   - { id: second, kind: prompt, runner: executor, prompt: "Two.", depends_on: [first] }
 "#;
 
-const BOTH_COMPLETE: &str = "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: one }\n  - outcome: { type: completed, summary: two }\n";
+const BOTH_COMPLETE: &str = "sessions:\n  - outcome: { type: completed, summary: one }\n  - outcome: { type: completed, summary: two }\n";
 
 /// Two sessions of one run get marks that differ, and the marks of that run
 /// hold both. A session of another run gets a mark the first run's marks do

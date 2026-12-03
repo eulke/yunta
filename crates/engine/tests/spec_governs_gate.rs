@@ -137,7 +137,7 @@ fn planning(plans: &[&str]) -> String {
             ) + &spec_session()
         })
         .collect();
-    format!("dialect: claude-code\nsessions:\n{sessions}")
+    format!("sessions:\n{sessions}")
 }
 
 /// A person at the run's terminal who reads each escalation and walks

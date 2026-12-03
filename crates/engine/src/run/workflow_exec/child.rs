@@ -279,9 +279,6 @@ fn run_depth<'a>(
             cancel,
             ambient: ctx.ambient,
             secrets: ctx.secrets.clone(),
-            // A child run's sessions ask the same judge the
-            // parent's do: the hook is the binary, not the run.
-            rail_command: ctx.rail_command.clone(),
             // One observer serves the whole invocation, this
             // child included: its frames name the child's own
             // run_id, because the child emits through its own

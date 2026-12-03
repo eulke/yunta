@@ -224,8 +224,10 @@ impl CheckoutPool {
     /// handed out or handed over for that run must be cleaned of.
     pub fn protected_pathspecs(manifest: &yunta_core::Manifest) -> Pathspecs {
         let links = &manifest.loaded_links;
-        Protected::of_run(manifest.config.denied_paths(), &[], links)
-            .or_else(|_| Protected::of_run(&[], &[], links))
+        let extra = manifest.config.provider_protected_paths();
+        Protected::of_run(manifest.config.denied_paths(), &[], &extra, links)
+            .or_else(|_| Protected::of_run(&[], &[], &extra, links))
+            .or_else(|_| Protected::of_run(&[], &[], &[], links))
             .or_else(|_| Protected::new(&[], &[]))
             .map(|set| set.pathspecs())
             .unwrap_or_default()

@@ -61,7 +61,7 @@ const END: &str = "\u{1b}[F";
 
 /// The runner the held node is worked by, on the mock.
 const READER_ON_THE_MOCK: &str = "defaults:\n  isolation: none\nrunners:\n  reader:\n    \
-                                  - { adapter: mock, model: mock-model }\n";
+                                  - { provider: mock, model: mock-model }\n";
 
 /// The binary these tests run, which runs the held run's engine too.
 fn yunta() -> &'static Path {
@@ -112,7 +112,7 @@ fn held_session(hold: &Hold) -> String {
     let steps: String = first.chain(held).collect();
     let done = hold.word(DONE);
     format!(
-        "dialect: claude-code\nsessions:\n  - steps:\n{steps}      - {{ type: awaits_word, word: \"{}\" }}\n    outcome: {{ type: completed, summary: read }}\n",
+        "sessions:\n  - steps:\n{steps}      - {{ type: awaits_word, word: \"{}\" }}\n    outcome: {{ type: completed, summary: read }}\n",
         done.display()
     )
 }

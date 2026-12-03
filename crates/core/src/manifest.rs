@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::hash::{sha256_hex, CommitSha, ContentHash};
 use crate::ids::{AgentName, ExecutorName, InputName, SkillName};
 use crate::protected::LoadedLink;
-use crate::{AdapterId, ConfigLayer, Isolation, NodeId, PackName, Publisher, Workflow};
+use crate::{ConfigLayer, Isolation, NodeId, PackName, ProviderId, Publisher, Workflow};
 
 /// The state roots a run is frozen to at creation — post `YUNTA_HOME`,
 /// post config layers. Absolute by construction ([`FrozenPaths::new`] is
@@ -110,17 +110,17 @@ pub struct ProjectIdentity {
 }
 
 /// Frozen with the run: `Named` pins every runner to its candidate on that
-/// adapter; `Mock` carries the fixture text read at creation.
+/// provider; `Mock` carries the fixture text read at creation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum RunAdapter {
-    Named(AdapterId),
+    Named(ProviderId),
     Mock { fixture: String },
 }
 
 impl RunAdapter {
     /// What runner resolution is pinned to; `None` for mock.
-    pub fn pinned(&self) -> Option<&AdapterId> {
+    pub fn pinned(&self) -> Option<&ProviderId> {
         match self {
             Self::Named(id) => Some(id),
             Self::Mock { .. } => None,
@@ -263,6 +263,57 @@ impl crate::persisted::Persisted for Manifest {
     fn reconcile(value: &mut crate::yaml::Value) {
         let (retired, replacement) = crate::Isolation::RETIRED;
         rename_isolation(value, retired, replacement);
+        reconcile_legacy_config(value);
+    }
+}
+
+/// Rewrites `config.runners.*[].adapter` -> `provider` and
+/// `config.adapters` -> `config.providers` (`binary` -> `command`,
+/// `adapter_settings` -> `settings`) inside frozen historical manifests.
+fn reconcile_legacy_config(value: &mut crate::yaml::Value) {
+    let crate::yaml::Value::Mapping(root) = value else {
+        return;
+    };
+    let Some(crate::yaml::Value::Mapping(config)) = root.get_mut("config") else {
+        return;
+    };
+    if let Some(crate::yaml::Value::Mapping(runners)) = config.get_mut("runners") {
+        for candidates in runners.values_mut() {
+            let crate::yaml::Value::Sequence(items) = candidates else {
+                continue;
+            };
+            for item in items {
+                if let crate::yaml::Value::Mapping(fields) = item {
+                    if let Some(adapter) = fields.remove("adapter") {
+                        if !fields.contains_key("provider") {
+                            fields.insert(crate::yaml::Value::from("provider"), adapter);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(crate::yaml::Value::Mapping(mut adapters)) = config.remove("adapters") {
+        for entry in adapters.values_mut() {
+            if let crate::yaml::Value::Mapping(fields) = entry {
+                if let Some(binary) = fields.remove("binary") {
+                    if !fields.contains_key("command") {
+                        fields.insert(crate::yaml::Value::from("command"), binary);
+                    }
+                }
+                if let Some(settings) = fields.remove("adapter_settings") {
+                    if !fields.contains_key("settings") {
+                        fields.insert(crate::yaml::Value::from("settings"), settings);
+                    }
+                }
+            }
+        }
+        if !config.contains_key("providers") {
+            config.insert(
+                crate::yaml::Value::from("providers"),
+                crate::yaml::Value::Mapping(adapters),
+            );
+        }
     }
 }
 

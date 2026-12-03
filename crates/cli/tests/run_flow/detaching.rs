@@ -93,7 +93,7 @@ fn detaching_a_run_against_a_mock_fixture_is_refused_before_anything_is_created(
     // a finished run.
     write(
         &repo.join(".yunta/config.yaml"),
-        "runners:\n  executor:\n    - { adapter: claude-code, model: claude-model }\n",
+        "runners:\n  executor:\n    - { provider: claude-code, model: claude-model }\n",
     );
     write(
         &repo.join("wf.yaml"),
@@ -108,7 +108,7 @@ nodes:
     );
     write(
         &repo.join("fixture.yaml"),
-        "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n",
+        "sessions:\n  - outcome: { type: completed, summary: done }\n",
     );
 
     for args in [
@@ -301,8 +301,8 @@ fn run_detach_shows_the_distribution_and_the_budget_warning_before_handing_the_r
     let config = |limits: &str| {
         format!(
             "defaults:\n  isolation: none\n{limits}runners:\n  executor:\n    \
-             - {{ adapter: claude-code, model: some-model }}\nadapters:\n  claude-code:\n    \
-             binary: {binary}\n",
+             - {{ provider: claude-code, model: some-model }}\nproviders:\n  claude-code:\n    \
+             command: {binary}\n",
             binary = claude_code_stub().display()
         )
     };

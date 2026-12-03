@@ -17,9 +17,9 @@ fn yunta_test_runs_a_case_with_the_mock_adapter_and_checks_expectations() {
         r#"
 runners:
   planner:
-    - { adapter: claude-code, model: real-model }
+    - { provider: claude-code, model: real-model }
   executor:
-    - { adapter: claude-code, model: real-model }
+    - { provider: claude-code, model: real-model }
 "#,
     );
     write(
@@ -46,7 +46,6 @@ nodes:
     write(
         &repo.join(".yunta/tests/fixtures/happy.yaml"),
         r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -116,7 +115,7 @@ fn a_case_expecting_a_node_its_mode_leaves_out_to_be_skipped_passes() {
     );
     write(
         &repo.join(".yunta/tests/fixtures/none.yaml"),
-        "dialect: claude-code\nsessions: []\n",
+        "sessions: []\n",
     );
     write(
         &repo.join(".yunta/tests/short-skips-second.yaml"),
@@ -151,7 +150,7 @@ fn a_document_input_gives_a_loop_its_tasks_with_no_node_producing_them() {
         r#"
 runners:
   executor:
-    - { adapter: claude-code, model: real-model }
+    - { provider: claude-code, model: real-model }
 "#,
     );
     // Nothing here produces a tasks document: the run is born holding
@@ -187,7 +186,6 @@ tasks:
     write(
         &repo.join(".yunta/tests/fixtures/one-task.yaml"),
         r#"
-dialect: claude-code
 sessions:
   - effects:
       - { path: made.txt, content: "made" }
@@ -249,7 +247,7 @@ nodes:
     );
     write(
         &repo.join(".yunta/tests/fixtures/empty.yaml"),
-        "dialect: claude-code\nsessions: []\n",
+        "sessions: []\n",
     );
     write(
         &repo.join(".yunta/tests/wrong-expect.yaml"),
@@ -345,7 +343,7 @@ nodes:
     );
     write(
         &repo.join(".yunta/tests/fixtures/none.yaml"),
-        "dialect: claude-code\nsessions: []\n",
+        "sessions: []\n",
     );
 
     let out = yunta_in!(&repo, &home, &["test"]);
@@ -371,7 +369,7 @@ fn a_case_answers_a_gate_and_reaches_the_promotion_it_expects() {
     write(&repo.join(".yunta/workflows/promotable.yaml"), PROMOTABLE);
     write(
         &repo.join(".yunta/tests/fixtures/none.yaml"),
-        "dialect: claude-code\nsessions: []\n",
+        "sessions: []\n",
     );
     write(
         &repo.join(".yunta/tests/promotes.yaml"),
@@ -417,7 +415,7 @@ fn a_case_whose_fixture_describes_a_session_nobody_opened_fails() {
     );
     write(
         &repo.join(".yunta/tests/fixtures/spare.yaml"),
-        "dialect: claude-code\nsessions:\n  - outcome: \
+        "sessions:\n  - outcome: \
          { type: completed, summary: \"nobody asked\" }\n",
     );
     write(

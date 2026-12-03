@@ -16,7 +16,7 @@
 //! Warnings and notes reach stderr through [`warn`] and [`note`], and a JSON
 //! document reaches stdout through [`print_json`]. A shell's completion
 //! script, a hook's answer and what clap made of the arguments go through
-//! [`completions`], [`hook_reply`] and [`clap_answer`]. Nothing else in the
+//! [`completions`] and [`clap_answer`]. Nothing else in the
 //! CLI calls a print macro.
 
 use std::fmt::Display;
@@ -129,15 +129,6 @@ pub(crate) fn raw(text: &str) {
 /// A shell's completion script, written to stdout as the generator writes it.
 pub(crate) fn completions(shell: clap_complete::Shell, command: &mut clap::Command) {
     clap_complete::generate(shell, command, "yunta", &mut std::io::stdout());
-}
-
-/// A hook's answer: its stdout, then its stderr, each written exactly as the
-/// protocol gives it. The caller reads both streams.
-pub(crate) fn hook_reply(stdout: &[u8], stderr: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    std::io::stdout()
-        .write_all(stdout)
-        .and_then(|()| std::io::stderr().write_all(stderr))
 }
 
 /// What clap made of the arguments, as it rendered it, to the stream its

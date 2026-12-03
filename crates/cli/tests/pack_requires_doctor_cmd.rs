@@ -199,7 +199,7 @@ fn a_project_whose_cli_dies(root: &Path, repo: &Path, runners: &str) {
     std::fs::write(
         repo.join(".yunta/config.yaml"),
         format!(
-            "runners:\n{runners}adapters:\n  codex:\n    binary: {stub}\nbaseline:\n  suite: \
+            "runners:\n{runners}providers:\n  codex:\n    command: {stub}\nbaseline:\n  suite: \
              \"touch {measured}\"\nsecrets: [CODEX_STUB_STDERR_FILE]\n",
             stub = yunta_testkit_core::stubs::codex().display(),
             measured = root.join("measured.txt").display(),
@@ -238,7 +238,7 @@ fn a_pack_runner_is_declared_on_an_adapter_this_machine_answers_for() {
     );
     assert!(
         text.lines()
-            .any(|line| line.trim() == "- { adapter: claude-code }"),
+            .any(|line| line.trim() == "- { provider: claude-code }"),
         "{text}"
     );
 }
@@ -266,7 +266,7 @@ fn doctor_session_reports_a_binding_whose_cli_dies_at_startup_with_its_stderr() 
     a_project_whose_cli_dies(
         root.path(),
         &repo,
-        "  executor:\n    - { adapter: codex, model: codex-model }\n",
+        "  executor:\n    - { provider: codex, model: codex-model }\n",
     );
 
     // A check that holds has a row of its own only on the whole list.
@@ -307,7 +307,7 @@ fn doctor_session_refuses_a_reply_without_the_questions_submission() {
     std::fs::create_dir_all(repo.join(".yunta")).unwrap();
     std::fs::write(
         repo.join(".yunta/config.yaml"),
-        format!("defaults:\n  runner: executor\nrunners:\n  executor:\n    - {{ adapter: codex, model: codex-model }}\nadapters:\n  codex:\n    binary: {}\nsecrets: [CODEX_STUB_LINES_FILE]\n", yunta_testkit_core::stubs::codex().display()),
+        format!("defaults:\n  runner: executor\nrunners:\n  executor:\n    - {{ provider: codex, model: codex-model }}\nproviders:\n  codex:\n    command: {}\nsecrets: [CODEX_STUB_LINES_FILE]\n", yunta_testkit_core::stubs::codex().display()),
     ).unwrap();
     std::fs::write(
         repo.join(".codex-stub-lines.jsonl"),
@@ -347,9 +347,9 @@ fn doctor_session_names_every_runner_that_reaches_a_binding() {
     a_project_whose_cli_dies(
         root.path(),
         &repo,
-        "  reviewer:\n    - { adapter: codex, model: codex-model }\n  \
-         planner:\n    - { adapter: codex, model: other-model }\n    \
-         - { adapter: codex, model: codex-model }\n",
+        "  reviewer:\n    - { provider: codex, model: codex-model }\n  \
+         planner:\n    - { provider: codex, model: other-model }\n    \
+         - { provider: codex, model: codex-model }\n",
     );
 
     let text = stdout(&doctor_with(
@@ -378,7 +378,7 @@ fn doctor_session_never_measures_the_projects_baseline() {
     a_project_whose_cli_dies(
         root.path(),
         &repo,
-        "  executor:\n    - { adapter: codex, model: codex-model }\n",
+        "  executor:\n    - { provider: codex, model: codex-model }\n",
     );
 
     doctor_with(&repo, &home, root.path(), &["doctor", "--session"]);
@@ -398,7 +398,7 @@ fn doctor_without_session_opens_none() {
     a_project_whose_cli_dies(
         root.path(),
         &repo,
-        "  executor:\n    - { adapter: codex, model: codex-model }\n",
+        "  executor:\n    - { provider: codex, model: codex-model }\n",
     );
 
     let text = stdout(&doctor_with(&repo, &home, root.path(), &["doctor"]));

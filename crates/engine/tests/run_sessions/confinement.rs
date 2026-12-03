@@ -21,7 +21,7 @@ async fn a_read_only_node_is_offered_no_network_whatever_the_project_says() {
     bench
         .run_with_config(
             workflow,
-            "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: r }\n",
+            "sessions:\n  - outcome: { type: completed, summary: r }\n",
             &config,
         )
         .await;
@@ -51,7 +51,7 @@ async fn a_shared_directory_inside_the_checkout_is_refused_before_any_session_op
     let RunReport { terminal, state } = bench
         .run_with_config(
             workflow,
-            "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: r }\n",
+            "sessions:\n  - outcome: { type: completed, summary: r }\n",
             &config,
         )
         .await;
@@ -112,7 +112,6 @@ nodes:
     prompt: "Rebuild the tree."
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "Survey the tree."
     outcome: { type: completed, summary: surveyed }

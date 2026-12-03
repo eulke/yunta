@@ -17,16 +17,16 @@ fn config(yaml: &str) -> ConfigLayer {
 const CONFIG: &str = r#"
 runners:
   executor:
-    - { adapter: claude-code, model: claude-sonnet-4-6 }
-    - { adapter: codex, model: gpt-5-codex }
+    - { provider: claude-code, model: claude-sonnet-4-6 }
+    - { provider: codex, model: gpt-5-codex }
   reviewer:
-    - { adapter: claude-code, model: claude-sonnet-4-6, agent: benito }
+    - { provider: claude-code, model: claude-sonnet-4-6, agent: benito }
 "#;
 
 #[test]
 fn the_first_available_candidate_wins_in_declared_order() {
     let resolved = resolve_runner(&"executor".into(), &config(CONFIG), &|_| true, None).unwrap();
-    assert_eq!(resolved.chosen.adapter, "claude-code");
+    assert_eq!(resolved.chosen.provider, "claude-code");
     assert!(resolved.discarded.is_empty());
 }
 
@@ -39,9 +39,9 @@ fn an_unavailable_adapter_is_discarded_with_a_reason_not_skipped_silently() {
         None,
     )
     .unwrap();
-    assert_eq!(resolved.chosen.adapter, "codex");
+    assert_eq!(resolved.chosen.provider, "codex");
     assert_eq!(resolved.discarded.len(), 1);
-    assert_eq!(resolved.discarded[0].candidate.adapter, "claude-code");
+    assert_eq!(resolved.discarded[0].candidate.provider, "claude-code");
     assert_eq!(resolved.discarded[0].reason, RunnerRejection::Unavailable);
 }
 
@@ -74,7 +74,7 @@ fn the_chosen_candidate_carries_its_agent_through() {
 
 #[test]
 fn an_adapter_override_wins_over_declaration_order_and_records_the_discards() {
-    let override_id = yunta_core::AdapterId::from("codex");
+    let override_id = yunta_core::ProviderId::from("codex");
     let resolved = resolve_runner(
         &"executor".into(),
         &config(CONFIG),
@@ -82,9 +82,9 @@ fn an_adapter_override_wins_over_declaration_order_and_records_the_discards() {
         Some(&override_id),
     )
     .unwrap();
-    assert_eq!(resolved.chosen.adapter, "codex");
+    assert_eq!(resolved.chosen.provider, "codex");
     assert_eq!(resolved.discarded.len(), 1);
-    assert_eq!(resolved.discarded[0].candidate.adapter, "claude-code");
+    assert_eq!(resolved.discarded[0].candidate.provider, "claude-code");
     assert_eq!(
         resolved.discarded[0].reason,
         RunnerRejection::NotPinned {
@@ -96,7 +96,7 @@ fn an_adapter_override_wins_over_declaration_order_and_records_the_discards() {
 
 #[test]
 fn an_adapter_override_with_no_candidate_on_it_is_an_error_naming_what_was_tried() {
-    let override_id = yunta_core::AdapterId::from("codex");
+    let override_id = yunta_core::ProviderId::from("codex");
     let err = resolve_runner(
         &"reviewer".into(),
         &config(CONFIG),

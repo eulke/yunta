@@ -6,7 +6,7 @@
      fix        declare a runner in .yunta/config.yaml; no…
                   runners:
                     implementer:
-                      - { adapter: <adapter> }
+                      - { provider: <provider> }
                   defaults:
                     runner: implementer
 

@@ -212,7 +212,7 @@ fn own_row(node: &NodeFrame, times: &NodeTimes, glyphs: Glyphs, motion: Motion) 
     if let Some(runner) = &node.runner {
         let reported = node.sessions.iter().find_map(|open| open.model.as_ref());
         let model = runner.chosen.model.as_ref().or(reported);
-        let candidate = crate::runner::candidate(&runner.chosen.adapter, model);
+        let candidate = crate::runner::candidate(&runner.chosen.provider, model);
         let mut chose = format!("{} {candidate}", runner.runner);
         if let Some(agent) = &runner.chosen.agent {
             chose.push_str(&format!("/{agent}"));

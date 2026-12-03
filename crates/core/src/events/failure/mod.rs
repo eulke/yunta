@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::diagnostic::ArtifactFailure;
 use crate::events::{Approval, ArtifactId, FindingSeverity, LoggedWords, TaskStop};
 use crate::ids::{
-    AdapterId, AgentName, FindingId, InputName, NodeId, OptionId, Responder, RunId, RunnerName,
+    AgentName, FindingId, InputName, NodeId, OptionId, ProviderId, Responder, RunId, RunnerName,
     SkillName, TaskId,
 };
 use crate::protected::Protection;
@@ -195,7 +195,7 @@ pub enum Failure {
     CapabilityMissing {
         node: NodeId,
         capability: Capability,
-        adapter: AdapterId,
+        adapter: ProviderId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         used_for: Option<CapabilityUse>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

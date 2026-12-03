@@ -9,7 +9,7 @@ use surco::paint::{Paint, PaintExt};
 use surco::surface::{Surface, Terminal};
 use yunta_core::events::{ArtifactId, ResolvedRunner, StoredEvent};
 use yunta_core::{
-    AdapterId, ArtifactKind, ArtifactSpec, BaselineConfig, ConfigLayer, ModelName, Node, NodeId,
+    ArtifactKind, ArtifactSpec, BaselineConfig, ConfigLayer, ModelName, Node, NodeId, ProviderId,
     RunId, RunnerCandidate, RunnerName, TaskId, Workflow,
 };
 use yunta_replay::frame::{NodeFrame, NodeStanding};
@@ -331,7 +331,7 @@ fn framed_node(workflow: &Workflow, node: &str, runner: Option<&'static str>) ->
     frame.runner = runner.map(|runner| ResolvedRunner {
         runner: RunnerName::from_static(runner),
         chosen: RunnerCandidate {
-            adapter: AdapterId::from_static("mock"),
+            provider: ProviderId::from_static("mock"),
             model: Some("gpt-6-luna".parse::<ModelName>().expect("a model name")),
             agent: None,
             effort: None,

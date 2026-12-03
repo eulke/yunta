@@ -49,7 +49,6 @@ nodes:
 /// The session that hands the questions over, scripted — the round a
 /// person answers is reached with no agent installed.
 const HANDED_THEM_OVER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -65,7 +64,7 @@ defaults:
   isolation: none
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 ";
 
 /// The state root a run started under `root` keeps its runs in — the

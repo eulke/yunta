@@ -11,19 +11,11 @@ use yunta_core::fence::Coverage;
 use yunta_core::port::PermissionProfile::{Edit, Full, ReadOnly};
 use yunta_core::port::{AgentEvent, ProbeReport, SessionOpenRequest};
 use yunta_core::process::SearchPath;
-use yunta_core::rail::RailEvent;
-use yunta_core::{
-    sha256_hex, temp_dirs, AdapterError, AdapterSettings, CliConfig, EditSandbox, Effort,
-    FenceLevel,
-};
+use yunta_core::{sha256_hex, temp_dirs, CliConfig, EditSandbox, Effort, ProviderConfig};
 use yunta_core::{ModelName, RunTool};
-use yunta_testkit_core::adapter::{confine, drain_turn, request, turn_request};
+use yunta_testkit_core::adapter::{allow_all_broker, confine, drain_turn, request, turn_request};
 
 use super::subject::{Outcome, Played, Script, Step, Subject};
-
-/// The timeout, in seconds, every hook the adapters install carries. The
-/// adapters' own constant is crate-private, so the contract repeats it here.
-const HOOK_TIMEOUT_SECS: u64 = 10;
 
 /// A fresh worktree and the baseline request a case changes one field of.
 pub(super) fn fresh() -> (tempfile::TempDir, SessionOpenRequest) {
@@ -168,47 +160,28 @@ pub async fn profile_gives_the_same_mode_and_coverage(subject: &dyn Subject) {
             panic!("a session opens first");
         };
         assert_eq!(fence.as_ref(), Some(&expected), "{profile:?}, {edit:?}");
-        let sandbox = subject.read_back(&played).sandbox;
-        let mode = writes.mode();
-        assert_eq!(sandbox.as_deref(), Some(mode), "{profile:?}, {edit:?}");
-    }
-}
-
-/// A launch that cannot reach the rail is refused before it writes or mounts anything.
-pub async fn a_launch_without_a_hook_opens_nothing_and_stages_nothing(subject: &dyn Subject) {
-    for unset in ["command", "endpoint"] {
-        let (dir, mut req) = fresh();
-        let skill = dir.path().join("skills-src/grill");
-        tokio::fs::create_dir_all(&skill).await.unwrap();
-        req.skills = vec![skill];
-        if unset == "command" {
-            req.rail_command = None;
-        } else {
-            req.rail = None;
+        if subject.reads_cli_flags() {
+            let sandbox = subject.read_back(&played).sandbox;
+            let mode = writes.mode();
+            assert_eq!(sandbox.as_deref(), Some(mode), "{profile:?}, {edit:?}");
         }
-        let adapter = subject.adapter(AdapterSettings::default());
-        assert!(adapter.staged_paths(&req).is_empty(), "{unset}");
-        let refused = adapter
-            .open_session(req)
-            .await
-            .err()
-            .expect("a session opened");
-        let text = yunta_core::describe(&refused);
-        let unbuildable = matches!(refused, AdapterError::FenceUnbuildable { .. });
-        assert!(unbuildable, "{unset}: {text}");
-        let roots = [".claude", ".agents"];
-        let mounted = roots.iter().any(|root| dir.path().join(root).exists());
-        assert!(!mounted, "{unset} left a mount");
     }
 }
 
-/// A launch installs only its pre-write hook.
-pub async fn launch_installs_the_hooks_it_needs(subject: &dyn Subject) {
+/// Launched sessions pass `PolicyBroker` cleanly and never emit legacy
+/// `PreToolUse` / `before-write` rail hook CLI flags.
+pub async fn no_legacy_rail_hooks_are_installed(subject: &dyn Subject) {
     let (dir, req) = fresh();
-    let expected = [(RailEvent::BeforeWrite, HOOK_TIMEOUT_SECS)];
     let played = subject.play(dir.path(), req, &completed(Vec::new())).await;
-    let hooks = subject.read_back(&played).hooks;
-    assert_eq!(hooks, expected, "expected {expected:?}, got {hooks:?}");
+    assert!(
+        !played
+            .argv
+            .iter()
+            .any(|arg| arg.contains("PreToolUse") || arg.contains("before-write")),
+        "{}: {:?}",
+        subject.name(),
+        played.argv
+    );
 }
 
 /// A usage the CLI reports is counted once, and a count it leaves out stays absent.
@@ -258,12 +231,16 @@ pub async fn skills_are_staged_and_taken_back(subject: &dyn Subject) {
     let skill = dir.path().join("skills-src/grill");
     tokio::fs::create_dir_all(&skill).await.unwrap();
     req.skills = vec![skill.clone()];
-    let adapter = subject.adapter(AdapterSettings::default());
+    let adapter = subject.adapter(ProviderConfig::default());
     let staged = adapter.staged_paths(&req);
+    if !subject.stages_worktree_skills() {
+        assert!(staged.is_empty(), "{staged:?}");
+        return;
+    }
     assert_eq!(staged.len(), 1, "{staged:?}");
     let link = dir.path().join(&staged[0]);
     let top = dir.path().join(staged[0].components().next().unwrap());
-    let mut session = adapter.open_session(req).await.unwrap();
+    let mut session = adapter.open_session(req, allow_all_broker()).await.unwrap();
     let target = tokio::fs::read_link(&link).await.unwrap();
     assert_eq!(target, skill, "linked while the session lives");
     let turn = session
@@ -329,13 +306,12 @@ pub async fn network_opens_only_under_workspace_write(subject: &dyn Subject) {
     }
 }
 
-/// A fence built on tool calls comes with a rail codec, and no other fence has one.
-pub async fn fence_level_and_rail_codec_agree(subject: &dyn Subject) {
-    let adapter = subject.adapter(AdapterSettings::default());
-    let tool_calls = adapter.capabilities().fence == FenceLevel::ToolCalls;
+/// `tiered_capabilities().minimum` always matches `capabilities()`.
+pub async fn tiered_capabilities_minimum_matches_capabilities(subject: &dyn Subject) {
+    let adapter = subject.adapter(ProviderConfig::default());
     assert_eq!(
-        tool_calls,
-        adapter.rail_codec().is_some(),
+        adapter.tiered_capabilities().minimum,
+        adapter.capabilities(),
         "{}",
         subject.name()
     );
@@ -357,6 +333,9 @@ pub async fn an_unknown_stream_line_is_tolerated_and_named(subject: &dyn Subject
 
 /// A line the CLI prints before its session opens fails the session, and the stream ends there.
 pub async fn a_line_before_the_session_opens_fails_it(subject: &dyn Subject) {
+    if !subject.emits_open_from_turn_stream() {
+        return;
+    }
     let steps = vec![Step::BeforeOpen("hi".to_string())];
     let played = run(subject, steps, |_| {}).await;
     let Some(AgentEvent::Failed { error, .. }) = played.events.first() else {
@@ -380,11 +359,15 @@ pub async fn a_crashed_session_ends_the_stream_with_no_terminal_event(subject: &
 pub async fn a_session_never_opens_under_unreadable_settings(subject: &dyn Subject) {
     let (_dir, req) = fresh();
     let raw = serde_json::from_str(r#"{"sandbox": "no-such-mode"}"#).unwrap();
-    let settings = AdapterSettings {
-        adapter_settings: Some(raw),
+    let config = ProviderConfig {
+        settings: Some(raw),
         ..Default::default()
     };
-    let Err(error) = subject.adapter(settings).open_session(req).await else {
+    let Err(error) = subject
+        .adapter(config)
+        .open_session(req, allow_all_broker())
+        .await
+    else {
         panic!("a session opened under unreadable settings");
     };
     let text = yunta_core::describe(&error);
@@ -396,24 +379,24 @@ pub async fn a_session_never_opens_under_unreadable_settings(subject: &dyn Subje
 pub async fn an_unknown_adapter_setting_is_reported_by_probe(subject: &dyn Subject) {
     let mut extra = serde_json::Map::new();
     extra.insert("sandbx".to_string(), serde_json::Value::from("read-only"));
-    let settings = AdapterSettings {
-        adapter_settings: Some(extra),
+    let config = ProviderConfig {
+        settings: Some(extra),
         ..Default::default()
     };
     let error = subject
-        .adapter(settings)
+        .adapter(config)
         .probe(&SearchPath::default())
         .await
         .unwrap_err();
     let text = yunta_core::describe(&error);
-    let words = ["sandbx", "adapter_settings", "sandbox"];
+    let words = ["sandbx", "settings", "sandbox"];
     let named = words.iter().all(|word| text.contains(*word));
     assert!(named, "{text}");
 }
 
 /// The probe reports the version the subject's CLI prints, and the CLI is healthy.
 pub async fn probe_reports_the_stub_version(subject: &dyn Subject) {
-    let adapter = subject.adapter(AdapterSettings::default());
+    let adapter = subject.adapter(ProviderConfig::default());
     let report = adapter.probe(&SearchPath::default()).await.unwrap();
     let ProbeReport::Healthy { version } = report else {
         panic!("{report:?}");
@@ -424,7 +407,7 @@ pub async fn probe_reports_the_stub_version(subject: &dyn Subject) {
 
 /// The capabilities an adapter declares are the ones its CLI declares.
 pub async fn capabilities_are_the_ones_the_cli_declares(subject: &dyn Subject) {
-    let declared = subject.adapter(AdapterSettings::default()).capabilities();
+    let declared = subject.adapter(ProviderConfig::default()).capabilities();
     let expected = subject.expected_capabilities();
     assert_eq!(declared, expected);
 }

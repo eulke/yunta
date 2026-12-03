@@ -8,9 +8,9 @@ use super::*;
 const CONFIG_WITH_BASELINE: &str = "\
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 baseline:
   suite: \"cat marker.txt\"
 ";
