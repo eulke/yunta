@@ -261,7 +261,12 @@ impl<'w> Packs<'w> {
                 pack: pack.clone(),
             }));
         };
-        let parsed = PackSource::from_lock(source, directory)?;
+        let parsed = PackSource::from_lock_at(
+            source,
+            directory,
+            Some(&self.workspace.dir),
+            self.workspace.env.home.as_deref(),
+        )?;
         let ref_checked = parsed.reference(ref_str)?.to_string();
         let resolved =
             parsed.resolve(Some(&ref_checked), &self.workspace.dir, &self.workspace.env)?;

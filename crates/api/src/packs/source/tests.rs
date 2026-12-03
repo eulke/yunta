@@ -118,3 +118,18 @@ fn named_at_preserves_existing_relative_paths_without_dot_slash_and_keeps_remote
     assert_eq!(remote.recorded(), "https://github.com/org/repo");
     assert_eq!(rem_ref, Some("v1.0.0"));
 }
+
+#[test]
+fn from_lock_at_preserves_existing_relative_repo_with_subdir_and_keeps_remote_https() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("local_git_pack")).unwrap();
+
+    let local =
+        PackSource::from_lock_at("local_git_pack", Some("packs/sub"), Some(root.path()), None)
+            .unwrap();
+    assert_eq!(local.recorded(), "local_git_pack//packs/sub");
+
+    let remote =
+        PackSource::from_lock_at("github.com/org/repo", None, Some(root.path()), None).unwrap();
+    assert_eq!(remote.recorded(), "https://github.com/org/repo");
+}

@@ -12,6 +12,7 @@ use yunta_api::{Error, Remark, Stop};
 use yunta_core::refusal::{ArchiveFault, PackRefusal, PackSizeLimit};
 use yunta_core::{sha256_hex, PackOrigin, PackScope};
 use yunta_render::refusal::Refused;
+use yunta_testkit::{git, init_repo};
 
 use super::{project, write_pack};
 
@@ -108,6 +109,90 @@ async fn relative_local_archive_and_dir_without_dot_slash_resolve_locally_in_add
 
     let dir_installed = install_source(&packs, "relpack").await;
     assert!(matches!(dir_installed.origin, PackOrigin::Directory { .. }));
+}
+
+fn commit_pack_tag(dir: &Path, pack_dir: &Path, version: &str, tag: &str) {
+    write_pack(pack_dir);
+    let manifest = std::fs::read_to_string(pack_dir.join("pack.yaml"))
+        .unwrap()
+        .replace("1.0.0", version);
+    std::fs::write(pack_dir.join("pack.yaml"), manifest).unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "-q", "-m", tag]);
+    git(dir, &["tag", tag]);
+}
+
+fn assert_git_origin(origin: &PackOrigin, exp_source: &str, exp_dir: Option<&str>, exp_ref: &str) {
+    assert!(
+        matches!(
+            origin,
+            PackOrigin::Git {
+                source,
+                directory,
+                r#ref,
+                ..
+            } if source == exp_source && directory.as_deref() == exp_dir && r#ref == exp_ref
+        ),
+        "unexpected origin {origin:?}"
+    );
+}
+
+#[tokio::test]
+async fn relative_local_git_without_dot_slash_resolves_in_add_and_update() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let ws = project(&repo, root.path());
+    let packs = ws.packs(PackScope::Project).unwrap();
+    let (stop, quiet) = (Stop::new(), |_: Remark| {});
+
+    let local_git = repo.join("local_git_pack");
+    std::fs::create_dir_all(&local_git).unwrap();
+    init_repo(&local_git);
+    commit_pack_tag(&local_git, &local_git, "1.0.0", "v1.0.0");
+    commit_pack_tag(&local_git, &local_git, "2.0.0", "v2.0.0");
+
+    let added = install_source(&packs, "local_git_pack@v1.0.0").await;
+    assert_eq!(added.manifest.version, "1.0.0");
+    assert_git_origin(&added.origin, "local_git_pack", None, "v1.0.0");
+
+    let updated = packs
+        .fetch_update(&added.pack, Some("v2.0.0"), None, false, &stop)
+        .await
+        .unwrap()
+        .install(&quiet, &stop)
+        .await
+        .unwrap();
+    assert_eq!(updated.manifest.version, "2.0.0");
+    assert_git_origin(&updated.origin, "local_git_pack", None, "v2.0.0");
+}
+
+#[tokio::test]
+async fn relative_local_monorepo_git_without_dot_slash_resolves_in_add_and_update() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let ws = project(&repo, root.path());
+    let packs = ws.packs(PackScope::Project).unwrap();
+    let (stop, quiet) = (Stop::new(), |_: Remark| {});
+
+    let mono_git = repo.join("mono_git");
+    std::fs::create_dir_all(&mono_git).unwrap();
+    init_repo(&mono_git);
+    commit_pack_tag(&mono_git, &mono_git.join("packs/sub"), "1.0.0", "v1.0.0");
+    commit_pack_tag(&mono_git, &mono_git.join("packs/sub"), "2.0.0", "v2.0.0");
+
+    let added = install_source(&packs, "mono_git//packs/sub@v1.0.0").await;
+    assert_eq!(added.manifest.version, "1.0.0");
+    assert_git_origin(&added.origin, "mono_git", Some("packs/sub"), "v1.0.0");
+
+    let updated = packs
+        .fetch_update(&added.pack, Some("v2.0.0"), None, false, &stop)
+        .await
+        .unwrap()
+        .install(&quiet, &stop)
+        .await
+        .unwrap();
+    assert_eq!(updated.manifest.version, "2.0.0");
+    assert_git_origin(&updated.origin, "mono_git", Some("packs/sub"), "v2.0.0");
 }
 
 #[tokio::test]

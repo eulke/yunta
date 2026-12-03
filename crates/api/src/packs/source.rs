@@ -121,10 +121,14 @@ impl PackSource {
         })
     }
 
-    /// Reconstructs a `PackSource` from a stored lock entry's canonical fields.
-    pub(super) fn from_lock(
+    /// Reconstructs a `PackSource` from a stored lock entry's canonical fields,
+    /// preserving relative local repositories under `from` (or `~` under `home`)
+    /// without a leading `./`.
+    pub(super) fn from_lock_at(
         repository: &str,
         directory: Option<&str>,
+        from: Option<&Path>,
+        home: Option<&Path>,
     ) -> Result<PackSource, Error> {
         let named = match directory {
             Some(dir) => format!("{repository}//{dir}"),
@@ -139,7 +143,7 @@ impl PackSource {
         let validated_dir = validate_directory(&named, directory)?;
         Ok(PackSource {
             named,
-            repository: clone_url(repository),
+            repository: clone_url_at(repository, from, home),
             directory: validated_dir,
         })
     }
@@ -412,11 +416,8 @@ fn split_directory(source: &str) -> (&str, Option<&str>) {
 }
 
 /// Prepends `https://` to a bare `host/path` shorthand while leaving local
-/// paths, scheme URLs, and SSH shorthands untouched.
-fn clone_url(source: &str) -> String {
-    clone_url_at(source, None, None)
-}
-
+/// paths, scheme URLs, SSH shorthands, and existing relative paths under
+/// `from`/`home` untouched.
 fn clone_url_at(source: &str, from: Option<&Path>, home: Option<&Path>) -> String {
     let looks_local = source.starts_with('.') || source.starts_with('/') || source.starts_with('~');
     let has_scheme = source.contains("://");
