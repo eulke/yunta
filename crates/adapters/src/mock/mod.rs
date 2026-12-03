@@ -75,7 +75,7 @@ pub struct MockAdapter {
     /// The settings the adapter was built with. The planner of the
     /// fixture's CLI reads them for every session, as the real adapter does.
     settings: AdapterSettings,
-    /// Shared state handed to opened [`MockSession`]s.
+    /// Shared state handed to opened [`MockSession`](session::MockSession)s.
     shared: Arc<MockShared>,
     /// Every opened session's `req.skills`, in open order.
     skills_seen: Mutex<Vec<Vec<PathBuf>>>,
@@ -253,7 +253,7 @@ impl ProviderRuntime for MockAdapter {
 
 impl MockAdapter {
     /// Plans the launch this request asks for, reserves a session slot,
-    /// installs mounts and scratch files, and returns a [`MockSession`].
+    /// installs mounts and scratch files, and returns a [`MockSession`](session::MockSession).
     fn open_scripted(
         &self,
         req: SessionOpenRequest,
