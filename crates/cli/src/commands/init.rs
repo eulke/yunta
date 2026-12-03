@@ -15,7 +15,7 @@
 
 use surco::look::Look;
 use yunta_api::{ProjectDraft, RunnerAnswer};
-use yunta_core::{AdapterId, ModelName, RunnerName};
+use yunta_core::{ModelName, ProviderId, RunnerName};
 use yunta_render::prompt::{
     keeping, model_asked, runs_on, Escape, BASE_BRANCH, PROJECT_NAME, USING_DETECTED_DEFAULTS,
 };
@@ -119,8 +119,8 @@ fn runner_answers(console: &Console, draft: &ProjectDraft) -> Option<Vec<RunnerA
 fn adapter_of(
     console: &Console,
     runner: &RunnerName,
-    answered: &[&AdapterId],
-) -> Option<Option<AdapterId>> {
+    answered: &[&ProviderId],
+) -> Option<Option<ProviderId>> {
     let alternatives = answered
         .iter()
         .map(|adapter| Alternative::named(adapter.as_str(), (*adapter).clone()))

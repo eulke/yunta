@@ -7,7 +7,7 @@
 //! adapter alone, and a person adds a model where the project wants one.
 
 use surco::components::Fix;
-use yunta_core::{AdapterId, ConfigKey, Detected, MachineAdapters, RunnerName};
+use yunta_core::{ConfigKey, Detected, MachineAdapters, ProviderId, RunnerName};
 
 /// What to declare for `key`, as `detected` answers it — `None` when it
 /// answers nothing for it.
@@ -51,15 +51,15 @@ pub fn runners(roles: &[RunnerName], needs_default: bool, adapters: &MachineAdap
             first.to_string(),
             format!(
                 "this machine answers for {}",
-                surco::text::listed(adapters.healthy.iter().map(AdapterId::as_str))
+                surco::text::listed(adapters.healthy.iter().map(ProviderId::as_str))
             ),
         ),
-        None => ("<adapter>".to_string(), none_answered(&adapters.known)),
+        None => ("<provider>".to_string(), none_answered(&adapters.known)),
     };
     let mut paste = vec!["runners:".to_string()];
     for role in roles {
         paste.push(format!("  {role}:"));
-        paste.push(format!("    - {{ adapter: {adapter} }}"));
+        paste.push(format!("    - {{ provider: {adapter} }}"));
     }
     if let (true, Some(first)) = (needs_default, roles.first()) {
         paste.push("defaults:".to_string());
@@ -73,10 +73,10 @@ pub fn runners(roles: &[RunnerName], needs_default: bool, adapters: &MachineAdap
 
 /// What a machine on which no adapter answered says of it: none did, and the `known` ones
 /// this build would have run on.
-pub(crate) fn none_answered(known: &[AdapterId]) -> String {
+pub(crate) fn none_answered(known: &[ProviderId]) -> String {
     format!(
         "no adapter CLI answered on this machine (this build knows {})",
-        surco::text::listed(known.iter().map(AdapterId::as_str))
+        surco::text::listed(known.iter().map(ProviderId::as_str))
     )
 }
 
@@ -88,8 +88,8 @@ mod tests {
     fn a_runner_to_declare_names_the_adapters_the_machine_answers_for() {
         let adapters = MachineAdapters {
             healthy: vec![
-                AdapterId::from_static("claude-code"),
-                AdapterId::from_static("codex"),
+                ProviderId::from_static("claude-code"),
+                ProviderId::from_static("codex"),
             ],
             ..MachineAdapters::default()
         };
@@ -104,7 +104,7 @@ mod tests {
             vec![
                 "runners:",
                 "  implementer:",
-                "    - { adapter: claude-code }",
+                "    - { provider: claude-code }",
                 "defaults:",
                 "  runner: implementer",
             ]
@@ -114,7 +114,7 @@ mod tests {
     #[test]
     fn a_runner_to_declare_declares_each_role_a_workflow_names() {
         let adapters = MachineAdapters {
-            healthy: vec![AdapterId::from_static("codex")],
+            healthy: vec![ProviderId::from_static("codex")],
             ..MachineAdapters::default()
         };
         let lines = runners(&[RunnerName::from_static("planner")], false, &adapters).paste;
@@ -129,7 +129,7 @@ mod tests {
     fn with_no_adapter_answering_it_says_so_names_the_known_ones_and_leaves_it_to_fill() {
         let adapters = MachineAdapters {
             healthy: Vec::new(),
-            known: vec![AdapterId::from_static("claude-code")],
+            known: vec![ProviderId::from_static("claude-code")],
         };
         let step = runners(&[], false, &adapters);
         assert_eq!(
@@ -140,6 +140,6 @@ mod tests {
         assert!(step
             .paste
             .iter()
-            .any(|line| line.contains("- { adapter: <adapter> }")));
+            .any(|line| line.contains("- { provider: <provider> }")));
     }
 }

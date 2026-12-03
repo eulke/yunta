@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use yunta_adapters::MockAdapter;
+use yunta_adapters::MockDriver;
 use yunta_core::events::StoredEvent;
 use yunta_core::{ConfigLayer, Workflow};
 
@@ -108,7 +108,7 @@ impl Bench {
 
     /// The adapter the last run used — what a test asks about the
     /// requests the engine actually made.
-    pub fn mock(&self) -> Arc<MockAdapter> {
+    pub fn mock(&self) -> Arc<MockDriver> {
         self.driven(|driven| driven.mock.clone())
     }
 

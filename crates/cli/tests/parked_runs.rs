@@ -90,7 +90,6 @@ nodes:
 /// closes, so the round with a person is reached with no agent
 /// installed.
 const ASKING_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -407,7 +406,6 @@ nodes:
 /// One script per session of [`OVER_BUDGET`], in the order the chain runs
 /// them, each of the first three spending exactly the share its session is given.
 const OVER_BUDGET_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 25, output_tokens: 0 }

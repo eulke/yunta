@@ -20,7 +20,7 @@ async fn a_red_attempt_blocks_the_task_without_opening_another_session() {
     );
     // Three scripted, so a cycle that opened more would find them.
     let adapter = scripted(
-        "dialect: claude-code\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: \"attempt 1\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n  - outcome: { type: completed, summary: \"attempt 2\" }\n  - outcome: { type: completed, summary: \"attempt 3\" }\n",
+        "sessions:\n  - turns:\n      - outcome: { type: completed, summary: \"attempt 1\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n  - outcome: { type: completed, summary: \"attempt 2\" }\n  - outcome: { type: completed, summary: \"attempt 3\" }\n",
     );
     let (cancel, setup, node) = (
         tokio_util::sync::CancellationToken::new(),
@@ -68,7 +68,6 @@ async fn a_blocked_task_says_what_its_red_criterion_printed_last() {
     );
     let adapter = scripted(
         r#"
-dialect: claude-code
 sessions:
   - turns:
       - outcome: { type: completed, summary: "attempt 1" }
@@ -107,7 +106,6 @@ async fn a_non_retryable_failure_ends_the_cycle() {
     // would find one.
     let adapter = scripted(
         r#"
-dialect: claude-code
 sessions:
   - outcome: { type: failed, message: "unrecoverable" }
   - outcome: { type: failed, message: "unrecoverable" }
@@ -160,7 +158,7 @@ async fn a_crashed_session_is_recorded_and_still_fails_post_check() {
     let memo = Memo::new(yunta_core::sha256_hex(b"config-hash"));
 
     let t = task("crash", &["output.txt"], vec![cmd("test -f output.txt")]);
-    let adapter = scripted("dialect: claude-code\noutcome: { type: crash }");
+    let adapter = scripted("outcome: { type: crash }");
 
     let report = run_task(
         &t,
@@ -202,7 +200,7 @@ async fn a_task_whose_session_died_blocks_naming_the_exit() {
     let (_dir, run, unit) = a_unit(&owner).await;
     let memo = Memo::new(yunta_core::sha256_hex(b"config-hash"));
     let t = task("crash", &["output.txt"], vec![cmd("test -f output.txt")]);
-    let adapter = scripted("dialect: claude-code\noutcome: { type: crash }");
+    let adapter = scripted("outcome: { type: crash }");
 
     let report = run_task(
         &t,
@@ -263,7 +261,6 @@ async fn a_session_whose_conversation_outgrew_the_context_hands_its_work_to_a_fr
     let (_dir, run, unit) = a_unit(&owner).await;
     let adapter = scripted(&format!(
         r#"
-dialect: claude-code
 sessions:
   - effects:
       - {{ path: a.txt, content: "a" }}
@@ -302,7 +299,6 @@ async fn a_fresh_session_that_outgrows_the_context_too_stops_the_task_on_it() {
     // would close the task.
     let adapter = scripted(&format!(
         r#"
-dialect: claude-code
 sessions:
   - outcome: {{ type: failed, message: "{THRASHING}" }}
   - outcome: {{ type: failed, message: "{THRASHING}" }}

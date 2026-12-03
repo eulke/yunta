@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use yunta_core::events::{ArtifactId, Failure};
 use yunta_core::{
-    AdapterId, AgentName, ArtifactKind, ModelName, NodeId, RunTool, RunnerCandidate, RunnerName,
+    AgentName, ArtifactKind, ModelName, NodeId, ProviderId, RunTool, RunnerCandidate, RunnerName,
     ToolNaming,
 };
 use yunta_render::page::doctor::{Finding, NamedBy, ProbeEnded, SessionOutcome};
@@ -48,7 +48,7 @@ nodes:
 /// The submit tool's name as `adapter` calls it: the name its session is
 /// given, with the prefix its CLI mounts its tools under. An adapter this
 /// binary does not build has no naming of its own, so the bare name stands in.
-fn submit_called(adapter: &AdapterId) -> String {
+fn submit_called(adapter: &ProviderId) -> String {
     let naming = crate::machine::built_adapter(adapter)
         .map_or(ToolNaming::Bare, |built| built.capabilities().tool_naming);
     RunTool::Submit(ArtifactKind::Questions).called(naming)
@@ -81,12 +81,12 @@ pub(super) struct Binding {
 pub(super) fn bindings(config: &yunta_core::ConfigLayer) -> Vec<Binding> {
     // A candidate that names no model or agent comes before one that names
     // any on the same adapter.
-    let mut found: BTreeMap<(AdapterId, Option<ModelName>, Option<AgentName>), Binding> =
+    let mut found: BTreeMap<(ProviderId, Option<ModelName>, Option<AgentName>), Binding> =
         BTreeMap::new();
     for (runner, candidates) in config.runners.iter().flatten() {
         for (position, candidate) in candidates.iter().enumerate() {
             let key = (
-                candidate.adapter.clone(),
+                candidate.provider.clone(),
                 candidate.model.clone(),
                 candidate.agent.clone(),
             );
@@ -138,7 +138,7 @@ async fn drive_probe(
 ) -> Result<SessionOutcome, Error> {
     let sandbox = Sandbox::seeded(&project.workspace.dir)?;
     let workflow = sandbox.worktree().join("doctor-session.yaml");
-    let submit = submit_called(&candidate.adapter);
+    let submit = submit_called(&candidate.provider);
     let text = probe_workflow(&format!(
         "Call {submit} with exactly {{\"document\":{{\"questions\":[]}}}}. Then finish."
     ));

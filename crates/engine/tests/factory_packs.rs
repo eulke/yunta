@@ -37,7 +37,6 @@ const WORKFLOWS: &str = concat!(
 /// worktree. `grill` asks nothing, so the case runs to its end with
 /// nobody to answer.
 const FIXTURE: &str = r##"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -101,7 +100,7 @@ fn sandbox(bench: &Bench) {
 /// among them — suite and forge.
 async fn quick_run(extra: &str) -> (Bench, MockForgeState, RunReport) {
     let config = format!(
-        "{MOCK_CONFIG}  reviewer:\n    - {{ adapter: mock, model: mock-model }}\n\
+        "{MOCK_CONFIG}  reviewer:\n    - {{ provider: mock, model: mock-model }}\n\
          project:\n  base_branch: {INITIAL_BRANCH}\nbaseline:\n  suite: \"true\"\n\
          forge:\n  github: {{ repo: acme/sandbox, token_env: SANDBOX_TOKEN }}\n{extra}"
     );

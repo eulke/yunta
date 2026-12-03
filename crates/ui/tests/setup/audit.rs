@@ -42,7 +42,7 @@ const WRITES_WITH_FRAGUA: &str = "It writes .yunta/config.yaml and installs yunt
                                   Nothing outside .yunta/ is touched but .gitignore.";
 
 /// A mock fixture with no sessions: the run a test parks opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The run of the repository being set up that comes to wait on the person while the
 /// confirmation stands.

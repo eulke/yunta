@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use yunta_core::refusal::SetupRefusal;
 use yunta_core::step::NextStep;
 use yunta_core::{
-    AdapterId, Detected, ModelName, ProbedAdapter, RunnerCandidate, RunnerName, Workflow,
+    Detected, ModelName, ProbedAdapter, ProviderId, RunnerCandidate, RunnerName, Workflow,
 };
 use yunta_engine::git::Cause;
 use yunta_engine::process::Supervision;
@@ -153,7 +153,7 @@ pub struct ProjectDraft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerAnswer {
     pub runner: RunnerName,
-    pub adapter: AdapterId,
+    pub adapter: ProviderId,
     pub model: Option<ModelName>,
 }
 
@@ -161,7 +161,7 @@ impl ProjectDraft {
     /// The adapters this machine answered for, in the order they were probed: what a
     /// runner's adapter is picked among, the first standing where none is picked. A
     /// project whose machine answers for none is set up with every runner proposed.
-    pub fn answering(&self) -> Vec<&AdapterId> {
+    pub fn answering(&self) -> Vec<&ProviderId> {
         self.probed
             .iter()
             .filter(|adapter| adapter.healthy)
@@ -235,11 +235,11 @@ fn mechanism_skill_written() -> String {
 /// they were probed, each with no model.
 fn candidates(
     answer: Option<&RunnerAnswer>,
-    first: &AdapterId,
-    answering: &[&AdapterId],
+    first: &ProviderId,
+    answering: &[&ProviderId],
 ) -> Vec<RunnerCandidate> {
-    let on = |adapter: &AdapterId, model: Option<ModelName>| RunnerCandidate {
-        adapter: adapter.clone(),
+    let on = |provider: &ProviderId, model: Option<ModelName>| RunnerCandidate {
+        provider: provider.clone(),
         model,
         agent: None,
         effort: None,
@@ -249,7 +249,7 @@ fn candidates(
         None => on(first, None),
     };
     let mut candidates: Vec<RunnerCandidate> = (answering.iter())
-        .filter(|adapter| ***adapter != first.adapter)
+        .filter(|adapter| ***adapter != first.provider)
         .map(|adapter| on(adapter, None))
         .collect();
     candidates.insert(0, first);

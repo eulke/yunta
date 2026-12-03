@@ -6,16 +6,12 @@ use crate::Redactor;
 
 impl SessionOpenRequest {
     /// Takes out of a session's words every secret the session holds: each
-    /// declared secret its environment binds, the token of its run tools, and
-    /// the token its hooks reach the engine with. The adapter puts the hooks'
-    /// token in the environment only as it launches the CLI, so it is read
-    /// here from where the request keeps it.
+    /// declared secret its environment binds and the token of its run tools.
     pub fn redactor(&self) -> Redactor {
         let tokens = self
             .run_tools_endpoint
             .iter()
-            .map(|endpoint| endpoint.token.clone())
-            .chain(self.rail.iter().map(|rail| rail.token.clone()));
+            .map(|endpoint| endpoint.token.clone());
         Redactor::of_values(self.env.secret.values().cloned().chain(tokens))
     }
 }

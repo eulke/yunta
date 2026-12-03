@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use yunta_core::port::SessionOpenRequest;
 use yunta_core::process::subprocess::Held;
-use yunta_core::{AdapterError, AdapterId, Result};
+use yunta_core::{AdapterError, ProviderId, Result};
 
 /// One skill link a launch stages: `mount` under the session's working
 /// directory, pointing at the skill's directory.
@@ -53,9 +53,9 @@ impl MountPlan {
     }
 
     /// Every link or none. A path that holds anything but a link is refused and left alone.
-    pub(crate) fn install(self, adapter: &'static AdapterId) -> Result<Mounts> {
+    pub(crate) fn install(self, adapter: &ProviderId) -> Result<Mounts> {
         let mut mounts = Mounts {
-            adapter,
+            adapter: adapter.clone(),
             made: Vec::new(),
             armed: true,
         };
@@ -98,7 +98,7 @@ impl MountPlan {
 /// What one install made: its links and the directories it created. Releasing
 /// it, or dropping it, takes them back.
 pub(crate) struct Mounts {
-    adapter: &'static AdapterId,
+    adapter: ProviderId,
     made: Vec<PathBuf>,
     armed: bool,
 }
@@ -113,7 +113,7 @@ impl Mounts {
             .collect();
         for dir in missing.into_iter().rev() {
             std::fs::create_dir(dir).map_err(|source| {
-                io_error(self.adapter, format!("create {}", dir.display()), source)
+                io_error(&self.adapter, format!("create {}", dir.display()), source)
             })?;
             self.made.push(dir.to_path_buf());
         }
@@ -130,7 +130,7 @@ impl Mounts {
             if let Err(source) = take_back(&path) {
                 if first.is_none() {
                     let action = format!("take back {}", path.display());
-                    first = Some(io_error(self.adapter, action, source));
+                    first = Some(io_error(&self.adapter, action, source));
                 }
             }
         }
@@ -172,7 +172,7 @@ fn take_back(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn io_error(adapter: &AdapterId, action: String, source: std::io::Error) -> AdapterError {
+fn io_error(adapter: &ProviderId, action: String, source: std::io::Error) -> AdapterError {
     AdapterError::AdapterIo {
         adapter: adapter.clone(),
         action,

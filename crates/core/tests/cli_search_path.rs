@@ -10,7 +10,7 @@ use yunta_core::process::mark::SessionMark;
 use yunta_core::process::stream::StreamGuard;
 use yunta_core::process::subprocess::{self, probe_version, Launch, LaunchInput, LineParser};
 use yunta_core::process::SearchPath;
-use yunta_core::{AdapterId, RunId};
+use yunta_core::{ProviderId, Redactor, RunId};
 use yunta_testkit_core::program;
 
 /// A parser no line reaches: the launches here never start.
@@ -60,17 +60,17 @@ async fn the_cli_asked_is_the_one_the_search_path_holds() {
 /// path does not hold is refused before anything starts.
 #[tokio::test]
 async fn a_launch_finds_its_cli_where_the_probe_does() {
-    static ADAPTER: AdapterId = AdapterId::from_static("probe");
     let dir = tempfile::tempdir().unwrap();
     let env = SessionEnv::default();
     let mark = SessionMark::new(&RunId::from("01HZYXW8M6D4V2T0R9Q7P5N3K6"));
     let opened = subprocess::open(Launch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("probe"),
         binary: Path::new("sh"),
         search_path: &SearchPath::default(),
         args: Vec::new(),
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &mark,
         input: LaunchInput::OneShot(""),
         parser: Box::new(ReadsNothing),
@@ -92,7 +92,6 @@ async fn a_launch_finds_its_cli_where_the_probe_does() {
 /// is the file there, wherever the process itself stands: it is found and started.
 #[tokio::test]
 async fn a_cli_named_by_a_relative_path_is_the_one_where_the_session_runs() {
-    static ADAPTER: AdapterId = AdapterId::from_static("probe");
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("bin")).unwrap();
     program::write(&dir.path().join("bin/fake"), "#!/bin/sh\ncat >/dev/null\n");
@@ -104,12 +103,13 @@ async fn a_cli_named_by_a_relative_path_is_the_one_where_the_session_runs() {
     let env = SessionEnv::default();
     let mark = SessionMark::new(&RunId::from("01HZYXW8M6D4V2T0R9Q7P5N3K7"));
     let opened = subprocess::open(Launch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("probe"),
         binary: Path::new("bin/fake"),
         search_path: &SearchPath::default(),
         args: Vec::new(),
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &mark,
         input: LaunchInput::OneShot(""),
         parser: Box::new(ReadsNothing),

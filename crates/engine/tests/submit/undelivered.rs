@@ -8,7 +8,6 @@ use super::*;
 async fn a_document_never_submitted_fails_the_node_with_no_second_session() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - outcome: { type: completed, summary: "said it was done" }
@@ -51,7 +50,6 @@ async fn a_typed_artifact_on_an_adapter_without_run_tools_fails_before_dispatch(
     // nothing.
     let bench = Bench::new().with_capabilities(Capabilities::default());
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "never reached" }
 "#;

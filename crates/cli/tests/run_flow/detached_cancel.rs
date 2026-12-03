@@ -27,7 +27,7 @@ fn a_run_cancelled_as_soon_as_it_is_detached_is_cancelled() {
     write(
         &repo.join(".yunta/config.yaml"),
         &format!(
-            "runners:\n  executor:\n    - {{ adapter: claude-code, model: m }}\nadapters:\n  claude-code:\n    binary: {}\ndefaults:\n  timeout_minutes: 1\n",
+            "runners:\n  executor:\n    - {{ provider: claude-code, model: m }}\nproviders:\n  claude-code:\n    command: {}\ndefaults:\n  timeout_minutes: 1\n",
             claude_code_stub().display()
         ),
     );

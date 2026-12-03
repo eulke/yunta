@@ -10,7 +10,7 @@ pub(crate) fn runner_resolved() -> RunnerResolvedPayload {
     RunnerResolvedPayload {
         runner: "executor".into(),
         chosen: RunnerCandidate {
-            adapter: "mock".into(),
+            provider: "mock".into(),
             model: Some("mock-model".into()),
             agent: None,
             effort: None,

@@ -10,7 +10,7 @@ use yunta_core::events::{
 };
 use yunta_core::expansion::Decision;
 use yunta_core::protected::Closing;
-use yunta_core::{AdapterId, ScopeGlob, SessionId, Task};
+use yunta_core::{ProviderId, ScopeGlob, SessionId, Task};
 
 use super::attempt::{AttemptParams, AttemptStep};
 use super::criteria::could_not_run;
@@ -192,7 +192,7 @@ async fn step_of(
 }
 
 fn unclosed_cause(
-    adapter: &AdapterId,
+    adapter: &ProviderId,
     record: &AttemptRecord,
     session_death: Option<SessionDeath>,
 ) -> Option<TaskCause> {
@@ -211,7 +211,7 @@ fn unclosed_cause(
     failure_stop(adapter, &record.dispatch)
 }
 
-fn session_death_of(dispatch: &DispatchOutcome, adapter: &AdapterId) -> Option<SessionDeath> {
+fn session_death_of(dispatch: &DispatchOutcome, adapter: &ProviderId) -> Option<SessionDeath> {
     match dispatch {
         DispatchOutcome::Crashed { exit } => Some(SessionDeath {
             adapter: adapter.clone(),
@@ -221,7 +221,7 @@ fn session_death_of(dispatch: &DispatchOutcome, adapter: &AdapterId) -> Option<S
     }
 }
 
-pub(super) fn failure_stop(adapter: &AdapterId, dispatch: &DispatchOutcome) -> Option<TaskCause> {
+pub(super) fn failure_stop(adapter: &ProviderId, dispatch: &DispatchOutcome) -> Option<TaskCause> {
     let DispatchOutcome::Failed { error, cause } = dispatch else {
         return None;
     };

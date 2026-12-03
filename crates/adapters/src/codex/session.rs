@@ -14,14 +14,15 @@ use yunta_core::events::SessionExit;
 use yunta_core::port::{AgentEvent, AgentSession, SessionOpenRequest, Turn, TurnRequest};
 use yunta_core::process::stream::StreamGuard;
 use yunta_core::process::subprocess::{self, Launch, LaunchInput, SubprocessSession};
-use yunta_core::{AdapterError, AdapterSettings, Pid, Result, SessionId};
+use yunta_core::{AdapterError, Pid, ProviderConfig, ProviderId, Result, SessionId};
 
-use super::{plan, CodexParser, ID};
+use super::{plan, CodexParser};
 use crate::mount::Mounts;
 
 pub(super) struct CodexSession {
+    id: ProviderId,
     binary: PathBuf,
-    raw: AdapterSettings,
+    raw: ProviderConfig,
     req: SessionOpenRequest,
     session_id: Arc<OnceLock<SessionId>>,
     active: Option<SubprocessSession>,
@@ -31,8 +32,9 @@ pub(super) struct CodexSession {
 
 impl CodexSession {
     pub(super) fn new(
+        id: ProviderId,
         binary: PathBuf,
-        raw: AdapterSettings,
+        raw: ProviderConfig,
         req: SessionOpenRequest,
         resume: Option<&SessionId>,
         mounts: Mounts,
@@ -42,6 +44,7 @@ impl CodexSession {
             session_id.get_or_init(|| id.clone());
         }
         Self {
+            id,
             binary,
             raw,
             req,
@@ -61,7 +64,7 @@ impl CodexSession {
             .cloned()
             .map(Some)
             .ok_or_else(|| AdapterError::Adapter {
-                adapter: ID.clone(),
+                adapter: self.id.clone(),
                 message: "cannot send follow-up turn: session never emitted an id".to_string(),
             })
     }
@@ -76,26 +79,27 @@ impl AgentSession for CodexSession {
     async fn send_turn(&mut self, turn: TurnRequest) -> Result<Box<dyn Turn>> {
         if let Some(mut prev) = self.active.take() {
             if let Err(error) = prev.kill().await {
-                tracing::debug!(adapter = %ID, %error, "previous turn subprocess cleanup failed");
+                tracing::debug!(adapter = %self.id, %error, "previous turn subprocess cleanup failed");
             }
         }
         let first_turn = self.turns_sent == 0;
         let resume_id = self.resume_id_for_turn(first_turn)?;
         let mut req = self.req.clone();
         req.budget = turn.budget;
-        let planned = plan(&self.raw, &req, resume_id.as_ref())?;
+        let planned = plan(&self.id, &self.raw, &req, resume_id.as_ref())?;
         let guard = if first_turn {
             StreamGuard::default()
         } else {
             StreamGuard::continuing()
         };
         let mut sub = subprocess::open(Launch {
-            adapter: &ID,
+            provider: self.id.clone(),
             binary: &self.binary,
             search_path: &self.req.search_path,
             args: planned.args,
             cwd: &self.req.cwd,
             env: &planned.env,
+            redactor: self.req.redactor(),
             mark: &self.req.mark,
             input: LaunchInput::OneShot(&turn.prompt),
             parser: Box::new(CodexParser::new(planned.coverage, planned.checkout)),

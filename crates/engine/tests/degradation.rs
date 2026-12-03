@@ -36,13 +36,9 @@ nodes:
     run: "true"
 "#;
     let RunReport { terminal, .. } = bench
-        .run_sabotaged(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            |run_dir| {
-                std::fs::create_dir_all(run_dir.join("scratch").join("engine.json")).unwrap();
-            },
-        )
+        .run_sabotaged(workflow, "sessions: []\n", |run_dir| {
+            std::fs::create_dir_all(run_dir.join("scratch").join("engine.json")).unwrap();
+        })
         .await;
 
     assert!(matches!(terminal, RunTerminal::Finished));
@@ -76,9 +72,7 @@ nodes:
 on_finish:
   - cleanup: worktree
 "#;
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []\n").await;
 
     assert!(matches!(terminal, RunTerminal::Finished));
     assert!(
@@ -126,9 +120,7 @@ on_finish:
   - distill:
       - { node: build, name: notes.md }
 "#;
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []\n").await;
 
     assert!(matches!(terminal, RunTerminal::Finished));
     assert!(
@@ -165,7 +157,6 @@ nodes:
     scope: ["b.txt"]
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "first" }
   - outcome: { type: completed, summary: "second" }
@@ -191,7 +182,7 @@ async fn a_read_only_node_on_an_adapter_without_a_fence_says_so_once() {
         ..Default::default()
     });
     let workflow = "name: w\nnodes:\n  - id: r\n    kind: prompt\n    runner: executor\n    permissions: read-only\n    prompt: \"Read.\"\n";
-    let fixture = "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: r }\n";
+    let fixture = "sessions:\n  - outcome: { type: completed, summary: r }\n";
     bench.run(workflow, fixture).await;
     assert_eq!(
         degradations_of(&bench, yunta_core::Capability::Fence).len(),
@@ -218,7 +209,6 @@ nodes:
 "#;
     let config = format!("{MOCK_CONFIG}\nlimits:\n  max_tokens_per_run: 100000\n");
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -282,7 +272,7 @@ nodes:
     // The session says the secret back, twice over: once as a note, and
     // once as the outcome its close records.
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - steps:\n      - {{ type: note, text: \"ran psql with {VALUE}\" }}\n    outcome: {{ type: completed, summary: \"used {VALUE}\" }}\n"
+        "sessions:\n  - steps:\n      - {{ type: note, text: \"ran psql with {VALUE}\" }}\n    outcome: {{ type: completed, summary: \"used {VALUE}\" }}\n"
     );
 
     let RunReport { .. } = bench
@@ -325,7 +315,7 @@ nodes:
     bench
         .run_with_secrets(
             workflow,
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &config,
             &[("YUNTA_TEST_TOKEN", VALUE)],
         )
@@ -356,13 +346,9 @@ on_finish:
   - cleanup: worktree
 "#;
     let RunReport { terminal, .. } = bench
-        .run_sabotaged(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            |run_dir| {
-                std::fs::create_dir_all(run_dir.join("scratch").join("engine.json")).unwrap();
-            },
-        )
+        .run_sabotaged(workflow, "sessions: []\n", |run_dir| {
+            std::fs::create_dir_all(run_dir.join("scratch").join("engine.json")).unwrap();
+        })
         .await;
 
     assert!(matches!(terminal, RunTerminal::Finished));

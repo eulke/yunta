@@ -147,15 +147,20 @@ async fn successor_manifest(
     // work left the tree, not on the original base.
     manifest.base_commit = crate::worktree::head_commit(predecessor.worktree, supervision).await?;
     // The links it protects through are those of the tree it builds on.
-    manifest.loaded_links =
-        crate::manifest::loaded_links(predecessor.worktree, &manifest.base_commit, supervision)
-            .await
-            .map_err(|error| match error {
-                crate::manifest::ManifestError::Links(git) => RunError::from(git),
-                other => RunError::Broken {
-                    diagnostic: other.to_string(),
-                },
-            })?;
+    let extra_agent_config = manifest.config.provider_protected_paths();
+    manifest.loaded_links = crate::manifest::loaded_links(
+        predecessor.worktree,
+        &manifest.base_commit,
+        &extra_agent_config,
+        supervision,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::manifest::ManifestError::Links(git) => RunError::from(git),
+        other => RunError::Broken {
+            diagnostic: other.to_string(),
+        },
+    })?;
     // Resolved ahead of the checkout's handover: a short declared secret
     // refuses the successor with nothing taken.
     let redactor = run_redactor(&manifest, secrets)?;

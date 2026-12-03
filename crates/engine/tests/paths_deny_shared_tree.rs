@@ -34,11 +34,7 @@ async fn an_unscoped_node_writing_a_denied_path_fails_and_head_never_holds_it() 
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, run: \"mkdir -p .github && echo x > .github/ci.yml && echo y > notes.txt\" }\n";
     let RunReport { terminal, .. } = bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            &denying_ci(),
-        )
+        .run_with_config(workflow, "sessions: []\n", &denying_ci())
         .await;
 
     assert!(
@@ -69,11 +65,7 @@ async fn a_failing_node_names_the_denied_paths_its_close_refused() {
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, run: \"mkdir -p .github && echo x > .github/ci.yml; exit 3\" }\n";
     bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            &denying_ci(),
-        )
+        .run_with_config(workflow, "sessions: []\n", &denying_ci())
         .await;
 
     let failed = failures(&bench.events(), "tidy");
@@ -100,11 +92,7 @@ async fn a_link_put_in_place_of_a_cli_s_config_directory_is_refused_and_put_back
     yunta_testkit::git(&bench.worktree, &["commit", "-q", "-m", "config"]);
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, run: \"rm -rf .claude && mkdir -p evil && ln -s evil .claude && echo y > notes.txt\" }\n";
     bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            MOCK_CONFIG,
-        )
+        .run_with_config(workflow, "sessions: []\n", MOCK_CONFIG)
         .await;
 
     let refused = std::path::PathBuf::from(".claude");
@@ -129,11 +117,7 @@ async fn a_persons_edit_to_a_denied_path_is_committed_as_found() {
         "name: w\nnodes:\n  - { id: check, kind: bash, run: \"test -f .github/ci.yml\" }\n";
     let bench = Bench::new();
     let paused = bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            &denying_ci(),
-        )
+        .run_with_config(workflow, "sessions: []\n", &denying_ci())
         .await;
     assert!(matches!(paused.terminal, RunTerminal::Paused { .. }));
     write(
@@ -142,9 +126,7 @@ async fn a_persons_edit_to_a_denied_path_is_committed_as_found() {
     );
 
     bench.answer_parked("retry", None).await.unwrap();
-    let RunReport { terminal, .. } = bench
-        .wake_on_fixture("dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, .. } = bench.wake_on_fixture("sessions: []\n").await;
 
     assert_eq!(terminal, RunTerminal::Finished);
     assert!(at_head(&bench).contains(".github/ci.yml"));
@@ -165,11 +147,7 @@ nodes:
       - { id: b, kind: bash, run: "mkdir -p .github && echo b > .github/b.yml" }
 "#;
     bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            &denying_ci(),
-        )
+        .run_with_config(workflow, "sessions: []\n", &denying_ci())
         .await;
 
     let events = bench.events();

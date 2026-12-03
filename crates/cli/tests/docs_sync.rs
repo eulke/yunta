@@ -92,11 +92,11 @@ fn check_project() -> Checkout {
     Checkout::new()
         .config(
             "runners:\n\
-             \x20 executor: [{ adapter: mock, model: m }]\n\
-             \x20 planner: [{ adapter: mock, model: m }]\n\
-             \x20 mechanical: [{ adapter: mock, model: m }]\n\
-             \x20 reviewer: [{ adapter: mock, model: m }]\n\
-             \x20 reviewer-alt: [{ adapter: mock, model: m }]\nbaseline: { suite: \"true\" }\n\
+             \x20 executor: [{ provider: mock, model: m }]\n\
+             \x20 planner: [{ provider: mock, model: m }]\n\
+             \x20 mechanical: [{ provider: mock, model: m }]\n\
+             \x20 reviewer: [{ provider: mock, model: m }]\n\
+             \x20 reviewer-alt: [{ provider: mock, model: m }]\nbaseline: { suite: \"true\" }\n\
              commands: { lint: \"true\", fmt: \"true\" }\ncoverage: { cmd: \"true\", threshold: 0 }\n\
              skills: { executors: [{ name: license-scan, kind: binary, path: .yunta/bin/license-scan }] }\n\
              forge: { github: { repo: acme/web, token_env: GITHUB_TOKEN } }\n",
@@ -134,7 +134,7 @@ fn case_runs(case_text: &str, origin: &str) {
         .map(str::trim)
         .unwrap_or_else(|| panic!("{origin}: a case names its fixture"));
 
-    let empty_fixture = "dialect: claude-code\nsessions: []\n";
+    let empty_fixture = "sessions: []\n";
     let project = Checkout::new()
         .file(
             &format!(".yunta/workflows/{workflow}.yaml"),

@@ -7,11 +7,10 @@ use yunta_core::port::AgentEvent;
 use yunta_core::process::stream::StreamGuard;
 use yunta_core::process::subprocess::{self, Launch, LaunchInput, LineParser};
 use yunta_core::process::SearchPath;
-use yunta_core::AdapterId;
+use yunta_core::{ProviderId, Redactor};
 
 #[tokio::test]
 async fn a_launch_value_that_is_not_declared_stays_out_of_the_stderr_tail() {
-    static ADAPTER: AdapterId = AdapterId::from_static("probe");
     struct Quiet;
     impl LineParser for Quiet {
         fn parse(&mut self, _line: &str) -> Vec<AgentEvent> {
@@ -25,12 +24,13 @@ async fn a_launch_value_that_is_not_declared_stays_out_of_the_stderr_tail() {
         secret: BTreeMap::new(),
     };
     let mut session = subprocess::open(Launch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("probe"),
         binary: Path::new("/bin/sh"),
         search_path: &SearchPath::default(),
         args: vec!["-c".into(), "echo 'retry in 10 seconds' >&2".into()],
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &yunta_core::process::mark::SessionMark::new(&yunta_core::RunId::from(
             "01HZYXW8M6D4V2T0R9Q7P5N3K4",
         )),

@@ -106,7 +106,6 @@ const ANSWERED: (&str, &str) = ("retry", "lead");
 /// A node that asks one question picked from a list, the round of choices: its session
 /// hands the question over and ends.
 const HANDS_A_CHOICE_OVER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -130,8 +129,8 @@ const PARKS: &str = "name: gated\nnodes:\n  - { id: approve, kind: gate, assigne
 /// a setup writes them, one with a candidate on each adapter this binary builds, so a run there
 /// can be pinned to either.
 const SET_UP: &str = "defaults:\n  isolation: none\nrunners:\n  executor:\n    \
-                      - { adapter: claude-code, model: any }\n    \
-                      - { adapter: codex, model: any }\n";
+                      - { provider: claude-code, model: any }\n    \
+                      - { provider: codex, model: any }\n";
 
 /// What a repository set up a target reads the machine in keeps of the disk for its checkouts:
 /// the budget the design's machine gave their builds, a fifth of its disk, and a floor kept
@@ -146,7 +145,7 @@ const FINISHED: &str = "01M7WALKFN1SHED00000000000";
 const PARKED: &str = "01M7WALKPARKED000000000000";
 
 /// A mock fixture with no sessions: neither workflow opens one.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// A case of the greeting workflow, which finishes.
 const GREETS_CASE: &str = "workflow: greet\ninputs: { ask: hello }\nfixture: fixtures/none.yaml\n\

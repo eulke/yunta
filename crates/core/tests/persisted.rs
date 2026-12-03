@@ -218,7 +218,7 @@ fn a_schema_four_manifest_reads_its_named_adapter_as_named() {
     let read: PersistedDoc<yunta_core::Manifest> =
         PersistedDoc::read(text.as_bytes()).expect("a schema 4 manifest reads");
     assert_eq!(read.schema_version, 4);
-    let codex = yunta_core::AdapterId::from("codex");
+    let codex = yunta_core::ProviderId::from("codex");
     assert_eq!(read.doc.adapter, Some(yunta_core::RunAdapter::Named(codex)));
 }
 
@@ -240,7 +240,7 @@ fn a_manifest_holding_a_retired_key_reads_with_no_unread_key() {
 /// read as a manifest. A manifest's hash is its identity: a change that moved
 /// it would move the hash of every run already written.
 const GOLDEN_MANIFEST_HASH: &str =
-    "facebd6cf38c6d7d586d8dc415b59901829d43b4dc1bcc855da0060fe4280aff";
+    "a35ecfc1d4ba1a152b8a9b8200645b4a168a2070e04acb8a296849db8abe26a4";
 
 #[test]
 fn a_non_mock_manifest_keeps_its_hash() {

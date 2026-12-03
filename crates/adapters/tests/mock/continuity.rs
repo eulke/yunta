@@ -11,7 +11,6 @@ use yunta_core::AdapterError;
 
 /// Two scripts, each completing with its own summary.
 const TWO_SCRIPTS: &str = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: first }
   - outcome: { type: completed, summary: second }
@@ -19,7 +18,6 @@ sessions:
 
 /// One script, which does not hold the two a ledger of `TWO_SCRIPTS` claims.
 const ONE_SCRIPT: &str = r#"
-dialect: claude-code
 outcome: { type: completed, summary: only }
 "#;
 
@@ -28,9 +26,8 @@ outcome: { type: completed, summary: only }
 #[tokio::test]
 async fn a_refused_kill_answers_ok_once_an_interrupt_ended_the_script() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
+    let mock = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - kill: refuse
     outcome: { type: hang, on_interrupt: end }
@@ -38,7 +35,7 @@ sessions:
     )
     .unwrap();
     let mut session = mock
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let mut turn = session
@@ -65,9 +62,8 @@ sessions:
 #[tokio::test]
 async fn a_kill_that_leaves_a_command_behind_names_its_running_group() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
+    let mock = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - kill: leave_behind
     outcome: { type: completed, summary: done }
@@ -75,7 +71,7 @@ sessions:
     )
     .unwrap();
     let mut session = mock
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let turn = session
@@ -104,9 +100,8 @@ sessions:
 #[tokio::test]
 async fn a_refused_kill_leaves_a_session_that_ignores_interrupt_running() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
+    let mock = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - kill: refuse
     outcome: { type: hang, on_interrupt: ignore }
@@ -114,7 +109,7 @@ sessions:
     )
     .unwrap();
     let mut session = mock
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let mut turn = session
@@ -138,8 +133,11 @@ sessions:
 }
 
 /// One session of `mock`, opened in `dir` and drained to its end.
-async fn play_once(mock: &MockAdapter, dir: &Path) -> Vec<AgentEvent> {
-    let session = mock.open_session(request(dir.to_path_buf())).await.unwrap();
+async fn play_once(mock: &MockDriver, dir: &Path) -> Vec<AgentEvent> {
+    let session = mock
+        .open_session(request(dir.to_path_buf()), allow_all_broker())
+        .await
+        .unwrap();
     drain(session).await
 }
 
@@ -157,13 +155,13 @@ fn opened_as(events: &[AgentEvent]) -> SessionId {
 async fn a_mock_kept_at_a_ledger_serves_the_script_the_first_left_unclaimed() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = dir.path().join(MOCK_CLAIMS_FILE);
-    let first = MockAdapter::from_yaml(TWO_SCRIPTS)
+    let first = MockDriver::from_yaml(TWO_SCRIPTS)
         .unwrap()
         .keeping_claims(ledger.clone())
         .unwrap();
     let first_events = play_once(&first, dir.path()).await;
 
-    let second = MockAdapter::from_yaml(TWO_SCRIPTS)
+    let second = MockDriver::from_yaml(TWO_SCRIPTS)
         .unwrap()
         .keeping_claims(ledger)
         .unwrap();
@@ -185,7 +183,7 @@ async fn a_mock_kept_at_a_ledger_serves_the_script_the_first_left_unclaimed() {
 async fn a_ledger_naming_a_script_the_fixture_does_not_hold_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = dir.path().join(MOCK_CLAIMS_FILE);
-    let two = MockAdapter::from_yaml(TWO_SCRIPTS)
+    let two = MockDriver::from_yaml(TWO_SCRIPTS)
         .unwrap()
         .keeping_claims(ledger.clone())
         .unwrap();
@@ -193,7 +191,7 @@ async fn a_ledger_naming_a_script_the_fixture_does_not_hold_is_refused() {
         play_once(&two, dir.path()).await;
     }
 
-    let refused = MockAdapter::from_yaml(ONE_SCRIPT)
+    let refused = MockDriver::from_yaml(ONE_SCRIPT)
         .unwrap()
         .keeping_claims(ledger)
         .err();
@@ -213,7 +211,7 @@ fn a_file_that_is_not_a_ledger_is_refused() {
     let ledger = dir.path().join(MOCK_CLAIMS_FILE);
     std::fs::write(&ledger, "{ not a ledger").unwrap();
 
-    let refused = MockAdapter::from_yaml(TWO_SCRIPTS)
+    let refused = MockDriver::from_yaml(TWO_SCRIPTS)
         .unwrap()
         .keeping_claims(ledger)
         .err();
@@ -232,13 +230,13 @@ fn a_file_that_is_not_a_ledger_is_refused() {
 async fn a_claim_whose_ledger_cannot_be_written_fails_the_spawn() {
     let dir = tempfile::tempdir().unwrap();
     let ledger = dir.path().join("no-such-directory").join(MOCK_CLAIMS_FILE);
-    let mock = MockAdapter::from_yaml(TWO_SCRIPTS)
+    let mock = MockDriver::from_yaml(TWO_SCRIPTS)
         .unwrap()
         .keeping_claims(ledger)
         .unwrap();
 
     let mut session = mock
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let refused = session.send_turn(turn_request("do the thing")).await.err();

@@ -136,7 +136,6 @@ nodes:
 "#;
 
 const BUILDS_THEN_WRITES: &str = "\
-dialect: claude-code
 sessions:
   - effects:
       - { path: target/marker, content: built }
@@ -371,9 +370,7 @@ async fn a_landed_nodes_unit_leaves_no_ref() {
     let workflow = "name: writes\nnodes:\n  - { id: write, kind: bash, scope: [x.txt], run: \"echo x > x.txt\" }\n";
     write(&bench.worktree.join("leftover.txt"), "found in the tree");
 
-    let report = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let report = bench.run(workflow, "sessions: []\n").await;
 
     assert_eq!(report.terminal, yunta_engine::RunTerminal::Finished);
     let kept = git_output(

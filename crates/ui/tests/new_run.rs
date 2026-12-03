@@ -17,7 +17,7 @@ use std::sync::Arc;
 use surco::surface::Markdown;
 use yunta_api::RunRequest;
 use yunta_core::events::Channel;
-use yunta_core::{AdapterId, InputName, ModeName, RunAdapter, RunId};
+use yunta_core::{InputName, ModeName, ProviderId, RunAdapter, RunId};
 use yunta_testkit::workflows::FINISHES;
 use yunta_testkit::Bench;
 use yunta_testkit_ui::driving::{drive, driven};
@@ -35,7 +35,7 @@ const GREETS: &str = "name: greet\ninputs:\n  ask: { type: string, request: true
                       options: [go], depends_on: [say] }\n";
 
 /// A mock fixture with no sessions: the run beside the new run opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The run the field holds, so the application stands on the field.
 const HELD: RunId = RunId::from_static("01M7NEWRVN000000000000KEPT");
@@ -45,10 +45,10 @@ const IN_PLACE: &str = "defaults:\n  isolation: none\n";
 
 /// The config of a repository whose sessions work in place, its one runner with a candidate
 /// on each of `adapters`.
-fn running_on(adapters: &[&AdapterId]) -> String {
+fn running_on(adapters: &[&ProviderId]) -> String {
     let candidates: String = adapters
         .iter()
-        .map(|adapter| format!("    - {{ adapter: {adapter}, model: any }}\n"))
+        .map(|adapter| format!("    - {{ provider: {adapter}, model: any }}\n"))
         .collect();
     format!("{IN_PLACE}runners:\n  executor:\n{candidates}")
 }

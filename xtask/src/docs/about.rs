@@ -3,7 +3,7 @@
 //! whose paths select it. What an agent CLI loads as its configuration, a
 //! skill a run mounts among it, is no doc's subject, so it is left out.
 
-use yunta_core::protected::AGENT_CONFIG;
+use yunta_core::protected::DEFAULT_AGENT_CONFIG;
 use yunta_core::ScopeGlob;
 
 use super::agents::{self, Docs, Entry, Rule, RULE_SETS};
@@ -21,7 +21,7 @@ pub(super) fn digest(repo: &Repo, docs: &Docs, paths: &[String]) -> Result<Strin
 /// The paths of `paths` a digest speaks of: all but what an agent CLI loads
 /// as its configuration.
 fn shown(paths: &[String]) -> impl Iterator<Item = &str> {
-    let config: Vec<_> = AGENT_CONFIG
+    let config: Vec<_> = DEFAULT_AGENT_CONFIG
         .iter()
         .filter_map(|glob| glob.parse::<ScopeGlob>().ok())
         .map(|glob| glob.compiled().compile_matcher())

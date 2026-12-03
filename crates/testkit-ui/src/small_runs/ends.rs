@@ -40,7 +40,6 @@ nodes:
 
 /// The reviewer's session: it reads, then posts a finding that blocks.
 const FINDS_A_BUG: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: awaits_word, word: "@words@/review" }
@@ -80,7 +79,8 @@ const FAILS_SAYING_WHY: &str = "name: aborts\nnodes:\n  - id: build\n    kind: b
 
 /// The executor on the mock, and a failure that ends the run rather than
 /// parking it.
-const ENDS_ON_FAILURE: &str = "runners:\n  executor:\n    - { adapter: mock, model: mock-model }\n\
+const ENDS_ON_FAILURE: &str =
+    "runners:\n  executor:\n    - { provider: mock, model: mock-model }\n\
                                defaults:\n  on_failure: abort\n";
 
 /// A run whose command fails where its repository ends a run on a failure: it

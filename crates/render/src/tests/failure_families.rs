@@ -12,8 +12,8 @@ use yunta_core::inputs::InputsProblem;
 use yunta_core::shown::Flaw;
 use yunta_core::template::TemplateError;
 use yunta_core::{
-    AdapterId, AgentName, ArtifactKind, ArtifactRefId, Capability, CommitSha, ContentHash,
-    DocumentRef, ExecutorName, FindingId, InputName, JoinPolicy, NodeId, OptionId, Report,
+    AgentName, ArtifactKind, ArtifactRefId, Capability, CommitSha, ContentHash, DocumentRef,
+    ExecutorName, FindingId, InputName, JoinPolicy, NodeId, OptionId, ProviderId, Report,
     Responder, RunnerName, SkillName, TaskId,
 };
 
@@ -237,8 +237,8 @@ fn a_runner_that_does_not_resolve_says_why_it_did_not() {
         runner: RunnerName::from("fast"),
         runner_refusal: RunnerRefusal::NoCandidate {
             tried: vec![
-                AdapterId::from_static("mock"),
-                AdapterId::from_static("claude"),
+                ProviderId::from_static("mock"),
+                ProviderId::from_static("claude"),
             ],
         },
     };
@@ -254,7 +254,7 @@ fn a_missing_capability_says_what_the_node_needs_it_for() {
         sentence(&Failure::CapabilityMissing {
             node: yunta_core::NodeId::from("implement"),
             capability: Capability::RunTools,
-            adapter: AdapterId::from_static("mock"),
+            adapter: ProviderId::from_static("mock"),
             used_for,
             agent,
         })

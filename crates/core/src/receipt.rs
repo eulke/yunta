@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::diagnostic::{DiagnosticCode, DocumentKind};
 use crate::events::{BaselineOrigin, Failure, TerminalState, TokenUsage, UnknownKindCount};
 use crate::{
-    AdapterId, ContentHash, ModeName, ModelName, NodeId, RunId, RunnerName, Seq, WorkflowName,
+    ContentHash, ModeName, ModelName, NodeId, ProviderId, RunId, RunnerName, Seq, WorkflowName,
 };
 
 /// One criterion's final (post-check) verdict — the unit "23/23 criteria
@@ -91,7 +91,7 @@ pub struct OpenedPullRequest {
 pub struct RunnerUsage {
     pub node_id: NodeId,
     pub runner: RunnerName,
-    pub adapter: AdapterId,
+    pub adapter: ProviderId,
     /// The model the node ran on: the one its runner named, else the first
     /// its sessions reported; absent while neither is known.
     #[serde(skip_serializing_if = "Option::is_none")]

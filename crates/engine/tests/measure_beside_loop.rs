@@ -29,7 +29,6 @@ nodes:
 "#;
 
 const WRITES: &str = "\
-dialect: claude-code
 sessions:
   - effects:
       - { path: a.txt, content: a }

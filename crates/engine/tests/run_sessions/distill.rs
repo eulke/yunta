@@ -11,7 +11,6 @@ async fn a_distill_path_never_produced_becomes_a_finding_and_the_rest_lands() {
     let workflow = distiller_without_notes();
     let fixture = format!(
         r#"
-dialect: claude-code
 sessions:
   - effects:
       - {{ path: "{artifacts}/plan.md", content: "plan\n" }}

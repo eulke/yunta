@@ -80,7 +80,7 @@ async fn parked_on_the_reset(bench: &Bench, state: &MockForgeState) -> (String, 
     let RunReport { terminal, .. } = bench
         .run_with_config(
             WRITES_THEN_OPENS,
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &format!("{MOCK_CONFIG}{FORGE}"),
         )
         .await;

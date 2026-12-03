@@ -12,7 +12,7 @@ use yunta_core::process::SearchPath;
 use yunta_core::refusal::Unservable;
 use yunta_core::step::Arg;
 use yunta_core::{
-    AdapterId, ConfigLayer, Manifest, ModeName, MountSpec, Node, NodeKind, RunAdapter, Workflow,
+    ConfigLayer, Manifest, ModeName, MountSpec, Node, NodeKind, ProviderId, RunAdapter, Workflow,
 };
 use yunta_render::refusal::Refused;
 
@@ -37,7 +37,7 @@ pub async fn servable(
     }
     let adapters = super::real_adapters(&manifest.config);
     if let Some(pin) = pin.filter(|pin| !adapters.contains_key(*pin)) {
-        let mut runnable: Vec<AdapterId> = adapters.keys().cloned().collect();
+        let mut runnable: Vec<ProviderId> = adapters.keys().cloned().collect();
         runnable.sort();
         return Err(refused(Unservable::UnbuiltPin {
             pin: pin.clone(),
@@ -60,7 +60,7 @@ fn refused(unservable: Unservable) -> Error {
 fn refuse_unlisted_pins(
     manifest: &Manifest,
     nodes: &[&Node],
-    pin: Option<&AdapterId>,
+    pin: Option<&ProviderId>,
 ) -> Result<(), Error> {
     let Some(pin) = pin else {
         return Ok(());
@@ -79,7 +79,7 @@ fn refuse_unlisted_pins(
             .runners
             .as_ref()
             .and_then(|runners| runners.get(role));
-        if !candidates.into_iter().flatten().any(|c| c.adapter == *pin) {
+        if !candidates.into_iter().flatten().any(|c| c.provider == *pin) {
             return Err(refused(Unservable::NoCandidateOnPin {
                 node: node.id.clone(),
                 runner: role.clone(),
@@ -87,7 +87,7 @@ fn refuse_unlisted_pins(
                 candidates: candidates
                     .into_iter()
                     .flatten()
-                    .map(|candidate| candidate.adapter.clone())
+                    .map(|candidate| candidate.provider.clone())
                     .collect(),
             }));
         }
@@ -200,16 +200,16 @@ fn uses(nodes: &[&Node], name: &str) -> bool {
 fn reached_adapters(
     manifest: &Manifest,
     nodes: &[&Node],
-    pin: Option<&AdapterId>,
+    pin: Option<&ProviderId>,
     mut adapters: Adapters,
 ) -> Adapters {
-    let built = |adapter: &AdapterId| adapters.contains_key(adapter);
-    let reached: HashSet<AdapterId> = nodes
+    let built = |adapter: &ProviderId| adapters.contains_key(adapter);
+    let reached: HashSet<ProviderId> = nodes
         .iter()
         .filter(|node| node.opens_session())
         .filter_map(|node| manifest.config.runner_role(node))
         .filter_map(|role| yunta_engine::resolve_runner(role, &manifest.config, &built, pin).ok())
-        .map(|resolved| resolved.chosen.adapter)
+        .map(|resolved| resolved.chosen.provider)
         .collect();
     adapters.retain(|id, _| reached.contains(id));
     adapters
@@ -258,7 +258,7 @@ fn mounts_into(name: &str, nodes: &[&Node]) -> Vec<MountSpec> {
 
 #[cfg(test)]
 mod tests {
-    use yunta_core::{describe, AdapterSettings};
+    use yunta_core::{describe, ProviderConfig};
 
     use super::*;
 
@@ -267,7 +267,7 @@ mod tests {
     /// refusal, the probe listing and the `init` template naming it alike.
     #[test]
     fn what_a_refusal_names_is_what_this_binary_builds() {
-        let built = super::super::built_adapters(|_| AdapterSettings::default());
+        let built = super::super::built_adapters(|_| ProviderConfig::default());
         assert!(
             !built.is_empty(),
             "a binary with no adapter can run no session"
@@ -293,14 +293,14 @@ mod tests {
     /// builds, and says so in words of its own when there are none.
     #[test]
     fn an_unbuilt_pin_names_what_this_binary_can_run() {
-        let said = |runnable: Vec<AdapterId>| {
+        let said = |runnable: Vec<ProviderId>| {
             describe(&refused(Unservable::UnbuiltPin {
-                pin: AdapterId::from("codex"),
+                pin: ProviderId::from("codex"),
                 runnable,
             }))
         };
         assert_eq!(
-            said(vec![AdapterId::from("claude-code")]),
+            said(vec![ProviderId::from("claude-code")]),
             "unknown adapter `codex`; this binary can run: claude-code"
         );
         assert_eq!(

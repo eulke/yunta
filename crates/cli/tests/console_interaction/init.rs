@@ -59,7 +59,7 @@ fn init_declares_a_runner_on_the_adapter_picked_with_the_model_typed() {
     let config = std::fs::read_to_string(repo.join(".yunta/config.yaml")).unwrap();
     assert!(
         config
-            .contains("runners:\n  implementer:\n    - adapter: claude-code\n      model: opus\n"),
+            .contains("runners:\n  implementer:\n    - provider: claude-code\n      model: opus\n"),
         "{config}"
     );
     assert!(
@@ -84,7 +84,7 @@ fn an_empty_model_declares_the_runner_on_its_adapter_alone() {
     assert!(terminal.ran_to_the_end(), "{drawn}");
     let config = std::fs::read_to_string(repo.join(".yunta/config.yaml")).unwrap();
     assert!(
-        config.contains("runners:\n  implementer:\n    - adapter: claude-code\n"),
+        config.contains("runners:\n  implementer:\n    - provider: claude-code\n"),
         "{config}"
     );
     let runners = yunta_core::ConfigLayer::read(&config)
@@ -93,7 +93,7 @@ fn an_empty_model_declares_the_runner_on_its_adapter_alone() {
         .expect("the runner is declared");
     let implementer = &runners[&yunta_core::RunnerName::PROPOSED];
     assert_eq!(implementer.len(), 1, "{config}");
-    assert_eq!(implementer[0].adapter.as_str(), "claude-code", "{config}");
+    assert_eq!(implementer[0].provider.as_str(), "claude-code", "{config}");
     assert_eq!(implementer[0].model, None, "{config}");
     assert!(
         drawn.contains("implementer (the default) on claude-code"),
@@ -293,7 +293,7 @@ fn drafted(root: &Path, clis: &[Cli], picked: usize, model: &str) -> String {
             .expect("what setting it up finds");
         let answer = yunta_api::RunnerAnswer {
             runner: yunta_core::RunnerName::PROPOSED,
-            adapter: yunta_core::AdapterId::from_static(clis[picked].1),
+            adapter: yunta_core::ProviderId::from_static(clis[picked].1),
             model: Some(model.parse().expect("a model name")),
         };
         let setup = detected.draft.answered("", "", vec![answer]);
@@ -314,7 +314,7 @@ fn init_i_writes_what_the_draft_writes_from_the_same_answers_on_one_adapter_and_
     assert_eq!(written, drafted(drafted_here.path(), &one, 0, "opus"));
     assert!(
         written.ends_with(
-            "runners:\n  implementer:\n    - adapter: claude-code\n      model: opus\n\
+            "runners:\n  implementer:\n    - provider: claude-code\n      model: opus\n\
              defaults:\n  runner: implementer\n"
         ),
         "{written}"
@@ -326,8 +326,8 @@ fn init_i_writes_what_the_draft_writes_from_the_same_answers_on_one_adapter_and_
     assert_eq!(written, drafted(drafted_here.path(), &two, 1, "gpt-5"));
     assert!(
         written.ends_with(
-            "runners:\n  implementer:\n    - adapter: codex\n      model: gpt-5\n    \
-             - adapter: claude-code\ndefaults:\n  runner: implementer\n"
+            "runners:\n  implementer:\n    - provider: codex\n      model: gpt-5\n    \
+             - provider: claude-code\ndefaults:\n  runner: implementer\n"
         ),
         "{written}"
     );

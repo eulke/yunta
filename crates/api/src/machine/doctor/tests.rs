@@ -1,6 +1,6 @@
 use yunta_render::page::doctor::CheckoutsKeep;
 
-use yunta_core::{AdapterId, ConfigLayer, Workflow};
+use yunta_core::{ConfigLayer, ProviderId, Workflow};
 
 use super::{keep_of, served};
 
@@ -59,15 +59,15 @@ fn on_runner(name: &str, runner: &str) -> (String, Workflow) {
 #[test]
 fn an_adapter_serves_the_workflows_whose_runners_name_it() {
     let config = ConfigLayer::read(
-        "runners:\n  planner:\n    - adapter: claude-code\n  reviewer:\n    - adapter: claude-code\n    - adapter: codex\n",
+        "runners:\n  planner:\n    - provider: claude-code\n  reviewer:\n    - provider: claude-code\n    - provider: codex\n",
     )
     .expect("a config");
     let catalog = [
         on_runner("plan", "planner"),
         on_runner("review", "reviewer"),
     ];
-    let codex = AdapterId::from_static("codex");
+    let codex = ProviderId::from_static("codex");
     assert_eq!(served(&codex, &config, &catalog), ["review"]);
-    let claude = AdapterId::from_static("claude-code");
+    let claude = ProviderId::from_static("claude-code");
     assert_eq!(served(&claude, &config, &catalog), ["plan", "review"]);
 }

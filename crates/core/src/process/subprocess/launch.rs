@@ -23,15 +23,16 @@ use crate::process::lines::LineReader;
 use crate::process::mark::SessionMark;
 use crate::process::stream::{StreamDecision, StreamGuard};
 use crate::process::SearchPath;
-use crate::{AdapterError, AdapterId, Pid, Redactor, Result, SessionId};
+use crate::{AdapterError, Pid, ProviderId, Redactor, Result, SessionId};
 
 struct SpawnSpec<'a> {
-    adapter: &'static AdapterId,
+    provider: &'a ProviderId,
     binary: &'a Path,
     search_path: &'a SearchPath,
     args: &'a [String],
     cwd: &'a Path,
     env: &'a SessionEnv,
+    redactor: Redactor,
     mark: &'a SessionMark,
     held: Option<Box<dyn Held>>,
 }
@@ -46,9 +47,9 @@ struct SpawnedProcess {
 
 fn build_handle(spec: SpawnSpec<'_>) -> Result<SpawnedProcess> {
     let started = std::time::SystemTime::now();
-    let program = program(spec.adapter, spec.binary, spec.cwd, spec.search_path)?;
+    let program = program(spec.provider, spec.binary, spec.cwd, spec.search_path)?;
     let mut child = spawn_child(
-        spec.adapter,
+        spec.provider,
         &program,
         spec.binary,
         spec.args,
@@ -56,14 +57,19 @@ fn build_handle(spec: SpawnSpec<'_>) -> Result<SpawnedProcess> {
         spec.env,
         spec.mark,
     )?;
-    let pgid = child_pgid(&child, spec.adapter, spec.binary)?;
-    let (stdin, stdout, stderr) = take_pipes(&mut child, spec.adapter, spec.binary)?;
+    let pgid = child_pgid(&child, spec.provider, spec.binary)?;
+    let (stdin, stdout, stderr) = take_pipes(&mut child, spec.provider, spec.binary)?;
     let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(TAIL_LINES)));
-    let redactor = Redactor::of_values(spec.env.secret.values().cloned());
-    let stderr_drain = drain_stderr(stderr, redactor, spec.adapter, Arc::clone(&stderr_tail));
+    let redactor = spec.redactor.extended(spec.env.secret.values().cloned());
+    let stderr_drain = drain_stderr(
+        stderr,
+        redactor,
+        spec.provider.clone(),
+        Arc::clone(&stderr_tail),
+    );
     let reaped = Arc::new(AtomicBool::new(false));
     let handle = SubprocessHandle {
-        adapter: spec.adapter,
+        adapter: spec.provider.clone(),
         child,
         pgid,
         reaped: Arc::clone(&reaped),
@@ -89,15 +95,16 @@ fn build_handle(spec: SpawnSpec<'_>) -> Result<SpawnedProcess> {
 /// session that owns it. The readers run before the prompt is written, so a
 /// CLI that talks before it listens cannot deadlock the exchange.
 pub async fn open(launch: Launch<'_>) -> Result<SubprocessSession> {
-    let adapter = launch.adapter;
+    let provider = launch.provider;
     let persistent = matches!(launch.input, LaunchInput::Persistent);
     let mut spawned = build_handle(SpawnSpec {
-        adapter,
+        provider: &provider,
         binary: launch.binary,
         search_path: launch.search_path,
         args: &launch.args,
         cwd: launch.cwd,
         env: launch.env,
+        redactor: launch.redactor,
         mark: launch.mark,
         held: launch.held,
     })?;
@@ -108,7 +115,7 @@ pub async fn open(launch: Launch<'_>) -> Result<SubprocessSession> {
         launch.parser,
         launch.guard,
         persistent,
-        adapter,
+        provider.clone(),
         tx,
         Arc::clone(&session_id),
     ));
@@ -116,7 +123,7 @@ pub async fn open(launch: Launch<'_>) -> Result<SubprocessSession> {
         LaunchInput::OneShot(prompt) => {
             // Owned by `handle` before the prompt goes out: a failed write
             // drops the handle, and the drop takes the tree with it.
-            if let Err(err) = write_prompt(spawned.stdin, prompt, adapter).await {
+            if let Err(err) = write_prompt(spawned.stdin, prompt, &provider).await {
                 drop(spawned.handle);
                 return Err(err);
             }
@@ -125,7 +132,7 @@ pub async fn open(launch: Launch<'_>) -> Result<SubprocessSession> {
         LaunchInput::Persistent => Some(spawned.stdin),
     };
     Ok(SubprocessSession {
-        adapter,
+        adapter: provider,
         pgid: spawned.pgid,
         reaped: spawned.reaped,
         handle: Arc::new(tokio::sync::Mutex::new(spawned.handle)),
@@ -147,12 +154,13 @@ pub async fn spawn_stdio(
     mpsc::UnboundedReceiver<String>,
 )> {
     let mut spawned = build_handle(SpawnSpec {
-        adapter: launch.adapter,
+        provider: &launch.provider,
         binary: launch.binary,
         search_path: launch.search_path,
         args: &launch.args,
         cwd: launch.cwd,
         env: launch.env,
+        redactor: launch.redactor,
         mark: launch.mark,
         held: launch.held,
     })?;
@@ -161,7 +169,7 @@ pub async fn spawn_stdio(
     Ok((spawned.handle, spawned.stdin, rx))
 }
 
-fn child_pgid(child: &Child, adapter: &'static AdapterId, binary: &Path) -> Result<Pid> {
+fn child_pgid(child: &Child, adapter: &ProviderId, binary: &Path) -> Result<Pid> {
     child
         .id()
         .and_then(|id| Pid::try_from(id).ok())
@@ -176,7 +184,7 @@ fn child_pgid(child: &Child, adapter: &'static AdapterId, binary: &Path) -> Resu
 /// path so the process it starts reads it as it was found; refused where it is not
 /// there.
 fn program(
-    adapter: &'static AdapterId,
+    adapter: &ProviderId,
     binary: &Path,
     cwd: &Path,
     search_path: &SearchPath,
@@ -197,7 +205,7 @@ fn program(
 /// three pipes open, in a process group of its own. Killed with the handle
 /// that holds it.
 fn spawn_child(
-    adapter: &'static AdapterId,
+    adapter: &ProviderId,
     program: &Path,
     binary: &Path,
     args: &[String],
@@ -243,7 +251,7 @@ fn spawn_child(
 /// is an adapter error that names it.
 fn take_pipes(
     child: &mut Child,
-    adapter: &'static AdapterId,
+    adapter: &ProviderId,
     binary: &Path,
 ) -> Result<(ChildStdin, ChildStdout, ChildStderr)> {
     let missing_pipe = |name: &str| AdapterError::Adapter {
@@ -276,7 +284,7 @@ fn spawn_reader(
     mut parser: Box<dyn LineParser>,
     mut guard: StreamGuard,
     persistent: bool,
-    adapter: &'static AdapterId,
+    adapter: ProviderId,
     tx: mpsc::UnboundedSender<AgentEvent>,
     session_id_slot: Arc<OnceLock<SessionId>>,
 ) -> JoinHandle<()> {
@@ -318,7 +326,7 @@ fn spawn_reader(
 fn drain_stderr(
     stderr: ChildStderr,
     redactor: Redactor,
-    adapter: &'static AdapterId,
+    adapter: ProviderId,
     tail: Arc<Mutex<VecDeque<String>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {

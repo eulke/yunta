@@ -9,7 +9,7 @@ use super::dispatch::{DispatchError, Dispatched};
 use super::judge::scope_in_force;
 use super::TaskCycleError;
 use crate::run::session_plan::OpenedSession;
-use crate::run_tools::{unrecorded_storage_cause, RunToolsSession, TaskAccess};
+use crate::run_tools::{unrecorded_storage_cause, EnginePolicyBroker, RunToolsSession, TaskAccess};
 
 /// Everything prepared for an attempt before opening `LiveSession`.
 pub(super) struct PreparedAttempt {
@@ -47,14 +47,15 @@ pub(super) async fn prepare_attempt(
     })
 }
 
-/// Verifies no rail refusal failed to append and records unlisted tools if any
-/// session opened without listing its MCP tools.
+/// Verifies no policy/tool refusal failed to append and records unlisted tools
+/// if any session opened without listing its MCP tools.
 pub(super) async fn check_run_tools(
     params: &AttemptParams<'_>,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     dispatched: &Dispatched,
 ) -> Result<(), TaskCycleError> {
-    check_unrecorded_rail(params, run_tools)?;
+    check_unrecorded_policy(params, policy, run_tools)?;
     super::record_unlisted_tools(params.audit, params.adapter.id(), run_tools, dispatched)
         .await
         .map_err(|source| TaskCycleError::Audit {
@@ -63,12 +64,13 @@ pub(super) async fn check_run_tools(
         })
 }
 
-/// Verifies no rail refusal failed to append to the run's log.
-pub(super) fn check_unrecorded_rail(
+/// Verifies no policy/tool refusal failed to append to the run's log.
+pub(super) fn check_unrecorded_policy(
     params: &AttemptParams<'_>,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
 ) -> Result<(), TaskCycleError> {
-    let unrecorded = run_tools.and_then(|session| unrecorded_storage_cause(session.rails()));
+    let unrecorded = unrecorded_storage_cause(Some(policy), run_tools);
     if let Some(source) = unrecorded {
         return Err(TaskCycleError::Audit {
             task: params.task.id.clone(),

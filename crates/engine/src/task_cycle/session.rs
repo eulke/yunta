@@ -2,19 +2,24 @@
 //! events into the log as turns run, and closing it when the attempt ends
 //! or is interrupted.
 
+mod capabilities;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{EventPayload, SessionEvent};
-use yunta_core::port::{AgentSession, ProviderRuntime, SessionOpenRequest};
+use yunta_core::port::{
+    AgentSession, AllowAllPolicyBroker, PolicyBroker, ProviderRuntime, SessionOpenRequest,
+};
 use yunta_core::protected::Protected;
+use yunta_core::Capability;
 use yunta_storage::StorageError;
 
 use super::dispatch::{Away, DispatchError, Opening, Resume};
 use super::live::LiveSession;
-use super::stream::{counts_tokens_mid_session, emit_audit, Terms, Totals};
+use super::stream::{emit_audit, Terms, Totals};
 use super::RunToolsNeed;
 
 /// Everything about *how* one node's sessions open, resolved
@@ -53,7 +58,12 @@ pub struct SessionSetup {
     pub mcp_skills: Vec<(yunta_core::SkillName, PathBuf)>,
     /// Format rules run in-engine between turns.
     pub formatters: Vec<crate::run_tools::Formatter>,
-    pub adapter_settings: serde_json::Map<String, serde_json::Value>,
+    pub provider_settings: serde_json::Map<String, serde_json::Value>,
+    /// Command permissions governing `PolicyBroker::authorize_command`.
+    pub permissions: Option<yunta_core::PermissionsConfig>,
+    /// Run-wide tools/log host so `EnginePolicyBroker` can log `WriteRefused`
+    /// even when `run_tools` is `None`.
+    pub host: Option<Arc<crate::run_tools::RunToolsHost>>,
     pub env: yunta_core::port::session::SessionEnv,
     /// Where the session's CLI is found when its adapter names it without a
     /// directory: the run's ambient `PATH`, which the CLI inherits. Empty in
@@ -91,10 +101,6 @@ pub struct SessionSetup {
     /// listener that fails to bind for such a node fails the node; for
     /// any other node it degrades and the session runs on.
     pub run_tools_required: Option<RunToolsNeed>,
-    /// The hook a CLI runs to ask the engine about one write. `None` leaves
-    /// an adapter whose fence needs a hook without one, and it fails the
-    /// session; a harness whose sessions never run the hook names it anyway.
-    pub rail_command: Option<yunta_core::rail::RailCommand>,
     /// The agent this node's sessions work as, resolved from the name the
     /// runner or the node gave.
     pub agent: Option<yunta_core::agent::AgentDefinition>,
@@ -143,11 +149,12 @@ impl SessionSetup {
             skills: Vec::new(),
             mcp_skills: Vec::new(),
             formatters: Vec::new(),
-            adapter_settings: serde_json::Map::new(),
+            provider_settings: serde_json::Map::new(),
+            permissions: None,
+            host: None,
             env: yunta_core::port::session::SessionEnv::default(),
             search_path: yunta_core::process::SearchPath::default(),
             run_tools: None,
-            rail_command: Some(yunta_core::rail::RailCommand::new(PathBuf::from("yunta"))),
             agent: None,
             cli_config: yunta_core::CliConfig::Inherit,
             network: yunta_core::network_asked(None, None),
@@ -273,44 +280,100 @@ pub(crate) async fn open_live_session<'a>(
     if !host_settled(audit, cancel).await? {
         return Ok(None);
     }
+    let broker: Arc<dyn PolicyBroker> = opening
+        .broker
+        .cloned()
+        .unwrap_or_else(|| Arc::new(AllowAllPolicyBroker));
+    let redactor = request.redactor();
+    let ((mut session, continues, effective_prompt), already_fresh) = spawn_or_resume(
+        runtime,
+        request.clone(),
+        Arc::clone(&broker),
+        audit,
+        opening.resume,
+        initial_prompt,
+    )
+    .await
+    .map_err(|err| err.redacted(&redactor))?;
+    let mut emitted = Vec::new();
+    if already_fresh {
+        emitted.push(Capability::ResumeSession);
+    }
+    let effective_caps = capabilities::evaluate_tiered(
+        runtime,
+        &mut *session,
+        &request,
+        &opening,
+        audit,
+        &mut emitted,
+    )
+    .await
+    .map_err(|err| err.redacted(&redactor))?;
+    build_live_session(
+        runtime,
+        request,
+        broker,
+        session,
+        cancel,
+        audit,
+        opening,
+        continues,
+        effective_prompt,
+        effective_caps,
+        &emitted,
+    )
+    .await
+    .map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_live_session<'a>(
+    runtime: &'a dyn ProviderRuntime,
+    request: SessionOpenRequest,
+    broker: Arc<dyn PolicyBroker>,
+    session: Box<dyn AgentSession>,
+    cancel: &'a CancellationToken,
+    audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
+    opening: Opening<'a>,
+    continues: Option<yunta_core::SessionId>,
+    initial_prompt: String,
+    effective_caps: yunta_core::Capabilities,
+    emitted: &[Capability],
+) -> Result<LiveSession<'a>, DispatchError> {
+    let counts_cap_mid_session = effective_caps.mid_session_token_cap;
     let terms = Terms {
         adapter: runtime,
+        capabilities: effective_caps,
         audit,
         agent: request.agent.as_ref().map(|agent| agent.name.clone()),
         effort: request.effort,
         budget: request.budget,
         confinement: yunta_core::events::ConfinementRecord::of(&request.confinement),
-        counts_cap_mid_session: counts_tokens_mid_session(runtime),
+        counts_cap_mid_session,
         redactor: request.redactor(),
     };
-    record_cap_at_session_end(&terms).await?;
-    let (session, continues, effective_prompt) = spawn_or_resume(
-        runtime,
-        request.clone(),
-        audit,
-        opening.resume,
-        initial_prompt,
-    )
-    .await?;
-    // On the map for a separate `yunta cancel` while it lives.
+    if !emitted.contains(&Capability::MidSessionTokenCap) {
+        record_cap_at_session_end(&terms).await?;
+    }
     let registration = crate::process_registry::register(
         audit.and_then(|(observer, _)| observer.process_registry()),
         session.pgid(),
     );
-    Ok(Some(LiveSession {
+    Ok(LiveSession {
         runtime,
         request,
+        broker,
         session,
         registration,
         cancel,
         terms,
         opening,
         continues,
-        initial_prompt: effective_prompt,
+        initial_prompt,
         totals: Totals::default(),
         away: Away::default(),
         started_at: Instant::now(),
-    }))
+    })
 }
 
 /// Waits until the host has stayed awake long enough to open a session on,
@@ -334,7 +397,10 @@ async fn host_settled(
 /// session closes. Recorded before the session opens, so the log says so
 /// before the session can spend anything.
 async fn record_cap_at_session_end(terms: &Terms<'_>) -> Result<(), DispatchError> {
-    if terms.budget.max_tokens.is_none() || terms.counts_cap_mid_session {
+    if terms.budget.max_tokens.is_none()
+        || terms.counts_cap_mid_session
+        || !terms.capabilities.usage_reporting
+    {
         return Ok(());
     }
     let degraded = yunta_core::events::CapabilityDegradedPayload::new(
@@ -359,31 +425,49 @@ async fn record_cap_at_session_end(terms: &Terms<'_>) -> Result<(), DispatchErro
 async fn spawn_or_resume(
     runtime: &dyn ProviderRuntime,
     request: SessionOpenRequest,
+    broker: Arc<dyn PolicyBroker>,
     audit: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
     resume: Option<Resume<'_>>,
     initial_prompt: String,
-) -> Result<(Box<dyn AgentSession>, Option<yunta_core::SessionId>, String), DispatchError> {
+) -> Result<
+    (
+        (Box<dyn AgentSession>, Option<yunta_core::SessionId>, String),
+        bool,
+    ),
+    DispatchError,
+> {
     let Some(resume) = resume else {
-        return Ok((runtime.open_session(request).await?, None, initial_prompt));
+        return Ok((
+            (
+                runtime.open_session(request, broker).await?,
+                None,
+                initial_prompt,
+            ),
+            false,
+        ));
     };
     let can_resume = runtime
-        .capabilities()
-        .declares(yunta_core::Capability::ResumeSession);
+        .tiered_capabilities()
+        .effective()
+        .declares(Capability::ResumeSession);
     let resumed = match (resume.fresh_prompt, can_resume) {
         (Some(_), false) => None,
         _ => Some(
             runtime
-                .resume_session(resume.session, request.clone())
+                .resume_session(resume.session, request.clone(), Arc::clone(&broker))
                 .await,
         ),
     };
     match resumed {
-        Some(Ok(session)) => Ok((session, Some(resume.session.clone()), initial_prompt)),
+        Some(Ok(session)) => Ok((
+            (session, Some(resume.session.clone()), initial_prompt),
+            false,
+        )),
         Some(Err(error)) if resume.fresh_prompt.is_none() => Err(error.into()),
         _ => {
             let brief = resume.fresh_prompt.unwrap_or_default().to_string();
             let degraded = yunta_core::events::CapabilityDegradedPayload::new(
-                yunta_core::Capability::ResumeSession,
+                Capability::ResumeSession,
                 runtime.id().clone(),
                 yunta_core::port::Policy::FreshSession,
             );
@@ -393,7 +477,10 @@ async fn spawn_or_resume(
             )
             .await
             .map_err(DispatchError::Audit)?;
-            Ok((runtime.open_session(request).await?, None, brief))
+            Ok((
+                (runtime.open_session(request, broker).await?, None, brief),
+                true,
+            ))
         }
     }
 }

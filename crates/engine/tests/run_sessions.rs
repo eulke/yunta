@@ -41,7 +41,6 @@ fn node_failed(pause: &PauseReason, node: &str, headline: &str) -> bool {
 async fn a_session_leaves_agent_session_opened_in_the_log_with_its_session_id() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -72,7 +71,6 @@ async fn resolved_skills_reach_the_session_request_always_first() {
     install_skill(&bench.worktree, "conventions");
     install_skill(&bench.worktree, "grill");
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -101,7 +99,6 @@ async fn a_missing_skill_name_refuses_the_run_at_birth() {
     install_skill(&bench.worktree, "conventions");
     // `grill` is never installed.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "never reached" }
 "#;
@@ -132,7 +129,6 @@ async fn an_adapter_without_the_skills_capability_degrades_with_an_event() {
     install_skill(&bench.worktree, "conventions");
     install_skill(&bench.worktree, "grill");
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -255,7 +251,6 @@ nodes:
     prompt: "Use what the team learned."
 "#;
     let second_fixture = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "DISTILLED-MARKER"
     outcome: { type: completed, summary: "informed" }
@@ -287,15 +282,14 @@ nodes:
     let config = r#"
 runners:
   reviewer:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   reviewer-alt:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 "#;
     // Each fan-out sibling is a node of its own, so each writes in a
     // directory of its own.
     let fixture = format!(
         r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "Audit as reviewer;"
     effects:
@@ -357,12 +351,11 @@ nodes:
     let config = r#"
 runners:
   reviewer:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   reviewer-alt:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "Audit as reviewer and"
     steps:
@@ -434,10 +427,9 @@ nodes:
     let config = r#"
 runners:
   reviewer:
-    - { adapter: mock, model: mock-model, agent: benito }
+    - { provider: mock, model: mock-model, agent: benito }
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "audited" }
 "#;
@@ -472,10 +464,9 @@ nodes:
     let config = r#"
 runners:
   thinker:
-    - { adapter: mock, model: mock-model, effort: medium }
+    - { provider: mock, model: mock-model, effort: medium }
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "thought" }
   - outcome: { type: completed, summary: "done" }
@@ -510,8 +501,7 @@ sessions:
 async fn an_agent_without_a_definition_refuses_the_run_at_birth() {
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: audit, kind: prompt, runner: executor, agent: nobody, prompt: \"Audit.\" }\n";
-    let fixture =
-        "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n";
+    let fixture = "sessions:\n  - outcome: { type: completed, summary: done }\n";
 
     let error = bench
         .try_create(workflow, fixture, yunta_testkit::MOCK_CONFIG)
@@ -631,7 +621,7 @@ nodes:
     // wake: a node_finished with no node_started — exactly the class of
     // inconsistency replay refuses to guess over.
     let result = bench
-        .try_run_sabotaged(workflow, "dialect: claude-code\nsessions: []\n", |_| {
+        .try_run_sabotaged(workflow, "sessions: []\n", |_| {
             bench
                 .storage
                 .append(
@@ -681,7 +671,6 @@ nodes:
 #[tokio::test]
 async fn an_orphaned_prompt_with_resume_session_continues_the_same_session() {
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "picked up where it left off" }
 "#;
@@ -712,7 +701,6 @@ sessions:
 #[tokio::test]
 async fn resume_session_without_the_capability_degrades_to_restart_with_an_event() {
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "fresh session" }
 "#;
@@ -743,7 +731,6 @@ sessions:
 #[tokio::test]
 async fn resume_session_with_no_recorded_session_restarts_with_an_event() {
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "fresh session" }
 "#;
@@ -771,7 +758,6 @@ sessions:
 #[tokio::test]
 async fn a_clean_first_run_under_resume_session_spawns_normally_without_events() {
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "first run" }
 "#;
@@ -812,7 +798,6 @@ async fn a_continued_session_keeps_the_artifact_it_had_already_written() {
     // file is work it did. It does not write it again, and the node
     // closes on it.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "finished what it had started" }
 "#;
@@ -858,7 +843,6 @@ async fn a_fresh_session_replacing_an_interrupted_one_opens_on_an_empty_staging(
     // what the one before it left is not its work, and the node owes an
     // artifact it never produced.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - outcome: { type: completed, summary: "started over" }
@@ -919,7 +903,6 @@ async fn network_false_is_reported_as_declarative_only() {
         ..Default::default()
     });
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -959,7 +942,6 @@ sessions:
 async fn network_false_closes_the_network_of_the_session_s_commands() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -989,7 +971,6 @@ async fn a_node_that_declares_no_network_policy_records_no_isolation_degradation
     // there is nothing to degrade.
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -1014,7 +995,6 @@ async fn an_adapter_that_isolates_the_network_records_no_degradation() {
     // nothing — the policy is applied, not degraded.
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -1104,7 +1084,6 @@ nodes:
     let staging = bench.staging("plan");
     let fixture = format!(
         r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "{staging}/plan.md"
     effects:
@@ -1189,7 +1168,7 @@ nodes:
             .collect::<Vec<_>>()
     );
     assert_eq!(prompt.budget, task.budget);
-    assert_eq!(prompt.adapter_settings, task.adapter_settings);
+    assert_eq!(prompt.provider_settings, task.provider_settings);
     assert_eq!(
         prompt.run_tools_endpoint.is_some(),
         task.run_tools_endpoint.is_some(),
@@ -1299,7 +1278,7 @@ async fn a_plan_refused_for_a_criterion_that_cannot_run_is_fixed_in_its_own_sess
         )
     };
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - steps:\n\
+        "sessions:\n  - steps:\n\
          \x20     - {{ type: run_tool, tool: yunta_submit_tasks, expect: refused, arguments: {{ document: {} }} }}\n\
          \x20     - {{ type: run_tool, tool: yunta_submit_tasks, arguments: {{ document: {} }} }}\n\
          \x20   outcome: {{ type: completed, summary: planned }}\n\
@@ -1351,9 +1330,7 @@ nodes:
     until: all_tasks_complete
     prompt: "Implement your task."
 "#;
-    let RunReport { terminal, state: _ } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, state: _ } = bench.run(workflow, "sessions: []\n").await;
 
     let RunTerminal::Paused { reason } = &terminal else {
         panic!("the loop is refused, and the run waits on it: {terminal:?}");
@@ -1392,7 +1369,6 @@ nodes:
     prompt: "Read the thing."
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "scoped" }
   - outcome: { type: completed, summary: "reading" }
@@ -1477,7 +1453,7 @@ async fn a_node_whose_session_died_fails_naming_the_adapter_and_the_exit() {
     let RunReport { terminal, state } = bench
         .run(
             SESSION_EVENTS_WORKFLOW,
-            "dialect: claude-code\nsessions:\n  - outcome: { type: crash }\n",
+            "sessions:\n  - outcome: { type: crash }\n",
         )
         .await;
     assert!(
@@ -1525,7 +1501,7 @@ async fn a_session_that_finished_its_turn_is_never_asked_how_it_exited() {
     let RunReport { terminal, state: _ } = bench
         .run(
             SESSION_EVENTS_WORKFLOW,
-            "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: \"done\" }\n",
+            "sessions:\n  - outcome: { type: completed, summary: \"done\" }\n",
         )
         .await;
     assert_eq!(terminal, RunTerminal::Finished);
@@ -1563,7 +1539,7 @@ nodes:
 "#;
 
     let RunReport { terminal, .. } = bench
-        .run_with_config(workflow, "dialect: claude-code\nsessions: []", &config)
+        .run_with_config(workflow, "sessions: []", &config)
         .await;
 
     assert_eq!(terminal, RunTerminal::Finished);
@@ -1592,7 +1568,6 @@ nodes:
     prompt: "Read."
 "#;
     let fixture = "\
-dialect: claude-code
 sessions:
   - match_prompt_contains: \"Write.\"
     outcome: { type: completed, summary: wrote }

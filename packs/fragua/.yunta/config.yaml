@@ -5,15 +5,15 @@ project:
   base_branch: main
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   mechanical:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   reviewer:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   reviewer-alt:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 baseline:
   suite: "true"
 commands:

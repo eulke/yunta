@@ -1,82 +1,59 @@
-//! The `/rail` judge a fixture's effects are checked by, and the fence tests
-//! that a session's writes are refused or allowed through it.
+//! The in-memory `PolicyBroker` judge a fixture's effects are checked by,
+//! and the fence tests that a session's writes are refused or allowed through it.
 
 use super::*;
 
-/// A `/rail` that rules as the engine's rail does, with one route per moment:
-/// a write is judged by the judge's fence under its confinement, and each path
-/// it refuses is answered with the fence's own refusal, named as the adapter
-/// names tools.
-async fn judging_rail(judge: Judge) -> RailEndpoint {
-    let app = Router::new()
-        .route("/rail/before-write", post(judge_write))
-        .with_state(judge);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    RailEndpoint {
-        url: format!("http://{addr}/rail"),
-        token: Secret::new("judge-token".to_string()),
-    }
-}
-
-/// What a `/rail` judge decides by, and the names its refusals use.
-#[derive(Clone)]
-struct Judge {
+/// A [`PolicyBroker`] that judges writes by a session's fence and confinement
+/// and records every path reported via [`PolicyBroker::on_file_written`].
+struct JudgeBroker {
     fence: Fence,
     worktree: PathBuf,
     confinement: Confinement,
-    naming: ToolNaming,
 }
 
-/// The engine's answer to a write: it is refused when the fence refuses any
-/// path it names, judged under the confinement, and the reason is the engine's
-/// own wording of those refusals.
-async fn judge_write(State(judge): State<Judge>, Json(call): Json<RailCall>) -> Json<WriteAnswer> {
-    let RailAct::BeforeWrite { paths } = call.act;
-    let refusals: Vec<_> = paths
-        .iter()
-        .filter_map(
-            |path| match judge.fence.judge(&judge.worktree, path, &judge.confinement) {
-                Verdict::Refused(refusal) => Some(refusal),
-                Verdict::Allowed => None,
-            },
-        )
-        .collect();
-    Json(match WriteRefusal::of(&refusals, judge.naming) {
-        Some(reason) => WriteAnswer::Refuse { reason },
-        None => WriteAnswer::Proceed,
-    })
+#[async_trait::async_trait]
+impl PolicyBroker for JudgeBroker {
+    async fn authorize_write(&self, _session: &SessionId, paths: &[PathBuf]) -> WriteDecision {
+        for path in paths {
+            if let Verdict::Refused(refusal) =
+                self.fence.judge(&self.worktree, path, &self.confinement)
+            {
+                let reason = format!("write refused: {refusal:?}");
+                return WriteDecision::Deny { reason };
+            }
+        }
+        WriteDecision::Allow
+    }
+
+    async fn authorize_command(
+        &self,
+        _session: &SessionId,
+        _command: &str,
+        _args: &[String],
+        _cwd: &Path,
+    ) -> CommandDecision {
+        CommandDecision::Allow
+    }
+
+    async fn on_file_written(&self, _session: &SessionId, _paths: &[PathBuf]) {}
 }
 
-/// The request with its hooks pointed at a judge of its own fence, which names
-/// tools as `adapter` does. A session scripted to write asks before each
-/// write, as a CLI's write hook does, and a write the fence refuses is not made.
-pub(super) async fn judged(
-    mut req: SessionOpenRequest,
-    adapter: &MockAdapter,
-) -> SessionOpenRequest {
-    let judge = Judge {
+/// Builds a [`PolicyBroker`] judging writes against `req`'s fence and confinement.
+pub(super) fn judged(req: &SessionOpenRequest, _driver: &MockDriver) -> Arc<dyn PolicyBroker> {
+    Arc::new(JudgeBroker {
         fence: req.fence.clone(),
         worktree: req.cwd.clone(),
         confinement: req.confinement.clone(),
-        naming: adapter.capabilities().tool_naming,
-    };
-    req.rail = Some(judging_rail(judge).await);
-    req
+    })
 }
 
-/// The session asks `/rail` before each write, and that judge applies the
-/// fence's own function as the engine's rail does, so the fixture exercises
-/// the rule rather than a second implementation of it.
+/// The session asks the [`PolicyBroker`] before each write, so writes inside
+/// the fence land and writes outside the fence are refused.
 #[tokio::test]
 async fn a_fixture_effect_outside_the_fence_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = MockAdapter::from_yaml(
+    let fixture = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 effects:
   - { path: src/lib.rs, content: "pub fn hello() {}\n" }
   - { path: outside/scope.rs, content: "should never land" }
@@ -98,68 +75,12 @@ outcome: { type: completed, summary: "done" }
         true,
     )
     .unwrap();
-    let session = fixture
-        .open_session(judged(req, &fixture).await)
-        .await
-        .unwrap();
+    let broker = judged(&req, &fixture);
+    let session = fixture.open_session(req, broker).await.unwrap();
     drain(session).await;
 
     assert!(dir.path().join("src/lib.rs").exists());
     assert!(!dir.path().join("outside/scope.rs").exists());
-}
-
-/// The same refusal under the codex dialect, whose hook is asked about each
-/// file the patch names.
-#[tokio::test]
-async fn a_codex_fixture_effect_outside_the_fence_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = MockAdapter::from_yaml(
-        r#"
-dialect: codex
-effects:
-  - { path: src/lib.rs, content: "pub fn hello() {}\n" }
-  - { path: outside/scope.rs, content: "should never land" }
-outcome: { type: completed, summary: "done" }
-"#,
-    )
-    .unwrap();
-
-    let mut req = request(dir.path().to_path_buf());
-    req.fence = Fence {
-        allowed: Some(vec!["src/**".into()]),
-        advice: Advice::ReportFinding,
-    };
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        true,
-        true,
-    )
-    .unwrap();
-    let session = fixture
-        .open_session(judged(req, &fixture).await)
-        .await
-        .unwrap();
-    drain(session).await;
-
-    assert!(dir.path().join("src/lib.rs").exists());
-    assert!(!dir.path().join("outside/scope.rs").exists());
-}
-
-#[tokio::test]
-async fn mock_refuses_a_tool_call_fence_it_cannot_build() {
-    let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
-        "dialect: claude-code\nsessions:\n  - outcome: {type: completed, summary: ok}",
-    )
-    .unwrap();
-    let mut req = request(dir.path().to_path_buf());
-    req.rail = None;
-    assert!(
-        mock.open_session(req).await.is_err(),
-        "a tool-call fence without a hook opens nothing"
-    );
 }
 
 /// A filesystem sandbox keeps a write out without a word, as a CLI's own
@@ -170,9 +91,8 @@ async fn a_filesystem_fence_leaves_the_denied_effect_unwritten_and_unreported() 
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let denied = outside.path().join("scope.rs");
-    let fixture = MockAdapter::from_yaml(&format!(
+    let fixture = MockDriver::from_yaml(&format!(
         r#"
-dialect: claude-code
 effects:
   - {{ path: "{}", content: "should never land" }}
 outcome: {{ type: completed, summary: "done" }}
@@ -186,7 +106,7 @@ outcome: {{ type: completed, summary: "done" }}
     });
 
     let session = fixture
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let events = drain(session).await;

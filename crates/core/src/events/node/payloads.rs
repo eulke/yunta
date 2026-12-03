@@ -72,6 +72,7 @@ pub struct RunnerResolvedPayload {
     pub runner: RunnerName,
     /// The candidate the node runs on, with the node's own `agent:` and
     /// `effort:` over the candidate's.
+    #[serde(deserialize_with = "super::runner::deserialize_candidate_compat")]
     pub chosen: RunnerCandidate,
     /// Every candidate passed over before the chosen one, and why.
     pub discarded: Vec<DiscardedCandidate>,

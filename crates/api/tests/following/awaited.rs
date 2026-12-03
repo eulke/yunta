@@ -48,7 +48,7 @@ nodes:
 ";
 
 /// No session: a gate runs none.
-const NO_SESSION: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSION: &str = "sessions: []\n";
 
 /// The planner, the node that specifies its tasks, and the gate that shows both.
 pub(super) const SPECIFIED: &str = r#"
@@ -83,7 +83,6 @@ nodes:
 
 /// A plan that writes a greeting, and the spec that holds it to its test.
 pub(super) const SPECIFYING: &str = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "Hand over the tasks"
     steps:
@@ -384,7 +383,7 @@ nodes:
 "#;
 
 /// The planner `SHOWN` names, on the mock.
-const PLANNER: &str = "runners:\n  planner:\n    - { adapter: mock, model: mock-model }\n";
+const PLANNER: &str = "runners:\n  planner:\n    - { provider: mock, model: mock-model }\n";
 
 /// A run of `SHOWN` whose plan closed handing nothing over and which then parked on its
 /// gate, as a log another binary wrote could stand: answers the run and the seq of its

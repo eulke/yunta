@@ -23,25 +23,25 @@ use yunta_core::events::{
     EventPayload, Failure, FailureCause, RefusalCause, RunToolFailedPayload, RunToolFailureCause,
     SessionEvent, Timed, TokenUsage, ToolAction,
 };
-use yunta_core::port::{AgentEvent, AgentOutcome, Budget, ProviderRuntime, Turn};
+use yunta_core::port::{AgentError, AgentEvent, AgentOutcome, Budget, ProviderRuntime, Turn};
 use yunta_storage::StorageError;
 
 use super::dispatch::{DispatchError, Opening};
 use super::session::SessionObserver;
 use super::DispatchOutcome;
-use crate::run_tools::{Arrivals, SessionRails};
+use crate::run_tools::Arrivals;
 
 /// Records that a session's run tools never reached it: one that was
 /// offered its tools, opened, and never listed them or called one, which
-/// both CLIs do before their first turn.
+/// providers do before their first turn.
 pub(crate) async fn record_unlisted_tools(
     audit: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
-    adapter: &yunta_core::AdapterId,
+    adapter: &yunta_core::ProviderId,
     run_tools: Option<&crate::run_tools::RunToolsSession>,
     dispatched: &super::Dispatched,
 ) -> Result<(), yunta_storage::StorageError> {
     let unlisted = run_tools.is_some_and(|session| !session.listed());
-    if unlisted && !dispatched.sessions.is_empty() {
+    if unlisted && !dispatched.sessions.is_empty() && dispatched.capabilities.run_tools {
         emit_audit(audit, crate::run_tools::run_tools_unreachable(adapter)).await?;
     }
     Ok(())
@@ -69,7 +69,7 @@ pub(crate) async fn read_refusals(
 /// shares: the session's terms, and the totals its events are recorded
 /// against. Grouped so the read loop hands them over as a unit.
 pub(super) struct AgentEventCtx<'a> {
-    pub(super) adapter: &'a dyn ProviderRuntime,
+    pub(super) capabilities: yunta_core::Capabilities,
     pub(super) requested_agent: &'a Option<yunta_core::AgentName>,
     pub(super) requested_effort: Option<yunta_core::Effort>,
     pub(super) max_tokens: Option<u64>,
@@ -98,19 +98,18 @@ pub(super) struct AgentEventCtx<'a> {
     /// The calls the session's run tools took in, which say whether a
     /// rejection the adapter reports reached the server.
     pub(super) arrivals: &'a Arrivals,
-    /// The rail the session's CLI asks through, which hears the session the
-    /// stream opens.
-    pub(super) rails: Option<&'a SessionRails>,
     /// What the session was opened to reach, recorded with the session.
     pub(super) confinement: yunta_core::events::ConfinementRecord,
     /// What takes every secret the session holds out of what it says.
     pub(super) redactor: &'a yunta_core::Redactor,
 }
 
-/// What one session's stream is read against: the adapter its events come
-/// from, where they are recorded, and the terms the session was opened on.
+/// What one session's stream is read against: the runtime its events come
+/// from, effective capabilities, where they are recorded, and the terms the
+/// session was opened on.
 pub(crate) struct Terms<'a> {
     pub(crate) adapter: &'a dyn ProviderRuntime,
+    pub(crate) capabilities: yunta_core::Capabilities,
     pub(crate) audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
     pub(crate) agent: Option<yunta_core::AgentName>,
     pub(crate) effort: Option<yunta_core::Effort>,
@@ -156,7 +155,7 @@ pub(super) async fn read_turn_stream(
     // A session with no run tools has no call that reached a server.
     let no_run_tools = Arrivals::default();
     let mut ctx = AgentEventCtx {
-        adapter: terms.adapter,
+        capabilities: terms.capabilities,
         requested_agent: &terms.agent,
         requested_effort: terms.effort,
         max_tokens: terms.budget.max_tokens,
@@ -172,7 +171,6 @@ pub(super) async fn read_turn_stream(
         task: opening.task,
         continues,
         arrivals: opening.arrivals.unwrap_or(&no_run_tools),
-        rails: opening.rails,
         confinement: terms.confinement.clone(),
         redactor: &terms.redactor,
     };
@@ -278,8 +276,7 @@ pub(super) async fn apply_agent_event(
         } => return Ok(Some(token_cap::completed(ctx, summary))),
         AgentEvent::Failed { error, cause } => {
             *ctx.cut_off = cause == FailureCause::Refused(RefusalCause::Unreachable);
-            // The error travels whole: what the adapter caught under its
-            // message is read where the failure is reported, or it is lost.
+            let error = AgentError::message(ctx.redactor.text(&yunta_core::describe(&error)));
             return Ok(Some(DispatchOutcome::Failed { error, cause }));
         }
     }
@@ -305,16 +302,12 @@ async fn session_opened(
     }
     ctx.fence.clone_from(&fence);
     *ctx.fence_confinement = Some(ctx.confinement.clone());
-    // The rail answers for the session this stream opened last.
-    if let Some(rails) = ctx.rails {
-        rails.own(session_id.clone());
-    }
     let payload = yunta_core::events::AgentSessionOpenedPayload {
         session_id,
         agent: ctx.requested_agent.clone(),
         model,
         effort: ctx.requested_effort,
-        capabilities: ctx.adapter.capabilities(),
+        capabilities: ctx.capabilities,
         fence,
         task_id: ctx.task.cloned(),
         continues: ctx.continues.cloned(),
@@ -438,15 +431,6 @@ async fn note(ctx: &AgentEventCtx<'_>, text: String) -> Result<(), DispatchError
         observer.said(node_id, spoken);
     }
     Ok(())
-}
-
-/// Whether the adapter counts the token cap while the session runs, so the
-/// stream stops the session the moment the total passes the cap. An adapter
-/// that does not is read once, when the session closes.
-pub(super) fn counts_tokens_mid_session(adapter: &dyn ProviderRuntime) -> bool {
-    adapter
-        .capabilities()
-        .declares(yunta_core::Capability::MidSessionTokenCap)
 }
 
 /// Appends one event to the session's audit trail, or does nothing when the

@@ -8,6 +8,7 @@
 //! `tests/`, so a file without one never runs, and
 //! `every_test_file_is_a_module_of_the_suite` fails until it has one.
 
+mod acp;
 mod claude_code;
 mod codex;
 #[path = "contract/main.rs"]

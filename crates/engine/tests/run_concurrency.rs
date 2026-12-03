@@ -38,7 +38,7 @@ nodes:
     let RunReport { terminal, .. } = bench
         .run_with_config(
             workflow,
-            "dialect: claude-code\nsessions: []",
+            "sessions: []",
             "defaults:\n  max_parallel_nodes: 2\n",
         )
         .await;
@@ -66,9 +66,7 @@ nodes:
     run: "true"
 "#;
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
 
     assert_eq!(
@@ -110,7 +108,7 @@ nodes:
 "#;
 
     let RunReport { terminal, .. } = bench
-        .run_sabotaged(workflow, "dialect: claude-code\nsessions: []", |_run_dir| {
+        .run_sabotaged(workflow, "sessions: []", |_run_dir| {
             orphan_a_node(&bench, "only");
             yunta_testkit::write(&bench.worktree.join("present.txt"), "here");
         })
@@ -150,7 +148,7 @@ nodes:
 "#;
 
     let RunReport { terminal, .. } = bench
-        .run_sabotaged(workflow, "dialect: claude-code\nsessions: []", |_run_dir| {
+        .run_sabotaged(workflow, "sessions: []", |_run_dir| {
             orphan_a_node(&bench, "only");
         })
         .await;
@@ -236,9 +234,7 @@ nodes:
         run: "touch load.txt"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
     for id in ["pre-launch", "write-docs", "load-test"] {
         assert!(
@@ -270,9 +266,7 @@ nodes:
         run: "exit 1"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
     match terminal {
         RunTerminal::Paused {
             reason: PauseReason::NodeFailed { node, failure },
@@ -317,9 +311,7 @@ nodes:
         run: "tail -f /dev/null; touch slow-finished-fully.txt"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
 
     assert_eq!(terminal, RunTerminal::Finished);
     assert!(matches!(
@@ -353,7 +345,7 @@ nodes:
 "#;
 
     let RunReport { terminal, .. } = bench
-        .run_sabotaged(workflow, "dialect: claude-code\nsessions: []", |_run_dir| {
+        .run_sabotaged(workflow, "sessions: []", |_run_dir| {
             // Simulate a crash mid-group: the parallel node and one child
             // (write-docs) finished; the other child (load-test) never started.
             for event in [
@@ -651,7 +643,7 @@ async fn killing_the_engine_mid_batch_and_resuming_only_reruns_the_orphan() {
     let bench = Bench::new();
 
     let workflow = concurrency_workflow(2);
-    let fixture = "dialect: claude-code\nsessions:\n  - match_prompt_contains: \"task-q\"\n    effects:\n      - { path: q.txt, content: \"q\" }\n    outcome: { type: completed, summary: did-q }\n";
+    let fixture = "sessions:\n  - match_prompt_contains: \"task-q\"\n    effects:\n      - { path: q.txt, content: \"q\" }\n    outcome: { type: completed, summary: did-q }\n";
 
     let RunReport { terminal, state } = bench
         .run_sabotaged(&workflow, fixture, |run_dir| {
@@ -886,7 +878,7 @@ async fn a_join_any_race_cancels_a_slow_check_child_when_a_sibling_wins() {
     let config = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 coverage:
   cmd: "tail -f /dev/null"
   threshold: 80.0
@@ -907,7 +899,7 @@ nodes:
 "#;
 
     let RunReport { terminal, state } = bench
-        .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", config)
+        .run_with_config(workflow, "sessions: []\n", config)
         .await;
     assert_eq!(terminal, RunTerminal::Finished);
     match state.nodes.state("slow-check") {
@@ -931,7 +923,7 @@ nodes:
 /// finishes it.
 fn resolved_runner_fixture() -> String {
     format!(
-        "dialect: claude-code\nsessions:\n{}{}",
+        "sessions:\n{}{}",
         tasks_session(
             &format!(
                 "tasks:\n{}",
@@ -954,9 +946,9 @@ async fn a_task_session_runs_on_the_model_and_agent_the_runner_resolved() {
     let config = r#"
 runners:
   planner:
-    - { adapter: mock, model: plan-model }
+    - { provider: mock, model: plan-model }
   executor:
-    - { adapter: mock, model: task-model, agent: builder }
+    - { provider: mock, model: task-model, agent: builder }
 "#;
     let workflow = r#"
 name: resolved-runner
@@ -1002,7 +994,7 @@ async fn a_session_whose_runner_names_no_model_opens_with_none_and_runs_on_the_o
     let config = r#"
 runners:
   planner:
-    - { adapter: mock }
+    - { provider: mock }
 "#;
     let workflow = r#"
 name: model-left-to-the-adapter
@@ -1012,7 +1004,7 @@ nodes:
     runner: planner
     prompt: "Say what you would do."
 "#;
-    let fixture = "dialect: claude-code\nsessions:\n  - model: cli-model\n    \
+    let fixture = "sessions:\n  - model: cli-model\n    \
                    outcome: { type: completed, summary: \"said\" }\n";
 
     let RunReport { terminal, state } = bench.run_with_config(workflow, fixture, config).await;
@@ -1053,9 +1045,7 @@ nodes:
       produces: [findings]
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []\n").await;
 
     assert!(matches!(terminal, RunTerminal::Paused { .. }));
     match state.nodes.state("implement") {
@@ -1094,7 +1084,7 @@ nodes:
 "#;
 
     let RunReport { terminal, state } = bench
-        .run_sabotaged(workflow, "dialect: claude-code\nsessions: []", |_run_dir| {
+        .run_sabotaged(workflow, "sessions: []", |_run_dir| {
             // A crash mid-group: the group and `audit` both started, and
             // nothing recorded how `audit` ended.
             for node in ["pre-launch", "audit"] {
@@ -1180,9 +1170,7 @@ nodes:
         meet_then_write("b", "b"),
     );
 
-    let RunReport { terminal, state } = bench
-        .run(&workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(&workflow, "sessions: []").await;
     assert_eq!(
         terminal,
         RunTerminal::Finished,
@@ -1226,7 +1214,7 @@ nodes:
     let RunReport { terminal, state } = bench
         .run_with_config(
             &workflow,
-            "dialect: claude-code\nsessions: []",
+            "sessions: []",
             "defaults:\n  max_parallel_nodes: 2\n",
         )
         .await;
@@ -1263,9 +1251,7 @@ nodes:
         run: "mkdir -p b && echo x > b/out.txt"
 "#;
 
-    let RunReport { state, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { state, .. } = bench.run(workflow, "sessions: []").await;
     assert!(
         matches!(state.nodes.state("tidy"), Some(NodeState::Failed { .. })),
         "the node that wrote outside its scope fails, got {:?}",
@@ -1311,9 +1297,7 @@ nodes:
         meet_then_write("b", "b"),
     );
 
-    let RunReport { terminal, .. } = bench
-        .run(&workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(&workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
 
     let log = git_output(&bench.worktree, &["log", "--oneline", "--first-parent"]);
@@ -1354,9 +1338,7 @@ nodes:
     run: "test -f build/out.bin"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
     assert!(
         matches!(
@@ -1387,7 +1369,7 @@ nodes:
 "#;
 
     let RunReport { terminal, state } = bench
-        .run_sabotaged(workflow, "dialect: claude-code\nsessions: []", |_run_dir| {
+        .run_sabotaged(workflow, "sessions: []", |_run_dir| {
             orphan_a_node(&bench, "only");
         })
         .await;

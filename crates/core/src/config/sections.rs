@@ -1,28 +1,29 @@
 //! The sections of a config layer that are plain data: `runners`,
-//! `adapters`, `mcp_servers`, `forge`, `storage`, `project`, `paths`,
+//! `providers`, `mcp_servers`, `forge`, `storage`, `project`, `paths`,
 //! `defaults`, `limits`, `pricing`, `baseline`, `coverage` and `skills`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    AdapterId, AgentName, CommandName, ExecutorName, GitHubRepo, ModelName, RunnerName, SkillName,
+    AgentName, CommandName, ExecutorName, GitHubRepo, ModelName, ProviderId, RunnerName, SkillName,
 };
 use crate::workflow::{Effort, OnInterrupt};
 
-/// One candidate of a runner in `runners:`: the adapter, and optionally the
-/// model it asks that adapter's CLI for, an agent and an effort.
+/// One candidate of a runner in `runners:`: the provider, and optionally the
+/// model it asks that provider's CLI for, an agent and an effort.
 ///
-/// Three words, three things. An adapter is the integration with one agent
-/// CLI (`claude-code`, `codex`, `mock`); a runner is the binding a node asks
-/// for by name — the role a workflow needs, `runner: planner`, which the
-/// project's config fills with the CLIs it has; an agent is a set of
-/// instructions the run owns, added to the CLI's own.
+/// Three words, three things. A provider is the integration with one agent
+/// CLI (`claude-code`, `codex`, `mock`, or a custom provider entry); a runner
+/// is the binding a node asks for by name — the role a workflow needs,
+/// `runner: planner`, which the project's config fills with the CLIs it has;
+/// an agent is a set of instructions the run owns, added to the CLI's own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerCandidate {
-    pub adapter: AdapterId,
+    pub provider: ProviderId,
     /// The model its sessions are opened on; absent leaves it to the CLI,
     /// which runs its own default. Not the model a session reported, which
     /// the log keeps.
@@ -30,7 +31,7 @@ pub struct RunnerCandidate {
     pub model: Option<ModelName>,
     /// The agent this candidate's sessions work under; a node's own
     /// `agent:` wins over it, so the candidates of one runner may each
-    /// pair their adapter with an agent of its own.
+    /// pair their provider with an agent of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentName>,
     /// How long the model reasons, unless the node says otherwise; absent
@@ -101,19 +102,46 @@ impl GitHubForgeConfig {
     }
 }
 
-/// Adapter-specific settings: a portable binary override plus the
-/// reference config's opaque `adapter_settings` map — this is
-/// only for what has NO portable expression; model/agent/permissions
-/// are typed request fields precisely so this stays small. Passed
-/// through to `SessionOpenRequest.adapter_settings` untouched; the adapter
-/// validates what it can in `probe()` and rejects what it doesn't know.
+/// Wire protocol spoken with a configured provider: `acp` (Agent Client
+/// Protocol over JSON-RPC stdio), `codex_app_server` (Codex CLI),
+/// `claude_control` (Claude Code CLI), or `mock` (scripted fixture driver).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    Acp,
+    CodexAppServer,
+    ClaudeControl,
+    Mock,
+}
+
+/// Configuration for a provider under `providers.<id>`: protocol selection,
+/// optional executable path override, CLI arguments, extra environment
+/// variables, checkout paths protected as agent configuration, and
+/// provider-specific `settings`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct AdapterSettings {
+pub struct ProviderConfig {
+    /// Wire protocol spoken with this provider. Optional on built-in overrides
+    /// (e.g. setting `providers.claude-code.command` without repeating the
+    /// protocol).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub binary: Option<PathBuf>,
+    pub protocol: Option<ProviderProtocol>,
+    /// Executable path or command name override (`~` expands against `$HOME`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adapter_settings: Option<serde_json::Map<String, serde_json::Value>>,
+    pub command: Option<PathBuf>,
+    /// Extra CLI arguments passed to the provider executable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables passed to the provider process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Checkout-relative globs protected as agent configuration across runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_paths: Vec<crate::ScopeGlob>,
+    /// Provider-specific settings with no portable expression; validated by
+    /// the driver in `probe()` and session open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// `storage:` — SQLite is the only storage engine.

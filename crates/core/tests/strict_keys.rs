@@ -202,7 +202,7 @@ fn a_config_layer_refuses_unknown_keys_at_every_level() {
     let text = err::<ConfigLayer>("versio: 1\n");
     assert_eq!(
         text,
-        "`versio`: unknown field `versio`, expected one of `version`, `runners`, `adapters`, `mcp_servers`, `project`, `storage`, `paths`, `defaults`, `commands`, `format`, `shared_dirs`, `baseline`, `coverage`, `skills`, `permissions`, `limits`, `terminal`, `pricing`, `forge`, `secrets`; did you mean `version`? at line 1 column 1"
+        "`versio`: unknown field `versio`, expected one of `version`, `runners`, `providers`, `mcp_servers`, `project`, `storage`, `paths`, `defaults`, `commands`, `format`, `shared_dirs`, `baseline`, `coverage`, `skills`, `permissions`, `limits`, `terminal`, `pricing`, `forge`, `secrets`; did you mean `version`? at line 1 column 1"
     );
     let text = err::<ConfigLayer>("defaults:\n  on_failur: pause\n");
     assert_eq!(
@@ -210,10 +210,10 @@ fn a_config_layer_refuses_unknown_keys_at_every_level() {
         "`defaults.on_failur`: unknown field `on_failur`, expected one of `isolation`, `runner`, `timeout_minutes`, `on_failure`, `max_parallel_nodes`, `on_interrupt`; did you mean `on_failure`? at line 2 column 3"
     );
     let text =
-        err::<ConfigLayer>("runners:\n  planner:\n    - { adapter: mock, model: m, agnt: x }\n");
+        err::<ConfigLayer>("runners:\n  planner:\n    - { provider: mock, model: m, agnt: x }\n");
     assert_eq!(
         text,
-        "`runners.planner[0].agnt`: unknown field `agnt`, expected one of `adapter`, `model`, `agent`, `effort`; did you mean `agent`? at line 3 column 34"
+        "`runners.planner[0].agnt`: unknown field `agnt`, expected one of `provider`, `model`, `agent`, `effort`; did you mean `agent`? at line 3 column 35"
     );
     let text = err::<ConfigLayer>("permissions:\n  commands:\n    denied: [rm]\n");
     assert_eq!(

@@ -51,11 +51,7 @@ async fn a_plain_failure_reconstructs_a_retry_and_abort_escalation() {
     // A failure with nothing to reroute it is still a decision: a person
     // who fixes its cause needs a way to hand the node back, and a resume
     // alone would find it failed and pause again.
-    let bench = parked(
-        FAILS_UNTIL_FIXED_WORKFLOW,
-        "dialect: claude-code\nsessions: []\n",
-    )
-    .await;
+    let bench = parked(FAILS_UNTIL_FIXED_WORKFLOW, "sessions: []\n").await;
     let (node, escalation) = current_escalation(
         &bench.manifest(),
         &bench.run_dir(),
@@ -90,7 +86,7 @@ async fn a_plain_failure_reconstructs_a_retry_and_abort_escalation() {
 async fn a_failure_on_the_frozen_config_offers_no_retry_and_names_the_way_out() {
     let bench = parked(
         "name: gated\nnodes:\n  - { id: gate, kind: check, builtin: coverage_gate }\n",
-        "dialect: claude-code\nsessions: []\n",
+        "sessions: []\n",
     )
     .await;
     let (node, escalation) = current_escalation(
@@ -138,17 +134,11 @@ async fn a_failure_on_the_frozen_config_offers_no_retry_and_names_the_way_out() 
 
 #[tokio::test]
 async fn a_plain_failure_retried_after_its_cause_is_fixed_finishes() {
-    let bench = parked(
-        FAILS_UNTIL_FIXED_WORKFLOW,
-        "dialect: claude-code\nsessions: []\n",
-    )
-    .await;
+    let bench = parked(FAILS_UNTIL_FIXED_WORKFLOW, "sessions: []\n").await;
     write(&bench.worktree.join("fixed.txt"), "fixed");
 
     bench.answer_parked("retry", None).await.unwrap();
-    let RunReport { terminal, state } = bench
-        .wake_on_fixture("dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, state } = bench.wake_on_fixture("sessions: []\n").await;
 
     assert_eq!(terminal, RunTerminal::Finished);
     assert!(matches!(
@@ -162,16 +152,10 @@ async fn a_plain_failure_retried_after_its_cause_is_fixed_finishes() {
 async fn a_plain_resume_never_retries_a_failed_node_by_itself() {
     // Fixing the cause is not the decision to spend again: without a
     // `retry` on the log, a resume parks on the same failure.
-    let bench = parked(
-        FAILS_UNTIL_FIXED_WORKFLOW,
-        "dialect: claude-code\nsessions: []\n",
-    )
-    .await;
+    let bench = parked(FAILS_UNTIL_FIXED_WORKFLOW, "sessions: []\n").await;
     write(&bench.worktree.join("fixed.txt"), "fixed");
 
-    let RunReport { terminal, .. } = bench
-        .wake_on_fixture("dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, .. } = bench.wake_on_fixture("sessions: []\n").await;
 
     let RunTerminal::Paused { reason } = terminal else {
         panic!("expected the resume to pause again, got {terminal:?}");
@@ -185,16 +169,10 @@ async fn a_plain_resume_never_retries_a_failed_node_by_itself() {
 
 #[tokio::test]
 async fn a_retry_that_fails_again_asks_again_for_the_next_attempt() {
-    let bench = parked(
-        FAILS_UNTIL_FIXED_WORKFLOW,
-        "dialect: claude-code\nsessions: []\n",
-    )
-    .await;
+    let bench = parked(FAILS_UNTIL_FIXED_WORKFLOW, "sessions: []\n").await;
 
     bench.answer_parked("retry", None).await.unwrap();
-    let RunReport { terminal, .. } = bench
-        .wake_on_fixture("dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, .. } = bench.wake_on_fixture("sessions: []\n").await;
 
     assert!(
         matches!(terminal, RunTerminal::Paused { .. }),
@@ -256,11 +234,7 @@ async fn a_person_who_fixes_the_cause_while_asked_retries_in_the_same_invocation
         fix: bench.worktree.join("fixed.txt"),
     };
     let RunReport { terminal, state } = bench
-        .run_with_interaction(
-            FAILS_UNTIL_FIXED_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-            &fix,
-        )
+        .run_with_interaction(FAILS_UNTIL_FIXED_WORKFLOW, "sessions: []\n", &fix)
         .await;
 
     assert_eq!(terminal, RunTerminal::Finished);
@@ -285,7 +259,7 @@ async fn aborting_a_failed_node_pauses_on_the_failure_and_asks_again_on_resume()
     let RunReport { terminal, .. } = bench
         .run_with_interaction(
             FAILS_UNTIL_FIXED_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &SequencedInteraction::choosing(&["abort"]),
         )
         .await;
@@ -299,9 +273,7 @@ async fn aborting_a_failed_node_pauses_on_the_failure_and_asks_again_on_resume()
 
     // The abort was consumed by its own pause: a later resume asks again
     // rather than re-applying it, and the menu is still there to answer.
-    let RunReport { terminal, .. } = bench
-        .wake_on_fixture("dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, .. } = bench.wake_on_fixture("sessions: []\n").await;
     assert!(
         matches!(terminal, RunTerminal::Paused { .. }),
         "{terminal:?}"
@@ -330,11 +302,7 @@ nodes:
 "#;
     let bench = Bench::new();
     let RunReport { terminal, .. } = bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            MOCK_CONFIG,
-        )
+        .run_with_config(workflow, "sessions: []\n", MOCK_CONFIG)
         .await;
     assert!(
         matches!(

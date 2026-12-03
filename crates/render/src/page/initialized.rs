@@ -129,13 +129,13 @@ fn declared_fields(
             let model = first.model.as_ref();
             let on = match default == Some(*runner) {
                 true => {
-                    crate::runner::on(crate::runner::the_default(runner), &first.adapter, model)
+                    crate::runner::on(crate::runner::the_default(runner), &first.provider, model)
                 }
-                false => crate::runner::on(runner, &first.adapter, model),
+                false => crate::runner::on(runner, &first.provider, model),
             };
             let others: Vec<String> = others
                 .iter()
-                .map(|other| crate::runner::candidate(&other.adapter, other.model.as_ref()))
+                .map(|other| crate::runner::candidate(&other.provider, other.model.as_ref()))
                 .collect();
             Some(match others.is_empty() {
                 true => on,

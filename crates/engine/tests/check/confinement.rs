@@ -143,7 +143,7 @@ fn an_edit_node_closing_the_network_under_a_danger_full_access_adapter_is_refuse
 fn a_prompt_under_the_token_cap_warns_when_its_adapter_cannot_check_it_mid_session() {
     let wf = asking_node("{ id: audit, kind: prompt, runner: planner, prompt: \"look\" }");
     let capped: ConfigLayer = yunta_core::yaml::parse(
-        "runners:\n  planner:\n    - { adapter: mock, model: mock-model }\nlimits:\n  max_tokens_per_run: 1000\n",
+        "runners:\n  planner:\n    - { provider: mock, model: mock-model }\nlimits:\n  max_tokens_per_run: 1000\n",
     )
     .unwrap();
 

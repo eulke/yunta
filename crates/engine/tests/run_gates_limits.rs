@@ -151,11 +151,7 @@ async fn an_internal_gate_aborted_with_blank_free_text_cites_the_gate_alone() {
     });
 
     let RunReport { terminal, state: _ } = bench
-        .run_with_interaction(
-            INTERNAL_GATE_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-            &interaction,
-        )
+        .run_with_interaction(INTERNAL_GATE_WORKFLOW, "sessions: []\n", &interaction)
         .await;
 
     match terminal {
@@ -295,11 +291,7 @@ async fn an_internal_gate_option_mapped_in_on_reroutes_and_asks_again() {
     let bench = Bench::new();
     let interaction = SequencedInteraction::choosing(&["revise", "proceed"]);
     let RunReport { terminal, state } = bench
-        .run_with_interaction(
-            INTERNAL_GATE_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-            &interaction,
-        )
+        .run_with_interaction(INTERNAL_GATE_WORKFLOW, "sessions: []\n", &interaction)
         .await;
 
     assert_eq!(terminal, RunTerminal::Finished);
@@ -342,11 +334,7 @@ nodes:
     let bench = Bench::new();
     let interaction = SequencedInteraction::choosing(&["revise", "proceed"]);
     let RunReport { terminal, .. } = bench
-        .run_with_interaction(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            &interaction,
-        )
+        .run_with_interaction(workflow, "sessions: []\n", &interaction)
         .await;
 
     assert_eq!(terminal, RunTerminal::Finished);
@@ -365,11 +353,7 @@ async fn gate_reroute_records_its_origin_without_fake_counters() {
     let bench = Bench::new();
     let interaction = SequencedInteraction::choosing(&["revise", "proceed"]);
     let RunReport { terminal, state: _ } = bench
-        .run_with_interaction(
-            INTERNAL_GATE_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-            &interaction,
-        )
+        .run_with_interaction(INTERNAL_GATE_WORKFLOW, "sessions: []\n", &interaction)
         .await;
     assert_eq!(terminal, RunTerminal::Finished);
 
@@ -396,12 +380,7 @@ async fn gate_reroute_records_its_origin_without_fake_counters() {
 #[tokio::test]
 async fn an_internal_gate_with_no_surface_pauses_and_a_resume_re_asks() {
     let bench = Bench::new();
-    let first = bench
-        .run(
-            INTERNAL_GATE_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-        )
-        .await;
+    let first = bench.run(INTERNAL_GATE_WORKFLOW, "sessions: []\n").await;
     match &first.terminal {
         // The reason a pause records is the escalation on one line, so a
         // reader of `status` and a reader of the decision page meet the
@@ -545,7 +524,7 @@ async fn a_run_under_its_token_budget_never_escalates() {
     let config = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   max_tokens_per_run: 1000000
 "#;
@@ -695,13 +674,13 @@ async fn a_source_over_the_configured_inline_threshold_is_referenced_not_inlined
     let config = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   inline_context_bytes: 10
 "#;
     // The only script matches the pointer wording — if the content were
     // inlined instead, no session would match and the node would fail.
-    let fixture = "dialect: claude-code\nsessions:\n  - match_prompt_contains: \"bytes, referenced\"\n    outcome: { type: completed, summary: ok }\n";
+    let fixture = "sessions:\n  - match_prompt_contains: \"bytes, referenced\"\n    outcome: { type: completed, summary: ok }\n";
     let RunReport { terminal, state: _ } = bench
         .run_with_config(INLINE_CONTEXT_WORKFLOW, fixture, config)
         .await;
@@ -717,7 +696,7 @@ async fn a_source_under_the_default_inline_threshold_is_inlined() {
     )
     .unwrap();
     // No `limits:` — the reference default (32000 bytes) inlines it.
-    let fixture = "dialect: claude-code\nsessions:\n  - match_prompt_contains: \"MARKER-NOTES-CONTENT\"\n    outcome: { type: completed, summary: ok }\n";
+    let fixture = "sessions:\n  - match_prompt_contains: \"MARKER-NOTES-CONTENT\"\n    outcome: { type: completed, summary: ok }\n";
     let RunReport { terminal, state: _ } = bench.run(INLINE_CONTEXT_WORKFLOW, fixture).await;
     assert_eq!(terminal, RunTerminal::Finished);
 }
@@ -730,11 +709,7 @@ async fn a_source_under_the_default_inline_threshold_is_inlined() {
 async fn a_gate_that_waits_records_one_run_paused_and_the_gate_records_none() {
     let bench = Bench::new();
     let RunReport { terminal, state: _ } = bench
-        .run_with_interaction(
-            INTERNAL_GATE_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-            &NoInteraction,
-        )
+        .run_with_interaction(INTERNAL_GATE_WORKFLOW, "sessions: []\n", &NoInteraction)
         .await;
     assert!(
         matches!(terminal, RunTerminal::Paused { .. }),

@@ -26,7 +26,7 @@ use yunta_testkit_ui::sandbox::{now, workspace};
 use yunta_ui::{Input, Operation, Outcome, Performer, Request, State};
 
 /// A mock fixture with no sessions: neither workflow opens one.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// What the performer hands back for the operation the opening state asks.
 async fn opened_in(workspace: Workspace) -> Outcome {

@@ -4,8 +4,8 @@
 //! `claude-code` and `codex` each drive their own CLI; `mock` is what CI
 //! exercises the engine against — the two real adapters are each tested
 //! against their own scripted fake binary, never a real LLM in CI. Its map:
-//! `claude_code`, `codex` and `mock` are the adapters; `dialect` names the CLIs
-//! a session can stand for and `session` holds what every adapter shares;
+//! `claude_code`, `codex` and `mock` are the adapters; `driver` holds the
+//! protocol driver contract and runtime registry; `session` holds what every adapter shares;
 //! `action` reads what a tool call does; `mount` puts a session's skills where
 //! its CLI finds them; `failure` reads what a CLI's failure says about a refusal;
 //! `reach` tells whether the service
@@ -30,7 +30,7 @@
 mod action;
 mod claude_code;
 mod codex;
-mod dialect;
+pub mod driver;
 pub mod failure;
 mod forge;
 mod mock;
@@ -40,9 +40,10 @@ mod session;
 
 pub use claude_code::{ClaudeCodeAdapter, ID as CLAUDE_CODE_ID};
 pub use codex::{CodexAdapter, ID as CODEX_ID};
+pub use driver::{build_runtime, AcpDriver, DriverRuntime, ProtocolDriver};
 pub use forge::{GitHubForge, MockForge, MockForgeState, MockPullRequest};
 pub use mock::{
-    registry, FixtureError, MockAdapter, MockEffect, MockFixture, MockOutcome, MockStep,
+    registry, FixtureError, MockDriver, MockEffect, MockFixture, MockOutcome, MockStep,
     OnInterrupt, RunPaths, SessionScript, TurnScript, CLAIMS_FILE as MOCK_CLAIMS_FILE,
     ID as MOCK_ID, MOCK_SESSION_PREFIX,
 };

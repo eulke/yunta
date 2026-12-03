@@ -45,7 +45,7 @@ const FINISHES: &str = "name: done\nnodes:\n  - { id: first, kind: bash, run: \"
 const SIDE: usize = 31;
 
 /// A mock fixture with no sessions: the workflow opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The run `bench` ran, as what the application follows reads it first, and every event
 /// of its log.

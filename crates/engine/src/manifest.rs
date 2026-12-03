@@ -192,7 +192,8 @@ async fn birth(
     let freezing = freeze_origin(&workflow, config, repo, origin).await?;
 
     let (base_commit, base_branch) = base_of(repo, supervision).await?;
-    let loaded_links = loaded_links(repo, &base_commit, supervision).await?;
+    let extra_agent_config = config.provider_protected_paths();
+    let loaded_links = loaded_links(repo, &base_commit, &extra_agent_config, supervision).await?;
     let manifest = Manifest {
         schema_version: <Manifest as yunta_core::persisted::Persisted>::SCHEMA_VERSION,
         workflow_hash: content_hash(&workflow),
@@ -339,6 +340,7 @@ async fn base_of(
 pub(crate) async fn loaded_links(
     repo: &Path,
     base: &CommitSha,
+    extra_agent_config: &[yunta_core::ScopeGlob],
     supervision: crate::process::Supervision<'_>,
 ) -> Result<Vec<LoadedLink>, ManifestError> {
     let listing = ["ls-tree", "-r", "-z", "--full-tree", base.as_str()];
@@ -358,7 +360,7 @@ pub(crate) async fn loaded_links(
     }
     let links = link_texts(repo, base, found, supervision).await?;
     let is_file = |path: &Path| path.to_str().is_some_and(|path| files.contains(path));
-    let fixed = Protected::new(&[], &[])?;
+    let fixed = Protected::with_agent_config(&[], &[], extra_agent_config)?;
     Ok(fixed.loaded(yunta_core::protected::resolved(&links, is_file))?)
 }
 
@@ -458,7 +460,7 @@ mod tests {
         let token = tokio_util::sync::CancellationToken::new();
         let clock = yunta_testkit_core::FixedClock;
         let supervision = crate::process::Supervision::outside_any_run(&token, &clock);
-        let links = loaded_links(clone.path(), &head.parse().unwrap(), supervision)
+        let links = loaded_links(clone.path(), &head.parse().unwrap(), &[], supervision)
             .await
             .unwrap();
 
@@ -482,7 +484,7 @@ mod tests {
         token.cancel();
         let clock = yunta_testkit_core::FixedClock;
         let supervision = crate::process::Supervision::outside_any_run(&token, &clock);
-        let error = loaded_links(repo.path(), &head.parse().unwrap(), supervision)
+        let error = loaded_links(repo.path(), &head.parse().unwrap(), &[], supervision)
             .await
             .expect_err("a stopped git answers nothing");
         assert!(matches!(error, ManifestError::Links(_)), "{error}");
