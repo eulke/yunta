@@ -196,6 +196,14 @@ def handle_host_control_request(msg: dict, session_id: str) -> bool:
                 },
             }
         )
+        if os.environ.get("CLAUDE_STUB_EMIT_INIT_ON_INITIALIZE"):
+            send_json(
+                {
+                    "type": "system",
+                    "subtype": "init",
+                    "session_id": session_id,
+                }
+            )
         return False
     if subtype == "set_permission_mode":
         send_json(

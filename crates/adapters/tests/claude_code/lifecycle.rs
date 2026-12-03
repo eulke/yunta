@@ -220,3 +220,76 @@ async fn isolated_session_preserves_oauth_lookup_and_build_runtime_wires_claude_
         );
     }
 }
+
+#[tokio::test]
+async fn pre_turn_system_init_opens_turn_one_without_false_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = json!([{
+        "emit_init": false,
+        "lines": [
+            {
+                "type": "assistant",
+                "message": { "id": "msg-1", "content": [{ "type": "text", "text": "hello" }] }
+            },
+            { "type": "result", "is_error": false, "result": "done" }
+        ]
+    }]);
+    let script_path = write_script(dir.path(), &script);
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    req.env
+        .plain
+        .insert("CLAUDE_STUB_EMIT_INIT_ON_INITIALIZE".into(), "1".into());
+
+    let mut session = driver()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.session_id().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let events = run_turn(&mut *session, "hello").await.unwrap();
+    close_session(session).await;
+
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::SessionOpened { .. })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Note { text } if text == "hello")));
+    assert!(matches!(events.last(), Some(AgentEvent::Completed { .. })));
+}
+
+#[tokio::test]
+async fn turn_cancel_flushes_and_allows_subsequent_events_drain() {
+    use futures::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_script(dir.path(), &json!([{ "wait_for_cancel": true }]));
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let mut session = driver()
+        .open_session(
+            base_request(dir.path(), &script_path, &rpc_log),
+            allow_all_broker(),
+        )
+        .await
+        .unwrap();
+    let mut turn = session.send_turn(turn_request("cancel")).await.unwrap();
+    {
+        let mut stream = turn.events();
+        let first = stream.next().await;
+        assert!(matches!(first, Some(AgentEvent::SessionOpened { .. })));
+    }
+    turn.cancel().await.unwrap();
+    let remaining = drain_turn(turn).await;
+    close_session(session).await;
+
+    assert!(matches!(remaining.last(), Some(AgentEvent::Failed { .. })));
+    let log = read_rpc_log(&rpc_log);
+    assert!(log.iter().any(|e| {
+        e.pointer("/msg/request/subtype").and_then(|v| v.as_str()) == Some("interrupt")
+    }));
+}

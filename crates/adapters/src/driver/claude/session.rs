@@ -22,7 +22,8 @@ use super::handlers::HandlerCtx;
 use super::handshake::{establish_session, ControlClient, OpenMode};
 use super::parse::TurnParser;
 use super::router::{
-    abort_tasks, clear_active_turn, run_router, run_writer, ActiveTurn, RouterDeps, RouterState,
+    abort_tasks, clear_active_turn, run_router, run_writer, writer_channel, ActiveTurn, RouterDeps,
+    RouterState, WriterTx,
 };
 use super::wire::{interrupt_line, user_turn_line};
 use crate::action::Checkout;
@@ -46,7 +47,7 @@ pub(super) struct ClaudeControlSession {
     session_id: Arc<OnceLock<SessionId>>,
     negotiated: Capabilities,
     handle: SubprocessHandle,
-    stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    stdin_tx: Option<WriterTx>,
     stdin_closed: Arc<AtomicBool>,
     router_state: Arc<Mutex<RouterState>>,
     _handler_ctx: Arc<HandlerCtx>,
@@ -140,7 +141,8 @@ impl ClaudeControlSession {
     fn register_turn(
         &self,
         turn_tx: mpsc::UnboundedSender<AgentEvent>,
-        parser: TurnParser,
+        mut parser: TurnParser,
+        first_turn: bool,
     ) -> bool {
         let mut state = self
             .router_state
@@ -148,6 +150,18 @@ impl ClaudeControlSession {
             .unwrap_or_else(PoisonError::into_inner);
         if state.stdout_closed || self.stdin_closed.load(Ordering::Acquire) {
             return true;
+        }
+        if let Some(init_val) = state.pending_init.take().filter(|_| first_turn) {
+            let outcome = parser.parse_value(&init_val, Some(&self._handler_ctx));
+            for ev in outcome.events {
+                // best-effort: turn receiver stays owned by caller until events() drains
+                let _ = turn_tx.send(ev);
+            }
+            if let Some(term) = outcome.terminal {
+                // best-effort: turn receiver stays owned by caller until events() drains
+                let _ = turn_tx.send(term);
+                return false;
+            }
         }
         state.active_turn = Some(ActiveTurn {
             tx: turn_tx,
@@ -177,7 +191,7 @@ impl ClaudeControlSession {
 
 struct StdioIo {
     handle: SubprocessHandle,
-    stdin_tx: mpsc::UnboundedSender<String>,
+    stdin_tx: WriterTx,
     stdin_closed: Arc<AtomicBool>,
     router_state: Arc<Mutex<RouterState>>,
     handler_ctx_slot: Arc<OnceLock<Arc<HandlerCtx>>>,
@@ -254,7 +268,7 @@ fn wire_stdio_tasks(
     session_id_slot: Arc<OnceLock<SessionId>>,
     broker: Arc<dyn PolicyBroker>,
 ) -> StdioIo {
-    let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = writer_channel();
     let stdin_closed = Arc::new(AtomicBool::new(false));
     let router_state = Arc::new(Mutex::new(RouterState::new()));
     let writer_task = tokio::spawn(run_writer(
@@ -334,7 +348,7 @@ impl AgentSession for ClaudeControlSession {
         let first_turn = self.turns_sent == 0;
         let (turn_tx, turn_rx) = mpsc::unbounded_channel();
         let parser = self.build_turn_parser(first_turn);
-        let pipe_dead = self.register_turn(turn_tx, parser);
+        let pipe_dead = self.register_turn(turn_tx, parser, first_turn);
         let line = user_turn_line(self.session_id.get(), &turn.prompt);
         let pipe_dead = pipe_dead
             || self.stdin_closed.load(Ordering::Acquire)
@@ -348,7 +362,7 @@ impl AgentSession for ClaudeControlSession {
         }
         self.turns_sent += 1;
         Ok(Box::new(ClaudeControlTurn {
-            rx: Some(turn_rx),
+            rx: turn_rx,
             stdin_tx: self.stdin_tx.clone(),
             router_state: Arc::clone(&self.router_state),
             next_id: Arc::clone(&self.next_id),
@@ -417,8 +431,8 @@ impl AgentSession for ClaudeControlSession {
 }
 
 struct ClaudeControlTurn {
-    rx: Option<mpsc::UnboundedReceiver<AgentEvent>>,
-    stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    rx: mpsc::UnboundedReceiver<AgentEvent>,
+    stdin_tx: Option<WriterTx>,
     router_state: Arc<Mutex<RouterState>>,
     next_id: Arc<AtomicU64>,
 }
@@ -426,12 +440,9 @@ struct ClaudeControlTurn {
 #[async_trait]
 impl Turn for ClaudeControlTurn {
     fn events(&mut self) -> BoxStream<'_, AgentEvent> {
-        match self.rx.take() {
-            Some(rx) => Box::pin(stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|ev| (ev, rx))
-            })),
-            None => Box::pin(stream::empty()),
-        }
+        Box::pin(stream::unfold(&mut self.rx, |rx| async move {
+            rx.recv().await.map(|ev| (ev, rx))
+        }))
     }
 
     async fn cancel(&mut self) -> Result<()> {
@@ -447,8 +458,7 @@ impl Turn for ClaudeControlTurn {
         if has_active {
             let req_num = self.next_id.fetch_add(1, Ordering::Relaxed);
             let line = interrupt_line(&format!("req-{req_num}"));
-            // best-effort: child stdin may already be closed before cancellation
-            let _ = tx.send(line);
+            tx.send_and_flush(line).await;
         }
         Ok(())
     }

@@ -19,6 +19,46 @@ use super::parse::{LineOutcome, TurnParser};
 use super::wire::{control_response_err_line, parse_incoming, ControlError, Incoming};
 use crate::driver::policy::verify_write_target;
 
+pub(super) struct OutboundLine {
+    pub line: String,
+    pub flushed: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+pub(super) struct WriterTx(mpsc::UnboundedSender<OutboundLine>);
+
+impl WriterTx {
+    pub(super) fn send(
+        &self,
+        line: String,
+    ) -> std::result::Result<(), mpsc::error::SendError<OutboundLine>> {
+        self.0.send(OutboundLine {
+            line,
+            flushed: None,
+        })
+    }
+
+    pub(super) async fn send_and_flush(&self, line: String) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .0
+            .send(OutboundLine {
+                line,
+                flushed: Some(ack_tx),
+            })
+            .is_ok()
+        {
+            // best-effort: writer task may stop if child stdin closes
+            let _ = ack_rx.await;
+        }
+    }
+}
+
+pub(super) fn writer_channel() -> (WriterTx, mpsc::UnboundedReceiver<OutboundLine>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (WriterTx(tx), rx)
+}
+
 pub(super) struct ActiveTurn {
     pub tx: mpsc::UnboundedSender<AgentEvent>,
     pub parser: TurnParser,
@@ -28,6 +68,7 @@ pub(super) struct RouterState {
     pub pending_controls:
         HashMap<String, oneshot::Sender<std::result::Result<Value, ControlError>>>,
     pub active_turn: Option<ActiveTurn>,
+    pub pending_init: Option<Value>,
     pub stdout_closed: bool,
 }
 
@@ -36,6 +77,7 @@ impl RouterState {
         Self {
             pending_controls: HashMap::new(),
             active_turn: None,
+            pending_init: None,
             stdout_closed: false,
         }
     }
@@ -65,12 +107,17 @@ pub(super) fn abort_tasks(
 
 pub(super) async fn run_writer(
     mut stdin: ChildStdin,
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut rx: mpsc::UnboundedReceiver<OutboundLine>,
     closed: Arc<AtomicBool>,
     state: Arc<Mutex<RouterState>>,
 ) {
-    while let Some(line) = rx.recv().await {
-        if let Err(err) = write_json_line(&mut stdin, &line).await {
+    while let Some(item) = rx.recv().await {
+        let res = write_json_line(&mut stdin, &item.line).await;
+        if let Some(ack) = item.flushed {
+            // best-effort: caller may have stopped awaiting flush ACK
+            let _ = ack.send(());
+        }
+        if let Err(err) = res {
             tracing::debug!(%err, "Claude stream-json stdin writer stopped");
             break;
         }
@@ -87,7 +134,7 @@ async fn write_json_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<
 }
 
 pub(super) struct RouterDeps {
-    pub stdin_tx: mpsc::UnboundedSender<String>,
+    pub stdin_tx: WriterTx,
     pub state: Arc<Mutex<RouterState>>,
     pub session_id_slot: Arc<OnceLock<SessionId>>,
     pub handler_ctx_slot: Arc<OnceLock<Arc<HandlerCtx>>>,
@@ -165,19 +212,44 @@ async fn handle_stream_line(deps: &RouterDeps, value: &Value) {
     }
 }
 
+fn is_system_init(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("system")
+        && value.get("subtype").and_then(Value::as_str) == Some("init")
+}
+
 fn parse_active_stream_line(
     deps: &RouterDeps,
     value: &Value,
 ) -> Option<(LineOutcome, mpsc::UnboundedSender<AgentEvent>)> {
-    let mut guard = deps.state.lock().unwrap_or_else(PoisonError::into_inner);
-    let turn = guard.active_turn.as_mut()?;
-    let handler_ctx = deps.handler_ctx_slot.get().map(Arc::as_ref);
-    let outcome = turn.parser.parse_value(value, handler_ctx);
-    let tx = turn.tx.clone();
-    if outcome.terminal.is_some() {
-        guard.active_turn = None;
+    let early_sid = {
+        let mut guard = deps.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(turn) = guard.active_turn.as_mut() {
+            let handler_ctx = deps.handler_ctx_slot.get().map(Arc::as_ref);
+            let outcome = turn.parser.parse_value(value, handler_ctx);
+            let tx = turn.tx.clone();
+            if outcome.terminal.is_some() {
+                guard.active_turn = None;
+            }
+            return Some((outcome, tx));
+        }
+        if is_system_init(value) && guard.pending_init.is_none() {
+            guard.pending_init = Some(value.clone());
+            value
+                .get("session_id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<SessionId>().ok())
+        } else {
+            None
+        }
+    };
+    if let Some(sid) = early_sid {
+        // best-effort: session_id_slot is populated once from pre-turn system/init
+        let _ = deps.session_id_slot.set(sid.clone());
+        if let Some(ctx) = deps.handler_ctx_slot.get() {
+            ctx.set_session_id(&sid);
+        }
     }
-    Some((outcome, tx))
+    None
 }
 
 async fn notify_written_files(
