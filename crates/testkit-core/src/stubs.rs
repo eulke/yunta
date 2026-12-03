@@ -22,7 +22,7 @@ pub fn codex() -> PathBuf {
 /// The fake `claude` binary, by absolute path. Its prefix is
 /// `CLAUDE_STUB`.
 pub fn claude_code() -> PathBuf {
-    stub("claude_code_stub.sh")
+    stub("claude_control_stub.py")
 }
 
 /// The fake ACP binary, by absolute path. Its prefix is `ACP_STUB`.

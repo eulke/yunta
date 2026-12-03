@@ -33,7 +33,7 @@ leaves a run that stands running for good, on every interface. The hand-off owns
 the child holds the run, or say the child is gone.
 
 ### A skill a run revises is not the one its later sessions load
-Paths: `crates/engine/src/frozen/**`, `crates/adapters/src/mount.rs`, `crates/engine/src/run/session_plan.rs`
+Paths: `crates/engine/src/frozen/**`, `crates/engine/src/run/session_plan.rs`
 A run freezes each skill when it is born and mounts that copy in every session, so a node that rewrites a skill's
 source under `.yunta/skills/` changes the next run, not the rest of this one. Using the revision within the run
 needs the engine to own it: a revision recorded in the log, frozen and mounted from there, with each adapter
@@ -95,13 +95,6 @@ of which the application's own crates are about 90 KB. The growth is the perform
 the API's async paths and the readers of tasks, questions and specs through `serde_path_to_error`. Not known: how
 much of it is a second copy of what the CLI's commands already instantiate. A symbol by symbol diff of the two
 builds answers that before any change.
-
-### A Claude Code session needs what `--bare` skips
-Paths: `crates/adapters/src/claude_code/mod.rs`
-The adapter starts a session with `-p` and names no mode. Claude Code's guide to `-p` says `--bare` becomes
-what it does when none is named. On 2.1.326 a bare session reads no login but `ANTHROPIC_API_KEY`, so one started
-on a logged-in machine ends with `Not logged in`; its help says it finds no instruction file or user settings.
-Not decided: what the adapter passes so a session keeps both whichever the CLI's default.
 
 ### The repository's checks wait on builds they do not need
 Paths: `xtask/Cargo.toml`, `xtask/src/smells.rs`, `xtask/src/smells/**`, `xtask/src/docs/about.rs`

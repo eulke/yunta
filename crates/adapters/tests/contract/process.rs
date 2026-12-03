@@ -75,7 +75,7 @@ pub async fn a_dead_sessions_stderr_tail_never_carries_a_value_from_its_env(subj
     assert_eq!(tail, ["auth failed for bearer [redacted]"]);
 }
 
-/// The prompt reaches the CLI on stdin, whole, and never on its argument list.
+/// The prompt reaches the CLI on stdin inside a JSON `user` message, and never on its argument list.
 pub async fn prompt_travels_by_stdin_never_argv(subject: &dyn Subject) {
     let (dir, mut req) = fresh();
     let prompt = "the whole brief, with a --flag-looking line";
@@ -88,7 +88,15 @@ pub async fn prompt_travels_by_stdin_never_argv(subject: &dyn Subject) {
     let argv = tokio::fs::read_to_string(&args).await.unwrap();
     assert!(!argv.contains("the whole brief"), "{argv}");
     let read = tokio::fs::read_to_string(&stdin).await.unwrap();
-    assert_eq!(read, prompt);
+    let saw_user_prompt = read.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .is_some_and(|v| {
+                v.get("type").and_then(|t| t.as_str()) == Some("user")
+                    && v.pointer("/message/content").and_then(|c| c.as_str()) == Some(prompt)
+            })
+    });
+    assert!(saw_user_prompt, "prompt missing from JSON stdin:\n{read}");
 }
 
 /// The CLI starts with the session's mark in its environment, which every

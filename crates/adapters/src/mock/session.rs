@@ -1,6 +1,5 @@
 //! The handle a played session is returned as: the stream the engine reads,
-//! the two stops that end its player, and the hold on what its launch set up.
-//! Dropping it ends the player; releasing it takes back the launch's mounts.
+//! and the two stops that end its player. Dropping it ends the player.
 //! The adapter's record of the sessions it opened sits here too: what each
 //! was asked, which the tests read back, and the ledger of what it claimed
 //! when its caller keeps one, so a mock built later goes on from there.
@@ -16,7 +15,6 @@ use yunta_core::events::SessionExit;
 use yunta_core::port::{
     AgentEvent, AgentSession, PolicyBroker, RunToolsEndpoint, SessionOpenRequest, Turn, TurnRequest,
 };
-use yunta_core::process::subprocess::Held;
 use yunta_core::{
     AdapterError, AgentName, Capabilities, FenceLevel, ModelName, Pid, ProviderId, SessionId,
     TieredCapabilities,
@@ -41,7 +39,6 @@ pub(super) struct SessionShared {
     pub(super) req: SessionOpenRequest,
     pub(super) broker: Arc<dyn PolicyBroker>,
     pub(super) checkout: Checkout,
-    pub(super) held: Box<dyn Held>,
 }
 
 /// The subset of [`MockDriver`] shared with its opened sessions.
@@ -61,8 +58,7 @@ struct ClaimedScript {
 }
 
 /// A logical multi-turn mock session: claims its [`SessionScript`](super::fixture::SessionScript) on Turn 1
-/// using `turn.prompt`, plays each `turns[turn_idx]` as a [`MockTurn`], and
-/// holds launch mounts until `release()` or drop.
+/// using `turn.prompt`, and plays each `turns[turn_idx]` as a [`MockTurn`].
 pub(super) struct MockSession {
     shared: Arc<MockShared>,
     session_id: SessionId,
@@ -78,7 +74,6 @@ pub(super) struct MockSession {
     left: Option<StandIn>,
     playing: Arc<AtomicBool>,
     player: Option<tokio::task::JoinHandle<()>>,
-    held: Option<Box<dyn Held>>,
 }
 
 /// One turn of a [`MockSession`]: streams that turn's events and cancels via
@@ -119,7 +114,6 @@ pub(super) fn open(shared: SessionShared) -> Box<dyn AgentSession> {
         left: None,
         playing: Arc::new(AtomicBool::new(false)),
         player: None,
-        held: Some(shared.held),
     })
 }
 
@@ -339,13 +333,10 @@ impl AgentSession for MockSession {
         self.stand_in.as_ref().map(StandIn::group)
     }
 
-    /// Takes back what the launch set up for this session.
+    /// Ends any stand-in process left from the session.
     async fn release(&mut self) -> yunta_core::Result<()> {
         self.end_stand_in_when_done();
-        match self.held.take() {
-            Some(held) => held.release(),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Nothing, because there is no process — and a record that the
