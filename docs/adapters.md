@@ -5,7 +5,7 @@ An adapter is the integration with one coding-agent CLI. Yunta ships three:
 | Adapter | What it does | Requires |
 |---|---|---|
 | `claude-code` | Spawns the `claude` CLI headless and streams its output into the engine. | `claude` on `PATH`, authenticated. |
-| `codex` | Spawns the `codex` CLI headless the same way. | `codex` on `PATH`, authenticated. |
+| `codex` | Runs a persistent `codex app-server --stdio` JSON-RPC session across turns, mediating approvals and token updates in-process. | `codex` on `PATH` (>= 0.157.0), authenticated. |
 | `mock` | Replays a scripted YAML fixture — no process spawned, no network, no LLM. | Nothing. |
 
 A workflow node never names one of these directly — it names a **role**
@@ -43,10 +43,10 @@ refusal lists the providers the config names that this binary builds.
 
 A candidate can say how long its model reasons with `effort:` — `low`,
 `medium`, `high` or `xhigh`, the levels both CLIs accept — and a node can say
-its own, which wins. `claude-code` receives it as `--effort` and `codex` as
-`-c model_reasoning_effort`, a resumed session included; absent, each CLI
-reasons as it would on its own. Each session's level is on the log, in
-`agent_session_opened`.
+its own, which wins. `claude-code` receives it as `--effort` and `codex` via
+`model_reasoning_effort` in `thread/start`/`thread/resume` and `effort` in
+`turn/start`; absent, each CLI reasons as it would on its own. Each session's
+level is on the log, in `agent_session_opened`.
 
 ```yaml
 runners:
@@ -76,11 +76,11 @@ The front matter holds `name`, which matches the file, and `description`, for
 people; the body is the instructions. The model is the runner's, because a
 model belongs to one provider, and the tools are the permission profile's —
 a definition that names either is refused. `claude-code` hands the
-instructions to the CLI with `--append-system-prompt-file`, and `codex` with
-`-c developer_instructions=…`, on its command line, where `ps` lists them to
-anyone who can list the machine's processes, so keep secrets out of a
-definition. An agent that resolves to no definition refuses the run before it
-is created, naming where it looked.
+instructions to the CLI with `--append-system-prompt-file`, and `codex` passes
+them over JSON-RPC as `developerInstructions` on `thread/start` and
+`thread/resume`. Keep secrets out of a definition so sensitive values never
+reach prompts or command lines. An agent that resolves to no definition refuses
+the run before it is created, naming where it looked.
 
 A run freezes each definition it uses when it is created. Yunta reads the
 definition from the working tree the run is created in, committed or not: under
@@ -106,14 +106,16 @@ enforce, and each session's opening says which:
 | Adapter | How it fences | What it covers |
 |---|---|---|
 | `claude-code` | Commands and tool writes stay inside the CLI's sandbox (`FenceLevel::Filesystem`); the close-time diff enforces exact `scope:` and protected paths. | Commands and file tools by directory — the worktree, the run's directories and the temporary directories under `edit` with the `workspace-write` sandbox (the default); the run's directories and the temporary directories under `read-only`, and under `edit` with the `read-only` sandbox; anything under `full`, and under `edit` with `danger-full-access`. |
-| `codex` | Commands and patches stay inside the CLI's sandbox (`FenceLevel::Filesystem`); the close-time diff enforces exact `scope:` and protected paths. | Commands and file tools by directory — the worktree, the run's directories and the temporary directories under `edit` with the `workspace-write` sandbox (the default); the run's directories and the temporary directories under `read-only`, and under `edit` with the `read-only` sandbox; anything under `full`, and under `edit` with `danger-full-access`. |
+| `codex` | Asks the engine's in-memory `PolicyBroker` before each file change and command execution (`FenceLevel::ToolCalls`), while the thread profile/sandbox confines shell commands on the OS side. | File changes and commands checked against `scope:`, protected paths, symlinks, and command permissions in-process; commands additionally confined under `yunta-session` (`:workspace` / `:read-only`) or `danger-full-access`. |
 | `mock` | Asks the engine's in-memory `PolicyBroker` before each scripted write when configured with tool-call fencing; narrowed to a filesystem fence, it skips denied writes and reports nothing, as a sandbox does. | Tool calls when fenced per tool; directory sandbox otherwise. |
 
 Every session also loads its person's own configuration of the CLI — settings,
 extensions, MCP servers, hooks — unless its node says `cli_config: isolated`, which
 leaves it with only what the run mounts (`--setting-sources ""` and
-`--strict-mcp-config` for `claude-code`, `--ignore-user-config` and `--ignore-rules`
-for `codex`). A tool of an MCP server the session loads that way is not formatted
+`--strict-mcp-config` for `claude-code`, and an isolated `CODEX_HOME` inside the
+session's scratch directory for `codex`, copying `auth.json` from `$HOME/.codex`
+when present while keeping `$HOME` intact so toolchains remain functional; host
+`$HOME/.agents/skills` discovery lies outside `CODEX_HOME` isolation). A tool of an MCP server the session loads that way is not formatted
 per write: the close judges what it wrote like any other write. The trees a CLI
 loads that configuration from inside a checkout — `.claude/**` and `.mcp.json` for
 `claude-code`, `.codex/**` and `.agents/skills/**` for `codex`, plus any
@@ -156,13 +158,13 @@ session names the temporary directories among its roots, so its coverage is
 never `exact`.
 
 No adapter reports a denial of its CLI's sandbox, so none writes one to the log.
-Claude returns a command its sandbox refuses as an ordinary failed tool result,
-and Codex 0.157.0 emits no item for one. Drivers that mediate file tools through
-the engine's in-memory `PolicyBroker` record each refusal as `write_refused`
-directly inside the engine process, with no external hook subprocess, socket, or
-hook timeout. When the project's `format:` covers paths modified during a session,
-each recorded path is formatted in-process (`write_formatted`). Close-time checks
-judge the final diff against `scope:` and protected paths.
+Claude returns a command its sandbox refuses as an ordinary failed tool result.
+Drivers that mediate file tools through the engine's in-memory `PolicyBroker`
+(`codex` and `acp`) record each refusal as `write_refused` directly inside the
+engine process, with no external hook subprocess, socket, or hook timeout. When
+the project's `format:` covers paths modified during a session, each recorded
+path is formatted in-process (`write_formatted`). Close-time checks judge the
+final diff against `scope:` and protected paths.
 
 Whatever the adapter, the session's prompt reaches the CLI on its standard
 input, never as a command-line argument, so it is not readable from the
@@ -232,12 +234,12 @@ system: under `read-only` they write nothing of the checkout, under `edit` they
 write the checkout and the run's directories (under the `read-only` sandbox, only
 the run's directories), and under `full` nothing confines them. Under every
 profile the commands may also write the temporary directories, `$TMPDIR` and
-`/tmp`. Codex applies a confined session's permissions through a
-profile of its own, `yunta-session`, which that session names; a session that is
-not confined runs under `--sandbox danger-full-access`, which has no profile.
+`/tmp`. Codex receives a confined session's permissions through a named profile
+`yunta-session` in `thread/start`/`thread/resume` (`config.permissions.yunta-session`);
+an unconfined session sets `sandbox: "danger-full-access"` without a profile.
 Claude Code takes the same permissions through the `sandbox` setting of its
-session, and an unconfined session has none. The Codex profile's keys were
-measured on Codex 0.157.0, so `yunta doctor` reports an older Codex, or one whose
+session, and an unconfined session has none. The Codex profile's keys require
+Codex 0.157.0 or newer, so `yunta doctor` reports an older Codex, or one whose
 version it cannot read, as unhealthy. Whether a session's commands reach the
 network — loopback included — is the node's `network:`, else the project's
 `permissions.network.default`, else open, and only a session that writes its
@@ -258,11 +260,13 @@ minutes, so a session is not lost to a laptop that wakes briefly and sleeps
 again.
 
 A session ends with nothing its CLI started left running. One that finishes its
-turn is killed as soon as its last line is read, with no interrupt; one the
-engine ends before its own end, on a cancel, at its timeout or at its budget, is
-interrupted and then killed. A Codex turn ends on `turn.completed` or
-`turn.failed`, as Codex decides: the `error` line Codex prints while it retries a
-lost connection ends nothing, and the run does not record it.
+turn is killed once its session completes, with no interrupt; one the engine
+ends before its own end, on a cancel, at its timeout or at its budget
+(including mid-turn token caps via `thread/tokenUsage/updated`), sends
+`turn/interrupt` (when supported), interrupts with `SIGINT`, and then kills. A
+Codex turn ends on `turn/completed`, as Codex decides: an `error` notification
+with `willRetry: true` that Codex emits while it retries a lost connection ends
+nothing, and the run does not record it.
 
 Every end, the interrupt included, closes three things in order. First, the
 process groups under the CLI's own, found by following parent links while the
@@ -472,12 +476,13 @@ same thing:
   resumed one included, gets a listener and a token of its own — and
   carries the tools a node uses to post findings and submit documents.
 
-When Codex receives that per-run endpoint, Yunta sets
-`mcp_servers.yunta-run.default_tools_approval_mode="approve"` for the spawned
-CLI so its run tools can be called. The bearer token is passed through the
-process environment; the CLI arguments contain only the environment variable's
-name. Claude Code allows the run tools through its `--allowedTools` list, and
-the mock adapter calls the server directly.
+When Codex receives that per-run endpoint, Yunta passes
+`config.mcp_servers.yunta-run` on `thread/start` and `thread/resume` with
+`default_tools_approval_mode = "approve"` so its run tools can be called. The
+bearer token is passed through the process environment; RPC parameters carry
+only `bearer_token_env_var = "YUNTA_RUN_TOOLS_TOKEN"`. Claude Code allows the
+run tools through its `--allowedTools` list, and the mock adapter calls the
+server directly.
 
 A CLI merges both entries into one table by key, so the per-run server
 carries a name of its own: registering the control plane as `yunta` — the

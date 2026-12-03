@@ -300,6 +300,13 @@ impl Bench {
         self
     }
 
+    /// Sets the ambient `$HOME` seen by runs created on this bench, without
+    /// mutating the test process environment.
+    pub fn with_home(mut self, home: impl Into<std::path::PathBuf>) -> Self {
+        self.ambient.get_or_insert_with(Default::default).home = Some(home.into());
+        self
+    }
+
     /// Cancels the run when `cancel` fires — the token a `yunta cancel`
     /// from another process trips.
     pub fn with_cancel(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {

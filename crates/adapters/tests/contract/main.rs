@@ -8,6 +8,7 @@
 mod acp_subject;
 mod actions;
 mod cases;
+mod codex_subject;
 mod process;
 mod read_back;
 mod retry;
@@ -17,7 +18,8 @@ mod turns;
 mod wire;
 
 use acp_subject::AcpSubject;
-use subject::{ClaudeCodeSubject, CodexSubject, MockSubject};
+use codex_subject::CodexSubject;
+use subject::{ClaudeCodeSubject, MockSubject};
 
 /// Expands every contract case as a test of one module: `<module>::<case>`.
 /// A subject given process macros runs its process cases too.
@@ -223,5 +225,5 @@ adapter_contract!(
     process_cases,
     cli_flag_cases
 );
-adapter_contract!(codex, CodexSubject, process_cases, cli_flag_cases);
+adapter_contract!(codex, CodexSubject, process_cases);
 adapter_contract!(acp, AcpSubject, process_cases);

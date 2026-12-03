@@ -54,6 +54,7 @@ pub fn request(cwd: PathBuf) -> SessionOpenRequest {
         env: SessionEnv::default(),
         // A stub CLI is named by its path, which no search is needed for.
         search_path: yunta_core::process::SearchPath::default(),
+        home: None,
         fence: Fence::everything(Advice::ReportFinding),
         budget: Budget::default(),
         provider_settings: serde_json::Map::new(),

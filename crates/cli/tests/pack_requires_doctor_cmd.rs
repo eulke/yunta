@@ -311,7 +311,7 @@ fn doctor_session_refuses_a_reply_without_the_questions_submission() {
     ).unwrap();
     std::fs::write(
         repo.join(".codex-stub-lines.jsonl"),
-        "{\"type\":\"thread.started\",\"thread_id\":\"doctor-no-delivery\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}\n",
+        "{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"doctor-no-delivery\",\"turnId\":\"turn-1\",\"tokenUsage\":{\"total\":{\"inputTokens\":1,\"outputTokens\":1},\"last\":{\"inputTokens\":1,\"outputTokens\":1}}}}\n{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"doctor-no-delivery\",\"turn\":{\"id\":\"turn-1\",\"items\":[],\"status\":\"completed\"}}}\n",
     ).unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "project"]);

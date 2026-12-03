@@ -47,13 +47,6 @@ in two laps and one fixed in four pass alike. The shape to add: `nodes: {<id>: {
 plain state, `events: [{<kind>: {count}}]` and `never: [{<kind>: {<field>: <value>}}]`, each read off the
 replayed log the case already derives.
 
-### A Codex session meets the run's token cap only when it ends
-Paths: `crates/adapters/src/codex/mod.rs`, `crates/adapters/src/codex/parse.rs`
-Codex reports a turn's usage on `turn.completed` alone, so its adapter declares no `mid_session_token_cap`: the
-run's token cap ends a Codex session only once it completes, where a Claude Code session is cut as it passes the
-cap. Every adapter offers the same features, so this is a gap to close, which needs a usage reading Codex gives
-while its turn runs.
-
 ### A composed run's stack grows with every level of composition
 Paths: `crates/engine/src/run/workflow_exec/**`, `crates/testkit/src/stack.rs`
 A run that composes awaits its child's run inside its own, so each level nests in the one above and the stack a
