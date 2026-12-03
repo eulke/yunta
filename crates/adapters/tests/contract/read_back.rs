@@ -70,47 +70,6 @@ pub(super) fn read_claude(played: &Played) -> Asks {
     }
 }
 
-/// What a codex session asks, read back from its flags and from its `-c`
-/// overrides, which are TOML assignments read together as one document.
-pub(super) fn read_codex(played: &Played) -> Asks {
-    let argv = &played.argv;
-    let overrides: Vec<&str> = argv
-        .windows(2)
-        .filter_map(|pair| match pair {
-            [flag, value] if flag == "-c" => Some(value.as_str()),
-            _ => None,
-        })
-        .collect();
-    let config: toml::Table =
-        toml::from_str(&overrides.join("\n")).expect("the -c overrides read as TOML");
-    let text = |key: &str| {
-        config
-            .get(key)
-            .and_then(toml::Value::as_str)
-            .map(str::to_string)
-    };
-    let permissions = config.get("permissions");
-    let profile = permissions.and_then(|table| table.get("yunta-session"));
-    let enabled = profile
-        .and_then(|table| table.get("network")?.get("enabled"))
-        .and_then(toml::Value::as_bool);
-    let base = profile.and_then(|table| table.get("extends"));
-    let sandbox = flag_value(argv, "--sandbox").or(match base.and_then(toml::Value::as_str) {
-        Some(":read-only") => Some("read-only"),
-        Some(":workspace") => Some("workspace-write"),
-        _ => None,
-    });
-    Asks {
-        sandbox: sandbox.map(str::to_string),
-        network: enabled.unwrap_or(true),
-        effort: text("model_reasoning_effort"),
-        model: flag_value(argv, "--model").map(str::to_string),
-        isolated: argv.iter().any(|arg| arg == "--ignore-user-config")
-            && argv.iter().any(|arg| arg == "--ignore-rules"),
-        instructions: text("developer_instructions"),
-    }
-}
-
 fn flag_value<'a>(argv: &'a [String], name: &str) -> Option<&'a str> {
     let at = argv.iter().position(|arg| arg == name)?;
     argv.get(at + 1).map(String::as_str)

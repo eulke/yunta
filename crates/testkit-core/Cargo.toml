@@ -31,3 +31,7 @@ futures.workspace = true
 # A scripted CLI announces its grandchild's pid through a fifo the test
 # opens without blocking the runtime it is asserting on.
 tokio = { workspace = true, features = ["rt", "fs", "io-util", "time"] }
+
+[dev-dependencies]
+# Unit tests drive async session helpers with `#[tokio::test]`.
+tokio = { workspace = true, features = ["macros"] }

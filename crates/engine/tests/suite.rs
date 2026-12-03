@@ -27,6 +27,7 @@ mod check_scope_expansion;
 mod checkout_choice;
 mod checkout_pool;
 mod checkout_pool_shared;
+mod codex_integration;
 mod commit_trailers;
 mod commit_tree;
 mod common;

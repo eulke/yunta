@@ -560,10 +560,12 @@ an empty `~/.yunta/knowledge/`.
 `skills:` on a node (or under `node_defaults`, and `skills.always` in the config for
 every session) names skills by their directory under `skills.paths`, which is
 `.yunta/skills` unless the config says otherwise. A run freezes each skill it names
-when it is created, and every session mounts that frozen copy where its CLI loads
-skills — `.claude/skills/` for Claude Code, `.agents/skills/` for Codex — so each
-session of the run reads the same skill. No run writes those mount roots: they are
-what the CLIs load as their own configuration.
+when it is created: `claude-code` mounts that frozen copy under `.claude/skills/`,
+while `codex` and `acp` receive skills over protocol (`skills/extraRoots/set` and
+`SkillUserInput` for `codex`) and `yunta-run` MCP resources without staging
+symlinks in the worktree, so each session of the run reads the same skill. No
+run writes `.claude/skills/` or `.agents/skills/`: they are what the CLIs load
+as their own configuration.
 
 ### Iterating a skill
 

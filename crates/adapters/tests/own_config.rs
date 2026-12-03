@@ -1,7 +1,7 @@
 //! The configuration trees each agent CLI owns, which no session of a run
 //! writes: a file under a tree is covered by the tree's own glob.
 
-use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter};
+use yunta_adapters::{ClaudeCodeAdapter, CodexAppServerDriver};
 use yunta_core::port::ProviderRuntime;
 use yunta_core::ProviderConfig;
 
@@ -12,8 +12,8 @@ fn claude() -> ClaudeCodeAdapter {
     })
 }
 
-fn codex() -> CodexAdapter {
-    CodexAdapter::new(&ProviderConfig {
+fn codex() -> CodexAppServerDriver {
+    CodexAppServerDriver::new(&ProviderConfig {
         command: Some(yunta_testkit_core::stubs::codex()),
         ..ProviderConfig::default()
     })
@@ -48,7 +48,7 @@ fn of_agents_codex_owns_only_the_skills_root() {
 /// Every tree an adapter declares as its own is one every run protects, and
 /// every tree a run protects as an agent's is some adapter's: a new adapter
 /// whose trees the protected set does not hold fails here.
-/// Reached by: `crates/adapters/src/claude_code/mod.rs`, `crates/adapters/src/codex/mod.rs`,
+/// Reached by: `crates/adapters/src/claude_code/mod.rs`, `crates/adapters/src/driver/codex/mod.rs`,
 /// `crates/core/src/protected.rs`
 #[test]
 fn every_run_protects_exactly_the_trees_the_adapters_declare() {

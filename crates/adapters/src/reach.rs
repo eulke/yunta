@@ -73,7 +73,7 @@ mod tests {
         let settings = yunta_core::ProviderConfig::default();
         let adapters: [Box<dyn ProviderRuntime>; 2] = [
             Box::new(crate::ClaudeCodeAdapter::new(&settings)),
-            Box::new(crate::CodexAdapter::new(&settings)),
+            Box::new(crate::CodexAppServerDriver::new(&settings)),
         ];
         for adapter in adapters {
             for proxy in PROXY_VARS {

@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use tokio::signal::unix::{signal, Signal, SignalKind};
-use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter, MockDriver};
+use yunta_adapters::{ClaudeCodeAdapter, MockDriver};
 use yunta_core::port::{AgentEvent, ProviderRuntime, SessionOpenRequest};
 use yunta_core::{Capabilities, FenceLevel, ProviderConfig, RunTool, ToolNaming};
 use yunta_testkit_core::adapter::{allow_all_broker, drain_turn, turn_request, write_lines};
 use yunta_testkit_core::stubs;
 
-use super::read_back::{mock_fixture, read_claude, read_codex};
+use super::read_back::{mock_fixture, read_claude};
 use super::wire;
 
 /// What one played session produced: the events its adapter emitted, the
@@ -174,9 +174,6 @@ pub struct MockSubject;
 /// The real claude-code adapter, driving its scripted stub.
 pub struct ClaudeCodeSubject;
 
-/// The real codex adapter, driving its scripted stub.
-pub struct CodexSubject;
-
 #[async_trait::async_trait]
 impl Subject for MockSubject {
     fn name(&self) -> &'static str {
@@ -320,61 +317,6 @@ impl Subject for ClaudeCodeSubject {
     }
 }
 
-#[async_trait::async_trait]
-impl Subject for CodexSubject {
-    fn name(&self) -> &'static str {
-        "codex"
-    }
-
-    fn adapter(&self, mut config: ProviderConfig) -> Box<dyn ProviderRuntime> {
-        catch_interrupt();
-        if config.command.is_none() {
-            config.command = Some(stubs::codex());
-        }
-        Box::new(CodexAdapter::new(&config))
-    }
-
-    async fn play_with_prompt(
-        &self,
-        cwd: &Path,
-        req: SessionOpenRequest,
-        prompt: &str,
-        script: &Script,
-    ) -> Played {
-        play_stub(self, cwd, req, prompt, &[wire::codex_lines(script)])
-            .await
-            .into_iter()
-            .next()
-            .expect("one turn played")
-    }
-
-    async fn play_turns(
-        &self,
-        cwd: &Path,
-        req: SessionOpenRequest,
-        turns: &[Script],
-    ) -> Vec<Played> {
-        let turn_lines: Vec<Vec<String>> = turns.iter().map(wire::codex_lines).collect();
-        play_stub(self, cwd, req, "turn", &turn_lines).await
-    }
-
-    fn read_back(&self, played: &Played) -> Asks {
-        read_codex(played)
-    }
-
-    fn version(&self) -> &'static str {
-        "0.157.0"
-    }
-
-    fn expected_capabilities(&self) -> Capabilities {
-        codex_capabilities()
-    }
-
-    fn stub_var(&self, knob: &str) -> String {
-        format!("CODEX_STUB_{knob}")
-    }
-}
-
 /// What claude-code declares: filesystem fence and `McpPrefixed` run tools.
 pub(super) fn claude_capabilities() -> Capabilities {
     Capabilities {
@@ -388,16 +330,6 @@ pub(super) fn claude_capabilities() -> Capabilities {
         network_isolation: true,
         tool_naming: ToolNaming::McpPrefixed,
         mid_session_token_cap: true,
-    }
-}
-
-/// What codex declares: the same set as claude-code, with its run tools
-/// named with the server's `-` written `_`, and no mid-session token cap.
-fn codex_capabilities() -> Capabilities {
-    Capabilities {
-        tool_naming: ToolNaming::McpPrefixedUnderscored,
-        mid_session_token_cap: false,
-        ..claude_capabilities()
     }
 }
 
