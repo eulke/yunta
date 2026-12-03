@@ -325,3 +325,51 @@ async fn v2_object_valued_fs_and_permissions_capabilities_preserve_tool_fence() 
     close_session(session).await;
     assert_eq!(caps.fence, FenceLevel::ToolCalls);
 }
+
+async fn open_v2_caps(caps_json: serde_json::Value, log_name: &str) -> yunta_core::Capabilities {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_script(dir.path(), &json!([]));
+    let rpc_log = dir.path().join(log_name);
+    let driver = acp_driver(HashMap::from([
+        ("ACP_STUB_PROTOCOL_MODE".into(), "v2".into()),
+        ("ACP_STUB_CAPABILITIES_JSON".into(), caps_json.to_string()),
+    ]));
+    let session = driver
+        .open_session(
+            base_request(dir.path(), &script_path, &rpc_log),
+            allow_all_broker(),
+        )
+        .await
+        .unwrap();
+    let caps = session.capabilities().expect("negotiated");
+    close_session(session).await;
+    caps
+}
+
+#[tokio::test]
+async fn v2_snake_case_capabilities_and_skills_false_are_honored() {
+    let caps = open_v2_caps(
+        json!({
+            "skills": false,
+            "usage_reporting": false,
+            "mid_session_token_cap": false
+        }),
+        "rpc1.jsonl",
+    )
+    .await;
+    assert!(!caps.skills);
+    assert!(!caps.usage_reporting);
+    assert!(!caps.mid_session_token_cap);
+
+    let caps2 = open_v2_caps(
+        json!({
+            "usage_reporting": true,
+            "mid_session_token_cap": false
+        }),
+        "rpc2.jsonl",
+    )
+    .await;
+    assert!(caps2.skills);
+    assert!(caps2.usage_reporting);
+    assert!(!caps2.mid_session_token_cap);
+}

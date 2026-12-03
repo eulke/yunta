@@ -425,3 +425,64 @@ async fn symlink_followed_by_parent_dir_is_blocked_across_fs_and_permissions() {
         Some(&json!("reject_1"))
     );
 }
+
+fn subject_permission_script(
+    allowed_file: &std::path::Path,
+    blocked_file: &std::path::Path,
+) -> serde_json::Value {
+    let opts = json!([
+        { "optionId": "allow_1", "name": "Allow", "kind": "allow_once" },
+        { "optionId": "reject_1", "name": "Reject", "kind": "reject_once" }
+    ]);
+    let entry = |path: &std::path::Path| {
+        json!({
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "subject": {
+                    "type": "tool_call",
+                    "toolCall": { "kind": "edit", "locations": [{ "path": path.display().to_string() }] }
+                },
+                "options": opts
+            }
+        })
+    };
+    json!([{
+        "client_requests": [entry(allowed_file), entry(blocked_file)],
+        "outcome": { "type": "completed", "summary": "subject checked" }
+    }])
+}
+
+#[tokio::test]
+async fn v2_subject_tool_call_permission_unwraps_for_allow_and_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = subject_permission_script(
+        &dir.path().join("src/ok.txt"),
+        &dir.path().join("secret/blocked.txt"),
+    );
+    let script_path = write_script(dir.path(), &script);
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let driver = acp_driver(HashMap::from([(
+        "ACP_STUB_PROTOCOL_MODE".into(),
+        "v2".into(),
+    )]));
+    let broker = RecordingBroker::denying(&["secret/"], &[]);
+    let mut session = driver
+        .open_session(base_request(dir.path(), &script_path, &rpc_log), broker)
+        .await
+        .unwrap();
+    let events = run_turn(&mut *session, "subject permission").await.unwrap();
+    close_session(session).await;
+
+    assert!(matches!(events.last(), Some(AgentEvent::Completed { .. })));
+    let replies = reverse_rpc_replies(&rpc_log);
+    assert_eq!(replies.len(), 2);
+    assert_eq!(
+        replies[0].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("allow_1"))
+    );
+    assert_eq!(
+        replies[1].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("reject_1"))
+    );
+}

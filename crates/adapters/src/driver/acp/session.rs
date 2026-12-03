@@ -25,7 +25,8 @@ use super::handlers::HandlerCtx;
 use super::handshake::{establish_session, OpenMode, RpcClient};
 use super::parse::TurnParser;
 use super::router::{
-    abort_tasks, clear_active_turn, run_router, run_writer, ActiveTurn, RouterState,
+    abort_tasks, clear_active_turn, run_router, run_writer, writer_channel, ActiveTurn,
+    RouterState, WriterTx,
 };
 use super::wire::{notification_line, request_line};
 use crate::action::Checkout;
@@ -50,7 +51,7 @@ pub(super) struct AcpSession {
     negotiated: Capabilities,
     reported_model: Option<ModelName>,
     handle: SubprocessHandle,
-    stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    stdin_tx: Option<WriterTx>,
     stdin_closed: Arc<AtomicBool>,
     router_state: Arc<Mutex<RouterState>>,
     handler_ctx: Arc<HandlerCtx>,
@@ -58,6 +59,7 @@ pub(super) struct AcpSession {
     router_task: Option<JoinHandle<()>>,
     writer_task: Option<JoinHandle<()>>,
     next_id: AtomicU64,
+    reported_used: Arc<AtomicU64>,
     turns_sent: usize,
     closed: bool,
     released: bool,
@@ -135,6 +137,7 @@ impl AcpSession {
             router_task: Some(io.router_task),
             writer_task: Some(io.writer_task),
             next_id,
+            reported_used: Arc::new(AtomicU64::new(0)),
             turns_sent: 0,
             closed: false,
             released: false,
@@ -165,6 +168,7 @@ impl AcpSession {
             Checkout::at(&self.req.cwd),
             self.negotiated.tool_naming,
             guard,
+            Arc::clone(&self.reported_used),
         )
     }
 
@@ -192,7 +196,7 @@ impl AcpSession {
 
 struct StdioIo {
     handle: SubprocessHandle,
-    stdin_tx: mpsc::UnboundedSender<String>,
+    stdin_tx: WriterTx,
     stdin_closed: Arc<AtomicBool>,
     router_state: Arc<Mutex<RouterState>>,
     handler_ctx_slot: Arc<OnceLock<Arc<HandlerCtx>>>,
@@ -222,7 +226,7 @@ async fn spawn_stdio_tasks(
     })
     .await?;
 
-    let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = writer_channel();
     let stdin_closed = Arc::new(AtomicBool::new(false));
     let router_state = Arc::new(Mutex::new(RouterState::new()));
     let writer_task = tokio::spawn(run_writer(
@@ -333,7 +337,7 @@ impl AgentSession for AcpSession {
         }
         self.turns_sent += 1;
         Ok(Box::new(AcpTurn {
-            rx: Some(turn_rx),
+            rx: turn_rx,
             stdin_tx: self.stdin_tx.clone(),
             session_id: self.session_id.clone(),
         }))
@@ -413,20 +417,17 @@ impl AgentSession for AcpSession {
 }
 
 struct AcpTurn {
-    rx: Option<mpsc::UnboundedReceiver<AgentEvent>>,
-    stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    rx: mpsc::UnboundedReceiver<AgentEvent>,
+    stdin_tx: Option<WriterTx>,
     session_id: SessionId,
 }
 
 #[async_trait]
 impl Turn for AcpTurn {
     fn events(&mut self) -> BoxStream<'_, AgentEvent> {
-        match self.rx.take() {
-            Some(rx) => Box::pin(stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|ev| (ev, rx))
-            })),
-            None => Box::pin(stream::empty()),
-        }
+        Box::pin(stream::unfold(&mut self.rx, |rx| async move {
+            rx.recv().await.map(|ev| (ev, rx))
+        }))
     }
 
     async fn cancel(&mut self) -> Result<()> {
@@ -435,8 +436,7 @@ impl Turn for AcpTurn {
                 "session/cancel",
                 json!({ "sessionId": self.session_id.as_str() }),
             );
-            // best-effort: child stdin may already be closed before cancellation
-            let _ = tx.send(line);
+            tx.send_and_flush(line).await;
         }
         Ok(())
     }

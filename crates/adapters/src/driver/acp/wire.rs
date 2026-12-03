@@ -221,12 +221,18 @@ fn derive_capabilities(
     };
     let usage_flag = caps_obj
         .get("usageReporting")
+        .or_else(|| caps_obj.get("usage_reporting"))
         .or_else(|| caps_obj.get("usage"))
         .and_then(Value::as_bool);
     let usage_reporting = !matches!(usage_flag, Some(false)) && minimum.usage_reporting;
-    let mid_flag = caps_obj.get("midSessionTokenCap").and_then(Value::as_bool);
+    let mid_flag = caps_obj
+        .get("midSessionTokenCap")
+        .or_else(|| caps_obj.get("mid_session_token_cap"))
+        .and_then(Value::as_bool);
     let mid_session_token_cap =
         !matches!(mid_flag, Some(false)) && usage_reporting && minimum.mid_session_token_cap;
+    let skills_flag = caps_obj.get("skills").and_then(Value::as_bool);
+    let skills = !matches!(skills_flag, Some(false)) && run_tools && minimum.skills;
 
     Capabilities {
         resume_session,
@@ -234,7 +240,7 @@ fn derive_capabilities(
         permission_profiles: minimum.permission_profiles,
         custom_agents: minimum.custom_agents,
         usage_reporting,
-        skills: run_tools && minimum.skills,
+        skills,
         run_tools,
         network_isolation: minimum.network_isolation,
         mid_session_token_cap,

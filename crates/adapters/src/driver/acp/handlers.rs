@@ -121,7 +121,12 @@ async fn handle_permission(ctx: &HandlerCtx, params: &Value) -> RpcResult {
         .unwrap_or_default();
     let tool_call = params
         .get("toolCall")
-        .or_else(|| params.get("subject"))
+        .or_else(|| {
+            params
+                .get("subject")
+                .and_then(|subject| subject.get("toolCall"))
+                .or_else(|| params.get("subject"))
+        })
         .unwrap_or(params);
     let allow = authorize_permission_kind(ctx, tool_call).await;
     let selected = if allow {

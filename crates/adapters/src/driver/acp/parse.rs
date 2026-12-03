@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde_json::Value;
 use yunta_core::events::{FailureCause, RefusalCause, ToolAction, ToolTarget};
@@ -31,6 +33,7 @@ pub(super) struct TurnParser {
     run_tools: HashMap<String, RunTool>,
     tool_calls: HashMap<String, (Option<String>, Vec<PathBuf>)>,
     last_note: String,
+    reported_used: Arc<AtomicU64>,
 }
 
 impl TurnParser {
@@ -40,6 +43,7 @@ impl TurnParser {
         checkout: Checkout,
         tool_naming: ToolNaming,
         guard: StreamGuard,
+        reported_used: Arc<AtomicU64>,
     ) -> Self {
         Self {
             provider,
@@ -50,6 +54,7 @@ impl TurnParser {
             run_tools: HashMap::new(),
             tool_calls: HashMap::new(),
             last_note: String::new(),
+            reported_used,
         }
     }
 
@@ -85,7 +90,7 @@ impl TurnParser {
                     &mut outcome.written_paths,
                 );
             }
-            "usage_update" => self.push_admitted(parse_usage(update), &mut outcome.events),
+            "usage_update" => self.push_admitted(self.parse_usage(update), &mut outcome.events),
             "state_update" => {
                 if let Some(ev) = self.parse_state_update(update) {
                     outcome.terminal = self.admit(ev);
@@ -322,6 +327,43 @@ impl TurnParser {
         }
         (action, ToolTarget::opaque(input.to_string().as_bytes()))
     }
+
+    fn parse_usage(&self, update: &Value) -> Option<AgentEvent> {
+        let obj = update.get("usage").unwrap_or(update);
+        let input_tokens = obj
+            .get("inputTokens")
+            .or_else(|| obj.get("input_tokens"))
+            .and_then(Value::as_u64);
+        let output_tokens = obj
+            .get("outputTokens")
+            .or_else(|| obj.get("output_tokens"))
+            .and_then(Value::as_u64);
+        let cached_input_tokens = obj
+            .get("cachedInputTokens")
+            .or_else(|| obj.get("cached_input_tokens"))
+            .or_else(|| obj.get("cachedReadTokens"))
+            .or_else(|| obj.get("cache_read_input_tokens"))
+            .and_then(Value::as_u64);
+        if input_tokens.is_some() || output_tokens.is_some() || cached_input_tokens.is_some() {
+            return Some(AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+            });
+        }
+        let used = obj.get("used").and_then(Value::as_u64)?;
+        let prev = self.reported_used.load(Ordering::Relaxed);
+        let delta = used.saturating_sub(prev);
+        if delta == 0 {
+            return None;
+        }
+        self.reported_used.store(prev.max(used), Ordering::Relaxed);
+        Some(AgentEvent::Usage {
+            input_tokens: Some(delta),
+            output_tokens: None,
+            cached_input_tokens: None,
+        })
+    }
 }
 
 fn split_other_mcp(called: &str) -> Option<(&str, &str)> {
@@ -369,30 +411,4 @@ fn first_location_str(update: &Value) -> Option<&str> {
         .and_then(|arr| arr.first())
         .and_then(|loc| loc.get("path").or(Some(loc)))
         .and_then(Value::as_str)
-}
-
-fn parse_usage(update: &Value) -> Option<AgentEvent> {
-    let obj = update.get("usage").unwrap_or(update);
-    let input_tokens = obj
-        .get("inputTokens")
-        .or_else(|| obj.get("input_tokens"))
-        .and_then(Value::as_u64);
-    let output_tokens = obj
-        .get("outputTokens")
-        .or_else(|| obj.get("output_tokens"))
-        .and_then(Value::as_u64);
-    let cached_input_tokens = obj
-        .get("cachedInputTokens")
-        .or_else(|| obj.get("cached_input_tokens"))
-        .or_else(|| obj.get("cachedReadTokens"))
-        .or_else(|| obj.get("cache_read_input_tokens"))
-        .and_then(Value::as_u64);
-    if input_tokens.is_none() && output_tokens.is_none() && cached_input_tokens.is_none() {
-        return None;
-    }
-    Some(AgentEvent::Usage {
-        input_tokens,
-        output_tokens,
-        cached_input_tokens,
-    })
 }

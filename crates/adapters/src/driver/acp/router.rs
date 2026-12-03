@@ -16,6 +16,46 @@ use super::handlers::{self, HandlerCtx};
 use super::parse::TurnParser;
 use super::wire::{self, parse_incoming, Incoming, RpcError};
 
+pub(super) struct OutboundLine {
+    pub line: String,
+    pub flushed: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+pub(super) struct WriterTx(mpsc::UnboundedSender<OutboundLine>);
+
+impl WriterTx {
+    pub(super) fn send(
+        &self,
+        line: String,
+    ) -> std::result::Result<(), mpsc::error::SendError<OutboundLine>> {
+        self.0.send(OutboundLine {
+            line,
+            flushed: None,
+        })
+    }
+
+    pub(super) async fn send_and_flush(&self, line: String) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .0
+            .send(OutboundLine {
+                line,
+                flushed: Some(ack_tx),
+            })
+            .is_ok()
+        {
+            // best-effort: writer task may stop if child stdin closes
+            let _ = ack_rx.await;
+        }
+    }
+}
+
+pub(super) fn writer_channel() -> (WriterTx, mpsc::UnboundedReceiver<OutboundLine>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (WriterTx(tx), rx)
+}
+
 pub(super) struct ActiveTurn {
     pub prompt_id: u64,
     pub tx: mpsc::UnboundedSender<AgentEvent>,
@@ -62,14 +102,18 @@ pub(super) fn abort_tasks(
 
 pub(super) async fn run_writer(
     mut stdin: ChildStdin,
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut rx: mpsc::UnboundedReceiver<OutboundLine>,
     closed: Arc<AtomicBool>,
     state: Arc<Mutex<RouterState>>,
 ) {
-    while let Some(line) = rx.recv().await {
-        if let Err(err) = write_json_line(&mut stdin, &line).await {
+    while let Some(msg) = rx.recv().await {
+        if let Err(err) = write_json_line(&mut stdin, &msg.line).await {
             tracing::debug!(%err, "ACP stdin writer stopped");
             break;
+        }
+        if let Some(ack) = msg.flushed {
+            // best-effort: caller may have timed out before reading the flush ack
+            let _ = ack.send(());
         }
     }
     closed.store(true, Ordering::Release);
@@ -85,7 +129,7 @@ async fn write_json_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<
 
 pub(super) async fn run_router(
     mut stdout_rx: mpsc::UnboundedReceiver<String>,
-    stdin_tx: mpsc::UnboundedSender<String>,
+    stdin_tx: WriterTx,
     state: Arc<Mutex<RouterState>>,
     handler_ctx_slot: Arc<OnceLock<Arc<HandlerCtx>>>,
     handler_tasks: Arc<Mutex<JoinSet<()>>>,
@@ -203,7 +247,7 @@ async fn handle_update(
 fn spawn_request_handler(
     handler_ctx_slot: &Arc<OnceLock<Arc<HandlerCtx>>>,
     handler_tasks: &Arc<Mutex<JoinSet<()>>>,
-    stdin_tx: &mpsc::UnboundedSender<String>,
+    stdin_tx: &WriterTx,
     id: Value,
     method: String,
     params: Value,

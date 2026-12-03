@@ -211,3 +211,89 @@ async fn tool_call_update_omitting_kind_and_locations_still_notifies_on_file_wri
     assert!(matches!(events.last(), Some(AgentEvent::Completed { .. })));
     assert_eq!(broker.written_files.lock().unwrap()[0].1, vec![edited]);
 }
+
+fn usage_delta_script() -> serde_json::Value {
+    json!([
+        {
+            "updates": [{ "sessionUpdate": "usage_update", "used": 500, "size": 200000 }],
+            "outcome": { "type": "completed", "summary": "t1" }
+        },
+        {
+            "updates": [
+                { "sessionUpdate": "usage_update", "used": 800, "size": 200000 },
+                { "sessionUpdate": "usage_update", "used": 800, "size": 200000 }
+            ],
+            "outcome": { "type": "completed", "summary": "t2" }
+        }
+    ])
+}
+
+#[tokio::test]
+async fn usage_update_used_emits_cumulative_deltas_across_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_script(dir.path(), &usage_delta_script());
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let driver = acp_driver(HashMap::from([(
+        "ACP_STUB_PROTOCOL_MODE".into(),
+        "v2".into(),
+    )]));
+
+    let mut session = driver
+        .open_session(
+            base_request(dir.path(), &script_path, &rpc_log),
+            allow_all_broker(),
+        )
+        .await
+        .unwrap();
+    let ev1 = drain_turn(session.send_turn(turn_request("one")).await.unwrap()).await;
+    let ev2 = drain_turn(session.send_turn(turn_request("two")).await.unwrap()).await;
+    close_session(session).await;
+
+    let usages = |events: &[AgentEvent]| -> Vec<AgentEvent> {
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Usage { .. }))
+            .cloned()
+            .collect()
+    };
+    let expected = |input: u64| AgentEvent::Usage {
+        input_tokens: Some(input),
+        output_tokens: None,
+        cached_input_tokens: None,
+    };
+    assert_eq!(usages(&ev1), vec![expected(500)]);
+    assert_eq!(usages(&ev2), vec![expected(300)]);
+}
+
+#[tokio::test]
+async fn turn_cancel_flushes_and_allows_subsequent_events_drain() {
+    use futures::StreamExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_script(
+        dir.path(),
+        &json!([{
+            "wait_for_cancel": true,
+            "outcome": { "type": "completed", "summary": "unused" }
+        }]),
+    );
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let driver = acp_driver(HashMap::new());
+    let req = base_request(dir.path(), &script_path, &rpc_log);
+
+    let mut session = driver.open_session(req, allow_all_broker()).await.unwrap();
+    let mut turn = session.send_turn(turn_request("wait")).await.unwrap();
+    {
+        let mut stream = turn.events();
+        let first = stream.next().await;
+        assert!(matches!(first, Some(AgentEvent::SessionOpened { .. })));
+    }
+    turn.cancel().await.unwrap();
+    let remaining = drain_turn(turn).await;
+    close_session(session).await;
+
+    assert!(matches!(remaining.last(), Some(AgentEvent::Failed { .. })));
+    let log = read_rpc_log(&rpc_log);
+    assert!(log
+        .iter()
+        .any(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("session/cancel")));
+}
