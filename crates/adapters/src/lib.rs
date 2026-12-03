@@ -1,16 +1,15 @@
 //! The adapters that implement `yunta_core::port`: `claude-code`, `codex`,
 //! `acp`, and `mock`.
 //!
-//! `claude-code` and `codex` each drive their own CLI; `mock` is what CI
-//! exercises the engine against — the real drivers are each tested
-//! against their own scripted fake binary, never a real LLM in CI. Its map:
-//! `claude_code` and `mock` are the remaining legacy adapters; `driver` holds the
-//! protocol driver contract, runtime registry, `acp`, and `codex`; `session`
-//! holds what every adapter shares; `action` reads what a tool call does;
-//! `mount` puts a session's skills where its CLI finds them; `failure` reads
-//! what a CLI's failure says about a refusal; `reach` tells whether the service
-//! a session talks to answers; `forge` builds the two forges behind
-//! `yunta_core::port::Forge`.
+//! `claude-code`, `codex`, and `acp` each drive a persistent CLI protocol;
+//! `mock` is what CI exercises the engine against — the real drivers are each
+//! tested against their own scripted fake binary, never a real LLM in CI. Its
+//! map: `driver` holds the protocol driver contract, runtime registry, `acp`,
+//! `claude`, `codex`, and shared write-policy verification; `mock` holds the
+//! YAML-scripted driver; `session` holds shared provider settings parsing;
+//! `action` reads what a tool call does; `failure` reads what a CLI's failure
+//! says about a refusal; `reach` tells whether the service a session talks to
+//! answers; `forge` builds the two forges behind `yunta_core::port::Forge`.
 
 // A panic is a bug, never a fallible path: production returns a typed
 // error instead of unwrapping, expecting, indexing, or panicking.
@@ -28,18 +27,16 @@
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
 mod action;
-mod claude_code;
 pub mod driver;
 pub mod failure;
 mod forge;
 mod mock;
-mod mount;
 mod reach;
 mod session;
 
-pub use claude_code::{ClaudeCodeAdapter, ID as CLAUDE_CODE_ID};
 pub use driver::{
-    build_runtime, AcpDriver, CodexAppServerDriver, DriverRuntime, ProtocolDriver, CODEX_ID,
+    build_runtime, AcpDriver, ClaudeControlDriver, CodexAppServerDriver, DriverRuntime,
+    ProtocolDriver, CLAUDE_CODE_ID, CODEX_ID,
 };
 pub use forge::{GitHubForge, MockForge, MockForgeState, MockPullRequest};
 pub use mock::{

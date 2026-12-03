@@ -4,7 +4,7 @@ An adapter is the integration with one coding-agent CLI. Yunta ships three:
 
 | Adapter | What it does | Requires |
 |---|---|---|
-| `claude-code` | Spawns the `claude` CLI headless and streams its output into the engine. | `claude` on `PATH`, authenticated. |
+| `claude-code` | Runs a persistent `claude --print --input-format stream-json --output-format stream-json` control session across turns, mediating tool approvals in-process. | `claude` on `PATH`, authenticated. |
 | `codex` | Runs a persistent `codex app-server --stdio` JSON-RPC session across turns, mediating approvals and token updates in-process. | `codex` on `PATH` (>= 0.157.0), authenticated. |
 | `mock` | Replays a scripted YAML fixture — no process spawned, no network, no LLM. | Nothing. |
 
@@ -105,14 +105,15 @@ enforce, and each session's opening says which:
 
 | Adapter | How it fences | What it covers |
 |---|---|---|
-| `claude-code` | Commands and tool writes stay inside the CLI's sandbox (`FenceLevel::Filesystem`); the close-time diff enforces exact `scope:` and protected paths. | Commands and file tools by directory — the worktree, the run's directories and the temporary directories under `edit` with the `workspace-write` sandbox (the default); the run's directories and the temporary directories under `read-only`, and under `edit` with the `read-only` sandbox; anything under `full`, and under `edit` with `danger-full-access`. |
+| `claude-code` | Asks the engine's in-memory `PolicyBroker` before each file write or command execution via `can_use_tool` (`--permission-mode default --permission-prompt-tool stdio`, `FenceLevel::ToolCalls`), while `--settings` confines shell commands on the OS side. | File tools and commands checked against `scope:`, protected paths, symlinks, and command permissions in-process; commands additionally confined by `--settings` `sandbox` (`allowWrite`/`denyWrite`/`network`). |
 | `codex` | Asks the engine's in-memory `PolicyBroker` before each file change and command execution (`FenceLevel::ToolCalls`), while the thread profile/sandbox confines shell commands on the OS side. | File changes and commands checked against `scope:`, protected paths, symlinks, and command permissions in-process; commands additionally confined under `yunta-session` (`:workspace` / `:read-only`) or `danger-full-access`. |
 | `mock` | Asks the engine's in-memory `PolicyBroker` before each scripted write when configured with tool-call fencing; narrowed to a filesystem fence, it skips denied writes and reports nothing, as a sandbox does. | Tool calls when fenced per tool; directory sandbox otherwise. |
 
 Every session also loads its person's own configuration of the CLI — settings,
 extensions, MCP servers, hooks — unless its node says `cli_config: isolated`, which
 leaves it with only what the run mounts (`--setting-sources ""` and
-`--strict-mcp-config` for `claude-code`, and an isolated `CODEX_HOME` inside the
+`--strict-mcp-config` without overriding `CLAUDE_CONFIG_DIR` for `claude-code`,
+preserving OAuth credentials, and an isolated `CODEX_HOME` inside the
 session's scratch directory for `codex`, copying `auth.json` from `$HOME/.codex`
 when present while keeping `$HOME` intact so toolchains remain functional; host
 `$HOME/.agents/skills` discovery lies outside `CODEX_HOME` isolation). A tool of an MCP server the session loads that way is not formatted
@@ -157,14 +158,12 @@ is filed. The coverage a session reports does not decide this: a confined
 session names the temporary directories among its roots, so its coverage is
 never `exact`.
 
-No adapter reports a denial of its CLI's sandbox, so none writes one to the log.
-Claude returns a command its sandbox refuses as an ordinary failed tool result.
 Drivers that mediate file tools through the engine's in-memory `PolicyBroker`
-(`codex` and `acp`) record each refusal as `write_refused` directly inside the
-engine process, with no external hook subprocess, socket, or hook timeout. When
-the project's `format:` covers paths modified during a session, each recorded
-path is formatted in-process (`write_formatted`). Close-time checks judge the
-final diff against `scope:` and protected paths.
+(`claude-code`, `codex`, and `acp`) record each refusal as `write_refused`
+directly inside the engine process, with no external hook subprocess, socket, or
+hook timeout. When the project's `format:` covers paths modified during a
+session, each confirmed written path is formatted in-process (`write_formatted`).
+Close-time checks judge the final diff against `scope:` and protected paths.
 
 Whatever the adapter, the session's prompt reaches the CLI on its standard
 input, never as a command-line argument, so it is not readable from the
@@ -262,8 +261,10 @@ again.
 A session ends with nothing its CLI started left running. One that finishes its
 turn is killed once its session completes, with no interrupt; one the engine
 ends before its own end, on a cancel, at its timeout or at its budget
-(including mid-turn token caps via `thread/tokenUsage/updated`), sends
-`turn/interrupt` (when supported), interrupts with `SIGINT`, and then kills. A
+(including mid-turn token caps via `thread/tokenUsage/updated` for `codex` and
+streaming `assistant.message.usage` for `claude-code`), sends
+`turn/interrupt` (`codex`) or control `interrupt` (`claude-code`), interrupts
+with `SIGINT`, and then kills. A
 Codex turn ends on `turn/completed`, as Codex decides: an `error` notification
 with `willRetry: true` that Codex emits while it retries a lost connection ends
 nothing, and the run does not record it.

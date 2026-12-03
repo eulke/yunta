@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Adapter trait and CLI integrations (claude-code, codex, mock) for Yunta."
+description = "Protocol drivers and CLI integrations (claude-code, codex, acp, mock) for Yunta."
 # Every file under `tests/` is a module of one test binary, `tests/suite.rs`:
 # the crate and its dependencies link once, not once per file.
 autotests = false

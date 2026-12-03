@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 
-use yunta_adapters::ClaudeCodeAdapter;
+use yunta_adapters::ClaudeControlDriver;
 use yunta_core::port::ProviderRuntime;
 use yunta_core::ProviderConfig;
 
@@ -19,7 +19,7 @@ async fn a_probe_reaches_the_proxy_the_shell_had() {
     let port = listening.local_addr().unwrap().port();
     let dir = tempfile::tempdir().unwrap();
     let req = yunta_testkit_core::adapter::request(dir.path().to_path_buf());
-    let adapter = ClaudeCodeAdapter::new(&ProviderConfig::default());
+    let adapter = ClaudeControlDriver::new(&ProviderConfig::default());
 
     let answered = adapter.reachable(&req, &shell("HTTPS_PROXY", port)).await;
 
@@ -35,7 +35,7 @@ async fn a_probe_says_so_when_the_shells_base_url_does_not_answer() {
         .port();
     let dir = tempfile::tempdir().unwrap();
     let req = yunta_testkit_core::adapter::request(dir.path().to_path_buf());
-    let adapter = ClaudeCodeAdapter::new(&ProviderConfig::default());
+    let adapter = ClaudeControlDriver::new(&ProviderConfig::default());
 
     let answered = adapter
         .reachable(&req, &shell("ANTHROPIC_BASE_URL", port))

@@ -10,8 +10,9 @@ use yunta_core::port::policy_broker::{resolve_canonical_with_suffix, ResolvedTar
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{CommandDecision, PolicyBroker, WriteDecision};
 use yunta_core::process::mark::SessionMark;
-use yunta_core::protected::is_register;
 use yunta_core::{Confinement, SessionId};
+
+use crate::driver::policy::{authorize_write_paths, verify_write_target};
 
 use super::terminal::{self, RpcResult, TerminalEnv, TerminalRegistry};
 use super::wire::{
@@ -149,7 +150,14 @@ async fn authorize_permission_kind(ctx: &HandlerCtx, tool_call: &Value) -> bool 
         Some("fetch") => ctx.confinement.network,
         Some("edit" | "delete" | "move" | "write") => {
             let paths = extract_locations(tool_call);
-            authorize_write_paths(ctx, &paths).await
+            authorize_write_paths(
+                &ctx.session_id,
+                &ctx.cwd,
+                &ctx.confinement,
+                &ctx.broker,
+                &paths,
+            )
+            .await
         }
         Some("execute") => authorize_execute_permission(ctx, tool_call).await,
         Some("other") | None | Some(_) => authorize_fallback_permission(ctx, tool_call).await,
@@ -167,25 +175,19 @@ async fn authorize_fallback_permission(ctx: &HandlerCtx, tool_call: &Value) -> b
     if has_command && !authorize_execute_permission(ctx, tool_call).await {
         return false;
     }
-    if !paths.is_empty() && !authorize_write_paths(ctx, &paths).await {
+    if !paths.is_empty()
+        && !authorize_write_paths(
+            &ctx.session_id,
+            &ctx.cwd,
+            &ctx.confinement,
+            &ctx.broker,
+            &paths,
+        )
+        .await
+    {
         return false;
     }
     true
-}
-
-async fn authorize_write_paths(ctx: &HandlerCtx, paths: &[PathBuf]) -> bool {
-    if paths.is_empty() || paths.iter().any(|path| path.as_os_str().is_empty()) {
-        return false;
-    }
-    if !matches!(
-        ctx.broker.authorize_write(&ctx.session_id, paths).await,
-        WriteDecision::Allow
-    ) {
-        return false;
-    }
-    paths
-        .iter()
-        .all(|path| verify_write_target(ctx, path).is_ok())
 }
 
 fn parse_command_value(value: &Value) -> Option<(&str, Vec<String>)> {
@@ -354,57 +356,6 @@ fn verify_read_target(
     Ok(resolved.canonical)
 }
 
-fn verify_write_target(ctx: &HandlerCtx, path: &Path) -> std::result::Result<PathBuf, String> {
-    let resolved = ResolvedTarget::resolve(&ctx.cwd, path)
-        .map_err(|e| format!("cannot resolve write path: {e}"))?;
-    if resolved.target_is_symlink {
-        return Err(format!(
-            "refusing write through symlink: {}",
-            path.display()
-        ));
-    }
-    if resolved.symlink_before_parent_dir {
-        return Err(format!(
-            "refusing write traversing parent after symlink: {}",
-            path.display()
-        ));
-    }
-    if resolved.escaped_cwd(&ctx.cwd) {
-        return Err(format!("write path escapes worktree: {}", path.display()));
-    }
-    if let Ok(rel) = resolved.canonical.strip_prefix(&resolved.canonical_cwd) {
-        if !ctx.confinement.writes_worktree() {
-            return Err(format!(
-                "write path disallowed in read-only confinement: {}",
-                path.display()
-            ));
-        }
-        if ctx.confinement.protected.reason_of(rel).is_some() {
-            return Err(format!("write path `{}` is protected", rel.display()));
-        }
-        if is_register(rel) {
-            return Err(format!(
-                "write path `{}` targets git register",
-                rel.display()
-            ));
-        }
-        return Ok(resolved.canonical);
-    }
-    let in_root = ctx
-        .confinement
-        .roots
-        .iter()
-        .filter_map(|root| resolve_canonical_with_suffix(root).ok())
-        .any(|root| resolved.canonical.starts_with(&root));
-    if !in_root {
-        return Err(format!(
-            "write path outside session confinement: {}",
-            path.display()
-        ));
-    }
-    Ok(resolved.canonical)
-}
-
 fn slice_lines(content: &str, line: Option<u64>, limit: Option<u64>) -> String {
     if line.is_none() && limit.is_none() {
         return content.to_string();
@@ -440,8 +391,8 @@ async fn handle_write_text_file(ctx: &HandlerCtx, params: &Value) -> RpcResult {
     {
         return Err((ERR_POLICY_DENIED, reason));
     }
-    let canonical_path =
-        verify_write_target(ctx, &path).map_err(|reason| (ERR_POLICY_DENIED, reason))?;
+    let canonical_path = verify_write_target(&ctx.cwd, &ctx.confinement, &path)
+        .map_err(|reason| (ERR_POLICY_DENIED, reason))?;
     if let Some(parent) = canonical_path.parent() {
         tokio::fs::create_dir_all(parent)
             .await
