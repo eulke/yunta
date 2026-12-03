@@ -3,7 +3,6 @@
 
 use serde_json::json;
 use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime};
-use yunta_core::EditSandbox;
 use yunta_testkit_core::adapter::{allow_all_broker, confine, run_turn};
 
 use super::{base_request, close_session, driver, read_rpc_log, write_script, RecordingBroker};
@@ -118,14 +117,7 @@ async fn command_and_file_approvals_correlate_item_started_and_notify_on_file_wr
     let rpc_log = dir.path().join("rpc.jsonl");
     let broker = RecordingBroker::denying(&["secret/"], &["sudo"]);
     let mut req = base_request(dir.path(), &script_path, &rpc_log);
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        false,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Edit, false, false).unwrap();
 
     let mut session = driver().open_session(req, broker.clone()).await.unwrap();
     let events = run_turn(&mut *session, "exercise approvals").await.unwrap();
@@ -279,14 +271,7 @@ async fn file_change_approval_declines_mixed_malformed_empty_and_poisoned_batche
     let rpc_log = dir.path().join("rpc.jsonl");
     let broker = RecordingBroker::denying(&["secret/"], &[]);
     let mut req = base_request(dir.path(), &script_path, &rpc_log);
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        false,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Edit, false, false).unwrap();
 
     let mut session = driver().open_session(req, broker.clone()).await.unwrap();
     let _ = run_turn(&mut *session, "mixed batches").await.unwrap();
@@ -321,14 +306,7 @@ async fn run_command_approval_cases(
     );
     let rpc_log = dir.path().join("rpc.jsonl");
     let mut req = base_request(dir.path(), &script_path, &rpc_log);
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        network,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Edit, false, network).unwrap();
     let mut session = driver()
         .open_session(req, allow_all_broker())
         .await

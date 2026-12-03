@@ -2,9 +2,7 @@
 
 use yunta_core::events::ArtifactId;
 use yunta_core::port::PermissionProfile;
-use yunta_core::ProviderId;
 
-use super::capabilities::{all_known_hold, candidate_adapters};
 use super::*;
 
 /// Config `defaults:` values that only `check` can catch before a run:
@@ -62,15 +60,12 @@ pub(crate) fn check_ask(workflow: &Workflow, errors: &mut Vec<CheckError>) {
 
 /// A closed network on a session that runs unconfined: an unconfined
 /// session's commands reach the network on every adapter, so nothing keeps
-/// them off it. A `full` node is unconfined on its own word; an `edit`
-/// session is unconfined when every known candidate's `sandbox` is
-/// `danger-full-access`. The network a node gets is its own `network:`,
-/// else the project's default. A node that opens no session has no session
-/// to be unconfined, so it is not judged here.
+/// them off it. Only a `full` node runs unconfined. The network a node gets
+/// is its own `network:`, else the project's default. A node that opens no
+/// session has no session to be unconfined, so it is not judged here.
 pub(crate) fn check_network(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
     errors: &mut Vec<CheckError>,
 ) {
     let project = config.network_permissions();
@@ -82,17 +77,7 @@ pub(crate) fn check_network(
             PermissionProfile::Edit,
             yunta_core::NodePermissions::profile,
         );
-        let unconfined = match profile {
-            PermissionProfile::Full => true,
-            PermissionProfile::ReadOnly => false,
-            PermissionProfile::Edit => {
-                all_known_hold(&candidate_adapters(node, config), declared, |facts| {
-                    yunta_core::Commands::of(profile, facts.edit_sandbox)
-                        == yunta_core::Commands::Unconfined
-                })
-            }
-        };
-        if unconfined {
+        if yunta_core::Commands::of(profile) == yunta_core::Commands::Unconfined {
             errors.push(CheckError::ClosedNetworkUnconfined {
                 node: node.id.clone(),
             });

@@ -209,7 +209,8 @@ impl SubprocessHandle {
         // A CLI that leaves at the interrupt leaves no parent link to a
         // command in a group of its own, so that is closed first.
         self.unclosed = self.close_under().await.err();
-        signal_group(self.pgid, Signal::SIGINT).map_err(|e| e.into_adapter_error(&self.adapter))
+        crate::process::group::interrupt_group(self.pgid)
+            .map_err(|e| e.into_adapter_error(&self.adapter))
     }
 
     /// Waits up to `grace` for the process group to exit on its own.

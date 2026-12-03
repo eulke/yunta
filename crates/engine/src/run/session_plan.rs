@@ -378,11 +378,10 @@ fn confine(
     setup: &SessionSetup,
     plan: &SessionPlan<'_>,
     held_to: &HeldTo,
-    adapter: &dyn ProviderRuntime,
+    _adapter: &dyn ProviderRuntime,
 ) -> Result<Confinement, OpenSessionError> {
     Confinement::of(ConfinementInput {
         profile: plan.profile,
-        edit: adapter.edit_sandbox(),
         scoped: declares_edit_scope(plan.node),
         network: setup.network,
         checkout: &plan.cwd,

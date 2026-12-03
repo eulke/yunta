@@ -19,10 +19,6 @@ impl Subject for AcpSubject {
         "acp"
     }
 
-    fn reads_cli_flags(&self) -> bool {
-        false
-    }
-
     fn stages_worktree_skills(&self) -> bool {
         false
     }
@@ -91,8 +87,6 @@ impl Subject for AcpSubject {
             })
         });
         Asks {
-            sandbox: None,
-            network: true,
             effort: None,
             model: None,
             isolated: false,
@@ -122,7 +116,8 @@ fn acp_capabilities() -> Capabilities {
         usage_reporting: true,
         skills: true,
         run_tools: true,
-        network_isolation: false,
+        network_isolation: yunta_sandbox::probe(&yunta_core::process::SearchPath::default())
+            .network_isolation,
         tool_naming: ToolNaming::McpPrefixed,
         mid_session_token_cap: true,
     }

@@ -47,7 +47,7 @@ struct SpawnedProcess {
 
 fn build_handle(spec: SpawnSpec<'_>) -> Result<SpawnedProcess> {
     let started = std::time::SystemTime::now();
-    let program = program(spec.provider, spec.binary, spec.cwd, spec.search_path)?;
+    let program = resolve_program(spec.provider, spec.binary, spec.cwd, spec.search_path)?;
     let mut child = spawn_child(
         spec.provider,
         &program,
@@ -183,7 +183,7 @@ fn child_pgid(child: &Child, adapter: &ProviderId, binary: &Path) -> Result<Pid>
 /// by a path relative to where the session runs, the file there, started by that whole
 /// path so the process it starts reads it as it was found; refused where it is not
 /// there.
-fn program(
+pub fn resolve_program(
     adapter: &ProviderId,
     binary: &Path,
     cwd: &Path,

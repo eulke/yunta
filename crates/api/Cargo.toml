@@ -25,6 +25,7 @@ path = "tests/suite.rs"
 
 [dependencies]
 yunta-core.workspace = true
+yunta-sandbox.workspace = true
 # How a run runs and where it keeps what it holds: what the API does its work with.
 yunta-engine.workspace = true
 # The log a project's runs are facts in, and every reading replay derives

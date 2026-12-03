@@ -2048,13 +2048,9 @@ fn only(capability: yunta_core::Capability) -> yunta_core::Capabilities {
     declared
 }
 
-/// What `check` is told of an adapter that declares `capabilities` and keeps
-/// its edits in the default sandbox.
+/// What `check` is told of an adapter that declares `capabilities`.
 fn facts(capabilities: yunta_core::Capabilities) -> Option<AdapterFacts> {
-    Some(AdapterFacts {
-        capabilities,
-        edit_sandbox: yunta_core::EditSandbox::default(),
-    })
+    Some(AdapterFacts { capabilities })
 }
 
 /// A `bash`-free node on runner `planner`, declaring `permissions:` or

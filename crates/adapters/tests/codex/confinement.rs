@@ -33,23 +33,14 @@ async fn a_codex_older_than_the_profile_floor_is_unhealthy_at_probe() {
 }
 
 #[tokio::test]
-async fn an_unconfined_edit_session_that_closes_its_network_is_refused() {
-    let settings = serde_json::json!({ "sandbox": "danger-full-access" });
+async fn an_unconfined_session_that_closes_its_network_is_refused() {
     let drv = CodexAppServerDriver::new(&ProviderConfig {
         command: Some(stub_path()),
-        settings: settings.as_object().cloned(),
         ..ProviderConfig::default()
     });
     let dir = tempfile::tempdir().unwrap();
     let mut req = request(dir.path().to_path_buf());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        drv.edit_sandbox(),
-        false,
-        true,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Full, false, true).unwrap();
     req.confinement.network = false;
     let Err(refusal) = drv.open_session(req, allow_all_broker()).await else {
         panic!("an unconfined session with its network closed opened");
@@ -66,35 +57,23 @@ async fn an_unconfined_edit_session_that_closes_its_network_is_refused() {
     );
 }
 
-async fn assert_thread_start_confinement(
-    profile: PermissionProfile,
-    edit: EditSandbox,
-    network: bool,
-    expected_mode: &str,
-) {
+async fn assert_thread_start_confinement(profile: PermissionProfile, network: bool) {
     let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
     let artifacts = dir.path().join("run/artifacts");
     std::fs::create_dir_all(&artifacts).unwrap();
     let script_path = write_script(dir.path(), &json!([{}]));
     let rpc_log = dir.path().join("rpc.jsonl");
 
-    let settings = match edit {
-        EditSandbox::WorkspaceWrite => None,
-        EditSandbox::ReadOnly => serde_json::json!({ "sandbox": "read-only" })
-            .as_object()
-            .cloned(),
-        EditSandbox::DangerFullAccess => serde_json::json!({ "sandbox": "danger-full-access" })
-            .as_object()
-            .cloned(),
-    };
     let drv = CodexAppServerDriver::new(&ProviderConfig {
         command: Some(stub_path()),
-        settings,
         ..Default::default()
     });
-    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    let mut req = base_request(&worktree, &script_path, &rpc_log);
+    req.scratch_dir = dir.path().join("scratch");
     req.artifact_dir = Some(artifacts.clone());
-    confine(&mut req, profile, drv.edit_sandbox(), false, network).unwrap();
+    confine(&mut req, profile, false, network).unwrap();
 
     let mut session = drv.open_session(req, allow_all_broker()).await.unwrap();
     let _ = run_turn(&mut *session, "check").await.unwrap();
@@ -105,16 +84,24 @@ async fn assert_thread_start_confinement(
         .iter()
         .find(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("thread/start"))
         .unwrap();
-    verify_thread_start_payload(start, &artifacts, network, expected_mode);
+    verify_thread_start_payload(start, profile, &artifacts, network);
 }
 
 fn verify_thread_start_payload(
     start: &serde_json::Value,
+    profile: PermissionProfile,
     artifacts: &std::path::Path,
     network: bool,
-    expected_mode: &str,
 ) {
-    if expected_mode == "danger-full-access" {
+    assert_eq!(
+        start.pointer("/msg/params/approvalPolicy"),
+        Some(&json!("untrusted"))
+    );
+    let avail = yunta_sandbox::probe(&SearchPath::default());
+    let os_handles = avail.filesystem_isolation && (network || avail.network_isolation);
+    if profile == PermissionProfile::Full || os_handles {
+        // When `yunta-sandbox` confines at OS level (or profile is Full), Codex
+        // runs with `sandbox: "danger-full-access"` to avoid nested sandboxes.
         assert_eq!(
             start.pointer("/msg/params/sandbox"),
             Some(&json!("danger-full-access"))
@@ -122,6 +109,11 @@ fn verify_thread_start_payload(
         assert!(start.pointer("/msg/params/permissions").is_none());
         return;
     }
+    let expected_mode = match profile {
+        PermissionProfile::ReadOnly => ":read-only",
+        PermissionProfile::Edit => ":workspace",
+        PermissionProfile::Full => unreachable!(),
+    };
     assert_eq!(
         start.pointer("/msg/params/permissions"),
         Some(&json!("yunta-session"))
@@ -146,40 +138,14 @@ fn verify_thread_start_payload(
 }
 
 #[tokio::test]
-async fn permission_profiles_and_sandbox_settings_configure_thread_start_cleanly() {
-    for (profile, edit, network, expected_mode) in [
-        (
-            PermissionProfile::ReadOnly,
-            EditSandbox::default(),
-            false,
-            ":read-only",
-        ),
-        (
-            PermissionProfile::Edit,
-            EditSandbox::WorkspaceWrite,
-            true,
-            ":workspace",
-        ),
-        (
-            PermissionProfile::Edit,
-            EditSandbox::WorkspaceWrite,
-            false,
-            ":workspace",
-        ),
-        (
-            PermissionProfile::Edit,
-            EditSandbox::ReadOnly,
-            false,
-            ":read-only",
-        ),
-        (
-            PermissionProfile::Full,
-            EditSandbox::default(),
-            true,
-            "danger-full-access",
-        ),
+async fn permission_profiles_configure_thread_start_cleanly() {
+    for (profile, network) in [
+        (PermissionProfile::ReadOnly, false),
+        (PermissionProfile::Edit, true),
+        (PermissionProfile::Edit, false),
+        (PermissionProfile::Full, true),
     ] {
-        assert_thread_start_confinement(profile, edit, network, expected_mode).await;
+        assert_thread_start_confinement(profile, network).await;
     }
 }
 
@@ -240,4 +206,52 @@ async fn isolated_session_copies_auth_from_req_home_and_respects_provider_home_p
         std::fs::read_to_string(codex_home2.join("auth.json")).unwrap(),
         "{\"src\":\"provider\"}"
     );
+}
+
+#[tokio::test]
+async fn run_tools_with_closed_network_falls_back_to_yunta_session_on_linux() {
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let script_path = write_script(dir.path(), &json!([{}]));
+    let rpc_log = dir.path().join("rpc.jsonl");
+
+    let drv = CodexAppServerDriver::new(&ProviderConfig {
+        command: Some(stub_path()),
+        ..Default::default()
+    });
+    let mut req = base_request(&worktree, &script_path, &rpc_log);
+    req.scratch_dir = dir.path().join("scratch");
+    req.run_tools_endpoint = Some(RunToolsEndpoint {
+        url: "http://127.0.0.1:43215/mcp".to_string(),
+        token: Secret::new("codex-loopback-tok".to_string()),
+    });
+    confine(&mut req, PermissionProfile::Edit, false, false).unwrap();
+
+    let mut session = drv.open_session(req, allow_all_broker()).await.unwrap();
+    let _ = run_turn(&mut *session, "check").await.unwrap();
+    close_session(session).await;
+
+    let log = read_rpc_log(&rpc_log);
+    let start = log
+        .iter()
+        .find(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("thread/start"))
+        .unwrap();
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            start.pointer("/msg/params/sandbox"),
+            Some(&json!("danger-full-access"))
+        );
+        assert!(start.pointer("/msg/params/permissions").is_none());
+    } else {
+        assert_eq!(
+            start.pointer("/msg/params/permissions"),
+            Some(&json!("yunta-session"))
+        );
+        assert!(start.pointer("/msg/params/sandbox").is_none());
+        assert_eq!(
+            start.pointer("/msg/params/config/permissions/yunta-session/network/enabled"),
+            Some(&json!(false))
+        );
+    }
 }

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 pub use super::session_env::{RunToolsEndpoint, SessionEnv};
 use super::PolicyBroker;
-use crate::confinement::{Confinement, EditSandbox};
+use crate::confinement::Confinement;
 use crate::events::SessionExit;
 use crate::fence::{Coverage, Fence};
 use crate::{
@@ -319,14 +319,6 @@ pub trait ProviderRuntime: Send + Sync {
     /// `protected_paths`. Default: none.
     fn own_config(&self) -> Vec<crate::ScopeGlob> {
         Vec::new()
-    }
-
-    /// The `sandbox` setting the adapter's CLI applies to `edit` sessions.
-    /// The engine hands it to `Confinement::of` as one of its inputs, so the
-    /// setting's effect is recorded with the session. Default: the
-    /// workspace-write sandbox.
-    fn edit_sandbox(&self) -> EditSandbox {
-        EditSandbox::default()
     }
 
     /// The variables this adapter's CLI reaches its service by — a

@@ -12,6 +12,7 @@ use yunta_core::{AdapterError, Capabilities, ProviderId, Result, SessionId};
 use super::handlers::HandlerCtx;
 use super::router::RouterState;
 use super::wire::{initialize_line, ControlError};
+use crate::driver::policy::OsConfinement;
 
 /// Maximum time to wait for Claude's `initialize` control response.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,6 +83,7 @@ pub(super) async fn establish_session(
     client: ControlClient<'_>,
     req: &SessionOpenRequest,
     minimum: Capabilities,
+    os: OsConfinement,
     broker: &Arc<dyn PolicyBroker>,
     mode: &OpenMode<'_>,
     handler_ctx_slot: &Arc<OnceLock<Arc<HandlerCtx>>>,
@@ -104,8 +106,13 @@ pub(super) async fn establish_session(
     // best-effort: handler context slot is populated once during session handshake
     let _ = handler_ctx_slot.set(Arc::clone(&handler_ctx));
 
+    let mut capabilities = minimum;
+    if !req.confinement.network && !os.network {
+        capabilities.network_isolation = false;
+    }
+
     Ok(HandshakeResult {
-        capabilities: minimum,
+        capabilities,
         handler_ctx,
     })
 }

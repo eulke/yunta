@@ -26,8 +26,8 @@ use yunta_core::port::{
 use yunta_core::process::subprocess;
 use yunta_core::process::SearchPath;
 use yunta_core::{
-    AdapterError, Capabilities, EditSandbox, FenceLevel, ProviderConfig, ProviderId,
-    ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities, ToolNaming,
+    AdapterError, Capabilities, FenceLevel, ProviderConfig, ProviderId, ProviderProtocol, Result,
+    ScopeGlob, SessionId, TieredCapabilities, ToolNaming,
 };
 
 use crate::driver::ProtocolDriver;
@@ -36,13 +36,12 @@ use handshake::OpenMode;
 use session::{AcpSession, OpenSpec};
 
 /// Known keys accepted in `providers.<id>.settings` for ACP providers.
-pub(crate) const KNOWN_SETTINGS: &[&str] = &["sandbox", "tool_naming"];
+pub(crate) const KNOWN_SETTINGS: &[&str] = &["tool_naming"];
 
 /// Typed `settings:` accepted by [`AcpDriver`].
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct AcpSettings {
-    sandbox: Option<EditSandbox>,
     tool_naming: Option<ToolNaming>,
 }
 
@@ -85,7 +84,7 @@ impl AcpDriver {
             usage_reporting: true,
             skills: true,
             run_tools: true,
-            network_isolation: false,
+            network_isolation: yunta_sandbox::probe(&SearchPath::default()).network_isolation,
             mid_session_token_cap: true,
             tool_naming,
         }
@@ -161,14 +160,6 @@ impl ProtocolDriver for AcpDriver {
         self.raw.protected_paths.clone()
     }
 
-    fn edit_sandbox(&self) -> EditSandbox {
-        self.settings
-            .as_ref()
-            .ok()
-            .and_then(|s| s.sandbox)
-            .unwrap_or_default()
-    }
-
     async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
         if let Err(e) = &self.settings {
             return Err(AdapterError::Adapter {
@@ -231,10 +222,6 @@ impl ProviderRuntime for AcpDriver {
 
     fn own_config(&self) -> Vec<ScopeGlob> {
         ProtocolDriver::own_config(self)
-    }
-
-    fn edit_sandbox(&self) -> EditSandbox {
-        ProtocolDriver::edit_sandbox(self)
     }
 
     fn service_vars(&self) -> &'static [&'static str] {

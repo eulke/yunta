@@ -186,6 +186,26 @@ impl GovernedCommand {
         self
     }
 
+    /// Wraps this command under `policy` via `yunta-sandbox`, degrading with a
+    /// warning on Linux if `bwrap` is unavailable or blocked.
+    pub fn wrap_sandbox(
+        mut self,
+        policy: &yunta_sandbox::SandboxPolicy,
+        search_path: &SearchPath,
+    ) -> Result<Self, yunta_sandbox::SandboxError> {
+        let wrapped = policy.wrap_parts_or_degrade(&self.program, &self.args, search_path)?;
+        if let Some(reason) = &wrapped.degraded {
+            tracing::warn!(
+                program = %self.program.display(),
+                reason = %reason,
+                "OS sandbox unavailable for governed command; continuing unconfined"
+            );
+        }
+        self.program = wrapped.program;
+        self.args = wrapped.args;
+        Ok(self)
+    }
+
     /// The program and its arguments on one line, for diagnostics.
     pub fn describe(&self) -> String {
         std::iter::once(self.program.display().to_string())

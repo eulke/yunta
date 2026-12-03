@@ -116,7 +116,7 @@ pub use config::{
     Redactor, RunnerCandidate, SecretSource, ShortSecret, SkillsConfig, StorageConfig,
     TerminalConfig, MIN_SECRET_CHARS, REDACTED,
 };
-pub use confinement::{temp_dirs, Commands, Confinement, ConfinementInput, EditSandbox, Worktree};
+pub use confinement::{temp_dirs, Commands, Confinement, ConfinementInput, Worktree};
 pub use detected::{Detected, Ecosystem, MachineAdapters, ProbedAdapter};
 pub use diagnostic::{
     ArtifactFailure, Diagnostic, DocumentKind, DocumentRef, Fault, FileProblem, Named, Problem,

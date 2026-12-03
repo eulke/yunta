@@ -167,7 +167,7 @@ fn check_declarations(
     check_fanout_scopes(workflow, config, errors);
     check_resume_session(workflow, errors);
     check_ask(workflow, errors);
-    check_network(workflow, config, declared, errors);
+    check_network(workflow, config, errors);
     check_yunta_schema(workflow, errors);
     check_config_defaults(config, errors);
     check_unset_keys(workflow, config, errors);
