@@ -105,7 +105,7 @@ fn node_words(happening: &node::happening::Happening, sep: char) -> (Option<Mark
         // The moment a runner resolves, no session has reported a model yet.
         H::RunnerResolved(it) => (
             None,
-            crate::runner::on(&it.runner, &it.chosen.adapter, it.chosen.model.as_ref()),
+            crate::runner::on(&it.runner, &it.chosen.provider, it.chosen.model.as_ref()),
         ),
         H::Reached { state, elapsed, .. } => {
             let display = NodeDisplay::of(yunta_replay::frame::node_word(state), Some(state));

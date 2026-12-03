@@ -14,10 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use yunta_adapters::{MockAdapter, MockFixture, RunPaths};
+use yunta_adapters::{MockDriver, MockFixture, RunPaths};
 use yunta_core::events::{self, DecisionOn, GateWaitingPayload, PauseReason};
 use yunta_core::port::{Forge, ForgeUnanswered, HumanInteraction, RunObserver};
-use yunta_core::rail::RailCommand;
 use yunta_core::shown::ShownDocument;
 use yunta_core::{Env, Manifest, ModeName, NodeId, Pid, RunAdapter, RunId};
 use yunta_engine::{RunEnv, RunHold, RunReport, RunTerminal};
@@ -274,7 +273,6 @@ impl Project {
             ambient: Some(means.ambient),
             secrets: Arc::clone(&workspace.secrets),
             observer: means.ports.observer.clone(),
-            rail_command: Some(RailCommand::new(workspace.binary.clone())),
         })
         .await?;
         Ok(report)
@@ -433,7 +431,7 @@ pub(crate) fn adapters_and_script(
     manifest: &Manifest,
     dir: &Path,
     worktree: &Path,
-) -> Result<(Adapters, Option<Arc<MockAdapter>>), Error> {
+) -> Result<(Adapters, Option<Arc<MockDriver>>), Error> {
     match &manifest.adapter {
         Some(RunAdapter::Mock { fixture }) => {
             let claims = dir.join(yunta_adapters::MOCK_CLAIMS_FILE);
@@ -456,7 +454,7 @@ struct FixtureUnparsed(yunta_adapters::FixtureError);
 
 /// The mock a run's sessions take their scripts from: its fixture rendered
 /// against the run's own directories, and parsed.
-fn scripted(fixture: &str, dir: &Path, worktree: &Path) -> Result<MockAdapter, Error> {
+fn scripted(fixture: &str, dir: &Path, worktree: &Path) -> Result<MockDriver, Error> {
     let staging = yunta_engine::run_dir::staging_root(dir);
     let paths = RunPaths {
         run_dir: dir,
@@ -464,7 +462,7 @@ fn scripted(fixture: &str, dir: &Path, worktree: &Path) -> Result<MockAdapter, E
         staging: &staging,
     };
     MockFixture::parse(fixture, &paths)
-        .map(MockAdapter::new)
+        .map(MockDriver::new)
         .map_err(|source| Failure::new(FixtureUnparsed(source)).into())
 }
 

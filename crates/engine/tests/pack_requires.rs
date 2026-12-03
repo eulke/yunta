@@ -86,7 +86,7 @@ fn a_role_with_at_least_one_candidate_resolves() {
         runners: Some(BTreeMap::from([(
             "reviewer".into(),
             vec![RunnerCandidate {
-                adapter: "claude-code".into(),
+                provider: "claude-code".into(),
                 model: Some("sonnet".into()),
                 agent: None,
                 effort: None,
@@ -215,7 +215,7 @@ declares:
         runners: Some(BTreeMap::from([(
             "reviewer".into(),
             vec![RunnerCandidate {
-                adapter: "claude-code".into(),
+                provider: "claude-code".into(),
                 model: Some("sonnet".into()),
                 agent: None,
                 effort: None,

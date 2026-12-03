@@ -4,10 +4,9 @@
 # why they read this fixture and not `build-feature.yaml`.
 #
 # The planner hands its interpreted artifacts over through run tools, which
-# the claude-code dialect declares; only `brief.md`, an opaque artifact, is
+# mock declares; only `brief.md`, an opaque artifact, is
 # a file a session writes itself. `grill` asks nothing, so nobody has to
 # answer for the case to run to its end.
-dialect: claude-code
 sessions:
   - match_prompt_contains: "only a person can decide"
     steps:

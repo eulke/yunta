@@ -13,13 +13,14 @@ use futures::stream::{self, BoxStream};
 use futures::StreamExt;
 use tokio::sync::Notify;
 use yunta_core::port::{
-    AgentEvent, AgentSession, ProbeReport, ProviderRuntime, SessionOpenRequest, Turn, TurnRequest,
+    AgentEvent, AgentSession, PolicyBroker, ProbeReport, ProviderRuntime, SessionOpenRequest, Turn,
+    TurnRequest,
 };
 use yunta_core::process::SearchPath;
 use yunta_core::protected::Protected;
 use yunta_core::{
-    AdapterError, AdapterId, Capabilities, FenceLevel, ModelName, Result, RunId,
-    ScopeExpansionMode, SessionId, Task,
+    AdapterError, Capabilities, FenceLevel, ModelName, ProviderId, Result, RunId,
+    ScopeExpansionMode, SessionId, Task, TieredCapabilities,
 };
 use yunta_engine::scope_expansion::GrantWindow;
 use yunta_engine::{run_task, AttemptEnv, Memo, TaskCycleError, TaskCycleReport};
@@ -30,16 +31,30 @@ use super::tools::{
 };
 
 pub(super) type TurnFuture = Pin<Box<dyn Future<Output = Vec<AgentEvent>> + Send>>;
+pub(super) type TurnAction =
+    Box<dyn FnOnce(SessionOpenRequest, TurnRequest, Arc<dyn PolicyBroker>) -> TurnFuture + Send>;
 
 pub(super) struct TurnStep {
     pub(super) hang_until_cancel: bool,
     pub(super) on_stream_start: Option<Arc<Notify>>,
-    pub(super) action: Box<dyn FnOnce(SessionOpenRequest, TurnRequest) -> TurnFuture + Send>,
+    pub(super) action: TurnAction,
 }
 
 impl TurnStep {
     pub(super) fn of(
         f: impl FnOnce(SessionOpenRequest, TurnRequest) -> TurnFuture + Send + 'static,
+    ) -> Self {
+        Self {
+            hang_until_cancel: false,
+            on_stream_start: None,
+            action: Box::new(move |req, turn, _| f(req, turn)),
+        }
+    }
+
+    pub(super) fn with_broker(
+        f: impl FnOnce(SessionOpenRequest, TurnRequest, Arc<dyn PolicyBroker>) -> TurnFuture
+            + Send
+            + 'static,
     ) -> Self {
         Self {
             hang_until_cancel: false,
@@ -87,8 +102,9 @@ pub(super) struct ScriptedCounters {
 }
 
 pub(super) struct ScriptedRuntime {
-    id: &'static AdapterId,
+    id: ProviderId,
     caps: Capabilities,
+    negotiated_caps: Option<Capabilities>,
     plans: Mutex<VecDeque<SessionPlan>>,
     pub(super) counters: Arc<ScriptedCounters>,
     next_session: AtomicUsize,
@@ -96,15 +112,30 @@ pub(super) struct ScriptedRuntime {
 
 impl ScriptedRuntime {
     pub(super) fn new(plans: Vec<SessionPlan>) -> Arc<Self> {
-        static ID: AdapterId = AdapterId::from_static("mock");
         Arc::new(Self {
-            id: &ID,
+            id: ProviderId::from_static("mock"),
             caps: Capabilities {
                 run_tools: true,
                 resume_session: true,
                 fence: FenceLevel::ToolCalls,
                 ..Capabilities::default()
             },
+            negotiated_caps: None,
+            plans: Mutex::new(plans.into()),
+            counters: Arc::new(ScriptedCounters::default()),
+            next_session: AtomicUsize::new(1),
+        })
+    }
+
+    pub(super) fn with_tiered(
+        plans: Vec<SessionPlan>,
+        minimum: Capabilities,
+        negotiated: Option<Capabilities>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: ProviderId::from_static("mock"),
+            caps: minimum,
+            negotiated_caps: negotiated,
             plans: Mutex::new(plans.into()),
             counters: Arc::new(ScriptedCounters::default()),
             next_session: AtomicUsize::new(1),
@@ -114,12 +145,19 @@ impl ScriptedRuntime {
 
 #[async_trait]
 impl ProviderRuntime for ScriptedRuntime {
-    fn id(&self) -> &'static AdapterId {
-        self.id
+    fn id(&self) -> &ProviderId {
+        &self.id
     }
 
     fn capabilities(&self) -> Capabilities {
         self.caps
+    }
+
+    fn tiered_capabilities(&self) -> TieredCapabilities {
+        TieredCapabilities {
+            minimum: self.caps,
+            negotiated: self.negotiated_caps,
+        }
     }
 
     async fn probe(&self, _search_path: &SearchPath) -> Result<ProbeReport> {
@@ -136,7 +174,11 @@ impl ProviderRuntime for ScriptedRuntime {
         Some(true)
     }
 
-    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>> {
+    async fn open_session(
+        &self,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
         self.counters.opens.fetch_add(1, Ordering::SeqCst);
         let idx = self.next_session.fetch_add(1, Ordering::SeqCst);
         let plan = self
@@ -148,6 +190,8 @@ impl ProviderRuntime for ScriptedRuntime {
         Ok(Box::new(ScriptedSession {
             session_id: SessionId::from(format!("scripted-session-{idx}").as_str()),
             req,
+            broker,
+            negotiated_caps: self.negotiated_caps,
             plan,
             counters: Arc::clone(&self.counters),
             opened_emitted: false,
@@ -161,6 +205,7 @@ impl ProviderRuntime for ScriptedRuntime {
         &self,
         session: &SessionId,
         req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
     ) -> Result<Box<dyn AgentSession>> {
         self.counters.resumes.fetch_add(1, Ordering::SeqCst);
         self.counters.call_order.lock().unwrap().push("resume");
@@ -173,6 +218,8 @@ impl ProviderRuntime for ScriptedRuntime {
         Ok(Box::new(ScriptedSession {
             session_id: session.clone(),
             req,
+            broker,
+            negotiated_caps: self.negotiated_caps,
             plan,
             counters: Arc::clone(&self.counters),
             opened_emitted: false,
@@ -186,6 +233,8 @@ impl ProviderRuntime for ScriptedRuntime {
 struct ScriptedSession {
     session_id: SessionId,
     req: SessionOpenRequest,
+    broker: Arc<dyn PolicyBroker>,
+    negotiated_caps: Option<Capabilities>,
     plan: SessionPlan,
     counters: Arc<ScriptedCounters>,
     opened_emitted: bool,
@@ -200,13 +249,17 @@ impl AgentSession for ScriptedSession {
         Some(&self.session_id)
     }
 
+    fn capabilities(&self) -> Option<Capabilities> {
+        self.negotiated_caps
+    }
+
     async fn send_turn(&mut self, turn: TurnRequest) -> Result<Box<dyn Turn>> {
         self.turns_started += 1;
         if (self.plan.fail_first_send_turn && self.turns_started == 1)
             || (self.plan.fail_second_send_turn && self.turns_started == 2)
         {
             return Err(AdapterError::Adapter {
-                adapter: AdapterId::from_static("mock"),
+                adapter: ProviderId::from_static("mock"),
                 message: "simulated dead session on send_turn".to_string(),
             });
         }
@@ -229,6 +282,7 @@ impl AgentSession for ScriptedSession {
             emit_open,
             session_id: self.session_id.clone(),
             req: self.req.clone(),
+            broker: Arc::clone(&self.broker),
             turn_req: Some(turn),
             action: Some(step.action),
             hang_until_cancel: step.hang_until_cancel,
@@ -257,7 +311,7 @@ impl AgentSession for ScriptedSession {
         self.kill_notify.notify_waiters();
         if self.plan.fail_kill_not_closed {
             return Err(AdapterError::NotClosed {
-                adapter: AdapterId::from_static("mock"),
+                adapter: ProviderId::from_static("mock"),
                 groups: Vec::new(),
                 detail: "simulated unclosed process".to_string(),
             });
@@ -276,7 +330,7 @@ impl AgentSession for ScriptedSession {
         self.counters.call_order.lock().unwrap().push("release");
         if self.plan.fail_release {
             return Err(AdapterError::Adapter {
-                adapter: AdapterId::from_static("mock"),
+                adapter: ProviderId::from_static("mock"),
                 message: "simulated release failure".to_string(),
             });
         }
@@ -288,8 +342,9 @@ struct ScriptedTurn {
     emit_open: bool,
     session_id: SessionId,
     req: SessionOpenRequest,
+    broker: Arc<dyn PolicyBroker>,
     turn_req: Option<TurnRequest>,
-    action: Option<Box<dyn FnOnce(SessionOpenRequest, TurnRequest) -> TurnFuture + Send>>,
+    action: Option<TurnAction>,
     hang_until_cancel: bool,
     on_stream_start: Option<Arc<Notify>>,
     cancel_notify: Arc<Notify>,
@@ -304,6 +359,7 @@ impl Turn for ScriptedTurn {
         self.emit_open = false;
         let session_id = self.session_id.clone();
         let req = self.req.clone();
+        let broker = Arc::clone(&self.broker);
         let turn_req = self.turn_req.take();
         let action = self.action.take();
         let hang = self.hang_until_cancel;
@@ -333,7 +389,7 @@ impl Turn for ScriptedTurn {
             }
             let mut events = Vec::new();
             if let (Some(turn_req), Some(action)) = (turn_req, action) {
-                events.extend(action(req, turn_req).await);
+                events.extend(action(req, turn_req, broker).await);
             }
             stream::iter(events)
         })
@@ -370,11 +426,25 @@ pub(super) async fn drive_task_result(
     std::result::Result<TaskCycleReport, TaskCycleError>,
     Vec<yunta_core::events::StoredEvent>,
 ) {
+    drive_with(task, runtime, scope_mode, with_run_tools, &[], cancel).await
+}
+
+pub(super) async fn drive_with(
+    task: &Task,
+    runtime: &dyn ProviderRuntime,
+    scope_mode: ScopeExpansionMode,
+    with_run_tools: bool,
+    skills: &[std::path::PathBuf],
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (
+    std::result::Result<TaskCycleReport, TaskCycleError>,
+    Vec<yunta_core::events::StoredEvent>,
+) {
     let (owner, root) = (Owner::new(), tempfile::tempdir().unwrap());
     let run_id = RunId::from("run-mt-1");
     let (worktree, run_dir, storage) = init_test_dirs(root.path(), &run_id);
     let unit = make_unit(&owner, &run_id, &task.id, &worktree).await;
-    let setup = task_setup(
+    let mut setup = task_setup(
         root.path(),
         &worktree,
         &run_dir,
@@ -382,6 +452,7 @@ pub(super) async fn drive_task_result(
         &storage,
         with_run_tools,
     );
+    setup.skills = skills.to_vec();
     let node: yunta_core::Node =
         yunta_core::yaml::parse("{ id: work, kind: bash, run: \"true\" }").unwrap();
     let (memo, ledger, grants) = (

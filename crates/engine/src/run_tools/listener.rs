@@ -7,18 +7,13 @@
 //! session it authenticated. The token is compared against the one
 //! string this attempt was born with, which is what keeps the loopback
 //! port from being a way into the run for anything else on the machine.
-//!
-//! The rail's calls arrive on this listener under the same token, and they
-//! are answered under the session this listener serves, whatever session a
-//! call names in its body.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::host::{NodeScopeAccess, RunToolsAccess, RunToolsHost, TaskAccess};
-use super::rail::rail_routes;
-use super::session::{Arrivals, SessionTools};
+use super::session::{Arrivals, RunToolError, SessionTools};
 use super::watch::watch_server;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -28,8 +23,7 @@ use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{CapabilityDegradedPayload, EventPayload, SessionEvent};
 use yunta_core::port::{Policy, RunToolsEndpoint};
-use yunta_core::rail::hook::RailFailureCause;
-use yunta_core::{AdapterId, Capability, RunTool};
+use yunta_core::{Capability, ProviderId, RunTool};
 
 /// One live listener, tied to one session attempt. Dropping it tears
 /// the server down — the structured-concurrency shape (the spawner owns
@@ -37,18 +31,14 @@ use yunta_core::{AdapterId, Capability, RunTool};
 /// no listener ever outlives the session it authenticated.
 pub struct RunToolsSession {
     pub endpoint: RunToolsEndpoint,
-    /// Where the session's hooks reach the engine, on the same socket
-    /// and behind the same credential.
-    rail: yunta_core::rail::RailEndpoint,
-    /// What those hooks are judged against, and the refusal the log could
-    /// not keep, if one was.
-    rails: Arc<super::rail::SessionRails>,
-    /// Whether the session's CLI ever listed these tools or called one.
+    /// The most recent refusal whose log append failed.
+    unrecorded: Arc<Mutex<Option<RunToolError>>>,
+    /// Whether the session's provider ever listed these tools or called one.
     listed: Arc<std::sync::atomic::AtomicBool>,
     /// The calls this server was reached by, which say whether a rejection
-    /// the CLI reports reached it.
+    /// the provider reports reached it.
     arrivals: Arc<Arrivals>,
-    /// How the session's CLI names these tools to its model.
+    /// How the session's provider names these tools to its model.
     naming: yunta_core::ToolNaming,
     /// The tools this session is served, in the order it reads them.
     offered: Vec<RunTool>,
@@ -60,15 +50,12 @@ pub struct RunToolsSession {
 }
 
 impl RunToolsSession {
-    /// Where the session's hooks reach the engine.
-    pub fn rail_endpoint(&self) -> yunta_core::rail::RailEndpoint {
-        self.rail.clone()
-    }
-
-    /// What the session's hooks are judged against, and the refusal the log
-    /// could not keep, if one was.
-    pub fn rails(&self) -> &super::rail::SessionRails {
-        &self.rails
+    /// Takes the most recent refusal whose log append failed, if any.
+    pub(crate) fn take_unrecorded(&self) -> Option<RunToolError> {
+        self.unrecorded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Whether the session's CLI ever listed these tools or called one —
@@ -132,7 +119,7 @@ pub async fn open_session_listener(
         .map_or_else(|| shutdown.child_token(), |t| t.cancel.child_token());
     let access = redacting(access, &token);
     let naming = access.naming;
-    let rails = Arc::new(super::rail::SessionRails::default());
+    let unrecorded = Arc::new(Mutex::new(None));
     let listed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let arrivals = Arc::new(Arrivals::default());
     let tools = SessionTools::new(
@@ -140,7 +127,7 @@ pub async fn open_session_listener(
         (task, node_scope),
         cwd,
         tool_stop.clone(),
-        Arc::clone(&rails),
+        Arc::clone(&unrecorded),
         Arc::clone(&listed),
         Arc::clone(&arrivals),
     );
@@ -152,13 +139,9 @@ pub async fn open_session_listener(
     Ok(RunToolsSession {
         endpoint: RunToolsEndpoint {
             url: format!("http://127.0.0.1:{port}/mcp"),
-            token: token.clone(),
-        },
-        rail: yunta_core::rail::RailEndpoint {
-            url: format!("http://127.0.0.1:{port}{}", yunta_core::rail::ROUTE),
             token,
         },
-        rails,
+        unrecorded,
         listed,
         arrivals,
         naming,
@@ -172,7 +155,7 @@ pub async fn open_session_listener(
 /// The record that a session's run tools never reached it. The one
 /// constructor of `NoRunTools`: a listener that never bound and a session
 /// that never listed its tools both record it through here.
-pub(crate) fn run_tools_unreachable(adapter: &AdapterId) -> EventPayload {
+pub(crate) fn run_tools_unreachable(adapter: &ProviderId) -> EventPayload {
     EventPayload::Session(SessionEvent::CapabilityDegraded(
         CapabilityDegradedPayload::new(Capability::RunTools, adapter.clone(), Policy::NoRunTools),
     ))
@@ -191,9 +174,8 @@ fn redacting(access: RunToolsAccess, token: &yunta_core::Secret<String>) -> RunT
 }
 
 /// Serves `tools` on `listener` until `shutdown`: the session's run
-/// tools at `/mcp` and its rail beside them, both behind `token`. The
-/// handle ends with the server, so an I/O error or a panic is visible to
-/// the watcher that owns it.
+/// tools at `/mcp` behind `token`. The handle ends with the server, so an
+/// I/O error or a panic is visible to the watcher that owns it.
 fn serve(
     listener: tokio::net::TcpListener,
     tools: SessionTools,
@@ -201,16 +183,13 @@ fn serve(
     token: &str,
 ) -> JoinHandle<std::io::Result<()>> {
     let gate = tools.clone();
-    let rail = rail_routes(tools.clone());
     let service = StreamableHttpService::new(
         move || Ok(tools.clone()),
         Arc::new(transport_sessions()),
         StreamableHttpServerConfig::default().with_cancellation_token(shutdown.child_token()),
     );
     let router = behind_bearer(
-        axum::Router::new()
-            .nest_service("/mcp", service)
-            .merge(rail),
+        axum::Router::new().nest_service("/mcp", service),
         token,
         gate,
     );
@@ -277,9 +256,7 @@ fn behind_bearer(router: axum::Router, token: &str, tools: SessionTools) -> axum
                     return next.run(req).await;
                 }
                 if !refused.swap(true, Ordering::Relaxed) {
-                    tools
-                        .failed(None, None, RailFailureCause::Unauthorized)
-                        .await;
+                    tracing::warn!(node = %tools.node, "run tools request rejected: unauthorized");
                 }
                 axum::body::to_bytes(req.into_body(), REFUSED_BODY_BYTES)
                     .await

@@ -13,12 +13,14 @@ use async_trait::async_trait;
 use futures::stream::{self, BoxStream};
 use tokio::sync::Notify;
 use yunta_core::events::SessionExit;
-use yunta_core::fence::Coverage;
 use yunta_core::port::{
-    AgentEvent, AgentSession, RunToolsEndpoint, SessionOpenRequest, Turn, TurnRequest,
+    AgentEvent, AgentSession, PolicyBroker, RunToolsEndpoint, SessionOpenRequest, Turn, TurnRequest,
 };
 use yunta_core::process::subprocess::Held;
-use yunta_core::{AdapterError, AgentName, FenceLevel, ModelName, Pid, SessionId};
+use yunta_core::{
+    AdapterError, AgentName, Capabilities, FenceLevel, ModelName, Pid, ProviderId, SessionId,
+    TieredCapabilities,
+};
 
 use super::claims::Claims;
 use super::effects::{apply_effects, landing, Asked};
@@ -28,24 +30,25 @@ use super::line::{line, Reading};
 use super::script::{play, TurnPlay};
 use super::stand_in::StandIn;
 use super::stops::Stops;
-use super::{read, record, KillBehavior, MockAdapter, ID};
+use super::{read, record, KillBehavior, MockDriver};
 use crate::action::Checkout;
 
-/// Shared adapter state given to each [`MockSession`] so Turn 1 can claim its
+/// Shared driver state given to each [`MockSession`] so Turn 1 can claim its
 /// script by `turn.prompt` and record turns/prompts.
 pub(super) struct SessionShared {
     pub(super) adapter: Arc<MockShared>,
     pub(super) session_id: SessionId,
     pub(super) req: SessionOpenRequest,
-    pub(super) coverage: Coverage,
+    pub(super) broker: Arc<dyn PolicyBroker>,
     pub(super) checkout: Checkout,
     pub(super) held: Box<dyn Held>,
 }
 
-/// The subset of [`MockAdapter`] shared with its opened sessions.
+/// The subset of [`MockDriver`] shared with its opened sessions.
 pub(super) struct MockShared {
+    pub(super) provider: ProviderId,
     pub(super) fixture: super::MockFixture,
-    pub(super) capabilities: yunta_core::Capabilities,
+    pub(super) tiered_capabilities: TieredCapabilities,
     pub(super) claims: Mutex<Claims>,
     pub(super) turns_seen: Mutex<Vec<TurnRequest>>,
     pub(super) prompts_seen: Mutex<Vec<String>>,
@@ -64,7 +67,7 @@ pub(super) struct MockSession {
     shared: Arc<MockShared>,
     session_id: SessionId,
     req: SessionOpenRequest,
-    coverage: Coverage,
+    broker: Arc<dyn PolicyBroker>,
     checkout: Checkout,
     script: Option<ClaimedScript>,
     turn_idx: usize,
@@ -105,7 +108,7 @@ pub(super) fn open(shared: SessionShared) -> Box<dyn AgentSession> {
         shared: shared.adapter,
         session_id: shared.session_id,
         req: shared.req,
-        coverage: shared.coverage,
+        broker: shared.broker,
         checkout: shared.checkout,
         script: None,
         turn_idx: 0,
@@ -145,15 +148,20 @@ impl MockSession {
         if self.script.is_some() {
             return Ok(());
         }
-        let index = super::claim_script(&self.shared.fixture, &self.shared.claims, prompt)?;
+        let index = super::claim_script(
+            &self.shared.provider,
+            &self.shared.fixture,
+            &self.shared.claims,
+            prompt,
+        )?;
         let Some(script) = self.shared.fixture.sessions.get(index) else {
             return Err(AdapterError::Adapter {
-                adapter: ID.clone(),
+                adapter: self.shared.provider.clone(),
                 message: "internal: claimed a session index the fixture does not hold".to_string(),
             });
         };
         let turns = script.resolved_turns().map_err(|e| AdapterError::Adapter {
-            adapter: ID.clone(),
+            adapter: self.shared.provider.clone(),
             message: e.to_string(),
         })?;
         self.script = Some(ClaimedScript {
@@ -164,19 +172,19 @@ impl MockSession {
     }
 
     fn asks_per_write(&self) -> bool {
-        self.shared.capabilities.fence == FenceLevel::ToolCalls
+        self.shared.tiered_capabilities.minimum.fence == FenceLevel::ToolCalls
     }
 
     fn take_next_turn(&mut self) -> yunta_core::Result<(ModelName, TurnScript, bool)> {
         let Some(claimed) = self.script.as_ref() else {
             return Err(AdapterError::Adapter {
-                adapter: ID.clone(),
+                adapter: self.shared.provider.clone(),
                 message: "internal: session script missing after claim".to_string(),
             });
         };
         let Some(turn_script) = claimed.turns.get(self.turn_idx).cloned() else {
             return Err(AdapterError::Adapter {
-                adapter: ID.clone(),
+                adapter: self.shared.provider.clone(),
                 message: format!(
                     "fixture exhausted: scripted session has {}, no turn {} scripted",
                     surco::text::counted(claimed.turns.len(), "turn"),
@@ -190,21 +198,19 @@ impl MockSession {
     }
 
     fn turn_asked(&self, turn_script: &TurnScript) -> Option<Asked> {
-        let dialect = self.shared.fixture.dialect();
-        self.req
-            .rail
-            .clone()
-            .filter(|_| self.asks_per_write())
-            .map(|rail| Asked {
-                dialect,
-                rail,
-                cwd: self.req.cwd.clone(),
-                effects: landing(
-                    &self.req,
-                    self.shared.capabilities.fence,
-                    &turn_script.effects,
-                ),
-            })
+        if !self.asks_per_write() {
+            return None;
+        }
+        Some(Asked {
+            provider: self.shared.provider.clone(),
+            broker: Arc::clone(&self.broker),
+            cwd: self.req.cwd.clone(),
+            effects: landing(
+                &self.req,
+                self.shared.tiered_capabilities.minimum.fence,
+                &turn_script.effects,
+            ),
+        })
     }
 
     fn start_turn_player(
@@ -214,8 +220,6 @@ impl MockSession {
         emit_open: bool,
         budget: yunta_core::port::Budget,
     ) -> Box<dyn Turn> {
-        let dialect = self.shared.fixture.dialect();
-        let reader = dialect.reader_parts(self.coverage.clone(), self.checkout.clone());
         let asked = self.turn_asked(&turn_script);
         let (said, reading) = line();
         let interrupt = Arc::new(Notify::new());
@@ -232,13 +236,15 @@ impl MockSession {
             .then(StandIn::start)
             .flatten();
         self.left = leaves_behind.then(StandIn::start).flatten();
+        let fence = Some(self.req.confinement.coverage(&self.req.cwd));
         let play_spec = TurnPlay {
-            dialect,
+            provider: self.shared.provider.clone(),
             session_id: self.session_id.clone(),
             model,
+            fence,
             emit_open,
-            reader,
-            naming: self.shared.capabilities.tool_naming,
+            checkout: self.checkout.clone(),
+            naming: self.shared.tiered_capabilities.minimum.tool_naming,
             within: RunToolsEndpoint::call_timeout(&budget),
             asked,
             steps: turn_script.steps,
@@ -278,6 +284,10 @@ impl AgentSession for MockSession {
         Some(&self.session_id)
     }
 
+    fn capabilities(&self) -> Option<Capabilities> {
+        self.shared.tiered_capabilities.negotiated
+    }
+
     async fn send_turn(&mut self, turn: TurnRequest) -> yunta_core::Result<Box<dyn Turn>> {
         self.finish_previous_turn();
         self.ensure_script(&turn.prompt)?;
@@ -286,9 +296,10 @@ impl AgentSession for MockSession {
         let (model, turn_script, emit_open) = self.take_next_turn()?;
         if !self.asks_per_write() {
             apply_effects(
+                &self.shared.provider,
                 &turn_script.effects,
                 &self.req,
-                self.shared.capabilities.fence,
+                self.shared.tiered_capabilities.minimum.fence,
             )?;
         }
         Ok(self.start_turn_player(model, turn_script, emit_open, turn.budget))
@@ -304,7 +315,7 @@ impl AgentSession for MockSession {
     async fn kill(&mut self) -> yunta_core::Result<()> {
         if self.refuses_kill && self.playing.load(Ordering::SeqCst) {
             return Err(AdapterError::Adapter {
-                adapter: ID.clone(),
+                adapter: self.shared.provider.clone(),
                 message: "kill was refused: the session keeps running".to_string(),
             });
         }
@@ -314,7 +325,7 @@ impl AgentSession for MockSession {
         self.end_stand_in_when_done();
         match &self.left {
             Some(left) => Err(AdapterError::NotClosed {
-                adapter: ID.clone(),
+                adapter: self.shared.provider.clone(),
                 groups: vec![left.group()],
                 detail: "a command the session started would not die".to_string(),
             }),
@@ -346,7 +357,7 @@ impl AgentSession for MockSession {
     }
 }
 
-impl MockAdapter {
+impl MockDriver {
     /// Every session id `resume_session()` was asked to continue, in call order.
     pub fn resumes_seen(&self) -> Vec<SessionId> {
         read(&self.resumes_seen)
@@ -400,7 +411,7 @@ impl MockAdapter {
     }
 }
 
-impl MockAdapter {
+impl MockDriver {
     /// The same mock, keeping its claims in the file at `path`. A file that
     /// exists is read first: the scripts it claimed are not served again, and
     /// the session numbers go on from where it left off. A write the ledger

@@ -18,7 +18,7 @@ declare a runner in .yunta/config.yaml; no adapter CLI answered on this machine
 (this build knows `claude-code`, `codex`):
   runners:
     implementer:
-      - { adapter: <adapter> }
+      - { provider: <provider> }
   defaults:
     runner: implementer
 

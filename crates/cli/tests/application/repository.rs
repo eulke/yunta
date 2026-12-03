@@ -186,7 +186,7 @@ fn a_repository_never_set_up_opens_on_its_setup_and_writes_what_init_writes_with
         left_by_the_setup(&never.repo),
         left_by_the_setup(&twin.repo),
     );
-    let typed = format!("    - adapter: claude-code\n      model: {MODEL}\n");
+    let typed = format!("    - provider: claude-code\n      model: {MODEL}\n");
     assert!(set_up.0.contains(&typed), "{}", set_up.0);
     assert_eq!(set_up.0, twins.0, "the config");
     assert_eq!(set_up.1, twins.1, "the lock");
@@ -213,10 +213,7 @@ fn the_catalog_checks_writes_a_new_workflow_as_new_does_and_runs_the_cases() {
             "name: quick\nnodes:\n  - { id: only, kind: bash, run: \"true\" }\n",
         )
         .file(".yunta/tests/quick.yaml", case)
-        .file(
-            ".yunta/tests/fixtures/none.yaml",
-            "dialect: claude-code\nsessions: []\n",
-        )
+        .file(".yunta/tests/fixtures/none.yaml", "sessions: []\n")
         .committed();
     let ran = yunta_at!(&checkout, &["run", "done.yaml"]);
     assert!(ran.status.success(), "{}", stderr(&ran));

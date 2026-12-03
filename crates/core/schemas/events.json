@@ -35,11 +35,6 @@
         "message"
       ]
     },
-    "AdapterId": {
-      "description": "An adapter id: a letter followed by letters, digits, `_` or `-`",
-      "type": "string",
-      "minLength": 1
-    },
     "AgentMessagePayload": {
       "description": "What a session reported while it ran, and never the words it said: a\ntool it called, the usage it reported, or the digest of a note.",
       "type": "object",
@@ -958,11 +953,11 @@
       "type": "object",
       "properties": {
         "adapter": {
-          "description": "The adapter that does not declare it.",
-          "$ref": "#/$defs/AdapterId"
+          "description": "The provider that does not declare it.",
+          "$ref": "#/$defs/ProviderId"
         },
         "capability": {
-          "description": "The capability the engine consulted and the adapter does not declare.",
+          "description": "The capability the engine consulted and the provider does not declare.",
           "$ref": "#/$defs/Capability"
         },
         "policy": {
@@ -4575,7 +4570,7 @@
           "type": "object",
           "properties": {
             "adapter": {
-              "$ref": "#/$defs/AdapterId"
+              "$ref": "#/$defs/ProviderId"
             },
             "agent": {
               "anyOf": [
@@ -5249,7 +5244,7 @@
               "type": "object",
               "properties": {
                 "adapter": {
-                  "$ref": "#/$defs/AdapterId"
+                  "$ref": "#/$defs/ProviderId"
                 },
                 "paths": {
                   "type": "array",
@@ -6601,7 +6596,7 @@
           "type": "object",
           "properties": {
             "adapter": {
-              "$ref": "#/$defs/AdapterId"
+              "$ref": "#/$defs/ProviderId"
             },
             "type": {
               "type": "string",
@@ -7468,7 +7463,7 @@
           "type": "object",
           "properties": {
             "adapter": {
-              "$ref": "#/$defs/AdapterId"
+              "$ref": "#/$defs/ProviderId"
             },
             "agent": {
               "anyOf": [
@@ -8762,6 +8757,11 @@
         }
       ]
     },
+    "ProviderId": {
+      "description": "A provider id: a letter followed by letters, digits, `_` or `-`",
+      "type": "string",
+      "minLength": 1
+    },
     "PublishedGate": {
       "description": "Where the forge published the pull request a gate waits on, and where on\nits branch the gate put its files.",
       "type": "object",
@@ -10040,14 +10040,11 @@
       ]
     },
     "RunnerCandidate": {
-      "description": "One candidate of a runner in `runners:`: the adapter, and optionally the\nmodel it asks that adapter's CLI for, an agent and an effort.\n\nThree words, three things. An adapter is the integration with one agent\nCLI (`claude-code`, `codex`, `mock`); a runner is the binding a node asks\nfor by name — the role a workflow needs, `runner: planner`, which the\nproject's config fills with the CLIs it has; an agent is a set of\ninstructions the run owns, added to the CLI's own.",
+      "description": "One candidate of a runner in `runners:`: the provider, and optionally the\nmodel it asks that provider's CLI for, an agent and an effort.\n\nThree words, three things. A provider is the integration with one agent\nCLI (`claude-code`, `codex`, `mock`, or a custom provider entry); a runner\nis the binding a node asks for by name — the role a workflow needs,\n`runner: planner`, which the project's config fills with the CLIs it has;\nan agent is a set of instructions the run owns, added to the CLI's own.",
       "type": "object",
       "properties": {
-        "adapter": {
-          "$ref": "#/$defs/AdapterId"
-        },
         "agent": {
-          "description": "The agent this candidate's sessions work under; a node's own\n`agent:` wins over it, so the candidates of one runner may each\npair their adapter with an agent of its own.",
+          "description": "The agent this candidate's sessions work under; a node's own\n`agent:` wins over it, so the candidates of one runner may each\npair their provider with an agent of its own.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentName"
@@ -10078,11 +10075,14 @@
               "type": "null"
             }
           ]
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
         }
       },
       "additionalProperties": false,
       "required": [
-        "adapter"
+        "provider"
       ]
     },
     "RunnerName": {
@@ -10107,13 +10107,13 @@
           ]
         },
         {
-          "description": "None of the runner's candidates is available; `tried` names the adapters it looked at.",
+          "description": "None of the runner's candidates is available; `tried` names the providers it looked at.",
           "type": "object",
           "properties": {
             "tried": {
               "type": "array",
               "items": {
-                "$ref": "#/$defs/AdapterId"
+                "$ref": "#/$defs/ProviderId"
               }
             },
             "type": {
@@ -10132,11 +10132,11 @@
       "description": "Why a runner candidate was not used. A log written before the typed\nreason stored the sentence, which reads back as `Recorded { sentence }`.",
       "oneOf": [
         {
-          "description": "The run's `--adapter` flag pinned another adapter.",
+          "description": "The run's `--adapter` / `--provider` flag pinned another provider.",
           "type": "object",
           "properties": {
             "pinned": {
-              "$ref": "#/$defs/AdapterId"
+              "$ref": "#/$defs/ProviderId"
             },
             "type": {
               "type": "string",
@@ -10149,7 +10149,7 @@
           ]
         },
         {
-          "description": "The candidate's adapter is not available here.",
+          "description": "The candidate's provider is not available here.",
           "type": "object",
           "properties": {
             "type": {
@@ -10586,7 +10586,7 @@
       "type": "object",
       "properties": {
         "adapter": {
-          "$ref": "#/$defs/AdapterId"
+          "$ref": "#/$defs/ProviderId"
         },
         "exit": {
           "anyOf": [
@@ -10682,7 +10682,7 @@
       "type": "object",
       "properties": {
         "adapter": {
-          "$ref": "#/$defs/AdapterId"
+          "$ref": "#/$defs/ProviderId"
         },
         "cause": {
           "$ref": "#/$defs/RefusalCause"
@@ -12430,20 +12430,8 @@
       "minLength": 1
     },
     "Unbuildable": {
-      "description": "Why a session's confinement cannot be built as asked, or an adapter\ncannot apply it.",
+      "description": "Why a session's confinement cannot be built as asked, or a provider\ncannot apply it.",
       "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "kind": {
-              "type": "string",
-              "const": "hook_unavailable"
-            }
-          },
-          "required": [
-            "kind"
-          ]
-        },
         {
           "description": "A session whose commands run unconfined has no sandbox to close its network with.",
           "type": "object",
@@ -13041,7 +13029,7 @@
       ]
     },
     "WriteRefusedPayload": {
-      "description": "A write the fence refused before it happened. The engine writes it from\nthe session's rail, when the fence refuses a write the session's hook\nasked about, before it answers the hook; no adapter reports one, so a\nwrite a CLI's own sandbox denies is not here.",
+      "description": "A write the fence refused before it happened. The engine writes it from\nthe session's policy broker, when the fence refuses a write the session's\ntool asked about, before returning the refusal; a write a CLI's own sandbox\ndenies is not here.",
       "type": "object",
       "properties": {
         "session_id": {

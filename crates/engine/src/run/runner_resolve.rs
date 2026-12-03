@@ -5,7 +5,7 @@ use yunta_core::events::{
     CapabilityUse, EngineError, EngineStep, EventPayload, Failure, RunnerRefusal,
     RunnerResolvedPayload,
 };
-use yunta_core::{AdapterId, Node, NodeId, RunAdapter};
+use yunta_core::{Node, NodeId, ProviderId, RunAdapter};
 
 use crate::runner::{resolve_runner, RunnerError};
 
@@ -45,7 +45,7 @@ pub(super) async fn resolve_node_runner(
             // An adapter without `custom_agents` fails the node
             // rather than silently dropping the requested agent.
             if chosen.agent.is_some() {
-                let has_custom_agents = ctx.adapters.get(&chosen.adapter).is_some_and(|adapter| {
+                let has_custom_agents = ctx.adapters.get(&chosen.provider).is_some_and(|adapter| {
                     adapter
                         .capabilities()
                         .declares(yunta_core::Capability::CustomAgents)
@@ -54,7 +54,7 @@ pub(super) async fn resolve_node_runner(
                     let failure = Failure::CapabilityMissing {
                         node: node.id.clone(),
                         capability: yunta_core::Capability::CustomAgents,
-                        adapter: chosen.adapter.clone(),
+                        adapter: chosen.provider.clone(),
                         used_for: None,
                         agent: chosen.agent.clone(),
                     };
@@ -106,7 +106,7 @@ pub enum RunToolsSetupError {
     )]
     NoRunToolsCapability {
         node: yunta_core::NodeId,
-        adapter: AdapterId,
+        adapter: ProviderId,
     },
     #[error(
         "node `{node}` is in a `coordination: blackboard` group but its per-run MCP listener \
@@ -126,7 +126,7 @@ pub enum RunToolsSetupError {
     TypedArtifactNeedsRunTools {
         node: yunta_core::NodeId,
         kind: yunta_core::ArtifactKind,
-        adapter: AdapterId,
+        adapter: ProviderId,
     },
     #[error(
         "node `{node}` declares a `{kind}` artifact, which a session hands over \
@@ -146,7 +146,7 @@ pub enum RunToolsSetupError {
     )]
     TaskNeedsRunTools {
         node: yunta_core::NodeId,
-        adapter: AdapterId,
+        adapter: ProviderId,
     },
     #[error(
         "node `{node}` is a loop, whose task sessions read their task through the run tools, \
@@ -188,7 +188,7 @@ impl RunToolsSetupError {
 
 /// The run tools' capability is missing from `adapter`, for what the node
 /// needs them for.
-fn capability_missing(node: &NodeId, adapter: &AdapterId, used_for: CapabilityUse) -> Failure {
+fn capability_missing(node: &NodeId, adapter: &ProviderId, used_for: CapabilityUse) -> Failure {
     Failure::CapabilityMissing {
         node: node.clone(),
         capability: yunta_core::Capability::RunTools,

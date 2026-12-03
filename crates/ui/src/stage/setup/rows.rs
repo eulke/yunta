@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use surco::components::Legend;
 use yunta_api::{ProjectSetup, RunnerAnswer, RunnerDeclaration};
-use yunta_core::{AdapterId, ModelName, PackScope, RunnerName};
+use yunta_core::{ModelName, PackScope, ProviderId, RunnerName};
 use yunta_render::prompt::{BASE_BRANCH, MODEL, PROJECT_NAME};
 use yunta_render::screen::Kept;
 
@@ -285,13 +285,13 @@ impl Rows {
     }
 
     /// The adapter `runner` stands on first, and its model, as the setup writes it.
-    fn first_candidate(&self, runner: &RunnerName) -> Option<(AdapterId, Option<ModelName>)> {
+    fn first_candidate(&self, runner: &RunnerName) -> Option<(ProviderId, Option<ModelName>)> {
         let RunnerDeclaration::Declared(declared) = self.setup().runners().clone() else {
             return None;
         };
         let role = declared.into_iter().find(|role| &role.runner == runner)?;
         let first = role.candidates.into_iter().next()?;
-        Some((first.adapter, first.model))
+        Some((first.provider, first.model))
     }
 
     /// `stroke` on the name or the base typed in place: the line takes it; Enter takes what is

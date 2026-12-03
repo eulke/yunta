@@ -54,7 +54,7 @@ fn a_name_one_slip_from_one_the_project_declares_is_carried_beside_its_refusal()
         "name: w\nnodes:\n  - { id: a, kind: bash, run: { command: lnt } }\n  - { id: b, kind: prompt, prompt: p, runner: implementr }\n  - { id: c, kind: prompt, prompt: p }\n",
     );
     let config: ConfigLayer = parse(
-        "commands:\n  lint: \"true\"\n  format: \"cargo fmt\"\nformat:\n  - { paths: [\"**/*.rs\"], run: formt }\nrunners:\n  implementer:\n    - { adapter: mock, model: m }\n",
+        "commands:\n  lint: \"true\"\n  format: \"cargo fmt\"\nformat:\n  - { paths: [\"**/*.rs\"], run: formt }\nrunners:\n  implementer:\n    - { provider: mock, model: m }\n",
     );
     let errors = yunta_engine::check(&workflow, &config, &|_| None);
     let near = |refusal: fn(&CheckError) -> bool| {

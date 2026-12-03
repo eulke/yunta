@@ -29,7 +29,6 @@ nodes:
 /// The criterion says the secret before it answers, so what the run keeps
 /// of it is what redaction has to hold.
 const NOISY_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -75,7 +74,7 @@ fn what_criteria_and_hooks_print_is_the_runs_and_never_the_terminals() {
         .with_stubs(vec![("NOISY_TOKEN".to_string(), SECRET.to_string())])
         .config(
             "defaults:\n  isolation: none\nrunners:\n  executor:\n    \
-             - { adapter: mock, model: mock-model }\nsecrets: [NOISY_TOKEN]\n",
+             - { provider: mock, model: mock-model }\nsecrets: [NOISY_TOKEN]\n",
         )
         .workflow("wf", NOISY)
         .file("fixture.yaml", NOISY_FIXTURE)

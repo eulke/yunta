@@ -16,7 +16,7 @@ use yunta_core::events::{
     ArtifactId, BaselineOrigin, EventPayload, NodeEvent, NodeState, StoredEvent, TerminalState,
 };
 use yunta_core::events::{ChildEvent, FindingEvent, PauseReason, RunEvent, TaskEvent};
-use yunta_core::{AdapterId, ContentHash, Manifest, NodeId, RunAdapter, RunId, Workflow};
+use yunta_core::{ContentHash, Manifest, NodeId, ProviderId, RunAdapter, RunId, Workflow};
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{
     baselines, git, on_a_deep_stack, write, ApproveEverything, Bench, ScriptedInteraction,
@@ -86,16 +86,16 @@ async fn on_its_branch(bench: &Bench, run: &RunId, file: &str) -> Option<String>
         .ok()
 }
 
-const EMPTY_FIXTURE: &str = "dialect: claude-code\nsessions: []\n";
+const EMPTY_FIXTURE: &str = "sessions: []\n";
 
 /// The `runners:` every mock-backed run resolves against, plus a suite
 /// for the lineage to measure.
 const CONFIG_WITH_BASELINE: &str = "\
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 baseline:
   suite: \"cat marker.txt\"
 ";
@@ -190,7 +190,7 @@ async fn a_child_runs_on_the_adapter_its_parent_was_started_on() {
     let (child_id, _) = &children_created(&bench.events())[0];
     assert_eq!(
         manifest_of(&bench.runs_root, child_id).adapter,
-        Some(RunAdapter::Named(AdapterId::from("mock")))
+        Some(RunAdapter::Named(ProviderId::from("mock")))
     );
 }
 
@@ -254,7 +254,6 @@ nodes:
     use: spender
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 100, output_tokens: 20 }
@@ -477,7 +476,6 @@ nodes:
     // feat-a/feat-b race in parallel, so fixture order between them is
     // not deterministic).
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "worked" }
   - outcome: { type: completed, summary: "worked" }
@@ -556,7 +554,7 @@ nodes:
     let config = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   max_workflow_depth: 1
 "#;
@@ -901,7 +899,6 @@ nodes:
       - artifact: { node: plan, name: plan.yaml, as: brief.md }
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "read it" }
 "#;
@@ -1136,7 +1133,6 @@ nodes:
     artifacts: { produces: [findings] }
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -1229,7 +1225,6 @@ const WRITES_ONE_TASK: &str = r#"
 /// The one executor session the loop dispatches for `T001`: it writes
 /// what the task's criterion checks for.
 const DOES_ONE_TASK: &str = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "T001"
     effects:

@@ -84,7 +84,7 @@ const GATED_MOCK_WORKFLOW: &str = "name: paused\nnodes:\n  - { id: first, kind: 
 
 /// One scripted session per prompt node in `GATED_MOCK_WORKFLOW`. A fixture
 /// in the `sessions:` form names the CLI it stands for, so it carries a dialect.
-const TWO_SESSION_FIXTURE: &str = "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: one }\n  - outcome: { type: completed, summary: two }\n";
+const TWO_SESSION_FIXTURE: &str = "sessions:\n  - outcome: { type: completed, summary: one }\n  - outcome: { type: completed, summary: two }\n";
 
 /// What the claude stub streams for a real session. Such a session would
 /// finish the run too, so the argv the stub records is what tells them apart.
@@ -99,7 +99,7 @@ fn gated_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
     write(
         &repo.join(".yunta/config.yaml"),
         &format!(
-            "runners:\n  executor:\n    - {{ adapter: claude-code, model: m }}\nadapters:\n  claude-code:\n    binary: {}\n",
+            "runners:\n  executor:\n    - {{ provider: claude-code, model: m }}\nproviders:\n  claude-code:\n    command: {}\n",
             claude_code_stub().display()
         ),
     );
@@ -114,7 +114,7 @@ fn override_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
     write(
         &repo.join(".yunta/config.yaml"),
         &format!(
-            "runners:\n  executor:\n    - {{ adapter: claude-code, model: m }}\n  codex_only:\n    - {{ adapter: codex, model: m }}\nadapters:\n  claude-code:\n    binary: {}\n  codex:\n    binary: {}\n",
+            "runners:\n  executor:\n    - {{ provider: claude-code, model: m }}\n  codex_only:\n    - {{ provider: codex, model: m }}\nproviders:\n  claude-code:\n    command: {}\n  codex:\n    command: {}\n",
             claude_code_stub().display(),
             codex_stub().display()
         ),
@@ -216,7 +216,7 @@ fn a_run_that_opens_no_session_is_not_refused_for_an_adapter_it_never_reaches() 
     let (_root, repo, home) = plain_repo();
     write(
         &repo.join(".yunta/config.yaml"),
-        "runners:\n  executor:\n    - { adapter: claude-code, model: m }\n    - { adapter: codex, model: m }\nadapters:\n  claude-code:\n    binary: /nonexistent/claude\n",
+        "runners:\n  executor:\n    - { provider: claude-code, model: m }\n    - { provider: codex, model: m }\nproviders:\n  claude-code:\n    command: /nonexistent/claude\n",
     );
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "config"]);

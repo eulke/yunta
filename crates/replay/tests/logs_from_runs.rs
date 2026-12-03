@@ -32,7 +32,7 @@ fn load(name: &str) -> Vec<StoredEvent> {
 /// `crates/core/src/glob.rs`, `crates/core/src/hash.rs`, `crates/core/src/ids.rs`,
 /// `crates/core/src/ids/**`, `crates/core/src/inputs.rs`, `crates/core/src/policy.rs`,
 /// `crates/core/src/port/**`, `crates/core/src/protected.rs`, `crates/core/src/protected/**`,
-/// `crates/core/src/rail/**`, `crates/core/src/reserved.rs`, `crates/core/src/shown.rs`,
+/// `crates/core/src/reserved.rs`, `crates/core/src/shown.rs`,
 /// `crates/core/src/template.rs`, `crates/core/src/workflow/**`
 #[test]
 fn checked_in_logs_replay_to_what_they_recorded() {

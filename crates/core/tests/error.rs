@@ -12,7 +12,7 @@ fn unsupported_displays_adapter_and_capability() {
     };
     assert_eq!(
         err.to_string(),
-        "adapter `mock` does not support `resume_session`"
+        "provider `mock` does not support `resume_session`"
     );
 }
 

@@ -60,7 +60,6 @@ nodes:
     // tools. Sessions 2 and 3 are one executor session per task, each
     // writing the file its task is scoped to.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -136,7 +135,6 @@ nodes:
 "#;
 
     let fixture = r#"
-dialect: claude-code
 sessions:
   - effects:
       - { path: fixed.txt, content: "fixed" }
@@ -183,7 +181,6 @@ nodes:
     // the mock adapter has nothing to hand it and the run errors out
     // instead of quietly leaking a false pass.
     let fixture = r#"
-dialect: claude-code
 sessions: []
 "#;
 
@@ -224,7 +221,7 @@ nodes:
     let RunReport { terminal, state } = bench
         .run_with_interaction(
             workflow,
-            "dialect: claude-code\nsessions: []",
+            "sessions: []",
             &SequencedInteraction::choosing(&["ship"]),
         )
         .await;
@@ -257,7 +254,6 @@ nodes:
 "#;
 
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "did nothing useful" }
 "#;
@@ -288,9 +284,7 @@ nodes:
     run: "exit 3"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
 
     match terminal {
         RunTerminal::Paused { reason } => {
@@ -316,9 +310,7 @@ nodes:
     run: "true"
 "#;
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
 
     // Second execution: same log, still Finished — and no duplicate
@@ -360,9 +352,7 @@ nodes:
     // No sessions declared: if the engine opened one despite the failing
     // before-hook, the mock would fail for a different, distinguishable
     // reason than "before hook".
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
 
     match terminal {
         RunTerminal::Paused { reason } => assert!(
@@ -388,9 +378,7 @@ nodes:
       exit 101
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
 
     // The pause names the claim; what the compiler printed is the
     // failure's own evidence.
@@ -427,9 +415,7 @@ nodes:
         - run: "echo installing; echo 'lockfile is out of date' >&2; exit 1"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
 
     match terminal {
         RunTerminal::Paused { reason } => assert!(
@@ -463,9 +449,7 @@ nodes:
         - run: "exit 1"
 "#;
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
 
     match terminal {
         RunTerminal::Paused { reason } => {
@@ -494,9 +478,7 @@ nodes:
           on_failure: warn
 "#;
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
 }
 
@@ -519,9 +501,7 @@ nodes:
           timeout_seconds: 1
 "#;
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
 
     match terminal {
         RunTerminal::Paused { reason } => assert!(
@@ -548,9 +528,7 @@ nodes:
     run: "true"
 "#;
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
     assert!(bench.worktree.join("defaults-ran.txt").exists());
 }
@@ -574,9 +552,7 @@ nodes:
         - run: "touch overridden.txt"
 "#;
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished);
     assert!(bench.worktree.join("overridden.txt").exists());
     assert!(!bench.worktree.join("should-not-run.txt").exists());
@@ -598,9 +574,7 @@ nodes:
         worktree = worktree.display()
     );
 
-    let RunReport { terminal, state } = bench
-        .run(&workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(&workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished, "state: {state:?}");
 }
 
@@ -620,7 +594,6 @@ nodes:
 "#;
 
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -663,7 +636,7 @@ nodes:
     let RunReport { terminal, .. } = bench
         .run(
             workflow,
-            "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: ok }\n",
+            "sessions:\n  - outcome: { type: completed, summary: ok }\n",
         )
         .await;
     assert_eq!(terminal, RunTerminal::Finished);
@@ -712,9 +685,7 @@ nodes:
     run: "echo the-report > {{node.artifacts}}/report.md"
     artifacts: { produces: [report.md] }
 "#;
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished, "{state:?}");
 
     let held = bench.accepted();
@@ -757,9 +728,7 @@ nodes:
     artifacts:
       produces: [tasks]
 "#;
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
     assert_eq!(terminal, RunTerminal::Finished, "{state:?}");
 
     let held = bench.accepted();
@@ -833,9 +802,7 @@ async fn a_run_born_holding_artifacts_names_each_one_after_run_created() {
         bytes: b"hello".to_vec(),
     }]);
 
-    bench
-        .run(BIRTH_WORKFLOW, "dialect: claude-code\nsessions: []")
-        .await;
+    bench.run(BIRTH_WORKFLOW, "sessions: []").await;
 
     assert_eq!(
         bench.projection(None, "brief/plan.md").unwrap(),
@@ -1045,9 +1012,7 @@ nodes:
 "#;
 
     let RunReport { terminal, .. } = bench
-        .run_sabotaged(workflow, "dialect: claude-code\nsessions: []", |_| {
-            crash_mid_node(&bench)
-        })
+        .run_sabotaged(workflow, "sessions: []", |_| crash_mid_node(&bench))
         .await;
     assert!(
         matches!(terminal, RunTerminal::Paused { .. }),
@@ -1109,7 +1074,6 @@ nodes:
         view = yunta_core::run_dir::artifacts(&bench.run_dir()).display()
     );
     let fixture = r#"
-dialect: claude-code
 sessions:
   - effects:
       - { path: hello.txt, content: "hello" }
@@ -1144,9 +1108,7 @@ nodes:
     kind: bash
     run: "touch marker"
 "#;
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
     let RunTerminal::Paused { reason } = &terminal else {
         panic!("the second attempt owes an artifact it never wrote: {terminal:?} {state:?}");
     };
@@ -1272,7 +1234,7 @@ async fn a_loop_over_a_tasks_document_the_run_never_registered_is_broken_not_stu
     let run_dir = bench
         .try_create(
             LOOP_ONLY_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             yunta_testkit::MOCK_CONFIG,
         )
         .await
@@ -1320,7 +1282,7 @@ nodes:
     ] {
         let bench = Bench::new();
         let RunReport { terminal, .. } = bench
-            .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", config)
+            .run_with_config(workflow, "sessions: []\n", config)
             .await;
         let events = bench.events();
         let closes: Vec<&yunta_core::events::StoredEvent> = events
@@ -1356,9 +1318,7 @@ async fn a_run_records_what_its_commands_run_with_when_it_is_born() {
         Bench::new().with_subprocess_vars(vec![("PATH".to_string(), "/usr/bin:/bin".to_string())]);
     let workflow = "name: one\nnodes:\n  - id: only\n    kind: bash\n    run: \"true\"\n";
 
-    let RunReport { terminal, .. } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, .. } = bench.run(workflow, "sessions: []\n").await;
     assert_eq!(terminal, RunTerminal::Finished);
 
     let born_in = bench

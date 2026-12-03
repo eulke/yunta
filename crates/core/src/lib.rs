@@ -11,7 +11,7 @@
 //!   `persisted`, and `receipt`, built from the log alone; `run_dir`, where a
 //!   reader finds what a run holds under its directory.
 //! - What a session may call and write: `port`, `capabilities`, `run_tool`,
-//!   `confinement`, `protected`, `glob`, `fence`, `rail`, `format` and
+//!   `confinement`, `protected`, `glob`, `fence`, `format` and
 //!   `expansion`.
 //! - What Yunta found by reading, for a page to say: `pack_audit`, what a
 //!   pack's own workflows would do, and `detected`, what a repository and the
@@ -84,7 +84,6 @@ pub mod port;
 pub mod process;
 pub mod protected;
 mod questions;
-pub mod rail;
 pub mod receipt;
 pub mod refusal;
 pub mod reserved;
@@ -105,17 +104,17 @@ pub mod workflow;
 pub mod yaml;
 
 pub use binary_version::BinaryVersion;
-pub use capabilities::{Capabilities, Capability, FenceLevel, ToolNaming};
+pub use capabilities::{Capabilities, Capability, FenceLevel, TieredCapabilities, ToolNaming};
 pub use clock::{Clock, SystemClock, SETTLE_AFTER_SUSPENSION};
 pub use config::{
-    network_asked, permission_layer_conflicts, user_knowledge_dir, user_state_root,
-    AdapterSettings, BaselineConfig, CommandPermissions, ConfigKey, ConfigLayer, CoverageConfig,
-    DefaultOnFailure, DefaultsConfig, DiskShare, Env, ExecutorKind, ExecutorRegistration,
-    ForgeConfig, GitHubForgeConfig, HomeExpansionError, Isolation, LimitsConfig, McpServerConfig,
-    NetworkPermissions, PackExecutorPolicy, PackPermissions, PathsConfig, PermissionsConfig,
-    PoolConfig, PricingEntry, ProcessSecrets, ProjectConfig, PublisherPermissions, Redactor,
-    RunnerCandidate, SecretSource, ShortSecret, SkillsConfig, StorageConfig, TerminalConfig,
-    MIN_SECRET_CHARS, REDACTED,
+    network_asked, permission_layer_conflicts, user_knowledge_dir, user_state_root, BaselineConfig,
+    CommandPermissions, ConfigKey, ConfigLayer, CoverageConfig, DefaultOnFailure, DefaultsConfig,
+    DiskShare, Env, ExecutorKind, ExecutorRegistration, ForgeConfig, GitHubForgeConfig,
+    HomeExpansionError, Isolation, LimitsConfig, McpServerConfig, NetworkPermissions,
+    PackExecutorPolicy, PackPermissions, PathsConfig, PermissionsConfig, PoolConfig, PricingEntry,
+    ProcessSecrets, ProjectConfig, ProviderConfig, ProviderProtocol, PublisherPermissions,
+    Redactor, RunnerCandidate, SecretSource, ShortSecret, SkillsConfig, StorageConfig,
+    TerminalConfig, MIN_SECRET_CHARS, REDACTED,
 };
 pub use confinement::{temp_dirs, Commands, Confinement, ConfinementInput, EditSandbox, Worktree};
 pub use detected::{Detected, Ecosystem, MachineAdapters, ProbedAdapter};
@@ -137,9 +136,9 @@ pub use glob::{
 pub use hash::{git_blob_id, sha256_hex, CommitSha, ContentHash, TreeId};
 pub use id_source::{IdSource, SystemIdSource};
 pub use ids::{
-    is_path_segment, AdapterId, AgentName, CommandName, ExecutorName, FindingId, GitHubRepo,
-    InputName, InvalidId, McpServerName, ModeName, ModelName, NodeId, OptionId, PackName, PackRef,
-    Pid, Publisher, QuestionId, Responder, RunId, RunnerName, Seq, SessionId, SharedDirVar,
+    is_path_segment, AgentName, CommandName, ExecutorName, FindingId, GitHubRepo, InputName,
+    InvalidId, McpServerName, ModeName, ModelName, NodeId, OptionId, PackName, PackRef, Pid,
+    ProviderId, Publisher, QuestionId, Responder, RunId, RunnerName, Seq, SessionId, SharedDirVar,
     SkillName, TaskId, WorkflowName,
 };
 pub use inputs::{InputSpec, InputSpecError, InputsProblem};

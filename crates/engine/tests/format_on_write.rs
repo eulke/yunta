@@ -16,7 +16,7 @@ const UPPER: &str = "for f in \"$@\"; do\n  [ \"$f\" = bad.txt ] && { echo 'bad.
 const CONFIG: &str = "\
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 commands:
   upper: \"sh upper.sh\"
 format:
@@ -26,9 +26,9 @@ format:
 const TASK_CONFIG: &str = "\
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 commands:
   upper: \"sh upper.sh\"
 format:
@@ -51,7 +51,7 @@ async fn bench() -> Bench {
 #[tokio::test]
 async fn a_written_file_a_rule_covers_is_formatted_and_one_no_rule_covers_is_left_alone() {
     let bench = bench().await;
-    let fixture = "dialect: claude-code\neffects:\n  - { path: a.txt, content: \"hello\" }\n  - { path: b.md, content: \"hello\" }\n  - { path: c.txt, content: \"ALREADY\" }\noutcome: { type: completed, summary: wrote }\n";
+    let fixture = "effects:\n  - { path: a.txt, content: \"hello\" }\n  - { path: b.md, content: \"hello\" }\n  - { path: c.txt, content: \"ALREADY\" }\noutcome: { type: completed, summary: wrote }\n";
 
     let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
 
@@ -85,7 +85,6 @@ async fn a_written_file_a_rule_covers_is_formatted_and_one_no_rule_covers_is_lef
 async fn a_formatter_that_fails_triggers_a_follow_up_turn_with_its_output() {
     let bench = bench().await;
     let fixture = "\
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -113,8 +112,8 @@ sessions:
 #[tokio::test]
 async fn a_run_without_format_rules_formats_nothing() {
     let bench = bench().await;
-    let fixture = "dialect: claude-code\neffects:\n  - { path: a.txt, content: \"hello\" }\noutcome: { type: completed, summary: wrote }\n";
-    let config = "runners:\n  executor:\n    - { adapter: mock, model: mock-model }\n";
+    let fixture = "effects:\n  - { path: a.txt, content: \"hello\" }\noutcome: { type: completed, summary: wrote }\n";
+    let config = "runners:\n  executor:\n    - { provider: mock, model: mock-model }\n";
 
     let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, config).await;
 
@@ -130,9 +129,8 @@ async fn a_run_without_format_rules_formats_nothing() {
 async fn a_formatter_past_its_bound_is_stopped_and_reported_on_follow_up_turn() {
     let bench = bench().await;
     // The shell comment swallows the path the engine appends to the command.
-    let config = "runners:\n  executor:\n    - { adapter: mock, model: mock-model }\ncommands:\n  slow: \"sleep 6 #\"\nformat:\n  - { paths: [\"*.txt\"], run: slow }\n";
+    let config = "runners:\n  executor:\n    - { provider: mock, model: mock-model }\ncommands:\n  slow: \"sleep 6 #\"\nformat:\n  - { paths: [\"*.txt\"], run: slow }\n";
     let fixture = "\
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -215,7 +213,7 @@ async fn an_in_scope_symlink_and_symlinked_dir_are_not_formatted() {
         std::os::unix::fs::symlink("../outside.txt", bench.worktree.join("a.txt")).unwrap();
         std::os::unix::fs::symlink("../outside_dir", bench.worktree.join("sub")).unwrap();
     }
-    let fixture = "dialect: claude-code\nsteps:\n  - { type: file_call, action: write, path: a.txt }\n  - { type: file_call, action: write, path: sub/b.txt }\noutcome: { type: completed, summary: wrote }\n";
+    let fixture = "steps:\n  - { type: file_call, action: write, path: a.txt }\n  - { type: file_call, action: write, path: sub/b.txt }\noutcome: { type: completed, summary: wrote }\n";
 
     let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
 
@@ -240,7 +238,7 @@ async fn a_symlink_to_a_protected_tree_is_not_formatted() {
     std::fs::write(&protected_file, "protected lowercase\n").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(".claude", bench.worktree.join("prot")).unwrap();
-    let fixture = "dialect: claude-code\nsteps:\n  - { type: file_call, action: write, path: prot/x.txt }\noutcome: { type: completed, summary: wrote }\n";
+    let fixture = "steps:\n  - { type: file_call, action: write, path: prot/x.txt }\noutcome: { type: completed, summary: wrote }\n";
 
     let RunReport { terminal, .. } = bench.run_with_config(WORKFLOW, fixture, CONFIG).await;
 

@@ -118,5 +118,5 @@ pub(crate) fn runner_on(runner: &ResolvedRunner, node: &NodeId, state: &RunState
         .get(node)
         .and_then(|record| record.models.first());
     let model = runner.chosen.model.as_ref().or(reported);
-    crate::runner::on(&runner.runner, &runner.chosen.adapter, model)
+    crate::runner::on(&runner.runner, &runner.chosen.provider, model)
 }

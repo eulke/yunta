@@ -11,7 +11,7 @@ use surco::golden::{assert_golden, ENVIRONMENTS};
 use surco::look::Look;
 use surco::surface::{Surface, Terminal};
 use yunta_core::{
-    AdapterId, CommandName, Detected, Ecosystem, GitHubRepo, ModelName, ProbedAdapter,
+    CommandName, Detected, Ecosystem, GitHubRepo, ModelName, ProbedAdapter, ProviderId,
     RunnerCandidate, RunnerName,
 };
 
@@ -25,12 +25,12 @@ fn goldens() -> PathBuf {
 fn probed() -> Vec<ProbedAdapter> {
     vec![
         ProbedAdapter {
-            id: AdapterId::from_static("claude-code"),
+            id: ProviderId::from_static("claude-code"),
             healthy: true,
             detail: "2.1.0".to_string(),
         },
         ProbedAdapter {
-            id: AdapterId::from_static("codex"),
+            id: ProviderId::from_static("codex"),
             healthy: false,
             detail: "not on PATH".to_string(),
         },
@@ -56,7 +56,7 @@ fn none_probed() -> Vec<ProbedAdapter> {
 /// A runner's candidate on `adapter`, with `model` where one is given.
 fn on(adapter: &'static str, model: Option<&str>) -> RunnerCandidate {
     RunnerCandidate {
-        adapter: AdapterId::from_static(adapter),
+        provider: ProviderId::from_static(adapter),
         model: model.map(|model| model.parse::<ModelName>().expect("a model name")),
         agent: None,
         effort: None,

@@ -201,6 +201,48 @@ impl Capabilities {
     }
 }
 
+/// Two-tier capability model: static Tier 1 `minimum` declared before
+/// session initialization, and optional Tier 2 `negotiated` resolved once
+/// `initialize` completes on a live session.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+pub struct TieredCapabilities {
+    /// Tier 1: static baseline capabilities declared before `initialize`.
+    pub minimum: Capabilities,
+    /// Tier 2: capabilities negotiated with the runtime during `initialize`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated: Option<Capabilities>,
+}
+
+impl TieredCapabilities {
+    /// Builds a [`TieredCapabilities`] whose negotiated capabilities match its
+    /// fixed static capabilities.
+    pub fn fixed(capabilities: Capabilities) -> Self {
+        Self {
+            minimum: capabilities,
+            negotiated: Some(capabilities),
+        }
+    }
+
+    /// Returns the effective capabilities: `negotiated` when known, otherwise
+    /// `minimum`.
+    pub fn effective(&self) -> Capabilities {
+        self.negotiated.unwrap_or(self.minimum)
+    }
+
+    /// Lists capabilities present in `minimum` that `negotiated` drops.
+    pub fn degraded(&self) -> Vec<Capability> {
+        let Some(negotiated) = self.negotiated else {
+            return Vec::new();
+        };
+        Capability::ALL
+            .into_iter()
+            .filter(|cap| self.minimum.declares(*cap) && !negotiated.declares(*cap))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +295,39 @@ mod tests {
         };
         assert!(caps.declares(Capability::RunTools));
         assert!(!caps.declares(Capability::Skills));
+    }
+
+    #[test]
+    fn tiered_capabilities_reports_effective_and_degraded() {
+        let min = Capabilities {
+            resume_session: true,
+            run_tools: true,
+            skills: true,
+            fence: FenceLevel::ToolCalls,
+            ..Capabilities::default()
+        };
+        let pending = TieredCapabilities {
+            minimum: min,
+            negotiated: None,
+        };
+        assert_eq!(pending.effective(), min);
+        assert!(pending.degraded().is_empty());
+
+        let negotiated = Capabilities {
+            resume_session: false,
+            run_tools: true,
+            skills: false,
+            fence: FenceLevel::ToolCalls,
+            ..Capabilities::default()
+        };
+        let resolved = TieredCapabilities {
+            minimum: min,
+            negotiated: Some(negotiated),
+        };
+        assert_eq!(resolved.effective(), negotiated);
+        assert_eq!(
+            resolved.degraded(),
+            vec![Capability::ResumeSession, Capability::Skills]
+        );
     }
 }

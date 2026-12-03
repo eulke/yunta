@@ -16,14 +16,15 @@ use yunta_core::port::{
 };
 use yunta_core::process::stream::StreamGuard;
 use yunta_core::process::subprocess::{self, Launch, LaunchInput, SubprocessSession};
-use yunta_core::{AdapterError, AdapterSettings, Pid, Result, SessionId};
+use yunta_core::{AdapterError, Pid, ProviderConfig, ProviderId, Result, SessionId};
 
-use super::{plan, ClaudeParser, ID};
+use super::{plan, ClaudeParser};
 use crate::mount::Mounts;
 
 pub(super) struct ClaudeSession {
+    id: ProviderId,
     binary: PathBuf,
-    raw: AdapterSettings,
+    raw: ProviderConfig,
     req: SessionOpenRequest,
     session_id: Arc<OnceLock<SessionId>>,
     active: Option<SubprocessSession>,
@@ -33,8 +34,9 @@ pub(super) struct ClaudeSession {
 
 impl ClaudeSession {
     pub(super) fn new(
+        id: ProviderId,
         binary: PathBuf,
-        raw: AdapterSettings,
+        raw: ProviderConfig,
         req: SessionOpenRequest,
         resume: Option<&SessionId>,
         mounts: Mounts,
@@ -44,6 +46,7 @@ impl ClaudeSession {
             session_id.get_or_init(|| id.clone());
         }
         Self {
+            id,
             binary,
             raw,
             req,
@@ -63,7 +66,7 @@ impl ClaudeSession {
             .cloned()
             .map(Some)
             .ok_or_else(|| AdapterError::Adapter {
-                adapter: ID.clone(),
+                adapter: self.id.clone(),
                 message: "cannot send follow-up turn: session never emitted an id".to_string(),
             })
     }
@@ -78,19 +81,19 @@ impl AgentSession for ClaudeSession {
     async fn send_turn(&mut self, turn: TurnRequest) -> Result<Box<dyn Turn>> {
         if let Some(mut prev) = self.active.take() {
             if let Err(error) = prev.kill().await {
-                tracing::debug!(adapter = %ID, %error, "previous turn subprocess cleanup failed");
+                tracing::debug!(adapter = %self.id, %error, "previous turn subprocess cleanup failed");
             }
         }
         let first_turn = self.turns_sent == 0;
         let resume_id = self.resume_id_for_turn(first_turn)?;
         let mut req = self.req.clone();
         req.budget = turn.budget;
-        let planned = plan(&self.raw, &req, resume_id.as_ref())?;
+        let planned = plan(&self.id, &self.raw, &req, resume_id.as_ref())?;
         if self.req.run_tools_endpoint.is_some()
             && RunToolsEndpoint::call_timeout(&turn.budget)
                 != RunToolsEndpoint::call_timeout(&self.req.budget)
         {
-            planned.write_scratch(&ID)?;
+            planned.write_scratch(&self.id)?;
             self.req.budget.timeout = turn.budget.timeout;
         }
         let guard = if first_turn {
@@ -99,12 +102,13 @@ impl AgentSession for ClaudeSession {
             StreamGuard::continuing()
         };
         let mut sub = subprocess::open(Launch {
-            adapter: &ID,
+            provider: self.id.clone(),
             binary: &self.binary,
             search_path: &self.req.search_path,
             args: planned.args,
             cwd: &self.req.cwd,
             env: &planned.env,
+            redactor: self.req.redactor(),
             mark: &self.req.mark,
             input: LaunchInput::OneShot(&turn.prompt),
             parser: Box::new(ClaudeParser::new(planned.coverage, planned.checkout)),

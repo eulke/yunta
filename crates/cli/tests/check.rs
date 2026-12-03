@@ -104,7 +104,7 @@ nodes:
     );
     let project = project.file(
         "config.yaml",
-        "runners:\n  planner:\n    - { adapter: mock, model: mock-model }\n",
+        "runners:\n  planner:\n    - { provider: mock, model: mock-model }\n",
     );
 
     let output = yunta_at!(
@@ -270,7 +270,7 @@ fn check_points_at_the_line_and_column_of_an_unknown_runner() {
     let project = Checkout::new()
         .file(
             ".yunta/config.yaml",
-            "runners:\n  implementer:\n    - { adapter: mock, model: m }\n",
+            "runners:\n  implementer:\n    - { provider: mock, model: m }\n",
         )
         .file(
             "workflow.yaml",
@@ -336,7 +336,7 @@ fn three_unknown_keys_and_a_bad_runner_are_reported_together() {
     let project = Checkout::new()
         .file(
             ".yunta/config.yaml",
-            "runners:\n  implementer:\n    - { adapter: mock, model: m }\n",
+            "runners:\n  implementer:\n    - { provider: mock, model: m }\n",
         )
         .file(
             "workflow.yaml",

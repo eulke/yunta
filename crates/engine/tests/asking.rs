@@ -22,7 +22,7 @@ nodes:
 ";
 
 /// A mock fixture with no sessions: the workflows here open none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []";
+const NO_SESSIONS: &str = "sessions: []";
 
 /// The gate domain's events of `events`, by kind, in the order the log has them.
 fn gate_kinds(events: &[StoredEvent]) -> Vec<&'static str> {

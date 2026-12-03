@@ -67,7 +67,7 @@ fn a_workflow_needing_agents_is_refused_before_creating_any_run() {
         r#"
 runners:
   executor:
-    - { adapter: some-future-cli, model: some-model }
+    - { provider: some-future-cli, model: some-model }
 "#,
     );
     write(
@@ -122,10 +122,10 @@ fn an_adapter_that_reports_itself_unhealthy_without_saying_why_is_refused_by_nam
             r#"
 runners:
   executor:
-    - {{ adapter: claude-code, model: some-model }}
-adapters:
+    - {{ provider: claude-code, model: some-model }}
+providers:
   claude-code:
-    binary: {binary}
+    command: {binary}
 "#,
             binary = silent.display()
         ),

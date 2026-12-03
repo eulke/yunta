@@ -47,7 +47,7 @@ fn project(repo: &Path, adapter: &str, lines: &[&str]) {
     write(
         &repo.join(".yunta/config.yaml"),
         &format!(
-            "defaults:\n  isolation: none\n  timeout_minutes: 1\nrunners:\n  executor:\n    - {{ adapter: {adapter}, model: m }}\nadapters:\n  {adapter}:\n    binary: {}\n",
+            "defaults:\n  isolation: none\n  timeout_minutes: 1\nrunners:\n  executor:\n    - {{ provider: {adapter}, model: m }}\nproviders:\n  {adapter}:\n    command: {}\n",
             binary.display()
         ),
     );

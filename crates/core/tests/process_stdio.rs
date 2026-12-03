@@ -9,7 +9,7 @@ use yunta_core::process::signal::{liveness, signal_process, Liveness, Signal};
 use yunta_core::process::stream::StreamGuard;
 use yunta_core::process::subprocess::{self, Launch, LaunchInput, LineParser, StdioLaunch};
 use yunta_core::process::SearchPath;
-use yunta_core::{AdapterId, Pid, RunId, SessionId};
+use yunta_core::{Pid, ProviderId, Redactor, RunId, SessionId};
 use yunta_testkit_core::adapter::{child_pid_fifo, grandchild_pid, wait_until_gone};
 
 /// Parses lines of the form `OPEN:<id>`, `NOTE:<text>`, or `DONE:<summary>`
@@ -53,16 +53,16 @@ impl Drop for Started {
 }
 
 async fn open_echo_session(dir: &Path, script: &str) -> subprocess::SubprocessSession {
-    static ADAPTER: AdapterId = AdapterId::from_static("stdio-test");
     let env = SessionEnv::default();
     let mark = SessionMark::new(&RunId::from("01HZYXW8M6D4V2T0R9Q7P5N3M1"));
     subprocess::open(Launch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("stdio-test"),
         binary: Path::new("/bin/sh"),
         search_path: &SearchPath::default(),
         args: vec!["-c".into(), script.into()],
         cwd: dir,
         env: &env,
+        redactor: Redactor::default(),
         mark: &mark,
         input: LaunchInput::Persistent,
         parser: Box::new(EchoParser),
@@ -144,7 +144,6 @@ fn persistent_tree_script(under: &Path, orphaned: &Path) -> String {
 
 #[tokio::test]
 async fn spawn_stdio_roundtrips_lines_and_kill_cleans_pgid_and_marked_tree() {
-    static ADAPTER: AdapterId = AdapterId::from_static("stdio-kill");
     let dir = tempfile::tempdir().unwrap();
     let (under_dir, orphaned_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let under = child_pid_fifo(under_dir.path());
@@ -153,12 +152,13 @@ async fn spawn_stdio_roundtrips_lines_and_kill_cleans_pgid_and_marked_tree() {
     let mark = SessionMark::new(&RunId::from("01HZYXW8M6D4V2T0R9Q7P5N3M2"));
 
     let (mut handle, mut stdin, mut rx) = subprocess::spawn_stdio(StdioLaunch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("stdio-kill"),
         binary: Path::new("/bin/sh"),
         search_path: &SearchPath::default(),
         args: vec!["-c".into(), persistent_tree_script(&under, &orphaned)],
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &mark,
         held: None,
     })
@@ -191,7 +191,6 @@ async fn spawn_stdio_roundtrips_lines_and_kill_cleans_pgid_and_marked_tree() {
 
 #[tokio::test]
 async fn spawn_stdio_drop_cleans_pgid_and_marked_descendants() {
-    static ADAPTER: AdapterId = AdapterId::from_static("stdio-drop");
     let dir = tempfile::tempdir().unwrap();
     let (under_dir, orphaned_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let under = child_pid_fifo(under_dir.path());
@@ -200,12 +199,13 @@ async fn spawn_stdio_drop_cleans_pgid_and_marked_descendants() {
     let mark = SessionMark::new(&RunId::from("01HZYXW8M6D4V2T0R9Q7P5N3M3"));
 
     let (handle, mut stdin, mut rx) = subprocess::spawn_stdio(StdioLaunch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("stdio-drop"),
         binary: Path::new("/bin/sh"),
         search_path: &SearchPath::default(),
         args: vec!["-c".into(), persistent_tree_script(&under, &orphaned)],
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &mark,
         held: None,
     })
@@ -235,17 +235,17 @@ async fn spawn_stdio_drop_cleans_pgid_and_marked_descendants() {
 
 #[tokio::test]
 async fn subprocess_turn_cancel_interrupts_and_allows_exit() {
-    static ADAPTER: AdapterId = AdapterId::from_static("stdio-cancel");
     let dir = tempfile::tempdir().unwrap();
     let env = SessionEnv::default();
     let mark = SessionMark::new(&RunId::from("01HZYXW8M6D4V2T0R9Q7P5N3M4"));
     let mut session = subprocess::open(Launch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("stdio-cancel"),
         binary: Path::new("/bin/sh"),
         search_path: &SearchPath::default(),
         args: vec!["-c".into(), "echo 'OPEN:sess-cancel'; sleep 30".into()],
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &mark,
         input: LaunchInput::Persistent,
         parser: Box::new(EchoParser),

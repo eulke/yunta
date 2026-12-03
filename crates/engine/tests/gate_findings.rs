@@ -49,8 +49,7 @@ fn posting(id: &str, title: &str) -> String {
 /// no document of its holds it — and answers the first reviewer's.
 fn fixture() -> String {
     format!(
-        "dialect: claude-code
-sessions:
+        "sessions:
   - steps:
 {}    outcome: {{ type: completed, summary: reviewed }}
   - steps:

@@ -27,7 +27,6 @@ nodes:
 "#;
 
 const MAKES_IT: &str = "\
-dialect: claude-code
 sessions:
   - effects:
       - { path: made.txt, content: made }

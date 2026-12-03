@@ -40,7 +40,6 @@ nodes:
 
 /// Two planner sessions: the first plan, and the one after a correction.
 const PLANNER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -362,7 +361,7 @@ fn unexplained_then_explained(refused: bool) -> String {
         false => unexplained.replace("        EXPECT\n", ""),
     };
     format!(
-        "\ndialect: claude-code\nsessions:\n  - steps:{steps}\n    outcome: \
+        "\nsessions:\n  - steps:{steps}\n    outcome: \
          {{ type: completed, summary: \"planned\" }}\n"
     )
 }

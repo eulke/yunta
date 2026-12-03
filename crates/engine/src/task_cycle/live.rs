@@ -3,12 +3,13 @@
 //! `Away::reconnect` with `resume_session` fallback, and cleanly closes the
 //! session when done.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{FailureCause, RefusalCause, ServiceUnreachablePayload};
 use yunta_core::port::{
-    AgentSession, Budget, ProviderRuntime, SessionOpenRequest, Turn, TurnRequest,
+    AgentSession, Budget, PolicyBroker, ProviderRuntime, SessionOpenRequest, Turn, TurnRequest,
 };
 use yunta_core::{AdapterError, Capability, SessionId};
 
@@ -31,6 +32,7 @@ pub(crate) struct TurnRun {
 pub(crate) struct LiveSession<'a> {
     pub(crate) runtime: &'a dyn ProviderRuntime,
     pub(crate) request: SessionOpenRequest,
+    pub(crate) broker: Arc<dyn PolicyBroker>,
     pub(crate) session: Box<dyn AgentSession>,
     pub(crate) registration: Option<crate::process_registry::PgidRegistration<'a>>,
     pub(crate) cancel: &'a CancellationToken,
@@ -215,7 +217,14 @@ impl<'a> LiveSession<'a> {
                         }
                     }
                 }
-                let exit = self.session.exit().await?;
+                let exit = self.session.exit().await?.map(|mut exit| {
+                    exit.stderr_tail = exit
+                        .stderr_tail
+                        .into_iter()
+                        .map(|line| self.terms.redactor.text(&line))
+                        .collect();
+                    exit
+                });
                 Ok(TurnStep::Done(TurnRun::not_stopped(
                     DispatchOutcome::Crashed { exit },
                 )))
@@ -246,7 +255,7 @@ impl<'a> LiveSession<'a> {
         }
         let lost = ServiceUnreachablePayload {
             session_id,
-            message: yunta_core::describe(&error),
+            message: self.terms.redactor.text(&yunta_core::describe(&error)),
         };
         match self
             .away
@@ -270,11 +279,7 @@ impl<'a> LiveSession<'a> {
     }
 
     fn can_resume_fallback(&self) -> bool {
-        self.totals.opened.is_some()
-            && self
-                .runtime
-                .capabilities()
-                .declares(Capability::ResumeSession)
+        self.totals.opened.is_some() && self.terms.capabilities.declares(Capability::ResumeSession)
     }
 
     fn process_registry(&self) -> Option<&'a crate::process_registry::ProcessRegistry> {
@@ -304,8 +309,13 @@ impl<'a> LiveSession<'a> {
         }
         let resumed = self
             .runtime
-            .resume_session(session_id, self.request.clone())
+            .resume_session(session_id, self.request.clone(), Arc::clone(&self.broker))
             .await?;
+        if let Some(negotiated) = resumed.capabilities() {
+            self.terms.capabilities = negotiated;
+            self.terms.counts_cap_mid_session =
+                negotiated.usage_reporting && negotiated.mid_session_token_cap;
+        }
         self.session = resumed;
         self.sync_registration();
         self.continues = Some(session_id.clone());
@@ -343,6 +353,7 @@ impl<'a> LiveSession<'a> {
             fence: self.totals.fence,
             confinement: self.totals.confinement,
             sessions: self.totals.sessions,
+            capabilities: self.terms.capabilities,
         })
     }
 }

@@ -40,7 +40,6 @@ nodes:
 /// A plan that changes `tests/greet.sh`, and the spec that then writes
 /// that file as the task's test.
 const SESSIONS: &str = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "Hand over the tasks"
     steps:
@@ -79,7 +78,7 @@ fn checkout(root: &std::path::Path) -> Checkout {
     Checkout::under(root)
         .config(
             "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-             - { adapter: mock, model: mock-model }\n",
+             - { provider: mock, model: mock-model }\n",
         )
         .workflow("wf", GOVERNED)
         .file("fixture.yaml", SESSIONS)

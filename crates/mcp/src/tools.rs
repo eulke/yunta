@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 use yunta_api::RunRequest;
-use yunta_core::{AdapterId, InputName, ModeName, RunAdapter, RunId};
+use yunta_core::{InputName, ModeName, ProviderId, RunAdapter, RunId};
 
 use crate::error::ToolError;
 use crate::ControlPlane;
@@ -91,7 +91,7 @@ pub(crate) async fn run_workflow(
 ) -> Result<String, ToolError> {
     let name = required_str(args, "workflow")?;
     let inputs = inputs(args)?;
-    let adapter: Option<AdapterId> = optional_id(args, "adapter")?;
+    let adapter: Option<ProviderId> = optional_id(args, "adapter")?;
     let mode: Option<ModeName> = optional_id(args, "mode")?;
     let project = plane.workspace.project()?;
     let request = RunRequest {

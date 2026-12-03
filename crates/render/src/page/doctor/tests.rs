@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use surco::components::{Fix, Found};
-use yunta_core::{AdapterId, PackScope, RunnerName};
+use yunta_core::{PackScope, ProviderId, RunnerName};
 
 use super::finding::{checkouts_check, first_run_check, versioned};
 use super::{
@@ -61,13 +61,13 @@ fn a_forge_in_reach_reads_as_its_repository() {
 
 #[test]
 fn a_healthy_adapter_folds_as_its_id_and_the_version_it_reported() {
-    let claude = AdapterId::from_static("claude-code");
+    let claude = ProviderId::from_static("claude-code");
     assert_eq!(
         versioned(&claude, Some("2.1.305 (Claude Code)")),
         "claude-code 2.1.305"
     );
     assert_eq!(
-        versioned(&AdapterId::from_static("codex"), Some("codex-cli 0.157.0")),
+        versioned(&ProviderId::from_static("codex"), Some("codex-cli 0.157.0")),
         "codex 0.157.0"
     );
     assert_eq!(versioned(&claude, None), "claude-code");
@@ -186,7 +186,7 @@ fn a_machine_is_ready_only_when_every_check_holds() {
 #[test]
 fn a_session_that_ended_well_folds_under_its_binding() {
     let candidate = yunta_core::RunnerCandidate {
-        adapter: AdapterId::from_static("claude-code"),
+        provider: ProviderId::from_static("claude-code"),
         model: Some("claude-sonnet-5".parse().unwrap()),
         agent: None,
         effort: None,

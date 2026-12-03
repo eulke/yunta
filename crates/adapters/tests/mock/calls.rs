@@ -1,8 +1,9 @@
-//! A mock session's calls on the engine, a run tool or a hook, leave only once the
-//! engine has read every event the session said before them. The engine appends each
-//! event it reads before it asks for the next, so a call placed sooner would land on
-//! the log before what the session said first. Each test reads the stream as the
-//! engine does, stops asking, finds no call in that time, then asks on and finds it.
+//! A mock session's calls on the engine, a run tool or the policy broker,
+//! leave only once the engine has read every event the session said before
+//! them. The engine appends each event it reads before it asks for the next,
+//! so a call placed sooner would land on the log before what the session said
+//! first. Each test reads the stream as the engine does, stops asking, finds
+//! no call in that time, then asks on and finds it.
 
 use std::sync::Arc;
 
@@ -25,8 +26,8 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(300);
 #[tokio::test]
 async fn a_run_tool_call_leaves_once_the_engine_read_what_the_session_said() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
-        "dialect: claude-code\nlists_tools: false\nsteps:\n  - { type: file_call, action: read, path: a.txt }\n  - { type: run_tool, tool: yunta_check_artifact }\noutcome: { type: completed, summary: done }\n",
+    let mock = MockDriver::from_yaml(
+        "lists_tools: false\nsteps:\n  - { type: file_call, action: read, path: a.txt }\n  - { type: run_tool, tool: yunta_check_artifact }\noutcome: { type: completed, summary: done }\n",
     )
     .unwrap();
     let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -36,7 +37,7 @@ async fn a_run_tool_call_leaves_once_the_engine_read_what_the_session_said() {
         url: format!("http://{}/mcp", endpoint.local_addr().unwrap()),
         token: Secret::new("token".to_string()),
     });
-    let mut session = mock.open_session(req).await.unwrap();
+    let mut session = mock.open_session(req, allow_all_broker()).await.unwrap();
     let mut turn_req = turn_request("do the thing");
     turn_req.budget.timeout = Some(CALL_TIMEOUT);
     let mut turn = session.send_turn(turn_req).await.unwrap();
@@ -56,19 +57,26 @@ async fn a_run_tool_call_leaves_once_the_engine_read_what_the_session_said() {
     assert!(called.is_ok(), "the call never came: {after:?}");
 }
 
-/// A session that writes through its hook asks the hook only once the stream was
-/// asked past its opening.
+/// A session that writes through its policy broker asks the broker only once
+/// the stream was asked past its opening.
 #[tokio::test]
-async fn a_hook_is_asked_once_the_engine_read_the_sessions_opening() {
+async fn a_broker_is_asked_once_the_engine_read_the_sessions_opening() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
-        "dialect: claude-code\neffects:\n  - { path: a.txt, content: a }\noutcome: { type: completed, summary: done }\n",
+    let mock = MockDriver::from_yaml(
+        "effects:\n  - { path: a.txt, content: a }\noutcome: { type: completed, summary: done }\n",
     )
     .unwrap();
     let asked = Arc::new(Notify::new());
-    let mut req = request(dir.path().to_path_buf());
-    req.rail = Some(hook(Arc::clone(&asked)).await);
-    let mut session = mock.open_session(req).await.unwrap();
+    let req = request(dir.path().to_path_buf());
+    let mut session = mock
+        .open_session(
+            req,
+            Arc::new(NotifyingBroker {
+                asked: Arc::clone(&asked),
+            }),
+        )
+        .await
+        .unwrap();
     let mut turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -83,36 +91,37 @@ async fn a_hook_is_asked_once_the_engine_read_the_sessions_opening() {
     let soon = tokio::time::timeout(REACH, asked.notified()).await;
     assert!(
         soon.is_err(),
-        "the hook was asked before the engine read on"
+        "the broker was asked before the engine read on"
     );
     let after: Vec<AgentEvent> = events.collect().await;
     let heard = tokio::time::timeout(REACH, asked.notified()).await;
-    assert!(heard.is_ok(), "the hook was never asked: {after:?}");
+    assert!(heard.is_ok(), "the broker was never asked: {after:?}");
     assert!(
         dir.path().join("a.txt").exists(),
-        "the write the hook let through never landed: {after:?}"
+        "the write the broker let through never landed: {after:?}"
     );
 }
 
-/// A `/rail` whose write hook tells `asked` each time it is asked, and lets the
-/// write go on.
-async fn hook(asked: Arc<Notify>) -> RailEndpoint {
-    let app = Router::new()
-        .route(
-            "/rail/before-write",
-            post(|State(asked): State<Arc<Notify>>| async move {
-                asked.notify_one();
-                Json(WriteAnswer::Proceed)
-            }),
-        )
-        .with_state(asked);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    RailEndpoint {
-        url: format!("http://{addr}/rail"),
-        token: Secret::new("hook-token".to_string()),
+struct NotifyingBroker {
+    asked: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl PolicyBroker for NotifyingBroker {
+    async fn authorize_write(&self, _session: &SessionId, _paths: &[PathBuf]) -> WriteDecision {
+        self.asked.notify_one();
+        WriteDecision::Allow
     }
+
+    async fn authorize_command(
+        &self,
+        _session: &SessionId,
+        _command: &str,
+        _args: &[String],
+        _cwd: &Path,
+    ) -> CommandDecision {
+        CommandDecision::Allow
+    }
+
+    async fn on_file_written(&self, _session: &SessionId, _paths: &[PathBuf]) {}
 }

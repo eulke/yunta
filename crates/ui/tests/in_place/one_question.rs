@@ -23,7 +23,6 @@ const ASKS: &str = "name: asking\nnodes:\n  - id: ask\n    kind: prompt\n    run
 
 /// The session that hands one question over.
 const HANDS_THEM_OVER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool

@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use yunta_core::events::TokenUsage;
 use yunta_core::{
-    yaml, AdapterId, AdapterSettings, ConfigLayer, LoopUntil, McpServerConfig, NodeKind,
-    NodePermissions, PricingEntry, RunnerCandidate, RunnerName, ScopeExpansionMode, Workflow,
+    yaml, ConfigLayer, LoopUntil, McpServerConfig, NodeKind, NodePermissions, PricingEntry,
+    ProviderConfig, ProviderId, RunnerCandidate, RunnerName, ScopeExpansionMode, Workflow,
 };
 
 fn workflow(text: &str) -> Workflow {
@@ -99,7 +99,7 @@ fn an_input_that_contradicts_itself_is_refused_at_parse() {
 #[test]
 fn config_maps_are_ordered_by_key() {
     let config: ConfigLayer = yaml::parse(
-        "runners:\n  zeta: [{ adapter: mock, model: m }]\n  alpha: [{ adapter: mock, model: m }]\n",
+        "runners:\n  zeta: [{ provider: mock, model: m }]\n  alpha: [{ provider: mock, model: m }]\n",
     )
     .unwrap();
     let runners: &BTreeMap<RunnerName, Vec<RunnerCandidate>> = config.runners.as_ref().unwrap();
@@ -109,7 +109,7 @@ fn config_maps_are_ordered_by_key() {
     );
     let text = yaml::to_string(&config).unwrap();
     assert!(text.find("alpha").unwrap() < text.find("zeta").unwrap());
-    let _: Option<&BTreeMap<AdapterId, AdapterSettings>> = config.adapters.as_ref();
+    let _: Option<&BTreeMap<ProviderId, ProviderConfig>> = config.providers.as_ref();
     let _: Option<&BTreeMap<yunta_core::McpServerName, McpServerConfig>> =
         config.mcp_servers.as_ref();
     let _: Option<&BTreeMap<String, PricingEntry>> = config.pricing.as_ref();

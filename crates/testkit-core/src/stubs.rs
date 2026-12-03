@@ -25,6 +25,11 @@ pub fn claude_code() -> PathBuf {
     stub("claude_code_stub.sh")
 }
 
+/// The fake ACP binary, by absolute path. Its prefix is `ACP_STUB`.
+pub fn acp() -> PathBuf {
+    stub("acp_stub.py")
+}
+
 fn stub(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("stubs")

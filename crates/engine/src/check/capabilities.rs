@@ -20,7 +20,7 @@
 use super::*;
 use yunta_core::check::AdapterFacts;
 use yunta_core::port::{absence_of, Absence, PermissionProfile};
-use yunta_core::{AdapterId, Capability, NodePermissions, RunnerName, Worktree};
+use yunta_core::{Capability, NodePermissions, ProviderId, RunnerName, Worktree};
 
 /// Every node's declarations checked against the adapters its runner
 /// could resolve to. `declared` answers for an adapter this binary
@@ -34,7 +34,7 @@ use yunta_core::{AdapterId, Capability, NodePermissions, RunnerName, Worktree};
 pub(crate) fn check_adapter_capabilities(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
     errors: &mut Vec<CheckError>,
 ) {
     for (node, group) in workflow.iter_nodes_with_group() {
@@ -74,8 +74,8 @@ pub(crate) fn check_adapter_capabilities(
 /// adapter that can apply them.
 fn check_profile_and_agent(
     node: &Node,
-    adapters: &[AdapterId],
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
+    adapters: &[ProviderId],
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
     errors: &mut Vec<CheckError>,
 ) {
     if node.permissions.is_some() {
@@ -107,8 +107,8 @@ fn check_profile_and_agent(
 /// read-only, so it is not judged here.
 fn check_network_under_read_only(
     node: &Node,
-    adapters: &[AdapterId],
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
+    adapters: &[ProviderId],
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
     errors: &mut Vec<CheckError>,
 ) {
     if node.network != Some(true) || !node.opens_session() {
@@ -136,8 +136,8 @@ fn check_network_under_read_only(
 /// `capability`.
 fn refuse_if_none_can(
     node: &Node,
-    adapters: &[AdapterId],
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
+    adapters: &[ProviderId],
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
     capability: Capability,
     field: &str,
     errors: &mut Vec<CheckError>,
@@ -169,7 +169,7 @@ fn refuse_if_none_can(
 
 /// Every adapter this node's runner could resolve to, in declaration
 /// order. Empty when the node names no runner the config defines.
-pub fn candidate_adapters(node: &Node, config: &ConfigLayer) -> Vec<AdapterId> {
+pub fn candidate_adapters(node: &Node, config: &ConfigLayer) -> Vec<ProviderId> {
     let names: Vec<&RunnerName> = if !node.runners.is_empty() {
         node.runners.iter().collect()
     } else {
@@ -182,16 +182,16 @@ pub fn candidate_adapters(node: &Node, config: &ConfigLayer) -> Vec<AdapterId> {
         .into_iter()
         .filter_map(|name| runners.get(name))
         .flatten()
-        .map(|candidate| candidate.adapter.clone())
+        .map(|candidate| candidate.provider.clone())
         .collect()
 }
 
 /// The candidates `declared` knows, each with its facts, in declaration
 /// order.
 fn known_candidates<'a>(
-    adapters: &'a [AdapterId],
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
-) -> Vec<(&'a AdapterId, AdapterFacts)> {
+    adapters: &'a [ProviderId],
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
+) -> Vec<(&'a ProviderId, AdapterFacts)> {
     adapters
         .iter()
         .filter_map(|adapter| declared(adapter).map(|facts| (adapter, facts)))
@@ -202,8 +202,8 @@ fn known_candidates<'a>(
 /// `holds`. An adapter nothing knows is judged by nothing, so a node whose
 /// candidates are all unknown is not refused on what they might be.
 pub(crate) fn all_known_hold(
-    adapters: &[AdapterId],
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
+    adapters: &[ProviderId],
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
     holds: impl Fn(&AdapterFacts) -> bool,
 ) -> bool {
     let known = known_candidates(adapters, declared);
@@ -218,7 +218,7 @@ pub(crate) fn all_known_hold(
 pub(crate) fn token_cap_cautions(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
 ) -> Vec<Caution> {
     if config
         .limits

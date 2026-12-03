@@ -46,7 +46,7 @@ nodes:
 "#;
 
 /// A mock fixture with no sessions: every node of the workflow is `bash`.
-const FIXTURE: &str = "dialect: claude-code\nsessions: []\n";
+const FIXTURE: &str = "sessions: []\n";
 
 /// A run promoted by its own gate, and its chain followed by the drive: the
 /// bench that made the parent, the observer that watched the whole chain,

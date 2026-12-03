@@ -15,7 +15,7 @@ use common::*;
 mod typed;
 
 /// A claude-code fixture that scripts no session, so a run reaches only its gates.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []";
+const NO_SESSIONS: &str = "sessions: []";
 
 /// The node a pause stopped on, and the failure it stopped on. Any other
 /// pause fails the test that asked for one.
@@ -923,7 +923,7 @@ nodes:
     let config = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 skills:
   executors:
     - { name: probe, kind: binary, path: probe.py }

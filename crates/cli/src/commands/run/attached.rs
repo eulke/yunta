@@ -7,7 +7,7 @@ use std::path::Path;
 
 use surco::look::Look;
 use yunta_api::{Project, Stop};
-use yunta_core::{AdapterId, ModeName};
+use yunta_core::{ModeName, ProviderId};
 use yunta_render::start::Start;
 
 use super::{admitted, create_run_from, Asked};
@@ -24,7 +24,7 @@ pub(super) struct Attaching<'a> {
     pub(super) stop: &'a Stop,
     pub(super) workflow_path: &'a Path,
     pub(super) raw_inputs: &'a [String],
-    pub(super) adapter: Option<&'a AdapterId>,
+    pub(super) adapter: Option<&'a ProviderId>,
     /// `--adapter mock --fixture <path>`: every session is scripted, and
     /// no real adapter is constructed or probed.
     pub(super) mock_fixture: Option<&'a Path>,

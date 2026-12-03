@@ -765,14 +765,14 @@ fn a_runner_that_fell_back_carries_the_candidates_it_passed_over() {
             EventPayload::Node(NodeEvent::RunnerResolved(RunnerResolvedPayload {
                 runner: "implementer".into(),
                 chosen: RunnerCandidate {
-                    adapter: "mock".into(),
+                    provider: "mock".into(),
                     model: Some("mock-model".into()),
                     agent: Some("builder".into()),
                     effort: None,
                 },
                 discarded: vec![DiscardedCandidate {
                     candidate: RunnerCandidate {
-                        adapter: "absent".into(),
+                        provider: "absent".into(),
                         model: Some("big-model".into()),
                         agent: None,
                         effort: None,
@@ -791,7 +791,7 @@ fn a_runner_that_fell_back_carries_the_candidates_it_passed_over() {
         .expect("declared");
     let runner = build.runner.as_ref().expect("the log resolved one");
     assert_eq!(runner.runner, "implementer");
-    assert_eq!(runner.chosen.adapter, "mock");
+    assert_eq!(runner.chosen.provider, "mock");
     assert_eq!(runner.chosen.model, Some("mock-model".into()));
     assert_eq!(runner.chosen.agent, Some(AgentName::from("builder")));
     assert_eq!(runner.discarded.len(), 1);

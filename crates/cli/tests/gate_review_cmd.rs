@@ -26,7 +26,6 @@ nodes:
 
 /// The first plan, and the one after the correction.
 const PLANNER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -70,7 +69,7 @@ fn checkout_with(root: &std::path::Path, workflow: &str) -> Checkout {
     Checkout::under(root)
         .config(
             "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-             - { adapter: mock, model: mock-model }\n",
+             - { provider: mock, model: mock-model }\n",
         )
         .workflow("wf", workflow)
         .file("fixture.yaml", PLANNER)
@@ -335,7 +334,6 @@ nodes:
 
 /// The brief, then the plan.
 const BRIEFED: &str = r##"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "Write the brief"
     effects:
@@ -363,7 +361,7 @@ fn the_plans_desk_reads_the_plan_and_not_the_brief_shown_beside_it() {
     let checkout = Checkout::under(root.path())
         .config(
             "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-             - { adapter: mock, model: mock-model }\n",
+             - { provider: mock, model: mock-model }\n",
         )
         .workflow("wf", BRIEFED_PLAN)
         .file("fixture.yaml", BRIEFED)

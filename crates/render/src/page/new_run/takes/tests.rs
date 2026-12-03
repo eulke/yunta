@@ -8,7 +8,7 @@ use surco::doc::Block;
 use surco::glyphs::Glyphs;
 use surco::line::Line;
 use surco::look::Look;
-use yunta_core::{AdapterId, ContentHash, RunId};
+use yunta_core::{ContentHash, ProviderId, RunId};
 use yunta_replay::history::RunSummary;
 
 use super::WhatItTakes;
@@ -115,14 +115,14 @@ fn the_forge_in_reach_reads_as_its_repository() {
 fn the_machine() -> Vec<Finding> {
     vec![
         Finding::Adapter {
-            adapter: AdapterId::from_static("claude-code"),
+            adapter: ProviderId::from_static("claude-code"),
             health: AdapterHealth::Healthy {
                 version: Some("2.1.0 (Claude Code)".to_string()),
             },
             serving: vec!["yunta/fragua".to_string()],
         },
         Finding::Adapter {
-            adapter: AdapterId::from_static("codex"),
+            adapter: ProviderId::from_static("codex"),
             health: AdapterHealth::Healthy {
                 version: Some("codex-cli 0.157.0".to_string()),
             },
@@ -183,7 +183,7 @@ fn what_the_machine_answers_for_holds_in_fewer_words_and_leaves_the_rest_to_doct
 #[test]
 fn an_unhealthy_adapter_stands_in_the_way_of_the_workflows_it_serves_alone() {
     let found = [Finding::Adapter {
-        adapter: AdapterId::from_static("codex"),
+        adapter: ProviderId::from_static("codex"),
         health: AdapterHealth::Unhealthy {
             said: "codex: command not found".to_string(),
         },

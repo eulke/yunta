@@ -43,8 +43,8 @@ fn the_reference_config_parses_and_round_trips() {
         Some("cargo clippy --workspace -- -D warnings")
     );
     assert_eq!(
-        layer.adapters.as_ref().unwrap()["codex"]
-            .adapter_settings
+        layer.providers.as_ref().unwrap()["codex"]
+            .settings
             .as_ref()
             .unwrap()["sandbox"],
         serde_json::Value::String("workspace-write".to_string())

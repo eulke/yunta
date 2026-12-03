@@ -66,12 +66,11 @@ pub(super) struct SessionTools {
     /// The artifacts this node's close will verify, names already
     /// rendered.
     pub(super) declared: Vec<ArtifactSpec>,
-    /// How the session's CLI names these tools to its model.
+    /// How the session's provider names these tools to its model.
     pub(super) naming: yunta_core::ToolNaming,
-    /// What the session's hooks are judged against, and the refusal the log
-    /// could not keep, if one was.
-    pub(super) rails: Arc<super::rail::SessionRails>,
-    /// Whether the session's CLI ever listed these tools or called one:
+    /// The most recent refusal whose log append failed.
+    pub(super) unrecorded: Arc<Mutex<Option<RunToolError>>>,
+    /// Whether the session's provider ever listed these tools or called one:
     /// what says they reached it when its own stream does not.
     pub(super) listed: Arc<std::sync::atomic::AtomicBool>,
     /// The calls this server was reached by, and which of them have not
@@ -90,7 +89,7 @@ impl SessionTools {
         (task, node_scope): (Option<Arc<TaskAccess>>, Option<Arc<NodeScopeAccess>>),
         cwd: PathBuf,
         stop: CancellationToken,
-        rails: Arc<super::rail::SessionRails>,
+        unrecorded: Arc<Mutex<Option<RunToolError>>>,
         listed: Arc<std::sync::atomic::AtomicBool>,
         arrivals: Arc<Arrivals>,
     ) -> Self {
@@ -112,7 +111,7 @@ impl SessionTools {
             stop,
             declared,
             naming,
-            rails,
+            unrecorded,
             listed,
             arrivals,
             skills,
@@ -157,7 +156,7 @@ impl SessionTools {
             yunta_core::events::RunToolRefusedPayload { tool, reason },
         ));
         if let Err(error) = self.append(payload).await {
-            self.rails.left_unrecorded(error);
+            *self.unrecorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
         }
     }
 

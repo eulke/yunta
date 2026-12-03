@@ -53,8 +53,7 @@ fn fixture() -> String {
         )
     };
     format!(
-        "dialect: claude-code
-sessions:
+        "sessions:
   - match_prompt_contains: \"Review the change\"
     steps:
 {}{}      - type: run_tool

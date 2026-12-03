@@ -59,7 +59,7 @@ nodes:
     );
 
     let RunReport { terminal, .. } = bench
-        .run_with_config(&workflow, "dialect: claude-code\nsessions: []", &config)
+        .run_with_config(&workflow, "sessions: []", &config)
         .await;
     assert!(
         matches!(terminal, RunTerminal::Paused { .. }),
@@ -105,7 +105,7 @@ nodes:
     );
 
     let RunReport { terminal, .. } = bench
-        .run_with_config(&workflow, "dialect: claude-code\nsessions: []", &config)
+        .run_with_config(&workflow, "sessions: []", &config)
         .await;
 
     assert!(
@@ -134,7 +134,7 @@ nodes:
 ";
 
     let RunReport { terminal, .. } = bench
-        .run_with_config(workflow, "dialect: claude-code\nsessions: []", &config)
+        .run_with_config(workflow, "sessions: []", &config)
         .await;
 
     assert_eq!(terminal, RunTerminal::Finished);
@@ -170,9 +170,7 @@ nodes:
 "#,
         finished = finished.display()
     );
-    bench
-        .create(&workflow, "dialect: claude-code\nsessions: []", &config)
-        .await;
+    bench.create(&workflow, "sessions: []", &config).await;
 
     let woke = bench.try_wake().await;
 

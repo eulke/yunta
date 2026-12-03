@@ -24,7 +24,6 @@ nodes:
 
 /// An attempt that never writes the file: the task blocks after it.
 const MISSES: &str = "\
-dialect: claude-code
 sessions:
   - turns:
       - outcome: { type: completed, summary: missed }
@@ -33,7 +32,6 @@ sessions:
 
 /// One attempt that writes it.
 const MAKES_IT: &str = "\
-dialect: claude-code
 sessions:
   - effects:
       - { path: made.txt, content: made }
@@ -153,7 +151,6 @@ nodes:
 /// Three attempts: the first writes the task's own work, none can meet
 /// what the person has to provide.
 const DOES_ITS_PART: &str = "\
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -197,9 +194,7 @@ async fn continuing_a_loop_from_the_work_it_left_closes_the_task_without_a_sessi
 
     write(&marker, "done");
     bench.answer_parked("continue-work", None).await.unwrap();
-    let RunReport { terminal, state } = bench
-        .wake_on_fixture("dialect: claude-code\nsessions: []\n")
-        .await;
+    let RunReport { terminal, state } = bench.wake_on_fixture("sessions: []\n").await;
 
     assert_eq!(terminal, RunTerminal::Finished, "{state:?}");
     assert_eq!(

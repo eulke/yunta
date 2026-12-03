@@ -221,7 +221,6 @@ fn an_engine_killed_after_it_took_the_answer_leaves_the_next_on_the_cap() {
 /// Sessions of [`OVER_BUDGET`] that go past their share of the cap, as a real session does:
 /// the first is cut before the run has spent its cap.
 const PAST_THEIR_SHARE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 60, output_tokens: 0 }
@@ -302,7 +301,6 @@ fn continue_runs_a_cut_session_past_its_share() {
 /// [`PAST_THEIR_SHARE`], with its second session, the attempt `continue` starts, still at
 /// work when the test kills its engine.
 const CUT_THEN_HELD: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 60, output_tokens: 0 }
@@ -350,7 +348,6 @@ fn an_engine_killed_mid_attempt_leaves_the_next_under_its_share() {
 /// Two nodes of a chain whose second session spends what is left of the cap of 100 and
 /// dies, a failure the cap did not cause.
 const FAILS_AT_THE_CAP: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 50, output_tokens: 0 }

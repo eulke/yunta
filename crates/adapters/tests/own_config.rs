@@ -3,19 +3,19 @@
 
 use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter};
 use yunta_core::port::ProviderRuntime;
-use yunta_core::AdapterSettings;
+use yunta_core::ProviderConfig;
 
 fn claude() -> ClaudeCodeAdapter {
-    ClaudeCodeAdapter::new(&AdapterSettings {
-        adapter_settings: None,
-        binary: Some(yunta_testkit_core::stubs::claude_code()),
+    ClaudeCodeAdapter::new(&ProviderConfig {
+        command: Some(yunta_testkit_core::stubs::claude_code()),
+        ..ProviderConfig::default()
     })
 }
 
 fn codex() -> CodexAdapter {
-    CodexAdapter::new(&AdapterSettings {
-        adapter_settings: None,
-        binary: Some(yunta_testkit_core::stubs::codex()),
+    CodexAdapter::new(&ProviderConfig {
+        command: Some(yunta_testkit_core::stubs::codex()),
+        ..ProviderConfig::default()
     })
 }
 
@@ -49,7 +49,7 @@ fn of_agents_codex_owns_only_the_skills_root() {
 /// every tree a run protects as an agent's is some adapter's: a new adapter
 /// whose trees the protected set does not hold fails here.
 /// Reached by: `crates/adapters/src/claude_code/mod.rs`, `crates/adapters/src/codex/mod.rs`,
-/// `crates/adapters/src/dialect/mod.rs`, `crates/core/src/protected.rs`
+/// `crates/core/src/protected.rs`
 #[test]
 fn every_run_protects_exactly_the_trees_the_adapters_declare() {
     let mut declared: Vec<String> = claude()
@@ -59,7 +59,7 @@ fn every_run_protects_exactly_the_trees_the_adapters_declare() {
         .map(|glob| glob.as_str().to_string())
         .collect();
     declared.sort();
-    let mut protected: Vec<String> = yunta_core::protected::AGENT_CONFIG
+    let mut protected: Vec<String> = yunta_core::protected::DEFAULT_AGENT_CONFIG
         .iter()
         .map(|glob| glob.to_string())
         .collect();

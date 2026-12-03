@@ -49,7 +49,6 @@ mod pack_scope_cmd;
 mod parked_runs;
 mod plan_desk;
 mod plan_implies_cmd;
-mod rail_cmd;
 mod receipt_cmd;
 mod run_checkouts;
 mod run_flow;

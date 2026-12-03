@@ -3,7 +3,7 @@
 //! among the user's packs, said so, the row that writes installing nothing.
 
 use surco::glyphs::Glyphs;
-use yunta_core::{AdapterId, PackRef, PackScope};
+use yunta_core::{PackRef, PackScope, ProviderId};
 
 use super::{answering, at, fraguas_roles, frame, on, probed, rows, rows_of, rust_on_github};
 use crate::page::{
@@ -24,7 +24,7 @@ fn a_role_changed_in_place_says_the_rows_its_frames_carry() {
     let runners = fraguas_roles();
     let roles: Vec<ProposedRole<'_>> = runners.iter().map(|runner| on(runner, &adapters)).collect();
     let probed = [probed("claude-code", true), probed("codex", true)];
-    let offered: Vec<&AdapterId> = adapters.iter().collect();
+    let offered: Vec<&ProviderId> = adapters.iter().collect();
     let setup = Setup {
         past: Some(RepositoryPast::NeverUsed),
         name: "yunta",

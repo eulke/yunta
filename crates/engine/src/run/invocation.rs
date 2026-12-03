@@ -60,12 +60,10 @@ pub(super) fn build_ctx(
         ambient,
         secrets,
         observer,
-        rail_command,
     } = env;
     let run_dir = hold.run_dir();
     let awake = Arc::new(crate::wakefulness::Wakefulness::new(clock.clone()));
     let ctx = RunCtx {
-        rail_command,
         run_id,
         manifest,
         run_dir,

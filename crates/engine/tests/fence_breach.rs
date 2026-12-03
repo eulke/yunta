@@ -31,7 +31,6 @@ nodes:
     // A fixture that writes outside the scope anyway: the hook timed out,
     // which this CLI lets through.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -84,7 +83,6 @@ nodes:
     // A fixture that writes outside the scope anyway: the hook timed out,
     // which this CLI lets through.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -125,7 +123,6 @@ nodes:
     scope: ["a.txt"]
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - effects:

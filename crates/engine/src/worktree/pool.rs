@@ -32,6 +32,7 @@ mod follow;
 mod give;
 mod record;
 mod release;
+mod reset;
 mod room;
 mod runs;
 mod slot;
@@ -59,6 +60,7 @@ pub use release::{
     adopt_unit_branches, adoptable_unit_branches, forget_run_units, hand_over_run_checkout,
     release_run_checkout, release_unit_checkouts, still_the_runs,
 };
+use reset::{reset, settled};
 pub use runs::Birth;
 use slot::SLOT;
 pub use tidy::{PoolReport, Tidied};
@@ -214,8 +216,10 @@ impl CheckoutPool {
             .and_then(|storage| storage.pool.as_ref());
         let pool = Self::reached(root, repo, Some(holder.to_path_buf()), known, limits, clock);
         let links = &manifest.loaded_links;
-        let protected = Protected::of_run(manifest.config.denied_paths(), &[], links)
-            .or_else(|_| Protected::of_run(&[], &[], links))
+        let extra = manifest.config.provider_protected_paths();
+        let protected = Protected::of_run(manifest.config.denied_paths(), &[], &extra, links)
+            .or_else(|_| Protected::of_run(&[], &[], &extra, links))
+            .or_else(|_| Protected::of_run(&[], &[], &[], links))
             .or_else(|_| Protected::new(&[], &[]))
             .map(|set| set.pathspecs())
             .unwrap_or_default();
@@ -436,65 +440,5 @@ impl CheckoutPool {
                     .await
             }
         }
-    }
-}
-
-/// `path` named the way the file system names it — every link resolved —
-/// whether or not it exists: what exists of it is resolved, and the
-/// rest follows as written. A checkout is named by its resolved path, so
-/// the pool's own directory has to be too.
-async fn settled(path: &Path) -> PathBuf {
-    let mut existing = path.to_path_buf();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(resolved) = tokio::fs::canonicalize(&existing).await {
-            return rest.iter().rev().fold(resolved, |at, part| at.join(part));
-        }
-        match (
-            existing.file_name().map(ToOwned::to_owned),
-            existing.parent(),
-        ) {
-            (Some(part), Some(parent)) => {
-                rest.push(part);
-                existing = parent.to_path_buf();
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
-/// Puts `checkout` at `base` — on `branch`, cut anew there, or on none —
-/// with nothing of whoever worked there before but what git ignores
-/// outside the protected paths `protected` names.
-async fn reset(
-    checkout: &Path,
-    branch: Option<&str>,
-    base: &CommitSha,
-    protected: &Pathspecs,
-    supervision: Supervision<'_>,
-) -> Result<(), WorktreeError> {
-    let mut switch = vec!["switch", "--discard-changes", "-q"];
-    match branch {
-        Some(branch) => switch.extend(["-C", branch]),
-        None => switch.push("--detach"),
-    }
-    switch.push(base.as_str());
-    crate::git::change(checkout, Effect::Metadata, &switch, supervision).await?;
-    crate::git::change(
-        checkout,
-        Effect::Checkout,
-        &["clean", "-q", "-ffd"],
-        supervision,
-    )
-    .await?;
-    clean_covered(checkout, protected, supervision).await?;
-    let request = checkout.join(crate::scope_expansion::SCOPE_EXPANSION_REQUEST_FILE);
-    match tokio::fs::remove_file(&request).await {
-        Err(source) if source.kind() != std::io::ErrorKind::NotFound => Err(WorktreeError::Io {
-            action: "clear the scope request a unit left".to_string(),
-            path: request,
-            source,
-        }),
-        _ => Ok(()),
     }
 }

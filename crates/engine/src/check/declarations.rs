@@ -2,7 +2,7 @@
 
 use yunta_core::events::ArtifactId;
 use yunta_core::port::PermissionProfile;
-use yunta_core::AdapterId;
+use yunta_core::ProviderId;
 
 use super::capabilities::{all_known_hold, candidate_adapters};
 use super::*;
@@ -70,7 +70,7 @@ pub(crate) fn check_ask(workflow: &Workflow, errors: &mut Vec<CheckError>) {
 pub(crate) fn check_network(
     workflow: &Workflow,
     config: &ConfigLayer,
-    declared: &dyn Fn(&AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
     errors: &mut Vec<CheckError>,
 ) {
     let project = config.network_permissions();

@@ -3,13 +3,13 @@
 
 use surco::text::{detailed, one_line};
 use yunta_core::port::PolicyApplied;
-use yunta_core::{AdapterId, Capability};
+use yunta_core::{Capability, ProviderId};
 
-/// A capability the adapter does not declare, and the policy the engine
+/// A capability the provider does not declare, and the policy the engine
 /// applied in its place.
 pub(super) fn degraded(
     capability: &Capability,
-    adapter: &AdapterId,
+    adapter: &ProviderId,
     policy: &PolicyApplied,
 ) -> String {
     detailed(

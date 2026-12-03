@@ -14,7 +14,6 @@ nodes:
 "#;
 
 const SESSION: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: tool_use, name: Bash, target: "cargo build", after_ms: 400 }
@@ -34,7 +33,7 @@ nodes:
 "#;
 
 const RUNNER: &str = "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-                      - { adapter: mock, model: mock-model }\n";
+                      - { provider: mock, model: mock-model }\n";
 
 const RUN_WORK: [&str; 6] = [
     "run",

@@ -128,7 +128,6 @@ const SOCKET_PATH_MOST: usize = 103;
 /// A session that says two things, the first in words nothing else in the
 /// run carries, then holds until the run is cancelled.
 const SAYS_THEN_HOLDS: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: note, text: "WORDS-ONLY-IN-MEMORY first" }
@@ -153,7 +152,6 @@ fn talks_then_holds(marks: &std::path::Path, exit: u8) -> String {
 }
 
 const SAYS_ONE_THING: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: note, text: "one thing" }

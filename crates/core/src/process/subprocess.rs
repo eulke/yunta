@@ -20,7 +20,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::process::SearchPath;
-use crate::{AdapterError, AdapterId, Pid, Result};
+use crate::{AdapterError, Pid, ProviderId, Redactor, Result};
 use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStdin;
 
@@ -47,10 +47,10 @@ pub use session::{SubprocessSession, SubprocessTurn};
 pub async fn write_prompt(
     mut stdin: ChildStdin,
     prompt: &str,
-    adapter: &'static AdapterId,
+    provider: &ProviderId,
 ) -> Result<()> {
     let io_error = |action: &str, source: std::io::Error| AdapterError::AdapterIo {
-        adapter: adapter.clone(),
+        adapter: provider.clone(),
         action: action.to_string(),
         source,
     };
@@ -99,7 +99,7 @@ pub enum LaunchInput<'a> {
 
 /// Everything a CLI session needs to start.
 pub struct Launch<'a> {
-    pub adapter: &'static AdapterId,
+    pub provider: ProviderId,
     pub binary: &'a Path,
     /// Where `binary` is found when it names no directory.
     pub search_path: &'a SearchPath,
@@ -108,6 +108,8 @@ pub struct Launch<'a> {
     /// Both maps reach the child's environment; only the values of
     /// `secret` are taken out of its stderr tail.
     pub env: &'a SessionEnv,
+    /// Additional session secrets (such as the `yunta-run` Bearer token) to redact from `stderr_tail`.
+    pub redactor: Redactor,
     /// What every process of the session carries, set by the launch itself
     /// so no adapter can leave it out.
     pub mark: &'a crate::process::mark::SessionMark,
@@ -122,7 +124,7 @@ pub struct Launch<'a> {
 
 /// Everything a persistent bidirectional stdio runtime needs to start its CLI.
 pub struct StdioLaunch<'a> {
-    pub adapter: &'static AdapterId,
+    pub provider: ProviderId,
     pub binary: &'a Path,
     /// Where `binary` is found when it names no directory.
     pub search_path: &'a SearchPath,
@@ -131,6 +133,8 @@ pub struct StdioLaunch<'a> {
     /// Both maps reach the child's environment; only the values of
     /// `secret` are taken out of its stderr tail.
     pub env: &'a SessionEnv,
+    /// Additional session secrets (such as the `yunta-run` Bearer token) to redact from `stderr_tail`.
+    pub redactor: Redactor,
     /// What every process of the session carries, set by the launch itself
     /// so no adapter can leave it out.
     pub mark: &'a crate::process::mark::SessionMark,

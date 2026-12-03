@@ -17,9 +17,10 @@ use yunta_core::fence::{Advice, Fence};
 
 use yunta_adapters::ClaudeCodeAdapter;
 use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime, SessionOpenRequest};
-use yunta_core::{AdapterSettings, EditSandbox, SessionId};
+use yunta_core::{EditSandbox, ProviderConfig, SessionId};
 use yunta_testkit_core::adapter::{
-    child_pid_fifo, confine, drain, drain_turn, grandchild_pid, request, turn_request, write_lines,
+    allow_all_broker, child_pid_fifo, confine, drain, drain_turn, grandchild_pid, request,
+    turn_request, write_lines,
 };
 
 #[path = "claude_code/refusals.rs"]
@@ -33,9 +34,9 @@ fn stub_path() -> PathBuf {
 }
 
 fn adapter() -> ClaudeCodeAdapter {
-    ClaudeCodeAdapter::new(&AdapterSettings {
-        adapter_settings: None,
-        binary: Some(stub_path()),
+    ClaudeCodeAdapter::new(&ProviderConfig {
+        command: Some(stub_path()),
+        ..ProviderConfig::default()
     })
 }
 
@@ -77,7 +78,10 @@ async fn a_tool_use_block_maps_to_tool_use_digesting_its_target() {
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert!(events.iter().any(|e| matches!(
@@ -110,7 +114,10 @@ async fn capability_permission_profiles_give_read_only_the_non_mutating_tools() 
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -156,7 +163,10 @@ async fn capability_permission_profiles_leave_full_the_whole_tool_set_unattended
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
 
     let args = std::fs::read_to_string(&args_file).unwrap();
@@ -232,7 +242,10 @@ async fn capability_resume_session_passes_the_session_id_to_the_resume_flag() {
     );
     req.effort = Some(yunta_core::Effort::Xhigh);
     let session_id = SessionId::from("sess-to-resume");
-    let session = adapter().resume_session(&session_id, req).await.unwrap();
+    let session = adapter()
+        .resume_session(&session_id, req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -263,7 +276,10 @@ async fn an_interrupted_session_that_stays_is_given_the_whole_grace() {
     req.env
         .plain
         .insert("CLAUDE_STUB_HANG".to_string(), "1".to_string());
-    let mut session = adapter().open_session(req).await.unwrap();
+    let mut session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -317,7 +333,10 @@ async fn dropping_a_session_kills_its_process_tree() {
     req.env
         .plain
         .insert("CLAUDE_STUB_HANG".to_string(), "1".to_string());
-    let mut session = adapter().open_session(req).await.unwrap();
+    let mut session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -358,7 +377,10 @@ async fn non_utf8_output_does_not_end_the_session() {
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     assert!(matches!(events[0], AgentEvent::SessionOpened { .. }));
@@ -396,7 +418,10 @@ async fn capability_permission_profiles_give_edit_a_bounded_tool_set() {
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
 
     let args: Vec<String> = std::fs::read_to_string(&args_file)
@@ -431,7 +456,10 @@ async fn capability_skills_are_staged_into_the_clis_discovery_directory() {
 
     let mut req = request(cwd.clone());
     req.skills = vec![skill.clone()];
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     // The link belongs to the session: it is there while the session lives,
     // and the session takes it away when it is dropped.
     let staged = cwd.join(".claude/skills/grill");
@@ -460,7 +488,10 @@ async fn a_skill_mount_is_gone_once_its_session_ends() {
 
     let mut req = request(cwd.clone());
     req.skills = vec![skill.clone()];
-    let mut session = adapter().open_session(req).await.unwrap();
+    let mut session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let turn = session
         .send_turn(turn_request("do the thing"))
         .await
@@ -497,13 +528,13 @@ fn skill_and_cwd(dir: &Path) -> (PathBuf, PathBuf) {
 async fn a_session_that_fails_to_open_leaves_no_skill_link() {
     let dir = tempfile::tempdir().unwrap();
     let (skill, cwd) = skill_and_cwd(dir.path());
-    let missing = ClaudeCodeAdapter::new(&AdapterSettings {
-        adapter_settings: None,
-        binary: Some("/nonexistent/claude".into()),
+    let missing = ClaudeCodeAdapter::new(&ProviderConfig {
+        command: Some("/nonexistent/claude".into()),
+        ..ProviderConfig::default()
     });
     let mut req = request(cwd.clone());
     req.skills = vec![skill];
-    let mut session = missing.open_session(req).await.unwrap();
+    let mut session = missing.open_session(req, allow_all_broker()).await.unwrap();
     assert!(session
         .send_turn(turn_request("do the thing"))
         .await
@@ -529,7 +560,10 @@ async fn a_claude_launch_that_fails_while_writing_its_agent_leaves_no_skill_link
     );
     req.scratch_dir = dir.path().join("scratch-is-a-file");
     std::fs::write(&req.scratch_dir, "x").unwrap();
-    assert!(adapter().open_session(req).await.is_err());
+    assert!(adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .is_err());
     assert!(std::fs::symlink_metadata(cwd.join(".claude/skills/grill")).is_err());
 }
 
@@ -554,7 +588,10 @@ async fn spawn_with(
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     drain(session).await
 }
 
@@ -570,7 +607,10 @@ async fn argv_for(dir: &std::path::Path, mut req: SessionOpenRequest) -> Vec<Str
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let _ = drain(session).await;
     std::fs::read_to_string(&args_file)
         .unwrap()
@@ -579,11 +619,11 @@ async fn argv_for(dir: &std::path::Path, mut req: SessionOpenRequest) -> Vec<Str
         .collect()
 }
 
-/// Everything the fence installs, and nothing of it under the worktree:
-/// the engine as a `PreToolUse` hook, and the roots the CLI would
-/// otherwise refuse.
+/// Everything the launch installs, and nothing of it under the worktree:
+/// writable roots via `--add-dir`, sandbox settings without legacy hooks,
+/// and nothing created under `.claude/`.
 #[tokio::test]
-async fn a_claude_session_installs_the_fence_by_settings_and_add_dir_and_nothing_under_cwd() {
+async fn a_claude_session_adds_writable_dirs_and_no_legacy_hooks_under_cwd() {
     let dir = tempfile::tempdir().unwrap();
     let artifacts = dir.path().join("run/artifacts");
     std::fs::create_dir_all(&artifacts).unwrap();
@@ -617,10 +657,10 @@ async fn a_claude_session_installs_the_fence_by_settings_and_add_dir_and_nothing
         .iter()
         .position(|a| a == "--settings")
         .map(|pos| args[pos + 1].clone())
-        .expect("the engine is asked by the CLI's own pre-write hook");
+        .expect("confined sessions carry sandbox settings");
     assert!(
-        settings.contains("PreToolUse") && settings.contains("rail claude-code before-write"),
-        "the hook runs `yunta rail` before every writing tool: {settings}"
+        !settings.contains("PreToolUse") && !settings.contains("before-write"),
+        "legacy PreToolUse hook is gone: {settings}"
     );
     assert!(
         !dir.path().join(".claude").exists(),
@@ -911,8 +951,21 @@ async fn a_session_s_commands_run_in_the_sandbox_its_profile_and_request_say() {
         serde_json::json!([dir.path()])
     );
 
-    let (full, _dir) = sandbox(PermissionProfile::Full, true).await;
-    assert!(full.is_null(), "{full}");
+    let dir = tempfile::tempdir().unwrap();
+    let mut full_req = request(dir.path().to_path_buf());
+    confine(
+        &mut full_req,
+        PermissionProfile::Full,
+        EditSandbox::default(),
+        false,
+        true,
+    )
+    .unwrap();
+    let full_args = argv_for(dir.path(), full_req).await;
+    assert!(
+        !full_args.iter().any(|arg| arg == "--settings"),
+        "full permissions with open network need no sandbox settings: {full_args:?}"
+    );
 }
 
 /// The hook's refusal comes back through the conversation as an errored

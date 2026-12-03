@@ -21,7 +21,7 @@ use yunta_core::{Confinement, ConfinementInput, Node, Unbuildable};
 
 use crate::run::node_exec::NodeEnd;
 use crate::run::runner_resolve::RunToolsSetupError;
-use crate::run_tools::{RunToolsSession, TaskAccess};
+use crate::run_tools::{EnginePolicyBroker, RunToolsSession, TaskAccess};
 use crate::task_cycle::{SessionObserver, SessionSetup};
 use held_to::HeldTo;
 
@@ -40,7 +40,7 @@ pub(crate) async fn resolve_setup(
     node: &Node,
     chosen: &yunta_core::RunnerCandidate,
 ) -> Result<Result<SessionSetup, NodeEnd>, crate::run::RunError> {
-    let adapter = &ctx.adapters[&chosen.adapter];
+    let adapter = &ctx.adapters[&chosen.provider];
     let skills = match skills::mount_skills(ctx, node, adapter.as_ref()).await? {
         Ok(skills) => skills,
         Err(end) => return Ok(Err(end)),
@@ -89,11 +89,12 @@ fn assemble_setup(
         skills: skills.mount,
         mcp_skills: skills.serve,
         formatters: ctx.run_tools_host.formatters().to_vec(),
-        adapter_settings: ctx.adapter_settings(&chosen.adapter),
+        provider_settings: ctx.provider_settings(&chosen.provider),
+        permissions: ctx.manifest.config.permissions.clone(),
+        host: Some(ctx.run_tools_host.clone()),
         env: SessionSetup::secrets_env(&ctx.manifest.config, &*ctx.secrets),
         search_path: ctx.search_path().clone(),
         run_tools,
-        rail_command: ctx.rail_command.clone(),
         agent,
         cli_config: super::session_policy::cli_config(ctx, node),
         network: yunta_core::network_asked(node.network, ctx.manifest.config.network_permissions()),
@@ -235,6 +236,7 @@ pub(crate) struct OpenedSession {
     pub prompt: String,
     pub fence: Fence,
     pub confinement: Confinement,
+    pub policy: Arc<EnginePolicyBroker>,
     /// Held by the caller across the dispatch and dropped with it: the
     /// listener dies when the session does.
     pub run_tools: Option<RunToolsSession>,
@@ -242,7 +244,8 @@ pub(crate) struct OpenedSession {
 
 /// Opens one session against `adapter`: resolves what the session may write
 /// and reach, mounts the per-session tools listener when the node's setup
-/// allows one, tells the session what it owes, and writes the request.
+/// allows one, builds the per-session [`EnginePolicyBroker`], tells the
+/// session what it owes, and writes the request.
 ///
 /// The confinement is resolved first, so a session that cannot be confined is
 /// refused before any listener is bound. A listener that fails to bind
@@ -260,9 +263,15 @@ pub(crate) async fn open_session(
     let run_tools = mount_tools(setup, &plan, &held_to, adapter, observer).await?;
     let scratch_dir = scratch_dir(setup, &plan);
     let fence = fence(&plan, &held_to, run_tools.as_ref());
-    if let Some(session) = &run_tools {
-        session.rails().fence(fence.clone(), confinement.clone());
-    }
+    let policy = Arc::new(EnginePolicyBroker::new(
+        fence.clone(),
+        confinement.clone(),
+        setup.permissions.clone(),
+        plan.cwd.clone(),
+        adapter.capabilities().tool_naming,
+        setup.node.clone(),
+        setup.host.clone(),
+    ));
     let prompt = told(setup, plan.prompt, run_tools.as_ref(), plan.task.as_deref());
     let request = build_open_request(
         setup,
@@ -279,6 +288,7 @@ pub(crate) async fn open_session(
         prompt,
         fence,
         confinement,
+        policy,
         run_tools,
     })
 }
@@ -302,10 +312,8 @@ fn build_open_request(
         env: setup.env.clone(),
         search_path: setup.search_path.clone(),
         fence: fence.clone(),
-        rail_command: setup.rail_command.clone(),
-        rail: run_tools.map(RunToolsSession::rail_endpoint),
         budget,
-        adapter_settings: setup.adapter_settings.clone(),
+        provider_settings: setup.provider_settings.clone(),
         skills: setup.skills.clone(),
         run_tools_endpoint: run_tools.map(|session| session.endpoint.clone()),
         artifact_dir: setup.artifact_dir.clone(),

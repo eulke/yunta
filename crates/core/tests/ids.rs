@@ -5,8 +5,8 @@
 use yunta_core::events::NodeEvent;
 use yunta_core::events::{EventPayload, RunnerResolvedPayload};
 use yunta_core::{
-    AdapterId, AgentName, ExecutorName, FindingId, InvalidId, ModeName, ModelName, NodeId,
-    PackManifest, PackName, PackRef, Pid, Publisher, QuestionId, RunId, RunnerName, Seq, SessionId,
+    AgentName, ExecutorName, FindingId, InvalidId, ModeName, ModelName, NodeId, PackManifest,
+    PackName, PackRef, Pid, ProviderId, Publisher, QuestionId, RunId, RunnerName, Seq, SessionId,
     TaskId, TasksFile,
 };
 
@@ -24,7 +24,7 @@ fn a_short_name_is_a_letter_followed_by_letters_digits_underscore_or_dash() {
         assert!(accepted.parse::<ModeName>().is_ok(), "{accepted}");
         assert!(accepted.parse::<TaskId>().is_ok(), "{accepted}");
         assert!(accepted.parse::<QuestionId>().is_ok(), "{accepted}");
-        assert!(accepted.parse::<AdapterId>().is_ok(), "{accepted}");
+        assert!(accepted.parse::<ProviderId>().is_ok(), "{accepted}");
         assert!(accepted.parse::<ExecutorName>().is_ok(), "{accepted}");
     }
     for refused in ["", "1abc", "a b", "a/b", "-x", "a.b", "review@alt", "ñ"] {
@@ -32,7 +32,7 @@ fn a_short_name_is_a_letter_followed_by_letters_digits_underscore_or_dash() {
         assert!(refused.parse::<ModeName>().is_err(), "{refused:?}");
         assert!(refused.parse::<TaskId>().is_err(), "{refused:?}");
         assert!(refused.parse::<QuestionId>().is_err(), "{refused:?}");
-        assert!(refused.parse::<AdapterId>().is_err(), "{refused:?}");
+        assert!(refused.parse::<ProviderId>().is_err(), "{refused:?}");
         assert!(refused.parse::<ExecutorName>().is_err(), "{refused:?}");
     }
 }
@@ -317,7 +317,7 @@ fn runner_resolved_names_its_runner_and_still_reads_logs_written_with_role() {
     let written = serde_json::to_value(EventPayload::Node(NodeEvent::RunnerResolved(
         RunnerResolvedPayload {
             runner: "planner".parse().unwrap(),
-            chosen: serde_json::from_value(candidate).unwrap(),
+            chosen: resolved.chosen.clone(),
             discarded: Vec::new(),
         },
     )))
@@ -334,9 +334,9 @@ fn the_default_mode_is_a_valid_mode_name() {
 
 #[test]
 fn a_static_identifier_is_checked_when_the_program_is_built() {
-    static MOCK: AdapterId = AdapterId::from_static("mock");
+    static MOCK: ProviderId = ProviderId::from_static("mock");
     assert_eq!(MOCK.as_str(), "mock");
-    assert_eq!(MOCK, "mock".parse::<AdapterId>().unwrap());
+    assert_eq!(MOCK, "mock".parse::<ProviderId>().unwrap());
 }
 
 #[test]
