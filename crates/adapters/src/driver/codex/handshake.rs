@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use yunta_core::port::{PolicyBroker, SessionOpenRequest};
 use yunta_core::{AdapterError, Capabilities, ModelName, ProviderId, Result, SessionId};
 
 use super::handlers::HandlerCtx;
-use super::router::RouterState;
+use super::router::{RouterState, WriterTx};
 use super::wire::{
     initialize_params, notification_line_bare, parse_thread_response, request_line,
     skills_extra_roots_params, thread_params, RpcError, ERR_METHOD_NOT_FOUND,
@@ -36,7 +36,7 @@ pub(super) struct HandshakeResult {
 
 pub(super) struct RpcClient<'a> {
     pub id: &'a ProviderId,
-    pub stdin_tx: &'a mpsc::UnboundedSender<String>,
+    pub stdin_tx: &'a WriterTx,
     pub router_state: &'a Arc<Mutex<RouterState>>,
     pub next_id: &'a AtomicU64,
 }

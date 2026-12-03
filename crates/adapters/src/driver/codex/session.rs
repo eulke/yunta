@@ -25,7 +25,8 @@ use super::handlers::HandlerCtx;
 use super::handshake::{establish_session, OpenMode, RpcClient};
 use super::parse::TurnParser;
 use super::router::{
-    abort_tasks, clear_active_turn, run_router, run_writer, ActiveTurn, RouterDeps, RouterState,
+    abort_tasks, clear_active_turn, run_router, run_writer, writer_channel, ActiveTurn, RouterDeps,
+    RouterState, WriterTx,
 };
 use super::wire::{request_line, turn_start_params};
 use crate::action::Checkout;
@@ -51,7 +52,7 @@ pub(super) struct CodexAppServerSession {
     negotiated: Capabilities,
     reported_model: Option<ModelName>,
     handle: SubprocessHandle,
-    stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    stdin_tx: Option<WriterTx>,
     stdin_closed: Arc<AtomicBool>,
     router_state: Arc<Mutex<RouterState>>,
     _handler_ctx: Arc<HandlerCtx>,
@@ -216,7 +217,7 @@ impl CodexAppServerSession {
 
 struct StdioIo {
     handle: SubprocessHandle,
-    stdin_tx: mpsc::UnboundedSender<String>,
+    stdin_tx: WriterTx,
     stdin_closed: Arc<AtomicBool>,
     router_state: Arc<Mutex<RouterState>>,
     handler_ctx_slot: Arc<OnceLock<Arc<HandlerCtx>>>,
@@ -261,7 +262,7 @@ fn wire_stdio_tasks(
     next_id: Arc<AtomicU64>,
     broker: Arc<dyn PolicyBroker>,
 ) -> StdioIo {
-    let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = writer_channel();
     let stdin_closed = Arc::new(AtomicBool::new(false));
     let router_state = Arc::new(Mutex::new(RouterState::new()));
     let writer_task = tokio::spawn(run_writer(
@@ -371,7 +372,7 @@ impl AgentSession for CodexAppServerSession {
         }
         self.turns_sent += 1;
         Ok(Box::new(CodexAppServerTurn {
-            rx: Some(turn_rx),
+            rx: turn_rx,
             stdin_tx: self.stdin_tx.clone(),
             session_id: self.session_id.clone(),
             router_state: Arc::clone(&self.router_state),
@@ -441,8 +442,8 @@ impl AgentSession for CodexAppServerSession {
 }
 
 struct CodexAppServerTurn {
-    rx: Option<mpsc::UnboundedReceiver<AgentEvent>>,
-    stdin_tx: Option<mpsc::UnboundedSender<String>>,
+    rx: mpsc::UnboundedReceiver<AgentEvent>,
+    stdin_tx: Option<WriterTx>,
     session_id: SessionId,
     router_state: Arc<Mutex<RouterState>>,
     next_id: Arc<AtomicU64>,
@@ -451,12 +452,9 @@ struct CodexAppServerTurn {
 #[async_trait]
 impl Turn for CodexAppServerTurn {
     fn events(&mut self) -> BoxStream<'_, AgentEvent> {
-        match self.rx.take() {
-            Some(rx) => Box::pin(stream::unfold(rx, |mut rx| async move {
-                rx.recv().await.map(|ev| (ev, rx))
-            })),
-            None => Box::pin(stream::empty()),
-        }
+        Box::pin(stream::unfold(&mut self.rx, |rx| async move {
+            rx.recv().await.map(|ev| (ev, rx))
+        }))
     }
 
     async fn cancel(&mut self) -> Result<()> {
@@ -489,8 +487,7 @@ impl Turn for CodexAppServerTurn {
                     "turnId": turn_id,
                 }),
             );
-            // best-effort: child stdin may already be closed before cancellation
-            let _ = tx.send(line);
+            tx.send_and_flush(line).await;
         }
         Ok(())
     }

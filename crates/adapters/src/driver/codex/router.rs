@@ -17,6 +17,46 @@ use super::handlers::{self, verify_write_target, HandlerCtx};
 use super::parse::{TokenUsageTracker, TurnParser};
 use super::wire::{self, parse_file_changes, parse_incoming, request_line, Incoming, RpcError};
 
+pub(super) struct OutboundLine {
+    pub line: String,
+    pub flushed: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+pub(super) struct WriterTx(mpsc::UnboundedSender<OutboundLine>);
+
+impl WriterTx {
+    pub(super) fn send(
+        &self,
+        line: String,
+    ) -> std::result::Result<(), mpsc::error::SendError<OutboundLine>> {
+        self.0.send(OutboundLine {
+            line,
+            flushed: None,
+        })
+    }
+
+    pub(super) async fn send_and_flush(&self, line: String) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .0
+            .send(OutboundLine {
+                line,
+                flushed: Some(ack_tx),
+            })
+            .is_ok()
+        {
+            // best-effort: writer task may stop if child stdin closes
+            let _ = ack_rx.await;
+        }
+    }
+}
+
+pub(super) fn writer_channel() -> (WriterTx, mpsc::UnboundedReceiver<OutboundLine>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (WriterTx(tx), rx)
+}
+
 pub(super) struct ActiveTurn {
     pub start_req_id: u64,
     pub turn_id: Option<String>,
@@ -65,12 +105,17 @@ pub(super) fn abort_tasks(
 
 pub(super) async fn run_writer(
     mut stdin: ChildStdin,
-    mut rx: mpsc::UnboundedReceiver<String>,
+    mut rx: mpsc::UnboundedReceiver<OutboundLine>,
     closed: Arc<AtomicBool>,
     state: Arc<Mutex<RouterState>>,
 ) {
-    while let Some(line) = rx.recv().await {
-        if let Err(err) = write_json_line(&mut stdin, &line).await {
+    while let Some(item) = rx.recv().await {
+        let res = write_json_line(&mut stdin, &item.line).await;
+        if let Some(ack) = item.flushed {
+            // best-effort: caller may have stopped awaiting flush ACK
+            let _ = ack.send(());
+        }
+        if let Err(err) = res {
             tracing::debug!(%err, "Codex app-server stdin writer stopped");
             break;
         }
@@ -87,7 +132,7 @@ async fn write_json_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<
 }
 
 pub(super) struct RouterDeps {
-    pub stdin_tx: mpsc::UnboundedSender<String>,
+    pub stdin_tx: WriterTx,
     pub state: Arc<Mutex<RouterState>>,
     pub next_id: Arc<AtomicU64>,
     pub handler_ctx_slot: Arc<OnceLock<Arc<HandlerCtx>>>,

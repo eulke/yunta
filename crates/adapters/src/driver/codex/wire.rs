@@ -94,10 +94,9 @@ pub(super) fn parse_incoming(line: &str) -> Option<Incoming> {
     })
 }
 
-/// Encodes a JSON-RPC request line.
+/// Encodes a request line omitting `"jsonrpc"` as expected by `codex app-server`.
 pub(super) fn request_line(id: u64, method: &str, params: Value) -> String {
     json!({
-        "jsonrpc": "2.0",
         "id": id,
         "method": method,
         "params": params,
@@ -105,29 +104,26 @@ pub(super) fn request_line(id: u64, method: &str, params: Value) -> String {
     .to_string()
 }
 
-/// Encodes a JSON-RPC notification line without `params`.
+/// Encodes a notification line without `params` or `"jsonrpc"`.
 pub(super) fn notification_line_bare(method: &str) -> String {
     json!({
-        "jsonrpc": "2.0",
         "method": method,
     })
     .to_string()
 }
 
-/// Encodes a JSON-RPC success response line echoing `id`.
+/// Encodes a success response line echoing `id` without `"jsonrpc"`.
 pub(super) fn response_ok_line(id: &Value, result: Value) -> String {
     json!({
-        "jsonrpc": "2.0",
         "id": id,
         "result": result,
     })
     .to_string()
 }
 
-/// Encodes a JSON-RPC error response line echoing `id`.
+/// Encodes an error response line echoing `id` without `"jsonrpc"`.
 pub(super) fn response_err_line(id: &Value, code: i64, message: &str) -> String {
     json!({
-        "jsonrpc": "2.0",
         "id": id,
         "error": {
             "code": code,

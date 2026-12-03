@@ -5,6 +5,8 @@
 mod confinement;
 #[path = "codex/handlers.rs"]
 mod handlers;
+#[path = "codex/lifecycle.rs"]
+mod lifecycle;
 #[path = "codex/refusals.rs"]
 mod refusals;
 
