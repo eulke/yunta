@@ -54,9 +54,9 @@ pub use run::{
     WRITING_THE_PAGE, WRITING_THE_RECEIPT,
 };
 pub use setup::{
-    choosing_legend, setup_audit_keys_beyond, setup_audit_legend, setup_legend, setup_row_legend,
-    typing_legend, where_it_goes_legend, written_legend, wrote_the_setup, Kept,
-    FINDING_WHAT_IT_RUNS, SETUP, SETUP_LET_GO, WRITING_THE_SETUP,
+    choosing_legend, setup_audit_keys_beyond, setup_audit_legend, setup_details_legend,
+    setup_legend, setup_row_legend, typing_legend, where_it_goes_legend, written_legend,
+    wrote_the_setup, Kept, FINDING_WHAT_IT_RUNS, SETUP, SETUP_LET_GO, WRITING_THE_SETUP,
 };
 pub use signpost::{signpost_keys_beyond, signpost_legend};
 pub use start::{first_request_legend, new_run_legend, NewRunRow};

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use yunta_api::{Committer, ProjectDraft};
 use yunta_core::step::NextStep;
-use yunta_core::PackScope;
+use yunta_core::{PackRef, PackScope};
 
 use crate::{InstallsThePack, SetupPackFetch, Ticket};
 
@@ -77,6 +77,21 @@ impl Found {
         };
         let source = source.clone();
         Some(NextStep::PackAdd { source, scope })
+    }
+
+    /// Whether the setup's pack ended out of reach (either initially or when promoting/fetching
+    /// for `this project`), returning the pack reference and verbatim failure details.
+    pub(super) fn out_of_reach(&self, goes: Option<PackScope>) -> Option<(&PackRef, &str)> {
+        match (self.pack.as_deref()?, goes) {
+            (SetupPackFetch::OutOfReach { pack, why }, _) => Some((pack, why.as_str())),
+            (SetupPackFetch::AmongTheUsers { .. }, Some(PackScope::Project)) => {
+                match self.copy.as_deref()? {
+                    SetupPackFetch::OutOfReach { pack, why } => Some((pack, why.as_str())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Whether the write installs the pack where it goes as `goes` says, and into which store:

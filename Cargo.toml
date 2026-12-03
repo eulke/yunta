@@ -61,6 +61,8 @@ futures = "0.3"
 # `src[!x]main.rs` selected `src/main.rs`.
 globset = "0.4.22"
 errno = "0.3"
+# Pure-Rust gzip decompression for `.tar.gz` pack archives without C zlib.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 indexmap = "2"
 indicatif = "0.18"
 # Instants and spans in UTC, read from the clock, parsed, written and
@@ -97,6 +99,8 @@ subtle = { version = "2", default-features = false }
 # Each 0.11 line builds on digest 0.11, so sha1 and sha2 move together.
 sha1 = "0.11"
 sha2 = "0.11"
+# Streaming tar entry inspection without automatic extraction or xattr defaults.
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 toml = { version = "1", default-features = false, features = ["display", "serde"] }
 thiserror = "2"

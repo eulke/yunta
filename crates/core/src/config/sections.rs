@@ -2,6 +2,7 @@
 //! `adapters`, `mcp_servers`, `forge`, `storage`, `project`, `paths`,
 //! `defaults`, `limits`, `pricing`, `baseline`, `coverage` and `skills`.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -409,4 +410,14 @@ pub struct ExecutorRegistration {
 #[serde(rename_all = "snake_case")]
 pub enum ExecutorKind {
     Binary,
+}
+
+/// `packs:` — machine-governed pack distribution settings, including URL
+/// prefix mirrors read exclusively from org and user config layers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PacksConfig {
+    /// Canonical source prefix to mirror target URL or local path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mirrors: BTreeMap<String, String>,
 }

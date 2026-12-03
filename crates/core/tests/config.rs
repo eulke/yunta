@@ -979,3 +979,79 @@ fn paths_deny_is_a_union_across_layers() {
     );
     assert!(ConfigLayer::default().denied_paths().is_empty());
 }
+
+#[test]
+fn packs_mirrors_parses_merges_org_over_user_and_expands_tilde() {
+    let mut org: ConfigLayer = yunta_core::yaml::parse(
+        "packs:\n  mirrors:\n    \"https://github.com/acme/\": \"https://org.mirror/acme/\"\n    \"https://github.com/shared/\": \"~/org-mirrors/shared/\"\n",
+    )
+    .unwrap();
+    let mut user: ConfigLayer = yunta_core::yaml::parse(
+        "packs:\n  mirrors:\n    \"https://github.com/acme/\": \"https://user.mirror/acme/\"\n    \"https://github.com/personal/\": \"~/user-mirrors/personal\"\n",
+    )
+    .unwrap();
+
+    org.expand_home(Some(std::path::Path::new("/home/dev")))
+        .unwrap();
+    user.expand_home(Some(std::path::Path::new("/home/dev")))
+        .unwrap();
+
+    let merged = ConfigLayer::merge_layers([org, user]);
+    let mirrors = &merged.packs.unwrap().mirrors;
+    assert_eq!(
+        mirrors.get("https://github.com/acme").map(String::as_str),
+        Some("https://org.mirror/acme/"),
+        "org mirror overrides user mirror on the same prefix"
+    );
+    assert_eq!(
+        mirrors.get("https://github.com/shared").map(String::as_str),
+        Some("/home/dev/org-mirrors/shared/"),
+        "trailing slash survives tilde expansion"
+    );
+    assert_eq!(
+        mirrors
+            .get("https://github.com/personal")
+            .map(String::as_str),
+        Some("/home/dev/user-mirrors/personal")
+    );
+}
+
+#[test]
+fn packs_mirrors_org_with_trailing_slash_beats_user_without_trailing_slash() {
+    let org: ConfigLayer = yunta_core::yaml::parse(
+        "packs:\n  mirrors:\n    \"https://github.com/acme/review/\": \"https://org.mirror/review/\"\n",
+    )
+    .unwrap();
+    let user: ConfigLayer = yunta_core::yaml::parse(
+        "packs:\n  mirrors:\n    \"https://github.com/acme/review\": \"https://user.mirror/review/\"\n",
+    )
+    .unwrap();
+
+    let merged = ConfigLayer::merge_layers([org, user]);
+    let mirrors = &merged.packs.unwrap().mirrors;
+    assert_eq!(mirrors.len(), 1);
+    assert_eq!(
+        mirrors
+            .get("https://github.com/acme/review")
+            .map(String::as_str),
+        Some("https://org.mirror/review/"),
+    );
+
+    let org_no_slash: ConfigLayer = yunta_core::yaml::parse(
+        "packs:\n  mirrors:\n    \"https://github.com/acme/review\": \"https://org.mirror/review\"\n",
+    )
+    .unwrap();
+    let user_slash: ConfigLayer = yunta_core::yaml::parse(
+        "packs:\n  mirrors:\n    \"https://github.com/acme/review/\": \"https://user.mirror/review\"\n",
+    )
+    .unwrap();
+    let merged_rev = ConfigLayer::merge_layers([org_no_slash, user_slash]);
+    let mirrors_rev = &merged_rev.packs.unwrap().mirrors;
+    assert_eq!(mirrors_rev.len(), 1);
+    assert_eq!(
+        mirrors_rev
+            .get("https://github.com/acme/review")
+            .map(String::as_str),
+        Some("https://org.mirror/review"),
+    );
+}

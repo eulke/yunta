@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use yunta_core::durable::{self, Durability};
 use yunta_core::{sha256_hex, CommitSha, ContentHash, PackLock, PackManifest, PackRef, PackStore};
+use yunta_engine::git::GitMode;
 use yunta_engine::process::Supervision;
 use yunta_engine::{GitError, PackTree, PackWalkError};
 
@@ -50,6 +51,14 @@ pub(super) enum PackError {
     },
     #[error("{}", yunta_render::page::pack::link_in_its_tree(path))]
     Symlink { path: PathBuf },
+    #[error("`{}` has {nlink} hardlinks in the pack's tree", path.display())]
+    Hardlink { path: PathBuf, nlink: u64 },
+    #[error("`{}` is not a regular file in the pack's tree", path.display())]
+    SpecialFile { path: PathBuf },
+    #[error("{detail}")]
+    TooLarge { detail: String },
+    #[error("failed to download `{url}`: {detail}")]
+    Download { url: String, detail: String },
     #[error("pack.yaml: {detail}")]
     Manifest { detail: String },
     #[error("{cause}; the cleanup also failed: {cleanup}")]
@@ -61,11 +70,12 @@ pub(super) enum PackError {
 }
 
 async fn run_git(
+    mode: GitMode,
     cwd: &Path,
     args: &[&str],
     supervision: Supervision<'_>,
 ) -> Result<String, PackError> {
-    yunta_engine::git::read(cwd, args, supervision)
+    yunta_engine::git::read_in(mode, cwd, args, supervision)
         .await
         .map(|stdout| stdout.trim().to_string())
         .map_err(PackError::Git)
@@ -90,10 +100,10 @@ pub(super) async fn clone_pack(
         Checkout::Landed | Checkout::Ref(_) => &["clone", "--quiet"],
     };
     let clone = [clone, &["--", url, &dest_arg]].concat();
-    run_git(from, &clone, supervision).await?;
+    run_git(GitMode::PackFetch, from, &clone, supervision).await?;
     if let Checkout::Ref(reference) = checkout {
         let checked_out = ["checkout", "--quiet", "--end-of-options", reference];
-        run_git(dest, &checked_out, supervision).await?;
+        run_git(GitMode::Engine, dest, &checked_out, supervision).await?;
     }
     Ok(())
 }
@@ -105,7 +115,7 @@ pub(super) async fn head_commit(
     dest: &Path,
     supervision: Supervision<'_>,
 ) -> Result<CommitSha, PackError> {
-    let line = run_git(dest, &["rev-parse", "HEAD"], supervision).await?;
+    let line = run_git(GitMode::Engine, dest, &["rev-parse", "HEAD"], supervision).await?;
     line.parse()
         .map_err(|source| PackError::NotACommit { line, source })
 }
@@ -117,7 +127,13 @@ pub(super) async fn current_branch(
     dest: &Path,
     supervision: Supervision<'_>,
 ) -> Result<String, PackError> {
-    run_git(dest, &["rev-parse", "--abbrev-ref", "HEAD"], supervision).await
+    run_git(
+        GitMode::Engine,
+        dest,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+        supervision,
+    )
+    .await
 }
 
 /// Reads, parses and validates `<dir>/pack.yaml`: a manifest whose
@@ -191,6 +207,13 @@ pub(super) fn hash_tree(dir: &Path) -> Result<ContentHash, PackError> {
 pub(super) fn walked(dir: &Path) -> Result<PackTree, PackError> {
     PackTree::walk(dir).map_err(|walked| match walked {
         PackWalkError::Link { link } => PackError::Symlink { path: link },
+        PackWalkError::Hardlink { path, nlink } => PackError::Hardlink { path, nlink },
+        PackWalkError::SpecialFile { path } => PackError::SpecialFile { path },
+        other @ (PackWalkError::TooManyFiles { .. }
+        | PackWalkError::FileTooLarge { .. }
+        | PackWalkError::TotalTooLarge { .. }) => PackError::TooLarge {
+            detail: other.to_string(),
+        },
         PackWalkError::Read { path, source } => PackError::Read { path, source },
     })
 }

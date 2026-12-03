@@ -85,10 +85,11 @@ pub enum NextStep {
         source: Arg<String>,
         scope: PackScope,
     },
-    /// `yunta pack update <pack> <ref>`, of the pack in the store `scope` names.
+    /// `yunta pack update <pack> [<ref>] [--from <source>]`, of the pack in the store `scope` names.
     PackUpdate {
         pack: PackRef,
-        reference: Arg<String>,
+        reference: Option<Arg<String>>,
+        from: Option<Arg<String>>,
         scope: PackScope,
     },
     /// `yunta pack remove <pack>`, from the store `scope` names.

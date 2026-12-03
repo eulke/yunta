@@ -45,20 +45,27 @@ impl Recordings {
             (packed, project),
             (set_up, PackScope::User),
         ] {
-            let listing = Operation::Pack(PackOperation::List { scope });
-            self.kept(performed(dir, unworked, listing).await);
+            self.kept(
+                performed(
+                    dir,
+                    unworked,
+                    Operation::Pack(PackOperation::List { scope }),
+                )
+                .await,
+            );
         }
         let demo = "acme/demo".parse::<PackRef>().expect("a pack reference");
-        let pack = demo.clone();
         let audit = Operation::Pack(PackOperation::Audit {
-            pack,
+            pack: demo.clone(),
             scope: project,
         });
         self.kept(performed(packed, unworked, audit).await);
         let source = home.tools.to_string_lossy().to_string();
         let fetch = |scope| {
-            let source = source.clone();
-            Operation::Pack(PackOperation::Fetch { source, scope })
+            Operation::Pack(PackOperation::Fetch {
+                source: source.clone(),
+                scope,
+            })
         };
         self.kept(performed(set_up, unworked, fetch(project)).await);
         let read_in = self.users_packs_read_in(home);
@@ -66,10 +73,15 @@ impl Recordings {
         self.kept_unrefused(into_the_users);
         let update = PackOperation::FetchUpdate {
             pack: demo.clone(),
-            reference: String::new(),
+            reference: None,
+            from: None,
             scope: project,
         };
         self.kept(performed(packed, unworked, Operation::Pack(update)).await);
+        self.user_pack_readings(home, demo).await;
+    }
+
+    async fn user_pack_readings(&mut self, home: &Home, demo: PackRef) {
         let user = PackScope::User;
         for work in [
             PackOperation::List { scope: user },
@@ -79,7 +91,8 @@ impl Recordings {
             },
             PackOperation::FetchUpdate {
                 pack: demo,
-                reference: UPDATED_TO.to_string(),
+                reference: Some(UPDATED_TO.to_string()),
+                from: None,
                 scope: user,
             },
         ] {

@@ -71,7 +71,8 @@ impl PacksView {
                     Stroke::Insert('u'),
                     NextStep::PackUpdate {
                         pack: pack(),
-                        reference: Arg::Blank,
+                        reference: Some(Arg::Blank),
+                        from: None,
                         scope,
                     },
                 ),

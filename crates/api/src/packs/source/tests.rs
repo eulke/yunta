@@ -1,4 +1,4 @@
-use super::{split_directory, split_source_and_ref, PackSource};
+use super::{is_loopback_http, split_directory, split_source_and_ref, PackSource};
 
 /// A pin follows the source's path, after its last `@`.
 #[test]
@@ -81,4 +81,55 @@ fn a_recorded_source_reads_back_as_itself() {
         Some("https://github.com/acme/review-pack".to_string())
     );
     assert_eq!(named("../mono//"), Some("../mono".to_string()));
+}
+
+#[test]
+fn loopback_http_rejects_userinfo_bypass_and_accepts_ipv6_loopback() {
+    assert!(is_loopback_http("http://127.0.0.1:8080/pack.tar.gz"));
+    assert!(is_loopback_http("http://localhost/pack.tar.gz"));
+    assert!(is_loopback_http("http://[::1]:8080/pack.tar.gz"));
+    assert!(is_loopback_http("http://[::1]/pack.tar.gz"));
+
+    assert!(!is_loopback_http(
+        "http://localhost:pass@nonexistent.example/pack.tar.gz"
+    ));
+    assert!(!is_loopback_http("http://127.0.0.1:x@evil.com/pack.tar.gz"));
+    assert!(!is_loopback_http("http://[::1]@evil.com/pack.tar.gz"));
+    assert!(!is_loopback_http("http://example.com/pack.tar.gz"));
+    assert!(!is_loopback_http("https://localhost/pack.tar.gz"));
+}
+
+#[test]
+fn named_at_preserves_existing_relative_paths_without_dot_slash_and_keeps_remotes_https() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mypack.tar.gz"), b"tgz").unwrap();
+    std::fs::create_dir_all(root.path().join("vendor/pack")).unwrap();
+
+    let (arc, arc_ref) = PackSource::named_at("mypack.tar.gz", root.path(), None).unwrap();
+    assert_eq!(arc.recorded(), "mypack.tar.gz");
+    assert_eq!(arc_ref, None);
+
+    let (dir, dir_ref) = PackSource::named_at("vendor/pack", root.path(), None).unwrap();
+    assert_eq!(dir.recorded(), "vendor/pack");
+    assert_eq!(dir_ref, None);
+
+    let (remote, rem_ref) =
+        PackSource::named_at("github.com/org/repo@v1.0.0", root.path(), None).unwrap();
+    assert_eq!(remote.recorded(), "https://github.com/org/repo");
+    assert_eq!(rem_ref, Some("v1.0.0"));
+}
+
+#[test]
+fn from_lock_at_preserves_existing_relative_repo_with_subdir_and_keeps_remote_https() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("local_git_pack")).unwrap();
+
+    let local =
+        PackSource::from_lock_at("local_git_pack", Some("packs/sub"), Some(root.path()), None)
+            .unwrap();
+    assert_eq!(local.recorded(), "local_git_pack//packs/sub");
+
+    let remote =
+        PackSource::from_lock_at("github.com/org/repo", None, Some(root.path()), None).unwrap();
+    assert_eq!(remote.recorded(), "https://github.com/org/repo");
 }

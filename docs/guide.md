@@ -758,14 +758,17 @@ base opens a line typed under it, where an empty line keeps what stands, and on 
 adapters this machine answers for, `←` and `→` choosing one, `enter` taking it and then a
 line for its model, which an empty line leaves to the adapter's CLI; `esc` gives the row
 back. A role keeps the other adapters after the one taken, in the order they were found.
-The `workflow` row says whether the setup fetched `yunta/fragua` from the Yunta repository
-at the tag of this binary's version, or why it could not, or that the repository or the
-user's packs hold it already, in which case nothing is fetched. Where it can go either way,
-`enter` on that row offers where it goes, `this project` or `every project`, `←` and `→`
-choosing one and `enter` taking it: where no store holds it, this project stands, and every
-project installs it among the user's packs, as `yunta pack add --global` does; where the
-user's packs hold it, every project stands, which installs nothing, and this project
-fetches a copy the repository keeps of its own. `enter` on the last row writes what
+The `workflow` row says whether `yunta/fragua` is still being fetched, whether
+the setup fetched it from the Yunta repository at the tag of this binary's
+version, or why it could not (with a `recover` row and `enter` opening full
+error details and mirror, archive, or local directory guidance), or that the
+repository or the user's packs hold it already, in which case nothing is fetched.
+Where it can go either way, `enter` on that row offers where it goes, `this
+project` or `every project`, `←` and `→` choosing one and `enter` taking it:
+where no store holds it, this project stands, and every project installs it
+among the user's packs, as `yunta pack add --global` does; where the user's
+packs hold it, every project stands, which installs nothing, and this project
+copies and promotes a copy locally from the user's packs with no network clone. `enter` on the last row writes what
 `yunta init -i` writes with the same answers. Where the write installs the pack it first
 shows the pack's audit, as `yunta pack add` shows it before it installs, which the arrows
 scroll and `esc` leaves for the rows; `enter` there asks once, naming what is written,

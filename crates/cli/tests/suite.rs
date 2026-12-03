@@ -46,6 +46,7 @@ mod pack_provenance_cmd;
 mod pack_requires_doctor_cmd;
 mod pack_resolution_cmd;
 mod pack_scope_cmd;
+mod pack_transports_cmd;
 mod parked_runs;
 mod plan_desk;
 mod plan_implies_cmd;

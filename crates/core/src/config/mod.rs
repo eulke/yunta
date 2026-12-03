@@ -56,8 +56,8 @@ pub use pool::{DiskShare, PoolConfig};
 pub use sections::{
     is_default_isolation, AdapterSettings, BaselineConfig, CoverageConfig, DefaultOnFailure,
     DefaultsConfig, ExecutorKind, ExecutorRegistration, ForgeConfig, FormatRule, GitHubForgeConfig,
-    Isolation, LimitsConfig, McpServerConfig, PathsConfig, PricingEntry, ProjectConfig,
-    RunnerCandidate, SkillsConfig, StorageConfig, TerminalConfig,
+    Isolation, LimitsConfig, McpServerConfig, PacksConfig, PathsConfig, PricingEntry,
+    ProjectConfig, RunnerCandidate, SkillsConfig, StorageConfig, TerminalConfig,
 };
 
 /// One config layer as parsed from a single file (project/user/org), and
@@ -123,6 +123,10 @@ pub struct ConfigLayer {
     pub pricing: Option<BTreeMap<String, PricingEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge: Option<ForgeConfig>,
+    /// `packs:` — pack distribution settings such as URL prefix mirrors.
+    /// Mirror entries are read exclusively from machine layers (`org` and `user`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs: Option<PacksConfig>,
     /// `secrets:` — env var *names* a session may receive; values
     /// only ever come from the process environment at spawn time, and
     /// nothing undeclared reaches a session's env at all.
@@ -251,6 +255,9 @@ impl ConfigLayer {
                 expand_path(path, home, &format!("skills.paths[{index}]"))?;
             }
         }
+        if let Some(packs) = &mut self.packs {
+            expand_pack_mirrors(packs, home)?;
+        }
         Ok(())
     }
 
@@ -375,4 +382,29 @@ impl ConfigLayer {
             .and_then(|terminal| terminal.bell)
             .unwrap_or(false)
     }
+}
+
+fn expand_pack_mirrors(
+    packs: &mut PacksConfig,
+    home: Option<&std::path::Path>,
+) -> Result<(), HomeExpansionError> {
+    for (prefix, target) in packs.mirrors.iter_mut() {
+        if target.starts_with('~') {
+            let field = format!("packs.mirrors.{prefix}");
+            let had_trailing_slash = target.ends_with('/');
+            let mut path = PathBuf::from(target.as_str());
+            expand_path(&mut path, home, &field)?;
+            let mut expanded = path.into_os_string().into_string().map_err(|os| {
+                HomeExpansionError::OtherUser {
+                    field,
+                    path: os.to_string_lossy().into_owned(),
+                }
+            })?;
+            if had_trailing_slash && !expanded.ends_with('/') {
+                expanded.push('/');
+            }
+            *target = expanded;
+        }
+    }
+    Ok(())
 }

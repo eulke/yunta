@@ -88,12 +88,9 @@ pub fn line_for(step: &NextStep, reader: Reader) -> String {
         NextStep::PackUpdate {
             pack,
             reference,
+            from,
             scope,
-        } => pack_line(
-            "update",
-            *scope,
-            &[&pack.to_string(), given(reference, "<ref>")],
-        ),
+        } => pack_update(*scope, pack, reference.as_ref(), from.as_ref()),
         NextStep::PackRemove { pack, scope } => pack_line("remove", *scope, &[&pack.to_string()]),
         NextStep::PackNew { pack } => format!("yunta pack new {pack}"),
         NextStep::PackList { scope } => pack_line("list", *scope, &[]),
@@ -331,6 +328,25 @@ fn pack_line(verb: &str, scope: PackScope, operands: &[&str]) -> String {
         line.push_str(operand);
     }
     line
+}
+
+/// `yunta pack update` for `pack`, with optional target ref and `--from` source.
+fn pack_update(
+    scope: PackScope,
+    pack: &yunta_core::PackRef,
+    reference: Option<&Arg<String>>,
+    from: Option<&Arg<String>>,
+) -> String {
+    let pack_name = pack.to_string();
+    let mut operands: Vec<&str> = vec![&pack_name];
+    if let Some(reference) = reference {
+        operands.push(given(reference, "<ref>"));
+    }
+    if let Some(from) = from {
+        operands.push("--from");
+        operands.push(given(from, "<source>"));
+    }
+    pack_line("update", scope, &operands)
 }
 
 /// `yunta list --runs`, as far as `reach` reaches.

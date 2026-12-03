@@ -132,6 +132,7 @@ pub enum Capture {
 pub struct GovernedCommand {
     program: PathBuf,
     args: Vec<String>,
+    env: Vec<(String, String)>,
     cwd: PathBuf,
     stdin: Option<Vec<u8>>,
     stdout: Capture,
@@ -146,6 +147,7 @@ impl GovernedCommand {
         GovernedCommand {
             program: program.into(),
             args: Vec::new(),
+            env: Vec::new(),
             cwd: cwd.to_path_buf(),
             stdin: None,
             stdout: Capture::Collect,
@@ -161,6 +163,13 @@ impl GovernedCommand {
 
     pub fn arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(arg.into());
+        self
+    }
+
+    /// Sets an environment variable on this governed command on top of the
+    /// supervision's environment.
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
         self
     }
 

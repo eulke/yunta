@@ -16,7 +16,7 @@
 //! them: a repository that vendors it already, or whose user's packs, which every
 //! project reads, hold it, fetches nothing ([`SetupPack::found`]).
 
-use yunta_core::{BinaryVersion, PackName, PackRef, PackScope, Publisher};
+use yunta_core::{BinaryVersion, PackName, PackRef, PackScope, PackStore, Publisher};
 
 use crate::{Error, FetchedPack, Stop, Workspace};
 
@@ -90,16 +90,21 @@ impl SetupPack {
         Ok(SetupPackFound::Fetched(Box::new(fetched)))
     }
 
-    /// The pack fetched to install into `workspace`'s repository, its project's store, its tag
-    /// alone cloned, at depth one, whatever the user's packs hold: what a person who chose a
-    /// copy of the project's own installs where the user's packs hold one already, and what
-    /// [`SetupPack::found`] fetches where no store holds it.
+    /// The pack fetched to install into `workspace`'s repository, its project's store:
+    /// when the user's packs already hold `yunta/fragua`, it is promoted locally through
+    /// the same validation, policy, audit, and lock pipeline with zero network calls;
+    /// otherwise its tag alone is fetched from the configured source/mirror.
     pub async fn fetched_for_the_project(
         &self,
         workspace: &Workspace,
         stop: &Stop,
     ) -> Result<FetchedPack, Error> {
         let packs = workspace.packs(PackScope::Project)?;
+        if let Some(user_store) = PackStore::of_user(&workspace.env) {
+            if yunta_engine::store_holds(&user_store, &self.pack) {
+                return packs.promote_local_user_pack(&self.pack, &user_store).await;
+            }
+        }
         packs.fetch_tagged(&self.source, stop).await
     }
 }

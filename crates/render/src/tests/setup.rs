@@ -23,6 +23,7 @@ use crate::page::{
 };
 
 mod in_place;
+mod recovery;
 
 fn goldens() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/setup")
@@ -142,6 +143,12 @@ fn fraguas_roles() -> Vec<RunnerName> {
 /// What git said fetching a pack from a repository that is not one.
 const NOT_A_REPOSITORY: &str = "fatal: '/home/nowhere' does not appear to be a git repository\n\
                                 fatal: Could not read from remote repository.\n";
+
+/// Full multi-line stderr produced by git in `setup-unreachable`.
+const GIT_UNREACHABLE: &str = "fatal: '/home/nowhere' does not appear to be a git repository\n\
+                               fatal: Could not read from remote repository.\n\n\
+                               Please make sure you have the correct access rights\n\
+                               and the repository exists.\n";
 
 /// The sentence the setup's page opens with, folded as a region `cells` wide folds it.
 fn folded(setup: &Setup<'_>, cells: usize) -> Vec<String> {
@@ -313,7 +320,7 @@ fn with_the_pack_out_of_reach_the_workflow_row_says_why_and_the_write_row_instal
         committer: CommitsAs::Named("Marta Ruiz"),
         pack: Some(OfferedPack::OutOfReach {
             pack: &pack,
-            why: NOT_A_REPOSITORY,
+            why: GIT_UNREACHABLE,
         }),
         probed: &probed,
         roles: &roles,
@@ -321,20 +328,19 @@ fn with_the_pack_out_of_reach_the_workflow_row_says_why_and_the_write_row_instal
     };
     assert_eq!(
         rows(&setup, at(92, Glyphs::Unicode), Candidates::Every),
-        rows_of(&frame("setup-unreachable.unicode-120"), (8, 22), 14)
+        rows_of(&frame("setup-unreachable.unicode-120"), (8, 25), 14)
     );
     assert_eq!(
         rows(&setup, at(92, Glyphs::Ascii), Candidates::Every),
-        rows_of(&frame("setup-unreachable.ascii-120"), (8, 22), 14)
+        rows_of(&frame("setup-unreachable.ascii-120"), (8, 25), 14)
     );
     let narrow = frame("setup-unreachable.unicode-80");
-    assert_eq!(folded(&setup, 78), rows_of(&narrow, (6, 7), 1));
     assert_eq!(
         rows(&setup, at(78, Glyphs::Unicode), Candidates::First),
-        rows_of(&narrow, (8, 22), 1)
+        rows_of(&narrow, (3, 21), 1)
     );
     let least = rows(&setup, at(58, Glyphs::Unicode), Candidates::First);
-    let window = rows_of(&frame("setup-unreachable.unicode-60"), (4, 12), 1);
+    let window = rows_of(&frame("setup-unreachable.unicode-60"), (4, 10), 1);
     assert_eq!(least[least.len() - window.len()..], window[..]);
 }
 

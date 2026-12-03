@@ -92,6 +92,17 @@
         "$ref": "#/$defs/McpServerConfig"
       }
     },
+    "packs": {
+      "description": "`packs:` — pack distribution settings such as URL prefix mirrors.\nMirror entries are read exclusively from machine layers (`org` and `user`).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PacksConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "paths": {
       "anyOf": [
         {
@@ -652,6 +663,20 @@
               "type": "null"
             }
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PacksConfig": {
+      "description": "`packs:` — machine-governed pack distribution settings, including URL\nprefix mirrors read exclusively from org and user config layers.",
+      "type": "object",
+      "properties": {
+        "mirrors": {
+          "description": "Canonical source prefix to mirror target URL or local path.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false

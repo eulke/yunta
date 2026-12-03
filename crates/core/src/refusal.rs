@@ -202,10 +202,73 @@ pub enum PackRefusal {
     /// lead out of it.
     #[error("link_in_pack")]
     LinkInPack { named: String, link: String },
+    /// A pack source, `named` as it was given, whose pack holds `path`, a
+    /// hardlink (`nlink > 1`) inside the pack's tree: refused before reading
+    /// or vendoring, since a hardlink shares an inode outside the tree.
+    #[error("hardlink_in_pack")]
+    HardlinkInPack { named: String, path: String },
+    /// A pack source, `named` as it was given, whose tree contains a
+    /// non-regular special file (FIFO, socket, device) at `path`.
+    #[error("special_file_in_pack")]
+    SpecialFileInPack { named: String, path: String },
+    /// A pack archive, `named` as it was given, rejected before extraction
+    /// finishes because an entry or stream violates archive safety rules.
+    #[error("archive_unsafe")]
+    ArchiveUnsafe { named: String, why: ArchiveFault },
+    /// A pack source or archive, `named` as it was given, exceeding a size
+    /// or file count ceiling.
+    #[error("pack_too_large")]
+    PackTooLarge { named: String, limit: PackSizeLimit },
+    /// A remote archive source using plain unencrypted HTTP on a non-loopback host.
+    #[error("insecure_archive_url")]
+    InsecureArchiveUrl { named: String },
+    /// An explicit `@ref` pin supplied for a non-git source (archive or directory).
+    #[error("ref_on_non_git_source")]
+    RefOnNonGitSource { named: String, reference: String },
+    /// Updating an archive or directory pack without providing a new source.
+    #[error("update_needs_source")]
+    UpdateNeedsSource { pack: PackRef, origin: NonGitOrigin },
+    /// Updating a git-origin pack without naming a target ref or a replacement source.
+    #[error("update_requires_ref")]
+    UpdateRequiresRef { pack: PackRef },
+    /// Updating a pack with both a positional ref and an inline `@ref` on `--from`
+    /// that disagree.
+    #[error("conflicting_update_ref")]
+    ConflictingUpdateRef {
+        pack: PackRef,
+        reference: String,
+        from_reference: String,
+    },
     /// A pack source, `named` as it was given or as a lock records it, whose
     /// `part` begins with `-`, which git would read as an option.
     #[error("reads_as_an_option")]
     ReadsAsAnOption { named: String, part: SourcePart },
+}
+
+/// Why an archive was rejected as unsafe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveFault {
+    PathEscapes { path: String },
+    Symlink { path: String },
+    Hardlink { path: String },
+    SpecialFile { path: String },
+    Corrupt { detail: String },
+}
+
+/// Which size or file-count ceiling a pack exceeded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackSizeLimit {
+    ArchiveBytes { max: u64, found: u64 },
+    FileCount { max: usize, found: usize },
+    FileBytes { path: String, max: u64, found: u64 },
+    TotalBytes { max: u64, found: u64 },
+}
+
+/// Non-git pack origin kind that requires an explicit replacement source on update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonGitOrigin {
+    Archive,
+    Directory,
 }
 
 /// Why the directory a pack source names inside its repository is no place to

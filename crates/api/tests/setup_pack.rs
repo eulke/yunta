@@ -282,6 +282,73 @@ async fn a_workflow_added_after_the_answer_leaves_the_default_written() {
     );
 }
 
+#[tokio::test]
+async fn setup_pack_promotes_from_user_store_locally_without_network() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
+    let seed_repo = never_set_up(root.path(), "seed");
+    let seed_ws = workspace(&seed_repo, root.path(), &reference);
+    let stop = Stop::new();
+    let quiet = |_: yunta_api::Remark| {};
+    let user_installed = seed_ws
+        .packs(PackScope::User)
+        .unwrap()
+        .fetch(
+            SetupPack::released_with(FIXED_VERSION).source(),
+            true,
+            &stop,
+        )
+        .await
+        .unwrap()
+        .install(&quiet, &stop)
+        .await
+        .unwrap();
+
+    // New repo with unreachable git remote: must promote from user store with zero network.
+    let repo = never_set_up(root.path(), "promoted");
+    let nowhere = out_of_reach(&root.path().join("nowhere"));
+    let ws = workspace_reaching(&repo, root.path(), nowhere);
+
+    let fetched = SetupPack::released_with(FIXED_VERSION)
+        .fetched_for_the_project(&ws, &stop)
+        .await
+        .expect("local user promotion succeeds without network");
+    assert_eq!(fetched.origin(), &user_installed.origin);
+    let project_installed = fetched.confirmed().install(&quiet, &stop).await.unwrap();
+    assert_eq!(project_installed.origin, user_installed.origin);
+    assert!(repo.join(".yunta/packs/yunta/fragua/pack.yaml").exists());
+}
+
+#[tokio::test]
+async fn setup_pack_promotes_unlocked_user_dir_as_directory_origin_without_network() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let user_pack_dir = root.path().join("home/packs/yunta/fragua");
+    stored_pack(
+        &root.path().join("home/packs"),
+        ("yunta", "fragua"),
+        "audit",
+        AUDIT,
+    );
+    let repo = never_set_up(root.path(), "promoted-dir");
+    let nowhere = out_of_reach(&root.path().join("nowhere"));
+    let ws = workspace_reaching(&repo, root.path(), nowhere);
+    let stop = Stop::new();
+    let quiet = |_: yunta_api::Remark| {};
+
+    let fetched = SetupPack::released_with(FIXED_VERSION)
+        .fetched_for_the_project(&ws, &stop)
+        .await
+        .expect("unlocked user pack promotes as Directory origin");
+    assert_eq!(
+        fetched.origin(),
+        &yunta_core::PackOrigin::Directory {
+            path: user_pack_dir
+        }
+    );
+    let installed = fetched.install(&quiet, &stop).await.unwrap();
+    assert_eq!(installed.pack.to_string(), "yunta/fragua");
+}
+
 /// A workflow added late, whose first node names a role no other workflow names and whose
 /// second names none.
 const LATE: &str = "\

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use super::permissions::merge_permissions;
 use super::{
-    AdapterSettings, ConfigLayer, DefaultsConfig, LimitsConfig, PathsConfig, PoolConfig,
-    ProjectConfig, StorageConfig, TerminalConfig,
+    AdapterSettings, ConfigLayer, DefaultsConfig, LimitsConfig, PacksConfig, PathsConfig,
+    PoolConfig, ProjectConfig, StorageConfig, TerminalConfig,
 };
 
 pub(super) fn merge(base: ConfigLayer, more_specific: ConfigLayer) -> ConfigLayer {
@@ -52,6 +52,9 @@ pub(super) fn merge(base: ConfigLayer, more_specific: ConfigLayer) -> ConfigLaye
         // Whole-group replace, same as `baseline`/`coverage`: one forge
         // per repo in practice, nothing internal to merge field-by-field.
         forge: more_specific.forge.or(base.forge),
+        // Machine-governed mirrors: `org` beats `user` on duplicate keys
+        // because `merge_layers` folds `org` first as `base`.
+        packs: merge_fields(base.packs, more_specific.packs, merge_packs_config),
         storage: merge_fields(base.storage, more_specific.storage, merge_storage_config),
         project: merge_fields(base.project, more_specific.project, merge_project_config),
         paths: merge_fields(base.paths, more_specific.paths, merge_paths_config),
@@ -216,4 +219,31 @@ fn merge_paths_config(base: PathsConfig, more_specific: PathsConfig) -> PathsCon
         runs: more_specific.runs.or(base.runs),
         worktrees: more_specific.worktrees.or(base.worktrees),
     }
+}
+
+/// Trims trailing `/` from non-empty mirror prefixes so `"prefix/"` and
+/// `"prefix"` collapse to the same key during layer merges.
+fn normalize_mirror_prefix(prefix: String) -> String {
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        prefix
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// `packs.mirrors`: higher layer (`base`, e.g. `org`) wins over `more_specific` (`user`).
+fn merge_packs_config(base: PacksConfig, more_specific: PacksConfig) -> PacksConfig {
+    let mut mirrors = BTreeMap::new();
+    for (prefix, target) in base.mirrors {
+        mirrors
+            .entry(normalize_mirror_prefix(prefix))
+            .or_insert(target);
+    }
+    for (prefix, target) in more_specific.mirrors {
+        mirrors
+            .entry(normalize_mirror_prefix(prefix))
+            .or_insert(target);
+    }
+    PacksConfig { mirrors }
 }

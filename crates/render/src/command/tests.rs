@@ -322,7 +322,8 @@ fn pack_store_steps(scope: PackScope) -> [NextStep; 6] {
         },
         NextStep::PackUpdate {
             pack: pack(),
-            reference,
+            reference: Some(reference),
+            from: None,
             scope,
         },
         NextStep::PackRemove {
@@ -364,6 +365,31 @@ fn a_step_on_the_users_packs_says_global_right_after_its_verb() {
     for (step, written) in pack_store_steps(PackScope::Project).iter().zip(projects) {
         assert_eq!(line(step), written);
     }
+}
+
+#[test]
+fn pack_update_lines_render_optional_ref_and_from_source() {
+    let pack = "acme/lint".parse::<PackRef>().expect("a pack reference");
+    let from_only = NextStep::PackUpdate {
+        pack: pack.clone(),
+        reference: None,
+        from: Some(Arg::Given("https://example.com/pack.tgz".to_string())),
+        scope: PackScope::Project,
+    };
+    assert_eq!(
+        line(&from_only),
+        "yunta pack update acme/lint --from https://example.com/pack.tgz"
+    );
+    let global_both = NextStep::PackUpdate {
+        pack,
+        reference: Some(Arg::Given("v2.1.0".to_string())),
+        from: Some(Arg::Blank),
+        scope: PackScope::User,
+    };
+    assert_eq!(
+        line(&global_both),
+        "yunta pack update --global acme/lint v2.1.0 --from <source>"
+    );
 }
 
 /// Every step says what it does, beside its line on a palette and in help, and two
