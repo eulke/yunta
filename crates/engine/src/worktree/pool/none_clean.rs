@@ -283,15 +283,17 @@ mod tests {
             .await
             .unwrap());
 
-        // Write `dup.txt` matching `HEAD:dup.txt`: `M` with clean index/modes matches,
-        // `D` when a group candidate exists on disk matching `HEAD` matches, while
-        // staged (`M.`), mode change (`100755`), typechange (`T`), symlink mode, and
-        // submodule all reject.
-        std::fs::write(repo.join("dup.txt"), b"lower\n").unwrap();
+        // Write `dup.txt` with the colliding sibling's bytes (`HEAD:Dup.txt`):
+        // `M` on `dup.txt` with clean index/modes matches on both case-sensitive
+        // and case-insensitive filesystems, `D` on `Dup.txt` matches because a
+        // group candidate exists on disk matching `HEAD`, while staged (`M.`),
+        // mode change (`100755`), typechange (`T`), symlink mode, and submodule
+        // all reject.
+        std::fs::write(repo.join("dup.txt"), b"upper\n").unwrap();
         assert!(is_case_collision_drift(&repo, &del, &by_lower, sup)
             .await
             .unwrap());
-        let pure_m = ordinary("Dup.txt", b'.', b'M', false, "100644", "100644");
+        let pure_m = ordinary("dup.txt", b'.', b'M', false, "100644", "100644");
         assert!(is_case_collision_drift(&repo, &pure_m, &by_lower, sup)
             .await
             .unwrap());
