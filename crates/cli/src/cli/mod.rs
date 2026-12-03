@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 use surco::look::Look;
-use yunta_core::{AdapterId, ModeName, OptionId, Responder};
+use yunta_core::{ModeName, OptionId, ProviderId, Responder};
 
 use crate::commands::run_ref::RunArg;
 use crate::error::CliError;
@@ -55,11 +55,10 @@ impl Cli {
         }
     }
 
-    /// Runs the parsed subcommand, handing back its verdict or the one
-    /// error `main` turns into a line on stderr and a failing exit code.
-    /// `started` is when this process began, which a hook's window counts
-    /// from; `output` and `look` are how this process writes, as `main`
-    /// decided them.
+    /// Returns the verdict or the error `main` maps to a line on stderr
+    /// and a failing exit code. `started` records when this process began;
+    /// `output` and `look` are how this process writes, as `main` decided
+    /// them.
     pub async fn run(
         self,
         env: yunta_core::Env,
@@ -77,7 +76,7 @@ enum Command {
     Check {
         /// Path to the workflow YAML file.
         workflow: PathBuf,
-        /// Optional config YAML file (runners, adapters, storage, paths).
+        /// Optional config YAML file (runners, providers, storage, paths).
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -294,8 +293,8 @@ enum Command {
         /// Prints machine-readable JSON instead of the terminal view.
         #[arg(long)]
         json: bool,
-        /// How much of the run's stats to tell: `--full` adds its rails and
-        /// each node's blocked share and models.
+        /// How much of the run's stats to tell: `--full` adds each node's
+        /// blocked share and models.
         #[command(flatten)]
         depth: DepthArg,
     },
@@ -312,21 +311,6 @@ enum Command {
         /// Overwrites an existing `.yunta/config.yaml`.
         #[arg(long)]
         force: bool,
-    },
-    /// Answer an agent CLI's hook.
-    ///
-    /// What an agent's CLI runs while it works (before it writes, among
-    /// other moments): reads the call on stdin, asks the engine of the
-    /// session it belongs to, and answers in that CLI's own shape.
-    /// Hidden because no person invokes it: a session's own CLI does,
-    /// and the adapter that opened the session is what put the command
-    /// there.
-    #[command(name = yunta_core::rail::SUBCOMMAND, hide = true)]
-    Rail {
-        /// The adapter whose codec reads this call.
-        adapter: yunta_core::AdapterId,
-        /// When in the session the CLI asks.
-        event: yunta_core::rail::RailEvent,
     },
     /// Show the shape of a document Yunta reads.
     ///
@@ -365,16 +349,16 @@ struct RunArgs {
     /// Sets a declared input: `--input name=value`, repeatable.
     #[arg(long = "input", value_name = "name=value")]
     input: Vec<String>,
-    /// Runs every session with this adapter instead of `runners:`'s
+    /// Runs every session with this provider instead of `runners:`'s
     /// own resolution: each role resolves to its candidate on it, and
     /// the log records every candidate passed over. The run keeps it
     /// through every resume. `mock` needs `--fixture` and runs
     /// attached, never with `--detach`.
-    #[arg(long)]
-    adapter: Option<AdapterId>,
-    /// With `--adapter mock`: the fixture that scripts every session,
+    #[arg(long, alias = "adapter")]
+    provider: Option<ProviderId>,
+    /// With `--provider mock`: the fixture that scripts every session,
     /// in the same format a `.yunta/tests/` fixture uses.
-    #[arg(long, requires = "adapter")]
+    #[arg(long, requires = "provider")]
     fixture: Option<PathBuf>,
     /// Selects a workflow mode. Omitted with `modes:` declared
     /// defaults to the first declared mode; a workflow with no

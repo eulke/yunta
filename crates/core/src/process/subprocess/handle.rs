@@ -14,13 +14,13 @@ use crate::events::SessionExit;
 use crate::process::mark::{MarkError, SessionMark};
 use crate::process::signal::{signal_group, Signal};
 use crate::process::tree::TreeError;
-use crate::{AdapterError, AdapterId, Pid, Result};
+use crate::{AdapterError, Pid, ProviderId, Result};
 
 /// Ownership of a spawned subprocess tree: process group, stdout/stderr
 /// background tasks, `SessionMark` sweep, and held launch resources.
 /// Dropping it kills the whole process group and any marked descendants.
 pub struct SubprocessHandle {
-    pub(super) adapter: &'static AdapterId,
+    pub(super) adapter: ProviderId,
     pub(super) child: Child,
     /// Spawned with `process_group(0)`: the child's pid is its group's.
     pub(super) pgid: Pid,
@@ -55,7 +55,7 @@ impl SubprocessHandle {
         if self.is_reaped() {
             return Ok(());
         }
-        signal_group(self.pgid, Signal::SIGKILL).map_err(|e| e.into_adapter_error(self.adapter))
+        signal_group(self.pgid, Signal::SIGKILL).map_err(|e| e.into_adapter_error(&self.adapter))
     }
 
     async fn force_kill_group(&self) -> Result<()> {
@@ -209,7 +209,7 @@ impl SubprocessHandle {
         // A CLI that leaves at the interrupt leaves no parent link to a
         // command in a group of its own, so that is closed first.
         self.unclosed = self.close_under().await.err();
-        signal_group(self.pgid, Signal::SIGINT).map_err(|e| e.into_adapter_error(self.adapter))
+        signal_group(self.pgid, Signal::SIGINT).map_err(|e| e.into_adapter_error(&self.adapter))
     }
 
     /// Waits up to `grace` for the process group to exit on its own.

@@ -1,15 +1,13 @@
-//! The watcher of a session's listener: it records the listener's death
-//! when the server ended of a failure, under the session that listener serves.
+//! The watcher of a session's listener: logs when the server ends of a failure.
 
 use tokio::task::{AbortHandle, JoinHandle};
-use yunta_core::rail::hook::RailFailureCause;
 
 use super::session::SessionTools;
 
-/// Hands `server` to a watcher task, which records the listener's death when
-/// it died of a failure: an I/O error, or a panic. A server the session
-/// aborted, or one a graceful shutdown ended, died of nothing. Returns the
-/// handle that stops the server.
+/// Hands `server` to a watcher task, which logs when the listener died of a
+/// failure: an I/O error, or a panic. A server the session aborted, or one a
+/// graceful shutdown ended, died of nothing. Returns the handle that stops the
+/// server.
 pub(super) fn watch_server(
     server: JoinHandle<std::io::Result<()>>,
     tools: SessionTools,
@@ -17,10 +15,7 @@ pub(super) fn watch_server(
     let abort = server.abort_handle();
     tokio::spawn(async move {
         if died_of(server.await) {
-            let session = tools.rails.current_owner();
-            tools
-                .failed(session.as_ref(), None, RailFailureCause::ListenerDied)
-                .await;
+            tracing::warn!(node = %tools.node, "run tools listener died unexpectedly");
         }
     });
     abort

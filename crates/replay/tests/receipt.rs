@@ -200,7 +200,7 @@ fn resolved(model: Option<&str>) -> EventPayload {
     EventPayload::Node(NodeEvent::RunnerResolved(RunnerResolvedPayload {
         runner: "planner".into(),
         chosen: RunnerCandidate {
-            adapter: "claude-code".into(),
+            provider: "claude-code".into(),
             model: model.map(ModelName::from),
             agent: None,
             effort: None,

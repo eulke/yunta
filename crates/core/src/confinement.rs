@@ -221,7 +221,7 @@ impl Confinement {
     /// register wherever it lies, which a temporary directory's grant would
     /// cover otherwise. A protected file, a pattern that selects part of a
     /// directory and a pattern that names no directory are judged by the
-    /// rail and the close instead, since denying their directory would deny
+    /// policy broker and the close instead, since denying their directory would deny
     /// paths nothing protects.
     pub fn protected_trees(&self, cwd: &Path) -> Vec<PathBuf> {
         let mut trees: Vec<PathBuf> = self

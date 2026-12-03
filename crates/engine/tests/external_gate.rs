@@ -24,7 +24,7 @@ use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::Bench;
 
 /// A claude-code fixture that scripts no session, so a run reaches only its gates.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 const GATE_ONLY_WORKFLOW: &str = r#"
 name: gate-scenario
@@ -356,7 +356,6 @@ nodes:
 
 /// The first plan, and the one the review's comments correct it into.
 const PLANNER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool

@@ -8,30 +8,26 @@
 //! request — so the engine's own suites can trust the adapter they run on.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use yunta_core::fence::{Advice, Fence, Verdict};
 use yunta_core::process::SearchPath;
-use yunta_core::rail::answer::{WriteAnswer, WriteRefusal};
-use yunta_core::rail::{RailAct, RailCall, RailEndpoint};
 
-use axum::extract::State;
-use axum::routing::post;
-use axum::{Json, Router};
 use futures::StreamExt;
-use yunta_adapters::{
-    ClaudeCodeAdapter, MockAdapter, MockFixture, MockForge, MockForgeState, RunPaths,
-};
+use yunta_adapters::{MockDriver, MockFixture, MockForge, MockForgeState, RunPaths};
 use yunta_core::events::{Claim, FailureCause, GateFolder, RefusalCause};
 use yunta_core::port::{
-    AgentEvent, Forge, ForgeError, GateDecision, PermissionProfile, ProbeReport, ProviderRuntime,
-    PublishRequest, PullRequestRef, PullRequestRequest, ReviewOutcome, RunToolsEndpoint,
-    SessionOpenRequest,
+    AgentEvent, CommandDecision, Forge, ForgeError, GateDecision, PermissionProfile, PolicyBroker,
+    ProbeReport, ProviderRuntime, PublishRequest, PullRequestRef, PullRequestRequest,
+    ReviewOutcome, RunToolsEndpoint, SessionOpenRequest, WriteDecision,
 };
 use yunta_core::{
-    AdapterSettings, Capabilities, Capability, Confinement, EditSandbox, FenceLevel, NodeId, RunId,
-    RunTool, Secret, SessionId, ToolNaming,
+    Capabilities, Confinement, EditSandbox, FenceLevel, NodeId, RunId, RunTool, Secret, SessionId,
+    ToolNaming,
 };
-use yunta_testkit_core::adapter::{confine, drain, drain_turn, request, turn_request};
+use yunta_testkit_core::adapter::{
+    allow_all_broker, confine, drain, drain_turn, request, turn_request,
+};
 
 #[path = "mock/outcomes.rs"]
 mod outcomes;
@@ -74,9 +70,8 @@ use rail::judged;
 #[tokio::test]
 async fn a_successful_session_opens_then_completes() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = MockAdapter::from_yaml(
+    let fixture = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 outcome: { type: completed, summary: "all good" }
 steps:
   - { type: usage, input_tokens: 10, output_tokens: 5 }
@@ -85,7 +80,7 @@ steps:
     .unwrap();
 
     let session = fixture
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let events = drain(session).await;
@@ -108,16 +103,15 @@ steps:
 #[tokio::test]
 async fn a_failed_session_ends_with_the_cause_its_message_classifies_to() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
+    let mock = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 outcome: { type: failed, message: "401 Unauthorized" }
 "#,
     )
     .unwrap();
 
     let events = drain(
-        mock.open_session(request(dir.path().to_path_buf()))
+        mock.open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -138,12 +132,12 @@ async fn a_scripted_session_ends_with_one_terminal_event_and_nothing_after_it() 
         "outcome: { type: failed, message: criteria still red }",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let fixture = MockAdapter::from_yaml(&format!(
-            "dialect: claude-code\n{outcome}\nsteps:\n  - {{ type: note, text: one }}\n  - {{ type: usage, input_tokens: 1, output_tokens: 1 }}\n"
+        let fixture = MockDriver::from_yaml(&format!(
+            "{outcome}\nsteps:\n  - {{ type: note, text: one }}\n  - {{ type: usage, input_tokens: 1, output_tokens: 1 }}\n"
         ))
         .unwrap();
         let session = fixture
-            .open_session(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap();
         let events = drain(session).await;
@@ -169,7 +163,6 @@ async fn a_scripted_session_ends_with_one_terminal_event_and_nothing_after_it() 
 fn a_declared_cause_the_message_does_not_classify_to_is_refused() {
     let refused = MockFixture::parse_without_a_run(
         r#"
-dialect: claude-code
 sessions:
   - outcome: { type: failed, message: "401 Unauthorized", cause: unreachable }
 "#,
@@ -184,9 +177,7 @@ sessions:
 
 #[tokio::test]
 async fn probe_reports_healthy() {
-    let fixture =
-        MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: completed, summary: ok }")
-            .unwrap();
+    let fixture = MockDriver::from_yaml("outcome: { type: completed, summary: ok }").unwrap();
     let report = fixture.probe(&SearchPath::default()).await.unwrap();
     assert!(matches!(report, ProbeReport::Healthy { .. }), "{report:?}");
 }
@@ -196,14 +187,13 @@ async fn resume_serves_the_next_script_under_the_same_session_id() {
     // The mock's resume is scripted like open_session, but the stream
     // reports the identity being continued — and records the ask, so
     // engine tests can prove the right conversation was picked up.
-    let fixture =
-        MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: completed, summary: ok }")
-            .unwrap();
+    let fixture = MockDriver::from_yaml("outcome: { type: completed, summary: ok }").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut session = fixture
         .resume_session(
             &SessionId::from("some-session"),
             request(dir.path().to_path_buf()),
+            allow_all_broker(),
         )
         .await
         .unwrap();
@@ -228,9 +218,8 @@ async fn resume_serves_the_next_script_under_the_same_session_id() {
 
 #[tokio::test]
 async fn declared_capabilities_come_straight_from_the_dialect() {
-    let fixture = MockAdapter::from_yaml(
+    let fixture = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 outcome: { type: completed, summary: ok }
 "#,
     )
@@ -245,9 +234,8 @@ outcome: { type: completed, summary: ok }
 #[tokio::test]
 async fn a_multi_session_fixture_scripts_each_spawn_in_order() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter = MockAdapter::from_yaml(
+    let adapter = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "first session" }
   - outcome: { type: failed, message: "second session" }
@@ -257,7 +245,7 @@ sessions:
 
     let first = drain(
         adapter
-            .open_session(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -269,7 +257,7 @@ sessions:
 
     let second = drain(
         adapter
-            .open_session(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -283,9 +271,8 @@ sessions:
 #[tokio::test]
 async fn an_exhausted_fixture_refuses_further_spawns_explicitly() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter = MockAdapter::from_yaml(
+    let adapter = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "only one" }
 "#,
@@ -293,11 +280,11 @@ sessions:
     .unwrap();
 
     let _session = adapter
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     match adapter
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
     {
         Ok(_) => panic!("expected the exhausted fixture to refuse the spawn"),
@@ -308,9 +295,8 @@ sessions:
 #[tokio::test]
 async fn each_scripted_session_applies_only_its_own_effects() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter = MockAdapter::from_yaml(
+    let adapter = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 sessions:
   - effects: [{ path: first.txt, content: "1" }]
     outcome: { type: completed, summary: "one" }
@@ -322,7 +308,7 @@ sessions:
 
     drain(
         adapter
-            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -332,7 +318,7 @@ sessions:
 
     drain(
         adapter
-            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -343,16 +329,14 @@ sessions:
 #[tokio::test]
 async fn a_single_session_fixture_still_scripts_exactly_one_spawn() {
     let dir = tempfile::tempdir().unwrap();
-    let adapter =
-        MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: completed, summary: ok }")
-            .unwrap();
+    let adapter = MockDriver::from_yaml("outcome: { type: completed, summary: ok }").unwrap();
 
     let _session = adapter
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     match adapter
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
     {
         Ok(_) => panic!("expected the exhausted fixture to refuse the spawn"),
@@ -365,7 +349,6 @@ async fn match_prompt_contains_picks_the_right_script_out_of_call_order() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "task-b"
     effects: [{ path: b.txt, content: "b" }]
@@ -374,13 +357,13 @@ sessions:
     effects: [{ path: a.txt, content: "a" }]
     outcome: { type: completed, summary: did-a }
 "#;
-    let adapter = MockAdapter::from_yaml(fixture).unwrap();
+    let adapter = MockDriver::from_yaml(fixture).unwrap();
     let mut session_a = adapter
-        .open_session(judged(request(dir_a.path().to_path_buf()), &adapter).await)
+        .open_session(request(dir_a.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let mut session_b = adapter
-        .open_session(judged(request(dir_b.path().to_path_buf()), &adapter).await)
+        .open_session(request(dir_b.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     drain_turn(
@@ -405,21 +388,20 @@ sessions:
 async fn a_matched_script_is_never_consumed_twice() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "task-a"
     outcome: { type: completed, summary: did-a }
 "#;
-    let adapter = MockAdapter::from_yaml(fixture).unwrap();
+    let adapter = MockDriver::from_yaml(fixture).unwrap();
 
     let mut first = adapter
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     drain_turn(first.send_turn(turn_request("do task-a")).await.unwrap()).await;
 
     match adapter
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
     {
         Ok(_) => panic!("the matching script was already consumed"),
@@ -433,7 +415,6 @@ async fn unmatched_scripts_still_serve_in_declaration_order() {
     // behavior — this field is additive, not a breaking change.
     let dir = tempfile::tempdir().unwrap();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - effects:
       - { path: first.txt, content: "1" }
@@ -442,11 +423,11 @@ sessions:
       - { path: second.txt, content: "2" }
     outcome: { type: completed, summary: second }
 "#;
-    let adapter = MockAdapter::from_yaml(fixture).unwrap();
+    let adapter = MockDriver::from_yaml(fixture).unwrap();
 
     drain(
         adapter
-            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -454,7 +435,7 @@ sessions:
     assert!(dir.path().join("first.txt").exists());
     drain(
         adapter
-            .open_session(judged(request(dir.path().to_path_buf()), &adapter).await)
+            .open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )

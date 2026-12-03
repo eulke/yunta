@@ -1,16 +1,16 @@
-//! `adapters.claude-code.adapter_settings`: the CLI-specific settings this
-//! adapter reads. `sandbox` is the mode the `Edit` profile's commands run
+//! `providers.claude-code.settings`: the CLI-specific settings this
+//! provider reads. `sandbox` is the mode the `Edit` profile's commands run
 //! under — `workspace-write` unless a team narrows it to `read-only` or
 //! widens it to `danger-full-access`, the same modes and the same key as
-//! the `codex` adapter's. Any other key is an unknown setting, reported by
+//! the `codex` provider's. Any other key is an unknown setting, reported by
 //! `probe()`.
 
 use serde::Deserialize;
-use yunta_core::{AdapterSettings, EditSandbox, Result};
+use yunta_core::{EditSandbox, ProviderConfig, ProviderId, Result};
 
 use crate::session::typed_settings;
 
-/// The keys this adapter reads. A key outside them is an unknown setting.
+/// The keys this provider reads. A key outside them is an unknown setting.
 pub(crate) const KNOWN: &[&str] = &["sandbox"];
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -21,7 +21,7 @@ pub(super) struct ClaudeSettings {
 }
 
 impl ClaudeSettings {
-    pub(super) fn read(settings: &AdapterSettings) -> Result<Self> {
-        typed_settings(&super::ID, settings.adapter_settings.as_ref(), KNOWN)
+    pub(super) fn read(id: &ProviderId, config: &ProviderConfig) -> Result<Self> {
+        typed_settings(id, config.settings.as_ref(), KNOWN)
     }
 }

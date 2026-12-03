@@ -13,14 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use yunta_core::fence::{Advice, Fence};
 use yunta_core::protected::Protected;
-use yunta_core::rail::{RailCommand, RailEndpoint};
 
 use futures::StreamExt;
 use yunta_core::events::SessionExit;
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{
-    AgentEvent, AgentSession, Budget, PermissionProfile, ProviderRuntime, SessionOpenRequest, Turn,
-    TurnRequest,
+    AgentEvent, AgentSession, AllowAllPolicyBroker, Budget, PermissionProfile, PolicyBroker,
+    ProviderRuntime, SessionOpenRequest, Turn, TurnRequest,
 };
 use yunta_core::process::signal::{liveness, Liveness};
 use yunta_core::{Confinement, ConfinementInput, EditSandbox, Pid, Unbuildable};
@@ -56,17 +55,8 @@ pub fn request(cwd: PathBuf) -> SessionOpenRequest {
         // A stub CLI is named by its path, which no search is needed for.
         search_path: yunta_core::process::SearchPath::default(),
         fence: Fence::everything(Advice::ReportFinding),
-        rail_command: Some(RailCommand::new(PathBuf::from("yunta"))),
-        // Where a hook would reach the engine: nothing listens there, and
-        // a stub CLI never runs its hooks. The token is a value no output
-        // carries: the child's environment is redacted from what a session
-        // prints, and a common word would be cut out of unrelated text.
-        rail: Some(RailEndpoint {
-            url: "http://127.0.0.1:9/rail".to_string(),
-            token: yunta_core::Secret::new("rail-token-7c1e5a90d24b".to_string()),
-        }),
         budget: Budget::default(),
-        adapter_settings: serde_json::Map::new(),
+        provider_settings: serde_json::Map::new(),
         skills: Vec::new(),
         run_tools_endpoint: None,
         artifact_dir: None,
@@ -128,6 +118,11 @@ pub async fn run_turn(
     Ok(drain_turn(turn).await)
 }
 
+/// An [`AllowAllPolicyBroker`] trait object for adapter tests without policy enforcement.
+pub fn allow_all_broker() -> Arc<dyn PolicyBroker> {
+    Arc::new(AllowAllPolicyBroker)
+}
+
 /// Opens a session on `runtime`, sends one turn with `prompt`, and drains its
 /// events to the end.
 pub async fn open_and_drain_turn(
@@ -135,7 +130,7 @@ pub async fn open_and_drain_turn(
     req: SessionOpenRequest,
     prompt: impl Into<String>,
 ) -> yunta_core::Result<Vec<AgentEvent>> {
-    let mut session = runtime.open_session(req).await?;
+    let mut session = runtime.open_session(req, allow_all_broker()).await?;
     run_turn(&mut *session, prompt).await
 }
 

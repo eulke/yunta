@@ -8,7 +8,7 @@
                 on this machine (this build knows `claude-code`, `codex`):
                   runners:
                     implementer:
-                      - { adapter: <adapter> }
+                      - { provider: <provider> }
                   defaults:
                     runner: implementer
 

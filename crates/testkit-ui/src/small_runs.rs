@@ -80,7 +80,7 @@ use crate::designed::script::{self, Step};
 const ID: &str = "01M7SMA11RVN00000000";
 
 /// No session: no node of the run opens one.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// A change, then an external gate on a pull request of it.
 const PUBLISHES: &str = r#"

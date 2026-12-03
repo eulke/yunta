@@ -17,7 +17,7 @@ use yunta_core::events::{
 use yunta_core::fence::Coverage;
 use yunta_core::port::{Forge, HumanInteraction, ProviderRuntime, RunObserver};
 use yunta_core::protected::Protected;
-use yunta_core::{AdapterId, Clock, FindingId, IdSource, Location, Manifest, NodeId, RunId, Seq};
+use yunta_core::{Clock, FindingId, IdSource, Location, Manifest, NodeId, ProviderId, RunId, Seq};
 use yunta_storage::AsyncStorage;
 
 use crate::run_log::RunLog;
@@ -34,7 +34,7 @@ pub(crate) struct RunCtx<'a> {
     pub manifest: &'a Manifest,
     pub run_dir: &'a Path,
     pub worktree: &'a Path,
-    pub adapters: &'a HashMap<AdapterId, Arc<dyn ProviderRuntime>>,
+    pub adapters: &'a HashMap<ProviderId, Arc<dyn ProviderRuntime>>,
     pub storage: &'a AsyncStorage,
     pub clock: Arc<dyn Clock>,
     pub ids: &'a dyn IdSource,
@@ -66,9 +66,6 @@ pub(crate) struct RunCtx<'a> {
     /// `on_interrupt`) apart from a `join: any` sibling race
     /// (record the loss as failed so the group can close).
     pub root_cancel: CancellationToken,
-    /// The rail hook this invocation was given, handed to every
-    /// session the run opens.
-    pub rail_command: Option<yunta_core::rail::RailCommand>,
     /// The forge this invocation was given — on the ctx so a
     /// `kind: workflow` node can hand it down to its child run (whose
     /// own gates are as real as the parent's).
@@ -178,7 +175,6 @@ impl<'a> RunCtx<'a> {
             budget_lifted: self.budget_lifted.clone(),
             process_registry: self.process_registry.clone(),
             root_cancel: self.root_cancel.clone(),
-            rail_command: self.rail_command.clone(),
             forge: self.forge,
             depth: self.depth,
             run_tools_host: self.run_tools_host.clone(),
@@ -225,7 +221,6 @@ impl<'a> RunCtx<'a> {
             budget_lifted: self.budget_lifted.clone(),
             process_registry: self.process_registry.clone(),
             root_cancel: self.root_cancel.clone(),
-            rail_command: self.rail_command.clone(),
             forge: self.forge,
             depth: self.depth,
             run_tools_host: Arc::new(host),
@@ -393,7 +388,7 @@ impl<'a> RunCtx<'a> {
     pub(crate) async fn resolved_adapter(
         &self,
         node: &NodeId,
-    ) -> Result<Option<AdapterId>, RunError> {
+    ) -> Result<Option<ProviderId>, RunError> {
         Ok(self
             .run_view()
             .await?
@@ -401,7 +396,7 @@ impl<'a> RunCtx<'a> {
             .nodes
             .get(node)
             .and_then(|record| record.runner.as_ref())
-            .map(|resolved| resolved.chosen.adapter.clone()))
+            .map(|resolved| resolved.chosen.provider.clone()))
     }
 
     /// Records a write the fence should have stopped, filed against the
@@ -426,18 +421,18 @@ impl<'a> RunCtx<'a> {
         .await
     }
 
-    /// The opaque `adapter_settings` the config declares for `adapter`
+    /// The opaque `settings` the config declares for `provider`
     /// — passed through to the request untouched.
-    pub(crate) fn adapter_settings(
+    pub(crate) fn provider_settings(
         &self,
-        adapter: &AdapterId,
+        provider: &ProviderId,
     ) -> serde_json::Map<String, serde_json::Value> {
         self.manifest
             .config
-            .adapters
+            .providers
             .as_ref()
-            .and_then(|adapters| adapters.get(adapter))
-            .and_then(|settings| settings.adapter_settings.clone())
+            .and_then(|providers| providers.get(provider))
+            .and_then(|cfg| cfg.settings.clone())
             .unwrap_or_default()
     }
 

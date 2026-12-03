@@ -44,7 +44,6 @@ nodes:
 
 /// The planner, handing over a plan that widens `build_it`.
 const PLANNER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool

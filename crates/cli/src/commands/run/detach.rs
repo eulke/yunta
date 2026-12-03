@@ -7,7 +7,7 @@ use std::path::Path;
 
 use surco::look::Look;
 use yunta_api::{Project, Stop};
-use yunta_core::{AdapterId, ModeName};
+use yunta_core::{ModeName, ProviderId};
 use yunta_render::start::Start;
 
 use super::{admitted, create_run_from, Asked};
@@ -24,7 +24,7 @@ pub(super) struct Detaching<'a> {
     pub(super) stop: &'a Stop,
     pub(super) workflow_path: &'a Path,
     pub(super) raw_inputs: &'a [String],
-    pub(super) adapter: Option<&'a AdapterId>,
+    pub(super) adapter: Option<&'a ProviderId>,
     pub(super) mode: Option<&'a ModeName>,
     /// How this invocation reports the run it made: the run id and nothing
     /// else for `Quiet`, one versioned document for `Json`. The budget

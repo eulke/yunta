@@ -39,7 +39,6 @@ nodes:
 
 /// The planner, handing over a plan that widens `build_it`.
 const PLANNER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -128,7 +127,7 @@ fn a_decision_stands_beside_the_documents_it_is_about() {
     let checkout = Checkout::under(root.path())
         .config(
             "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-             - { adapter: mock, model: mock-model }\n",
+             - { provider: mock, model: mock-model }\n",
         )
         .workflow("wf", REVIEWED_PLAN)
         .file("fixture.yaml", PLANNER)

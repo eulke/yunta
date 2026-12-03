@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use surco::look::Look;
-use yunta_core::{AdapterId, GitHubRepo};
+use yunta_core::{GitHubRepo, ProviderId};
 use yunta_render::page::doctor::{AdapterHealth, Finding};
 use yunta_render::page::Page;
 
@@ -14,7 +14,7 @@ use crate::output::{Answer, Outcome};
 fn ready() -> Vec<Finding> {
     vec![
         Finding::Adapter {
-            adapter: AdapterId::from_static("claude-code"),
+            adapter: ProviderId::from_static("claude-code"),
             health: AdapterHealth::Healthy {
                 version: Some("2.1.305 (Claude Code)".to_string()),
             },

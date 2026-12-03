@@ -34,11 +34,7 @@ async fn run_declared_abort() -> (Bench, RunReport) {
         free_text: Some("not this plan".to_string()),
     });
     let report = bench
-        .run_with_interaction(
-            DECLARED_ABORT_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-            &interaction,
-        )
+        .run_with_interaction(DECLARED_ABORT_WORKFLOW, "sessions: []\n", &interaction)
         .await;
     (bench, report)
 }
@@ -156,11 +152,7 @@ async fn an_internal_gate_approved_resolves_and_the_dag_continues() {
     let bench = Bench::new();
     let interaction = SequencedInteraction::choosing(&["proceed"]);
     let RunReport { terminal, state } = bench
-        .run_with_interaction(
-            INTERNAL_GATE_WORKFLOW,
-            "dialect: claude-code\nsessions: []\n",
-            &interaction,
-        )
+        .run_with_interaction(INTERNAL_GATE_WORKFLOW, "sessions: []\n", &interaction)
         .await;
 
     assert_eq!(terminal, RunTerminal::Finished);

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use surco::words::Standing;
-use yunta_adapters::MockAdapter;
+use yunta_adapters::MockDriver;
 use yunta_core::events::TaskStatus;
 use yunta_core::events::{DecisionOn, HumanChoice, PauseReason};
 use yunta_core::port::{Forge, NoInteraction};
@@ -196,7 +196,7 @@ struct Played {
     manifest: Manifest,
     run_id: RunId,
     report: RunReport,
-    script: Option<Arc<MockAdapter>>,
+    script: Option<Arc<MockDriver>>,
 }
 
 /// Plays the case: admits and creates its run through the steps a run

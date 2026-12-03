@@ -30,7 +30,6 @@ nodes:
 
 /// The planner, handing over a plan that widens `build_it`.
 const PLANNER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -70,7 +69,7 @@ fn checkout(root: &std::path::Path) -> Checkout {
     Checkout::under(root)
         .config(
             "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-             - { adapter: mock, model: mock-model }\n",
+             - { provider: mock, model: mock-model }\n",
         )
         .workflow("wf", REVIEWED_PLAN)
         .file("fixture.yaml", PLANNER)

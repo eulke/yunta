@@ -101,7 +101,6 @@ async fn a_session_submits_a_tasks_document_and_the_run_holds_it() {
     let bench = Bench::new();
     let fixture = format!(
         r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -173,7 +172,6 @@ async fn a_node_that_only_submits_is_never_granted_the_artifact_directory() {
     let bench = Bench::new();
     let fixture = format!(
         r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -200,7 +198,6 @@ async fn a_refused_submission_names_every_rule_problem_in_the_same_session() {
     // A dependency on a task nobody declared, and a cycle: two rules of
     // the same document, both reported at once.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -263,7 +260,6 @@ sessions:
 async fn a_structural_problem_is_reported_with_its_path() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - steps:
@@ -298,7 +294,6 @@ async fn the_same_document_submitted_twice_yields_the_same_hash() {
     // the engine holds is the same document, so the file is the same
     // bytes and the same hash.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -344,7 +339,6 @@ sessions:
 async fn a_review_reports_findings_and_the_engine_derives_the_file() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -400,7 +394,6 @@ sessions:
 async fn a_review_that_reports_nothing_closes_with_an_empty_findings_file() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "found nothing" }
 "#;
@@ -427,7 +420,6 @@ sessions:
 async fn a_finding_with_an_unknown_key_is_refused_and_nothing_is_recorded() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -465,7 +457,6 @@ sessions:
 async fn a_finding_id_already_posted_by_the_node_is_refused() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -502,7 +493,6 @@ sessions:
 async fn an_updated_finding_replaces_its_state_and_keeps_its_place() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -560,7 +550,6 @@ sessions:
 async fn a_withdrawn_finding_leaves_the_file_but_not_the_log() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -612,7 +601,6 @@ sessions:
 async fn a_withdrawn_id_is_final() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -680,7 +668,6 @@ sessions:
 async fn a_withdrawal_without_a_reason_is_refused() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -726,7 +713,6 @@ sessions:
 async fn findings_reported_before_a_session_dies_survive_it() {
     let bench = Bench::new();
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -768,14 +754,14 @@ async fn a_session_that_never_listed_its_run_tools_is_reported() {
     };
     assert_eq!(
         degraded(
-            "dialect: claude-code\nlists_tools: false\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n"
+            "lists_tools: false\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n"
         )
         .await,
         1
     );
     assert_eq!(
         degraded(
-            "dialect: claude-code\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n"
+            "sessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n"
         )
         .await,
         0,
@@ -791,7 +777,6 @@ async fn a_session_that_holds_none_of_its_run_tools_is_reported_when_its_session
     // can only end owing the document it declares, so the cause is on
     // the log when the session ends, before the node fails.
     let fixture = r#"
-dialect: claude-code
 lists_tools: false
 sessions:
   - turns:
@@ -846,7 +831,7 @@ async fn a_listed_session_is_not_degraded_by_the_cli_count() {
     let _ = bench
         .run(
             PLAN_NODE,
-            "dialect: claude-code\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n",
+            "sessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n",
         )
         .await;
     let degraded = bench.events().iter().any(|event| {
@@ -883,7 +868,6 @@ nodes:
       produces: [findings]
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "never reached" }
 "#;

@@ -165,7 +165,7 @@ nodes:
 "#;
 
 /// The correction's session, which fixes nothing.
-const FIXES_NOTHING: &str = "dialect: claude-code\nsessions:\n  - outcome: { type: completed, \
+const FIXES_NOTHING: &str = "sessions:\n  - outcome: { type: completed, \
                              summary: \"did nothing useful\" }\n";
 
 /// A check sent back to its correction, which fails again with its reroute

@@ -28,13 +28,13 @@ use yunta_ui::State;
 pub(super) async fn dispatch(
     command: Option<Command>,
     env: Env,
-    started: Instant,
+    _started: Instant,
     output: Mode,
     look: &Look,
 ) -> Result<Outcome, CliError> {
     let shell = Shell::read(env)?;
     match command {
-        Some(command) => route(&shell, command, started, output, look).await,
+        Some(command) => route(&shell, command, output, look).await,
         None if application::opens_here() => {
             let opened = State::opened(shell.workspace().clock.now());
             match application::at_this_terminal(&shell, look, opened).await? {
@@ -50,7 +50,6 @@ pub(super) async fn dispatch(
 async fn route(
     shell: &Shell,
     command: Command,
-    started: Instant,
     output: Mode,
     look: &Look,
 ) -> Result<Outcome, CliError> {
@@ -92,7 +91,6 @@ async fn route(
             ..
         } => stats_command(shell, run, workflow, depth.depth(), output, look).await,
         Command::Init { interactive, force } => init_command(shell, interactive, force, look).await,
-        Command::Rail { adapter, event } => rail_hook(shell, &adapter, event, started),
         Command::Schema { document, .. } => schema_command(document, output, look),
         Command::New(args) => new_command(shell, args, look).await,
     }
@@ -127,7 +125,7 @@ async fn run_command(
         shell,
         &args.workflow,
         &args.input,
-        args.adapter.as_ref(),
+        args.provider.as_ref(),
         args.fixture.as_deref(),
         args.mode.as_ref(),
         output,
@@ -372,37 +370,4 @@ async fn new_command(shell: &Shell, args: NewArgs, look: &Look) -> Result<Outcom
         look,
     )
     .await
-}
-
-/// Runs the hook and leaves the CLI that called it exactly what its own
-/// protocol expects: the streams, and the exit code as the outcome.
-///
-/// Reading stdin happens here and the environment at the shell's one
-/// boundary; what the hook answers comes from the engine it asks.
-fn rail_hook(
-    shell: &Shell,
-    adapter: &yunta_core::AdapterId,
-    event: yunta_core::rail::RailEvent,
-    started: Instant,
-) -> Result<Outcome, CliError> {
-    use std::io::Read;
-
-    let mut stdin = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut stdin)
-        .map_err(|source| CliError::msg(format!("the hook cannot read its call: {source}")))?;
-    let built = yunta_api::machine::built_adapter(adapter);
-    let reply = commands::rail::run(
-        built.as_ref().and_then(|built| built.rail_codec()),
-        event,
-        shell.workspace().env.rail.as_ref(),
-        &stdin,
-        started,
-    );
-    // A hook that cannot deliver its answer has not answered, and the
-    // exit code alone is what the calling CLI then reads: a failure
-    // here leaves the refusal, which is the safe side of it.
-    output::hook_reply(&reply.stdout, &reply.stderr)
-        .map_err(|source| CliError::msg(format!("the hook cannot answer its call: {source}")))?;
-    Ok(Outcome::Code(u8::try_from(reply.exit).unwrap_or(1)))
 }

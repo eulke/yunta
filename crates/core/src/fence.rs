@@ -5,9 +5,9 @@
 //! that scope as one value. What a session may write beyond the scope is
 //! the [`Confinement`]'s: its roots, and the paths no session writes.
 //! [`Fence::judge`] is the only thing that decides whether a path is inside
-//! both, and the engine asks it for every write a session's hook reports,
-//! whichever adapter opened the session. Nothing here reads the disk: a
-//! judgement about a path is about the path.
+//! both, and the engine asks it for every write a session's policy broker
+//! judges, whichever provider opened the session. Nothing here reads the disk:
+//! a judgement about a path is about the path.
 //!
 //! The post-check diff remains the guarantee. The fence is what keeps a
 //! write outside the scope from happening at all, and the coverage the
@@ -23,7 +23,22 @@ use serde::{Deserialize, Serialize};
 
 /// Every refusal starts with this, so whoever reads one — the model, a
 /// person reading its transcript — knows it was the fence.
-pub use crate::rail::answer::REFUSAL_MARKER;
+pub const REFUSAL_MARKER: &str = "yunta: write refused: ";
+
+/// Formats fence refusals into one refusal string starting with
+/// [`REFUSAL_MARKER`], or returns `None` when `refusals` is empty.
+pub fn format_refusals(refusals: &[Refusal], naming: crate::ToolNaming) -> Option<String> {
+    if refusals.is_empty() {
+        return None;
+    }
+    Some(
+        refusals
+            .iter()
+            .map(|refusal| refusal.message(naming))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )
+}
 
 /// What a session's file tools may write under the worktree: the globs
 /// its scope admits, and what a refusal advises.
@@ -166,11 +181,29 @@ impl Fence {
 
     /// The ceiling a refusal reports: the scope's, or nothing when the
     /// confinement writes no worktree.
-    fn worktree_ceiling(&self, confinement: &Confinement) -> Option<Vec<ScopeGlob>> {
+    pub fn worktree_ceiling(&self, confinement: &Confinement) -> Option<Vec<ScopeGlob>> {
         if confinement.writes_worktree() {
             self.allowed.clone()
         } else {
             Some(Vec::new())
+        }
+    }
+
+    /// Builds a [`Refusal`] for `target` under `worktree` and `confinement`.
+    pub fn refusal_for(
+        &self,
+        worktree: &Path,
+        target: PathBuf,
+        confinement: &Confinement,
+        protection: Option<Protection>,
+    ) -> Refusal {
+        Refusal {
+            target,
+            worktree: worktree.to_path_buf(),
+            allowed: self.worktree_ceiling(confinement),
+            roots: confinement.roots.clone(),
+            advice: self.advice,
+            protection,
         }
     }
 }

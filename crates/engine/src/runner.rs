@@ -18,7 +18,7 @@
 
 use thiserror::Error;
 use yunta_core::events::{DiscardedCandidate, RunnerRejection};
-use yunta_core::{AdapterId, ConfigLayer, RunnerName};
+use yunta_core::{ConfigLayer, ProviderId, RunnerName};
 
 /// Why a node's runner resolves to no adapter. The display is a code; the
 /// words a person reads are written by the CLI from these fields.
@@ -30,7 +30,7 @@ pub enum RunnerError {
     #[error("no_candidate")]
     NoCandidateAvailable {
         runner: RunnerName,
-        tried: Vec<AdapterId>,
+        tried: Vec<ProviderId>,
     },
 }
 
@@ -47,8 +47,8 @@ pub use yunta_core::events::ResolvedRunner;
 pub fn resolve_runner(
     runner: &RunnerName,
     config: &ConfigLayer,
-    available: &dyn Fn(&AdapterId) -> bool,
-    pinned: Option<&AdapterId>,
+    available: &dyn Fn(&ProviderId) -> bool,
+    pinned: Option<&ProviderId>,
 ) -> Result<ResolvedRunner, RunnerError> {
     let candidates = config
         .runners
@@ -61,7 +61,7 @@ pub fn resolve_runner(
     let mut discarded = Vec::new();
     for candidate in candidates {
         if let Some(wanted) = pinned {
-            if candidate.adapter != *wanted {
+            if candidate.provider != *wanted {
                 discarded.push(DiscardedCandidate {
                     candidate: candidate.clone(),
                     reason: RunnerRejection::NotPinned {
@@ -71,7 +71,7 @@ pub fn resolve_runner(
                 continue;
             }
         }
-        if available(&candidate.adapter) {
+        if available(&candidate.provider) {
             return Ok(ResolvedRunner {
                 runner: runner.clone(),
                 chosen: candidate.clone(),
@@ -84,7 +84,7 @@ pub fn resolve_runner(
         });
     }
 
-    let adapters: Vec<AdapterId> = candidates.iter().map(|c| c.adapter.clone()).collect();
+    let adapters: Vec<ProviderId> = candidates.iter().map(|c| c.provider.clone()).collect();
     Err(RunnerError::NoCandidateAvailable {
         runner: runner.clone(),
         tried: adapters,

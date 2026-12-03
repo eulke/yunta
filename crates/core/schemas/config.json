@@ -4,15 +4,6 @@
   "description": "One config layer as parsed from a single file (project/user/org), and\nalso the type of the merged result — merging never needs to invent\nfields, only combine what layers actually set.",
   "type": "object",
   "properties": {
-    "adapters": {
-      "type": [
-        "object",
-        "null"
-      ],
-      "additionalProperties": {
-        "$ref": "#/$defs/AdapterSettings"
-      }
-    },
     "baseline": {
       "anyOf": [
         {
@@ -132,6 +123,15 @@
         }
       ]
     },
+    "providers": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": {
+        "$ref": "#/$defs/ProviderConfig"
+      }
+    },
     "runners": {
       "type": [
         "object",
@@ -204,31 +204,6 @@
   },
   "additionalProperties": false,
   "$defs": {
-    "AdapterId": {
-      "description": "An adapter id: a letter followed by letters, digits, `_` or `-`",
-      "type": "string",
-      "minLength": 1
-    },
-    "AdapterSettings": {
-      "description": "Adapter-specific settings: a portable binary override plus the\nreference config's opaque `adapter_settings` map — this is\nonly for what has NO portable expression; model/agent/permissions\nare typed request fields precisely so this stays small. Passed\nthrough to `SessionOpenRequest.adapter_settings` untouched; the adapter\nvalidates what it can in `probe()` and rejects what it doesn't know.",
-      "type": "object",
-      "properties": {
-        "adapter_settings": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "additionalProperties": true
-        },
-        "binary": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "additionalProperties": false
-    },
     "AgentName": {
       "description": "An agent name: printable ASCII without whitespace",
       "type": "string",
@@ -813,6 +788,75 @@
       },
       "additionalProperties": false
     },
+    "ProviderConfig": {
+      "description": "Configuration for a provider under `providers.<id>`: protocol selection,\noptional executable path override, CLI arguments, extra environment\nvariables, checkout paths protected as agent configuration, and\nprovider-specific `settings`.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Extra CLI arguments passed to the provider executable.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "command": {
+          "description": "Executable path or command name override (`~` expands against `$HOME`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Extra environment variables passed to the provider process.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "protected_paths": {
+          "description": "Checkout-relative globs protected as agent configuration across runs.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScopeGlob"
+          }
+        },
+        "protocol": {
+          "description": "Wire protocol spoken with this provider. Optional on built-in overrides\n(e.g. setting `providers.claude-code.command` without repeating the\nprotocol).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderProtocol"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "settings": {
+          "description": "Provider-specific settings with no portable expression; validated by\nthe driver in `probe()` and session open.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProviderId": {
+      "description": "A provider id: a letter followed by letters, digits, `_` or `-`",
+      "type": "string",
+      "minLength": 1
+    },
+    "ProviderProtocol": {
+      "description": "Wire protocol spoken with a configured provider: `acp` (Agent Client\nProtocol over JSON-RPC stdio), `codex_app_server` (Codex CLI),\n`claude_control` (Claude Code CLI), or `mock` (scripted fixture driver).",
+      "type": "string",
+      "enum": [
+        "acp",
+        "codex_app_server",
+        "claude_control",
+        "mock"
+      ]
+    },
     "Publisher": {
       "description": "A publisher: one path segment: printable ASCII without whitespace, `/` or `\\`, and not `.` or `..`",
       "type": "string",
@@ -832,14 +876,11 @@
       "additionalProperties": false
     },
     "RunnerCandidate": {
-      "description": "One candidate of a runner in `runners:`: the adapter, and optionally the\nmodel it asks that adapter's CLI for, an agent and an effort.\n\nThree words, three things. An adapter is the integration with one agent\nCLI (`claude-code`, `codex`, `mock`); a runner is the binding a node asks\nfor by name — the role a workflow needs, `runner: planner`, which the\nproject's config fills with the CLIs it has; an agent is a set of\ninstructions the run owns, added to the CLI's own.",
+      "description": "One candidate of a runner in `runners:`: the provider, and optionally the\nmodel it asks that provider's CLI for, an agent and an effort.\n\nThree words, three things. A provider is the integration with one agent\nCLI (`claude-code`, `codex`, `mock`, or a custom provider entry); a runner\nis the binding a node asks for by name — the role a workflow needs,\n`runner: planner`, which the project's config fills with the CLIs it has;\nan agent is a set of instructions the run owns, added to the CLI's own.",
       "type": "object",
       "properties": {
-        "adapter": {
-          "$ref": "#/$defs/AdapterId"
-        },
         "agent": {
-          "description": "The agent this candidate's sessions work under; a node's own\n`agent:` wins over it, so the candidates of one runner may each\npair their adapter with an agent of its own.",
+          "description": "The agent this candidate's sessions work under; a node's own\n`agent:` wins over it, so the candidates of one runner may each\npair their provider with an agent of its own.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentName"
@@ -870,11 +911,14 @@
               "type": "null"
             }
           ]
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
         }
       },
       "additionalProperties": false,
       "required": [
-        "adapter"
+        "provider"
       ]
     },
     "RunnerName": {

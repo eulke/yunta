@@ -17,7 +17,7 @@ use std::path::Path;
 use yunta_api::machine::scripts_sessions;
 use yunta_api::{Admission, CreatedRun, Project, Remark, RunRequest, Stop};
 use yunta_core::step::NextStep;
-use yunta_core::{AdapterId, InputName, ModeName, RunAdapter};
+use yunta_core::{InputName, ModeName, ProviderId, RunAdapter};
 use yunta_render::command;
 
 mod attached;
@@ -60,7 +60,7 @@ pub async fn run(
     shell: &Shell,
     workflow_path: &Path,
     raw_inputs: &[String],
-    adapter: Option<&AdapterId>,
+    adapter: Option<&ProviderId>,
     fixture: Option<&Path>,
     mode: Option<&ModeName>,
     output: Mode,
@@ -107,7 +107,7 @@ pub async fn run(
 /// instead, read before the workflow is even loaded so a misuse costs
 /// nothing.
 fn mock_fixture<'a>(
-    adapter: Option<&AdapterId>,
+    adapter: Option<&ProviderId>,
     fixture: Option<&'a Path>,
     detach: bool,
 ) -> Result<Option<&'a Path>, CliError> {
@@ -171,7 +171,7 @@ pub(crate) async fn admitted<'p>(
 pub(crate) struct Asked<'a> {
     pub(crate) workflow_path: &'a Path,
     pub(crate) raw_inputs: &'a [String],
-    pub(crate) adapter: Option<&'a AdapterId>,
+    pub(crate) adapter: Option<&'a ProviderId>,
     pub(crate) mock_fixture: Option<&'a Path>,
     pub(crate) mode: Option<&'a ModeName>,
     /// Whether the run freezes none of the person's own knowledge.

@@ -1,6 +1,6 @@
 use super::*;
 use crate::events::{CriterionResult, LimitSource, RedCheck, SessionRefusal, UnpassableTask};
-use crate::ids::{AdapterId, TaskId};
+use crate::ids::{ProviderId, TaskId};
 
 /// The facts of a failure at `failed_at` with nothing else moved: no
 /// continuation, no grant and an unchanged tree.
@@ -17,7 +17,7 @@ fn facts_at(failed_at: Timestamp) -> Facts {
 fn refused(cause: RefusalCause) -> Failure {
     Failure::SessionRefused {
         session_refused: SessionRefusal {
-            adapter: AdapterId::from_static("mock"),
+            adapter: ProviderId::from_static("mock"),
             cause,
             message: "Invalid API key".into(),
         },

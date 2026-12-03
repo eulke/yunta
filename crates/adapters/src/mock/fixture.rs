@@ -9,8 +9,7 @@
 //! - **single-session**: the script's fields at the top level — sugar
 //!   for a one-entry `sessions:`.
 //!
-//! Both forms name the CLI the fixture stands for with `dialect:`.
-//! Spawning past the end of the script is an explicit adapter error,
+//! Spawning past the end of the script is an explicit driver error,
 //! never a silent replay of the last session. A person writes fixtures,
 //! so every shape here refuses a key it does not know.
 
@@ -20,34 +19,34 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use yunta_core::template::TemplateVar;
 use yunta_core::yaml::{self, Value};
-use yunta_core::{ModelName, RunTool};
+use yunta_core::{ModelName, RunTool, ToolNaming};
 
 use super::check;
 use super::file_act::FileAct;
-use crate::dialect::DialectName;
 
 pub use super::error::FixtureError;
 pub use outcome::{KillBehavior, MockOutcome, OnInterrupt};
 
 mod outcome;
 
-/// A parsed fixture: the CLI it stands for and one script per expected
-/// `spawn()`, in order.
+/// A parsed fixture: one script per expected `open_session()`, in order.
 #[derive(Debug, Clone)]
 pub struct MockFixture {
-    /// The CLI this fixture stands for. Its launch, its fence, its hooks
-    /// and how it names tools all come from it, so a fixture scripts what
-    /// that CLI does and declares none of its own.
-    dialect: DialectName,
     pub sessions: Vec<SessionScript>,
     /// How many times the service the mock stands for answers that it
     /// cannot be reached before it answers that it can — what a session
     /// cut off from it waits on.
     pub service_down_for: u32,
     /// Whether a session lists its run tools before its first turn, as
-    /// every real CLI does. `false` stands for one whose tools never
+    /// every real provider does. `false` stands for one whose tools never
     /// reached it.
     pub lists_tools: bool,
+    /// How the mock names run tools when invoked (`mcp_prefixed` by default).
+    pub tool_naming: ToolNaming,
+}
+
+fn default_tool_naming() -> ToolNaming {
+    ToolNaming::McpPrefixed
 }
 
 /// What a fixture that says nothing about listing does: list, as every
@@ -75,9 +74,15 @@ pub struct RunPaths<'a> {
 }
 
 impl MockFixture {
-    /// The CLI this fixture stands for.
-    pub(crate) fn dialect(&self) -> DialectName {
-        self.dialect
+    /// Empty fixture used when configuring a `mock` protocol provider
+    /// without a fixture file.
+    pub fn empty() -> Self {
+        Self {
+            sessions: Vec::new(),
+            service_down_for: 0,
+            lists_tools: true,
+            tool_naming: default_tool_naming(),
+        }
     }
 
     /// Reads one fixture, resolving the run directories it names against
@@ -113,16 +118,15 @@ impl MockFixture {
         Ok(fixture)
     }
 
-    /// Refuses what a fixture states that its CLI would not do: a declared
-    /// cause its message does not read as, a run tool named by its protocol
-    /// name where the CLI prefixes the names of its tools, and invalid
-    /// single-turn vs `turns:` combinations.
+    /// Refuses what a fixture states that would not hold: a declared cause
+    /// its message does not read as, a run tool named by its protocol name
+    /// where the provider prefixes tool names, and invalid single-turn vs
+    /// `turns:` combinations.
     fn check(&self) -> Result<(), FixtureError> {
-        let naming = self.dialect.capabilities().tool_naming;
         for session in &self.sessions {
             for turn in session.resolved_turns()? {
-                turn.outcome.check(self.dialect)?;
-                check::names(&turn.steps, naming)?;
+                turn.outcome.check()?;
+                check::names(&turn.steps, self.tool_naming)?;
             }
         }
         Ok(())
@@ -153,19 +157,20 @@ fn multi_session<E: serde::de::Error>(value: Value) -> Result<MockFixture, E> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Multi {
-        dialect: DialectName,
         sessions: Vec<SessionScript>,
         #[serde(default)]
         service_down_for: u32,
         #[serde(default = "lists")]
         lists_tools: bool,
+        #[serde(default = "default_tool_naming")]
+        tool_naming: ToolNaming,
     }
     let multi: Multi = yaml::from_value(value).map_err(E::custom)?;
     Ok(MockFixture {
-        dialect: multi.dialect,
         sessions: multi.sessions,
         service_down_for: multi.service_down_for,
         lists_tools: multi.lists_tools,
+        tool_naming: multi.tool_naming,
     })
 }
 
@@ -179,25 +184,20 @@ fn single_session<E: serde::de::Error>(value: Value) -> Result<MockFixture, E> {
              session's own fields",
         ));
     };
-    let dialect: DialectName = match mapping.remove("dialect") {
-        Some(value) => yaml::from_value(value).map_err(E::custom)?,
-        None => {
-            return Err(E::custom(
-                "a fixture names the CLI it stands for: `dialect: claude-code` or \
-                 `dialect: codex`",
-            ))
-        }
-    };
     let lists_tools: bool = match mapping.remove("lists_tools") {
         Some(value) => yaml::from_value(value).map_err(E::custom)?,
         None => true,
     };
+    let tool_naming: ToolNaming = match mapping.remove("tool_naming") {
+        Some(value) => yaml::from_value(value).map_err(E::custom)?,
+        None => default_tool_naming(),
+    };
     let script: SessionScript = yaml::from_value(Value::Mapping(mapping)).map_err(E::custom)?;
     Ok(MockFixture {
-        dialect,
         sessions: vec![script],
         service_down_for: 0,
         lists_tools,
+        tool_naming,
     })
 }
 

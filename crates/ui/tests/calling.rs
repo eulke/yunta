@@ -26,7 +26,7 @@ use yunta_ui::{Input, Performer, Request, State};
 use support::{performer_in, stopped_beside};
 
 /// A mock fixture with no sessions: the gated workflow opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// How long a following takes at most to hand a bench's world whole: its looks come a
 /// tenth of a second apart, so only a state that never catches up waits half a minute.

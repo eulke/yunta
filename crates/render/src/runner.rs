@@ -6,11 +6,11 @@
 //! session on, or a role a setup writes says its candidate here, and the runner a node
 //! that names none runs on (`defaults.runner`) is said as the default here too.
 
-use yunta_core::{AdapterId, ModelName, RunnerName};
+use yunta_core::{ModelName, ProviderId, RunnerName};
 
 /// `adapter`, and `model` after a slash where one is known: `claude-code/opus`, or
 /// `claude-code` where none is.
-pub fn candidate(adapter: &AdapterId, model: Option<&ModelName>) -> String {
+pub fn candidate(adapter: &ProviderId, model: Option<&ModelName>) -> String {
     match model {
         Some(model) => format!("{adapter}/{model}"),
         None => adapter.to_string(),
@@ -21,7 +21,7 @@ pub fn candidate(adapter: &AdapterId, model: Option<&ModelName>) -> String {
 /// or `planner on claude-code` where no model is known.
 pub fn on(
     runner: impl std::fmt::Display,
-    adapter: &AdapterId,
+    adapter: &ProviderId,
     model: Option<&ModelName>,
 ) -> String {
     format!("{runner} on {}", candidate(adapter, model))
@@ -41,7 +41,7 @@ mod tests {
     fn a_candidate_with_no_model_reads_as_its_adapter_alone() {
         let (planner, claude) = (
             RunnerName::from_static("planner"),
-            AdapterId::from_static("claude-code"),
+            ProviderId::from_static("claude-code"),
         );
         assert_eq!(on(&planner, &claude, None), "planner on claude-code");
         let opus = ModelName::from_static("opus");

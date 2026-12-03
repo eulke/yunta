@@ -104,12 +104,11 @@ much of it is a second copy of what the CLI's commands already instantiate. A sy
 builds answers that before any change.
 
 ### A Claude Code session needs what `--bare` skips
-Paths: `crates/adapters/src/claude_code/mod.rs`, `crates/adapters/src/claude_code/rail.rs`
+Paths: `crates/adapters/src/claude_code/mod.rs`
 The adapter starts a session with `-p` and names no mode. Claude Code's guide to `-p` says `--bare` becomes
 what it does when none is named. On 2.1.326 a bare session reads no login but `ANTHROPIC_API_KEY`, so one started
-on a logged-in machine ends with `Not logged in`; its help says it runs no hook a settings file defines, and the
-rail is one, and that it finds no instruction file. Not decided: what the adapter passes so a session keeps all
-three whichever the CLI's default.
+on a logged-in machine ends with `Not logged in`; its help says it finds no instruction file or user settings.
+Not decided: what the adapter passes so a session keeps both whichever the CLI's default.
 
 ### The repository's checks wait on builds they do not need
 Paths: `xtask/Cargo.toml`, `xtask/src/smells.rs`, `xtask/src/smells/**`, `xtask/src/docs/about.rs`

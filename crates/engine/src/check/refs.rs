@@ -22,7 +22,7 @@ pub fn check_workflow_refs(
     repo_root: &std::path::Path,
     ambient: Option<&yunta_core::Env>,
     workflow_origin: &crate::catalog::WorkflowOrigin,
-    declared: &dyn Fn(&yunta_core::AdapterId) -> Option<AdapterFacts>,
+    declared: &dyn Fn(&yunta_core::ProviderId) -> Option<AdapterFacts>,
 ) -> RefsCheck {
     let mut errors = check_declares_ceiling(workflow, workflow_origin);
     let max_depth = config.resolved_max_workflow_depth();
@@ -76,7 +76,7 @@ pub(crate) struct Walk<'a> {
     repo_root: &'a std::path::Path,
     ambient: Option<&'a yunta_core::Env>,
     config: &'a ConfigLayer,
-    declared: &'a dyn Fn(&yunta_core::AdapterId) -> Option<AdapterFacts>,
+    declared: &'a dyn Fn(&yunta_core::ProviderId) -> Option<AdapterFacts>,
     max_depth: u32,
 }
 

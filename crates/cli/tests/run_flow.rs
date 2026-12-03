@@ -175,13 +175,13 @@ impl Override {
                 r#"
 runners:
   executor:
-    - {{ adapter: codex, model: codex-model }}
-    - {{ adapter: claude-code, model: claude-model }}
-adapters:
+    - {{ provider: codex, model: codex-model }}
+    - {{ provider: claude-code, model: claude-model }}
+providers:
   codex:
-    binary: {codex}
+    command: {codex}
   claude-code:
-    binary: {claude}
+    command: {claude}
 secrets: [CLAUDE_STUB_ARGS_FILE, CODEX_STUB_ARGS_FILE]
 "#,
                 codex = codex_stub().display(),

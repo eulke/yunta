@@ -307,7 +307,7 @@ fn stats_names_the_model_a_nodes_session_reported() {
     let home = root.path().join("state");
     write(
         &repo.join(".yunta/config.yaml"),
-        "runners:\n  executor:\n    - { adapter: mock, model: requested-model }\ndefaults:\n  runner: executor\n",
+        "runners:\n  executor:\n    - { provider: mock, model: requested-model }\ndefaults:\n  runner: executor\n",
     );
     write(
         &repo.join("wf.yaml"),
@@ -315,7 +315,7 @@ fn stats_names_the_model_a_nodes_session_reported() {
     );
     write(
         &repo.join("fixture.yaml"),
-        "dialect: claude-code\nsessions:\n  - model: reported-model\n    outcome: { type: completed, summary: done }\n",
+        "sessions:\n  - model: reported-model\n    outcome: { type: completed, summary: done }\n",
     );
     let run = yunta_in!(
         &repo,

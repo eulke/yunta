@@ -20,7 +20,7 @@ pub(super) fn plain_failure_samples() -> Vec<Failure> {
             outcome: "exit 1".into(),
         },
         Failure::artifacts(Vec::new()),
-        Failure::session_died(AdapterId::from_static("mock"), None),
+        Failure::session_died(ProviderId::from_static("mock"), None),
         Failure::scope_violated(vec!["clippy.toml".into()]),
         Failure::scope_requested(vec![ScopeGlob::from("src/a.rs")], "needs it"),
         Failure::ScopeOwed { owed: Vec::new() },
@@ -64,7 +64,7 @@ pub(super) fn session_and_limit_samples() -> Vec<Failure> {
     vec![
         Failure::SessionRefused {
             session_refused: SessionRefusal {
-                adapter: AdapterId::from_static("mock"),
+                adapter: ProviderId::from_static("mock"),
                 cause: RefusalCause::Authentication,
                 message: "Invalid API key".into(),
             },
@@ -260,14 +260,14 @@ pub(super) fn composed_capability_and_skill_samples() -> Vec<Failure> {
         Failure::CapabilityMissing {
             node: yunta_core::NodeId::from("implement"),
             capability: Capability::CustomAgents,
-            adapter: AdapterId::from_static("mock"),
+            adapter: ProviderId::from_static("mock"),
             used_for: None,
             agent: None,
         },
         Failure::CapabilityMissing {
             node: yunta_core::NodeId::from("implement"),
             capability: Capability::CustomAgents,
-            adapter: AdapterId::from_static("mock"),
+            adapter: ProviderId::from_static("mock"),
             used_for: Some(CapabilityUse::TypedArtifact {
                 kind: ArtifactKind::Tasks,
             }),
@@ -371,7 +371,7 @@ pub(super) fn loop_and_runner_samples() -> Vec<Failure> {
         Failure::RunnerUnresolved {
             runner: RunnerName::from_static("local"),
             runner_refusal: RunnerRefusal::NoCandidate {
-                tried: vec![AdapterId::from_static("codex")],
+                tried: vec![ProviderId::from_static("codex")],
             },
         },
     ]

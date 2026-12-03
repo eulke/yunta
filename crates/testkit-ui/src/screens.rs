@@ -57,7 +57,7 @@ const CUT: &str = "/cut";
 const SECONDS_AFTER_THE_RUNS: i64 = 454;
 
 /// A mock fixture with no sessions.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The application opened on the repository's runs, then `strokes` pressed, each once
 /// the state waits on nothing and stands caught up with the log: where a person walks to

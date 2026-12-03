@@ -23,7 +23,7 @@ use yunta_ui::{Input, Performer, Request, Stage, State};
 use super::{draft, found_by_hand, main_region, never_set_up, on_the_setup, out_of_reach, NOWHERE};
 
 /// A mock fixture with no sessions: the run a test parks opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The run of a repository whose checkout holds no setup, parked on its gate.
 const RAN: RunId = RunId::from_static("01M7SETVPRANBEF0REWA1T1NG0");

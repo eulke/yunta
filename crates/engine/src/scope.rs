@@ -332,7 +332,7 @@ impl Breach {
 
     /// What the engine found: the fence of `adapter` let writes through
     /// where nothing else could write, and these paths reached the diff.
-    pub fn cause(&self, adapter: &yunta_core::AdapterId) -> FindingCause {
+    pub fn cause(&self, adapter: &yunta_core::ProviderId) -> FindingCause {
         FindingCause::FenceBreached {
             adapter: adapter.clone(),
             paths: self.paths.clone(),

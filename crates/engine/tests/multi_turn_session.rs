@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dead_persistent::DeadPersistentRuntime;
-use scripted::{drive_task, drive_task_result, ScriptedRuntime, SessionPlan, TurnStep};
+use scripted::{drive_task, drive_task_result, drive_with, ScriptedRuntime, SessionPlan, TurnStep};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tools::{
@@ -23,10 +23,11 @@ use tools::{
     verify_granted_and_write,
 };
 use yunta_core::events::{
-    FailureCause, RefusalCause, SessionDeath, SessionEnd, SessionExit, TaskCause,
+    EventPayload, FailureCause, RefusalCause, SessionDeath, SessionEnd, SessionEvent, SessionExit,
+    TaskCause,
 };
-use yunta_core::port::{AgentError, AgentEvent};
-use yunta_core::ScopeExpansionMode;
+use yunta_core::port::{AgentError, AgentEvent, Policy, PolicyApplied};
+use yunta_core::{Capabilities, Capability, FenceLevel, ScopeExpansionMode};
 use yunta_engine::{TaskCycleError, TaskOutcome};
 
 #[tokio::test]
@@ -87,8 +88,12 @@ async fn multi_turn_oscillation_stop_ends_without_sending_third_turn() {
 async fn live_session_grant_widens_scope_and_fence_in_place_for_next_turn() {
     let task = simple_task(&["a.txt"], "test -f b.txt");
     let plan = SessionPlan::from_turns(vec![
-        TurnStep::of(|req, _| Box::pin(request_scope_and_assert_refused(req))),
-        TurnStep::of(|req, turn| Box::pin(verify_granted_and_write(req, turn))),
+        TurnStep::with_broker(|req, _, broker| {
+            Box::pin(request_scope_and_assert_refused(req, broker))
+        }),
+        TurnStep::with_broker(|req, turn, broker| {
+            Box::pin(verify_granted_and_write(req, turn, broker))
+        }),
     ]);
     let runtime = ScriptedRuntime::new(vec![plan]);
     let (report, events) = drive_task(
@@ -239,7 +244,7 @@ async fn cancel_calls_turn_cancel_then_interrupt_allow_exit_and_kill_fallback() 
     let mut plan = SessionPlan::from_turns(vec![TurnStep {
         hang_until_cancel: true,
         on_stream_start: Some(Arc::clone(&started)),
-        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+        action: Box::new(|_, _, _| Box::pin(async move { Vec::new() })),
     }]);
     plan.ignore_interrupt = true;
     let runtime = ScriptedRuntime::new(vec![plan]);
@@ -298,7 +303,7 @@ async fn stop_active_turn_not_stopped_still_releases_and_merges_release_error() 
     let mut plan = SessionPlan::from_turns(vec![TurnStep {
         hang_until_cancel: true,
         on_stream_start: Some(Arc::clone(&started)),
-        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+        action: Box::new(|_, _, _| Box::pin(async move { Vec::new() })),
     }]);
     plan.ignore_interrupt = true;
     plan.fail_kill_not_closed = true;
@@ -346,5 +351,103 @@ async fn send_turn_error_kills_and_releases_session_before_returning() {
         "{result:?}"
     );
     assert_eq!(runtime.counters.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.counters.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn tiered_capabilities_degraded_with_emits_single_event_before_turn_1() {
+    let task = simple_task(&["a.txt"], "test -f a.txt");
+    let plan = SessionPlan::from_turns(vec![TurnStep::of(|req, _| {
+        Box::pin(async move {
+            std::fs::write(req.cwd.join("a.txt"), "ok\n").unwrap();
+            completed_turn("done")
+        })
+    })]);
+    let minimum = Capabilities {
+        run_tools: true,
+        resume_session: true,
+        skills: true,
+        permission_profiles: true,
+        fence: FenceLevel::ToolCalls,
+        ..Capabilities::default()
+    };
+    let negotiated = Capabilities {
+        skills: false,
+        ..minimum
+    };
+    let runtime = ScriptedRuntime::with_tiered(vec![plan], minimum, Some(negotiated));
+    let cancel = CancellationToken::new();
+    let skills = [std::path::PathBuf::from("/tmp/requested-skill")];
+    let (res, events) = drive_with(
+        &task,
+        &*runtime,
+        ScopeExpansionMode::Deny,
+        false,
+        &skills,
+        &cancel,
+    )
+    .await;
+    assert!(matches!(res.unwrap().outcome, TaskOutcome::Done));
+    assert_single_no_skills_degradation(&events);
+}
+
+fn assert_single_no_skills_degradation(events: &[yunta_core::events::StoredEvent]) {
+    let degraded: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e.payload() {
+            Some(EventPayload::Session(SessionEvent::CapabilityDegraded(p))) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        degraded.len(),
+        1,
+        "expected one degraded event: {degraded:?}"
+    );
+    assert_eq!(degraded[0].capability, Capability::Skills);
+    assert_eq!(degraded[0].policy, PolicyApplied::Known(Policy::NoSkills));
+    let opened = events
+        .iter()
+        .find_map(|e| match e.payload() {
+            Some(EventPayload::Session(SessionEvent::Opened(p))) => Some(p),
+            _ => None,
+        })
+        .expect("session opened event");
+    assert!(!opened.capabilities.skills);
+}
+
+#[tokio::test]
+async fn tiered_capabilities_fail_at_check_refuses_before_spending_tokens() {
+    let task = simple_task(&["a.txt"], "test -f a.txt");
+    let minimum = Capabilities {
+        run_tools: true,
+        resume_session: true,
+        permission_profiles: true,
+        fence: FenceLevel::ToolCalls,
+        ..Capabilities::default()
+    };
+    let negotiated = Capabilities {
+        permission_profiles: false,
+        ..minimum
+    };
+    let runtime = ScriptedRuntime::with_tiered(
+        vec![SessionPlan::from_turns(Vec::new())],
+        minimum,
+        Some(negotiated),
+    );
+    let (result, _) = drive_task_result(
+        &task,
+        &*runtime,
+        ScopeExpansionMode::Deny,
+        false,
+        &CancellationToken::new(),
+    )
+    .await;
+
+    assert!(
+        matches!(result, Err(TaskCycleError::Spawn { .. })),
+        "{result:?}"
+    );
+    assert_eq!(runtime.counters.turns_sent.load(Ordering::SeqCst), 0);
     assert_eq!(runtime.counters.releases.load(Ordering::SeqCst), 1);
 }

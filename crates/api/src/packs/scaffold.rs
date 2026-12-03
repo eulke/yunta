@@ -69,7 +69,7 @@ const PACK_SELFTEST_CONFIG: &str = r#"# Self-test config only: runs this pack's 
 # mock adapter. A project that installs this pack uses its own config.
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 "#;
 
 const PACK_CASE_TEMPLATE: &str = r#"workflow: example
@@ -81,8 +81,7 @@ expect:
     verify: finished
 "#;
 
-const PACK_FIXTURE_TEMPLATE: &str = r#"dialect: claude-code
-effects:
+const PACK_FIXTURE_TEMPLATE: &str = r#"effects:
   - { path: src/.done, content: "" }
 outcome: { type: completed, summary: "done" }
 "#;

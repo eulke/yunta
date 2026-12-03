@@ -11,6 +11,7 @@
 //! `tests/`, so a file without one never runs, and
 //! `every_test_file_is_a_module_of_the_suite` fails until it has one.
 
+mod acp_integration;
 mod artifact_store;
 mod artifacts;
 mod artifacts_audit;

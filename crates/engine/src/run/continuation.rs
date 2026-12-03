@@ -157,7 +157,7 @@ pub(super) async fn not_resumed(ctx: &RunCtx<'_>, node: &Node) -> Result<(), Run
         .nodes
         .get(&node.id)
         .and_then(|record| record.runner.as_ref())
-        .map(|runner| runner.chosen.adapter.clone())
+        .map(|runner| runner.chosen.provider.clone())
     else {
         return Ok(());
     };

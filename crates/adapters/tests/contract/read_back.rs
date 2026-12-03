@@ -3,15 +3,12 @@
 
 use serde_json::{json, Value};
 use yunta_adapters::MockFixture;
-use yunta_core::rail::RailEvent;
 
 use super::subject::{Asks, Played, Script};
 use super::wire;
 
-const HOOK_EVENTS: [(&str, RailEvent); 1] = [("PreToolUse", RailEvent::BeforeWrite)];
-
-/// The fixture that plays `turns` as one session of the claude-code
-/// dialect, written as YAML and read back by the mock's own parser.
+/// The fixture that plays `turns` as one session, written as YAML and read
+/// back by the mock's own parser.
 pub(super) fn mock_fixture(turns: &[Script]) -> MockFixture {
     let session = if turns.len() == 1 {
         let script = &turns[0];
@@ -35,20 +32,18 @@ pub(super) fn mock_fixture(turns: &[Script]) -> MockFixture {
         }
         session
     };
-    let document = json!({ "dialect": "claude-code", "sessions": [session] });
+    let document = json!({ "sessions": [session] });
     let yaml = yunta_core::yaml::to_string(&document).expect("the script renders as YAML");
     MockFixture::parse_without_a_run(&yaml).expect("the script is a fixture")
 }
 
 /// What a claude-code session asks, read back from its flags and from the
-/// `--settings` document that carries its hooks and sandbox.
+/// `--settings` document that carries its sandbox.
 pub(super) fn read_claude(played: &Played) -> Asks {
     let argv = &played.argv;
-    let settings: Value = serde_json::from_str(
-        flag_value(argv, "--settings").expect("the hooks travel in --settings"),
-    )
-    .expect("--settings is JSON");
-    let sandbox = settings.get("sandbox");
+    let settings: Option<Value> = flag_value(argv, "--settings")
+        .map(|raw| serde_json::from_str(raw).expect("--settings is JSON"));
+    let sandbox = settings.as_ref().and_then(|value| value.get("sandbox"));
     let worktree = json!(played.cwd);
     let denies_worktree = sandbox
         .and_then(|sandbox| sandbox.pointer("/filesystem/denyWrite"))
@@ -61,20 +56,11 @@ pub(super) fn read_claude(played: &Played) -> Asks {
     };
     let network =
         sandbox.is_none_or(|sandbox| sandbox.pointer("/network/allowedDomains").is_some());
-    let hooks: Vec<(RailEvent, u64)> = HOOK_EVENTS
-        .iter()
-        .filter_map(|(key, event)| {
-            let group = settings.get("hooks")?.get(*key)?.get(0)?;
-            let timeout = group.get("hooks")?.get(0)?.get("timeout")?.as_u64()?;
-            Some((*event, timeout))
-        })
-        .collect();
     let instructions = flag_value(argv, "--append-system-prompt-file")
         .map(|path| std::fs::read_to_string(path).expect("the agent's instructions were written"));
     Asks {
         sandbox: Some(mode.to_string()),
         network,
-        hooks,
         effort: flag_value(argv, "--effort").map(str::to_string),
         model: flag_value(argv, "--model").map(str::to_string),
         isolated: argv.windows(2).any(
@@ -103,16 +89,6 @@ pub(super) fn read_codex(played: &Played) -> Asks {
             .and_then(toml::Value::as_str)
             .map(str::to_string)
     };
-    let hooks_table = config.get("hooks").and_then(toml::Value::as_table);
-    let hooks = HOOK_EVENTS
-        .iter()
-        .filter_map(|(key, event)| {
-            let group = hooks_table?.get(*key)?.as_array()?.first()?.as_table()?;
-            let handler = group.get("hooks")?.as_array()?.first()?.as_table()?;
-            let timeout = handler.get("timeout")?.as_integer()?;
-            Some((*event, u64::try_from(timeout).ok()?))
-        })
-        .collect();
     let permissions = config.get("permissions");
     let profile = permissions.and_then(|table| table.get("yunta-session"));
     let enabled = profile
@@ -127,7 +103,6 @@ pub(super) fn read_codex(played: &Played) -> Asks {
     Asks {
         sandbox: sandbox.map(str::to_string),
         network: enabled.unwrap_or(true),
-        hooks,
         effort: text("model_reasoning_effort"),
         model: flag_value(argv, "--model").map(str::to_string),
         isolated: argv.iter().any(|arg| arg == "--ignore-user-config")

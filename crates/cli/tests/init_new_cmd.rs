@@ -116,7 +116,7 @@ fn init_detects_a_rust_ecosystem_from_cargo_toml() {
 
 /// A project whose config names a runner every session can use, so a
 /// skeleton's agent nodes have somewhere to run.
-const RUNNABLE: &str = "defaults:\n  runner: implementer\nrunners:\n  implementer:\n    - { adapter: mock, model: mock-model }\n";
+const RUNNABLE: &str = "defaults:\n  runner: implementer\nrunners:\n  implementer:\n    - { provider: mock, model: mock-model }\n";
 
 /// [`setup`], with [`RUNNABLE`] as the project's config: what a test about
 /// the file `new` writes, rather than about the config, starts from.

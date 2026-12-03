@@ -10,7 +10,7 @@ async fn a_log_that_breaks_before_its_close_is_broken_not_finished() {
     bench
         .create(
             "name: broken\nnodes:\n  - { id: only, kind: bash, run: \"true\" }\n",
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             MOCK_CONFIG,
         )
         .await;

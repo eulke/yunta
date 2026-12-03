@@ -174,7 +174,7 @@ fn proposed_roles<'a>(draft: &'a ProjectDraft, setup: &'a ProjectSetup) -> Vec<P
                 .unwrap_or_default()
                 .iter()
                 .map(|candidate| ProposedCandidate {
-                    adapter: &candidate.adapter,
+                    adapter: &candidate.provider,
                     model: candidate.model.as_ref(),
                 })
                 .collect(),

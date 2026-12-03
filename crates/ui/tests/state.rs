@@ -324,7 +324,7 @@ fn a_step_no_stage_takes_opens_it_nowhere() {
 }
 
 /// A mock fixture with no sessions: the workflow opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// Opening on a repository's runs runs git as the field printed runs it, for the runs
 /// that have a branch in the repository: once, the following finding where it stands. Its

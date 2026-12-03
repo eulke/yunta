@@ -139,7 +139,7 @@ pub(super) fn session_check(
 /// The candidate as its `runners:` line names it ([`crate::runner::candidate`]), then
 /// `/agent` where it names one: what a reader matches back to a line of their own.
 fn label(candidate: &RunnerCandidate) -> String {
-    let named = crate::runner::candidate(&candidate.adapter, candidate.model.as_ref());
+    let named = crate::runner::candidate(&candidate.provider, candidate.model.as_ref());
     match &candidate.agent {
         Some(agent) => format!("{named}/{agent}"),
         None => named,

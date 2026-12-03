@@ -20,26 +20,26 @@ In `.yunta/config.yaml`:
 ```yaml
 runners:
   executor:
-    - { adapter: claude-code, model: claude-sonnet-4-6 }
+    - { provider: claude-code, model: claude-sonnet-4-6 }
   reviewer:
-    - { adapter: codex, model: gpt-5-codex }
+    - { provider: codex, model: gpt-5-codex }
 ```
 
 A role can list more than one candidate. The engine takes the first whose
-adapter this binary builds, and probes that adapter before the run starts: an
+provider this binary builds, and probes that provider before the run starts: an
 unhealthy one refuses the run, naming what the probe found, rather than
 passing the role to its next candidate. The order is no fallback: a candidate
-after the first serves a run pinned to its adapter, and a binary that builds
-no adapter of those before it. A candidate may leave its `model:` out, and
-its adapter's CLI runs on its own default ([reference](reference.md)).
+after the first serves a run pinned to its provider, and a binary that builds
+no provider of those before it. A candidate may leave its `model:` out, and
+its provider's CLI runs on its own default ([reference](reference.md)).
 
-`yunta run --adapter <id>` pins the run to one adapter: each role resolves to
-its candidate on that adapter, and the log records the candidates it passes
-over. The pin is frozen with the run, so a resume, a detached child, a
-successor and a child workflow all take the same one. A role with no candidate
-on the pinned adapter refuses the run before it is created, naming the node and
-the role. An adapter this binary does not build refuses it the same way, and the
-refusal lists the adapters the config names that this binary builds.
+`yunta run --provider <id>` (aliased as `--adapter`) pins the run to one provider:
+each role resolves to its candidate on that provider, and the log records the
+candidates it passes over. The pin is frozen with the run, so a resume, a detached
+child, a successor and a child workflow all take the same one. A role with no candidate
+on the pinned provider refuses the run before it is created, naming the node and
+the role. A provider this binary does not build refuses it the same way, and the
+refusal lists the providers the config names that this binary builds.
 
 A candidate can say how long its model reasons with `effort:` — `low`,
 `medium`, `high` or `xhigh`, the levels both CLIs accept — and a node can say
@@ -51,8 +51,8 @@ reasons as it would on its own. Each session's level is on the log, in
 ```yaml
 runners:
   planner:
-    - { adapter: claude-code, model: claude-opus-4-8, effort: high }
-    - { adapter: codex, model: gpt-5-codex, effort: high }
+    - { provider: claude-code, model: claude-opus-4-8, effort: high }
+    - { provider: codex, model: gpt-5-codex, effort: high }
 ```
 
 ## Agents
@@ -105,42 +105,42 @@ enforce, and each session's opening says which:
 
 | Adapter | How it fences | What it covers |
 |---|---|---|
-| `claude-code` | A `PreToolUse` hook on every writing tool runs `yunta rail`, which asks the run's engine before the write happens, and refuses the write, with the cause, when the engine cannot be asked; commands stay inside the CLI's sandbox. | Edits exactly; commands by directory — the worktree, the run's directories and the temporary directories under `edit` with the `workspace-write` sandbox (the default); the run's directories and the temporary directories under `read-only`, and under `edit` with the `read-only` sandbox; anything under `full`, and under `edit` with `danger-full-access`. |
-| `codex` | A `PreToolUse` hook on `apply_patch` runs `yunta rail`, which asks the run's engine about every file the patch names, and refuses the patch, with the cause, when the engine cannot be asked; commands stay inside the process's sandbox. | Edits exactly; commands by directory — the worktree, the run's directories and the temporary directories under `edit` with the `workspace-write` sandbox (the default); the run's directories and the temporary directories under `read-only`, and under `edit` with the `read-only` sandbox; anything under `full`, and under `edit` with `danger-full-access`. |
-| `mock` | The fixture's `dialect:` (`claude-code` or `codex`) decides what the mock declares, as that CLI's adapter does; each scripted effect asks the engine the way that CLI's hook does. | What that CLI's adapter covers. |
+| `claude-code` | Commands and tool writes stay inside the CLI's sandbox (`FenceLevel::Filesystem`); the close-time diff enforces exact `scope:` and protected paths. | Commands and file tools by directory — the worktree, the run's directories and the temporary directories under `edit` with the `workspace-write` sandbox (the default); the run's directories and the temporary directories under `read-only`, and under `edit` with the `read-only` sandbox; anything under `full`, and under `edit` with `danger-full-access`. |
+| `codex` | Commands and patches stay inside the CLI's sandbox (`FenceLevel::Filesystem`); the close-time diff enforces exact `scope:` and protected paths. | Commands and file tools by directory — the worktree, the run's directories and the temporary directories under `edit` with the `workspace-write` sandbox (the default); the run's directories and the temporary directories under `read-only`, and under `edit` with the `read-only` sandbox; anything under `full`, and under `edit` with `danger-full-access`. |
+| `mock` | Asks the engine's in-memory `PolicyBroker` before each scripted write when configured with tool-call fencing; narrowed to a filesystem fence, it skips denied writes and reports nothing, as a sandbox does. | Tool calls when fenced per tool; directory sandbox otherwise. |
 
 Every session also loads its person's own configuration of the CLI — settings,
 extensions, MCP servers, hooks — unless its node says `cli_config: isolated`, which
 leaves it with only what the run mounts (`--setting-sources ""` and
 `--strict-mcp-config` for `claude-code`, `--ignore-user-config` and `--ignore-rules`
-for `codex`). A tool of an MCP server the session loads that way writes without
-asking the rail, and the files it writes are not formatted as they are written: the
-close judges them like any other write. The trees a CLI loads that configuration from inside a checkout —
-`.claude/**` and `.mcp.json` for `claude-code`, `.codex/**` and `.agents/skills/**`
-for `codex` — are never written by any session of any run; the rest of
-`.agents/` is the project's, since no CLI loads it. The instruction files,
-`AGENTS.md` and `CLAUDE.md`, are written only when a person grants them. A link
-committed at one of these paths holds what it points to inside the checkout to
-the same rule, since the CLI reads through it. The
-close judges what each session wrote against these trees and files, git-ignored
-files included, so a write the fence let through is still refused. No CLI sandbox
-covers a protected file, a pattern that covers part of a directory, or a glob
-that names no directory of its own, such as `**/AGENTS.md` or `**/CLAUDE.md`:
-the sandbox settings take only whole trees, `dir/**`. The rail judges those for
-the file tools. `claude-code`'s sandbox also refuses a command that creates a
-missing directory above a tree it denies, such as `.agents` above
-`.agents/skills`; the session's file tools create it, and a command writes under
-it once it exists. The close finds them through git: a pattern that names its
-directory, such as `config/secrets.yaml`, is looked for inside that directory even
-when the project ignores it; a pattern that names no directory is not looked for
-inside a directory the project ignores whole, such as a build output or a
-dependency tree, since what lies there belongs to the build or the dependency. A
-run never commits what git ignores. No session's commands write the run's git
-register, the repository's common git directory, wherever it lies — under a temporary
-directory too, which the sandbox otherwise leaves writable — so every commit on a run's
-branch is the engine's, with its trailers.
+for `codex`). A tool of an MCP server the session loads that way is not formatted
+per write: the close judges what it wrote like any other write. The trees a CLI
+loads that configuration from inside a checkout — `.claude/**` and `.mcp.json` for
+`claude-code`, `.codex/**` and `.agents/skills/**` for `codex`, plus any
+`protected_paths:` declared on a provider in `providers:` — are never written by
+any session of any run; the rest of `.agents/` is the project's, since no CLI
+loads it. The instruction files, `AGENTS.md` and `CLAUDE.md`, are written only
+when a person grants them. A link committed at one of these paths holds what it
+points to inside the checkout to the same rule, since the CLI reads through it.
+The close judges what each session wrote against these trees and files,
+git-ignored files included, so a write the fence let through is still refused. No
+CLI sandbox covers a protected file, a pattern that covers part of a directory, or
+a glob that names no directory of its own, such as `**/AGENTS.md` or
+`**/CLAUDE.md`: the sandbox settings take only whole trees, `dir/**`.
+`claude-code`'s sandbox also refuses a command that creates a missing directory
+above a tree it denies, such as `.agents` above `.agents/skills`; the session's
+file tools create it, and a command writes under it once it exists. The close
+finds them through git: a pattern that names its directory, such as
+`config/secrets.yaml`, is looked for inside that directory even when the project
+ignores it; a pattern that names no directory is not looked for inside a directory
+the project ignores whole, such as a build output or a dependency tree, since what
+lies there belongs to the build or the dependency. A run never commits what git
+ignores. No session's commands write the run's git register, the repository's
+common git directory, wherever it lies — under a temporary directory too, which the
+sandbox otherwise leaves writable — so every commit on a run's branch is the
+engine's, with its trailers.
 
-A refusal reaches the model with the reason and the way out — ask for more
+A refusal reaches the session with the reason and the way out — ask for more
 scope, or report the need as a finding — and reaches the log as
 `write_refused`. The fence is what keeps a write outside the scope from
 happening; the diff Yunta takes after the session is still the guarantee. A
@@ -157,36 +157,12 @@ never `exact`.
 
 No adapter reports a denial of its CLI's sandbox, so none writes one to the log.
 Claude returns a command its sandbox refuses as an ordinary failed tool result,
-and Codex 0.157.0 emits no item for one. The engine's rail records each refusal
-it judges as `write_refused`. The mock asks the rail about each scripted write,
-as the CLI it stands for does; narrowed to a filesystem fence, it skips a
-denied write and reports nothing, as a sandbox does.
-
-After a write, when the project's `format:` covers what was written, the CLI
-tells the engine, which formats it and tells the session to read the file
-again when it changed. Before a session ends its turn, its CLI asks the engine
-too. The engine judges
-the work the way the attempt's close will — a task's criteria, guards and
-scope, or a node's documents and scope — and when the close would not take it,
-the session is sent back to it with what stands in the way, recorded as
-`stop_refused`. It does so once for one state of the work, and never while the
-close can grant or escalate a scope request the session made: the close decides
-that request, and a task's request the project refuses is answered in the run tool's
-reply, at once. A criterion that cannot run, or one declared impossible, does not
-send the session back either: the close blocks its task on the first, and the
-planner takes the second. A stop hook that cannot reach the engine lets the session
-stop: the close still judges it.
-Both CLIs wait for that answer as long as a run-tool call may take.
-A write hook that cannot reach the engine refuses the write, and the refusal says
-why; it records no `rail_failed`, because no engine is listening to record it. A
-failure the engine hears of is recorded as `rail_failed` with one closed cause:
-`decode` for a call that does not read, `unauthorized` for a call without the
-session's token, `timeout` for an answer that misses its window,
-`judgement_failed` for a stop whose judgement cannot run (a judgement the
-session's own stop cuts short did not fail, so it records nothing),
-`formatter_failed` for a formatter that does not start, `no_fence` for a write in a session with no fence
-to judge it by, and `listener_died` when a listener stops serving. A 400 and a 401
-are each recorded once per listener.
+and Codex 0.157.0 emits no item for one. Drivers that mediate file tools through
+the engine's in-memory `PolicyBroker` record each refusal as `write_refused`
+directly inside the engine process, with no external hook subprocess, socket, or
+hook timeout. When the project's `format:` covers paths modified during a session,
+each recorded path is formatted in-process (`write_formatted`). Close-time checks
+judge the final diff against `scope:` and protected paths.
 
 Whatever the adapter, the session's prompt reaches the CLI on its standard
 input, never as a command-line argument, so it is not readable from the
@@ -194,32 +170,61 @@ process list; and the values of the secrets a config declares live only in
 the CLI's own environment — the engine hands them over wrapped, prints them
 as `[redacted]` in every diagnostic, and never writes them to the event log.
 
-`adapters:` (a sibling of `runners:`) overrides settings per adapter name —
-most commonly `binary:` when the CLI isn't called `claude` or `codex`, or
-isn't on `PATH` under that name:
+`providers:` (a sibling of `runners:`) configures named providers — whether a
+built-in name (`claude-code`, `codex`, `mock`) or any Agent Client Protocol
+(ACP) or custom provider backed by one of the supported protocols
+(`protocol: acp | claude_control | codex_app_server | mock`):
 
 ```yaml
-adapters:
+providers:
   claude-code:
-    binary: /opt/claude/bin/claude
-```
-
-`adapter_settings:` under an adapter carries what has no portable expression —
-model, agent, permissions and budget are typed fields a node or runner sets,
-never settings. Each adapter reads its own, and `yunta doctor` (and every
-`run`, before opening a session) refuses a key it does not read, naming the
-keys it does. Both read `sandbox`: the mode the `edit` profile's commands run
-under (`workspace-write` by default; `read-only` narrows it, and
-`danger-full-access` widens it, which needs the session's network open). The
-setting is one input to the resolution of what a session may write and reach,
-and the session's log entry records its effect.
-
-```yaml
-adapters:
+    protocol: claude_control
+    command: /opt/claude/bin/claude
   codex:
-    adapter_settings:
+    protocol: codex_app_server
+    command: /usr/local/bin/codex
+    args: ["--no-alt-screen"]
+    env: { CODEX_QUIET_MODE: "1" }
+    protected_paths: [".codex/**"]
+    settings:
       sandbox: read-only
+  kimi:
+    protocol: acp
+    command: kimi
+    args: ["acp"]
+    env: { KIMI_NO_BANNER: "1" }
+    protected_paths: [".kimi/**"]
+    settings:
+      sandbox: workspace-write
+  opencode:
+    protocol: acp
+    command: opencode
+    args: ["acp"]
+    protected_paths: [".opencode/**"]
 ```
+
+`command:` overrides the binary path (with `~` expansion), `args:` and `env:`
+append arguments and environment variables on launch, `protected_paths:` adds to
+the built-in protected agent-config globs, and `settings:` carries what has no
+portable expression — model, agent, permissions and budget are typed fields a
+node or runner sets, never settings. Each provider reads its own settings, and
+`yunta doctor` (and every `run`, before opening a session) refuses a key it does
+not read, naming the keys it does. `claude-code`, `codex`, and `acp` providers
+read `sandbox`: the mode the `edit` profile's commands run under
+(`workspace-write` by default; `read-only` narrows it, and `danger-full-access`
+widens it, which needs the session's network open). An `acp` provider also
+accepts `tool_naming` (`bare`, `mcp_prefixed`, or `mcp_prefixed_underscored`)
+when its agent prefixes `yunta-run` MCP tools differently. The setting is one
+input to the resolution of what a session may write and reach, and the session's
+log entry records its effect.
+
+An `acp` provider speaks JSON-RPC 2.0 over stdio: it negotiates ACP v2 with
+automatic fallback to v1 when the agent returns `-32022` or `-32602`, opens
+sessions via `session/new` (forwarding `cwd` and the per-run `yunta-run` HTTP
+MCP server), supports `session/resume` and `session/load`, streams turns via
+`session/prompt` and `session/cancel`, and routes `session/request_permission`,
+`fs/read_text_file`, `fs/write_text_file`, and `terminal/*` requests directly
+through the engine's in-memory `PolicyBroker`.
 
 The three permission profiles map onto the same confinement on both CLIs. A
 session's commands run in its CLI's own sandbox, enforced by the operating
@@ -298,21 +303,21 @@ parallelism — is testable without ever calling a real model. This is why
 `cargo test --workspace` and CI never touch a real LLM: every engine test
 runs against `mock`.
 
-You'll use it directly too: `yunta run <workflow> --adapter mock --fixture
+You'll use it directly too: `yunta run <workflow> --provider mock --fixture
 <path>` runs a workflow against a fixture instead of a real session, and `yunta test` (cases
 under `.yunta/tests/`) always uses it — see the [workflow
 guide](guide.md#authoring-patterns) for writing workflows, and
 [packs](packs.md#testing-a-pack-before-sharing-it) for using it to test a
 pack you're authoring.
 
-A mock run keeps its fixture. `yunta run --adapter mock --fixture <path>` reads
+A mock run keeps its fixture. `yunta run --provider mock --fixture <path>` reads
 the fixture when the run is created and freezes its text with the run, so
 `yunta resume` plays the rest of the run on that fixture and never opens a real
-CLI. A mock run written before runs froze their adapter does not resume:
+CLI. A mock run written before runs froze their provider does not resume:
 `yunta resume` refuses it, naming the mock, before it takes the run's checkout
 and before it opens a session. Such a run that paused before its first session
 has no mock session on its log to tell it apart, so it resumes like a run
-without `--adapter`, on the CLIs its config names.
+without `--provider`, on the CLIs its config names.
 
 The mock keeps its claims in the run's `mock-claims.json`: the scripts its
 sessions have taken, and the number the next fresh session id takes. A resumed
@@ -328,12 +333,9 @@ the session, but a process of the mock's own runs on in a group of its own, and
 `kill` fails naming that group: a finished session whose end is refused.
 
 A fixture's session can end on the account's limit:
-`outcome: { type: limited, resets_at: <Unix seconds> }`. It closes the way its
-dialect's CLI closes such a session. Under `claude-code` that is the rejected
-rate-limit window naming the reset, then the refused result. Under `codex` it
-is the usage-limit failure, which names no reset, so a `codex` fixture that
-names one is refused when it is read. That is how a run that waits for the
-account's reset is reproduced without a real CLI.
+`outcome: { type: limited, resets_at: <Unix seconds> }`. `resets_at` is
+optional and records the reset timestamp when supplied. That is how a run that
+waits for the account's reset is reproduced without a real CLI.
 
 ## `yunta doctor`
 
@@ -380,7 +382,7 @@ adapter's CLI until you name one:
                `claude-code`:
                  runners:
                    implementer:
-                     - { adapter: claude-code }
+                     - { provider: claude-code }
                  defaults:
                    runner: implementer
 ```

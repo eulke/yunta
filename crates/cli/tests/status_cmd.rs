@@ -390,8 +390,8 @@ fn run_a_dying_session(root: &Path, repo: &Path, home: &Path) -> String {
     write(
         &repo.join(".yunta/config.yaml"),
         &format!(
-            "runners:\n  executor:\n    - {{ adapter: codex, model: codex-model }}\nadapters:\n  \
-             codex:\n    binary: {stub}\nsecrets: [CODEX_STUB_STDERR_FILE]\n",
+            "runners:\n  executor:\n    - {{ provider: codex, model: codex-model }}\nproviders:\n  \
+             codex:\n    command: {stub}\nsecrets: [CODEX_STUB_STDERR_FILE]\n",
             stub = yunta_testkit_core::stubs::codex().display()
         ),
     );

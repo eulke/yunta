@@ -35,7 +35,6 @@ nodes:
 /// The planner hands two tasks over; each task's session reads, waits, writes
 /// its file and waits again, so both work at once.
 const TWO_SESSIONS: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool

@@ -10,9 +10,9 @@ use yunta_testkit::Bench;
 const CAPPED: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   max_tokens_per_run: 1000
 "#;
@@ -71,8 +71,7 @@ nodes:
 /// children of a group it includes among them, as a run without modes does.
 #[tokio::test]
 async fn a_mode_shares_the_cap_with_the_children_of_a_group_it_includes() {
-    let session =
-        "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n";
+    let session = "sessions:\n  - outcome: { type: completed, summary: done }\n";
     let moded = format!("{GROUPED}modes:\n  only: {{ include: [group] }}\n");
     let mut shares = Vec::new();
     for (workflow, bench) in [

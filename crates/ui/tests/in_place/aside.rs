@@ -26,7 +26,7 @@ const PARKS: &str = "name: gated\nnodes:\n  - { id: approve, kind: gate, assigne
                      message: \"Go on?\", options: [go, stop] }\n";
 
 /// A mock fixture with no sessions: the workflow opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The node the trail names after the run's handle, where it names one.
 fn trail_names(screen: &RunScreen) -> Option<String> {

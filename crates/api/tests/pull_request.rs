@@ -43,7 +43,7 @@ nodes:
 "#;
 
 /// No session: no node of the runs opens one.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The forge the runs declare, whose token is in a variable no test sets.
 const FORGE: &str =

@@ -3,90 +3,88 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ids::AdapterId;
+use crate::ids::ProviderId;
 use crate::Capability;
 
-/// What an adapter can fail with — the one error type every adapter
+/// What a provider can fail with — the one error type every provider
 /// speaks, so the engine handles a failure by its kind and the edge
 /// renders it once.
 #[derive(Debug, Error)]
 pub enum AdapterError {
-    /// An adapter was asked for a capability it never declared: the
+    /// A provider was asked for a capability it never declared: the
     /// engine fails typed instead of emulating or degrading in silence.
-    #[error("adapter `{adapter}` does not support `{what}`")]
+    #[error("provider `{adapter}` does not support `{what}`")]
     Unsupported {
-        adapter: AdapterId,
+        adapter: ProviderId,
         what: Capability,
     },
 
-    /// An adapter cannot build the fence this session needs. A
+    /// A provider cannot build the fence this session needs. A
     /// capability that is absent fails rather than opening a session
     /// that writes where the run never said it could.
-    #[error("adapter `{adapter}`: {source}")]
+    #[error("provider `{adapter}`: {source}")]
     FenceUnbuildable {
-        adapter: AdapterId,
+        adapter: ProviderId,
         #[source]
         source: Unbuildable,
     },
 
-    /// An adapter was handed `adapter_settings` it cannot read. No
+    /// A provider was handed `settings` it cannot read. No
     /// session opens under them: a setting nobody could parse would run
     /// the agent under something the config never asked for, silently.
-    #[error("adapter `{adapter}` cannot read its `adapter_settings`: {detail}")]
-    UnreadableSettings { adapter: AdapterId, detail: String },
+    #[error("provider `{adapter}` cannot read its `settings`: {detail}")]
+    UnreadableSettings { adapter: ProviderId, detail: String },
 
-    /// An adapter operation failed at the I/O boundary — e.g. `mock`
-    /// applying a fixture's filesystem effects, or a real adapter
+    /// A provider operation failed at the I/O boundary — e.g. `mock`
+    /// applying a fixture's filesystem effects, or a real provider
     /// failing to spawn its CLI subprocess.
-    #[error("adapter `{adapter}` failed to {action}")]
+    #[error("provider `{adapter}` failed to {action}")]
     AdapterIo {
-        adapter: AdapterId,
+        adapter: ProviderId,
         action: String,
         #[source]
         source: std::io::Error,
     },
 
-    /// An adapter refused an operation for a reason of its own that is
+    /// A provider refused an operation for a reason of its own that is
     /// not an OS error — e.g. `mock` asked to spawn more sessions than
     /// its fixture scripts. The message says what to fix.
-    #[error("adapter `{adapter}`: {message}")]
-    Adapter { adapter: AdapterId, message: String },
+    #[error("provider `{adapter}`: {message}")]
+    Adapter {
+        adapter: ProviderId,
+        message: String,
+    },
 
     /// What a session's CLI started would not close: `groups` are the
     /// process groups that may still run, the CLI's own among them when it
     /// would not close either. The engine keeps each in the run's registry.
-    #[error("adapter `{adapter}`: {detail}")]
+    #[error("provider `{adapter}`: {detail}")]
     NotClosed {
-        adapter: AdapterId,
+        adapter: ProviderId,
         groups: Vec<crate::Pid>,
         detail: String,
     },
 
-    /// `adapters.<id>.adapter_settings` names a key the adapter does not
-    /// read — a typo, or a setting of another adapter.
+    /// `providers.<id>.settings` names a key the provider does not
+    /// read — a typo, or a setting of another provider.
     #[error(
-        "adapter `{adapter}`: unknown setting `{key}` in `adapter_settings`; it reads {}",
+        "provider `{adapter}`: unknown setting `{key}` in `settings`; it reads {}",
         if known.is_empty() { "no settings at all".to_string() } else { format!("only: {}", known.join(", ")) }
     )]
     UnknownSetting {
-        adapter: AdapterId,
+        adapter: ProviderId,
         key: String,
         known: Vec<&'static str>,
     },
 }
 
-/// Why a session's confinement cannot be built as asked, or an adapter
+/// Why a session's confinement cannot be built as asked, or a provider
 /// cannot apply it.
 #[derive(
     Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Unbuildable {
-    #[error(
-        "this adapter cannot reach the rail: the session was handed no yunta binary to run, \
-         or no engine listener to ask"
-    )]
-    HookUnavailable,
     /// A session whose commands run unconfined has no sandbox to close its network with.
     #[error("this session runs its commands unconfined, so its network cannot be closed")]
     NetworkUnclosable,

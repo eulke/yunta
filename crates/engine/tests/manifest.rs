@@ -39,7 +39,7 @@ nodes:
 const CONFIG: &str = r#"
 runners:
   executor:
-    - { adapter: mock, model: fixture }
+    - { provider: mock, model: fixture }
 "#;
 
 #[tokio::test]
@@ -259,7 +259,7 @@ async fn each_content_hash_reacts_only_to_its_own_content() {
         r#"
 runners:
   executor:
-    - { adapter: mock, model: a-different-model }
+    - { provider: mock, model: a-different-model }
 "#,
     );
     let changed = build_manifest(
@@ -489,7 +489,7 @@ nodes:
 "#;
     let workflow: yunta_core::Workflow = yunta_core::yaml::parse(yaml).unwrap();
     let config: yunta_core::ConfigLayer = yunta_core::yaml::parse(
-        "runners:\n  reviewer:\n    - { adapter: mock, model: m }\n  reviewer-alt:\n    - { adapter: mock, model: m }\n",
+        "runners:\n  reviewer:\n    - { provider: mock, model: m }\n  reviewer-alt:\n    - { provider: mock, model: m }\n",
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();

@@ -22,7 +22,10 @@ async fn a_failed_turn_ends_the_stream_with_failed_and_its_cause() {
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     match events.last().unwrap() {

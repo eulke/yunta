@@ -19,7 +19,7 @@ use yunta_api::{
     Workspace,
 };
 use yunta_core::events::Channel;
-use yunta_core::{AdapterId, Detected, ModelName, NonEmpty, ProbedAdapter, RunnerName};
+use yunta_core::{Detected, ModelName, NonEmpty, ProbedAdapter, ProviderId, RunnerName};
 use yunta_testkit::reference_pack;
 use yunta_testkit_ui::driving::{carried_out, drive};
 use yunta_testkit_ui::sandbox::{
@@ -52,12 +52,12 @@ fn draft() -> ProjectDraft {
         detected: Detected::default(),
         probed: vec![
             ProbedAdapter {
-                id: AdapterId::from_static("claude-code"),
+                id: ProviderId::from_static("claude-code"),
                 healthy: true,
                 detail: "2.1.0".to_string(),
             },
             ProbedAdapter {
-                id: AdapterId::from_static("codex"),
+                id: ProviderId::from_static("codex"),
                 healthy: false,
                 detail: "not on PATH".to_string(),
             },
@@ -238,7 +238,7 @@ fn the_rows_changed_in_place_make_the_setup_init_writes() {
         "trunk",
         vec![RunnerAnswer {
             runner: RunnerName::from_static("executor"),
-            adapter: AdapterId::from_static("codex"),
+            adapter: ProviderId::from_static("codex"),
             model: Some(gpt),
         }],
     );
@@ -313,7 +313,7 @@ async fn enter_at_once_writes_what_init_writes_unasked() {
     );
     assert!(
         config(&repo).contains(
-            "runners:\n  implementer:\n    - adapter: claude-code\n    - adapter: codex\n"
+            "runners:\n  implementer:\n    - provider: claude-code\n    - provider: codex\n"
         ),
         "{}",
         config(&repo)

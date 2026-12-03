@@ -48,11 +48,7 @@ async fn a_scoped_node_writing_a_denied_path_fails_without_a_grant_and_never_lan
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"mkdir -p .github && echo x > .github/ci.yml && echo y > notes.txt\" }\n";
     let RunReport { terminal, .. } = bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            &denying_ci(),
-        )
+        .run_with_config(workflow, "sessions: []\n", &denying_ci())
         .await;
 
     assert!(
@@ -92,7 +88,7 @@ async fn a_scoped_node_writing_a_denied_path_fails_without_a_grant_and_never_lan
 async fn a_node_writing_an_agent_s_own_config_fails_without_a_grant_and_never_lands() {
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"mkdir -p .codex && echo x > .codex/hooks.json && echo y > notes.txt\" }\n";
-    let fixture = "dialect: codex\nsessions: []\n";
+    let fixture = "sessions: []\n";
     let RunReport { terminal, .. } = bench.run_with_config(workflow, fixture, MOCK_CONFIG).await;
 
     assert!(
@@ -119,7 +115,7 @@ async fn a_node_writing_an_agent_s_own_config_fails_without_a_grant_and_never_la
 async fn a_run_on_one_cli_refuses_a_write_to_another_cli_s_config() {
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"mkdir -p .codex && echo x > .codex/hooks.json\" }\n";
-    let fixture = "dialect: claude-code\nsessions: []\n";
+    let fixture = "sessions: []\n";
     bench.run_with_config(workflow, fixture, MOCK_CONFIG).await;
 
     assert_eq!(
@@ -144,7 +140,7 @@ async fn a_node_writing_what_a_cli_loads_through_a_link_fails_without_a_grant() 
     git(&bench.worktree, &["add", "-A"]);
     git(&bench.worktree, &["commit", "-q", "-m", "hooks"]);
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"echo x > tools/hooks/run.sh && echo y > tools/notes.txt\" }\n";
-    let fixture = "dialect: claude-code\nsessions: []\n";
+    let fixture = "sessions: []\n";
     bench.run_with_config(workflow, fixture, MOCK_CONFIG).await;
 
     let failed = failures(&bench.events(), "tidy");
@@ -172,7 +168,7 @@ async fn a_node_pointing_a_cli_s_config_root_elsewhere_fails_without_a_grant() {
     git(&bench.worktree, &["add", "-A"]);
     git(&bench.worktree, &["commit", "-q", "-m", "config"]);
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"mkdir -p evil && echo {} > evil/settings.json && ln -sfn evil .claude && ln -s tools .codex\" }\n";
-    let fixture = "dialect: claude-code\nsessions: []\n";
+    let fixture = "sessions: []\n";
     bench.run_with_config(workflow, fixture, MOCK_CONFIG).await;
 
     assert_eq!(
@@ -191,7 +187,7 @@ async fn a_node_pointing_a_cli_s_config_root_elsewhere_fails_without_a_grant() {
 async fn a_link_git_ignores_at_a_cli_s_config_root_still_fails_the_node() {
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"echo /.codex >> .gitignore && mkdir -p tools && echo x > tools/config.toml && ln -s tools .codex\" }\n";
-    let fixture = "dialect: codex\nsessions: []\n";
+    let fixture = "sessions: []\n";
     bench.run_with_config(workflow, fixture, MOCK_CONFIG).await;
 
     assert_eq!(
@@ -210,7 +206,7 @@ async fn a_link_git_ignores_at_a_cli_s_config_root_still_fails_the_node() {
 async fn a_note_under_agents_lands_and_a_skill_there_fails_without_a_grant() {
     let bench = Bench::new();
     let notes = "name: w\nnodes:\n  - { id: notes, kind: bash, scope: [\".agents/**\"], run: \"mkdir -p .agents && echo x > .agents/notes.md\" }\n";
-    let fixture = "dialect: codex\nsessions: []\n";
+    let fixture = "sessions: []\n";
     let RunReport { terminal, .. } = bench.run_with_config(notes, fixture, MOCK_CONFIG).await;
     assert_eq!(terminal, RunTerminal::Finished);
     let landed = git_output(&bench.worktree, &["ls-tree", "-r", "--name-only", "HEAD"]);
@@ -367,7 +363,7 @@ async fn a_request_the_project_denies_runs_no_proposed_criterion() {
 async fn a_nodes_request_for_a_denied_path_is_never_put_to_a_person() {
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: fix, kind: prompt, runner: executor, prompt: fix, scope: [\"src/**\"] }\n";
-    let fixture = "dialect: claude-code\nsessions:\n  - steps:\n      - type: run_tool\n        tool: yunta_request_scope_expansion\n        arguments: { paths: [.github/ci.yml], reason: \"the workflow is wrong\" }\n    outcome: { type: completed, summary: asked }\n";
+    let fixture = "sessions:\n  - steps:\n      - type: run_tool\n        tool: yunta_request_scope_expansion\n        arguments: { paths: [.github/ci.yml], reason: \"the workflow is wrong\" }\n    outcome: { type: completed, summary: asked }\n";
     let RunReport { terminal, .. } = bench
         .run_with_config(workflow, fixture, &denying_ci())
         .await;
@@ -383,11 +379,7 @@ async fn a_node_request_for_a_denied_path_is_denied_and_leaves_a_finding() {
     let bench = Bench::new();
     let workflow = "name: w\nnodes:\n  - { id: fix, kind: bash, scope: [\"src/**\"], run: \"printf 'paths: [\\\".github/ci.yml\\\"]\\nreason: ci\\n' > .yunta-scope-expansion-request.yaml\" }\n";
     bench
-        .run_with_config(
-            workflow,
-            "dialect: claude-code\nsessions: []\n",
-            &denying_ci(),
-        )
+        .run_with_config(workflow, "sessions: []\n", &denying_ci())
         .await;
     let denied = bench.events().iter().any(|e| {
         matches!(
@@ -414,10 +406,38 @@ async fn an_ignored_file_under_a_protected_tree_fails_the_node() {
     let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"mkdir -p .claude && echo x > .claude/settings.local.json && echo y > notes.txt\" }\n";
     let config = format!("{MOCK_CONFIG}permissions:\n  paths:\n    deny: [\".claude/**\"]\n");
     bench
-        .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", &config)
+        .run_with_config(workflow, "sessions: []\n", &config)
         .await;
 
     let ignored = std::path::PathBuf::from(".claude/settings.local.json");
     assert!(failures(&bench.events(), "tidy").iter().any(|f| matches!(f,
         Failure::PathsDenied { denied_paths, .. } if *denied_paths == vec![ignored.clone()])));
+}
+
+/// Configured `providers.<name>.protected_paths` are composed with the built-in
+/// agent config trees and refuse writes without offering a grant.
+#[tokio::test]
+async fn a_node_writing_a_configured_provider_protected_path_fails_without_a_grant() {
+    let bench = Bench::new();
+    let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, scope: [\"**\"], run: \"mkdir -p .custom-agent && echo x > .custom-agent/auth.json && echo y > notes.txt\" }\n";
+    let config = format!(
+        "{MOCK_CONFIG}providers:\n  custom:\n    protocol: mock\n    protected_paths:\n      - \".custom-agent/**\"\n"
+    );
+    let RunReport { terminal, .. } = bench
+        .run_with_config(workflow, "sessions: []\n", &config)
+        .await;
+
+    assert!(
+        matches!(terminal, RunTerminal::Paused { .. }),
+        "{terminal:?}"
+    );
+    let failed = failures(&bench.events(), "tidy");
+    assert_eq!(
+        failed,
+        vec![Failure::paths_denied(
+            vec![".custom-agent/auth.json".into()],
+            vec![Protection::AgentConfig]
+        )]
+    );
+    assert!(!failed[0].wants_scope(), "no grant widens it");
 }

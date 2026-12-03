@@ -18,7 +18,7 @@ use yunta_core::events::{
 };
 use yunta_core::reserved::ReservedOption;
 use yunta_core::{
-    AdapterId, CommitSha, ContentHash, Isolation, NodeId, NonEmpty, RunId, Seq, TaskId,
+    CommitSha, ContentHash, Isolation, NodeId, NonEmpty, ProviderId, RunId, Seq, TaskId,
 };
 use yunta_replay::frame::{
     Counter, NodeFrame, NodeStanding, NodeTimes, RunFrame, RunPhase, RunTimes, TaskCounter,
@@ -136,7 +136,7 @@ fn failed_on_limit(id: &str, resets_at: Timestamp) -> NodeFrame {
                 failure: Failure::Limit {
                     limit: AccountLimit {
                         source: LimitSource::Session {
-                            adapter: AdapterId::from_static("claude-code"),
+                            adapter: ProviderId::from_static("claude-code"),
                         },
                         resets_at: Some(resets_at),
                         message: "You've hit your usage limit".to_string(),

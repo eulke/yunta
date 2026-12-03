@@ -21,7 +21,7 @@ fn yunta_test_and_yunta_run_execute_the_same_recipe() {
     );
     write(
         &repo.join(".yunta/tests/fixtures/none.yaml"),
-        "dialect: claude-code\nsessions: []\n",
+        "sessions: []\n",
     );
     write(
         &repo.join(".yunta/tests/recipe.yaml"),
@@ -119,7 +119,7 @@ fn adapter_mock_with_fixture_runs() {
 
     write(
         &repo.join(".yunta/config.yaml"),
-        "runners:\n  executor:\n    - { adapter: claude-code, model: claude-model }\n",
+        "runners:\n  executor:\n    - { provider: claude-code, model: claude-model }\n",
     );
     write(
         &repo.join("wf.yaml"),
@@ -127,7 +127,7 @@ fn adapter_mock_with_fixture_runs() {
     );
     write(
         &repo.join("fixture.yaml"),
-        "dialect: claude-code\nsessions:\n  - effects:\n      - { path: \"{{run.staging}}/implement/note.md\", content: \"done\\n\" }\n    outcome: { type: completed, summary: \"noted\" }\n",
+        "sessions:\n  - effects:\n      - { path: \"{{run.staging}}/implement/note.md\", content: \"done\\n\" }\n    outcome: { type: completed, summary: \"noted\" }\n",
     );
 
     let refused = yunta_in!(&repo, &home, &["run", "wf.yaml", "--adapter", "mock"]);
@@ -152,8 +152,41 @@ fn adapter_mock_with_fixture_runs() {
     );
     assert!(
         run.status.success(),
-        "stdout: {}\nstderr: {}",
-        stdout(&run),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(stdout(&run).contains("finished"), "got: {}", stdout(&run));
+}
+
+/// `--provider mock --fixture <path>` runs a workflow against a scripted fixture.
+#[test]
+fn provider_mock_with_fixture_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let home = root.path().join("state");
+    write(
+        &repo.join(".yunta/config.yaml"),
+        "runners:\n  executor:\n    - { provider: claude-code, model: claude-model }\n",
+    );
+    write(&repo.join("wf.yaml"), "name: mocked\nnodes:\n  - id: implement\n    kind: prompt\n    runner: executor\n    prompt: \"Do the thing.\"\n    artifacts:\n      produces: [note.md]\n");
+    write(&repo.join("fixture.yaml"), "sessions:\n  - effects:\n      - { path: \"{{run.staging}}/implement/note.md\", content: \"done\\n\" }\n    outcome: { type: completed, summary: \"noted\" }\n");
+    let run = yunta_in!(
+        &repo,
+        &home,
+        &[
+            "run",
+            "wf.yaml",
+            "--provider",
+            "mock",
+            "--fixture",
+            "fixture.yaml"
+        ]
+    );
+    assert!(
+        run.status.success(),
+        "stderr: {}",
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(stdout(&run).contains("finished"), "got: {}", stdout(&run));

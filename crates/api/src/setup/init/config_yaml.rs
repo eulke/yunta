@@ -78,7 +78,7 @@ fn proposed_runners_yaml(roles: &[RunnerName], default: Option<&RunnerName>) -> 
     let mut out = String::from("# runners:\n");
     for runner in roles {
         out.push_str(&format!(
-            "#   {runner}:\n#     - {{ adapter: {adapter} }}\n"
+            "#   {runner}:\n#     - {{ provider: {adapter} }}\n"
         ));
     }
     if let Some(default) = default {
@@ -93,7 +93,7 @@ fn proposed_runners_yaml(roles: &[RunnerName], default: Option<&RunnerName>) -> 
 fn declared_runner_yaml(declared: &DeclaredRunner) -> String {
     let mut out = format!("  {}:\n", declared.runner);
     for candidate in &declared.candidates {
-        out.push_str(&format!("    - adapter: {}\n", candidate.adapter));
+        out.push_str(&format!("    - provider: {}\n", candidate.provider));
         if let Some(model) = &candidate.model {
             out.push_str(&format!("      model: {}\n", yaml_scalar(model.as_str())));
         }

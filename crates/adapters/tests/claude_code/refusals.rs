@@ -23,7 +23,10 @@ async fn a_failed_result_ends_the_stream_with_failed_and_its_cause() {
         "CLAUDE_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter().open_session(req).await.unwrap();
+    let session = adapter()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
     let events = drain(session).await;
 
     match events.last().unwrap() {
@@ -160,28 +163,26 @@ async fn a_claude_limit_is_read_from_its_stream_fields() {
         );
     }
     // An allowed window's reset is not the limit's, whichever comes last.
-    let events = events_of(&[
+    let lines_with_allowed = [
         INIT_LINE,
         r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1791730875}}"#,
         r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1791744000}}"#,
         r#"{"type":"assistant","error":"rate_limit","message":{"content":[]}}"#,
         r#"{"type":"result","is_error":true,"api_error_status":429,"result":"API Error: Server is temporarily limiting requests (not your usage limit)"}"#,
-    ])
-    .await;
+    ];
     assert_eq!(
-        last_cause(&events),
+        last_cause(&events_of(&lines_with_allowed).await),
         &FailureCause::Limit {
             resets_at: rejected
         }
     );
     // The text alone is not a limit.
-    let events = events_of(&[
+    let plain_429 = [
         INIT_LINE,
         r#"{"type":"result","is_error":true,"result":"API Error: Server is temporarily limiting requests (not your usage limit)"}"#,
-    ])
-    .await;
+    ];
     assert_eq!(
-        last_cause(&events),
+        last_cause(&events_of(&plain_429).await),
         &FailureCause::Refused(RefusalCause::Final)
     );
 }

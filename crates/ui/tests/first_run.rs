@@ -26,7 +26,7 @@ const GREETS: &str = "name: greet\ninputs:\n  ask: { type: string, request: true
                       - { id: say, kind: bash, run: \"true\" }\n";
 
 /// A mock fixture with no sessions: the run started beside the request opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The run started while the first request is typed.
 const STARTED: RunId = RunId::from_static("01M7F1RSTREQ0000000STARTED");

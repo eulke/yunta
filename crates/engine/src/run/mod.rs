@@ -84,7 +84,7 @@ use tokio_util::sync::CancellationToken;
 use yunta_core::events::{Failure, PauseReason};
 use yunta_core::port::{Forge, ForgeError, HumanInteraction, ProviderRuntime, RunObserver};
 use yunta_core::{
-    AdapterError, AdapterId, Clock, IdSource, Manifest, ModeName, NodeId, RunId, WorkflowName,
+    AdapterError, Clock, IdSource, Manifest, ModeName, NodeId, ProviderId, RunId, WorkflowName,
 };
 use yunta_replay::RunState;
 use yunta_storage::{AsyncStorage, StorageError};
@@ -396,7 +396,7 @@ pub struct RunEnv<'a> {
     /// names its run's directory, so a run is never driven under another's claim.
     pub hold: &'a crate::run_hold::RunHold,
     pub worktree: &'a Path,
-    pub adapters: &'a HashMap<AdapterId, Arc<dyn ProviderRuntime>>,
+    pub adapters: &'a HashMap<ProviderId, Arc<dyn ProviderRuntime>>,
     pub storage: &'a AsyncStorage,
     pub clock: Arc<dyn Clock>,
     /// Mints the ids of the runs this one gives birth to — its
@@ -414,12 +414,6 @@ pub struct RunEnv<'a> {
     /// variables layered onto every subprocess. `None` means no user layer
     /// and no injected variables — the shape most tests want.
     pub ambient: Option<&'a yunta_core::Env>,
-    /// The hook a CLI runs to ask the judge about one write: this
-    /// binary's own path, resolved once by the shell that started the
-    /// run. `None` in a harness with no binary to run — an adapter
-    /// whose fence needs it then fails the session rather than opening
-    /// one that writes freely.
-    pub rail_command: Option<yunta_core::rail::RailCommand>,
     /// Where the values of the variables `secrets:` names come from. The
     /// config names them; only the shell that started the run may read
     /// their values, so the engine asks here and never the process. A run

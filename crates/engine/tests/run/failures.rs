@@ -24,7 +24,6 @@ nodes:
     // names the node and what that node owes: no file was ever going to
     // be there, so the failure points at nothing on disk.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - outcome: { type: completed, summary: "trust me, it is written" }
@@ -70,7 +69,6 @@ nodes:
 
 /// The planner submits one task; the loop's executor session then crashes.
 const DYING_LOOP_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool

@@ -47,8 +47,7 @@ const WORKED: &str =
                       - { id: second, kind: bash, run: \"true\", depends_on: [first] }\n";
 
 /// The agent's one session, which ends done.
-const SAYS_DONE: &str =
-    "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n";
+const SAYS_DONE: &str = "sessions:\n  - outcome: { type: completed, summary: done }\n";
 
 /// The rows the terminal gives each region: fewer than a page down from the first line
 /// of any of these pages reaches.

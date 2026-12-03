@@ -22,17 +22,13 @@ pub enum FixtureError {
         declared: &'static str,
         actual: &'static str,
     },
-    /// A `tool_use` names a run tool by its protocol name, which the CLI
+    /// A `tool_use` names a run tool by its protocol name, which the provider
     /// does not call it by.
     #[error(
-        "a tool_use names the run tool `{tool}` by its protocol name: this CLI calls it \
+        "a tool_use names the run tool `{tool}` by its protocol name: this provider calls it \
          `{called}`, so write that"
     )]
     ProtocolRunTool { tool: &'static str, called: String },
-    /// A limit's reset under a CLI that prints none: the session cannot
-    /// report what its CLI never says.
-    #[error("the outcome names a limit's reset, which this CLI never prints")]
-    UnprintedReset,
     /// A session's `turns` or top-level outcome shape is invalid.
     #[error("{0}")]
     Turns(String),

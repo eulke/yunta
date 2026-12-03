@@ -6,13 +6,11 @@ use super::*;
 
 /// The scripted adapter, declaring `mid_session_token_cap` so the cap is
 /// checked at every usage report rather than once the session closes.
-fn scripted_counting_the_cap(yaml: &str) -> MockAdapter {
-    MockAdapter::from_yaml(yaml)
-        .unwrap()
-        .narrowed(Capabilities {
-            mid_session_token_cap: true,
-            ..Capabilities::default()
-        })
+fn scripted_counting_the_cap(yaml: &str) -> MockDriver {
+    MockDriver::from_yaml(yaml).unwrap().narrowed(Capabilities {
+        mid_session_token_cap: true,
+        ..Capabilities::default()
+    })
 }
 
 #[tokio::test]
@@ -28,7 +26,6 @@ async fn a_session_past_its_token_cap_stops_at_the_usage_report_that_passes_it()
     // the stop names is that report's: a stop at the close would name 150.
     let adapter = scripted_counting_the_cap(
         r#"
-dialect: claude-code
 steps:
   - { type: usage, input_tokens: 60, output_tokens: 50 }
   - { type: usage, input_tokens: 20, output_tokens: 20 }

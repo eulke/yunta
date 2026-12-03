@@ -7,7 +7,7 @@ use surco::text;
 use yunta_core::events::{AskedScope, Cleaned, DistillStep, FindingCause, FindingSays, ScopeAsker};
 use yunta_core::expansion::Denial;
 use yunta_core::run_dir::OBJECTS_DIR;
-use yunta_core::{listed_globs, AdapterId};
+use yunta_core::{listed_globs, ProviderId};
 
 /// The title and the detail a reader meets a finding with.
 pub fn said(says: &FindingSays) -> (String, String) {
@@ -98,7 +98,7 @@ fn scope_detail(denial: &Denial, asked: Option<&AskedScope>) -> String {
 }
 
 /// The paths that reached the diff outside a fence, and how many there are.
-fn fence_detail(adapter: &AdapterId, paths: &[PathBuf]) -> String {
+fn fence_detail(adapter: &ProviderId, paths: &[PathBuf]) -> String {
     let listed: Vec<String> = paths
         .iter()
         .map(|path| path.display().to_string())

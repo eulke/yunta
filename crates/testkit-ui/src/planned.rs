@@ -26,7 +26,6 @@ nodes:
 
 /// The planner's session: two tasks handed over.
 const PLANNER: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -43,7 +42,7 @@ sessions:
 
 /// The config its repository runs with: the planner on the mock adapter.
 const CONFIG: &str = "defaults:\n  isolation: none\nrunners:\n  planner:\n    \
-                      - { adapter: mock, model: mock-model }\n";
+                      - { provider: mock, model: mock-model }\n";
 
 /// `bench`'s run, parked on its plan's gate: its repository set up with the planner,
 /// then the run run.

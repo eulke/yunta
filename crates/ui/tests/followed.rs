@@ -35,7 +35,7 @@ use yunta_ui::{
 use support::{on_the_field, read_whole};
 
 /// A mock fixture with no sessions: none of the workflows opens one.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// How long a following takes at most to hand a bench's world whole: its looks come a
 /// tenth of a second apart and what a run waits on is read on a task of its own, so only

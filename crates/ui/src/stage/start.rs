@@ -64,7 +64,7 @@ use surco::glyphs::Mark;
 use surco::look::Look;
 use yunta_api::RunRequest;
 use yunta_core::step::NextStep;
-use yunta_core::{AdapterId, InputName, ModeName, RunAdapter};
+use yunta_core::{InputName, ModeName, ProviderId, RunAdapter};
 use yunta_render::page::doctor::Finding;
 use yunta_render::page::Catalog;
 use yunta_render::refusal::Refused;
@@ -94,7 +94,7 @@ pub struct StartStage {
     /// The mode chosen, where the workflow declares modes: its first until another is.
     mode: Option<ModeName>,
     /// The adapter every session is pinned to; none leaves each to its runner.
-    adapter: Option<AdapterId>,
+    adapter: Option<ProviderId>,
     /// The row the keys act on.
     focus: Row,
     /// Whether the run is being admitted and started: keys wait.

@@ -3,16 +3,17 @@
 //! dispatch failures.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{
     AccountLimit, Failure, FailureCause, LimitSource, SessionRefusal, TokenUsage,
 };
 use yunta_core::fence::Fence;
-use yunta_core::port::{AgentError, ProviderRuntime};
-use yunta_core::{AdapterId, Node};
+use yunta_core::port::{AgentError, PolicyBroker, ProviderRuntime};
+use yunta_core::{Node, ProviderId};
 
-use crate::run_tools::{unrecorded_storage_cause, RunToolsSession};
+use crate::run_tools::{unrecorded_storage_cause, EnginePolicyBroker, RunToolsSession};
 use crate::task_cycle::{
     not_stopped_failure, record_unlisted_tools, DispatchError, Dispatched, LiveSession,
     Opening as DispatchOpening, Resume, SessionSetup,
@@ -35,7 +36,7 @@ pub(super) async fn dispatch_node_session(
 ) -> Result<Step<(Dispatched, Vec<PathBuf>)>, RunError> {
     let continuing = ctx.unit.and_then(|mine| mine.continues);
     let staged = adapter.staged_paths(&opened.request);
-    let (mut state, run_tools, request) =
+    let (mut state, policy, run_tools, request) =
         prepare_stretch(ctx, node, adapter, opened, continuing).await?;
     loop {
         let ended = Box::pin(run_session_stretch(
@@ -44,6 +45,7 @@ pub(super) async fn dispatch_node_session(
             adapter,
             setup,
             &request,
+            &policy,
             run_tools.as_ref(),
             &staged,
             cancel,
@@ -55,6 +57,7 @@ pub(super) async fn dispatch_node_session(
             ctx,
             node,
             adapter,
+            &policy,
             run_tools.as_ref(),
             &staged,
             ended,
@@ -76,6 +79,7 @@ async fn prepare_stretch(
 ) -> Result<
     (
         NodeLoopState,
+        Arc<EnginePolicyBroker>,
         Option<RunToolsSession>,
         yunta_core::port::SessionOpenRequest,
     ),
@@ -99,7 +103,7 @@ async fn prepare_stretch(
         turn1_prompt,
         brief,
     );
-    Ok((state, opened.run_tools, opened.request))
+    Ok((state, opened.policy, opened.run_tools, opened.request))
 }
 
 fn initial_loop_state(
@@ -137,6 +141,7 @@ async fn run_session_stretch(
     adapter: &dyn ProviderRuntime,
     setup: &SessionSetup,
     request: &yunta_core::port::SessionOpenRequest,
+    policy: &Arc<EnginePolicyBroker>,
     run_tools: Option<&RunToolsSession>,
     staged: &[PathBuf],
     cancel: &CancellationToken,
@@ -145,10 +150,12 @@ async fn run_session_stretch(
 ) -> Result<Option<NodeSessionEnd>, NodeLoopError> {
     let fresh_prompt = is_continuing.then(|| state.brief.clone());
     let resume_id = state.resume_id.clone();
+    let broker: Arc<dyn PolicyBroker> = policy.clone();
     let opening = DispatchOpening {
         task: None,
         arrivals: run_tools.map(RunToolsSession::arrivals),
-        rails: run_tools.map(RunToolsSession::rails),
+        broker: Some(&broker),
+        run_tools_required: setup.run_tools_required.is_some(),
         resume: resume_id.as_ref().map(|session| Resume {
             session,
             fresh_prompt: fresh_prompt.as_deref(),
@@ -168,16 +175,18 @@ async fn run_session_stretch(
         return Ok(None);
     };
     Box::pin(drive_node_turns(
-        ctx, node, setup, run_tools, staged, cancel, state, live,
+        ctx, node, setup, policy, run_tools, staged, cancel, state, live,
     ))
     .await
     .map(Some)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stretch_end(
     ctx: &RunCtx<'_>,
     node: &Node,
     adapter: &dyn ProviderRuntime,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     staged: &[PathBuf],
     ended: Result<Option<NodeSessionEnd>, NodeLoopError>,
@@ -189,6 +198,7 @@ async fn handle_stretch_end(
                 ctx,
                 node,
                 adapter,
+                policy,
                 run_tools,
                 staged.to_vec(),
                 dispatched,
@@ -216,10 +226,12 @@ async fn handle_stretch_end(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn finish_session_stretch(
     ctx: &RunCtx<'_>,
     node: &Node,
     adapter: &dyn ProviderRuntime,
+    policy: &EnginePolicyBroker,
     run_tools: Option<&RunToolsSession>,
     staged: Vec<PathBuf>,
     mut dispatched: Dispatched,
@@ -234,7 +246,7 @@ async fn finish_session_stretch(
     )
     .await
     .map_err(RunError::Storage)?;
-    if let Some(source) = run_tools.and_then(|session| unrecorded_storage_cause(session.rails())) {
+    if let Some(source) = unrecorded_storage_cause(Some(policy), run_tools) {
         return Err(RunError::Storage(source));
     }
     Ok(Step::Value((dispatched, staged)))
@@ -264,7 +276,7 @@ async fn dispatch_failed(
 }
 
 pub(super) fn session_failure(
-    adapter: &AdapterId,
+    adapter: &ProviderId,
     error: AgentError,
     cause: FailureCause,
 ) -> Failure {

@@ -155,7 +155,7 @@ async fn prepare_loop<'a>(
         Step::Value(chosen) => chosen,
         Step::Ended(end) => return Ok(LoopReady::Ended(end)),
     };
-    let adapter = ctx.adapters[&chosen.adapter].clone();
+    let adapter = ctx.adapters[&chosen.provider].clone();
     // Once for the whole loop: the network policy is the node's, not the
     // task's, so its declarative-only degradation is recorded here rather
     // than per task session.
