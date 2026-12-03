@@ -32,6 +32,14 @@ pub(super) fn plain_failure_samples() -> Vec<Failure> {
             },
         ),
         Failure::paths_denied(vec!["secret.env".into()], Vec::new()),
+        Failure::paths_denied_in_unit(
+            vec![".claude/settings.json".into()],
+            vec![yunta_core::protected::Protection::AgentConfig],
+        ),
+        Failure::checkout_drift(
+            vec!["f.txt".into()],
+            "line ending mismatch between HEAD and git attributes",
+        ),
         Failure::exited(CommandExit {
             origin: None,
             code: 1,

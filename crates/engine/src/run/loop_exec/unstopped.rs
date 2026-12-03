@@ -88,6 +88,12 @@ fn unstopped_session(error: RunError) -> Result<(Failure, TokenUsage), RunError>
             },
             TokenUsage::default(),
         )),
+        RunError::Worktree(crate::worktree::WorktreeError::CheckoutDrift {
+            files, reason, ..
+        }) => Ok((
+            Failure::checkout_drift(files, reason),
+            TokenUsage::default(),
+        )),
         other => Err(other),
     }
 }

@@ -3,12 +3,13 @@
 
 use std::path::Path;
 
+use yunta_core::events::{EventPayload, Failure, NodeEvent, TokenUsage};
 use yunta_core::protected::Protected;
 use yunta_core::Isolation;
 use yunta_engine::scope_expansion::SCOPE_EXPANSION_REQUEST_FILE;
 use yunta_engine::{
     hand_over_run_checkout, head_commit, prepare_worktree, Birth, BirthArtifact, BirthOrigin,
-    CheckoutPool, RunError, UnitHome, UnitId, WorktreeError,
+    CheckoutPool, RunTerminal, UnitHome, UnitId, WorktreeError,
 };
 use yunta_testkit::{git, git_output, init_repo, Bench, Owner};
 
@@ -185,6 +186,45 @@ async fn open_expecting_drift(world: &World) -> WorktreeError {
     }
 }
 
+fn assert_pooled_drift(
+    bench: &Bench,
+    report: yunta_engine::RunReport,
+    expected_file: Option<&str>,
+    expected_reason: &str,
+) {
+    assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
+    assert!(bench.mock().requests_seen().is_empty());
+    let failed = bench
+        .events()
+        .into_iter()
+        .find_map(|event| match event.payload() {
+            Some(EventPayload::Node(NodeEvent::Failed(p))) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("node_failed recorded");
+    assert_eq!(failed.tokens_used, TokenUsage::default());
+    match failed.failure {
+        Failure::CheckoutDrift { checkout_drift } => {
+            if let Some(expected_file) = expected_file {
+                assert!(
+                    checkout_drift
+                        .files
+                        .iter()
+                        .any(|p| p == Path::new(expected_file)),
+                    "{:?}",
+                    checkout_drift.files
+                );
+            }
+            assert!(
+                checkout_drift.reason.contains(expected_reason),
+                "{}",
+                checkout_drift.reason
+            );
+        }
+        other => panic!("expected CheckoutDrift, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn checkout_drift_is_detected_for_crlf_under_eol_lf_and_aborts_before_session() {
     let world = World::new();
@@ -200,14 +240,11 @@ async fn checkout_drift_is_detected_for_crlf_under_eol_lf_and_aborts_before_sess
     let bench = Bench::new().pooled();
     commit_eol_crlf_drift(&bench.worktree);
     let workflow = "name: drift\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
-    let err = bench
+    let report = bench
         .try_run(workflow, "dialect: claude-code\nsessions: []\n")
         .await
-        .unwrap_err();
-    assert!(
-        matches!(err, RunError::Worktree(WorktreeError::CheckoutDrift { .. })),
-        "{err:?}"
-    );
+        .expect("pooled run records pre-session drift on log");
+    assert_pooled_drift(&bench, report, Some("f.txt"), "line ending");
 }
 
 #[tokio::test]
@@ -237,14 +274,11 @@ async fn checkout_drift_aborts_loop_and_broken_clean_filter_with_zero_tokens() {
     let bench = Bench::new().pooled().born_holding(born);
     commit_broken_clean_filter_drift(&bench.worktree);
     let workflow = "name: loop-drift\nnodes:\n  - { id: work, kind: loop, runner: executor, until: all_tasks_complete, prompt: \"Do it.\" }\n";
-    let err = bench
+    let report = bench
         .try_run(workflow, "dialect: claude-code\nsessions: []\n")
         .await
-        .unwrap_err();
-    assert!(
-        matches!(err, RunError::Worktree(WorktreeError::CheckoutDrift { .. })),
-        "{err:?}"
-    );
+        .expect("pooled loop run records pre-session drift on log");
+    assert_pooled_drift(&bench, report, Some("g.txt"), "clean filter");
 }
 
 #[tokio::test]
@@ -322,16 +356,11 @@ async fn checkout_drift_detects_apfs_case_collision_before_session() {
     commit_case_collision(&bench.worktree);
 
     let workflow = "name: case\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
-    let err = bench
+    let report = bench
         .try_run(workflow, "dialect: claude-code\nsessions: []\n")
         .await
-        .unwrap_err();
-    match err {
-        RunError::Worktree(WorktreeError::CheckoutDrift { reason, .. }) => {
-            assert!(reason.contains("case collision"), "{reason}");
-        }
-        other => panic!("expected CheckoutDrift, got {other:?}"),
-    }
+        .expect("pooled case collision records pre-session drift on log");
+    assert_pooled_drift(&bench, report, None, "case collision");
 }
 
 #[cfg(unix)]
@@ -397,16 +426,23 @@ async fn follow_build_rolls_back_branch_and_releases_leases_when_prepare_fails()
 async fn prepare_none_err(repo: &Path) -> WorktreeError {
     let owner = Owner::new();
     let base = head_commit(repo, owner.supervision()).await.unwrap();
-    prepare_worktree(
-        repo,
-        repo,
-        &base,
-        "unused",
-        Isolation::None,
-        owner.supervision(),
-    )
-    .await
-    .unwrap_err()
+    let s = owner.supervision();
+    prepare_worktree(repo, repo, &base, "unused", Isolation::None, s)
+        .await
+        .unwrap_err()
+}
+
+async fn assert_none_drift(repo: &Path, expected_file: &str, expected_reason: &str) {
+    match prepare_none_err(repo).await {
+        WorktreeError::CheckoutDrift { files, reason, .. } => {
+            assert!(
+                files.iter().any(|p| p == Path::new(expected_file)),
+                "{files:?}"
+            );
+            assert!(reason.contains(expected_reason), "{reason}");
+        }
+        other => panic!("expected CheckoutDrift, got {other:?}"),
+    }
 }
 
 fn commit_nested_crlf_drift(repo: &Path, rel: &str) {
@@ -423,37 +459,15 @@ fn commit_nested_crlf_drift(repo: &Path, rel: &str) {
 #[tokio::test]
 async fn isolation_none_detects_nested_crlf_drift_and_broken_clean_filter() {
     let root = tempfile::tempdir().unwrap();
-    let crlf_repo = root.path().join("crlf");
-    std::fs::create_dir_all(&crlf_repo).unwrap();
-    init_repo(&crlf_repo);
+    let (crlf_repo, filter_repo) = (root.path().join("crlf"), root.path().join("filter"));
+    for repo in [&crlf_repo, &filter_repo] {
+        std::fs::create_dir_all(repo).unwrap();
+        init_repo(repo);
+    }
     commit_nested_crlf_drift(&crlf_repo, "deep/nested/win.txt");
-
-    match prepare_none_err(&crlf_repo).await {
-        WorktreeError::CheckoutDrift { files, reason, .. } => {
-            assert!(
-                files.iter().any(|p| p == Path::new("deep/nested/win.txt")),
-                "{files:?}"
-            );
-            assert!(reason.contains("line ending"), "{reason}");
-        }
-        other => panic!("expected CheckoutDrift, got {other:?}"),
-    }
-
-    let filter_repo = root.path().join("filter");
-    std::fs::create_dir_all(&filter_repo).unwrap();
-    init_repo(&filter_repo);
+    assert_none_drift(&crlf_repo, "deep/nested/win.txt", "line ending").await;
     commit_failing_required_clean_filter_drift(&filter_repo);
-
-    match prepare_none_err(&filter_repo).await {
-        WorktreeError::CheckoutDrift { files, reason, .. } => {
-            assert!(
-                files.iter().any(|p| p == Path::new("config.secret")),
-                "{files:?}"
-            );
-            assert!(reason.contains("clean filter"), "{reason}");
-        }
-        other => panic!("expected CheckoutDrift, got {other:?}"),
-    }
+    assert_none_drift(&filter_repo, "config.secret", "clean filter").await;
 }
 
 #[tokio::test]
@@ -464,22 +478,18 @@ async fn isolation_none_still_refuses_genuine_edits_and_untracked_files_as_dirty
     init_repo(&repo);
     commit_nested_crlf_drift(&repo, "deep/nested/win.txt");
 
-    // An untracked file alongside HEAD drift is genuine uncommitted user work.
+    // Untracked file alongside HEAD drift, edited drifted file, and staged edit are DirtyTree.
     std::fs::write(repo.join("notes.txt"), "wip").unwrap();
     assert!(matches!(
         prepare_none_err(&repo).await,
         WorktreeError::DirtyTree { .. }
     ));
     std::fs::remove_file(repo.join("notes.txt")).unwrap();
-
-    // Modifying the drifted file on disk so its bytes differ from HEAD is DirtyTree.
     std::fs::write(repo.join("deep/nested/win.txt"), b"edited\r\n").unwrap();
     assert!(matches!(
         prepare_none_err(&repo).await,
         WorktreeError::DirtyTree { .. }
     ));
-
-    // Staging a change is also DirtyTree.
     git(&repo, &["add", "deep/nested/win.txt"]);
     assert!(matches!(
         prepare_none_err(&repo).await,

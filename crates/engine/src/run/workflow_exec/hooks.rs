@@ -4,7 +4,9 @@
 //! it mounts. A refusal ends the node, with nothing born or linked behind it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 
 use yunta_core::events::{ChildRefusal, Failure, TokenUsage};
 use yunta_core::template::render_template;
@@ -46,48 +48,53 @@ pub(super) struct Admitted<'a> {
     pub(super) mounted: Vec<BirthArtifact>,
 }
 
+type AdmittedStep<'a> =
+    Pin<Box<dyn Future<Output = Result<Step<Admitted<'a>>, RunError>> + Send + 'a>>;
+
 /// Admits the child `call` names, as its node would birth it: the text read
 /// for it, the static check of its workflow as it is mounted, its inputs and
 /// its mounts. A refusal ends the node.
-pub(super) async fn admit<'a>(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    call: &WorkflowCall<'_>,
+pub(super) fn admit<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &'a Node,
+    call: &'a WorkflowCall<'_>,
     source: &'a Source<'_>,
-    view: &RunView,
-) -> Result<Step<Admitted<'a>>, RunError> {
-    let (child, workflow) = match read_child(ctx, node, source, call.use_name).await? {
-        Step::Proceed(read) => read,
-        Step::Ended(end) => return Ok(Step::Ended(end)),
-    };
-    // The same static gate `yunta run` applies before spending anything
-    // — a child born broken is refused at birth, with the check's own
-    // diagnostics — asked of the child as it is born: holding what this
-    // node mounts into it.
-    if let Some(rules) = check_child(ctx, &workflow, call.mounts) {
-        let refusal = ChildRefusal::FailsCheck { rules };
-        return ended(fail(ctx, node, child_refused(call.use_name, refusal)).await);
-    }
-    let provided = match render_inputs(ctx, node, call.inputs).await? {
-        Step::Proceed(provided) => provided,
-        Step::Ended(end) => return Ok(Step::Ended(end)),
-    };
-    // Mounts resolve to bytes here, before anything is linked or
-    // born — a missing source is this node's failure, with no dangling
-    // child left behind.
-    let mounted = match resolve_mounts(ctx, &view.state, &view.events, call.mounts).await {
-        Ok(mounted) => mounted,
-        Err(problem) => {
-            let end = fail_with(ctx, node, problem.into(), TokenUsage::default()).await;
-            return ended(end);
+    view: &'a RunView,
+) -> AdmittedStep<'a> {
+    Box::pin(async move {
+        let (child, workflow) = match read_child(ctx, node, source, call.use_name).await? {
+            Step::Proceed(read) => read,
+            Step::Ended(end) => return Ok(Step::Ended(end)),
+        };
+        // The same static gate `yunta run` applies before spending anything
+        // — a child born broken is refused at birth, with the check's own
+        // diagnostics — asked of the child as it is born: holding what this
+        // node mounts into it.
+        if let Some(rules) = check_child(ctx, &workflow, call.mounts) {
+            let refusal = ChildRefusal::FailsCheck { rules };
+            return ended(fail(ctx, node, child_refused(call.use_name, refusal)).await);
         }
-    };
-    Ok(Step::Proceed(Admitted {
-        child,
-        workflow,
-        provided,
-        mounted,
-    }))
+        let provided = match render_inputs(ctx, node, call.inputs).await? {
+            Step::Proceed(provided) => provided,
+            Step::Ended(end) => return Ok(Step::Ended(end)),
+        };
+        // Mounts resolve to bytes here, before anything is linked or
+        // born — a missing source is this node's failure, with no dangling
+        // child left behind.
+        let mounted = match resolve_mounts(ctx, &view.state, &view.events, call.mounts).await {
+            Ok(mounted) => mounted,
+            Err(problem) => {
+                let end = fail_with(ctx, node, problem.into(), TokenUsage::default()).await;
+                return ended(end);
+            }
+        };
+        Ok(Step::Proceed(Admitted {
+            child,
+            workflow,
+            provided,
+            mounted,
+        }))
+    })
 }
 
 /// The child `use_name` names, read from `source` and parsed. A refusal ends

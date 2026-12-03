@@ -40,6 +40,7 @@ mod departure_accepted;
 mod derived_scope;
 mod deviation;
 mod disk_room;
+mod drift_attribution;
 mod escalation;
 mod events_export;
 mod evidence_scope;

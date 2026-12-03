@@ -79,6 +79,15 @@ fn a_failure_stuck_on_an_unchanged_tree_offers_the_resume_that_retries_once_it_c
     );
     let denied = decision_stuck_on(Stuck::ProjectDenies);
     assert_eq!(parked().actions(Some(&denied)), vec![close()]);
+    for stuck_variant in [
+        Stuck::AgentConfig,
+        Stuck::AgentInstructions,
+        Stuck::ApprovedTest,
+        Stuck::GitRegister,
+    ] {
+        let decision = decision_stuck_on(stuck_variant);
+        assert_eq!(parked().actions(Some(&decision)), vec![close()]);
+    }
 }
 
 /// What a parent parked on its child waits on stands on the child's log, so

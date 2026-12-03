@@ -263,6 +263,47 @@ fn a_loop_past_its_cap_offers_a_retry_that_waits_for_nothing() {
 }
 
 #[test]
+fn a_denied_path_maps_each_protection_to_its_own_stuck_reason() {
+    use crate::protected::Protection;
+
+    for (reasons, expected) in [
+        (vec![], Stuck::ProjectDenies),
+        (vec![Protection::ProjectDeny], Stuck::ProjectDenies),
+        (vec![Protection::AgentConfig], Stuck::AgentConfig),
+        (
+            vec![Protection::AgentInstructions],
+            Stuck::AgentInstructions,
+        ),
+        (vec![Protection::ApprovedTest], Stuck::ApprovedTest),
+        (vec![Protection::GitRegister], Stuck::GitRegister),
+        (
+            vec![Protection::AgentInstructions, Protection::ApprovedTest],
+            Stuck::ApprovedTest,
+        ),
+        (
+            vec![Protection::AgentInstructions, Protection::ProjectDeny],
+            Stuck::ProjectDenies,
+        ),
+    ] {
+        outlook_on(
+            vec![Failure::paths_denied_in_unit(vec!["p".into()], reasons)],
+            Outlook::Stuck(expected),
+        );
+    }
+}
+
+#[test]
+fn checkout_drift_offers_outside_retry_without_grant_or_stuck() {
+    outlook_on(
+        vec![Failure::checkout_drift(
+            vec!["f.txt".into()],
+            "line ending mismatch between HEAD and git attributes",
+        )],
+        retry_waiting_for(Precondition::OutsideTreeChanged),
+    );
+}
+
+#[test]
 fn a_denied_command_is_stuck_on_the_project_and_a_gate_choice_is_final() {
     outlook_on(
         vec![Failure::CommandDenied {

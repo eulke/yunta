@@ -29,8 +29,10 @@ use yunta_core::events::ArtifactId;
 use yunta_core::events::NodeEvent;
 use yunta_core::{ArtifactKind, ContentHash, NodeId};
 
+pub(super) use self::drift::{fail_drift_after_start, fail_pre_session_drift};
 use self::questions::ask_round;
 
+mod drift;
 mod questions;
 
 /// The child run a `kind: workflow` node closes on: what it produced is
@@ -262,7 +264,7 @@ pub(super) async fn finish_node_staged(
     // Work that reached what the project denies is not work that
     // finished: it fails, and nothing denied was committed.
     if !closed.refused.is_empty() {
-        let failure = refused_failure(&closed.refused);
+        let failure = refused_failure(ctx, &closed.refused);
         return emit_failed(ctx, node, closed.failed(failure, tokens)).await;
     }
     ctx.emit(
@@ -324,13 +326,19 @@ impl Closed {
 }
 
 /// The failure a close that refused work leaves: each refused path, with
-/// the reason it is protected, aligned by index.
-fn refused_failure(refused: &[Trespass]) -> Failure {
+/// the reason it is protected, aligned by index. In a pooled worktree,
+/// `refuse_denied` already restored those paths; under `Isolation::None`,
+/// the user's checkout still holds them.
+fn refused_failure(ctx: &RunCtx<'_>, refused: &[Trespass]) -> Failure {
     let (paths, reasons): (Vec<PathBuf>, Vec<Protection>) = refused
         .iter()
         .map(|trespass| (trespass.path.clone(), trespass.reason))
         .unzip();
-    Failure::paths_denied(paths, reasons)
+    if super::shared_tree::commits_here(ctx) {
+        Failure::paths_denied_in_unit(paths, reasons)
+    } else {
+        Failure::paths_denied(paths, reasons)
+    }
 }
 
 /// The run's tree as `node` leaves it when no commit holds its work, with the

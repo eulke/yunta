@@ -270,6 +270,7 @@ fn a_failure_with_no_remedy_says_its_way_out_beside_what_failed() {
         failure: Failure::PathsDenied {
             denied_paths: vec!["a.txt".into()],
             reasons: Vec::new(),
+            returned_to_pool: false,
         },
         remedies: Vec::new(),
         stuck: Some(Stuck::ProjectDenies),
@@ -285,10 +286,97 @@ fn a_failure_with_no_remedy_says_its_way_out_beside_what_failed() {
         evidence(&payload),
         vec![
             "wrote what no session of the run may write: a.txt; undo those changes",
-            "way out: the project's permissions refuse it, so no attempt goes \
-             differently: change what they refuse, or the permissions themselves",
+            "way out: the project's permissions (`permissions.paths.deny` or command rules) \
+             refuse it, so no attempt goes differently: change what they refuse, or the \
+             permissions themselves",
         ]
     );
+}
+
+#[test]
+fn non_project_protections_say_their_own_way_out_without_permissions_paths_deny() {
+    use yunta_core::protected::Protection;
+
+    let cases = [
+        (
+            ".claude/hooks.json",
+            Protection::AgentConfig,
+            Stuck::AgentConfig,
+            "agent CLI's own configuration",
+        ),
+        (
+            "AGENTS.md",
+            Protection::AgentInstructions,
+            Stuck::AgentInstructions,
+            "only be granted by a person",
+        ),
+        (
+            "tests/spec.sh",
+            Protection::ApprovedTest,
+            Stuck::ApprovedTest,
+            "approved test",
+        ),
+        (
+            ".git/config",
+            Protection::GitRegister,
+            Stuck::GitRegister,
+            "git register",
+        ),
+    ];
+    for (path, protection, stuck, expected) in cases {
+        let menu = FailureMenu {
+            attempt: 1,
+            failure: Failure::paths_denied_in_unit(vec![path.into()], vec![protection]),
+            remedies: Vec::new(),
+            stuck: Some(stuck),
+            reroute: None,
+        };
+        let payload = about(
+            Claim::NodeFailed {
+                node: NodeId::from("lint"),
+            },
+            Menu::Failure(Box::new(menu)),
+        );
+        let lines = evidence(&payload);
+        assert!(!lines[0].contains("undo those changes"), "{lines:?}");
+        assert!(lines[1].contains(expected), "{lines:?}");
+        assert!(!lines[1].contains("permissions.paths.deny"), "{lines:?}");
+    }
+}
+
+#[test]
+fn checkout_drift_and_read_only_scope_render_outside_tree_retry() {
+    use yunta_core::events::{Precondition, Remedy};
+
+    let drift_menu = FailureMenu {
+        attempt: 1,
+        failure: Failure::checkout_drift(
+            vec!["f.txt".into()],
+            "line ending mismatch between HEAD and git attributes",
+        ),
+        remedies: vec![Remedy {
+            option: ReservedOption::Retry,
+            precondition: Some(Precondition::OutsideTreeChanged),
+        }],
+        stuck: None,
+        reroute: None,
+    };
+    let drift_payload = Escalation::new(
+        Claim::NodeFailed {
+            node: NodeId::from("grill"),
+        },
+        Menu::Failure(Box::new(drift_menu)),
+        NonEmpty::from((
+            GateOption::reserved(ReservedOption::Retry),
+            vec![GateOption::reserved(ReservedOption::Abort)],
+        )),
+    )
+    .into_payload();
+    let lines = evidence(&drift_payload);
+    assert!(lines[0].contains("f.txt"), "{lines:?}");
+    assert!(lines[0].contains("line ending mismatch"), "{lines:?}");
+    assert!(!lines[0].contains("undo those changes"), "{lines:?}");
+    assert!(!lines[0].contains("permissions.paths.deny"), "{lines:?}");
 }
 
 #[test]

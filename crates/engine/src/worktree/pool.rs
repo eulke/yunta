@@ -57,6 +57,7 @@ pub(super) use none_clean::verify_none_clean;
 use prepared::PreparedCheckout;
 
 pub use give::clear_work;
+pub(crate) use prepared::verify_round_trip;
 pub use release::{
     adopt_unit_branches, adoptable_unit_branches, forget_run_units, hand_over_run_checkout,
     release_run_checkout, release_unit_checkouts, still_the_runs,

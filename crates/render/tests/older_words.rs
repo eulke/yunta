@@ -92,6 +92,11 @@ fn older_lines() -> Vec<(&'static str, Value, Shows)> {
             withheld_reason(),
             withheld_words as Shows,
         ),
+        (
+            "paths denied without returned_to_pool",
+            paths_denied_without_returned(),
+            paths_denied_without_returned_words as Shows,
+        ),
     ]
 }
 
@@ -351,4 +356,26 @@ fn withheld_reason() -> Value {
             "because": "the plan cannot be proven as it is written: the spec's test of `T001` runs none of the files the spec wrote",
         }],
     })
+}
+
+/// A `node_failed` line whose `PathsDenied` predates `returned_to_pool`.
+fn paths_denied_without_returned() -> Value {
+    json!({
+        "run_id": RUN,
+        "seq": 7,
+        "timestamp": "2026-10-14T23:40:23.100000Z",
+        "node_id": "tidy",
+        "kind": "node_failed",
+        "denied_paths": ["a.txt"],
+        "reasons": ["project_deny"],
+        "tokens_used": { "input": 0, "output": 0 },
+    })
+}
+
+fn paths_denied_without_returned_words(event: &StoredEvent, _line: &Value) {
+    assert_eq!(
+        failure::sentence(&failed(event).failure),
+        "wrote what no session of the run may write: a.txt (denied to every run by \
+         `permissions.paths.deny`); undo those changes"
+    );
 }

@@ -63,7 +63,7 @@ async fn a_scoped_node_writing_a_denied_path_fails_without_a_grant_and_never_lan
     let failed = failures(&events, "tidy");
     assert_eq!(
         failed,
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec![".github/ci.yml".into()],
             vec![Protection::ProjectDeny]
         )]
@@ -102,7 +102,7 @@ async fn a_node_writing_an_agent_s_own_config_fails_without_a_grant_and_never_la
     let failed = failures(&bench.events(), "tidy");
     assert_eq!(
         failed,
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec![".codex/hooks.json".into()],
             vec![Protection::AgentConfig]
         )]
@@ -124,7 +124,7 @@ async fn a_run_on_one_cli_refuses_a_write_to_another_cli_s_config() {
 
     assert_eq!(
         failures(&bench.events(), "tidy"),
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec![".codex/hooks.json".into()],
             vec![Protection::AgentConfig]
         )]
@@ -150,7 +150,7 @@ async fn a_node_writing_what_a_cli_loads_through_a_link_fails_without_a_grant() 
     let failed = failures(&bench.events(), "tidy");
     assert_eq!(
         failed,
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec!["tools/hooks/run.sh".into()],
             vec![Protection::AgentConfig]
         )]
@@ -177,7 +177,7 @@ async fn a_node_pointing_a_cli_s_config_root_elsewhere_fails_without_a_grant() {
 
     assert_eq!(
         failures(&bench.events(), "tidy"),
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec![".claude".into(), ".codex".into()],
             vec![Protection::AgentConfig, Protection::AgentConfig]
         )]
@@ -196,7 +196,7 @@ async fn a_link_git_ignores_at_a_cli_s_config_root_still_fails_the_node() {
 
     assert_eq!(
         failures(&bench.events(), "tidy"),
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec![".codex".into()],
             vec![Protection::AgentConfig]
         )]
@@ -222,7 +222,7 @@ async fn a_note_under_agents_lands_and_a_skill_there_fails_without_a_grant() {
     let failed = failures(&bench.events(), "skill");
     assert_eq!(
         failed,
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec![".agents/skills/x/SKILL.md".into()],
             vec![Protection::AgentConfig]
         )]
@@ -420,4 +420,60 @@ async fn an_ignored_file_under_a_protected_tree_fails_the_node() {
     let ignored = std::path::PathBuf::from(".claude/settings.local.json");
     assert!(failures(&bench.events(), "tidy").iter().any(|f| matches!(f,
         Failure::PathsDenied { denied_paths, .. } if *denied_paths == vec![ignored.clone()])));
+}
+
+/// Each protection reason records its own `Stuck` variant on the escalation menu
+/// rather than collapsing every refusal into `Stuck::ProjectDenies`.
+#[tokio::test]
+async fn each_protection_reason_records_its_own_stuck_variant_on_escalation() {
+    use yunta_core::events::{Menu, Stuck};
+    use yunta_engine::current_escalation;
+
+    let cases = [
+        (
+            "mkdir -p .github && echo x > .github/ci.yml",
+            denying_ci(),
+            Stuck::ProjectDenies,
+        ),
+        (
+            "mkdir -p .codex && echo x > .codex/hooks.json",
+            MOCK_CONFIG.to_string(),
+            Stuck::AgentConfig,
+        ),
+        (
+            "echo '# instr' > AGENTS.md",
+            MOCK_CONFIG.to_string(),
+            Stuck::AgentInstructions,
+        ),
+    ];
+
+    for (cmd, config, expected_stuck) in cases {
+        let bench = Bench::new();
+        let workflow = format!(
+            "name: w\nnodes:\n  - {{ id: tidy, kind: bash, scope: [\"**\"], run: {cmd:?} }}\n"
+        );
+        bench
+            .run_with_config(&workflow, "dialect: claude-code\nsessions: []\n", &config)
+            .await;
+
+        let state = yunta_replay::RunState::replay(&bench.events());
+        let (_, escalation) = current_escalation(&bench.manifest(), &bench.run_dir(), &state)
+            .await
+            .unwrap()
+            .expect("paused run has escalation");
+        let Some(Menu::Failure(menu)) = escalation.menu() else {
+            panic!("expected Failure menu");
+        };
+        assert_eq!(menu.stuck, Some(expected_stuck), "cmd={cmd}");
+        let Failure::PathsDenied {
+            returned_to_pool, ..
+        } = &menu.failure
+        else {
+            panic!("expected PathsDenied");
+        };
+        assert!(
+            *returned_to_pool,
+            "scoped unit checkout is returned to pool"
+        );
+    }
 }

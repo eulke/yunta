@@ -21,6 +21,9 @@ mod reopen;
 mod respecify;
 mod unstopped;
 
+use std::future::Future;
+use std::pin::Pin;
+
 use yunta_core::events::{Failure, TokenUsage};
 use yunta_core::{Node, NodeKind, PromptSource, ScopeExpansionMode, TasksFile};
 use yunta_replay::RunState;
@@ -133,102 +136,111 @@ impl LoopPrep<'_> {
     }
 }
 
+type PreparedLoop<'a, 'n> =
+    Pin<Box<dyn Future<Output = Result<LoopReady<'n>, RunError>> + Send + 'a>>;
+
 /// Resolves everything a loop needs once, before any task runs: the rendered
 /// instruction, the adapter and the session setup every task shares (skills
 /// and run tools gated by the adapter's declared capabilities), the
 /// registered tasks document, and the loop's own knobs. A capability a
 /// blackboard group needs, a missing runner, or an unregistered tasks document ends
 /// the node here, before a token is spent.
-async fn prepare_loop<'a>(
-    ctx: &RunCtx<'_>,
-    node: &'a Node,
-    prompt: &PromptSource,
-) -> Result<LoopReady<'a>, RunError> {
-    let instruction = match render_or_fail(ctx, node, prompt_text(ctx, node, prompt)).await? {
-        Step::Value(rendered) => rendered,
-        Step::Ended(end) => return Ok(LoopReady::Ended(end)),
-    };
-    let chosen = match resolve_node_runner(ctx, node).await? {
-        Step::Value(chosen) => chosen,
-        Step::Ended(end) => return Ok(LoopReady::Ended(end)),
-    };
-    let adapter = ctx.adapters[&chosen.adapter].clone();
-    // Once for the whole loop: the network policy is the node's, not the
-    // task's, so its declarative-only degradation is recorded here rather
-    // than per task session.
-    report_declarative_network(ctx, node, adapter.as_ref()).await?;
-
-    let setup = match super::session_plan::resolve_setup(ctx, node, &chosen).await? {
-        Ok(setup) => setup,
-        Err(end) => return Ok(LoopReady::Ended(end)),
-    };
-
-    let view = ctx.run_view().await?;
-    let Some(held) = crate::artifacts::latest::<TasksFile>(ctx.run_dir, &view.events).await? else {
-        let failure = Failure::NoTasksDocument {
-            tasks_for: node.id.clone(),
+fn prepare_loop<'a, 'n>(
+    ctx: &'a RunCtx<'_>,
+    node: &'n Node,
+    prompt: &'a PromptSource,
+) -> PreparedLoop<'a, 'n>
+where
+    'n: 'a,
+{
+    Box::pin(async move {
+        let instruction = match render_or_fail(ctx, node, prompt_text(ctx, node, prompt)).await? {
+            Step::Value(rendered) => rendered,
+            Step::Ended(end) => return Ok(LoopReady::Ended(end)),
         };
-        let end = fail(ctx, node, failure).await?;
-        return Ok(LoopReady::Ended(end));
-    };
-    registered_here(&held, &view.state)?;
-    // Every task this loop runs is judged the way the run judges it, once,
-    // here: its pre-check, its session's own checks, its close and its
-    // integration all read these criteria — its own, the commands the run
-    // measured, and the tests the run's spec gives it.
-    let holding = ctx
-        .memo
-        .held()
-        .holding(&crate::tasks::measured(&view.state.run));
-    let spec = crate::artifacts::latest::<yunta_core::SpecFile>(ctx.run_dir, &view.events)
-        .await?
-        .map(|held| std::sync::Arc::new(held.document));
-    let (held_by, ledger) = (holding.as_slice(), &view.state.tasks);
-    let tasks = crate::tasks::judged_plan(&held.document, held_by, spec.as_deref(), ledger);
-    // Every task session reads the plan its task belongs to: the design
-    // it names, and the tasks that own what it may not touch.
-    let writer = respecify::writer(ctx, &view.state);
-    let superseded = respecify::superseded(ctx.run_dir, &view.events, spec.as_deref()).await?;
-    let setup = crate::task_cycle::SessionSetup {
-        plan: Some(std::sync::Arc::new(tasks.clone())),
-        spec,
-        held: holding,
-        superseded,
-        ..setup
-    };
+        let chosen = match resolve_node_runner(ctx, node).await? {
+            Step::Value(chosen) => chosen,
+            Step::Ended(end) => return Ok(LoopReady::Ended(end)),
+        };
+        let adapter = ctx.adapters[&chosen.adapter].clone();
+        // Once for the whole loop: the network policy is the node's, not the
+        // task's, so its declarative-only degradation is recorded here rather
+        // than per task session.
+        report_declarative_network(ctx, node, adapter.as_ref()).await?;
 
-    // Absent means the engine's own default, 1 — sequential, deliberately
-    // not config-overridable: token spend multiplies with it, so it's
-    // declared per-workflow, never inherited silently.
-    let concurrency = match &node.kind {
-        NodeKind::Loop { concurrency, .. } => concurrency.unwrap_or(1).max(1),
-        _ => 1,
-    };
-    // Loop-scoped, never workflow/config-scoped: a request is task-specific,
-    // and only a loop node's own tasks can ever write one.
-    let scope_expansion = match &node.kind {
-        NodeKind::Loop {
-            scope_expansion, ..
-        } => scope_expansion.as_ref(),
-        _ => None,
-    };
+        let setup = match super::session_plan::resolve_setup(ctx, node, &chosen).await? {
+            Ok(setup) => setup,
+            Err(end) => return Ok(LoopReady::Ended(end)),
+        };
 
-    Ok(LoopReady::Go(Box::new(LoopPrep {
-        instruction,
-        adapter,
-        setup,
-        document: held.document,
-        writer,
-        tasks,
-        concurrency,
-        scope_expansion,
-        // Stable/run-stable context resolved once and reused across every
-        // task brief this invocation builds; volatile sources re-resolve per
-        // brief.
-        context_memo: super::context_resolve::StableContextMemo::default(),
-        // The only net under a tasks document whose state oscillates forever.
-        max_iterations: ctx.manifest.config.resolved_max_loop_iterations(),
-    })))
+        let view = ctx.run_view().await?;
+        let Some(held) = crate::artifacts::latest::<TasksFile>(ctx.run_dir, &view.events).await?
+        else {
+            let failure = Failure::NoTasksDocument {
+                tasks_for: node.id.clone(),
+            };
+            let end = fail(ctx, node, failure).await?;
+            return Ok(LoopReady::Ended(end));
+        };
+        registered_here(&held, &view.state)?;
+        // Every task this loop runs is judged the way the run judges it, once,
+        // here: its pre-check, its session's own checks, its close and its
+        // integration all read these criteria — its own, the commands the run
+        // measured, and the tests the run's spec gives it.
+        let holding = ctx
+            .memo
+            .held()
+            .holding(&crate::tasks::measured(&view.state.run));
+        let spec = crate::artifacts::latest::<yunta_core::SpecFile>(ctx.run_dir, &view.events)
+            .await?
+            .map(|held| std::sync::Arc::new(held.document));
+        let (held_by, ledger) = (holding.as_slice(), &view.state.tasks);
+        let tasks = crate::tasks::judged_plan(&held.document, held_by, spec.as_deref(), ledger);
+        // Every task session reads the plan its task belongs to: the design
+        // it names, and the tasks that own what it may not touch.
+        let writer = respecify::writer(ctx, &view.state);
+        let superseded = respecify::superseded(ctx.run_dir, &view.events, spec.as_deref()).await?;
+        let setup = crate::task_cycle::SessionSetup {
+            plan: Some(std::sync::Arc::new(tasks.clone())),
+            spec,
+            held: holding,
+            superseded,
+            ..setup
+        };
+
+        // Absent means the engine's own default, 1 — sequential, deliberately
+        // not config-overridable: token spend multiplies with it, so it's
+        // declared per-workflow, never inherited silently.
+        let concurrency = match &node.kind {
+            NodeKind::Loop { concurrency, .. } => concurrency.unwrap_or(1).max(1),
+            _ => 1,
+        };
+        // Loop-scoped, never workflow/config-scoped: a request is task-specific,
+        // and only a loop node's own tasks can ever write one.
+        let scope_expansion = match &node.kind {
+            NodeKind::Loop {
+                scope_expansion, ..
+            } => scope_expansion.as_ref(),
+            _ => None,
+        };
+
+        Ok(LoopReady::Go(Box::new(LoopPrep {
+            instruction,
+            adapter,
+            setup,
+            document: held.document,
+            writer,
+            tasks,
+            concurrency,
+            scope_expansion,
+            // Stable/run-stable context resolved once and reused across every
+            // task brief this invocation builds; volatile sources re-resolve per
+            // brief.
+            context_memo: super::context_resolve::StableContextMemo::default(),
+            // The only net under a tasks document whose state oscillates forever.
+            max_iterations: ctx.manifest.config.resolved_max_loop_iterations(),
+        })))
+    })
 }
 
 /// The mode a loop's scope requests are decided by: the one it declares, or

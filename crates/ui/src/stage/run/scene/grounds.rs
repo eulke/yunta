@@ -53,6 +53,8 @@ pub(super) fn rests_on(failure: &Failure) -> Grounds {
         Failure::FindingsOpen { .. } | Failure::Interrupted { .. } => Grounds::Failure,
         Failure::ChangesRequested { .. } | Failure::PullRequestClosed { .. } => Grounds::Failure,
         Failure::LoopStalled { .. } | Failure::NoTasksDocument { .. } => Grounds::Failure,
-        Failure::RunnerUnresolved { .. } | Failure::Message { .. } => Grounds::Failure,
+        Failure::RunnerUnresolved { .. }
+        | Failure::CheckoutDrift { .. }
+        | Failure::Message { .. } => Grounds::Failure,
     }
 }

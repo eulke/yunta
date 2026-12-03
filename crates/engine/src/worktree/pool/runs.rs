@@ -56,10 +56,10 @@ impl CheckoutPool {
         };
         let prepared = match Box::pin(self.take(user, base, supervision)).await? {
             Taken::Held(checkout, lease) => {
-                PreparedCheckout::reset_to(
+                PreparedCheckout::reset_run_to(
                     checkout,
                     lease,
-                    Some(&branch),
+                    &branch,
                     base,
                     &self.pathspecs(),
                     supervision,
@@ -72,7 +72,7 @@ impl CheckoutPool {
                     branch: &branch,
                     base,
                 };
-                self.add(listed, &repo, fresh, supervision).await?
+                self.add_clean(listed, &repo, fresh, supervision).await?
             }
         };
         Ok(prepared.into_parts())
@@ -112,11 +112,12 @@ impl CheckoutPool {
                     PreparedCheckout::switch_discarding_changes(&checkout, &switch, supervision)
                         .await?;
                 }
-                PreparedCheckout::prepare(checkout, lease, &self.pathspecs(), supervision).await?
+                PreparedCheckout::prepare_clean(checkout, lease, &self.pathspecs(), supervision)
+                    .await?
             }
             Taken::Nothing { listed } => {
                 let repo = self.repo.clone();
-                self.add(listed, &repo, Fresh::On { branch: &branch }, supervision)
+                self.add_clean(listed, &repo, Fresh::On { branch: &branch }, supervision)
                     .await?
             }
         };

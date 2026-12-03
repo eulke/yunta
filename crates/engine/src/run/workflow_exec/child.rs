@@ -2,7 +2,9 @@
 //! and a child, its promotion successors included, is driven to its next
 //! stop, which is mapped onto the node that holds it.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{
@@ -15,72 +17,79 @@ use yunta_replay::RunState;
 use super::super::node_close::{close_node, fail, fail_with, ChildRun, Close};
 use super::super::node_exec::{cancelled_end, NodeEnd};
 use super::super::promote::PromotionSuccessor;
-use super::super::{RunCtx, RunError, RunTerminal};
+use super::super::{RunCtx, RunError, RunReport, RunTerminal};
 use super::{ended, runs_root, worktrees_root, Step};
 use crate::run_log::RunView;
 
+type ChildEnd<'a> = Pin<Box<dyn Future<Output = Result<NodeEnd, RunError>> + Send + 'a>>;
+type MemberReport<'a> = Pin<Box<dyn Future<Output = Result<RunReport, RunError>> + Send + 'a>>;
+type PromotedStep<'a> = Pin<Box<dyn Future<Output = Result<Step<Member>, RunError>> + Send + 'a>>;
+
 /// Re-enters an existing, unfinished child run — everything it needs is
 /// its own frozen truth (manifest + paths + log), never re-resolved.
-pub(super) async fn resume_child(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    child_id: &RunId,
-    cancel: &CancellationToken,
-) -> Result<NodeEnd, RunError> {
-    let child_run_dir = runs_root(ctx).join(child_id.as_str());
-    let manifest_path = crate::run_dir::manifest_path(&child_run_dir);
-    let child_manifest: Manifest = match super::super::read_manifest(&manifest_path).await {
-        Ok(manifest) => manifest.doc,
-        Err(error) => {
-            return fail(
-                ctx,
-                node,
-                resume_failure(child_id, yunta_core::describe(&error)),
-            )
-            .await;
-        }
-    };
-    let child_tree = match child_manifest.isolation {
-        Isolation::None => ctx.worktree.to_path_buf(),
-        Isolation::Worktree => {
-            // The checkout the child's own log names; a log that names none
-            // was written when a child's tree was named after it.
-            let child_events = ctx.storage.events_for_run(child_id.clone()).await?;
-            let child = RunView::of(child_events).state;
-            let bound = child.run.checkout().map(Path::to_path_buf);
-            let tree = bound.unwrap_or_else(|| {
-                child_manifest
-                    .paths
-                    .as_ref()
-                    .map(|paths| paths.worktrees_root().to_path_buf())
-                    .unwrap_or_else(|| worktrees_root(ctx))
-                    .join(child_id.as_str())
-            });
-            // A checkout given back while the child was parked, or taken
-            // away, is found again on the child's branch.
-            match Box::pin(
-                ctx.pool
-                    .wake_checkout(child_id, &tree, ctx.root_supervision()),
-            )
-            .await
-            {
-                Ok(tree) => tree,
-                Err(e) => return fail(ctx, node, resume_failure(child_id, e.to_string())).await,
+pub(super) fn resume_child<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &'a Node,
+    child_id: &'a RunId,
+    cancel: &'a CancellationToken,
+) -> ChildEnd<'a> {
+    Box::pin(async move {
+        let child_run_dir = runs_root(ctx).join(child_id.as_str());
+        let manifest_path = crate::run_dir::manifest_path(&child_run_dir);
+        let child_manifest: Manifest = match super::super::read_manifest(&manifest_path).await {
+            Ok(manifest) => manifest.doc,
+            Err(error) => {
+                return fail(
+                    ctx,
+                    node,
+                    resume_failure(child_id, yunta_core::describe(&error)),
+                )
+                .await;
             }
-        }
-    };
-    drive_child(
-        ctx,
-        node,
-        Child {
-            id: child_id,
-            manifest: &child_manifest,
-            run_dir: &child_run_dir,
-            tree: &child_tree,
-        },
-        cancel,
-    )
-    .await
+        };
+        let child_tree = match child_manifest.isolation {
+            Isolation::None => ctx.worktree.to_path_buf(),
+            Isolation::Worktree => {
+                // The checkout the child's own log names; a log that names none
+                // was written when a child's tree was named after it.
+                let child_events = ctx.storage.events_for_run(child_id.clone()).await?;
+                let child = RunView::of(child_events).state;
+                let bound = child.run.checkout().map(Path::to_path_buf);
+                let tree = bound.unwrap_or_else(|| {
+                    child_manifest
+                        .paths
+                        .as_ref()
+                        .map(|paths| paths.worktrees_root().to_path_buf())
+                        .unwrap_or_else(|| worktrees_root(ctx))
+                        .join(child_id.as_str())
+                });
+                // A checkout given back while the child was parked, or taken
+                // away, is found again on the child's branch.
+                match ctx
+                    .pool
+                    .wake_checkout(child_id, &tree, ctx.root_supervision())
+                    .await
+                {
+                    Ok(tree) => tree,
+                    Err(e) => {
+                        return fail(ctx, node, resume_failure(child_id, e.to_string())).await;
+                    }
+                }
+            }
+        };
+        drive_child(
+            ctx,
+            node,
+            Child {
+                id: child_id,
+                manifest: &child_manifest,
+                run_dir: &child_run_dir,
+                tree: &child_tree,
+            },
+            cancel,
+        )
+        .await
+    })
 }
 
 /// The failure of a child run that could not be resumed: the step names the
@@ -118,33 +127,35 @@ fn closed_failed(state: &RunState) -> bool {
 /// failure with its spend, and the node's failure names the child it came
 /// from. `child_failure` is the failure the child's own run holds, when it
 /// holds one.
-async fn child_failed(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    (child_id, child_manifest): (&RunId, &Manifest),
+fn child_failed<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &'a Node,
+    (child_id, child_manifest): (&'a RunId, &'a Manifest),
     spent: TokenUsage,
     child_failure: Option<Failure>,
-) -> Result<NodeEnd, RunError> {
-    ctx.emit(
-        Some(&node.id),
-        EventPayload::Children(ChildEvent::Finished(ChildRunFinishedPayload::new(
-            child_id.clone(),
-            child_manifest.workflow_hash.clone(),
-            TerminalState::Failed,
-            spent,
-        ))),
-    )
-    .await?;
-    // The child's failure travels whole, as data, under this node's. Its
-    // diagnostics are not copied up: the child is a run of its own, and its
-    // log is where they are recorded. Flattening one run's evidence into
-    // another's outcome is what turns three levels of composition into a
-    // single unreadable line.
-    let failure = Failure::ChildFailed {
-        child_run: child_id.clone(),
-        child_failure: child_failure.map(Box::new),
-    };
-    fail_with(ctx, node, failure, TokenUsage::default()).await
+) -> ChildEnd<'a> {
+    Box::pin(async move {
+        ctx.emit(
+            Some(&node.id),
+            EventPayload::Children(ChildEvent::Finished(ChildRunFinishedPayload::new(
+                child_id.clone(),
+                child_manifest.workflow_hash.clone(),
+                TerminalState::Failed,
+                spent,
+            ))),
+        )
+        .await?;
+        // The child's failure travels whole, as data, under this node's. Its
+        // diagnostics are not copied up: the child is a run of its own, and its
+        // log is where they are recorded. Flattening one run's evidence into
+        // another's outcome is what turns three levels of composition into a
+        // single unreadable line.
+        let failure = Failure::ChildFailed {
+            child_run: child_id.clone(),
+            child_failure: child_failure.map(Box::new),
+        };
+        fail_with(ctx, node, failure, TokenUsage::default()).await
+    })
 }
 
 /// Executes the child run to its next stop and maps that onto this
@@ -157,60 +168,62 @@ async fn child_failed(
 /// aggregates it into the parent's total exactly once — the node's own
 /// close deliberately carries none); a paused child keeps the node open
 /// and pauses the parent.
-pub(super) async fn drive_child(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    child: Child<'_>,
-    cancel: &CancellationToken,
-) -> Result<NodeEnd, RunError> {
-    let mut member = Member {
-        id: child.id.clone(),
-        manifest: child.manifest.clone(),
-        run_dir: child.run_dir.to_path_buf(),
-        tree: child.tree.to_path_buf(),
-    };
-    loop {
-        let report = run_member(ctx, cancel, &member).await?;
-        // Where the member works as it stopped, which a move may have
-        // taken away from where it began: a successor carries on there.
-        let worked_in = report.tree(&member.tree);
+pub(super) fn drive_child<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &'a Node,
+    child: Child<'a>,
+    cancel: &'a CancellationToken,
+) -> ChildEnd<'a> {
+    Box::pin(async move {
+        let mut member = Member {
+            id: child.id.clone(),
+            manifest: child.manifest.clone(),
+            run_dir: child.run_dir.to_path_buf(),
+            tree: child.tree.to_path_buf(),
+        };
+        loop {
+            let report = run_member(ctx, cancel, &member).await?;
+            // Where the member works as it stopped, which a move may have
+            // taken away from where it began: a successor carries on there.
+            let worked_in = report.tree(&member.tree);
 
-        match report.terminal {
-            // A child re-entered after its own log closed `failed` answers as
-            // finished. The failure that log holds is the one the node fails
-            // with, as it would have from the child's report.
-            RunTerminal::Finished if closed_failed(&report.state) => {
-                let spent = report.state.metrics().tokens;
-                let child_failure = report.state.last_failure();
-                let child = (&member.id, &member.manifest);
-                return child_failed(ctx, node, child, spent, child_failure).await;
-            }
-            RunTerminal::Finished => {
-                let spent = report.state.metrics().tokens;
-                return finished(ctx, node, &member, spent).await;
-            }
-            RunTerminal::Promoted { suggested_mode } => {
-                let spent = report.state.metrics().tokens;
-                let successor =
-                    promoted(ctx, node, &member, worked_in, &suggested_mode, spent).await?;
-                member = match successor {
-                    Step::Proceed(successor) => successor,
-                    Step::Ended(end) => return Ok(end),
-                };
-            }
-            RunTerminal::Failed { failure, .. } => {
-                // A child that closed itself as failed (`defaults.on_failure`)
-                // fails the workflow node — the link records the failure with
-                // its spend, and the failure names the child it came from.
-                let spent = report.state.metrics().tokens;
-                let child = (&member.id, &member.manifest);
-                return child_failed(ctx, node, child, spent, Some(failure)).await;
-            }
-            RunTerminal::Paused { reason } => {
-                return paused(ctx, node, cancel, &member.id, reason).await;
+            match report.terminal {
+                // A child re-entered after its own log closed `failed` answers as
+                // finished. The failure that log holds is the one the node fails
+                // with, as it would have from the child's report.
+                RunTerminal::Finished if closed_failed(&report.state) => {
+                    let spent = report.state.metrics().tokens;
+                    let child_failure = report.state.last_failure();
+                    let child = (&member.id, &member.manifest);
+                    return child_failed(ctx, node, child, spent, child_failure).await;
+                }
+                RunTerminal::Finished => {
+                    let spent = report.state.metrics().tokens;
+                    return finished(ctx, node, &member, spent).await;
+                }
+                RunTerminal::Promoted { suggested_mode } => {
+                    let spent = report.state.metrics().tokens;
+                    let successor =
+                        promoted(ctx, node, &member, worked_in, &suggested_mode, spent).await?;
+                    member = match successor {
+                        Step::Proceed(successor) => successor,
+                        Step::Ended(end) => return Ok(end),
+                    };
+                }
+                RunTerminal::Failed { failure, .. } => {
+                    // A child that closed itself as failed (`defaults.on_failure`)
+                    // fails the workflow node — the link records the failure with
+                    // its spend, and the failure names the child it came from.
+                    let spent = report.state.metrics().tokens;
+                    let child = (&member.id, &member.manifest);
+                    return child_failed(ctx, node, child, spent, Some(failure)).await;
+                }
+                RunTerminal::Paused { reason } => {
+                    return paused(ctx, node, cancel, &member.id, reason).await;
+                }
             }
         }
-    }
+    })
 }
 
 /// The child run the loop of `drive_child` is driving: the run it is at, and
@@ -223,30 +236,39 @@ struct Member {
 }
 
 /// Executes `member` to its next stop, one level deeper than this node's run.
-async fn run_member(
-    ctx: &RunCtx<'_>,
-    cancel: &CancellationToken,
-    member: &Member,
-) -> Result<super::super::RunReport, RunError> {
-    // A person can resume a child by its id, so its parent claims it like any run.
-    let hold = crate::run_hold::hold_run(
-        &member.run_dir,
-        crate::lock::Contention::Refuse,
-        &*ctx.clock,
-        cancel,
-    )
-    .await?;
+fn run_member<'a>(
+    ctx: &'a RunCtx<'_>,
+    cancel: &'a CancellationToken,
+    member: &'a Member,
+) -> MemberReport<'a> {
+    Box::pin(async move {
+        // A person can resume a child by its id, so its parent claims it like any run.
+        let hold = crate::run_hold::hold_run(
+            &member.run_dir,
+            crate::lock::Contention::Refuse,
+            &*ctx.clock,
+            cancel,
+        )
+        .await?;
+        run_depth(ctx, cancel, member, &hold).await
+    })
+}
+
+/// Boxes `execute_run_at_depth` in a plain function so `run_member`'s
+/// own frame holds only the box across the await.
+fn run_depth<'a>(
+    ctx: &'a RunCtx<'_>,
+    cancel: &'a CancellationToken,
+    member: &'a Member,
+    hold: &'a crate::run_hold::RunHold,
+) -> MemberReport<'a> {
     // Boxed for the indirect recursion `execute_run_at_depth` →
     // `execute_node` → here → `execute_run_at_depth`.
-    let future: std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<super::super::RunReport, RunError>> + Send + '_,
-        >,
-    > = Box::pin(super::super::execute_run_at_depth(
+    Box::pin(super::super::execute_run_at_depth(
         super::super::RunEnv {
             run_id: &member.id,
             manifest: &member.manifest,
-            hold: &hold,
+            hold,
             worktree: &member.tree,
             adapters: ctx.adapters,
             storage: ctx.storage,
@@ -267,85 +289,88 @@ async fn run_member(
             observer: ctx.observer.clone(),
         },
         ctx.depth + 1,
-    ));
-    future.await
+    ))
 }
 
 /// The member closed `done`: its spend rides its link, and the node closes on
 /// the child, which hands over every artifact the node declares.
-async fn finished(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    member: &Member,
+fn finished<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &'a Node,
+    member: &'a Member,
     spent: TokenUsage,
-) -> Result<NodeEnd, RunError> {
-    link_finished(ctx, node, member, TerminalState::Done, spent).await?;
-    // Only a child that reached `Done` hands anything over.
-    // A promoted member is not the end of the composition —
-    // its successor inherits everything it held and the loop
-    // goes on — and a failed child fails this node, which
-    // never closes: a run that abandoned its work states no
-    // artifacts for a parent to take over.
-    close_node(
-        ctx,
-        node,
-        Close::new(
-            NodeOutcome::Fact(EngineFact::ChildRunFinished {
-                child: member.id.clone(),
+) -> ChildEnd<'a> {
+    Box::pin(async move {
+        link_finished(ctx, node, member, TerminalState::Done, spent).await?;
+        // Only a child that reached `Done` hands anything over.
+        // A promoted member is not the end of the composition —
+        // its successor inherits everything it held and the loop
+        // goes on — and a failed child fails this node, which
+        // never closes: a run that abandoned its work states no
+        // artifacts for a parent to take over.
+        close_node(
+            ctx,
+            node,
+            Close::new(
+                NodeOutcome::Fact(EngineFact::ChildRunFinished {
+                    child: member.id.clone(),
+                }),
+                yunta_core::events::TokenUsage::default(),
+            )
+            .child(ChildRun {
+                id: &member.id,
+                run_dir: &member.run_dir,
             }),
-            yunta_core::events::TokenUsage::default(),
         )
-        .child(ChildRun {
-            id: &member.id,
-            run_dir: &member.run_dir,
-        }),
-    )
-    .await
+        .await
+    })
 }
 
 /// The member closed `promoted`: its link records the spend, a successor is
 /// created in the tree the member worked in, and the successor becomes the
 /// node's next linked child, to be driven in turn.
-async fn promoted(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    member: &Member,
+fn promoted<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &'a Node,
+    member: &'a Member,
     worked_in: PathBuf,
-    suggested_mode: &ModeName,
+    suggested_mode: &'a ModeName,
     spent: TokenUsage,
-) -> Result<Step<Member>, RunError> {
-    // The chain member's log is closed for good
-    // (`run_finished: promoted` — nothing reopens it) — the
-    // link records it with its spend, and the successor
-    // becomes the node's next linked child.
-    link_finished(ctx, node, member, TerminalState::Promoted, spent).await?;
-    let successor = match create_successor(ctx, member, &worked_in, suggested_mode).await {
-        Ok(successor) => successor,
-        Err(e) => {
-            let engine_error = EngineError::Step {
-                step: EngineStep::ChildSuccessor {
-                    child: member.id.clone(),
-                    mode: suggested_mode.clone(),
-                },
-                report: Some(e.to_string()),
-            };
-            return ended(fail(ctx, node, Failure::EngineFailed { engine_error }).await);
-        }
-    };
-    ctx.emit(
-        Some(&node.id),
-        EventPayload::Children(ChildEvent::Created(ChildRunCreatedPayload {
-            child_run_id: successor.run_id.clone(),
-            child_workflow_hash: successor.manifest.workflow_hash.clone(),
-        })),
-    )
-    .await?;
-    Ok(Step::Proceed(Member {
-        id: successor.run_id,
-        manifest: successor.manifest,
-        run_dir: successor.run_dir,
-        tree: successor.worktree,
-    }))
+) -> PromotedStep<'a> {
+    Box::pin(async move {
+        // The chain member's log is closed for good
+        // (`run_finished: promoted` — nothing reopens it) — the
+        // link records it with its spend, and the successor
+        // becomes the node's next linked child.
+        link_finished(ctx, node, member, TerminalState::Promoted, spent).await?;
+        let successor = match create_successor(ctx, member, &worked_in, suggested_mode).await {
+            Ok(successor) => successor,
+            Err(e) => {
+                let engine_error = EngineError::Step {
+                    step: EngineStep::ChildSuccessor {
+                        child: member.id.clone(),
+                        mode: suggested_mode.clone(),
+                    },
+                    report: Some(e.to_string()),
+                };
+                return ended(fail(ctx, node, Failure::EngineFailed { engine_error }).await);
+            }
+        };
+        ctx.emit(
+            Some(&node.id),
+            EventPayload::Children(ChildEvent::Created(ChildRunCreatedPayload {
+                child_run_id: successor.run_id.clone(),
+                child_workflow_hash: successor.manifest.workflow_hash.clone(),
+            })),
+        )
+        .await?;
+        Ok(Step::Proceed(Member {
+            id: successor.run_id,
+            manifest: successor.manifest,
+            run_dir: successor.run_dir,
+            tree: successor.worktree,
+        }))
+    })
 }
 
 /// Creates the successor a promoted member hands over to, in the tree it worked in.

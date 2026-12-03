@@ -355,6 +355,9 @@ pub(super) async fn execute_batch(
     {
         ctx.memo.forget_failures();
     }
+    if super::node_start::batch_drift_failed(ctx, state, &batch).await? {
+        return Ok(None);
+    }
     // Top-level DAG fan-out never interrupts a still-running sibling the
     // moment one fails — that's `join: any`'s own semantics, scoped to a
     // named `parallel` group, not implicit `max_parallel_nodes` batches — so

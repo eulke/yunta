@@ -443,3 +443,12 @@ fn the_node_a_run_ended_on_shows_its_end_whoever_points_at_it() {
     ));
     assert_eq!(own, "the node's own");
 }
+
+#[test]
+fn checkout_drift_rests_on_failure_grounds() {
+    let failure = Failure::checkout_drift(
+        vec!["f.txt".into()],
+        "line ending mismatch between HEAD and git attributes",
+    );
+    assert_eq!(super::grounds::rests_on(&failure), super::Grounds::Failure);
+}

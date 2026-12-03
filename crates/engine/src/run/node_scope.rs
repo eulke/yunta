@@ -304,25 +304,25 @@ pub(super) async fn scope_violation(
     let Some(result) = audited_diff(ctx, node, staged).await? else {
         return Ok(None);
     };
-    // What no session of the run may write is not the node's scope to
-    // widen: the failure offers no grant, and the work never lands.
-    if !result.denied.is_empty() {
-        let failure = Failure::paths_denied(result.denied, result.denied_by);
-        return Ok(Some(
-            fail_with_staged(ctx, node, failure, tokens, staged).await?,
-        ));
-    }
-    if result.violations.is_empty() {
+    if result.violations.is_empty() && result.denied.is_empty() {
         return Ok(None);
     }
     // A write that reached the diff where nothing but the fence could have
     // stopped it: the adapter answers for it, beside the failure the
-    // violation causes either way.
+    // violation or denial causes either way.
     let (coverage, confinement) = ctx.last_fence(&node.id).await?;
     if let Some(breach) =
         crate::scope::fence_breach(coverage.as_ref(), confinement.as_ref(), &result)
     {
         ctx.record_breach(&node.id, &breach).await?;
+    }
+    // What no session of the run may write is not the node's scope to
+    // widen: the failure offers no grant, and the work never lands.
+    if !result.denied.is_empty() {
+        let failure = Failure::paths_denied_in_unit(result.denied, result.denied_by);
+        return Ok(Some(
+            fail_with_staged(ctx, node, failure, tokens, staged).await?,
+        ));
     }
     let failure = Failure::scope_violated(result.violations);
     Ok(Some(
