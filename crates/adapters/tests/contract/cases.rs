@@ -11,16 +11,21 @@ use yunta_core::fence::Coverage;
 use yunta_core::port::PermissionProfile::{Edit, Full, ReadOnly};
 use yunta_core::port::{AgentEvent, ProbeReport, SessionOpenRequest};
 use yunta_core::process::SearchPath;
-use yunta_core::{sha256_hex, temp_dirs, CliConfig, EditSandbox, Effort, ProviderConfig};
+use yunta_core::{sha256_hex, temp_dirs, CliConfig, Effort, ProviderConfig};
 use yunta_core::{ModelName, RunTool};
+use yunta_sandbox::{SandboxOptions, SandboxPolicy};
 use yunta_testkit_core::adapter::{allow_all_broker, confine, drain_turn, request, turn_request};
 
 use super::subject::{Outcome, Played, Script, Step, Subject};
 
-/// A fresh worktree and the baseline request a case changes one field of.
+/// A fresh worktree inside `dir` (so stub logs in `dir` sit outside `cwd`)
+/// and the baseline request a case changes one field of.
 pub(super) fn fresh() -> (tempfile::TempDir, SessionOpenRequest) {
     let dir = tempfile::tempdir().unwrap();
-    let req = request(dir.path().to_path_buf());
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut req = request(worktree);
+    req.scratch_dir = dir.path().join("scratch");
     (dir, req)
 }
 
@@ -114,17 +119,6 @@ enum Writes {
     Anywhere,
 }
 
-impl Writes {
-    /// The sandbox mode a session that writes this is given.
-    fn mode(self) -> &'static str {
-        match self {
-            Writes::TempOnly | Writes::Artifact => "read-only",
-            Writes::Checkout => "workspace-write",
-            Writes::Anywhere => "danger-full-access",
-        }
-    }
-}
-
 /// The coverage of a confined session whose commands write `dirs`, and the
 /// temporary directories.
 fn widened(dirs: &[PathBuf]) -> Coverage {
@@ -132,39 +126,33 @@ fn widened(dirs: &[PathBuf]) -> Coverage {
     Coverage::WidenedToRoots { roots }
 }
 
-/// Each permission profile, under each way of confining it, gives the same
-/// sandbox mode and fence coverage under every CLI.
+/// Each permission profile gives the same fence coverage under every CLI.
 pub async fn profile_gives_the_same_mode_and_coverage(subject: &dyn Subject) {
     let rows = [
-        (ReadOnly, EditSandbox::default(), Writes::TempOnly),
-        (ReadOnly, EditSandbox::default(), Writes::Artifact),
-        (Edit, EditSandbox::default(), Writes::Checkout),
-        (Edit, EditSandbox::ReadOnly, Writes::TempOnly),
-        (Full, EditSandbox::default(), Writes::Anywhere),
+        (ReadOnly, Writes::TempOnly),
+        (ReadOnly, Writes::Artifact),
+        (Edit, Writes::Checkout),
+        (Full, Writes::Anywhere),
     ];
-    for (profile, edit, writes) in rows {
+    for (profile, writes) in rows {
         let (dir, mut req) = fresh();
+        let worktree = req.cwd.clone();
         let artifact_dir = dir.path().join("run/artifacts");
         if matches!(writes, Writes::Artifact) {
             req.artifact_dir = Some(artifact_dir.clone());
         }
-        confine(&mut req, profile, edit, false, true).expect("the profile is buildable");
+        confine(&mut req, profile, false, true).expect("the profile is buildable");
         let played = subject.play(dir.path(), req, &completed(Vec::new())).await;
         let expected = match writes {
             Writes::TempOnly => widened(&[]),
             Writes::Artifact => widened(&[artifact_dir]),
-            Writes::Checkout => widened(&[dir.path().to_path_buf()]),
+            Writes::Checkout => widened(&[worktree]),
             Writes::Anywhere => Coverage::ToolsOnly,
         };
         let Some(AgentEvent::SessionOpened { fence, .. }) = played.events.first() else {
             panic!("a session opens first");
         };
-        assert_eq!(fence.as_ref(), Some(&expected), "{profile:?}, {edit:?}");
-        if subject.reads_cli_flags() {
-            let sandbox = subject.read_back(&played).sandbox;
-            let mode = writes.mode();
-            assert_eq!(sandbox.as_deref(), Some(mode), "{profile:?}, {edit:?}");
-        }
+        assert_eq!(fence.as_ref(), Some(&expected), "{profile:?}");
     }
 }
 
@@ -238,8 +226,8 @@ pub async fn skills_are_staged_and_taken_back(subject: &dyn Subject) {
         return;
     }
     assert_eq!(staged.len(), 1, "{staged:?}");
-    let link = dir.path().join(&staged[0]);
-    let top = dir.path().join(staged[0].components().next().unwrap());
+    let link = req.cwd.join(&staged[0]);
+    let top = req.cwd.join(staged[0].components().next().unwrap());
     let mut session = adapter.open_session(req, allow_all_broker()).await.unwrap();
     let target = tokio::fs::read_link(&link).await.unwrap();
     assert_eq!(target, skill, "linked while the session lives");
@@ -290,19 +278,33 @@ pub async fn isolated_session_loads_no_user_config(subject: &dyn Subject) {
 /// The network opens only where the confinement leaves it open: for a session
 /// that may write the workspace and asked for it, and for an unconfined one.
 pub async fn network_opens_only_under_workspace_write(subject: &dyn Subject) {
-    for (profile, edit, network, opens) in [
-        (Edit, EditSandbox::WorkspaceWrite, true, true),
-        (Edit, EditSandbox::WorkspaceWrite, false, false),
-        (Edit, EditSandbox::ReadOnly, true, false),
-        (ReadOnly, EditSandbox::default(), true, false),
-        (Full, EditSandbox::default(), true, true),
+    for (profile, network, opens) in [
+        (Edit, true, true),
+        (Edit, false, false),
+        (ReadOnly, true, false),
+        (Full, true, true),
     ] {
-        let played = run(subject, Vec::new(), |req| {
-            confine(req, profile, edit, false, network).expect("the profile is buildable");
-        })
-        .await;
-        let reads = subject.read_back(&played).network;
-        assert_eq!(reads, opens, "{profile:?}, {edit:?}, network {network}");
+        let (dir, mut req) = fresh();
+        confine(&mut req, profile, false, network).expect("the profile is buildable");
+        let policy = SandboxPolicy::from_confinement(
+            &req.confinement,
+            SandboxOptions {
+                cwd: req.cwd.clone(),
+                extra_writable: Vec::new(),
+                extra_readable: Vec::new(),
+                allow_loopback: false,
+            },
+        )
+        .expect("sandbox policy builds");
+        assert_eq!(policy.network(), opens, "{profile:?}, network {network}");
+        let played = subject.play(dir.path(), req, &completed(Vec::new())).await;
+        assert!(
+            matches!(
+                played.events.first(),
+                Some(AgentEvent::SessionOpened { .. })
+            ),
+            "session opens under {profile:?}"
+        );
     }
 }
 
@@ -358,7 +360,7 @@ pub async fn a_crashed_session_ends_the_stream_with_no_terminal_event(subject: &
 /// Settings that do not read refuse the session before anything opens, and say what they are.
 pub async fn a_session_never_opens_under_unreadable_settings(subject: &dyn Subject) {
     let (_dir, req) = fresh();
-    let raw = serde_json::from_str(r#"{"sandbox": "no-such-mode"}"#).unwrap();
+    let raw = serde_json::from_str(r#"{"unknown_setting": "no-such-mode"}"#).unwrap();
     let config = ProviderConfig {
         settings: Some(raw),
         ..Default::default()
@@ -371,7 +373,7 @@ pub async fn a_session_never_opens_under_unreadable_settings(subject: &dyn Subje
         panic!("a session opened under unreadable settings");
     };
     let text = yunta_core::describe(&error);
-    let named = text.contains("cannot read its") && text.contains("no-such-mode");
+    let named = text.contains("settings") && text.contains("unknown_setting");
     assert!(named, "{text}");
 }
 
@@ -389,7 +391,7 @@ pub async fn an_unknown_adapter_setting_is_reported_by_probe(subject: &dyn Subje
         .await
         .unwrap_err();
     let text = yunta_core::describe(&error);
-    let words = ["sandbx", "settings", "sandbox"];
+    let words = ["sandbx", "settings"];
     let named = words.iter().all(|word| text.contains(*word));
     assert!(named, "{text}");
 }

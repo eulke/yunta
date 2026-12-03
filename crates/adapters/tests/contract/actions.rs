@@ -102,9 +102,9 @@ fn tools(inside: String) -> Vec<Case> {
 /// Every case, in a checkout holding `src/lib.rs`, reads as it says under `subject`.
 pub async fn a_tool_call_reads_as_the_same_action_under_every_cli(subject: &dyn Subject) {
     let (dir, req) = fresh();
-    std::fs::create_dir_all(dir.path().join("src")).unwrap();
-    std::fs::write(dir.path().join("src/lib.rs"), "pub fn f() {}\n").unwrap();
-    let inside = dir.path().join("src/lib.rs").display().to_string();
+    std::fs::create_dir_all(req.cwd.join("src")).unwrap();
+    std::fs::write(req.cwd.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+    let inside = req.cwd.join("src/lib.rs").display().to_string();
     let table: Vec<Case> = commands().into_iter().chain(tools(inside)).collect();
     let steps = table.iter().map(|(step, ..)| step.clone()).collect();
     let played = subject.play(dir.path(), req, &completed(steps)).await;

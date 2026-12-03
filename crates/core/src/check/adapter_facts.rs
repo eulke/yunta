@@ -1,11 +1,10 @@
 //! See [`super`]. What a check knows of an adapter this binary builds.
 
-use crate::{Capabilities, EditSandbox};
+use crate::Capabilities;
 
-/// What `check` knows of an adapter this binary builds: what it declares,
-/// and the `sandbox` its settings give an `edit` session.
+/// What `check` knows of an adapter this binary builds: the capabilities
+/// it declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterFacts {
     pub capabilities: Capabilities,
-    pub edit_sandbox: EditSandbox,
 }

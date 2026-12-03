@@ -97,10 +97,10 @@ pub fn service_vars() -> Vec<&'static str> {
 }
 
 /// What every provider configured or built by this binary declares it can do,
-/// and what its sandbox is set to for an `edit` session, each under the settings
-/// the config gives it: what `check` judges a workflow's `permissions:` and
-/// `agent:` against. `None` for a provider this binary does not build: a
-/// capability it cannot see is not one it can call absent.
+/// each under the settings the config gives it: what `check` judges a
+/// workflow's `permissions:` and `agent:` against. `None` for a provider this
+/// binary does not build: a capability it cannot see is not one it can call
+/// absent.
 pub fn declared_facts(config: &ConfigLayer) -> impl Fn(&ProviderId) -> Option<AdapterFacts> {
     let built_facts: Vec<(ProviderId, AdapterFacts)> = merged_provider_configs(config)
         .into_iter()
@@ -108,7 +108,6 @@ pub fn declared_facts(config: &ConfigLayer) -> impl Fn(&ProviderId) -> Option<Ad
         .map(|built| {
             let facts = AdapterFacts {
                 capabilities: built.capabilities(),
-                edit_sandbox: built.edit_sandbox(),
             };
             (built.id().clone(), facts)
         })
@@ -395,7 +394,10 @@ runners:
         let facts = declared_facts(&config)(&id).expect("acp facts");
         assert!(facts.capabilities.run_tools);
         assert!(facts.capabilities.resume_session);
-        assert!(!facts.capabilities.network_isolation);
+        assert_eq!(
+            facts.capabilities.network_isolation,
+            yunta_sandbox::probe(&yunta_core::process::SearchPath::default()).network_isolation
+        );
     }
 
     /// The example a surface offers is a provider that exists, so

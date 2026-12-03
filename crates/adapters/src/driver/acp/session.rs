@@ -1,6 +1,6 @@
 //! Persistent ACP [`AgentSession`] and [`Turn`] implementation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -30,6 +30,7 @@ use super::router::{
 };
 use super::wire::{notification_line, request_line};
 use crate::action::Checkout;
+use crate::driver::policy::OsConfinement;
 
 /// Inputs needed to spawn and initialize an [`AcpSession`].
 pub(super) struct OpenSpec<'a> {
@@ -80,7 +81,8 @@ impl AcpSession {
             broker,
             mode,
         } = spec;
-        let mut io = spawn_stdio_tasks(&id, &binary, args, &env, &req, Arc::clone(&broker)).await?;
+        let (mut io, os) =
+            spawn_stdio_tasks(&id, &binary, args, &env, &req, Arc::clone(&broker)).await?;
         let next_id = AtomicU64::new(1);
         let rpc = RpcClient {
             id: &id,
@@ -93,6 +95,7 @@ impl AcpSession {
             &req,
             &env,
             minimum,
+            os,
             &broker,
             &mode,
             &io.handler_ctx_slot,
@@ -207,17 +210,24 @@ struct StdioIo {
 
 async fn spawn_stdio_tasks(
     id: &ProviderId,
-    binary: &PathBuf,
+    binary: &Path,
     args: Vec<String>,
     env: &SessionEnv,
     req: &SessionOpenRequest,
     broker: Arc<dyn PolicyBroker>,
-) -> Result<StdioIo> {
+) -> Result<(StdioIo, OsConfinement)> {
+    let (wrapped_binary, wrapped_args, os) = crate::driver::policy::wrap_driver_command(
+        id,
+        binary,
+        &args,
+        req,
+        vec![req.scratch_dir.clone()],
+    )?;
     let (handle, stdin, stdout_rx) = subprocess::spawn_stdio(StdioLaunch {
         provider: id.clone(),
-        binary,
+        binary: &wrapped_binary,
         search_path: &req.search_path,
-        args,
+        args: wrapped_args,
         cwd: &req.cwd,
         env,
         redactor: req.redactor(),
@@ -225,7 +235,15 @@ async fn spawn_stdio_tasks(
         held: None,
     })
     .await?;
+    Ok((wire_stdio_tasks(handle, stdin, stdout_rx, broker), os))
+}
 
+fn wire_stdio_tasks(
+    handle: SubprocessHandle,
+    stdin: tokio::process::ChildStdin,
+    stdout_rx: mpsc::UnboundedReceiver<String>,
+    broker: Arc<dyn PolicyBroker>,
+) -> StdioIo {
     let (stdin_tx, stdin_rx) = writer_channel();
     let stdin_closed = Arc::new(AtomicBool::new(false));
     let router_state = Arc::new(Mutex::new(RouterState::new()));
@@ -245,7 +263,7 @@ async fn spawn_stdio_tasks(
         Arc::clone(&handler_tasks),
         broker,
     ));
-    Ok(StdioIo {
+    StdioIo {
         handle,
         stdin_tx,
         stdin_closed,
@@ -254,7 +272,7 @@ async fn spawn_stdio_tasks(
         handler_tasks,
         router_task,
         writer_task,
-    })
+    }
 }
 
 fn enrich_with_stderr(

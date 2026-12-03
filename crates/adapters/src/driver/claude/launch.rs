@@ -57,7 +57,6 @@ pub(super) fn launch_args(
     config: &ProviderConfig,
     req: &SessionOpenRequest,
     resume: Option<&SessionId>,
-    sandbox: Option<serde_json::Value>,
 ) -> Vec<String> {
     let mut args = session_args(req, resume);
     args.extend(config.args.iter().cloned());
@@ -65,7 +64,7 @@ pub(super) fn launch_args(
         req.confinement.profile,
         !req.confinement.roots.is_empty(),
     ));
-    args.extend(fence_args(req, sandbox));
+    args.extend(fence_args(req));
     if req.cli_config == CliConfig::Isolated {
         args.push("--setting-sources".to_string());
         args.push(String::new());
@@ -216,15 +215,11 @@ fn session_args(req: &SessionOpenRequest, resume: Option<&SessionId>) -> Vec<Str
     args
 }
 
-fn fence_args(req: &SessionOpenRequest, sandbox: Option<serde_json::Value>) -> Vec<String> {
+fn fence_args(req: &SessionOpenRequest) -> Vec<String> {
     let mut args = Vec::new();
     for root in &req.confinement.roots {
         args.push("--add-dir".to_string());
         args.push(root.display().to_string());
-    }
-    if let Some(sandbox) = sandbox {
-        args.push("--settings".to_string());
-        args.push(serde_json::json!({ "sandbox": sandbox }).to_string());
     }
     args
 }

@@ -37,30 +37,12 @@ pub(super) fn mock_fixture(turns: &[Script]) -> MockFixture {
     MockFixture::parse_without_a_run(&yaml).expect("the script is a fixture")
 }
 
-/// What a claude-code session asks, read back from its flags and from the
-/// `--settings` document that carries its sandbox.
+/// What a claude-code session asks, read back from its flags.
 pub(super) fn read_claude(played: &Played) -> Asks {
     let argv = &played.argv;
-    let settings: Option<Value> = flag_value(argv, "--settings")
-        .map(|raw| serde_json::from_str(raw).expect("--settings is JSON"));
-    let sandbox = settings.as_ref().and_then(|value| value.get("sandbox"));
-    let worktree = json!(played.cwd);
-    let denies_worktree = sandbox
-        .and_then(|sandbox| sandbox.pointer("/filesystem/denyWrite"))
-        .and_then(Value::as_array)
-        .is_some_and(|denied| denied.contains(&worktree));
-    let mode = match sandbox {
-        None => "danger-full-access",
-        Some(_) if denies_worktree => "read-only",
-        Some(_) => "workspace-write",
-    };
-    let network =
-        sandbox.is_none_or(|sandbox| sandbox.pointer("/network/allowedDomains").is_some());
     let instructions = flag_value(argv, "--append-system-prompt-file")
         .map(|path| std::fs::read_to_string(path).expect("the agent's instructions were written"));
     Asks {
-        sandbox: Some(mode.to_string()),
-        network,
         effort: flag_value(argv, "--effort").map(str::to_string),
         model: flag_value(argv, "--model").map(str::to_string),
         isolated: argv.windows(2).any(

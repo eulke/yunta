@@ -23,9 +23,7 @@ use yunta_core::port::{
     RunToolsEndpoint, SessionOpenRequest, WriteDecision,
 };
 use yunta_core::process::mark::MARK_VAR;
-use yunta_core::{
-    EditSandbox, ProviderConfig, ProviderId, ProviderProtocol, RunTool, Secret, SessionId,
-};
+use yunta_core::{ProviderConfig, ProviderId, ProviderProtocol, RunTool, Secret, SessionId};
 use yunta_testkit_core::adapter::{
     allow_all_broker, child_pid_fifo, confine, drain, drain_for_exit, drain_turn, grandchild_pid,
     request, run_turn, turn_request, wait_until_gone, write_lines,
@@ -229,11 +227,19 @@ fn assert_thread_start_and_turn_inputs(
         Some(&json!("untrusted"))
     );
     assert_eq!(start.pointer("/msg/params/ephemeral"), Some(&json!(false)));
-    assert_eq!(
-        start.pointer("/msg/params/permissions"),
-        Some(&json!("yunta-session"))
-    );
-    assert!(start.pointer("/msg/params/sandbox").is_none());
+    if yunta_sandbox::probe(&yunta_core::process::SearchPath::default()).filesystem_isolation {
+        assert_eq!(
+            start.pointer("/msg/params/sandbox"),
+            Some(&json!("danger-full-access"))
+        );
+        assert!(start.pointer("/msg/params/permissions").is_none());
+    } else {
+        assert_eq!(
+            start.pointer("/msg/params/permissions"),
+            Some(&json!("yunta-session"))
+        );
+        assert!(start.pointer("/msg/params/sandbox").is_none());
+    }
     assert_eq!(
         start.pointer("/msg/params/developerInstructions"),
         Some(&json!("Review like \"Benito\"."))

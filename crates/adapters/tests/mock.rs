@@ -22,8 +22,7 @@ use yunta_core::port::{
     ReviewOutcome, RunToolsEndpoint, SessionOpenRequest, WriteDecision,
 };
 use yunta_core::{
-    Capabilities, Confinement, EditSandbox, FenceLevel, NodeId, RunId, RunTool, Secret, SessionId,
-    ToolNaming,
+    Capabilities, Confinement, FenceLevel, NodeId, RunId, RunTool, Secret, SessionId, ToolNaming,
 };
 use yunta_testkit_core::adapter::{
     allow_all_broker, confine, drain, drain_turn, request, turn_request,

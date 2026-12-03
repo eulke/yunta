@@ -19,10 +19,6 @@ impl Subject for CodexSubject {
         "codex"
     }
 
-    fn reads_cli_flags(&self) -> bool {
-        false
-    }
-
     fn stages_worktree_skills(&self) -> bool {
         false
     }
@@ -91,8 +87,6 @@ impl Subject for CodexSubject {
             })
         });
         Asks {
-            sandbox: None,
-            network: true,
             effort: None,
             model: None,
             isolated: false,

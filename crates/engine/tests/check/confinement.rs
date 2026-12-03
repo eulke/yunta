@@ -19,48 +19,23 @@ fn a_read_only_node_asking_for_the_network_is_refused() {
     );
 }
 
-/// A read-only sandbox closes the network of an edit node's session, so a
-/// node that asks for the network under it is refused.
+/// A bash node opens no session, so a read-only profile does not confine its
+/// network: asking for the network there is not refused.
 #[test]
-fn an_edit_node_asking_for_the_network_under_a_read_only_adapter_is_refused() {
-    let wf = asking_node(
-        "{ id: writer, kind: prompt, runner: planner, prompt: \"edit\", permissions: edit, network: true }",
-    );
-    let config = config_with_runner("planner", 1);
-
-    let errors = check_against(&wf, &config, &|_| {
-        Some(AdapterFacts {
-            capabilities: yunta_core::Capabilities::default(),
-            edit_sandbox: yunta_core::EditSandbox::ReadOnly,
-        })
-    });
-    assert!(
-        errors.iter().any(|e| matches!(
-            e,
-            CheckError::NetworkOpenUnderReadOnly { node } if node.as_str() == "writer"
-        )),
-        "an edit node asking for network under a read-only sandbox is refused: {errors:?}"
-    );
-}
-
-/// A bash node runs no agent session, so the sandbox a runner gives its
-/// sessions does not reach it: asking for the network there is not refused.
-#[test]
-fn a_bash_node_asking_for_the_network_under_a_read_only_sandbox_is_not_refused() {
+fn a_bash_node_asking_for_the_network_under_a_read_only_profile_is_not_refused() {
     let wf = asking_node("{ id: fetch, kind: bash, run: \"true\", network: true }");
     let config = config_with_runner("planner", 1);
 
     let errors = check_against(&wf, &config, &|_| {
         Some(AdapterFacts {
             capabilities: yunta_core::Capabilities::default(),
-            edit_sandbox: yunta_core::EditSandbox::ReadOnly,
         })
     });
     assert!(
         !errors
             .iter()
             .any(|e| matches!(e, CheckError::NetworkOpenUnderReadOnly { .. })),
-        "a node that runs no session is not held to the sandbox of one: {errors:?}"
+        "a node that runs no session is not held to the confinement of one: {errors:?}"
     );
 }
 
@@ -105,34 +80,28 @@ fn a_bash_node_marked_read_only_asking_for_the_network_is_not_refused() {
     );
 }
 
-/// An edit session under an adapter whose sandbox is `danger-full-access`
-/// runs unconfined, so a node that closes its network there is refused; the
-/// same node under a `workspace-write` sandbox is confined and not refused.
+/// A `full` session runs unconfined, so a node that closes its network there
+/// is refused; the same node under `edit` is confined and not refused.
 #[test]
-fn an_edit_node_closing_the_network_under_a_danger_full_access_adapter_is_refused() {
-    let wf = asking_node(
+fn a_full_node_closing_its_network_is_refused_while_an_edit_node_is_confined() {
+    let full_wf = asking_node(
+        "{ id: writer, kind: prompt, runner: planner, prompt: \"edit\", permissions: full, network: false }",
+    );
+    let edit_wf = asking_node(
         "{ id: writer, kind: prompt, runner: planner, prompt: \"edit\", permissions: edit, network: false }",
     );
     let config = config_with_runner("planner", 1);
-    let refused_under = |edit_sandbox: yunta_core::EditSandbox| {
-        check_against(&wf, &config, &|_| {
-            Some(AdapterFacts {
-                capabilities: yunta_core::Capabilities::default(),
-                edit_sandbox,
-            })
-        })
-        .iter()
-        .any(|e| {
-            matches!(e, CheckError::ClosedNetworkUnconfined { node } if node.as_str() == "writer")
-        })
-    };
     assert!(
-        refused_under(yunta_core::EditSandbox::DangerFullAccess),
-        "an edit node closing its network under a danger-full-access sandbox is refused"
+        check(&full_wf, &config).iter().any(|e| {
+            matches!(e, CheckError::ClosedNetworkUnconfined { node } if node.as_str() == "writer")
+        }),
+        "a full node closing its network runs unconfined and is refused"
     );
     assert!(
-        !refused_under(yunta_core::EditSandbox::WorkspaceWrite),
-        "the same node under a workspace-write sandbox is not refused"
+        !check(&edit_wf, &config)
+            .iter()
+            .any(|e| { matches!(e, CheckError::ClosedNetworkUnconfined { .. }) }),
+        "an edit node closing its network is confined and not refused"
     );
 }
 

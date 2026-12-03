@@ -22,7 +22,7 @@ use yunta_core::port::{
     ProviderRuntime, SessionOpenRequest, Turn, TurnRequest,
 };
 use yunta_core::process::signal::{liveness, Liveness};
-use yunta_core::{Confinement, ConfinementInput, EditSandbox, Pid, Unbuildable};
+use yunta_core::{Confinement, ConfinementInput, Pid, Unbuildable};
 
 /// A session open request with nothing declared: the baseline a test varies
 /// one field of, so what it asserts about is the field it set. Its
@@ -34,7 +34,6 @@ pub fn request(cwd: PathBuf) -> SessionOpenRequest {
     // base request never refuses.
     let confinement = Confinement::of(ConfinementInput {
         profile: PermissionProfile::Edit,
-        edit: EditSandbox::default(),
         scoped: false,
         network: yunta_core::network_asked(None, None),
         checkout: &cwd,
@@ -68,19 +67,17 @@ pub fn request(cwd: PathBuf) -> SessionOpenRequest {
     }
 }
 
-/// Resolves `req`'s confinement for the profile, edit sandbox, scope and
-/// network a test states, the way the engine resolves one for a session
-/// with no shared directories. Its artifact directory is the request's.
+/// Resolves `req`'s confinement for the profile, scope and network a test
+/// states, the way the engine resolves one for a session with no shared
+/// directories. Its artifact directory is the request's.
 pub fn confine(
     req: &mut SessionOpenRequest,
     profile: PermissionProfile,
-    edit: EditSandbox,
     scoped: bool,
     network: bool,
 ) -> Result<(), Unbuildable> {
     req.confinement = Confinement::of(ConfinementInput {
         profile,
-        edit,
         scoped,
         network,
         checkout: &req.cwd,

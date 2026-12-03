@@ -23,16 +23,43 @@ mod session;
 mod tests;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use yunta_core::check::CheckError;
 use yunta_core::port::ProbeReport;
+use yunta_core::process::SearchPath;
 use yunta_core::{ConfigKey, ConfigLayer, Detected, MachineAdapters, ProviderId, Workflow};
 use yunta_engine::{CheckoutPool, PoolReport};
 use yunta_render::declare;
 use yunta_render::page::doctor::{AdapterHealth, CheckoutsKeep, Finding, PoolKept};
 
 use crate::{Committer, Error, Project, Remarks, Stop};
+
+fn should_probe_sandbox(search_path: &SearchPath) -> bool {
+    search_path.is_empty()
+        || search_path
+            .dirs()
+            .iter()
+            .any(|dir| dir == Path::new("/usr/bin") || dir == Path::new("/bin"))
+        || search_path.find("sandbox-exec").is_some()
+        || search_path.find("bwrap").is_some()
+}
+
+fn sandbox_finding(search_path: &SearchPath) -> Option<Finding> {
+    if !should_probe_sandbox(search_path) {
+        return None;
+    }
+    let sb = yunta_sandbox::probe(search_path);
+    Some(Finding::Sandbox(
+        yunta_render::page::doctor::SandboxReport {
+            kind: sb.kind.as_str().to_string(),
+            filesystem_isolation: sb.filesystem_isolation,
+            network_isolation: sb.network_isolation,
+            diagnostic: sb.diagnostic,
+        },
+    ))
+}
 
 impl Project {
     /// What every check `doctor` makes of this machine and this project
@@ -47,6 +74,9 @@ impl Project {
     ) -> Result<Vec<Finding>, Error> {
         let mut findings = Vec::new();
         let (healthy, answered) = self.probe_adapters(&mut findings).await;
+        if let Some(sb_finding) = sandbox_finding(&self.workspace.env.path) {
+            findings.push(sb_finding);
+        }
         findings.push(match self.workspace.committer(stop).await? {
             Committer::Named(who) => Finding::Committer {
                 name: who.name,

@@ -67,14 +67,7 @@ outcome: { type: completed, summary: "done" }
         allowed: Some(vec!["src/**".into()]),
         advice: Advice::ReportFinding,
     };
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        true,
-        true,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Edit, true, true).unwrap();
     let broker = judged(&req, &fixture);
     let session = fixture.open_session(req, broker).await.unwrap();
     drain(session).await;

@@ -3801,6 +3801,7 @@ dependencies = [
  "tracing",
  "yunta-core",
  "yunta-render",
+ "yunta-sandbox",
  "yunta-surco",
  "yunta-testkit",
  "yunta-testkit-core",
@@ -3828,6 +3829,7 @@ dependencies = [
  "yunta-engine",
  "yunta-render",
  "yunta-replay",
+ "yunta-sandbox",
  "yunta-storage",
  "yunta-surco",
  "yunta-testkit",
@@ -3898,6 +3900,7 @@ dependencies = [
  "yunta-mcp-protocol",
  "yunta-render",
  "yunta-replay",
+ "yunta-sandbox",
  "yunta-storage",
  "yunta-surco",
  "yunta-testkit",
@@ -3951,6 +3954,16 @@ dependencies = [
  "yunta-replay",
  "yunta-surco",
  "yunta-testkit-core",
+]
+
+[[package]]
+name = "yunta-sandbox"
+version = "0.0.7"
+dependencies = [
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "yunta-core",
 ]
 
 [[package]]

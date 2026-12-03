@@ -171,7 +171,6 @@ fn check_child(
                 .get(adapter)
                 .map(|adapter| yunta_core::check::AdapterFacts {
                     capabilities: adapter.capabilities(),
-                    edit_sandbox: adapter.edit_sandbox(),
                 })
         },
         mounts,

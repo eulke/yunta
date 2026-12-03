@@ -10,6 +10,7 @@ use yunta_core::port::policy_broker::{resolve_canonical_with_suffix, ResolvedTar
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{CommandDecision, PolicyBroker, WriteDecision};
 use yunta_core::process::mark::SessionMark;
+use yunta_core::process::SearchPath;
 use yunta_core::{Confinement, SessionId};
 
 use crate::driver::policy::{authorize_write_paths, verify_write_target};
@@ -27,18 +28,21 @@ pub(super) struct HandlerCtx {
     pub env: SessionEnv,
     pub mark: SessionMark,
     pub confinement: Confinement,
+    pub search_path: SearchPath,
     pub readable_roots: Vec<PathBuf>,
     pub broker: Arc<dyn PolicyBroker>,
     pub terminals: TerminalRegistry,
 }
 
 impl HandlerCtx {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         session_id: SessionId,
         cwd: PathBuf,
         env: SessionEnv,
         mark: SessionMark,
         confinement: Confinement,
+        search_path: SearchPath,
         readable_roots: Vec<PathBuf>,
         broker: Arc<dyn PolicyBroker>,
     ) -> Self {
@@ -48,6 +52,7 @@ impl HandlerCtx {
             env,
             mark,
             confinement,
+            search_path,
             readable_roots,
             broker,
             terminals: TerminalRegistry::new(),
@@ -66,6 +71,7 @@ impl HandlerCtx {
             env: &self.env,
             mark: &self.mark,
             confinement: &self.confinement,
+            search_path: &self.search_path,
             broker: &self.broker,
             registry: &self.terminals,
         }

@@ -7,6 +7,7 @@ mod handlers;
 mod hardening;
 mod lifecycle;
 mod negotiation;
+mod terminal;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -177,4 +178,11 @@ pub(super) async fn open_v2_session(
         .await
         .unwrap();
     (driver, session)
+}
+
+pub(super) fn reverse_rpc_replies(rpc_log: &Path) -> Vec<serde_json::Value> {
+    read_rpc_log(rpc_log)
+        .into_iter()
+        .filter(|e| e.get("direction").and_then(|v| v.as_str()) == Some("reverse_rpc_reply"))
+        .collect()
 }

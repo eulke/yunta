@@ -4,31 +4,30 @@ How Yunta's crates fit and what every run guarantees.
 
 ## A run
 
-`check` refuses what cannot run. The run loop schedules nodes, and a task's cycle opens sessions through the
-port on a provider runtime, each in a pooled checkout. The fence and policy broker judge tool writes, and the
-close judges the diff. Declared criteria decide a task; an agent's word is never evidence. Every fact is in the log.
+`check` refuses what cannot run. The run loop schedules nodes; a task's cycle opens sessions on a provider runtime, each in a pooled checkout. Fence and broker judge writes; close judges the diff. Criteria decide a task; an agent's word is never evidence. Every fact is in the log.
 
 ## Crates
 
 | Crate | Owns | Depends on (`[dependencies]`) |
 |---|---|---|
-| `yunta-surco` | Surco: words, marks, figures, the `Doc` a `Surface` draws, a code lexer | nothing in the workspace |
+| `yunta-surco` | Surco: words, marks, figures, `Doc`, `Surface`, code lexer | nothing in the workspace |
 | `yunta-core` | domain types, the port, shapes, protection | surco |
+| `yunta-sandbox` | OS process confinement from `Confinement` | core |
 | `yunta-storage` | append-only SQLite event log | core |
 | `yunta-replay` | replay, every reading of a run, no IO | core, surco |
 | `yunta-render` | facts and documents in Surco | core, replay, surco |
-| `yunta-adapters` | protocol drivers behind the port | core, render, surco |
+| `yunta-adapters` | protocol drivers behind the port | core, render, sandbox, surco |
 | `yunta-mcp-protocol` | MCP as Yunta speaks it | nothing in the workspace |
-| `yunta-engine` | scheduling, the task cycle | core, storage, replay, mcp-protocol, surco |
-| `yunta-api` | what interfaces ask of Yunta | core, storage, replay, engine, adapters, render, surco |
+| `yunta-engine` | scheduling, the task cycle | core, sandbox, storage, replay, mcp-protocol, surco |
+| `yunta-api` | what interfaces ask of Yunta | core, sandbox, storage, replay, engine, adapters, render, surco |
 | `yunta-mcp` | the control plane an agent asks Yunta through | core, render, api, mcp-protocol, surco |
 | `yunta-ui` | the interface apart from its medium | core, replay, render, api, surco |
 | `yunta-tui` | the application at a terminal | core, ui, surco |
 | `yunta` | the commands | core, replay, render, api, mcp, ui, tui, surco |
-| `yunta-testkit-core` | test scaffolding below the engine | core |
-| `yunta-testkit` | whole-run test harness | core, testkit-core, storage, adapters, engine, surco |
-| `yunta-testkit-ui` | application test world and walk | core, api, ui, render, surco, testkit-core, testkit |
-| `xtask` | smells, the docs checker, schemas | core, surco |
+| `yunta-testkit-core` | test scaffolding | core |
+| `yunta-testkit` | whole-run harness | core, testkit-core, storage, adapters, engine, surco |
+| `yunta-testkit-ui` | app test world and walk | core, api, ui, render, surco, testkit-core, testkit |
+| `xtask` | smells, docs checker, schemas | core, surco |
 
 ## Product rules
 

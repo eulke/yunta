@@ -5,9 +5,69 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use yunta_core::port::policy_broker::{resolve_canonical_with_suffix, ResolvedTarget};
-use yunta_core::port::{PolicyBroker, WriteDecision};
+use yunta_core::port::{PolicyBroker, SessionOpenRequest, WriteDecision};
+use yunta_core::process::subprocess;
 use yunta_core::protected::is_register;
-use yunta_core::{Confinement, SessionId};
+use yunta_core::{AdapterError, Confinement, ProviderId, Result, SessionId};
+use yunta_sandbox::{SandboxError, SandboxOptions, SandboxPolicy};
+
+/// OS-level confinement actually enforced around the spawned driver process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OsConfinement {
+    pub filesystem: bool,
+    pub network: bool,
+}
+
+/// Resolves `binary`, constructs a [`SandboxPolicy`] from `req`, and wraps
+/// `(program, args)` under the host's OS sandbox (degrading with a warning on
+/// Linux if `bwrap` is unavailable or blocked). Returns `(program, args, os)`.
+pub(super) fn wrap_driver_command(
+    id: &ProviderId,
+    binary: &Path,
+    args: &[String],
+    req: &SessionOpenRequest,
+    extra_writable: Vec<PathBuf>,
+) -> Result<(PathBuf, Vec<String>, OsConfinement)> {
+    let resolved = subprocess::resolve_program(id, binary, &req.cwd, &req.search_path)?;
+    let policy = SandboxPolicy::from_confinement(
+        &req.confinement,
+        SandboxOptions {
+            cwd: req.cwd.clone(),
+            extra_writable,
+            extra_readable: Vec::new(),
+            allow_loopback: req.run_tools_endpoint.is_some(),
+        },
+    )
+    .map_err(|err| map_sandbox_error(id, err))?;
+    let wrapped = policy
+        .wrap_parts_or_degrade(&resolved, args, &req.search_path)
+        .map_err(|err| map_sandbox_error(id, err))?;
+    if let Some(reason) = &wrapped.degraded {
+        tracing::warn!(
+            adapter = %id,
+            reason = %reason,
+            "OS sandbox unavailable or partial; continuing with degraded process confinement"
+        );
+    }
+    let os = OsConfinement {
+        filesystem: wrapped.filesystem_confined,
+        network: wrapped.network_confined,
+    };
+    Ok((wrapped.program, wrapped.args, os))
+}
+
+pub(super) fn map_sandbox_error(id: &ProviderId, err: SandboxError) -> AdapterError {
+    match err {
+        SandboxError::Unbuildable(source) => AdapterError::FenceUnbuildable {
+            adapter: id.clone(),
+            source,
+        },
+        other => AdapterError::Adapter {
+            adapter: id.clone(),
+            message: other.to_string(),
+        },
+    }
+}
 
 /// Resolves and verifies that `path` is a safe, non-symlink write target within
 /// `confinement` and outside protected trees and the git register.

@@ -276,13 +276,16 @@ async fn build_runtime_constructs_acp_with_protected_paths_and_probes() {
         protocol: Some(ProviderProtocol::Acp),
         command: Some(stubs::acp()),
         protected_paths: vec![".kimi/**".parse().unwrap()],
-        settings: Some(serde_json::from_str(r#"{"sandbox":"read-only"}"#).unwrap()),
+        settings: Some(serde_json::from_str(r#"{"tool_naming":"bare"}"#).unwrap()),
         ..Default::default()
     };
     let runtime = build_runtime(ProviderId::from("kimi"), &cfg).unwrap();
     assert_eq!(runtime.id().as_str(), "kimi");
     assert_eq!(runtime.own_config().len(), 1);
-    assert_eq!(runtime.edit_sandbox(), yunta_core::EditSandbox::ReadOnly);
+    assert_eq!(
+        runtime.capabilities().tool_naming,
+        yunta_core::ToolNaming::Bare
+    );
     let report = runtime.probe(&SearchPath::default()).await.unwrap();
     assert!(matches!(report, ProbeReport::Healthy { .. }));
 
@@ -401,4 +404,37 @@ async fn v2_false_permission_profiles_custom_agents_and_network_isolation_are_ho
     assert!(!camel.permission_profiles);
     assert!(!camel.custom_agents);
     assert!(!camel.network_isolation);
+}
+
+#[tokio::test]
+async fn closed_network_with_run_tools_degrades_network_isolation_on_linux_and_keeps_it_on_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_script(dir.path(), &json!([]));
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let driver = acp_driver(HashMap::from([(
+        "ACP_STUB_PROTOCOL_MODE".into(),
+        "v2".into(),
+    )]));
+    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    req.run_tools_endpoint = Some(endpoint("tok"));
+    req.confinement.network = false;
+
+    let session = driver.open_session(req, allow_all_broker()).await.unwrap();
+    let negotiated = session.capabilities().expect("negotiated");
+    let minimum = driver.tiered_capabilities().minimum;
+    close_session(session).await;
+
+    let tiered = TieredCapabilities {
+        minimum,
+        negotiated: Some(negotiated),
+    };
+    if cfg!(target_os = "macos") {
+        assert!(negotiated.network_isolation);
+        assert!(!tiered.degraded().contains(&Capability::NetworkIsolation));
+    } else {
+        assert!(!negotiated.network_isolation);
+        if yunta_sandbox::probe(&SearchPath::default()).network_isolation {
+            assert!(tiered.degraded().contains(&Capability::NetworkIsolation));
+        }
+    }
 }

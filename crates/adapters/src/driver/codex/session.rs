@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::stream::{self, BoxStream};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -28,8 +27,10 @@ use super::router::{
     abort_tasks, clear_active_turn, run_router, run_writer, writer_channel, ActiveTurn, RouterDeps,
     RouterState, WriterTx,
 };
+use super::turn::CodexAppServerTurn;
 use super::wire::{request_line, turn_start_params};
 use crate::action::Checkout;
+use crate::driver::policy::OsConfinement;
 
 /// Inputs needed to spawn and initialize a [`CodexAppServerSession`].
 pub(super) struct OpenSpec<'a> {
@@ -70,52 +71,33 @@ impl CodexAppServerSession {
     /// Spawns `codex app-server --stdio`, runs the startup handshake, and
     /// opens or resumes the persistent thread.
     pub(super) async fn open(spec: OpenSpec<'_>) -> Result<Box<dyn AgentSession>> {
-        let OpenSpec {
-            id,
-            binary,
-            args,
-            env,
-            req,
-            minimum,
-            broker,
-            mode,
-        } = spec;
-        let resumed = matches!(mode, OpenMode::Resume(_));
         let next_id = Arc::new(AtomicU64::new(1));
-        let mut io = spawn_stdio_tasks(
-            &id,
-            &binary,
-            args,
-            &env,
-            &req,
-            resumed,
-            Arc::clone(&next_id),
-            Arc::clone(&broker),
-        )
-        .await?;
+        let (io, os) = spawn_stdio_tasks(&spec, Arc::clone(&next_id)).await?;
         let rpc = RpcClient {
-            id: &id,
+            id: &spec.id,
             stdin_tx: &io.stdin_tx,
             router_state: &io.router_state,
             next_id: &next_id,
         };
-        let hs = match establish_session(rpc, &req, minimum, &broker, &mode, &io.handler_ctx_slot)
-            .await
+        let hs = match establish_session(
+            rpc,
+            &spec.req,
+            spec.minimum,
+            &spec.broker,
+            &spec.mode,
+            os,
+            &io.handler_ctx_slot,
+        )
+        .await
         {
             Ok(hs) => hs,
             Err(err) => {
-                drop(io.stdin_tx);
-                abort_tasks(
-                    &io.handler_tasks,
-                    Some(io.router_task),
-                    Some(io.writer_task),
-                );
-                // best-effort: child cleanup after failed startup handshake
-                let _ = io.handle.kill().await;
-                return Err(enrich_with_stderr(err, &io.handle, &req.redactor()));
+                return Err(cleanup_failed_open(io, err, &spec.req.redactor()).await);
             }
         };
-        Ok(Box::new(Self::from_parts(id, req, hs, io, next_id)))
+        Ok(Box::new(Self::from_parts(
+            spec.id, spec.req, hs, io, next_id,
+        )))
     }
 
     fn from_parts(
@@ -226,31 +208,74 @@ struct StdioIo {
     writer_task: JoinHandle<()>,
 }
 
-#[allow(clippy::too_many_arguments)]
+fn extra_writable(req: &SessionOpenRequest, env: &SessionEnv) -> Vec<PathBuf> {
+    let mut paths = vec![req.scratch_dir.clone()];
+    if let Some(codex_home) = env.plain.get("CODEX_HOME") {
+        paths.push(PathBuf::from(codex_home));
+    }
+    if req.cli_config == yunta_core::CliConfig::Inherit {
+        if let Some(home) = env
+            .plain
+            .get("HOME")
+            .map(PathBuf::from)
+            .or_else(|| req.home.clone())
+        {
+            paths.push(home.join(".codex"));
+        }
+    }
+    paths
+}
+
+async fn cleanup_failed_open(
+    mut io: StdioIo,
+    err: AdapterError,
+    redactor: &Redactor,
+) -> AdapterError {
+    drop(io.stdin_tx);
+    abort_tasks(
+        &io.handler_tasks,
+        Some(io.router_task),
+        Some(io.writer_task),
+    );
+    // best-effort: child cleanup after failed startup handshake
+    let _ = io.handle.kill().await;
+    enrich_with_stderr(err, &io.handle, redactor)
+}
+
 async fn spawn_stdio_tasks(
-    id: &ProviderId,
-    binary: &PathBuf,
-    args: Vec<String>,
-    env: &SessionEnv,
-    req: &SessionOpenRequest,
-    resumed: bool,
+    spec: &OpenSpec<'_>,
     next_id: Arc<AtomicU64>,
-    broker: Arc<dyn PolicyBroker>,
-) -> Result<StdioIo> {
+) -> Result<(StdioIo, OsConfinement)> {
+    let resumed = matches!(spec.mode, OpenMode::Resume(_));
+    let (wrapped_binary, wrapped_args, os) = crate::driver::policy::wrap_driver_command(
+        &spec.id,
+        &spec.binary,
+        &spec.args,
+        &spec.req,
+        extra_writable(&spec.req, &spec.env),
+    )?;
     let (handle, stdin, stdout_rx) = subprocess::spawn_stdio(StdioLaunch {
-        provider: id.clone(),
-        binary,
-        search_path: &req.search_path,
-        args,
-        cwd: &req.cwd,
-        env,
-        redactor: req.redactor(),
-        mark: &req.mark,
+        provider: spec.id.clone(),
+        binary: &wrapped_binary,
+        search_path: &spec.req.search_path,
+        args: wrapped_args,
+        cwd: &spec.req.cwd,
+        env: &spec.env,
+        redactor: spec.req.redactor(),
+        mark: &spec.req.mark,
         held: None,
     })
     .await?;
-    Ok(wire_stdio_tasks(
-        handle, stdin, stdout_rx, resumed, next_id, broker,
+    Ok((
+        wire_stdio_tasks(
+            handle,
+            stdin,
+            stdout_rx,
+            resumed,
+            next_id,
+            Arc::clone(&spec.broker),
+        ),
+        os,
     ))
 }
 
@@ -438,57 +463,5 @@ impl AgentSession for CodexAppServerSession {
             self.writer_task.take(),
         );
         self.handle.release().await
-    }
-}
-
-struct CodexAppServerTurn {
-    rx: mpsc::UnboundedReceiver<AgentEvent>,
-    stdin_tx: Option<WriterTx>,
-    session_id: SessionId,
-    router_state: Arc<Mutex<RouterState>>,
-    next_id: Arc<AtomicU64>,
-}
-
-#[async_trait]
-impl Turn for CodexAppServerTurn {
-    fn events(&mut self) -> BoxStream<'_, AgentEvent> {
-        Box::pin(stream::unfold(&mut self.rx, |rx| async move {
-            rx.recv().await.map(|ev| (ev, rx))
-        }))
-    }
-
-    async fn cancel(&mut self) -> Result<()> {
-        let Some(tx) = &self.stdin_tx else {
-            return Ok(());
-        };
-        let turn_id = {
-            let mut state = self
-                .router_state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let Some(turn) = state.active_turn.as_mut() else {
-                return Ok(());
-            };
-            match turn.turn_id.clone() {
-                Some(id) => Some(id),
-                None => {
-                    turn.pending_cancel = true;
-                    None
-                }
-            }
-        };
-        if let Some(turn_id) = turn_id {
-            let rpc_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let line = request_line(
-                rpc_id,
-                "turn/interrupt",
-                json!({
-                    "threadId": self.session_id.as_str(),
-                    "turnId": turn_id,
-                }),
-            );
-            tx.send_and_flush(line).await;
-        }
-        Ok(())
     }
 }

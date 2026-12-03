@@ -1,6 +1,6 @@
 //! Persistent Claude `stream-json` [`AgentSession`] and [`Turn`] implementation.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -27,6 +27,7 @@ use super::router::{
 };
 use super::wire::{interrupt_line, user_turn_line};
 use crate::action::Checkout;
+use crate::driver::policy::OsConfinement;
 
 /// Inputs needed to spawn and initialize a [`ClaudeControlSession`].
 pub(super) struct OpenSpec<'a> {
@@ -79,7 +80,7 @@ impl ClaudeControlSession {
             let _ = session_id.set(sid.clone());
         }
         let next_id = Arc::new(AtomicU64::new(1));
-        let io = spawn_stdio_tasks(
+        let (io, os) = spawn_stdio_tasks(
             &id,
             &binary,
             args,
@@ -89,7 +90,7 @@ impl ClaudeControlSession {
             Arc::clone(&broker),
         )
         .await?;
-        let (hs, io) = run_handshake(&id, &req, minimum, &broker, &mode, &next_id, io).await?;
+        let (hs, io) = run_handshake(&id, &req, minimum, os, &broker, &mode, &next_id, io).await?;
         Ok(Box::new(Self::from_parts(
             id, req, session_id, hs, io, next_id,
         )))
@@ -200,10 +201,12 @@ struct StdioIo {
     writer_task: JoinHandle<()>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_handshake(
     id: &ProviderId,
     req: &SessionOpenRequest,
     minimum: Capabilities,
+    os: OsConfinement,
     broker: &Arc<dyn PolicyBroker>,
     mode: &OpenMode<'_>,
     next_id: &Arc<AtomicU64>,
@@ -215,7 +218,7 @@ async fn run_handshake(
         router_state: &io.router_state,
         next_id,
     };
-    match establish_session(client, req, minimum, broker, mode, &io.handler_ctx_slot).await {
+    match establish_session(client, req, minimum, os, broker, mode, &io.handler_ctx_slot).await {
         Ok(hs) => Ok((hs, io)),
         Err(err) => {
             drop(io.stdin_tx);
@@ -231,20 +234,43 @@ async fn run_handshake(
     }
 }
 
+fn extra_writable(req: &SessionOpenRequest, env: &SessionEnv) -> Vec<PathBuf> {
+    let mut paths = vec![req.scratch_dir.clone()];
+    if let Some(config_dir) = env.plain.get("CLAUDE_CONFIG_DIR") {
+        paths.push(PathBuf::from(config_dir));
+    } else if let Some(home) = env
+        .plain
+        .get("HOME")
+        .map(PathBuf::from)
+        .or_else(|| req.home.clone())
+    {
+        paths.push(home.join(".claude"));
+        paths.push(home.join(".claude.json"));
+    }
+    paths
+}
+
 async fn spawn_stdio_tasks(
     id: &ProviderId,
-    binary: &PathBuf,
+    binary: &Path,
     args: Vec<String>,
     env: &SessionEnv,
     req: &SessionOpenRequest,
     session_id_slot: Arc<OnceLock<SessionId>>,
     broker: Arc<dyn PolicyBroker>,
-) -> Result<StdioIo> {
+) -> Result<(StdioIo, OsConfinement)> {
+    let (wrapped_binary, wrapped_args, os) = crate::driver::policy::wrap_driver_command(
+        id,
+        binary,
+        &args,
+        req,
+        extra_writable(req, env),
+    )?;
     let (handle, stdin, stdout_rx) = subprocess::spawn_stdio(StdioLaunch {
         provider: id.clone(),
-        binary,
+        binary: &wrapped_binary,
         search_path: &req.search_path,
-        args,
+        args: wrapped_args,
         cwd: &req.cwd,
         env,
         redactor: req.redactor(),
@@ -252,12 +278,9 @@ async fn spawn_stdio_tasks(
         held: None,
     })
     .await?;
-    Ok(wire_stdio_tasks(
-        handle,
-        stdin,
-        stdout_rx,
-        session_id_slot,
-        broker,
+    Ok((
+        wire_stdio_tasks(handle, stdin, stdout_rx, session_id_slot, broker),
+        os,
     ))
 }
 

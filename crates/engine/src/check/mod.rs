@@ -29,10 +29,9 @@
 //!
 //! What a node declares of its adapter is checked against what this
 //! binary builds: a declaration no candidate adapter can honor is
-//! refused. An adapter's `sandbox` setting counts the same way: a node
-//! asking for the network under one that keeps its sessions read-only is
-//! refused, and a session that runs unconfined cannot keep its network
-//! closed.
+//! refused. A `read-only` session asking for an open network is
+//! refused, and a `full` session running unconfined cannot keep its
+//! network closed.
 //!
 //! The rules live in families — one submodule per subject; this file owns
 //! the two entries that run them all and the shared re-exports each family
@@ -167,7 +166,7 @@ fn check_declarations(
     check_fanout_scopes(workflow, config, errors);
     check_resume_session(workflow, errors);
     check_ask(workflow, errors);
-    check_network(workflow, config, declared, errors);
+    check_network(workflow, config, errors);
     check_yunta_schema(workflow, errors);
     check_config_defaults(config, errors);
     check_unset_keys(workflow, config, errors);

@@ -14,6 +14,7 @@ mod handshake;
 mod parse;
 mod router;
 mod session;
+mod turn;
 mod wire;
 
 use std::collections::BTreeMap;
@@ -28,9 +29,8 @@ use yunta_core::port::{
 use yunta_core::process::subprocess;
 use yunta_core::process::SearchPath;
 use yunta_core::{
-    AdapterError, Capabilities, CliConfig, Commands, EditSandbox, FenceLevel, ProviderConfig,
-    ProviderId, ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities, ToolNaming,
-    Unbuildable,
+    AdapterError, Capabilities, CliConfig, Commands, FenceLevel, ProviderConfig, ProviderId,
+    ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities, ToolNaming, Unbuildable,
 };
 
 use crate::driver::ProtocolDriver;
@@ -42,7 +42,7 @@ use session::{CodexAppServerSession, OpenSpec};
 pub static ID: ProviderId = ProviderId::from_static("codex");
 
 /// Known keys accepted in `providers.<id>.settings` for Codex providers.
-pub(crate) const KNOWN_SETTINGS: &[&str] = &["sandbox"];
+pub(crate) const KNOWN_SETTINGS: &[&str] = &[];
 
 /// Environment variable carrying the per-run `yunta-run` MCP bearer token.
 pub(super) const TOKEN_VAR: &str = "YUNTA_RUN_TOOLS_TOKEN";
@@ -60,9 +60,7 @@ const VERSION_FLOOR: (u64, u64, u64) = (0, 157, 0);
 /// Typed `settings:` accepted by [`CodexAppServerDriver`].
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct CodexSettings {
-    sandbox: Option<EditSandbox>,
-}
+struct CodexSettings {}
 
 impl CodexSettings {
     fn read(id: &ProviderId, config: &ProviderConfig) -> Result<Self> {
@@ -219,14 +217,6 @@ impl ProtocolDriver for CodexAppServerDriver {
         paths
     }
 
-    fn edit_sandbox(&self) -> EditSandbox {
-        self.settings
-            .as_ref()
-            .ok()
-            .and_then(|s| s.sandbox)
-            .unwrap_or_default()
-    }
-
     fn staged_paths(&self, _req: &SessionOpenRequest) -> Vec<PathBuf> {
         Vec::new()
     }
@@ -303,10 +293,6 @@ impl ProviderRuntime for CodexAppServerDriver {
 
     fn own_config(&self) -> Vec<ScopeGlob> {
         ProtocolDriver::own_config(self)
-    }
-
-    fn edit_sandbox(&self) -> EditSandbox {
-        ProtocolDriver::edit_sandbox(self)
     }
 
     fn service_vars(&self) -> &'static [&'static str] {

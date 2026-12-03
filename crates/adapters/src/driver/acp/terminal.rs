@@ -1,8 +1,10 @@
 //! ACP `terminal/*` client RPC handlers with `PolicyBroker` command
 //! authorization, bounded output capture, and `SessionMark`/pgid cleanup.
 
+mod cwd;
+
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,16 +14,17 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use yunta_core::fence::lexical_absolute;
-use yunta_core::port::policy_broker::{resolve_canonical_with_suffix, ResolvedTarget};
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{CommandDecision, PolicyBroker};
 use yunta_core::process::group::force_kill_group;
 use yunta_core::process::mark::{SessionMark, MARK_VAR};
 use yunta_core::process::signal::{signal_group, Signal};
-use yunta_core::{Commands, Confinement, Pid, SessionId};
+use yunta_core::process::SearchPath;
+use yunta_core::{Confinement, Pid, SessionId};
+use yunta_sandbox::{SandboxOptions, SandboxPolicy};
 
 use super::wire::{NameValue, ERR_INVALID_PARAMS, ERR_POLICY_DENIED, ERR_RESOURCE_NOT_FOUND};
+pub(super) use cwd::resolve_terminal_cwd;
 
 /// Default capture limit (1 MiB) for `terminal/create` when `outputByteLimit` is omitted.
 const DEFAULT_TERMINAL_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -134,61 +137,9 @@ pub(super) struct TerminalEnv<'a> {
     pub env: &'a SessionEnv,
     pub mark: &'a SessionMark,
     pub confinement: &'a Confinement,
+    pub search_path: &'a SearchPath,
     pub broker: &'a Arc<dyn PolicyBroker>,
     pub registry: &'a TerminalRegistry,
-}
-
-/// Resolves `raw_cwd` against `ctx_cwd` and enforces `confinement` when
-/// commands are confined.
-pub(super) fn resolve_terminal_cwd(
-    ctx_cwd: &Path,
-    confinement: &Confinement,
-    raw_cwd: Option<&str>,
-) -> std::result::Result<PathBuf, (i64, String)> {
-    let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(ctx_cwd.to_path_buf());
-    };
-    let raw_path = Path::new(raw);
-    if confinement.commands == Commands::Unconfined {
-        return Ok(lexical_absolute(ctx_cwd, raw_path));
-    }
-    let resolved = ResolvedTarget::resolve(ctx_cwd, raw_path).map_err(|e| {
-        (
-            ERR_POLICY_DENIED,
-            format!("cannot resolve terminal cwd: {e}"),
-        )
-    })?;
-    if resolved.target_is_symlink {
-        return Err((
-            ERR_POLICY_DENIED,
-            format!("refusing terminal cwd through symlink: {raw}"),
-        ));
-    }
-    if resolved.symlink_before_parent_dir {
-        return Err((
-            ERR_POLICY_DENIED,
-            format!("refusing terminal cwd traversing parent after symlink: {raw}"),
-        ));
-    }
-    if resolved.escaped_cwd(ctx_cwd) {
-        return Err((
-            ERR_POLICY_DENIED,
-            format!("terminal cwd escapes worktree: {raw}"),
-        ));
-    }
-    let in_cwd = resolved.canonical.starts_with(&resolved.canonical_cwd);
-    let in_root = confinement
-        .roots
-        .iter()
-        .filter_map(|root| resolve_canonical_with_suffix(root).ok())
-        .any(|root| resolved.canonical.starts_with(&root));
-    if !in_cwd && !in_root {
-        return Err((
-            ERR_POLICY_DENIED,
-            format!("terminal cwd outside session confinement: {raw}"),
-        ));
-    }
-    Ok(resolved.canonical)
 }
 
 pub(super) async fn create(ctx: TerminalEnv<'_>, params: &Value) -> RpcResult {
@@ -220,23 +171,71 @@ pub(super) async fn create(ctx: TerminalEnv<'_>, params: &Value) -> RpcResult {
     let stderr = child.stderr.take();
     let (exit_tx, exit_rx) = watch::channel(None);
     let waiter = spawn_terminal_waiter(child, stdout, stderr, Arc::clone(&buffer), exit_tx);
+    let terminal_id = register_terminal(ctx.registry, raw_pid, buffer, exit_rx, waiter);
+    Ok(json!({ "terminalId": terminal_id }))
+}
 
-    let terminal_id = format!(
-        "term-{}",
-        ctx.registry.next_id.fetch_add(1, Ordering::Relaxed)
-    );
+fn register_terminal(
+    registry: &TerminalRegistry,
+    pgid: Pid,
+    output: Arc<Mutex<TerminalBuffer>>,
+    exit_rx: watch::Receiver<Option<TerminalExitStatus>>,
+    waiter: AbortHandle,
+) -> String {
+    let terminal_id = format!("term-{}", registry.next_id.fetch_add(1, Ordering::Relaxed));
     let handle = Arc::new(TerminalHandle {
-        pgid: raw_pid,
-        output: buffer,
+        pgid,
+        output,
         exit_rx,
         waiter,
     });
-    ctx.registry
+    registry
         .entries
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(terminal_id.clone(), handle);
-    Ok(json!({ "terminalId": terminal_id }))
+    terminal_id
+}
+
+fn wrap_terminal_command(
+    ctx: &TerminalEnv<'_>,
+    req: &TerminalCreateParams,
+) -> std::result::Result<(PathBuf, Vec<String>), (i64, String)> {
+    let policy = SandboxPolicy::from_confinement(
+        ctx.confinement,
+        SandboxOptions {
+            cwd: ctx.cwd.clone(),
+            extra_writable: Vec::new(),
+            extra_readable: Vec::new(),
+            allow_loopback: false,
+        },
+    )
+    .map_err(|e| {
+        (
+            ERR_POLICY_DENIED,
+            format!("failed to confine terminal: {e}"),
+        )
+    })?;
+    let program = ctx
+        .search_path
+        .find(&req.command)
+        .unwrap_or_else(|| PathBuf::from(&req.command));
+    let wrapped = policy
+        .wrap_parts_or_degrade(&program, &req.args, ctx.search_path)
+        .map_err(|e| {
+            (
+                ERR_POLICY_DENIED,
+                format!("failed to confine terminal: {e}"),
+            )
+        })?;
+    if let Some(reason) = &wrapped.degraded {
+        tracing::warn!(
+            command = %req.command,
+            reason = %reason,
+            "OS sandbox unavailable for ACP terminal; continuing with degraded confinement"
+        );
+    }
+    Ok((wrapped.program, wrapped.args))
 }
 
 fn terminal_command(
@@ -276,9 +275,10 @@ fn spawn_terminal_child(
     req: &TerminalCreateParams,
     term_cwd: &PathBuf,
 ) -> std::result::Result<(tokio::process::Child, Pid), (i64, String)> {
+    let (wrapped_program, wrapped_args) = wrap_terminal_command(ctx, req)?;
     let std_cmd = terminal_command(
-        std::path::Path::new(&req.command),
-        &req.args,
+        &wrapped_program,
+        &wrapped_args,
         term_cwd,
         ctx.env,
         &req.env,
