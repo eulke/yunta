@@ -383,7 +383,7 @@ async fn found_message(ctx: &RunCtx<'_>, node: &Node) -> Result<Option<String>, 
 
 /// Whether this run commits what its nodes leave in its tree: only a run
 /// with a worktree of its own.
-fn commits_here(ctx: &RunCtx<'_>) -> bool {
+pub(super) fn commits_here(ctx: &RunCtx<'_>) -> bool {
     ctx.manifest.isolation == Isolation::Worktree
 }
 

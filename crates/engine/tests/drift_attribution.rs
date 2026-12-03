@@ -272,3 +272,36 @@ async fn pooled_worktree_apfs_case_collision_records_failure_and_pauses_with_ret
     assert_drift_events(&bench, "Dup.txt", "case collision");
     assert_drift_escalation(&bench).await;
 }
+
+#[tokio::test]
+async fn scoped_unit_with_failing_required_smudge_filter_records_checkout_drift_zero_tokens() {
+    let bench = Bench::new();
+    std::fs::write(bench.worktree.join("config.secret"), b"secret-value\n").unwrap();
+    git(&bench.worktree, &["add", "config.secret"]);
+    git(&bench.worktree, &["commit", "-q", "-m", "secret blob"]);
+    std::fs::write(
+        bench.worktree.join(".gitattributes"),
+        "*.secret filter=secret\n",
+    )
+    .unwrap();
+    git(&bench.worktree, &["add", ".gitattributes"]);
+    git(&bench.worktree, &["commit", "-q", "-m", "smudge attr"]);
+    git(&bench.worktree, &["config", "filter.secret.clean", "cat"]);
+    git(
+        &bench.worktree,
+        &["config", "filter.secret.smudge", "sh -c 'exit 1'"],
+    );
+    git(
+        &bench.worktree,
+        &["config", "filter.secret.required", "true"],
+    );
+
+    let config = format!("{MOCK_CONFIG}defaults:\n  isolation: none\n");
+    let workflow = "name: smudge-unit\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
+    let report = bench
+        .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", &config)
+        .await;
+    assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
+    assert_drift_events(&bench, "config.secret", "smudge filter");
+    assert_drift_escalation(&bench).await;
+}

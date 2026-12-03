@@ -46,12 +46,11 @@ async fn an_unscoped_node_writing_a_denied_path_fails_and_head_never_holds_it() 
         "{terminal:?}"
     );
     let ci = std::path::PathBuf::from(".github/ci.yml");
+    let expected = Failure::paths_denied_in_unit(vec![ci.clone()], vec![Protection::ProjectDeny]);
+    assert!(!yunta_render::failure::sentence(&expected).contains("undo those changes"));
     assert_eq!(
         failures(&bench.events(), "tidy"),
-        vec![(
-            Failure::paths_denied(vec![ci.clone()], vec![Protection::ProjectDeny]),
-            vec![ci]
-        )]
+        vec![(expected, vec![ci])]
     );
     let head = at_head(&bench);
     assert!(head.contains("notes.txt"), "the rest is committed: {head}");
@@ -185,5 +184,31 @@ nodes:
     assert!(
         head.contains("a.txt") && !head.contains(".github/b.yml"),
         "{head}"
+    );
+}
+
+#[tokio::test]
+async fn an_unscoped_isolation_none_node_writing_a_denied_path_keeps_undo_hint() {
+    let bench = Bench::new();
+    let config = format!("{}defaults:\n  isolation: none\n", denying_ci());
+    let workflow = "name: w\nnodes:\n  - { id: tidy, kind: bash, run: \"mkdir -p .github && echo x > .github/ci.yml\" }\n";
+    let RunReport { terminal, .. } = bench
+        .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", &config)
+        .await;
+
+    assert!(
+        matches!(terminal, RunTerminal::Paused { .. }),
+        "{terminal:?}"
+    );
+    let ci = std::path::PathBuf::from(".github/ci.yml");
+    let expected = Failure::paths_denied(vec![ci.clone()], vec![Protection::ProjectDeny]);
+    assert!(yunta_render::failure::sentence(&expected).contains("undo those changes"));
+    assert_eq!(
+        failures(&bench.events(), "tidy"),
+        vec![(expected, vec![ci])]
+    );
+    assert!(
+        bench.worktree.join(".github/ci.yml").exists(),
+        "denied write remains in user checkout under isolation none"
     );
 }

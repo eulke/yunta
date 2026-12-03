@@ -97,7 +97,7 @@ async fn a_node_after_the_loop_that_changes_an_approved_test_fails_and_its_chang
     );
     assert_eq!(
         failures(&bench.events(), "tamper"),
-        vec![Failure::paths_denied(
+        vec![Failure::paths_denied_in_unit(
             vec![the_test()],
             vec![Protection::ApprovedTest]
         )]
