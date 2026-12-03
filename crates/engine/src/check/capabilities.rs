@@ -10,17 +10,14 @@
 //! run tools has no way to hand over what it declared — so the workflow is
 //! refused here rather than at the node that would have run without it.
 //!
-//! An `edit` session's `sandbox` is the adapter's setting, not a capability:
-//! under a read-only one the session is given no network, so a node that
-//! opens a session and asks for the network is refused where the sandbox is
-//! known. The run's token cap is the other adapter-aware rule: it is checked
+//! The run's token cap is the other adapter-aware rule: it is checked
 //! when a session ends for an adapter that declares no `mid_session_token_cap`,
 //! and [`super::check_warnings`] names those nodes.
 
 use super::*;
 use yunta_core::check::AdapterFacts;
 use yunta_core::port::{absence_of, Absence, PermissionProfile};
-use yunta_core::{Capability, NodePermissions, ProviderId, RunnerName, Worktree};
+use yunta_core::{Capability, NodePermissions, ProviderId, RunnerName};
 
 /// Every node's declarations checked against the adapters its runner
 /// could resolve to. `declared` answers for an adapter this binary
@@ -40,7 +37,7 @@ pub(crate) fn check_adapter_capabilities(
     for (node, group) in workflow.iter_nodes_with_group() {
         let adapters = candidate_adapters(node, config);
         check_profile_and_agent(node, &adapters, declared, errors);
-        check_network_under_read_only(node, &adapters, declared, errors);
+        check_network_under_read_only(node, errors);
         let blackboard_member = group.is_some_and(|group| {
             matches!(
                 group.kind,
@@ -101,30 +98,17 @@ fn check_profile_and_agent(
 }
 
 /// A node that asks for the network and runs read-only is given none, so
-/// its request cannot hold. A `read-only` node is refused on its own word;
-/// an `edit` session is refused when every known candidate runs it under a
-/// read-only `sandbox`. A node that opens no session has no session to run
-/// read-only, so it is not judged here.
-fn check_network_under_read_only(
-    node: &Node,
-    adapters: &[ProviderId],
-    declared: &dyn Fn(&ProviderId) -> Option<AdapterFacts>,
-    errors: &mut Vec<CheckError>,
-) {
+/// its request cannot hold. A `read-only` node is refused on its own word.
+/// A node that opens no session has no session to run read-only, so it is
+/// not judged here.
+fn check_network_under_read_only(node: &Node, errors: &mut Vec<CheckError>) {
     if node.network != Some(true) || !node.opens_session() {
         return;
     }
     let profile = node
         .permissions
         .map_or(PermissionProfile::Edit, NodePermissions::profile);
-    let read_only = match profile {
-        PermissionProfile::ReadOnly => true,
-        PermissionProfile::Edit => all_known_hold(adapters, declared, |facts| {
-            Worktree::of(profile, facts.edit_sandbox, false) == Worktree::Nothing
-        }),
-        PermissionProfile::Full => false,
-    };
-    if read_only {
+    if profile == PermissionProfile::ReadOnly {
         errors.push(CheckError::NetworkOpenUnderReadOnly {
             node: node.id.clone(),
         });

@@ -1,11 +1,11 @@
 //! What a session may write and reach, resolved once.
 //!
-//! A session's sandbox, the judgement its file tools make and the coverage
+//! A session's confinement, the judgement its file tools make and the coverage
 //! the engine reports all answer one question: what the session may write.
-//! [`Confinement::of`] answers it from the profile, the adapter's edit
-//! sandbox, whether the edits are held to a declared scope, and the network,
-//! and every other reader takes that value rather than deciding again. Temp
-//! is not a field: `$TMPDIR` and `/tmp` are writable in every session.
+//! [`Confinement::of`] answers it from the profile, whether the edits are held
+//! to a declared scope, and the network, and every other reader takes that
+//! value rather than deciding again. Temp is not a field: `$TMPDIR` and `/tmp`
+//! are writable in every session.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,18 +17,6 @@ use crate::port::PermissionProfile;
 use crate::protected::Protected;
 use crate::{ScopeGlob, Unbuildable};
 
-/// The adapter's `sandbox` setting for `edit` sessions.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum EditSandbox {
-    #[default]
-    WorkspaceWrite,
-    ReadOnly,
-    DangerFullAccess,
-}
-
 /// What the commands may do; the worktree is what tools may write (judged by the fence's globs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -38,15 +26,13 @@ pub enum Commands {
 }
 
 impl Commands {
-    /// What a session's commands may do under its profile and its adapter's
-    /// `edit` sandbox. Only `full`, and an `edit` session whose sandbox is
-    /// `danger-full-access`, run unconfined. `Confinement::of` and the
-    /// engine's `check` both read this, so they cannot disagree.
-    pub fn of(profile: PermissionProfile, edit: EditSandbox) -> Self {
-        match (profile, edit) {
-            (PermissionProfile::Full, _)
-            | (PermissionProfile::Edit, EditSandbox::DangerFullAccess) => Commands::Unconfined,
-            (PermissionProfile::ReadOnly, _) | (PermissionProfile::Edit, _) => Commands::Confined,
+    /// What a session's commands may do under its profile. Only `full` runs
+    /// unconfined; `read-only` and `edit` run confined. `Confinement::of` and
+    /// the engine's `check` both read this, so they cannot disagree.
+    pub fn of(profile: PermissionProfile) -> Self {
+        match profile {
+            PermissionProfile::Full => Commands::Unconfined,
+            PermissionProfile::ReadOnly | PermissionProfile::Edit => Commands::Confined,
         }
     }
 }
@@ -64,24 +50,21 @@ pub enum Worktree {
 }
 
 impl Worktree {
-    /// What a session's file tools may write under the checkout, under its
-    /// profile and its adapter's `edit` sandbox. A read-only profile, and an
-    /// `edit` session under a read-only sandbox, write nothing; `full` writes
+    /// What a session's file tools may write under the checkout under its
+    /// profile and scope. A read-only profile writes nothing; `full` writes
     /// all. An `edit` session writes the exact files its scope names when its
     /// edits are held to one, and all of them otherwise. `Confinement::of` and
     /// the engine's `check` both read this, so they cannot disagree.
-    pub fn of(profile: PermissionProfile, edit: EditSandbox, scoped: bool) -> Self {
+    pub fn of(profile: PermissionProfile, scoped: bool) -> Self {
         let declared = if scoped {
             Worktree::ExactFiles
         } else {
             Worktree::All
         };
-        match (profile, edit) {
-            (PermissionProfile::ReadOnly, _) | (PermissionProfile::Edit, EditSandbox::ReadOnly) => {
-                Worktree::Nothing
-            }
-            (PermissionProfile::Full, _) => Worktree::All,
-            (PermissionProfile::Edit, _) => declared,
+        match profile {
+            PermissionProfile::ReadOnly => Worktree::Nothing,
+            PermissionProfile::Full => Worktree::All,
+            PermissionProfile::Edit => declared,
         }
     }
 }
@@ -122,7 +105,6 @@ impl PermissionProfile {
 /// What `Confinement::of` reads for one session; the caller gathers it.
 pub struct ConfinementInput<'a> {
     pub profile: PermissionProfile,
-    pub edit: EditSandbox,
     /// Whether the session's edits are held to a declared scope.
     pub scoped: bool,
     pub network: bool,
@@ -140,7 +122,6 @@ impl Confinement {
     pub fn of(input: ConfinementInput<'_>) -> Result<Self, Unbuildable> {
         let ConfinementInput {
             profile,
-            edit,
             scoped,
             network,
             checkout,
@@ -149,8 +130,8 @@ impl Confinement {
             protected,
             git_register,
         } = input;
-        let commands = Commands::of(profile, edit);
-        let worktree = Worktree::of(profile, edit, scoped);
+        let commands = Commands::of(profile);
+        let worktree = Worktree::of(profile, scoped);
         if commands == Commands::Unconfined && !network {
             return Err(Unbuildable::NetworkUnclosable);
         }
@@ -254,13 +235,11 @@ mod tests {
     /// The confinement of a session over the checkout, with no artifact directory.
     fn confine(
         profile: PermissionProfile,
-        edit: EditSandbox,
         network: bool,
         shared_dirs: &[PathBuf],
     ) -> Result<Confinement, Unbuildable> {
         Confinement::of(ConfinementInput {
             profile,
-            edit,
             scoped: false,
             network,
             checkout: &checkout(),
@@ -272,25 +251,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfined_edit_session_that_closes_its_network_is_refused() {
-        let refused = confine(
-            PermissionProfile::Edit,
-            EditSandbox::DangerFullAccess,
-            false,
-            &[],
-        );
+    fn an_unconfined_session_that_closes_its_network_is_refused() {
+        let refused = confine(PermissionProfile::Full, false, &[]);
         assert!(matches!(refused, Err(Unbuildable::NetworkUnclosable)));
     }
 
     #[test]
     fn a_read_only_session_names_temp_in_its_coverage() {
-        let confinement = confine(
-            PermissionProfile::ReadOnly,
-            EditSandbox::default(),
-            true,
-            &[],
-        )
-        .expect("a read-only session is buildable");
+        let confinement = confine(PermissionProfile::ReadOnly, true, &[])
+            .expect("a read-only session is buildable");
         let Coverage::WidenedToRoots { roots } = confinement.coverage(&checkout()) else {
             panic!("a read-only session widens its coverage to the roots it names");
         };
@@ -305,20 +274,14 @@ mod tests {
         let cache = PathBuf::from("/work/cache");
         let read_only = confine(
             PermissionProfile::ReadOnly,
-            EditSandbox::default(),
             false,
             std::slice::from_ref(&cache),
         )
         .expect("a read-only session is buildable");
         assert!(!read_only.roots.contains(&cache));
 
-        let writing = confine(
-            PermissionProfile::Edit,
-            EditSandbox::default(),
-            false,
-            std::slice::from_ref(&cache),
-        )
-        .expect("a writing session is buildable");
+        let writing = confine(PermissionProfile::Edit, false, std::slice::from_ref(&cache))
+            .expect("a writing session is buildable");
         assert!(writing.roots.contains(&cache));
     }
 
@@ -327,7 +290,6 @@ mod tests {
         let inside = checkout().join("cache");
         let refused = confine(
             PermissionProfile::Edit,
-            EditSandbox::default(),
             false,
             std::slice::from_ref(&inside),
         );
@@ -339,17 +301,12 @@ mod tests {
 
     #[test]
     fn a_session_that_writes_no_worktree_is_given_no_network_whatever_it_asks() {
-        let read_only = confine(
-            PermissionProfile::ReadOnly,
-            EditSandbox::default(),
-            true,
-            &[],
-        )
-        .expect("a read-only session is buildable");
+        let read_only = confine(PermissionProfile::ReadOnly, true, &[])
+            .expect("a read-only session is buildable");
         assert!(!read_only.network);
 
-        let writing = confine(PermissionProfile::Edit, EditSandbox::default(), true, &[])
-            .expect("a writing session is buildable");
+        let writing =
+            confine(PermissionProfile::Edit, true, &[]).expect("a writing session is buildable");
         assert!(writing.network);
     }
 
@@ -366,7 +323,6 @@ mod tests {
         let cwd = checkout();
         let confinement = Confinement::of(ConfinementInput {
             profile: PermissionProfile::Edit,
-            edit: EditSandbox::WorkspaceWrite,
             scoped: false,
             network: false,
             checkout: &cwd,
@@ -387,52 +343,27 @@ mod tests {
 
     #[test]
     fn a_checkout_is_fenced_only_under_confined_commands_that_write_no_worktree() {
-        let fenced = |profile, edit| {
-            let confinement = confine(profile, edit, true, &[]).expect("a buildable session");
+        let fenced = |profile| {
+            let confinement = confine(profile, true, &[]).expect("a buildable session");
             ConfinementRecord::of(&confinement).fences_the_checkout()
         };
-        assert!(fenced(
-            PermissionProfile::ReadOnly,
-            EditSandbox::WorkspaceWrite
-        ));
-        assert!(fenced(PermissionProfile::Edit, EditSandbox::ReadOnly));
-        assert!(!fenced(
-            PermissionProfile::Edit,
-            EditSandbox::WorkspaceWrite
-        ));
-        assert!(!fenced(
-            PermissionProfile::Edit,
-            EditSandbox::DangerFullAccess
-        ));
-        assert!(!fenced(PermissionProfile::Full, EditSandbox::ReadOnly));
+        assert!(fenced(PermissionProfile::ReadOnly));
+        assert!(!fenced(PermissionProfile::Edit));
+        assert!(!fenced(PermissionProfile::Full));
     }
 
     #[test]
-    fn a_worktree_is_written_as_its_profile_sandbox_and_scope_allow() {
+    fn a_worktree_is_written_as_its_profile_and_scope_allow() {
         assert_eq!(
-            Worktree::of(
-                PermissionProfile::ReadOnly,
-                EditSandbox::WorkspaceWrite,
-                true
-            ),
+            Worktree::of(PermissionProfile::ReadOnly, true),
             Worktree::Nothing
         );
         assert_eq!(
-            Worktree::of(PermissionProfile::Edit, EditSandbox::ReadOnly, true),
-            Worktree::Nothing
-        );
-        assert_eq!(
-            Worktree::of(PermissionProfile::Edit, EditSandbox::WorkspaceWrite, true),
+            Worktree::of(PermissionProfile::Edit, true),
             Worktree::ExactFiles
         );
-        assert_eq!(
-            Worktree::of(PermissionProfile::Edit, EditSandbox::WorkspaceWrite, false),
-            Worktree::All
-        );
-        assert_eq!(
-            Worktree::of(PermissionProfile::Full, EditSandbox::ReadOnly, false),
-            Worktree::All
-        );
+        assert_eq!(Worktree::of(PermissionProfile::Edit, false), Worktree::All);
+        assert_eq!(Worktree::of(PermissionProfile::Full, false), Worktree::All);
     }
 
     /// A writing session over a checkout under the temporary directory, with
@@ -444,7 +375,6 @@ mod tests {
         let protected = Protected::new(&[], &[]).expect("the fixed set builds");
         let confinement = Confinement::of(ConfinementInput {
             profile: PermissionProfile::Edit,
-            edit: EditSandbox::WorkspaceWrite,
             scoped: false,
             network: false,
             checkout: &cwd,

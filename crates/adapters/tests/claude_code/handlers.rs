@@ -13,7 +13,7 @@ use yunta_core::port::{
     AgentEvent, AgentSession, CommandDecision, PermissionProfile, PolicyBroker, ProviderRuntime,
     SessionOpenRequest, WriteDecision,
 };
-use yunta_core::{EditSandbox, ProviderConfig, ProviderProtocol, SessionId};
+use yunta_core::{ProviderConfig, ProviderProtocol, SessionId};
 use yunta_testkit_core::adapter::{allow_all_broker, confine, request, run_turn};
 
 use super::stub_path;
@@ -268,14 +268,7 @@ async fn can_use_tool_routes_policy_broker_and_gates_tool_use_and_on_file_writte
     let rpc_log = dir.path().join("rpc.jsonl");
     let broker = RecordingBroker::denying(&["secret/"], &["sudo"]);
     let mut req = base_request(dir.path(), &script_path, &rpc_log);
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        false,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Edit, false, false).unwrap();
 
     let mut session = driver().open_session(req, broker.clone()).await.unwrap();
     let events = run_turn(&mut *session, "exercise control").await.unwrap();

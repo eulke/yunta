@@ -89,11 +89,6 @@ pub enum Step {
 /// What an argv asks of its CLI, as its flags say it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asks {
-    /// The sandbox the commands run under. A CLI told no sandbox at all
-    /// runs them unconfined, which is `danger-full-access`.
-    pub sandbox: Option<String>,
-    /// Whether the commands may reach the network.
-    pub network: bool,
     pub effort: Option<String>,
     pub model: Option<String>,
     /// Whether the CLI loads none of the person's own configuration.
@@ -107,12 +102,6 @@ pub struct Asks {
 pub trait Subject: Sync {
     /// The name a case reports under: `claude_code`, `codex` or `mock`.
     fn name(&self) -> &'static str;
-
-    /// Whether this subject launches a CLI process with flags/settings that
-    /// `read_back` can inspect.
-    fn reads_cli_flags(&self) -> bool {
-        true
-    }
 
     /// Whether this subject stages skills via worktree symlinks.
     fn stages_worktree_skills(&self) -> bool {
@@ -180,10 +169,6 @@ impl Subject for MockSubject {
         "mock"
     }
 
-    fn reads_cli_flags(&self) -> bool {
-        false
-    }
-
     fn stages_worktree_skills(&self) -> bool {
         false
     }
@@ -244,8 +229,6 @@ impl Subject for MockSubject {
 
     fn read_back(&self, _played: &Played) -> Asks {
         Asks {
-            sandbox: None,
-            network: true,
             effort: None,
             model: None,
             isolated: false,
@@ -335,7 +318,8 @@ pub(super) fn claude_capabilities() -> Capabilities {
         usage_reporting: true,
         skills: true,
         run_tools: true,
-        network_isolation: true,
+        network_isolation: yunta_sandbox::probe(&yunta_core::process::SearchPath::default())
+            .network_isolation,
         tool_naming: ToolNaming::McpPrefixed,
         mid_session_token_cap: true,
     }
@@ -346,6 +330,7 @@ pub(super) fn claude_capabilities() -> Capabilities {
 fn mock_capabilities() -> Capabilities {
     Capabilities {
         fence: FenceLevel::ToolCalls,
+        network_isolation: true,
         ..claude_capabilities()
     }
 }

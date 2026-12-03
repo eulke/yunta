@@ -6,6 +6,7 @@
 mod handlers;
 mod lifecycle;
 mod negotiation;
+mod terminal;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -154,4 +155,11 @@ pub(super) fn endpoint(token: &str) -> RunToolsEndpoint {
 pub(super) async fn close_session(mut session: Box<dyn AgentSession>) {
     session.kill().await.unwrap();
     session.release().await.unwrap();
+}
+
+pub(super) fn reverse_rpc_replies(rpc_log: &Path) -> Vec<serde_json::Value> {
+    read_rpc_log(rpc_log)
+        .into_iter()
+        .filter(|e| e.get("direction").and_then(|v| v.as_str()) == Some("reverse_rpc_reply"))
+        .collect()
 }

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use yunta_core::fence::{Fence, Verdict};
 use yunta_core::protected::Pathspecs;
 use yunta_core::{Confinement, ContentHash, FormatNote, Redactor, TreeId};
+use yunta_sandbox::{SandboxOptions, SandboxPolicy};
 
 /// Shared wall-clock budget (ms) for one between-turn formatting pass so slow
 /// formatters cannot stall turns indefinitely.
@@ -82,6 +83,7 @@ pub(crate) async fn format_between_turns(req: BetweenTurnsFormat<'_>) -> Vec<For
         taken.extend(covered.iter().cloned());
         if let Some(note) = formatted(
             req.cwd,
+            req.confinement,
             formatter,
             covered,
             deadline,
@@ -212,6 +214,7 @@ async fn is_confined_regular_file(
 /// if anything.
 async fn formatted(
     cwd: &Path,
+    confinement: &Confinement,
     formatter: &Formatter,
     paths: Vec<PathBuf>,
     deadline: Instant,
@@ -219,7 +222,16 @@ async fn formatted(
     supervision: Supervision<'_>,
 ) -> Option<FormatNote> {
     let before = digests(cwd, &paths).await;
-    let run = run_formatter(cwd, formatter, &paths, deadline, redactor, supervision).await;
+    let run = run_formatter(
+        cwd,
+        confinement,
+        formatter,
+        &paths,
+        deadline,
+        redactor,
+        supervision,
+    )
+    .await;
     let after = digests(cwd, &paths).await;
     let changed: Vec<PathBuf> = paths
         .iter()
@@ -233,6 +245,7 @@ async fn formatted(
 /// `formatter`'s command over `paths`, stopped at `deadline`.
 async fn run_formatter(
     cwd: &Path,
+    confinement: &Confinement,
     formatter: &Formatter,
     paths: &[PathBuf],
     deadline: Instant,
@@ -242,6 +255,7 @@ async fn run_formatter(
     let started = Instant::now();
     let spawned = spawned(
         cwd,
+        confinement,
         formatter,
         paths,
         deadline.saturating_duration_since(started),
@@ -262,14 +276,23 @@ async fn run_formatter(
     }
 }
 
-/// `formatter`'s command over `paths`, given `limit` to finish in.
-async fn spawned(
+fn confined_formatter_command(
     cwd: &Path,
+    confinement: &Confinement,
     formatter: &Formatter,
     paths: &[PathBuf],
     limit: Duration,
     supervision: Supervision<'_>,
-) -> Spawned {
+) -> Result<GovernedCommand, yunta_sandbox::SandboxError> {
+    let policy = SandboxPolicy::from_confinement(
+        confinement,
+        SandboxOptions {
+            cwd: cwd.to_path_buf(),
+            extra_writable: Vec::new(),
+            extra_readable: Vec::new(),
+            allow_loopback: false,
+        },
+    )?;
     let script = format!("{} \"$@\"", formatter.command);
     let command = paths
         .iter()
@@ -278,6 +301,34 @@ async fn spawned(
             |command, path| command.arg(path.display().to_string()),
         )
         .timeout(limit);
+    command.wrap_sandbox(&policy, supervision.path)
+}
+
+/// `formatter`'s command over `paths`, given `limit` to finish in.
+async fn spawned(
+    cwd: &Path,
+    confinement: &Confinement,
+    formatter: &Formatter,
+    paths: &[PathBuf],
+    limit: Duration,
+    supervision: Supervision<'_>,
+) -> Spawned {
+    let command =
+        match confined_formatter_command(cwd, confinement, formatter, paths, limit, supervision) {
+            Ok(cmd) => cmd,
+            Err(error) => {
+                tracing::warn!(
+                    formatter = %formatter.run,
+                    error = %error,
+                    "between-turn formatter failed to build sandbox"
+                );
+                return Spawned {
+                    exit_code: -1,
+                    timed_out: false,
+                    lines: vec![error.to_string()],
+                };
+            }
+        };
     match spawn_governed(command, supervision).await {
         Ok(outcome) => {
             let printed = CommandOutput::of(&outcome);

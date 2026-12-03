@@ -17,7 +17,9 @@ use yunta_core::port::{CommandDecision, PolicyBroker};
 use yunta_core::process::group::force_kill_group;
 use yunta_core::process::mark::{SessionMark, MARK_VAR};
 use yunta_core::process::signal::{signal_group, Signal};
-use yunta_core::{Pid, SessionId};
+use yunta_core::process::SearchPath;
+use yunta_core::{Confinement, Pid, SessionId};
+use yunta_sandbox::{SandboxOptions, SandboxPolicy};
 
 use super::wire::{NameValue, ERR_INVALID_PARAMS, ERR_POLICY_DENIED, ERR_RESOURCE_NOT_FOUND};
 
@@ -131,6 +133,8 @@ pub(super) struct TerminalEnv<'a> {
     pub cwd: &'a PathBuf,
     pub env: &'a SessionEnv,
     pub mark: &'a SessionMark,
+    pub confinement: &'a Confinement,
+    pub search_path: &'a SearchPath,
     pub broker: &'a Arc<dyn PolicyBroker>,
     pub registry: &'a TerminalRegistry,
 }
@@ -168,23 +172,71 @@ pub(super) async fn create(ctx: TerminalEnv<'_>, params: &Value) -> RpcResult {
     let stderr = child.stderr.take();
     let (exit_tx, exit_rx) = watch::channel(None);
     let waiter = spawn_terminal_waiter(child, stdout, stderr, Arc::clone(&buffer), exit_tx);
+    let terminal_id = register_terminal(ctx.registry, raw_pid, buffer, exit_rx, waiter);
+    Ok(json!({ "terminalId": terminal_id }))
+}
 
-    let terminal_id = format!(
-        "term-{}",
-        ctx.registry.next_id.fetch_add(1, Ordering::Relaxed)
-    );
+fn register_terminal(
+    registry: &TerminalRegistry,
+    pgid: Pid,
+    output: Arc<Mutex<TerminalBuffer>>,
+    exit_rx: watch::Receiver<Option<TerminalExitStatus>>,
+    waiter: AbortHandle,
+) -> String {
+    let terminal_id = format!("term-{}", registry.next_id.fetch_add(1, Ordering::Relaxed));
     let handle = Arc::new(TerminalHandle {
-        pgid: raw_pid,
-        output: buffer,
+        pgid,
+        output,
         exit_rx,
         waiter,
     });
-    ctx.registry
+    registry
         .entries
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(terminal_id.clone(), handle);
-    Ok(json!({ "terminalId": terminal_id }))
+    terminal_id
+}
+
+fn wrap_terminal_command(
+    ctx: &TerminalEnv<'_>,
+    req: &TerminalCreateParams,
+) -> std::result::Result<(PathBuf, Vec<String>), (i64, String)> {
+    let policy = SandboxPolicy::from_confinement(
+        ctx.confinement,
+        SandboxOptions {
+            cwd: ctx.cwd.clone(),
+            extra_writable: Vec::new(),
+            extra_readable: Vec::new(),
+            allow_loopback: false,
+        },
+    )
+    .map_err(|e| {
+        (
+            ERR_POLICY_DENIED,
+            format!("failed to confine terminal: {e}"),
+        )
+    })?;
+    let program = ctx
+        .search_path
+        .find(&req.command)
+        .unwrap_or_else(|| PathBuf::from(&req.command));
+    let wrapped = policy
+        .wrap_parts_or_degrade(&program, &req.args, ctx.search_path)
+        .map_err(|e| {
+            (
+                ERR_POLICY_DENIED,
+                format!("failed to confine terminal: {e}"),
+            )
+        })?;
+    if let Some(reason) = &wrapped.degraded {
+        tracing::warn!(
+            command = %req.command,
+            reason = %reason,
+            "OS sandbox unavailable for ACP terminal; continuing with degraded confinement"
+        );
+    }
+    Ok((wrapped.program, wrapped.args))
 }
 
 fn spawn_terminal_child(
@@ -192,9 +244,10 @@ fn spawn_terminal_child(
     req: &TerminalCreateParams,
     term_cwd: &PathBuf,
 ) -> std::result::Result<(tokio::process::Child, Pid), (i64, String)> {
-    let mut std_cmd = std::process::Command::new(&req.command);
+    let (wrapped_program, wrapped_args) = wrap_terminal_command(ctx, req)?;
+    let mut std_cmd = std::process::Command::new(&wrapped_program);
     std_cmd
-        .args(&req.args)
+        .args(&wrapped_args)
         .current_dir(term_cwd)
         .envs(&ctx.env.plain)
         .envs(ctx.env.secret.iter().map(|(k, v)| (k, v.expose())))

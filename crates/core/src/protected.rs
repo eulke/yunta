@@ -238,6 +238,18 @@ impl Protected {
             .collect()
     }
 
+    /// Every path held only on the way to a protected tree or link target:
+    /// an ancestor directory or link step whose replacement would redirect
+    /// a lookup elsewhere, though what lies under it is not protected for
+    /// its sake.
+    pub fn on_the_way(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.on_the_way)
+            .filter_map(|entry| entry.glob.exact_path())
+            .collect()
+    }
+
     /// The strictest reason that reaches `glob`: one nobody may grant
     /// outranks the instruction files.
     pub fn reached_by(&self, glob: &ScopeGlob) -> Option<Protection> {

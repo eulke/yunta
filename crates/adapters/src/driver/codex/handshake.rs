@@ -10,6 +10,8 @@ use tokio::sync::{mpsc, oneshot};
 use yunta_core::port::{PolicyBroker, SessionOpenRequest};
 use yunta_core::{AdapterError, Capabilities, ModelName, ProviderId, Result, SessionId};
 
+use crate::driver::policy::OsConfinement;
+
 use super::handlers::HandlerCtx;
 use super::router::RouterState;
 use super::wire::{
@@ -90,6 +92,7 @@ pub(super) async fn establish_session(
     minimum: Capabilities,
     broker: &Arc<dyn PolicyBroker>,
     mode: &OpenMode<'_>,
+    os: OsConfinement,
     handler_ctx_slot: &Arc<OnceLock<Arc<HandlerCtx>>>,
 ) -> Result<HandshakeResult> {
     rpc.call("initialize", initialize_params())
@@ -115,7 +118,7 @@ pub(super) async fn establish_session(
         OpenMode::New => ("thread/start", None),
         OpenMode::Resume(sid) => ("thread/resume", Some(*sid)),
     };
-    let params = thread_params(rpc.id, req, resume_id)?;
+    let params = thread_params(rpc.id, req, resume_id, os)?;
     let result = rpc
         .call(method, params)
         .await
