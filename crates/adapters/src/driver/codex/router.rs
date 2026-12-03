@@ -13,9 +13,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use yunta_core::port::{AgentEvent, PolicyBroker};
 use yunta_core::SessionId;
 
-use super::handlers::{self, verify_write_target, HandlerCtx};
+use super::handlers::{self, HandlerCtx};
 use super::parse::{TokenUsageTracker, TurnParser};
 use super::wire::{self, parse_file_changes, parse_incoming, request_line, Incoming, RpcError};
+use crate::driver::policy::verify_write_target;
 
 pub(super) struct ActiveTurn {
     pub start_req_id: u64,
@@ -266,7 +267,7 @@ async fn notify_written_files(
     };
     let resolved: Vec<PathBuf> = written_paths
         .iter()
-        .filter_map(|p| verify_write_target(ctx, p).ok())
+        .filter_map(|p| verify_write_target(&ctx.cwd, &ctx.confinement, p).ok())
         .collect();
     if !resolved.is_empty() {
         broker.on_file_written(&ctx.session_id, &resolved).await;

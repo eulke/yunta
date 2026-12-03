@@ -47,7 +47,6 @@ use serde::Deserialize;
 use yunta_core::port::{
     AgentSession, PolicyBroker, ProbeReport, ProviderRuntime, RunToolsEndpoint, SessionOpenRequest,
 };
-use yunta_core::process::subprocess::Held;
 use yunta_core::process::SearchPath;
 use yunta_core::{
     AdapterError, AgentName, Capabilities, EditSandbox, FenceLevel, ModelName, ProviderConfig,
@@ -56,7 +55,6 @@ use yunta_core::{
 
 use crate::action::Checkout;
 use crate::driver::ProtocolDriver;
-use crate::mount::MountPlan;
 use crate::session::typed_settings;
 use claims::Claims;
 use session::{MockShared, SessionShared};
@@ -237,8 +235,8 @@ impl ProtocolDriver for MockDriver {
             .unwrap_or_default()
     }
 
-    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
-        MountPlan::of(".claude/skills", req).staged()
+    fn staged_paths(&self, _req: &SessionOpenRequest) -> Vec<PathBuf> {
+        Vec::new()
     }
 
     async fn probe(&self, _search_path: &SearchPath) -> Result<ProbeReport> {
@@ -342,7 +340,7 @@ impl ProviderRuntime for MockDriver {
 }
 
 impl MockDriver {
-    /// Reserves a session slot, installs skill mounts, and returns a [`MockSession`](session::MockSession).
+    /// Reserves a session slot and returns a [`MockSession`](session::MockSession).
     fn open_scripted(
         &self,
         req: SessionOpenRequest,
@@ -354,24 +352,12 @@ impl MockDriver {
             self.config.settings.as_ref(),
             KNOWN_SETTINGS,
         )?;
-        let mounts = MountPlan::of(".claude/skills", &req);
         let session_id = self
             .shared
             .claims
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reserve(resume_as)?;
-        let held: Box<dyn Held> = match mounts.install(&self.id) {
-            Ok(mounts) => Box::new(mounts),
-            Err(err) => {
-                self.shared
-                    .claims
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .cancel_reservation();
-                return Err(err);
-            }
-        };
         let checkout = Checkout::at(&req.cwd);
         self.record_mount(&req);
         record(&self.argvs_seen, vec![self.id.to_string()]);
@@ -381,7 +367,6 @@ impl MockDriver {
             req,
             broker,
             checkout,
-            held,
         }))
     }
 

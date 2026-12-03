@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use tokio::signal::unix::{signal, Signal, SignalKind};
-use yunta_adapters::{ClaudeCodeAdapter, MockDriver};
+use yunta_adapters::{ClaudeControlDriver, MockDriver};
 use yunta_core::port::{AgentEvent, ProviderRuntime, SessionOpenRequest};
 use yunta_core::{Capabilities, FenceLevel, ProviderConfig, RunTool, ToolNaming};
 use yunta_testkit_core::adapter::{allow_all_broker, drain_turn, turn_request, write_lines};
@@ -184,6 +184,10 @@ impl Subject for MockSubject {
         false
     }
 
+    fn stages_worktree_skills(&self) -> bool {
+        false
+    }
+
     fn adapter(&self, config: ProviderConfig) -> Box<dyn ProviderRuntime> {
         Box::new(MockDriver::with_config(mock_fixture(&[idle()]), config))
     }
@@ -268,12 +272,16 @@ impl Subject for ClaudeCodeSubject {
         "claude_code"
     }
 
+    fn stages_worktree_skills(&self) -> bool {
+        false
+    }
+
     fn adapter(&self, mut config: ProviderConfig) -> Box<dyn ProviderRuntime> {
         catch_interrupt();
         if config.command.is_none() {
             config.command = Some(stubs::claude_code());
         }
-        Box::new(ClaudeCodeAdapter::new(&config))
+        Box::new(ClaudeControlDriver::new(&config))
     }
 
     async fn play_with_prompt(
@@ -305,7 +313,7 @@ impl Subject for ClaudeCodeSubject {
     }
 
     fn version(&self) -> &'static str {
-        "2.1.296"
+        "2.1.334"
     }
 
     fn expected_capabilities(&self) -> Capabilities {
@@ -317,11 +325,11 @@ impl Subject for ClaudeCodeSubject {
     }
 }
 
-/// What claude-code declares: filesystem fence and `McpPrefixed` run tools.
+/// What claude-code declares: tool-call fence and `McpPrefixed` run tools.
 pub(super) fn claude_capabilities() -> Capabilities {
     Capabilities {
         resume_session: true,
-        fence: FenceLevel::Filesystem,
+        fence: FenceLevel::ToolCalls,
         permission_profiles: true,
         custom_agents: true,
         usage_reporting: true,
