@@ -98,3 +98,23 @@ fn loopback_http_rejects_userinfo_bypass_and_accepts_ipv6_loopback() {
     assert!(!is_loopback_http("http://example.com/pack.tar.gz"));
     assert!(!is_loopback_http("https://localhost/pack.tar.gz"));
 }
+
+#[test]
+fn named_at_preserves_existing_relative_paths_without_dot_slash_and_keeps_remotes_https() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mypack.tar.gz"), b"tgz").unwrap();
+    std::fs::create_dir_all(root.path().join("vendor/pack")).unwrap();
+
+    let (arc, arc_ref) = PackSource::named_at("mypack.tar.gz", root.path(), None).unwrap();
+    assert_eq!(arc.recorded(), "mypack.tar.gz");
+    assert_eq!(arc_ref, None);
+
+    let (dir, dir_ref) = PackSource::named_at("vendor/pack", root.path(), None).unwrap();
+    assert_eq!(dir.recorded(), "vendor/pack");
+    assert_eq!(dir_ref, None);
+
+    let (remote, rem_ref) =
+        PackSource::named_at("github.com/org/repo@v1.0.0", root.path(), None).unwrap();
+    assert_eq!(remote.recorded(), "https://github.com/org/repo");
+    assert_eq!(rem_ref, Some("v1.0.0"));
+}

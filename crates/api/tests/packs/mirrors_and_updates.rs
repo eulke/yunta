@@ -5,11 +5,13 @@ use std::path::Path;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use yunta_api::{Error, Remark, Stop};
+use yunta_api::{Error, Remark, SetupPack, Stop};
 use yunta_core::refusal::PackRefusal;
-use yunta_core::{sha256_hex, PackOrigin, PackScope};
+use yunta_core::{sha256_hex, Env, PackOrigin, PackScope};
 use yunta_render::refusal::Refused;
-use yunta_testkit::init_repo;
+use yunta_testkit::reference_pack::{out_of_reach, ReferencePack};
+use yunta_testkit::{init_repo, write};
+use yunta_testkit_core::FIXED_VERSION;
 
 use super::{pack_repo, project, read_lock, workspace, write_pack};
 
@@ -253,4 +255,108 @@ async fn org_mirror_with_trailing_slash_beats_user_mirror_without_trailing_slash
         .await
         .unwrap();
     assert_eq!(installed.manifest.version, "9.9.9");
+}
+
+async fn seed_user_fragua(root: &Path) -> (yunta_core::Env, std::path::PathBuf) {
+    let reference = ReferencePack::made(&root.join("upstream/yunta"), FIXED_VERSION);
+    let seed_ws = project(&root.join("seed"), root);
+    let stop = Stop::new();
+    let quiet = |_: Remark| {};
+    seed_ws
+        .packs(PackScope::User)
+        .unwrap()
+        .fetch(
+            SetupPack::released_with(FIXED_VERSION).source(),
+            true,
+            &stop,
+        )
+        .await
+        .unwrap()
+        .install(&quiet, &stop)
+        .await
+        .unwrap();
+    let _ = reference;
+    let nowhere = out_of_reach(&root.join("nowhere"));
+    let mut env = seed_ws.env;
+    env.subprocess_vars = nowhere;
+    (env, root.join("home/packs/yunta/fragua"))
+}
+
+fn ws_with_env(repo: &Path, root: &Path, env: &Env) -> yunta_api::Workspace {
+    let mut ws = project(repo, root);
+    ws.env = env.clone();
+    ws
+}
+
+#[tokio::test]
+async fn setup_pack_promotion_falls_back_to_directory_when_user_lock_corrupt() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, user_pack_dir) = seed_user_fragua(root.path()).await;
+    std::fs::write(root.path().join("home/yunta.lock"), "not: [valid").unwrap();
+    let ws = ws_with_env(&root.path().join("r1"), root.path(), &env);
+    let fetched = SetupPack::released_with(FIXED_VERSION)
+        .fetched_for_the_project(&ws, &Stop::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        fetched.origin(),
+        &PackOrigin::Directory {
+            path: user_pack_dir
+        }
+    );
+}
+
+#[tokio::test]
+async fn setup_pack_promotion_falls_back_to_directory_when_user_lock_hash_mismatches() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, user_pack_dir) = seed_user_fragua(root.path()).await;
+    let mut lock = yunta_core::PackLock::default();
+    lock.packs.insert(
+        "yunta/fragua".parse().unwrap(),
+        yunta_core::PackLockEntry {
+            publisher: "yunta".parse().unwrap(),
+            name: "fragua".parse().unwrap(),
+            origin: PackOrigin::Git {
+                source: "https://example.com/yunta/yunta".to_string(),
+                directory: Some("packs/fragua".to_string()),
+                r#ref: "v1".to_string(),
+                commit: "0123456789abcdef0123456789abcdef01234567".parse().unwrap(),
+            },
+            content_hash: sha256_hex(b"stale"),
+        },
+    );
+    let bytes = yunta_core::persisted::PersistedDoc::of(lock)
+        .write()
+        .unwrap();
+    std::fs::write(root.path().join("home/yunta.lock"), bytes).unwrap();
+    let ws = ws_with_env(&root.path().join("r2"), root.path(), &env);
+    let fetched = SetupPack::released_with(FIXED_VERSION)
+        .fetched_for_the_project(&ws, &Stop::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        fetched.origin(),
+        &PackOrigin::Directory {
+            path: user_pack_dir
+        }
+    );
+}
+
+#[tokio::test]
+async fn setup_pack_promotion_refuses_tampered_user_manifest_as_another_pack() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, user_pack_dir) = seed_user_fragua(root.path()).await;
+    write(
+        &user_pack_dir.join("pack.yaml"),
+        &std::fs::read_to_string(user_pack_dir.join("pack.yaml"))
+            .unwrap()
+            .replace("name: fragua", "name: impostor"),
+    );
+    let ws = ws_with_env(&root.path().join("r3"), root.path(), &env);
+    let err = SetupPack::released_with(FIXED_VERSION)
+        .fetched_for_the_project(&ws, &Stop::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(pack_refusal(err), PackRefusal::AnotherPack { .. }));
 }

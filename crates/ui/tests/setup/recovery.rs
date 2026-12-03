@@ -104,3 +104,77 @@ async fn out_of_reach_workflow_and_recover_fit_60x14_terminal_window() {
     let on_workflow = pane_text(&state);
     assert!(on_workflow.contains("out of reach:"), "{on_workflow}");
 }
+
+async fn install_user_fragua(repo: &std::path::Path, root: &std::path::Path) {
+    let reference = yunta_testkit::reference_pack::ReferencePack::made(
+        &root.join("upstream/yunta"),
+        yunta_testkit_core::FIXED_VERSION,
+    );
+    let ws = super::reaching(repo, root, reference.reached());
+    let stop = yunta_api::Stop::new();
+    let quiet = |_: yunta_api::Remark| {};
+    ws.packs(yunta_core::PackScope::User)
+        .unwrap()
+        .fetch(
+            yunta_api::SetupPack::released_with(yunta_testkit_core::FIXED_VERSION).source(),
+            true,
+            &stop,
+        )
+        .await
+        .unwrap()
+        .install(&quiet, &stop)
+        .await
+        .unwrap();
+}
+
+fn step_to(state: &mut State, key: char, needle: &str) {
+    for _ in 0..20 {
+        let region = main_region(state);
+        if region
+            .lines()
+            .any(|l| l.contains('▸') && l.contains(needle))
+        {
+            return;
+        }
+        pressed(state, Stroke::Insert(key));
+    }
+    panic!("never reached `{needle}`:\n{}", main_region(state));
+}
+
+#[tokio::test]
+async fn out_of_reach_copy_allows_toggling_workflow_row_back_to_every_project() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let repo = never_set_up(root.path());
+    install_user_fragua(&repo, root.path()).await;
+    let performer = Arc::new(Performer::new(
+        out_of_reach(&repo, root.path()),
+        Channel::Tty,
+    ));
+    let (opened, asked) = State::opened(now());
+    let (mut state, _) = drive(opened, asked, &performer, &[]).await;
+    assert!(main_region(&state).contains("among the user's packs"));
+    step_to(&mut state, 'k', "**workflow**");
+    pressing(&mut state, &[Stroke::Enter, Stroke::Left, Stroke::Enter]);
+    step_to(&mut state, 'j', "**write");
+    let asked = state.update(yunta_ui::Input::Stroke(Stroke::Enter));
+    let [yunta_ui::Request::Perform(ticket, _)] = asked.as_slice() else {
+        panic!("expected FetchSetupPackForTheProject: {asked:?}");
+    };
+    let copy_err = Arc::new(yunta_ui::SetupPackFetch::OutOfReach {
+        pack: "yunta/fragua".parse().unwrap(),
+        why: "fatal: simulated offline failure".to_string(),
+    });
+    let _ = state.update(yunta_ui::Input::Outcome(
+        *ticket,
+        yunta_ui::Outcome::SetupPack {
+            fetched: copy_err,
+            held: *ticket,
+        },
+    ));
+    assert!(main_region(&state).contains("**recover**"));
+    step_to(&mut state, 'k', "**workflow**");
+    pressing(&mut state, &[Stroke::Enter, Stroke::Right, Stroke::Enter]);
+    let region = main_region(&state);
+    assert!(region.contains("among the user's packs"), "{region}");
+    assert!(!region.contains("**recover**"), "{region}");
+}

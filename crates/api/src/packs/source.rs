@@ -76,7 +76,7 @@ impl PackSource {
         home: Option<&Path>,
     ) -> Result<(PackSource, Option<&'a str>), Error> {
         let (source, reference) = split_spec_at(spec, from, home);
-        let source = PackSource::read(source)?;
+        let source = PackSource::read_at(source, Some(from), home)?;
         let reference = reference.map(|r| source.reference(r)).transpose()?;
         Ok((source, reference))
     }
@@ -93,7 +93,19 @@ impl PackSource {
     }
 
     /// Parses and validates `<source>[//<directory>]` without `@<ref>`.
+    #[cfg(test)]
     pub(super) fn read(source: &str) -> Result<PackSource, Error> {
+        Self::read_at(source, None, None)
+    }
+
+    /// Parses and validates `<source>[//<directory>]`, preserving relative
+    /// local files and directories under `from` (or `~` under `home`) even
+    /// without a leading `./`.
+    pub(super) fn read_at(
+        source: &str,
+        from: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Result<PackSource, Error> {
         let (repository, written) = split_directory(source);
         if repository.starts_with('-') {
             return Err(refused(PackRefusal::ReadsAsAnOption {
@@ -104,7 +116,7 @@ impl PackSource {
         let directory = validate_directory(source, written)?;
         Ok(PackSource {
             named: source.to_string(),
-            repository: clone_url(repository),
+            repository: clone_url_at(repository, from, home),
             directory,
         })
     }
@@ -402,10 +414,16 @@ fn split_directory(source: &str) -> (&str, Option<&str>) {
 /// Prepends `https://` to a bare `host/path` shorthand while leaving local
 /// paths, scheme URLs, and SSH shorthands untouched.
 fn clone_url(source: &str) -> String {
+    clone_url_at(source, None, None)
+}
+
+fn clone_url_at(source: &str, from: Option<&Path>, home: Option<&Path>) -> String {
     let looks_local = source.starts_with('.') || source.starts_with('/') || source.starts_with('~');
     let has_scheme = source.contains("://");
     let looks_ssh_shorthand = source.contains('@');
-    if looks_local || has_scheme || looks_ssh_shorthand {
+    let exists_locally =
+        from.is_some_and(|from_dir| resolve_local_path(source, from_dir, home).exists());
+    if looks_local || has_scheme || looks_ssh_shorthand || exists_locally {
         source.to_string()
     } else {
         format!("https://{source}")

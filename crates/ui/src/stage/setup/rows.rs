@@ -181,9 +181,10 @@ impl Rows {
         let kept = self.kept();
         match (&self.changing, &self.pointed) {
             (None, SetupRow::Write) => yunta_render::screen::setup_legend(),
-            (None, SetupRow::Workflow | SetupRow::Recover)
-                if self.found.out_of_reach(self.goes()).is_some() =>
-            {
+            (None, SetupRow::Workflow) if self.goes().is_none() => {
+                yunta_render::screen::setup_details_legend()
+            }
+            (None, SetupRow::Recover) if self.found.out_of_reach(self.goes()).is_some() => {
                 yunta_render::screen::setup_details_legend()
             }
             (None, _) => yunta_render::screen::setup_row_legend(),
@@ -277,15 +278,11 @@ impl Rows {
             SetupRow::Name | SetupRow::Base => {
                 self.changing = Some(Changing::Typed(TypedLine::default()));
             }
-            SetupRow::Workflow if self.found.out_of_reach(self.goes()).is_some() => {
-                return Pressed::Details;
-            }
+            SetupRow::Workflow => match self.goes() {
+                Some(chosen) => self.changing = Some(Changing::Workflow { chosen }),
+                None => return Pressed::Details,
+            },
             SetupRow::Recover => return Pressed::Details,
-            SetupRow::Workflow => {
-                if let Some(chosen) = self.goes() {
-                    self.changing = Some(Changing::Workflow { chosen });
-                }
-            }
             SetupRow::Role(runner) => {
                 let draft = self.proposing();
                 let answering = draft.answering();

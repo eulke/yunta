@@ -56,9 +56,11 @@ impl MirrorTable {
         if let Some(dir) = directory {
             let full = format!("{canonical_repo}//{dir}");
             for (prefix, target) in &self.entries {
-                if let Some(rest) = match_prefix(&full, prefix) {
-                    let joined = join_target(target, rest);
-                    return Some(split_target_dir(&joined));
+                if has_subdir(prefix) {
+                    if let Some(rest) = match_prefix(&full, prefix) {
+                        let joined = join_target(target, rest);
+                        return Some(split_target_dir(&joined));
+                    }
                 }
             }
         }
@@ -70,6 +72,12 @@ impl MirrorTable {
         }
         None
     }
+}
+
+/// Whether `prefix` names a `//<subdir>` after any URL scheme.
+fn has_subdir(prefix: &str) -> bool {
+    let after_scheme = prefix.find("://").map_or(0, |s| s + "://".len());
+    prefix[after_scheme..].contains("//")
 }
 
 /// Trims trailing `/` from non-empty mirror prefixes so `"prefix/"` and
@@ -186,6 +194,44 @@ mod tests {
             table.rewrite("https://github.com/foobar", None),
             None,
             "foo must never match foobar"
+        );
+    }
+
+    #[test]
+    fn mirror_table_composes_target_subdir_and_does_not_match_ssh_shorthand_for_https_rule() {
+        let root = tempfile::tempdir().unwrap();
+        let org = root.path().join("org.yaml");
+        let home = root.path().join("home");
+        write_layer(
+            &org,
+            "packs:\n  mirrors:\n    \"https://github.com/acme/mono\": \"https://mirror.corp/mono.git//vendor\"\n",
+        );
+        let env = Env {
+            home: Some(home.clone()),
+            yunta_home: Some(home),
+            org_config: Some(org),
+            ..Env::default()
+        };
+
+        let table = MirrorTable::of(&env).unwrap();
+        assert_eq!(
+            table.rewrite("https://github.com/acme/mono", Some("packs/review")),
+            Some((
+                "https://mirror.corp/mono.git".to_string(),
+                Some("vendor/packs/review".to_string())
+            ))
+        );
+        assert_eq!(
+            table.rewrite("https://github.com/acme/mono", None),
+            Some((
+                "https://mirror.corp/mono.git".to_string(),
+                Some("vendor".to_string())
+            ))
+        );
+        assert_eq!(
+            table.rewrite("git@github.com:acme/mono.git", None),
+            None,
+            "SSH shorthand must not match https:// mirror prefix"
         );
     }
 }

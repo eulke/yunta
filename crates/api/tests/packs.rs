@@ -31,6 +31,8 @@ mod mirrors_and_updates;
 mod reaching_past;
 #[path = "packs/transports.rs"]
 mod transports;
+#[path = "packs/transports_limits.rs"]
+mod transports_limits;
 
 /// How long the test gives the install to write before it looks: many polls
 /// of a waiting pack command, and far longer than a local clone, vendor and
