@@ -25,6 +25,7 @@ mod check_retry;
 mod check_scope_expansion;
 mod checkout_choice;
 mod checkout_drift;
+mod checkout_drift_smudge;
 mod checkout_pool;
 mod checkout_pool_shared;
 mod commit_trailers;

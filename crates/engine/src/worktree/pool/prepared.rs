@@ -56,8 +56,43 @@ impl PreparedCheckout {
             None => switch.push("--detach"),
         }
         switch.push(base.as_str());
-        git::change(&checkout, Effect::Metadata, &switch, supervision).await?;
+        Self::switch_discarding_changes(&checkout, &switch, supervision).await?;
         Self::prepare(checkout, lease, covered, supervision).await
+    }
+
+    /// Runs `git switch --discard-changes` on `checkout`, mapping required
+    /// `clean` or `smudge` filter failures into [`WorktreeError::CheckoutDrift`].
+    pub(super) async fn switch_discarding_changes(
+        checkout: &Path,
+        args: &[&str],
+        supervision: Supervision<'_>,
+    ) -> Result<(), WorktreeError> {
+        if let Err(git_err) = git::change(checkout, Effect::Metadata, args, supervision).await {
+            if let Some(drift) =
+                Self::filter_failure_drift(checkout, checkout, &git_err, supervision).await
+            {
+                return Err(drift);
+            }
+            return Err(git_err.into());
+        }
+        Ok(())
+    }
+
+    /// Attributes a git checkout or status failure caused by a failing required
+    /// filter (`clean` / `smudge` / external filter) as `CheckoutDrift`.
+    pub(super) async fn filter_failure_drift(
+        attr_root: &Path,
+        report_path: &Path,
+        git_err: &git::GitError,
+        supervision: Supervision<'_>,
+    ) -> Option<WorktreeError> {
+        let files = filter_failure_files(attr_root, git_err, supervision).await?;
+        let reason = filter_failure_reason(git_err).to_string();
+        Some(WorktreeError::CheckoutDrift {
+            path: report_path.to_path_buf(),
+            files,
+            reason,
+        })
     }
 
     /// Cleans an already-switched checkout in place and verifies that it
@@ -106,12 +141,11 @@ async fn verify_round_trip(
     let files = match git::dirty_paths(checkout, supervision).await {
         Ok(files) => files,
         Err(git_err) => {
-            if let Some(files) = filter_failure_files(checkout, &git_err, supervision).await {
-                return Err(WorktreeError::CheckoutDrift {
-                    path: checkout.to_path_buf(),
-                    files,
-                    reason: "clean filter fails on checked-out content".to_string(),
-                });
+            if let Some(drift) =
+                PreparedCheckout::filter_failure_drift(checkout, checkout, &git_err, supervision)
+                    .await
+            {
+                return Err(drift);
             }
             return Err(git_err.into());
         }
@@ -149,6 +183,19 @@ pub(super) async fn filter_failure_files(
         files = filtered_tracked_files(checkout, supervision).await;
     }
     Some(files)
+}
+
+fn filter_failure_reason(git_err: &git::GitError) -> &'static str {
+    let git::Cause::Exit { stderr, .. } = &git_err.cause else {
+        return "filter fails on checked-out content";
+    };
+    if stderr.contains("smudge filter") {
+        "smudge filter fails on checked-out content"
+    } else if stderr.contains("clean filter") {
+        "clean filter fails on checked-out content"
+    } else {
+        "filter fails on checked-out content"
+    }
 }
 
 fn parse_filter_failure_paths(stderr: &str) -> Vec<PathBuf> {

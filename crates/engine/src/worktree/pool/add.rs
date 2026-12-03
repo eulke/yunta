@@ -97,6 +97,15 @@ async fn make(
             crate::worktree::undo_half_added(&held, repo, path, made, supervision).await;
             Err(stopped)
         }
+        Err(WorktreeError::Git(git_err)) => {
+            if let Some(drift) =
+                PreparedCheckout::filter_failure_drift(repo, path, &git_err, supervision).await
+            {
+                crate::worktree::undo_half_added(&held, repo, path, made, supervision).await;
+                return Err(drift);
+            }
+            Err(WorktreeError::Git(git_err))
+        }
         added => added,
     }
 }

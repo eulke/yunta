@@ -69,7 +69,7 @@ impl CheckoutPool {
 /// Reads `.git` directly so taking a held checkout spends no extra git
 /// subprocess; falls back to `git rev-parse --git-path index.lock` when `.git`
 /// cannot be read directly.
-async fn clear_stopped_git(
+pub(super) async fn clear_stopped_git(
     checkout: &Path,
     supervision: Supervision<'_>,
 ) -> Result<(), WorktreeError> {

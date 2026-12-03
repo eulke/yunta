@@ -109,13 +109,8 @@ impl CheckoutPool {
                     crate::git::read(&checkout, &["branch", "--show-current"], supervision).await?;
                 if on.trim() != branch {
                     let switch = ["switch", "--discard-changes", "-q", branch.as_str()];
-                    crate::git::change(
-                        &checkout,
-                        crate::git::Effect::Metadata,
-                        &switch,
-                        supervision,
-                    )
-                    .await?;
+                    PreparedCheckout::switch_discarding_changes(&checkout, &switch, supervision)
+                        .await?;
                 }
                 PreparedCheckout::prepare(checkout, lease, &self.pathspecs(), supervision).await?
             }
