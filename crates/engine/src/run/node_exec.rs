@@ -143,7 +143,6 @@ async fn node_unit(
     }
     let base = crate::worktree::snapshot_commit(
         ctx.worktree,
-        &crate::run_dir::index_for(ctx.run_dir, &who),
         &CommitMessage::of_unit_start(ctx.run_id, &node.id).text(),
         ctx.root_supervision(),
     )

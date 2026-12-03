@@ -334,16 +334,14 @@ fn refused_failure(refused: &[Trespass]) -> Failure {
 }
 
 /// The run's tree as `node` leaves it when no commit holds its work, with the
-/// ignored paths the project protects forced in, through that node's index.
+/// ignored paths the project protects forced in.
 /// A node with a checkout of its own names the tree it landed in, not its
 /// checkout. `shared_tree::recorded_tree` chooses between this and a commit's
 /// tree, for every record of the node.
-pub(super) async fn tree_of(ctx: &RunCtx<'_>, node: &Node) -> Result<yunta_core::TreeId, RunError> {
+pub(super) async fn tree_of(ctx: &RunCtx<'_>) -> Result<yunta_core::TreeId, RunError> {
     let run_tree = ctx.unit.as_ref().map_or(ctx.worktree, |mine| mine.into);
-    let index =
-        crate::run_dir::index_for(ctx.run_dir, &crate::worktree::UnitId::Node(node.id.clone()));
     let pathspecs = ctx.protected().pathspecs();
-    Ok(crate::worktree::capture_tree(run_tree, &index, &pathspecs, ctx.root_supervision()).await?)
+    Ok(crate::worktree::capture_tree(run_tree, &pathspecs, ctx.root_supervision()).await?)
 }
 
 /// Fails a node with its cause, kept as data. The close stages nothing:

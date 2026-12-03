@@ -9,9 +9,9 @@
 //! in a place [`Place::of`] makes with the files it names.
 //!
 //! Nodes the run starts together race to the log as they start, so each is
-//! held before its first event: the engine opens a node that only reads a
-//! checkout of its own, through an index of its own, and the `git` here holds
-//! the first call made through a held node's index until its word is given.
+//! held before its first event: the engine commits the snapshot tree a node
+//! started from, and the `git` here holds that `commit-tree` call for a held
+//! node until its word is given.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -154,23 +154,36 @@ esac
 exit 0
 "#;
 
-/// The `git` the engine finds: the machine's own, but that the first call made
-/// through the index of a unit the recording holds waits for its word, and
+/// The `git` the engine finds: the machine's own, but that the `commit-tree`
+/// call recording the tree a held node started from waits for its word, and
 /// that while the recording holds the pool's surveys, each survey waits for
 /// the word naming the process that makes it.
 const GIT: &str = r#"#!/bin/sh
 words='@words@'
-case "$GIT_INDEX_FILE" in
-*.commit)
-  unit=$(basename "$GIT_INDEX_FILE" .commit)
-  if [ -f "$words/arm-$unit" ]; then
-    rm -f "$words/arm-$unit"
-    : > "$words/held-$unit"
-    until [ -f "$words/$unit" ] || [ ! -d "$words" ]; do sleep 0.02; done
-    rm -f "$words/$unit" "$words/held-$unit"
-  fi
-  ;;
-esac
+hold_start() {
+  while [ "$1" = -c ]; do shift 2; done
+  [ "$1" = commit-tree ] || return 0
+  while [ $# -gt 0 ]; do
+    if [ "$1" = -m ]; then
+      case "$2" in
+        "the tree node "*)
+          rest=${2#"the tree node "}
+          node=${rest%%" started from"*}
+          unit="start-$node"
+          if [ -f "$words/arm-$unit" ]; then
+            rm -f "$words/arm-$unit"
+            : > "$words/held-$unit"
+            until [ -f "$words/$unit" ] || [ ! -d "$words" ]; do sleep 0.02; done
+            rm -f "$words/$unit" "$words/held-$unit"
+          fi
+          ;;
+      esac
+      return 0
+    fi
+    shift
+  done
+}
+hold_start "$@"
 case " $* " in
 *" worktree list --porcelain "*)
   if [ -f "$words/arm-surveys" ]; then
@@ -345,11 +358,11 @@ impl Place {
             .exists()
     }
 
-    /// The name the start of `unit` is held by: the index the engine opens its
-    /// checkout through is named by the hash of the unit's name, `node/<id>`
-    /// for a node.
+    /// The name the start of `unit` is held by: `start-<node>` matching the
+    /// `commit-tree` subject `the tree node <node> started from`.
     pub(crate) fn start_of(unit: &str) -> String {
-        yunta_core::sha256_hex(unit.as_bytes()).as_str().to_string()
+        let node = unit.strip_prefix("node/").unwrap_or(unit);
+        format!("start-{node}")
     }
 }
 

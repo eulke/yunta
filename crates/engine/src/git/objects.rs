@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::{exit_error, lossy, read, run_with, split_once, unreadable, GitError};
+use super::{exit_error, lossy, read, run_with, split_once, unreadable, GitError, GitMode};
 use crate::process::Supervision;
 
 /// The text of each of `paths` at `commit`, by path: one `git cat-file
@@ -48,7 +48,7 @@ async fn batch(
         .collect();
     let asked: String = specs.iter().map(|spec| format!("{spec}\n")).collect();
     let args = ["cat-file", "--batch"];
-    let output = run_with(dir, &args, Some(asked.into_bytes()), sup).await?;
+    let output = run_with(GitMode::Engine, dir, &args, Some(asked.into_bytes()), sup).await?;
     if !output.status.success() {
         return Err(exit_error(dir, &args, &output));
     }

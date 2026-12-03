@@ -209,7 +209,6 @@ impl ToolsHost {
     ) -> RunToolsSession {
         let access = NodeScopeAccess {
             scope,
-            index: self.run_dir.join("node-check-index"),
             may_ask,
             staged: Arc::new(OnceLock::from(Vec::new())),
             protected: Arc::new(Protected::default()),
@@ -225,7 +224,6 @@ impl ToolsHost {
             scope: task.scope.clone(),
             task,
             unit,
-            index: self.run_dir.join("check-index"),
             cancel: CancellationToken::new(),
             staged: Arc::new(OnceLock::from(Vec::new())),
             protected: Arc::new(Protected::default()),

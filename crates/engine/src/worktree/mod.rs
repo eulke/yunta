@@ -101,11 +101,7 @@ pub async fn prepare_worktree(
             add_worktree(repo, worktree_path, base_commit, branch_name, supervision).await
         }
         Isolation::None => {
-            if !is_clean(repo, supervision).await? {
-                return Err(WorktreeError::DirtyTree {
-                    path: repo.to_path_buf(),
-                });
-            }
+            pool::verify_none_clean(repo, supervision).await?;
             lock(repo, supervision).await
         }
     }
@@ -398,12 +394,6 @@ pub async fn head_commit(
             cwd: repo.to_path_buf(),
             source,
         })
-}
-
-/// Whether `repo`'s tree is clean, by the one definition `git::tree_state`
-/// gives.
-async fn is_clean(repo: &Path, supervision: Supervision<'_>) -> Result<bool, WorktreeError> {
-    Ok(git::tree_state(repo, &[], supervision).await?.clean)
 }
 
 /// The lock `none` isolation takes, in the repository's common git dir:

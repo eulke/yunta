@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use yunta_core::CommitSha;
 
-use super::{fit, reset, CheckoutPool, Fresh, Lease, Taken};
+use super::prepared::PreparedCheckout;
+use super::{fit, CheckoutPool, Fresh, Lease, Taken};
 use crate::process::Supervision;
-use crate::worktree::capture::clean_covered;
 use crate::worktree::WorktreeError;
 
 /// Which free checkout of the pool a run is born in.
@@ -54,11 +54,17 @@ impl CheckoutPool {
             branch: &branch,
             birth,
         };
-        match Box::pin(self.take(user, base, supervision)).await? {
+        let prepared = match Box::pin(self.take(user, base, supervision)).await? {
             Taken::Held(checkout, lease) => {
-                let protected = self.pathspecs();
-                reset(&checkout, Some(&branch), base, &protected, supervision).await?;
-                Ok((checkout, lease))
+                PreparedCheckout::reset_to(
+                    checkout,
+                    lease,
+                    Some(&branch),
+                    base,
+                    &self.pathspecs(),
+                    supervision,
+                )
+                .await?
             }
             Taken::Nothing { listed } => {
                 let repo = self.repo.clone();
@@ -66,9 +72,10 @@ impl CheckoutPool {
                     branch: &branch,
                     base,
                 };
-                self.add(listed, &repo, fresh, supervision).await
+                self.add(listed, &repo, fresh, supervision).await?
             }
-        }
+        };
+        Ok(prepared.into_parts())
     }
 
     /// The checkout run `run_id` works in again, on the branch that holds
@@ -96,36 +103,24 @@ impl CheckoutPool {
             branch: &branch,
             birth: Birth::Builds,
         };
-        match Box::pin(self.take(user, &head, supervision)).await? {
+        let prepared = match Box::pin(self.take(user, &head, supervision)).await? {
             Taken::Held(checkout, lease) => {
                 let on =
                     crate::git::read(&checkout, &["branch", "--show-current"], supervision).await?;
                 if on.trim() != branch {
                     let switch = ["switch", "--discard-changes", "-q", branch.as_str()];
-                    crate::git::change(
-                        &checkout,
-                        crate::git::Effect::Metadata,
-                        &switch,
-                        supervision,
-                    )
-                    .await?;
-                    crate::git::change(
-                        &checkout,
-                        crate::git::Effect::Checkout,
-                        &["clean", "-q", "-ffd"],
-                        supervision,
-                    )
-                    .await?;
-                    clean_covered(&checkout, &self.pathspecs(), supervision).await?;
+                    PreparedCheckout::switch_discarding_changes(&checkout, &switch, supervision)
+                        .await?;
                 }
-                Ok((checkout, lease))
+                PreparedCheckout::prepare(checkout, lease, &self.pathspecs(), supervision).await?
             }
             Taken::Nothing { listed } => {
                 let repo = self.repo.clone();
                 self.add(listed, &repo, Fresh::On { branch: &branch }, supervision)
-                    .await
+                    .await?
             }
-        }
+        };
+        Ok(prepared.into_parts())
     }
 
     /// The checkout run `run_id` works in on this wake: `named`, the one

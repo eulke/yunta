@@ -340,3 +340,52 @@ async fn a_refused_pick_is_an_error_and_leaves_the_checkout_as_it_was() {
         "the checkout stays where it was"
     );
 }
+
+/// When `carry_work` hits a conflict and rolls back, `-ffd` removes even
+/// nested untracked git repositories left by the picked work.
+#[tokio::test]
+async fn carry_work_conflict_rollback_removes_nested_git_directory() {
+    let owner = Owner::new();
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    tokio::fs::create_dir_all(&repo).await.unwrap();
+    init_repo(&repo);
+    tokio::fs::write(repo.join("shared.txt"), "base\n")
+        .await
+        .unwrap();
+    yunta_testkit::git(&repo, &["add", "-A"]);
+    yunta_testkit::git(&repo, &["commit", "-q", "-m", "shared"]);
+
+    let (other, _other_held) =
+        open_a_unit(root.path(), &repo, "01JUNITCARRYNESTEDOTHER00", &owner).await;
+    tokio::fs::write(other.worktree.join("shared.txt"), "conflict\n")
+        .await
+        .unwrap();
+    commit_work(&other, "other", owner.supervision())
+        .await
+        .unwrap();
+    let left = head(&other.worktree);
+
+    tokio::fs::write(repo.join("shared.txt"), "mainline\n")
+        .await
+        .unwrap();
+    yunta_testkit::git(&repo, &["commit", "-qam", "mainline"]);
+
+    let (fresh, _fresh_held) =
+        open_a_unit(root.path(), &repo, "01JUNITCARRYNESTEDFRESH00", &owner).await;
+    let nested = fresh.worktree.join("nested_repo");
+    std::fs::create_dir_all(&nested).unwrap();
+    init_repo(&nested);
+
+    let carried = carry_work(&fresh, &left, &Pathspecs::default(), owner.supervision())
+        .await
+        .unwrap();
+    assert!(matches!(
+        carried,
+        yunta_engine::Carried::NoLongerApplies { .. }
+    ));
+    assert!(
+        !nested.exists(),
+        "conflict rollback must clean nested untracked git repositories (-ffd)"
+    );
+}

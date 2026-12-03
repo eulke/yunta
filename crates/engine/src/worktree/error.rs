@@ -131,6 +131,27 @@ pub enum WorktreeError {
     /// checkout to run `git worktree` from.
     #[error("the git common dir `{common_dir}` has no parent directory to run `git worktree` in")]
     NoMainRepo { common_dir: PathBuf },
+    /// A freshly cleaned checkout does not round-trip its own `HEAD`:
+    /// attributes, filters, or filesystem case folding changed files on
+    /// checkout, so no session runs there.
+    #[error(
+        "checkout `{}` fails to round-trip `HEAD` ({reason}): {}",
+        .path.display(),
+        join_paths(.files)
+    )]
+    CheckoutDrift {
+        path: PathBuf,
+        files: Vec<PathBuf>,
+        reason: String,
+    },
+}
+
+fn join_paths(files: &[PathBuf]) -> String {
+    files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What a checkout needed of the disk and did not find.

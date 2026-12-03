@@ -1,6 +1,6 @@
-//! Capturing the tree a run or a unit works in, as git hashes it: through a
-//! private index that never touches the checkout's own, and the tree a
-//! checkout's `HEAD` names. The ignored paths a project protects belong to
+//! Capturing the tree a run or a unit works in, as git hashes it: through an
+//! ephemeral private index that never touches the checkout's own, and the tree
+//! a checkout's `HEAD` names. The ignored paths a project protects belong to
 //! the tree a close judges: a capture stages them, a commit never holds them,
 //! and a checkout given back removes them.
 
@@ -16,34 +16,34 @@ use crate::process::Supervision;
 /// The tree `cwd` stands at right now, as the starting point a later
 /// audit measures against.
 ///
-/// Captured through an index of its own (`GIT_INDEX_FILE` under
-/// `scratch`), never the repository's: a sibling unit working in the
-/// same checkout at the same moment must not find this call holding
-/// `.git/index`, and this call must not see half of what that sibling
-/// was mid-way through staging.
-///
-/// `index` must sit outside `cwd`, and no two units working in one tree
-/// at once may name the same one. Staging is `add -A` over the whole
-/// checkout, so an index kept inside the tree it measures ends up in the
-/// tree it measures; and a shared index is a lock two captures fight
-/// over. `run_dir::index_for` answers both: outside the worktree,
-/// named by the unit.
+/// Captured through an ephemeral index (`GIT_INDEX_FILE` inside a fresh
+/// temporary directory outside `cwd`), never the repository's `.git/index`:
+/// a sibling unit working in the same checkout at the same moment must not
+/// find this call holding `.git/index`, and this call must not see half of
+/// what that sibling was mid-way through staging.
 ///
 /// What git ignores under `covered`, the protected paths, is part of the
 /// tree all the same, so it is staged too.
 pub async fn capture_tree(
     cwd: &Path,
-    index: &Path,
     covered: &Pathspecs,
     supervision: Supervision<'_>,
 ) -> Result<TreeId, WorktreeError> {
-    let index = private_index(index).await?;
+    let staging = tempfile::tempdir().map_err(|source| WorktreeError::Io {
+        action: "create a temporary index directory".to_string(),
+        path: cwd.to_path_buf(),
+        source,
+    })?;
+    let index =
+        std::path::absolute(staging.path().join("index")).map_err(|source| WorktreeError::Io {
+            action: "resolve the temporary index path".to_string(),
+            path: staging.path().join("index"),
+            source,
+        })?;
     // A private index begins as a copy of the checkout's own, so the
-    // first capture hashes only what changed since the checkout last
-    // staged anything — not every file it holds.
-    if !tokio::fs::try_exists(&index).await.unwrap_or(false) {
-        seed_index(cwd, &index, supervision).await;
-    }
+    // capture hashes only what changed since the checkout last staged
+    // anything — not every file it holds.
+    seed_index(cwd, &index, supervision).await?;
     // The index travels the way every other value this engine hands a
     // child does: through the supervision it is already governed by.
     let mut env: Vec<(String, String)> = supervision.env.to_vec();
@@ -59,7 +59,7 @@ pub async fn capture_tree(
         private,
     )
     .await?;
-    force_covered(cwd, covered, &beside(&index, ".ignored"), private).await?;
+    force_covered(cwd, covered, &staging.path().join("ignored"), private).await?;
     let printed = git::change(cwd, Effect::Objects, &["write-tree"], private).await?;
     printed
         .trim()
@@ -80,18 +80,15 @@ pub(super) fn request_file_pathspec() -> String {
     )
 }
 
-/// The tree `cwd` stands at as git sees it, for a commit to hold. It is
-/// captured through an index of its own beside `index`, into which no
-/// capture forces an ignored path, so a commit never holds what the project
-/// ignores. Nothing is committed, so a caller can name the tree a commit would
-/// hold without making one.
+/// The tree `cwd` stands at as git sees it, for a commit to hold. Captured
+/// through an ephemeral index into which no capture forces an ignored path, so
+/// a commit never holds what the project ignores. Nothing is committed, so a
+/// caller can name the tree a commit would hold without making one.
 pub(crate) async fn capture_for_commit(
     cwd: &Path,
-    index: &Path,
     supervision: Supervision<'_>,
 ) -> Result<TreeId, WorktreeError> {
-    let own = beside(index, ".commit");
-    capture_tree(cwd, &own, &Pathspecs::default(), supervision).await
+    capture_tree(cwd, &Pathspecs::default(), supervision).await
 }
 
 /// Force-adds the ignored paths `covered` reaches into the index the
@@ -247,56 +244,29 @@ fn listed_files(listing: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|entry| !entry.is_empty() && !entry.ends_with(b"/"))
 }
 
-/// A file named after `index` with `suffix` added: beside the private index,
-/// which only one capture uses.
-fn beside(index: &Path, suffix: &str) -> PathBuf {
-    let mut named = index.as_os_str().to_os_string();
-    named.push(suffix);
-    PathBuf::from(named)
-}
-
-/// Copies `cwd`'s own index to `index`. A checkout with no index of its
-/// own, or one that cannot be copied, leaves the private index to start
-/// from nothing, which costs time and nothing else.
-async fn seed_index(cwd: &Path, index: &Path, supervision: Supervision<'_>) {
+/// Copies `cwd`'s own index to `index`. A checkout with no index of its own
+/// starts from nothing; any other copy or lookup failure is propagated so a
+/// broken index never silently hashes an empty index.
+async fn seed_index(
+    cwd: &Path,
+    index: &Path,
+    supervision: Supervision<'_>,
+) -> Result<(), WorktreeError> {
     let own = git::read(
         cwd,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
         supervision,
     )
-    .await;
-    let copied = match own {
-        Ok(own) => tokio::fs::copy(own.trim(), index).await.map(|_| ()),
-        Err(error) => Err(std::io::Error::other(error)),
-    };
-    if let Err(error) = copied {
-        tracing::debug!(%error, "a private index starts from nothing");
+    .await?;
+    match tokio::fs::copy(own.trim(), index).await {
+        Ok(_) => Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(WorktreeError::Io {
+            action: "seed the private index".to_string(),
+            path: index.to_path_buf(),
+            source,
+        }),
     }
-}
-
-/// `index` made absolute, with its directory in place.
-///
-/// Absolute before anything touches it: this creates the index's
-/// directory and a git child opens the file, and the two resolve a
-/// relative path against different directories — here the process's,
-/// there the child's. Absolute, they name the one file, and no index can
-/// land inside the tree it is measuring by accident.
-pub(super) async fn private_index(index: &Path) -> Result<PathBuf, WorktreeError> {
-    let index = std::path::absolute(index).map_err(|source| WorktreeError::Io {
-        action: "resolve the private index path".to_string(),
-        path: index.to_path_buf(),
-        source,
-    })?;
-    if let Some(parent) = index.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|source| WorktreeError::Io {
-                action: "create the private index's directory".to_string(),
-                path: parent.to_path_buf(),
-                source,
-            })?;
-    }
-    Ok(index)
 }
 
 /// The tree `repo`'s `HEAD` points at — the same question

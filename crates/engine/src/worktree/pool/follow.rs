@@ -7,8 +7,10 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use yunta_core::protected::Pathspecs;
 use yunta_core::CommitSha;
 
+use super::prepared::PreparedCheckout;
 use super::survey::{self, Standing};
 use super::{slot, space, CheckoutPool, Lease};
 use crate::lock::Contention;
@@ -19,7 +21,7 @@ use crate::worktree::WorktreeError;
 struct Built {
     number: u32,
     path: PathBuf,
-    _lease: Lease,
+    lease: Lease,
 }
 
 impl CheckoutPool {
@@ -66,22 +68,15 @@ impl CheckoutPool {
             supervision,
         )
         .await?;
-        let take = ["switch", "-q", branch.as_str()];
-        if let Err(error) = crate::git::change(
-            &built.path,
-            crate::git::Effect::Metadata,
-            &take,
-            supervision,
-        )
-        .await
+        if !move_branch_to_built(&tree, &built.path, &branch, &self.pathspecs(), supervision)
+            .await?
         {
-            crate::git::change(&tree, crate::git::Effect::Metadata, &take, supervision).await?;
-            tracing::warn!(%error, checkout = %built.path.display(), "the run stays in its tree");
             return Ok(None);
         }
         let now = supervision.clock.now();
         slot::used(&home, built.number, self.holder.as_deref(), now).await;
         self.give_back(tree_lease, supervision).await?;
+        drop(built.lease);
         Ok(Some(built.path))
     }
 
@@ -133,12 +128,64 @@ impl CheckoutPool {
                 return Ok(Some(Built {
                     number: slot.number,
                     path: slot.path,
-                    _lease: lease,
+                    lease,
                 }));
             }
         }
         Ok(None)
     }
+}
+
+/// Moves `branch` from detached `tree` onto `built` and enforces the
+/// clean-checkout postcondition on `built`. Answers `false` when `git switch`
+/// refuses `built`, after restoring `branch` onto `tree`; rolls back the
+/// branch move when preparation fails.
+async fn move_branch_to_built(
+    tree: &Path,
+    built: &Path,
+    branch: &str,
+    covered: &Pathspecs,
+    supervision: Supervision<'_>,
+) -> Result<bool, WorktreeError> {
+    let take = ["switch", "-q", branch];
+    if let Err(error) =
+        crate::git::change(built, crate::git::Effect::Metadata, &take, supervision).await
+    {
+        crate::git::change(tree, crate::git::Effect::Metadata, &take, supervision).await?;
+        tracing::warn!(%error, checkout = %built.display(), "the run stays in its tree");
+        return Ok(false);
+    }
+    if let Err(error) = PreparedCheckout::clean_in_place(built, covered, supervision).await {
+        if let Err(rollback) = undo_branch_move(tree, built, branch, supervision).await {
+            tracing::warn!(%rollback, checkout = %built.display(), "cannot undo branch move");
+        }
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// Switches `built` back to detached HEAD and returns `branch` to `tree`.
+async fn undo_branch_move(
+    tree: &Path,
+    built: &Path,
+    branch: &str,
+    supervision: Supervision<'_>,
+) -> Result<(), WorktreeError> {
+    crate::git::change(
+        built,
+        crate::git::Effect::Metadata,
+        &["switch", "--detach", "-q"],
+        supervision,
+    )
+    .await?;
+    crate::git::change(
+        tree,
+        crate::git::Effect::Metadata,
+        &["switch", "-q", branch],
+        supervision,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Where `tree` stands when it is clean on `branch`.

@@ -31,33 +31,60 @@ pub struct Captured {
 /// index follows so `git status` reads clean; its files are not touched.
 pub async fn commit_tree(
     repo: &Path,
-    index: &Path,
     message: &str,
     supervision: Supervision<'_>,
 ) -> Result<Captured, WorktreeError> {
-    let tree = capture_for_commit(repo, index, supervision).await?;
+    let tree = capture_for_commit(repo, supervision).await?;
     if tree == head_tree(repo, supervision).await? {
         return Ok(Captured { tree, commit: None });
     }
-    let head = head_commit(repo, supervision).await?;
+    let commit = commit_onto_head(repo, &tree, message, supervision).await?;
+    git::change(repo, Effect::Checkout, &["reset", "-q"], supervision).await?;
+    Ok(Captured {
+        tree,
+        commit: Some(commit),
+    })
+}
+
+/// Creates a commit object from `tree` with parent `parent` and `message`,
+/// without moving any ref.
+pub(super) async fn commit_tree_object(
+    repo: &Path,
+    tree: &TreeId,
+    parent: &CommitSha,
+    message: &str,
+    supervision: Supervision<'_>,
+) -> Result<CommitSha, WorktreeError> {
     let create = [
         "commit-tree",
         tree.as_str(),
         "-p",
-        head.as_str(),
+        parent.as_str(),
         "-m",
         message,
     ];
     let printed = git::change(repo, Effect::Objects, &create, supervision).await?;
-    let commit: CommitSha =
-        printed
-            .trim()
-            .parse()
-            .map_err(|source: InvalidId| WorktreeError::NotACommit {
-                args: "commit-tree".to_string(),
-                cwd: repo.to_path_buf(),
-                source,
-            })?;
+    printed
+        .trim()
+        .parse()
+        .map_err(|source: InvalidId| WorktreeError::NotACommit {
+            args: "commit-tree".to_string(),
+            cwd: repo.to_path_buf(),
+            source,
+        })
+}
+
+/// Commits `tree` on top of `repo`'s current `HEAD` and moves `HEAD`
+/// atomically by compare-and-swap. Leaves `.git/index` and the working tree
+/// untouched.
+pub(super) async fn commit_onto_head(
+    repo: &Path,
+    tree: &TreeId,
+    message: &str,
+    supervision: Supervision<'_>,
+) -> Result<CommitSha, WorktreeError> {
+    let head = head_commit(repo, supervision).await?;
+    let commit = commit_tree_object(repo, tree, &head, message, supervision).await?;
     let moved = [
         "update-ref",
         "-m",
@@ -67,11 +94,7 @@ pub async fn commit_tree(
         head.as_str(),
     ];
     git::change(repo, Effect::Refs, &moved, supervision).await?;
-    git::change(repo, Effect::Checkout, &["reset", "-q"], supervision).await?;
-    Ok(Captured {
-        tree,
-        commit: Some(commit),
-    })
+    Ok(commit)
 }
 
 /// Puts `paths` in `repo` back as its `HEAD` holds them: a path `HEAD`
