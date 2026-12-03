@@ -57,7 +57,7 @@ struct ClaimedScript {
     turns: Vec<TurnScript>,
 }
 
-/// A logical multi-turn mock session: claims its [`SessionScript`] on Turn 1
+/// A logical multi-turn mock session: claims its [`SessionScript`](super::fixture::SessionScript) on Turn 1
 /// using `turn.prompt`, plays each `turns[turn_idx]` as a [`MockTurn`], and
 /// holds launch mounts until `release()` or drop.
 pub(super) struct MockSession {
