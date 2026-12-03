@@ -28,9 +28,9 @@ const SPEAKERS: [(&str, &str, &[&str]); 2] = [
         "codex",
         "CODEX_STUB",
         &[
-            r#"{"type":"thread.started","thread_id":"thread-ends"}"#,
-            r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Started it."}}"#,
-            r#"{"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":0,"output_tokens":2}}"#,
+            r#"{"method":"item/completed","params":{"threadId":"thread-ends","turnId":"turn-1","completedAtMs":1000,"item":{"id":"item_0","type":"agentMessage","text":"Started it."}}}"#,
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-ends","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":3,"cachedInputTokens":0,"outputTokens":2},"last":{"inputTokens":3,"cachedInputTokens":0,"outputTokens":2}}}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"thread-ends","turn":{"id":"turn-1","items":[],"status":"completed"}}}"#,
         ],
     ),
 ];
@@ -131,7 +131,7 @@ fn left(repo: &Path, home: &Path) -> String {
 
 /// A Codex session that prints a retry notice and goes on finishes its node,
 /// and its run, as Codex finishes the turn.
-/// Reached by: `crates/adapters/src/codex/parse.rs`
+/// Reached by: `crates/adapters/src/driver/codex/parse/mod.rs`
 #[test]
 fn a_codex_session_that_retries_finishes() {
     let root = tempfile::tempdir().unwrap();
@@ -141,10 +141,10 @@ fn a_codex_session_that_retries_finishes() {
         &repo,
         "codex",
         &[
-            r#"{"type":"thread.started","thread_id":"thread-ends"}"#,
-            r#"{"type":"error","message":"Reconnecting... 2/5 (unexpected status 503 Service Unavailable)"}"#,
-            r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Done after the retry."}}"#,
-            r#"{"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":0,"output_tokens":2}}"#,
+            r#"{"method":"error","params":{"threadId":"thread-ends","turnId":"turn-1","willRetry":true,"error":{"message":"Reconnecting... 2/5 (unexpected status 503 Service Unavailable)"}}}"#,
+            r#"{"method":"item/completed","params":{"threadId":"thread-ends","turnId":"turn-1","completedAtMs":1000,"item":{"id":"item_0","type":"agentMessage","text":"Done after the retry."}}}"#,
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-ends","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":3,"cachedInputTokens":0,"outputTokens":2},"last":{"inputTokens":3,"cachedInputTokens":0,"outputTokens":2}}}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"thread-ends","turn":{"id":"turn-1","items":[],"status":"completed"}}}"#,
         ],
     );
 

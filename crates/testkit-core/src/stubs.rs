@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 /// The fake `codex` binary, by absolute path. Its prefix is `CODEX_STUB`.
 pub fn codex() -> PathBuf {
-    stub("codex_stub.sh")
+    stub("codex_app_server_stub.py")
 }
 
 /// The fake `claude` binary, by absolute path. Its prefix is

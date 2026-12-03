@@ -7,6 +7,7 @@
 //! &ProviderConfig)` pair.
 
 pub mod acp;
+pub mod codex;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -23,9 +24,9 @@ use yunta_core::{
 };
 
 use crate::claude_code::ClaudeCodeAdapter;
-use crate::codex::CodexAdapter;
 use crate::mock::{MockDriver, MockFixture};
 pub use acp::AcpDriver;
+pub use codex::{CodexAppServerDriver, ID as CODEX_ID};
 
 /// Wire-protocol driver that bridges a provider configuration and
 /// [`PolicyBroker`] into logical [`AgentSession`]s.
@@ -213,9 +214,9 @@ pub fn build_runtime(id: ProviderId, config: &ProviderConfig) -> Result<Arc<dyn 
         ProviderProtocol::ClaudeControl => {
             Arc::new(DriverRuntime::new(ClaudeCodeAdapter::with_id(id, config)))
         }
-        ProviderProtocol::CodexAppServer => {
-            Arc::new(DriverRuntime::new(CodexAdapter::with_id(id, config)))
-        }
+        ProviderProtocol::CodexAppServer => Arc::new(DriverRuntime::new(
+            CodexAppServerDriver::with_id(id, config),
+        )),
         ProviderProtocol::Mock => Arc::new(DriverRuntime::new(MockDriver::with_id(
             id,
             MockFixture::empty(),
