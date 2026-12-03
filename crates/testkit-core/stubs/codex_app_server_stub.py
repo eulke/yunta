@@ -65,7 +65,8 @@ def setup_signals_and_side_effects() -> None:
             sys.stderr.flush()
 
 
-def spawn_child_process_knobs() -> None:
+def spawn_child_process_knobs() -> list[threading.Thread]:
+    ready_threads: list[threading.Thread] = []
     if child_pid_file := os.environ.get("CODEX_STUB_CHILD_PID_FILE"):
         proc = subprocess.Popen(
             ["tail", "-f", "/dev/null"],
@@ -80,6 +81,11 @@ def spawn_child_process_knobs() -> None:
 
         threading.Thread(target=write_pid, args=(child_pid_file, proc.pid), daemon=True).start()
 
+    def wait_ready(ready_path: str) -> None:
+        with open(ready_path, "r", encoding="utf-8") as fh:
+            fh.read()
+        os.unlink(ready_path)
+
     if group_fifo := os.environ.get("CODEX_STUB_GROUP_CHILD"):
         ready = f"{group_fifo}.ready"
         os.mkfifo(ready)
@@ -88,8 +94,8 @@ def spawn_child_process_knobs() -> None:
                 "python3",
                 "-c",
                 "import os, sys, time; os.setpgrp(); "
+                "f = open(sys.argv[1], 'w'); f.write(str(os.getpid())); f.close(); "
                 "open(sys.argv[2], 'w').close(); "
-                "open(sys.argv[1], 'w').write(str(os.getpid())); "
                 "time.sleep(600)",
                 group_fifo,
                 ready,
@@ -98,9 +104,10 @@ def spawn_child_process_knobs() -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        with open(ready, "r", encoding="utf-8") as fh:
-            fh.read()
-        os.unlink(ready)
+        # Keep the stub alive through stdin EOF until the child reaches the rendezvous, without blocking RPC.
+        t = threading.Thread(target=wait_ready, args=(ready,), daemon=False)
+        t.start()
+        ready_threads.append(t)
 
     if orphan_fifo := os.environ.get("CODEX_STUB_ORPHAN_CHILD"):
         ready = f"{orphan_fifo}.ready"
@@ -110,8 +117,8 @@ def spawn_child_process_knobs() -> None:
                 "sh",
                 "-c",
                 'python3 -c "import os, sys, time; os.setpgrp(); '
-                'open(sys.argv[2], \\"w\\").close(); '
                 'f = open(sys.argv[1], \\"w\\"); f.write(str(os.getpid())); f.close(); '
+                'open(sys.argv[2], \\"w\\").close(); '
                 'time.sleep(600)" "$0" "$1" '
                 "< /dev/null > /dev/null 2>&1 &",
                 orphan_fifo,
@@ -121,9 +128,11 @@ def spawn_child_process_knobs() -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        with open(ready, "r", encoding="utf-8") as fh:
-            fh.read()
-        os.unlink(ready)
+        t = threading.Thread(target=wait_ready, args=(ready,), daemon=False)
+        t.start()
+        ready_threads.append(t)
+
+    return ready_threads
 
 
 def load_lines_turn(path: str) -> dict:
@@ -216,7 +225,7 @@ def capture_mcp_token(params: dict) -> str:
 
 def main() -> None:
     setup_signals_and_side_effects()
-    spawn_child_process_knobs()
+    ready_threads = spawn_child_process_knobs()
 
     thread_id = os.environ.get("CODEX_STUB_THREAD_ID", "codex-contract-thread")
     turns = load_turns()
@@ -346,6 +355,11 @@ def main() -> None:
                     },
                 },
             })
+
+            # Wait for spawned process-knob children to rendezvous before ending or reporting the turn.
+            for t in ready_threads:
+                t.join()
+            ready_threads.clear()
 
             interrupted = False
 
