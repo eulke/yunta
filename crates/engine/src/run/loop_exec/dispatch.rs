@@ -12,7 +12,7 @@ use yunta_replay::RunState;
 use crate::run::{RunCtx, RunError};
 use crate::scope_expansion::GrantWindow;
 use crate::task_cycle::{
-    run_task, scope_in_force, AttemptEnv, Continuing, ScopeGovernance, TaskCycleError,
+    run_task_with_carry, scope_in_force, AttemptEnv, Continuing, ScopeGovernance, TaskCycleError,
     TaskCycleReport,
 };
 use crate::worktree::{commit_work, head_commit, Lease, Unit, UnitHome, UnitId};
@@ -252,7 +252,7 @@ async fn run_cycle(
 ) -> Result<TaskCycleReport, RunError> {
     let beside = beside_of(env.batch, env.state, task);
     let already_granted = env.state.grants.reach_for(&task.id);
-    let budget = ctx.session_budget().await?;
+    let session_budget = ctx.session_budget(&node.id).await?;
     let carry = env
         .state
         .tasks
@@ -264,7 +264,7 @@ async fn run_cycle(
         adapter: env.adapter,
         node,
         unit,
-        budget,
+        budget: session_budget.initial,
         memo: &ctx.memo,
         history: &env.state.tasks,
         supervision: ctx.supervision(env.cancel),
@@ -272,11 +272,12 @@ async fn run_cycle(
         resume,
     };
     let governance = cycle_governance(ctx, node, env, task, &already_granted, &beside);
-    Ok(Box::pin(run_task(
+    Ok(Box::pin(run_task_with_carry(
         task,
         instruction,
         attempt_env,
         governance,
+        session_budget.prior_tokens,
         Some((ctx as &dyn crate::task_cycle::SessionObserver, &node.id)),
         env.cancel,
         env.setup,

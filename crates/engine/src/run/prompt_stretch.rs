@@ -26,12 +26,15 @@ use super::session_plan::OpenedSession;
 use super::step::Step;
 use super::{RunCtx, RunError};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_node_session(
     ctx: &RunCtx<'_>,
     node: &Node,
     adapter: &dyn ProviderRuntime,
     setup: &SessionSetup,
     opened: OpenedSession,
+    initial_budget: Budget,
+    prior_tokens: TokenUsage,
     cancel: &CancellationToken,
 ) -> Result<Step<(Dispatched, Vec<PathBuf>)>, RunError> {
     let owned_continuing = match ctx.unit {
@@ -40,8 +43,16 @@ pub(super) async fn dispatch_node_session(
     };
     let continuing = owned_continuing.as_ref();
     let staged = adapter.staged_paths(&opened.request);
-    let (mut state, run_tools, request) =
-        prepare_stretch(ctx, node, adapter, opened, continuing).await?;
+    let (mut state, run_tools, request) = prepare_stretch(
+        ctx,
+        node,
+        adapter,
+        opened,
+        initial_budget,
+        prior_tokens,
+        continuing,
+    )
+    .await?;
     loop {
         let ended = Box::pin(run_session_stretch(
             ctx,
@@ -77,6 +88,8 @@ async fn prepare_stretch(
     node: &Node,
     adapter: &dyn ProviderRuntime,
     opened: OpenedSession,
+    initial_budget: Budget,
+    prior_tokens: TokenUsage,
     continuing: Option<&crate::task_cycle::Continuing>,
 ) -> Result<
     (
@@ -100,7 +113,9 @@ async fn prepare_stretch(
         node,
         opened.fence,
         opened.confinement,
+        initial_budget,
         opened.request.budget,
+        prior_tokens,
         resume_id,
         turn1_prompt,
         brief,
@@ -114,7 +129,9 @@ fn initial_loop_state(
     node: &Node,
     fence: Fence,
     confinement: yunta_core::Confinement,
-    budget: Budget,
+    initial_budget: Budget,
+    stretch_budget: Budget,
+    prior_tokens: TokenUsage,
     resume_id: Option<yunta_core::SessionId>,
     turn1_prompt: String,
     brief: String,
@@ -130,9 +147,10 @@ fn initial_loop_state(
             .as_ref()
             .and_then(|l| l.max_artifact_bytes),
         last_refused_state: None,
+        prior_tokens,
         earlier_tokens: TokenUsage::default(),
-        initial_budget: budget,
-        stretch_budget: budget,
+        initial_budget,
+        stretch_budget,
         first_session_at: None,
         elapsed_before: Duration::ZERO,
         refreshed_context: false,
@@ -202,7 +220,7 @@ fn stretch_opening<'a>(
         }),
         budget_carry: Some(BudgetCarry {
             initial: state.initial_budget,
-            earlier_tokens: state.earlier_tokens,
+            earlier_tokens: state.prior_tokens + state.earlier_tokens,
             elapsed_before: state.elapsed_before,
         }),
     }
@@ -250,9 +268,8 @@ async fn handle_stretch_end(
         }
         Ok(Some(NodeSessionEnd::ContextExhausted(mut dispatched))) => {
             dispatched.tokens += state.earlier_tokens;
-            if let Some(outcome) =
-                over_cap(state.initial_budget.max_tokens, dispatched.tokens.total())
-            {
+            let cumulative_total = (state.prior_tokens + dispatched.tokens).total();
+            if let Some(outcome) = over_cap(state.initial_budget.max_tokens, cumulative_total) {
                 dispatched.outcome = outcome;
             }
             Ok(Some(Step::Value((dispatched, staged.to_vec()))))
@@ -271,10 +288,11 @@ fn advance_on_context_exhausted(
     state: &mut NodeLoopState,
 ) -> Option<Step<(Dispatched, Vec<PathBuf>)>> {
     state.earlier_tokens += dispatched.tokens;
+    let cumulative = state.prior_tokens + state.earlier_tokens;
     let elapsed = state
         .first_session_at
         .map_or(Duration::ZERO, |started| started.elapsed());
-    match remaining_budget(&state.initial_budget, &state.earlier_tokens, elapsed) {
+    match remaining_budget(&state.initial_budget, &cumulative, elapsed) {
         Ok(remaining) => {
             state.stretch_budget = remaining;
             state.elapsed_before = elapsed;

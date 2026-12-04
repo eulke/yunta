@@ -155,12 +155,17 @@ pub(crate) enum BudgetExhausted {
 }
 
 impl BudgetExhausted {
-    pub(crate) fn into_outcome(self) -> DispatchOutcome {
-        let cause = match self {
+    pub(crate) fn into_failure(self) -> Failure {
+        match self {
             Self::TokenBudget { used, max } => Failure::TokenBudget { used, max },
             Self::TimedOut { after_ms, timed } => Failure::TimedOut { after_ms, timed },
-        };
-        DispatchOutcome::BudgetExceeded { cause }
+        }
+    }
+
+    pub(crate) fn into_outcome(self) -> DispatchOutcome {
+        DispatchOutcome::BudgetExceeded {
+            cause: self.into_failure(),
+        }
     }
 
     pub(crate) fn into_task_cause(self) -> TaskCause {

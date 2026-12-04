@@ -230,16 +230,14 @@ pub(super) fn next_attempt_params<'a>(
     attempts: &[AttemptRecord],
     first_session_at: &mut Option<std::time::Instant>,
 ) -> Result<AttemptParams<'a>, TaskCause> {
-    if attempts.is_empty() {
+    let elapsed = if attempts.is_empty() {
         *first_session_at = Some(std::time::Instant::now());
-        return Ok(AttemptParams {
-            already_granted_paths: granted,
-            resume: continuing,
-            ..*params
-        });
-    }
-    let earlier: TokenUsage = attempts.iter().map(|record| record.tokens).sum();
-    let elapsed = first_session_at.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        std::time::Duration::ZERO
+    } else {
+        first_session_at.map_or(std::time::Duration::ZERO, |t| t.elapsed())
+    };
+    let attempt_tokens: TokenUsage = attempts.iter().map(|record| record.tokens).sum();
+    let earlier = params.prior_tokens + attempt_tokens;
     match super::dispatch::remaining_budget(&params.initial_budget, &earlier, elapsed) {
         Ok(remaining) => Ok(AttemptParams {
             already_granted_paths: granted,
@@ -275,6 +273,7 @@ pub(super) fn stop_report(
 
 pub(super) async fn budget_blocked_report(
     params: &AttemptParams<'_>,
+    recorder: &Recorder<'_>,
     staged: Vec<PathBuf>,
     pre_check: Vec<super::CriterionRun>,
     attempts: Vec<AttemptRecord>,
@@ -289,6 +288,10 @@ pub(super) async fn budget_blocked_report(
                 source,
             })?;
     }
+    let last_check = match last_check {
+        Some(seq) => Some(seq),
+        None => recorder.criteria(Phase::Post, &[]).await?.seq,
+    };
     Ok(super::TaskCycleReport {
         task_id: params.task.id.clone(),
         staged,

@@ -154,16 +154,43 @@ pub(super) async fn execute_prompt(
         Ok(setup) => setup,
         Err(end) => return Ok(end),
     };
-    let opened = match open_node_session(ctx, node, &setup, adapter.as_ref(), rendered).await? {
-        Ok(opened) => opened,
-        Err(end) => return Ok(end),
+    run_prompt_session(ctx, node, &setup, adapter.as_ref(), rendered, cancel).await
+}
+
+async fn run_prompt_session(
+    ctx: &RunCtx<'_>,
+    node: &Node,
+    setup: &SessionSetup,
+    adapter: &dyn ProviderRuntime,
+    rendered: String,
+    cancel: &CancellationToken,
+) -> Result<NodeEnd, RunError> {
+    let session_budget = ctx.session_budget(&node.id).await?;
+    let stretch_budget = match session_budget.remaining {
+        Ok(budget) => budget,
+        Err(exhausted) => {
+            return super::node_close::fail_with_tokens(
+                ctx,
+                node,
+                exhausted.into_failure(),
+                yunta_core::events::TokenUsage::default(),
+            )
+            .await;
+        }
     };
+    let opened =
+        match open_node_session(ctx, node, setup, adapter, rendered, stretch_budget).await? {
+            Ok(opened) => opened,
+            Err(end) => return Ok(end),
+        };
     let (dispatched, staged) = match Box::pin(dispatch_node_session(
         ctx,
         node,
-        adapter.as_ref(),
-        &setup,
+        adapter,
+        setup,
         opened,
+        session_budget.initial,
+        session_budget.prior_tokens,
         cancel,
     ))
     .await?
@@ -171,7 +198,7 @@ pub(super) async fn execute_prompt(
         Step::Value(session) => session,
         Step::Ended(end) => return Ok(end),
     };
-    close_on_outcome(ctx, node, adapter.as_ref(), dispatched, &staged).await
+    close_on_outcome(ctx, node, adapter, dispatched, &staged).await
 }
 
 /// The node's session parameters and run-tools listener, opened on its runtime.
@@ -181,6 +208,7 @@ async fn open_node_session(
     setup: &SessionSetup,
     adapter: &dyn ProviderRuntime,
     rendered: String,
+    budget: yunta_core::port::Budget,
 ) -> Result<Result<OpenedSession, NodeEnd>, RunError> {
     let opened = super::session_plan::open_session(
         setup,
@@ -190,7 +218,7 @@ async fn open_node_session(
             prompt: rendered,
             cwd: ctx.worktree.to_path_buf(),
             profile: session_profile(node),
-            budget: ctx.session_budget().await?,
+            budget,
         },
         adapter,
         Some((ctx as &dyn crate::task_cycle::SessionObserver, &node.id)),

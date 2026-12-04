@@ -261,3 +261,65 @@ impl TaskCycleReport {
         }
     }
 }
+
+/// The report of a cycle whose attempts ended unmet.
+pub(super) async fn unmet_report(
+    params: &super::attempt::AttemptParams<'_>,
+    staged: Vec<std::path::PathBuf>,
+    pre_check: Vec<CriterionRun>,
+    attempts: Vec<AttemptRecord>,
+    last_check: Option<Seq>,
+) -> Result<TaskCycleReport, super::TaskCycleError> {
+    // What the last attempt left is what a person deciding about the task
+    // needs to read: which criteria still fail, and what strayed, or the
+    // session's own refusal when its conversation outgrew the context window
+    // a second time. A request still owed a person's decision is that
+    // decision, and it leaves the checkout with the cycle.
+    let owed = attempts.last().is_some_and(AttemptRecord::escalated);
+    let cause = match owed {
+        true => {
+            crate::scope_expansion::consume_request(params.unit.worktree.as_path())
+                .await
+                .map_err(|source| super::TaskCycleError::ScopeExpansion {
+                    task: params.task.id.clone(),
+                    source,
+                })?;
+            TaskCause::ScopeDecisionOwed
+        }
+        false => attempts
+            .last()
+            .and_then(|last| super::attempt::failure_stop(params.adapter.id(), &last.dispatch))
+            .unwrap_or_else(|| unmet_cause(&attempts)),
+    };
+    Ok(TaskCycleReport {
+        task_id: params.task.id.clone(),
+        staged,
+        pre_check,
+        attempts,
+        needs_human_decision: owed,
+        outcome: TaskOutcome::Blocked { cause },
+        last_check,
+    })
+}
+
+/// What the last attempt left: the criteria still red, and the paths it
+/// changed outside the scope.
+fn unmet_cause(attempts: &[AttemptRecord]) -> TaskCause {
+    let last = attempts.last();
+    TaskCause::Unmet {
+        attempts: attempts.len() as u32,
+        red: last
+            .map(|attempt| {
+                attempt
+                    .post_results
+                    .iter()
+                    .filter(|result| result.exit_code != 0)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        outside: last
+            .map(|attempt| attempt.scope.violations.clone())
+            .unwrap_or_default(),
+    }
+}

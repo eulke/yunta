@@ -60,7 +60,8 @@ pub(crate) use criteria::{could_not_run, probe, probe_command};
 pub use criteria::{post_check, pre_check, PostCheck};
 pub use dispatch::DispatchError;
 pub(crate) use dispatch::{
-    not_stopped_failure, remaining_budget, BudgetCarry, Dispatched, Opening, Resume,
+    not_stopped_failure, remaining_budget, BudgetCarry, BudgetExhausted, Dispatched, Opening,
+    Resume,
 };
 pub use held::HeldGate;
 pub(crate) use judge::{
@@ -177,7 +178,41 @@ pub async fn run_task(
     cancel: &CancellationToken,
     setup: &SessionSetup,
 ) -> Result<TaskCycleReport, TaskCycleError> {
-    let mut report = cycle(task, instruction, env, governance, audit, cancel, setup).await?;
+    run_task_with_carry(
+        task,
+        instruction,
+        env,
+        governance,
+        TokenUsage::default(),
+        audit,
+        cancel,
+        setup,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_task_with_carry(
+    task: &Task,
+    instruction: &str,
+    env: AttemptEnv<'_>,
+    governance: ScopeGovernance<'_>,
+    prior_tokens: TokenUsage,
+    audit: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
+    cancel: &CancellationToken,
+    setup: &SessionSetup,
+) -> Result<TaskCycleReport, TaskCycleError> {
+    let mut report = cycle(
+        task,
+        instruction,
+        env,
+        governance,
+        prior_tokens,
+        audit,
+        cancel,
+        setup,
+    )
+    .await?;
     // The files its tests live in are in its unit's tree and are not its
     // work, so integration leaves them out of its audit.
     report.staged.extend(spec::paths(spec::files(setup, task)));
@@ -185,11 +220,13 @@ pub async fn run_task(
 }
 
 /// The cycle [`run_task`] reports on.
+#[allow(clippy::too_many_arguments)]
 async fn cycle(
     task: &Task,
     instruction: &str,
     env: AttemptEnv<'_>,
     governance: ScopeGovernance<'_>,
+    prior_tokens: TokenUsage,
     audit: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
     cancel: &CancellationToken,
     setup: &SessionSetup,
@@ -258,7 +295,8 @@ async fn cycle(
         unit,
         budget,
         initial_budget: budget,
-        earlier_tokens: TokenUsage::default(),
+        prior_tokens,
+        earlier_tokens: prior_tokens,
         elapsed_before: std::time::Duration::ZERO,
         memo,
         profile,
@@ -316,6 +354,7 @@ async fn run_attempts(
             Err(cause) => {
                 return attempt_verdict::budget_blocked_report(
                     &params,
+                    &recorder,
                     last_staged,
                     pre_runs,
                     attempts,
@@ -343,7 +382,7 @@ async fn run_attempts(
             std::ops::ControlFlow::Break(None) => break,
         }
     }
-    unmet_report(&params, last_staged, pre_runs, attempts, last_check).await
+    outcome::unmet_report(&params, last_staged, pre_runs, attempts, last_check).await
 }
 
 fn apply_step(
@@ -421,66 +460,4 @@ fn unmet_ends_cycle(record: AttemptRecord, attempts: &mut Vec<AttemptRecord>) ->
     let fresh = record.fresh_session_owed(attempts);
     attempts.push(record);
     !fresh
-}
-
-/// The report of a cycle whose attempts ended unmet.
-async fn unmet_report(
-    params: &AttemptParams<'_>,
-    staged: Vec<PathBuf>,
-    pre_check: Vec<CriterionRun>,
-    attempts: Vec<AttemptRecord>,
-    last_check: Option<yunta_core::Seq>,
-) -> Result<TaskCycleReport, TaskCycleError> {
-    // What the last attempt left is what a person deciding about the task
-    // needs to read: which criteria still fail, and what strayed, or the
-    // session's own refusal when its conversation outgrew the context window
-    // a second time. A request still owed a person's decision is that
-    // decision, and it leaves the checkout with the cycle.
-    let owed = attempts.last().is_some_and(AttemptRecord::escalated);
-    let cause = match owed {
-        true => {
-            crate::scope_expansion::consume_request(params.unit.worktree.as_path())
-                .await
-                .map_err(|source| TaskCycleError::ScopeExpansion {
-                    task: params.task.id.clone(),
-                    source,
-                })?;
-            TaskCause::ScopeDecisionOwed
-        }
-        false => attempts
-            .last()
-            .and_then(|last| attempt::failure_stop(params.adapter.id(), &last.dispatch))
-            .unwrap_or_else(|| unmet_cause(&attempts)),
-    };
-    Ok(TaskCycleReport {
-        task_id: params.task.id.clone(),
-        staged,
-        pre_check,
-        attempts,
-        needs_human_decision: owed,
-        outcome: TaskOutcome::Blocked { cause },
-        last_check,
-    })
-}
-
-/// What the last attempt left: the criteria still red, and the paths it
-/// changed outside the scope.
-fn unmet_cause(attempts: &[AttemptRecord]) -> TaskCause {
-    let last = attempts.last();
-    TaskCause::Unmet {
-        attempts: attempts.len() as u32,
-        red: last
-            .map(|attempt| {
-                attempt
-                    .post_results
-                    .iter()
-                    .filter(|result| result.exit_code != 0)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default(),
-        outside: last
-            .map(|attempt| attempt.scope.violations.clone())
-            .unwrap_or_default(),
-    }
 }

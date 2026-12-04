@@ -4,6 +4,9 @@
 
 use crate::common;
 
+#[path = "session_budget/cross_resume.rs"]
+mod cross_resume;
+
 use common::{plan_session, task_yaml, LOOP_CAP_WORKFLOW};
 use yunta_core::events::{EventPayload, Failure, NodeEvent, PauseReason, TokenUsage};
 use yunta_engine::{RunReport, RunTerminal};

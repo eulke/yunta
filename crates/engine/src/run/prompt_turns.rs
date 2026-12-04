@@ -28,6 +28,7 @@ pub(super) struct NodeLoopState {
     pub(super) declared: Vec<yunta_core::ArtifactSpec>,
     pub(super) max_artifact_bytes: Option<u64>,
     pub(super) last_refused_state: Option<ContentHash>,
+    pub(super) prior_tokens: TokenUsage,
     pub(super) earlier_tokens: TokenUsage,
     pub(super) initial_budget: Budget,
     pub(super) stretch_budget: Budget,

@@ -39,6 +39,7 @@ pub(super) struct AttemptParams<'a> {
     pub(super) unit: &'a crate::worktree::Unit,
     pub(super) budget: Budget,
     pub(super) initial_budget: Budget,
+    pub(super) prior_tokens: TokenUsage,
     pub(super) earlier_tokens: TokenUsage,
     pub(super) elapsed_before: std::time::Duration,
     pub(super) memo: &'a Memo,
