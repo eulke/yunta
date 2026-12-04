@@ -159,11 +159,8 @@ async fn authorize_fallback_permission(ctx: &HandlerCtx, tool_call: &Value) -> b
         .get("rawInput")
         .or_else(|| tool_call.get("input"))
         .unwrap_or(&Value::Null);
-    let has_command = input
-        .get("command")
-        .or_else(|| input.get("cmd"))
-        .and_then(Value::as_str)
-        .is_some_and(|cmd| !cmd.trim().is_empty());
+    let has_command = input.get("command").is_some_and(|v| !v.is_null())
+        || input.get("cmd").is_some_and(|v| !v.is_null());
     let paths = extract_locations(tool_call);
     if !has_command && paths.is_empty() {
         return false;
@@ -192,17 +189,57 @@ async fn authorize_write_paths(ctx: &HandlerCtx, paths: &[PathBuf]) -> bool {
         .all(|path| verify_write_target(ctx, path).is_ok())
 }
 
-fn extract_execute_command<'a>(input: &'a Value, tool_call: &'a Value) -> Option<&'a str> {
-    [
-        input.get("command"),
-        input.get("cmd"),
-        tool_call.get("title"),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(Value::as_str)
-    .map(str::trim)
-    .find(|cmd| !cmd.is_empty())
+fn parse_command_value(value: &Value) -> Option<(&str, Vec<String>)> {
+    match value {
+        Value::String(raw) => {
+            let cmd = raw.trim();
+            (!cmd.is_empty()).then(|| (cmd, Vec::new()))
+        }
+        Value::Array(items) => {
+            let mut parts = items.iter().map(Value::as_str);
+            let prog = parts.next()??.trim();
+            if prog.is_empty() {
+                return None;
+            }
+            let mut args = Vec::with_capacity(items.len().saturating_sub(1));
+            for part in parts {
+                args.push(part?.to_string());
+            }
+            Some((prog, args))
+        }
+        _ => None,
+    }
+}
+
+fn parse_input_args(input: &Value) -> Option<Vec<String>> {
+    let Some(raw_args) = input.get("args").filter(|v| !v.is_null()) else {
+        return Some(Vec::new());
+    };
+    raw_args
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn extract_execute_commands<'a>(
+    input: &'a Value,
+    tool_call: &'a Value,
+) -> Option<Vec<(&'a str, Vec<String>)>> {
+    let explicit: Vec<&'a Value> = [input.get("command"), input.get("cmd")]
+        .into_iter()
+        .flatten()
+        .filter(|v| !v.is_null())
+        .collect();
+    if !explicit.is_empty() {
+        return explicit.into_iter().map(parse_command_value).collect();
+    }
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(vec![(title, Vec::new())])
 }
 
 async fn authorize_execute_permission(ctx: &HandlerCtx, tool_call: &Value) -> bool {
@@ -210,19 +247,12 @@ async fn authorize_execute_permission(ctx: &HandlerCtx, tool_call: &Value) -> bo
         .get("rawInput")
         .or_else(|| tool_call.get("input"))
         .unwrap_or(&Value::Null);
-    let Some(command) = extract_execute_command(input, tool_call) else {
+    let Some(commands) = extract_execute_commands(input, tool_call) else {
         return false;
     };
-    let args: Vec<String> = input
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(extra_args) = parse_input_args(input) else {
+        return false;
+    };
     let Ok(cmd_cwd) = super::terminal::resolve_terminal_cwd(
         &ctx.cwd,
         &ctx.confinement,
@@ -230,12 +260,18 @@ async fn authorize_execute_permission(ctx: &HandlerCtx, tool_call: &Value) -> bo
     ) else {
         return false;
     };
-    matches!(
-        ctx.broker
-            .authorize_command(&ctx.session_id, command, &args, &cmd_cwd)
-            .await,
-        CommandDecision::Allow
-    )
+    for (command, mut args) in commands {
+        args.extend(extra_args.iter().cloned());
+        if !matches!(
+            ctx.broker
+                .authorize_command(&ctx.session_id, command, &args, &cmd_cwd)
+                .await,
+            CommandDecision::Allow
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 fn pick_option<'a>(options: &'a [PermissionOption], kinds: &[&str]) -> Option<&'a str> {

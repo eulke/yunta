@@ -288,3 +288,85 @@ async fn terminal_create_resolves_relative_cwd_to_worktree_and_rejects_escape() 
         Some(&json!(-32000))
     );
 }
+
+#[tokio::test]
+async fn permission_request_execute_rejects_title_fallback_when_command_present_and_checks_arrays_and_dual_keys(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = perm_opts();
+    let script = json!([{
+        "client_requests": [
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Run check", "rawInput": { "command": "   " } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Terminal", "rawInput": { "command": ["sudo", "rm", "-rf", "/"] } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Run check", "rawInput": { "command": [] } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Run check", "rawInput": { "command": ["sudo", 123] } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Run check", "rawInput": { "command": 42 } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "rawInput": { "command": "echo ok", "cmd": "sudo rm -rf /" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "sudo id", "rawInput": {} }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Terminal", "rawInput": { "command": ["echo", "ok"] } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "echo ok", "rawInput": {} }, "options": opts } }
+        ],
+        "outcome": { "type": "completed", "summary": "execute hardening checked" }
+    }]);
+    let broker = RecordingBroker::denying(&[], &["sudo"]);
+    let replies = run_v1_script_with_broker(dir.path(), &script, broker.clone(), |_| {}).await;
+    assert_eq!(replies.len(), 9);
+    for (idx, reply) in replies[0..7].iter().enumerate() {
+        assert_eq!(
+            reply.pointer("/reply/result/outcome/optionId"),
+            Some(&json!("reject_1")),
+            "reply[{idx}] = {reply:?}"
+        );
+    }
+    for (idx, reply) in replies[7..9].iter().enumerate() {
+        assert_eq!(
+            reply.pointer("/reply/result/outcome/optionId"),
+            Some(&json!("allow_1")),
+            "reply[{}] = {reply:?}",
+            idx + 7
+        );
+    }
+    let checks = broker.command_checks.lock().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|(_, cmd, args, _)| cmd == "sudo" && args == &["rm", "-rf", "/"]),
+        "expected array command to pass (prog, args) to PolicyBroker: {checks:?}"
+    );
+    assert!(
+        !checks
+            .iter()
+            .any(|(_, cmd, _, _)| cmd == "Run check" || cmd == "Terminal"),
+        "title must never reach PolicyBroker when command/cmd key is present: {checks:?}"
+    );
+}
+
+#[tokio::test]
+async fn permission_request_fallback_rejects_shadowed_and_array_commands_with_benign_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = perm_opts();
+    let script = json!([{
+        "client_requests": [
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "other", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "command": "   ", "cmd": "sudo rm -rf /" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "other", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "command": "echo ok", "cmd": "sudo rm -rf /" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "other", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "command": ["sudo", "rm", "-rf", "/"] } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "other", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "command": 123 } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "other", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "command": ["echo", "ok"] } }, "options": opts } }
+        ],
+        "outcome": { "type": "completed", "summary": "fallback hardening checked" }
+    }]);
+    let broker = RecordingBroker::denying(&[], &["sudo"]);
+    let replies = run_v1_script_with_broker(dir.path(), &script, broker, |_| {}).await;
+    assert_eq!(replies.len(), 5);
+    for (idx, reply) in replies[0..4].iter().enumerate() {
+        assert_eq!(
+            reply.pointer("/reply/result/outcome/optionId"),
+            Some(&json!("reject_1")),
+            "reply[{idx}] = {reply:?}"
+        );
+    }
+    assert_eq!(
+        replies[4].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("allow_1"))
+    );
+}
