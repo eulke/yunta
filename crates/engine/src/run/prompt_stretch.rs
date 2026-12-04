@@ -3,19 +3,20 @@
 //! dispatch failures.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{
     AccountLimit, Failure, FailureCause, LimitSource, RefusalCause, SessionRefusal, TokenUsage,
 };
 use yunta_core::fence::Fence;
-use yunta_core::port::{AgentError, ProviderRuntime};
+use yunta_core::port::{AgentError, Budget, ProviderRuntime};
 use yunta_core::{AdapterError, AdapterId, Node};
 
 use crate::run_tools::{unrecorded_storage_cause, RunToolsSession};
 use crate::task_cycle::{
-    not_stopped_failure, record_unlisted_tools, DispatchError, Dispatched, LiveSession,
-    Opening as DispatchOpening, Resume, SessionSetup,
+    not_stopped_failure, over_cap, record_unlisted_tools, remaining_budget, BudgetCarry,
+    DispatchError, Dispatched, LiveSession, Opening as DispatchOpening, Resume, SessionSetup,
 };
 
 use super::node_exec::{cancelled_end, NodeEnd};
@@ -99,6 +100,7 @@ async fn prepare_stretch(
         node,
         opened.fence,
         opened.confinement,
+        opened.request.budget,
         resume_id,
         turn1_prompt,
         brief,
@@ -106,11 +108,13 @@ async fn prepare_stretch(
     Ok((state, opened.run_tools, opened.request))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn initial_loop_state(
     ctx: &RunCtx<'_>,
     node: &Node,
     fence: Fence,
     confinement: yunta_core::Confinement,
+    budget: Budget,
     resume_id: Option<yunta_core::SessionId>,
     turn1_prompt: String,
     brief: String,
@@ -127,6 +131,10 @@ fn initial_loop_state(
             .and_then(|l| l.max_artifact_bytes),
         last_refused_state: None,
         earlier_tokens: TokenUsage::default(),
+        initial_budget: budget,
+        stretch_budget: budget,
+        first_session_at: None,
+        elapsed_before: Duration::ZERO,
         refreshed_context: false,
         resume_id,
         turn1_prompt,
@@ -147,21 +155,21 @@ async fn run_session_stretch(
     state: &mut NodeLoopState,
     is_continuing: bool,
 ) -> Result<Option<NodeSessionEnd>, NodeLoopError> {
-    let fresh_prompt = is_continuing.then(|| state.brief.clone());
-    let resume_id = state.resume_id.clone();
-    let opening = DispatchOpening {
-        task: None,
-        arrivals: run_tools.map(RunToolsSession::arrivals),
-        rails: run_tools.map(RunToolsSession::rails),
-        resume: resume_id.as_ref().map(|session| Resume {
-            session,
-            fresh_prompt: fresh_prompt.as_deref(),
-        }),
-    };
+    if state.first_session_at.is_none() {
+        state.first_session_at = Some(Instant::now());
+    }
+    let (stretch_request, fresh_prompt, resume_id) =
+        stretch_open_args(request, state, is_continuing);
+    let opening = stretch_opening(
+        run_tools,
+        state,
+        resume_id.as_ref(),
+        fresh_prompt.as_deref(),
+    );
     let observer = Some((ctx as &dyn crate::task_cycle::SessionObserver, &node.id));
     let Some(live) = LiveSession::open(
         adapter,
-        request.clone(),
+        stretch_request,
         state.turn1_prompt.clone(),
         cancel,
         observer,
@@ -176,6 +184,43 @@ async fn run_session_stretch(
     ))
     .await
     .map(Some)
+}
+
+fn stretch_opening<'a>(
+    run_tools: Option<&'a RunToolsSession>,
+    state: &NodeLoopState,
+    resume_id: Option<&'a yunta_core::SessionId>,
+    fresh_prompt: Option<&'a str>,
+) -> DispatchOpening<'a> {
+    DispatchOpening {
+        task: None,
+        arrivals: run_tools.map(RunToolsSession::arrivals),
+        rails: run_tools.map(RunToolsSession::rails),
+        resume: resume_id.map(|session| Resume {
+            session,
+            fresh_prompt,
+        }),
+        budget_carry: Some(BudgetCarry {
+            initial: state.initial_budget,
+            earlier_tokens: state.earlier_tokens,
+            elapsed_before: state.elapsed_before,
+        }),
+    }
+}
+
+fn stretch_open_args(
+    request: &yunta_core::port::SessionOpenRequest,
+    state: &NodeLoopState,
+    is_continuing: bool,
+) -> (
+    yunta_core::port::SessionOpenRequest,
+    Option<String>,
+    Option<yunta_core::SessionId>,
+) {
+    let mut stretch_request = request.clone();
+    stretch_request.budget = state.stretch_budget;
+    let fresh_prompt = is_continuing.then(|| state.brief.clone());
+    (stretch_request, fresh_prompt, state.resume_id.clone())
 }
 
 async fn handle_stretch_end(
@@ -201,15 +246,15 @@ async fn handle_stretch_end(
             .await?,
         )),
         Ok(Some(NodeSessionEnd::ContextExhausted(dispatched))) if !state.refreshed_context => {
-            state.earlier_tokens += dispatched.tokens;
-            state.refreshed_context = true;
-            state.resume_id = None;
-            state.last_refused_state = None;
-            state.turn1_prompt = format!("{}\n\nYour previous session ran out of context. Continue from the current state of the workspace.", state.brief);
-            Ok(None)
+            Ok(advance_on_context_exhausted(staged, dispatched, state))
         }
         Ok(Some(NodeSessionEnd::ContextExhausted(mut dispatched))) => {
             dispatched.tokens += state.earlier_tokens;
+            if let Some(outcome) =
+                over_cap(state.initial_budget.max_tokens, dispatched.tokens.total())
+            {
+                dispatched.outcome = outcome;
+            }
             Ok(Some(Step::Value((dispatched, staged.to_vec()))))
         }
         Ok(None) => Ok(Some(Step::Ended(cancelled_end(ctx, node).await?))),
@@ -217,6 +262,41 @@ async fn handle_stretch_end(
             dispatch_failed(ctx, node, adapter.id(), err, state.earlier_tokens).await?,
         ))),
         Err(NodeLoopError::Run(err)) => Err(err),
+    }
+}
+
+fn advance_on_context_exhausted(
+    staged: &[PathBuf],
+    dispatched: Dispatched,
+    state: &mut NodeLoopState,
+) -> Option<Step<(Dispatched, Vec<PathBuf>)>> {
+    state.earlier_tokens += dispatched.tokens;
+    let elapsed = state
+        .first_session_at
+        .map_or(Duration::ZERO, |started| started.elapsed());
+    match remaining_budget(&state.initial_budget, &state.earlier_tokens, elapsed) {
+        Ok(remaining) => {
+            state.stretch_budget = remaining;
+            state.elapsed_before = elapsed;
+            state.refreshed_context = true;
+            state.resume_id = None;
+            state.last_refused_state = None;
+            state.turn1_prompt = format!(
+                "{}\n\nYour previous session ran out of context. Continue from the current state of the workspace.",
+                state.brief
+            );
+            None
+        }
+        Err(exhausted) => Some(Step::Value((
+            Dispatched {
+                outcome: exhausted.into_outcome(),
+                tokens: state.earlier_tokens,
+                fence: dispatched.fence,
+                confinement: dispatched.confinement,
+                sessions: dispatched.sessions,
+            },
+            staged.to_vec(),
+        ))),
     }
 }
 

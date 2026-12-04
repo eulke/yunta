@@ -407,6 +407,28 @@ pub(super) async fn drive_task_result(
     std::result::Result<TaskCycleReport, TaskCycleError>,
     Vec<yunta_core::events::StoredEvent>,
 ) {
+    drive_task_with_budget(
+        task,
+        runtime,
+        scope_mode,
+        with_run_tools,
+        yunta_core::port::Budget::default(),
+        cancel,
+    )
+    .await
+}
+
+pub(super) async fn drive_task_with_budget(
+    task: &Task,
+    runtime: &dyn ProviderRuntime,
+    scope_mode: ScopeExpansionMode,
+    with_run_tools: bool,
+    budget: yunta_core::port::Budget,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (
+    std::result::Result<TaskCycleReport, TaskCycleError>,
+    Vec<yunta_core::events::StoredEvent>,
+) {
     let (owner, root) = (Owner::new(), tempfile::tempdir().unwrap());
     let run_id = RunId::from("run-mt-1");
     let (worktree, run_dir, storage) = init_test_dirs(root.path(), &run_id);
@@ -431,7 +453,7 @@ pub(super) async fn drive_task_result(
         node: &node,
         adapter: runtime,
         unit: &unit,
-        budget: yunta_core::port::Budget::default(),
+        budget,
         memo: &memo,
         history: &ledger,
         supervision: owner.supervision(),

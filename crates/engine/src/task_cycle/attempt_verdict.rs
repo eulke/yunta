@@ -173,6 +173,9 @@ async fn step_of(
     unpassable: Option<CriterionUnpassablePayload>,
     session_death: Option<SessionDeath>,
 ) -> Result<AttemptStep, TaskCycleError> {
+    if let Some(cause) = budget_stop_cause(params, &record).await? {
+        return Ok(stop(record, TaskOutcome::Blocked { cause }));
+    }
     if record.succeeded {
         return Ok(stop(record, TaskOutcome::Done));
     }
@@ -189,6 +192,112 @@ async fn step_of(
         None => {}
     }
     Ok(AttemptStep::Unmet(record))
+}
+
+async fn budget_stop_cause(
+    params: &AttemptParams<'_>,
+    record: &AttemptRecord,
+) -> Result<Option<TaskCause>, TaskCycleError> {
+    let budget_failure = match &record.dispatch {
+        DispatchOutcome::BudgetExceeded { cause } => Some(cause.clone()),
+        _ => super::stream::over_cap(
+            params.initial_budget.max_tokens,
+            (params.earlier_tokens + record.tokens).total(),
+        )
+        .and_then(|outcome| match outcome {
+            DispatchOutcome::BudgetExceeded { cause } => Some(cause),
+            _ => None,
+        }),
+    };
+    let Some(cause) = budget_failure else {
+        return Ok(None);
+    };
+    if record.escalated() {
+        consume_request(params.unit.worktree.as_path())
+            .await
+            .map_err(|source| TaskCycleError::ScopeExpansion {
+                task: params.task.id.clone(),
+                source,
+            })?;
+    }
+    Ok(super::dispatch::budget_task_cause(&cause))
+}
+
+pub(super) fn next_attempt_params<'a>(
+    params: &AttemptParams<'a>,
+    granted: &'a [ScopeGlob],
+    continuing: Option<&'a super::Continuing>,
+    attempts: &[AttemptRecord],
+    first_session_at: &mut Option<std::time::Instant>,
+) -> Result<AttemptParams<'a>, TaskCause> {
+    if attempts.is_empty() {
+        *first_session_at = Some(std::time::Instant::now());
+        return Ok(AttemptParams {
+            already_granted_paths: granted,
+            resume: continuing,
+            ..*params
+        });
+    }
+    let earlier: TokenUsage = attempts.iter().map(|record| record.tokens).sum();
+    let elapsed = first_session_at.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+    match super::dispatch::remaining_budget(&params.initial_budget, &earlier, elapsed) {
+        Ok(remaining) => Ok(AttemptParams {
+            already_granted_paths: granted,
+            resume: continuing,
+            budget: remaining,
+            earlier_tokens: earlier,
+            elapsed_before: elapsed,
+            ..*params
+        }),
+        Err(exhausted) => Err(exhausted.into_task_cause()),
+    }
+}
+
+pub(super) fn stop_report(
+    params: &AttemptParams<'_>,
+    staged: Vec<PathBuf>,
+    pre_check: Vec<super::CriterionRun>,
+    attempts: Vec<AttemptRecord>,
+    outcome: TaskOutcome,
+    needs_human_decision: bool,
+    last_check: Option<yunta_core::Seq>,
+) -> super::TaskCycleReport {
+    super::TaskCycleReport {
+        task_id: params.task.id.clone(),
+        staged,
+        pre_check,
+        attempts,
+        outcome,
+        needs_human_decision,
+        last_check,
+    }
+}
+
+pub(super) async fn budget_blocked_report(
+    params: &AttemptParams<'_>,
+    staged: Vec<PathBuf>,
+    pre_check: Vec<super::CriterionRun>,
+    attempts: Vec<AttemptRecord>,
+    last_check: Option<yunta_core::Seq>,
+    cause: TaskCause,
+) -> Result<super::TaskCycleReport, TaskCycleError> {
+    if attempts.last().is_some_and(AttemptRecord::escalated) {
+        consume_request(params.unit.worktree.as_path())
+            .await
+            .map_err(|source| TaskCycleError::ScopeExpansion {
+                task: params.task.id.clone(),
+                source,
+            })?;
+    }
+    Ok(super::TaskCycleReport {
+        task_id: params.task.id.clone(),
+        staged,
+        pre_check,
+        attempts,
+        outcome: TaskOutcome::Blocked { cause },
+        needs_human_decision: false,
+        last_check,
+    })
 }
 
 fn unclosed_cause(

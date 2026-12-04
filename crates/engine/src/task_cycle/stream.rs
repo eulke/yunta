@@ -13,6 +13,8 @@
 
 mod token_cap;
 
+pub(crate) use token_cap::over_cap;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -73,6 +75,7 @@ pub(super) struct AgentEventCtx<'a> {
     pub(super) requested_agent: &'a Option<yunta_core::AgentName>,
     pub(super) requested_effort: Option<yunta_core::Effort>,
     pub(super) max_tokens: Option<u64>,
+    pub(super) earlier_tokens_total: u64,
     /// Whether the adapter counts the token cap while the session runs.
     pub(super) counts_cap_mid_session: bool,
     pub(super) audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
@@ -115,6 +118,9 @@ pub(crate) struct Terms<'a> {
     pub(crate) agent: Option<yunta_core::AgentName>,
     pub(crate) effort: Option<yunta_core::Effort>,
     pub(crate) budget: Budget,
+    pub(crate) initial_budget: Budget,
+    pub(crate) earlier_tokens: TokenUsage,
+    pub(crate) elapsed_before: Duration,
     pub(crate) confinement: yunta_core::events::ConfinementRecord,
     /// Whether the adapter counts the token cap while the session runs, as
     /// `counts_tokens_mid_session` answers it once for the session.
@@ -159,7 +165,8 @@ pub(super) async fn read_turn_stream(
         adapter: terms.adapter,
         requested_agent: &terms.agent,
         requested_effort: terms.effort,
-        max_tokens: terms.budget.max_tokens,
+        max_tokens: terms.initial_budget.max_tokens,
+        earlier_tokens_total: terms.earlier_tokens.total(),
         counts_cap_mid_session: terms.counts_cap_mid_session,
         audit: terms.audit,
         tokens: &mut totals.tokens,
@@ -184,7 +191,7 @@ pub(super) async fn read_turn_stream(
             Next::Cancelled => return Ok((None, true)),
             Next::TimedOut(timeout) => {
                 return Ok((
-                    Some(timed_out(terms.budget.timeout.unwrap_or(timeout))),
+                    Some(timed_out(terms.initial_budget.timeout.unwrap_or(timeout))),
                     false,
                 ))
             }

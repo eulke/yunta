@@ -19,7 +19,9 @@ pub use artifact::{mount, name, object, unwritten_view};
 pub use child::past_the_depth_limit;
 pub use command::{command_exit, command_headline, denied};
 pub(crate) use scope::paths_listed;
-pub(crate) use session::{limit_sentence, refusal_sentence, unchanged_sentence};
+pub(crate) use session::{
+    limit_sentence, refusal_sentence, timed_out, token_budget, unchanged_sentence,
+};
 pub use session::{session_death, session_end};
 
 /// The claim a failure is told by: what a surface states first, ahead of

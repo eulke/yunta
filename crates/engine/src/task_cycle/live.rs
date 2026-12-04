@@ -99,13 +99,16 @@ impl<'a> LiveSession<'a> {
                 DispatchOutcome::Cancelled,
             )));
         }
-        let budget = match remaining_budget(
-            &self.terms.budget,
-            &self.totals.tokens,
-            self.started_at.elapsed(),
-        ) {
+        let total_tokens = self.terms.earlier_tokens + self.totals.tokens;
+        let total_worked = self.terms.elapsed_before + self.started_at.elapsed();
+        let budget = match remaining_budget(&self.terms.initial_budget, &total_tokens, total_worked)
+        {
             Ok(budget) => budget,
-            Err(exceeded) => return Ok(TurnStep::Done(TurnRun::not_stopped(exceeded))),
+            Err(exhausted) => {
+                return Ok(TurnStep::Done(TurnRun::not_stopped(
+                    exhausted.into_outcome(),
+                )))
+            }
         };
         let mut turn = match self
             .open_turn(prompt, budget, reconnecting, tried_resume_fallback)
@@ -247,13 +250,9 @@ impl<'a> LiveSession<'a> {
                 DispatchOutcome::Failed { error, cause },
             )));
         };
-        if remaining_budget(
-            &self.terms.budget,
-            &self.totals.tokens,
-            self.started_at.elapsed(),
-        )
-        .is_err()
-        {
+        let total_tokens = self.terms.earlier_tokens + self.totals.tokens;
+        let total_worked = self.terms.elapsed_before + self.started_at.elapsed();
+        if remaining_budget(&self.terms.initial_budget, &total_tokens, total_worked).is_err() {
             return Ok(TurnStep::Done(TurnRun::not_stopped(
                 DispatchOutcome::Failed { error, cause },
             )));

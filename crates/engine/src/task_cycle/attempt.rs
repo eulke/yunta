@@ -19,7 +19,7 @@ use super::attempt_turns::{
 };
 pub(super) use super::attempt_verdict::failure_stop;
 use super::attempt_verdict::{delta_tokens, interrupted, judge_attempt, verdict};
-use super::dispatch::{DispatchError, Opening, Resume};
+use super::dispatch::{BudgetCarry, DispatchError, Opening, Resume};
 use super::judge::{format_notes_require_turn, state_with_format_notes, Judgement, Settle};
 use super::live::LiveSession;
 use super::memo::Memo;
@@ -38,6 +38,9 @@ pub(super) struct AttemptParams<'a> {
     pub(super) node: &'a yunta_core::Node,
     pub(super) unit: &'a crate::worktree::Unit,
     pub(super) budget: Budget,
+    pub(super) initial_budget: Budget,
+    pub(super) earlier_tokens: TokenUsage,
+    pub(super) elapsed_before: std::time::Duration,
     pub(super) memo: &'a Memo,
     pub(super) profile: PermissionProfile,
     pub(super) scope_expansion: Option<&'a yunta_core::ScopeExpansion>,
@@ -168,6 +171,11 @@ async fn open_attempt_session<'a>(
         resume: params.resume.map(|c| Resume {
             session: &c.session,
             fresh_prompt: Some(brief),
+        }),
+        budget_carry: Some(BudgetCarry {
+            initial: params.initial_budget,
+            earlier_tokens: params.earlier_tokens,
+            elapsed_before: params.elapsed_before,
         }),
     };
     LiveSession::open(

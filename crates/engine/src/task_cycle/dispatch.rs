@@ -12,14 +12,14 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{
     EventPayload, Failure, ServiceReachablePayload, ServiceUnreachablePayload, SessionEvent,
-    TokenUsage,
+    TaskCause, Timed, TokenUsage,
 };
 use yunta_core::port::{Budget, ProviderRuntime, SessionOpenRequest};
 use yunta_core::AdapterError;
 use yunta_storage::StorageError;
 
 use super::session::SessionObserver;
-use super::stream::{emit_audit, timed_out};
+use super::stream::emit_audit;
 use super::DispatchOutcome;
 use crate::run_tools::{Arrivals, SessionRails};
 
@@ -94,9 +94,20 @@ pub(crate) struct Dispatched {
     pub sessions: Vec<yunta_core::SessionId>,
 }
 
+/// Prior spend and elapsed time carried into a fresh session opened for the
+/// same node or task cycle, so `remaining_budget` and `token_cap` enforce the
+/// cycle's initial cap cumulatively rather than resetting per session.
+#[derive(Clone, Copy)]
+pub(crate) struct BudgetCarry {
+    pub(crate) initial: Budget,
+    pub(crate) earlier_tokens: TokenUsage,
+    pub(crate) elapsed_before: Duration,
+}
+
 /// How a session opens: the task it works, if any, the conversation it
 /// continues, if any, the run tools whose calls say which of the session's
-/// rejections reached a server, and the rail its CLI asks through.
+/// rejections reached a server, the rail its CLI asks through, and any
+/// prior budget spend/elapsed carried from earlier stretches or attempts.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Opening<'a> {
     pub(crate) task: Option<&'a yunta_core::TaskId>,
@@ -104,6 +115,7 @@ pub(crate) struct Opening<'a> {
     pub(crate) arrivals: Option<&'a Arrivals>,
     /// The rail the session's CLI asks through.
     pub(crate) rails: Option<&'a SessionRails>,
+    pub(crate) budget_carry: Option<BudgetCarry>,
 }
 
 /// A conversation to pick back up, and what a fresh session is told
@@ -135,29 +147,69 @@ pub(super) fn not_stopped(source: AdapterError, tokens: TokenUsage) -> DispatchE
     }
 }
 
+/// Why a cumulative budget ran out before opening the next turn or stretch.
+#[derive(Debug, Clone)]
+pub(crate) enum BudgetExhausted {
+    TokenBudget { used: u64, max: u64 },
+    TimedOut { after_ms: u64, timed: Timed },
+}
+
+impl BudgetExhausted {
+    pub(crate) fn into_outcome(self) -> DispatchOutcome {
+        let cause = match self {
+            Self::TokenBudget { used, max } => Failure::TokenBudget { used, max },
+            Self::TimedOut { after_ms, timed } => Failure::TimedOut { after_ms, timed },
+        };
+        DispatchOutcome::BudgetExceeded { cause }
+    }
+
+    pub(crate) fn into_task_cause(self) -> TaskCause {
+        match self {
+            Self::TokenBudget { used, max } => TaskCause::TokenBudget { used, max },
+            Self::TimedOut { after_ms, timed } => TaskCause::TimedOut { after_ms, timed },
+        }
+    }
+}
+
 /// Computes remaining budget after `tokens` spent over `worked` elapsed time.
-pub(super) fn remaining_budget(
+pub(crate) fn remaining_budget(
     initial: &Budget,
     tokens: &TokenUsage,
     worked: Duration,
-) -> std::result::Result<Budget, DispatchOutcome> {
+) -> std::result::Result<Budget, BudgetExhausted> {
     let mut budget = *initial;
     if let Some(max) = budget.max_tokens {
         let used = tokens.total();
         let Some(left) = max.checked_sub(used).filter(|left| *left > 0) else {
-            return Err(DispatchOutcome::BudgetExceeded {
-                cause: Failure::TokenBudget { used, max },
-            });
+            return Err(BudgetExhausted::TokenBudget { used, max });
         };
         budget.max_tokens = Some(left);
     }
     if let Some(timeout) = budget.timeout {
         let Some(left) = timeout.checked_sub(worked).filter(|left| !left.is_zero()) else {
-            return Err(timed_out(timeout));
+            return Err(BudgetExhausted::TimedOut {
+                after_ms: yunta_core::units::whole_millis(timeout),
+                timed: Timed::Session,
+            });
         };
         budget.timeout = Some(left);
     }
     Ok(budget)
+}
+
+/// Maps a [`DispatchOutcome::BudgetExceeded`] failure onto its task stop cause.
+pub(crate) fn budget_task_cause(failure: &Failure) -> Option<TaskCause> {
+    match failure {
+        Failure::TokenBudget { used, max } => Some(TaskCause::TokenBudget {
+            used: *used,
+            max: *max,
+        }),
+        Failure::TimedOut { after_ms, timed } => Some(TaskCause::TimedOut {
+            after_ms: *after_ms,
+            timed: timed.clone(),
+        }),
+        _ => None,
+    }
 }
 
 /// How a wait for the service ended.

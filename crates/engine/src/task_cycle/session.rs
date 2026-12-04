@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
-use yunta_core::events::{EventPayload, SessionEvent};
+use yunta_core::events::{EventPayload, SessionEvent, TokenUsage};
 use yunta_core::port::{AgentSession, ProviderRuntime, SessionOpenRequest};
 use yunta_core::protected::Protected;
 use yunta_storage::StorageError;
 
-use super::dispatch::{Away, DispatchError, Opening, Resume};
+use super::dispatch::{Away, BudgetCarry, DispatchError, Opening, Resume};
 use super::live::LiveSession;
 use super::stream::{counts_tokens_mid_session, emit_audit, Terms, Totals};
 use super::RunToolsNeed;
@@ -273,16 +273,7 @@ pub(crate) async fn open_live_session<'a>(
     if !host_settled(audit, cancel).await? {
         return Ok(None);
     }
-    let terms = Terms {
-        adapter: runtime,
-        audit,
-        agent: request.agent.as_ref().map(|agent| agent.name.clone()),
-        effort: request.effort,
-        budget: request.budget,
-        confinement: yunta_core::events::ConfinementRecord::of(&request.confinement),
-        counts_cap_mid_session: counts_tokens_mid_session(runtime),
-        redactor: request.redactor(),
-    };
+    let terms = build_terms(runtime, &request, audit, opening.budget_carry);
     record_cap_at_session_end(&terms).await?;
     let (session, continues, effective_prompt) = spawn_or_resume(
         runtime,
@@ -311,6 +302,32 @@ pub(crate) async fn open_live_session<'a>(
         away: Away::default(),
         started_at: Instant::now(),
     }))
+}
+
+fn build_terms<'a>(
+    runtime: &'a dyn ProviderRuntime,
+    request: &SessionOpenRequest,
+    audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
+    budget_carry: Option<BudgetCarry>,
+) -> Terms<'a> {
+    let carry = budget_carry.unwrap_or(BudgetCarry {
+        initial: request.budget,
+        earlier_tokens: TokenUsage::default(),
+        elapsed_before: Duration::ZERO,
+    });
+    Terms {
+        adapter: runtime,
+        audit,
+        agent: request.agent.as_ref().map(|agent| agent.name.clone()),
+        effort: request.effort,
+        budget: request.budget,
+        initial_budget: carry.initial,
+        earlier_tokens: carry.earlier_tokens,
+        elapsed_before: carry.elapsed_before,
+        confinement: yunta_core::events::ConfinementRecord::of(&request.confinement),
+        counts_cap_mid_session: counts_tokens_mid_session(runtime),
+        redactor: request.redactor(),
+    }
 }
 
 /// Waits until the host has stayed awake long enough to open a session on,

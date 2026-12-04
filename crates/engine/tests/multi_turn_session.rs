@@ -4,6 +4,8 @@
 //! `Away` live reconnect + `resume_session` fallback, and `turn.cancel()` with
 //! `interrupt -> allow_exit -> kill` fallback.
 
+#[path = "multi_turn_session/budget.rs"]
+mod budget;
 #[path = "multi_turn_session/dead_persistent.rs"]
 mod dead_persistent;
 #[path = "multi_turn_session/scripted.rs"]

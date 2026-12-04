@@ -11482,6 +11482,56 @@
             "type",
             "declared"
           ]
+        },
+        {
+          "description": "The session spent more tokens than its budget.",
+          "type": "object",
+          "properties": {
+            "max": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "token_budget"
+            },
+            "used": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "used",
+            "max"
+          ]
+        },
+        {
+          "description": "The session ran past its wall-clock budget.",
+          "type": "object",
+          "properties": {
+            "after_ms": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "timed": {
+              "$ref": "#/$defs/Timed",
+              "default": {
+                "type": "session"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "timed_out"
+            }
+          },
+          "required": [
+            "type",
+            "after_ms"
+          ]
         }
       ]
     },

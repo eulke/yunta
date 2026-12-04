@@ -58,9 +58,10 @@ use record::Recorder;
 
 pub(crate) use criteria::{could_not_run, probe, probe_command};
 pub use criteria::{post_check, pre_check, PostCheck};
-pub(crate) use dispatch::not_stopped_failure;
 pub use dispatch::DispatchError;
-pub(crate) use dispatch::{Dispatched, Opening, Resume};
+pub(crate) use dispatch::{
+    not_stopped_failure, remaining_budget, BudgetCarry, Dispatched, Opening, Resume,
+};
 pub use held::HeldGate;
 pub(crate) use judge::{
     format_notes_require_turn, judge, scope_in_force, state_with_format_notes, DocumentFault,
@@ -69,7 +70,7 @@ pub(crate) use judge::{
 pub(crate) use live::LiveSession;
 pub use memo::{Memo, Memoized};
 pub use session::{KeepsOutput, SessionObserver, SessionSetup};
-pub(crate) use stream::record_unlisted_tools;
+pub(crate) use stream::{over_cap, record_unlisted_tools};
 pub use tools_need::RunToolsNeed;
 pub(crate) use tree::content_of;
 
@@ -256,6 +257,9 @@ async fn cycle(
         node,
         unit,
         budget,
+        initial_budget: budget,
+        earlier_tokens: TokenUsage::default(),
+        elapsed_before: std::time::Duration::ZERO,
         memo,
         profile,
         scope_expansion,
@@ -295,51 +299,90 @@ async fn run_attempts(
     pre_runs: Vec<CriterionRun>,
     mut last_check: Option<yunta_core::Seq>,
 ) -> Result<TaskCycleReport, TaskCycleError> {
-    let mut attempts: Vec<AttemptRecord> = Vec::new();
-    // What the adapter declares it stages, per attempt; nothing before
-    // a session opens.
-    let mut last_staged: Vec<PathBuf> = Vec::new();
-    // What the engine grants during an attempt holds for every attempt
-    // after it: the one it is granted for is the next.
+    let (mut attempts, mut last_staged) = (Vec::new(), Vec::new());
     let mut granted: Vec<ScopeGlob> = params.already_granted_paths.to_vec();
-    // The session the next attempt picks back up: the one this cycle was
-    // reopened to continue, then the one an engine grant widened.
-    let mut continuing = resume;
+    let (mut continuing, mut first_session_at) = (resume, None);
     for attempt in 1.. {
         let attempt_no = (attempts.len() as u32).max(attempt - 1) + 1;
-        let attempt_params = attempt_of(&params, &granted, continuing.as_ref());
-        let (staged, extra_records, step) =
+        let next = attempt_verdict::next_attempt_params(
+            &params,
+            &granted,
+            continuing.as_ref(),
+            &attempts,
+            &mut first_session_at,
+        );
+        let attempt_params = match next {
+            Ok(attempt_params) => attempt_params,
+            Err(cause) => {
+                return attempt_verdict::budget_blocked_report(
+                    &params,
+                    last_staged,
+                    pre_runs,
+                    attempts,
+                    last_check,
+                    cause,
+                )
+                .await;
+            }
+        };
+        let (staged, extra, step) =
             run_attempt(&attempt_params, recorder, attempt_no, &attempts).await?;
         last_staged = staged;
-        collect_extra_records(extra_records, &mut granted, &mut last_check, &mut attempts);
-        match step {
-            AttemptStep::Stop {
-                record,
-                outcome,
-                needs_human_decision,
-            } => {
-                last_check = record.recorded.or(last_check);
-                attempts.push(record);
-                return Ok(TaskCycleReport {
-                    task_id: params.task.id.clone(),
-                    staged: last_staged,
-                    pre_check: pre_runs,
-                    attempts,
-                    outcome,
-                    needs_human_decision,
-                    last_check,
-                });
-            }
-            AttemptStep::Unmet(record) => {
-                last_check = record.recorded.or(last_check);
-                if unmet_ends_cycle(record, &mut attempts) {
-                    break;
-                }
-                continuing = None;
-            }
+        collect_extra_records(extra, &mut granted, &mut last_check, &mut attempts);
+        match apply_step(
+            &params,
+            &last_staged,
+            &pre_runs,
+            &mut attempts,
+            &mut last_check,
+            &mut continuing,
+            step,
+        ) {
+            std::ops::ControlFlow::Continue(()) => {}
+            std::ops::ControlFlow::Break(Some(report)) => return Ok(report),
+            std::ops::ControlFlow::Break(None) => break,
         }
     }
     unmet_report(&params, last_staged, pre_runs, attempts, last_check).await
+}
+
+fn apply_step(
+    params: &AttemptParams<'_>,
+    last_staged: &[PathBuf],
+    pre_runs: &[CriterionRun],
+    attempts: &mut Vec<AttemptRecord>,
+    last_check: &mut Option<yunta_core::Seq>,
+    continuing: &mut Option<Continuing>,
+    step: AttemptStep,
+) -> std::ops::ControlFlow<Option<TaskCycleReport>> {
+    match step {
+        AttemptStep::Stop {
+            record,
+            outcome,
+            needs_human_decision,
+        } => {
+            *last_check = record.recorded.or(*last_check);
+            attempts.push(record);
+            std::ops::ControlFlow::Break(Some(attempt_verdict::stop_report(
+                params,
+                last_staged.to_vec(),
+                pre_runs.to_vec(),
+                std::mem::take(attempts),
+                outcome,
+                needs_human_decision,
+                *last_check,
+            )))
+        }
+        AttemptStep::Unmet(record) => {
+            *last_check = record.recorded.or(*last_check);
+            if unmet_ends_cycle(record, attempts) {
+                std::ops::ControlFlow::Break(None)
+            } else {
+                *continuing = None;
+                std::ops::ControlFlow::Continue(())
+            }
+        }
+    }
 }
 
 fn collect_extra_records(
@@ -356,19 +399,6 @@ fn collect_extra_records(
         }
         *last_check = record.recorded.or(*last_check);
         attempts.push(record);
-    }
-}
-
-/// The params of one attempt: the cycle's own, with the grants and the session it continues.
-fn attempt_of<'a>(
-    params: &AttemptParams<'a>,
-    granted: &'a [ScopeGlob],
-    resume: Option<&'a Continuing>,
-) -> AttemptParams<'a> {
-    AttemptParams {
-        already_granted_paths: granted,
-        resume,
-        ..*params
     }
 }
 

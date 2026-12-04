@@ -96,7 +96,7 @@ pub(super) fn unchanged_said(unchanged: &Unchanged) -> String {
 /// A session or an executor that ran past its wall-clock bound, in the words
 /// of the bound it ran past: a session's timeout, or an executor's, in whole
 /// seconds.
-pub(super) fn timed_out(after_ms: u64, timed: &Timed) -> String {
+pub(crate) fn timed_out(after_ms: u64, timed: &Timed) -> String {
     match timed {
         Timed::Session => format!(
             "exceeded timeout of {}",
@@ -110,7 +110,7 @@ pub(super) fn timed_out(after_ms: u64, timed: &Timed) -> String {
 }
 
 /// A task that spent past its token budget: what it used, and the cap.
-pub(super) fn token_budget(used: u64, max: u64) -> String {
+pub(crate) fn token_budget(used: u64, max: u64) -> String {
     format!("exceeded max_tokens {max} ({used} used)")
 }
 

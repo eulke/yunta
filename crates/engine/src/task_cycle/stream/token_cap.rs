@@ -48,7 +48,10 @@ pub(super) async fn usage(
     if !ctx.counts_cap_mid_session {
         return Ok(None);
     }
-    Ok(over_cap(ctx.max_tokens, ctx.tokens.total()))
+    Ok(over_cap(
+        ctx.max_tokens,
+        ctx.earlier_tokens_total + ctx.tokens.total(),
+    ))
 }
 
 /// What a session that completed its turn ends on: `Completed`, unless the
@@ -57,13 +60,17 @@ pub(super) fn completed(ctx: &AgentEventCtx<'_>, summary: String) -> DispatchOut
     if ctx.counts_cap_mid_session {
         return DispatchOutcome::Completed { summary };
     }
-    over_cap(ctx.max_tokens, ctx.tokens.total()).unwrap_or(DispatchOutcome::Completed { summary })
+    over_cap(
+        ctx.max_tokens,
+        ctx.earlier_tokens_total + ctx.tokens.total(),
+    )
+    .unwrap_or(DispatchOutcome::Completed { summary })
 }
 
 /// The stop a token total earns against the cap: `BudgetExceeded` once the
 /// total is above it. Nothing while the total is within the cap or no cap is
 /// set. Both places the cap is read give this one reason.
-fn over_cap(max_tokens: Option<u64>, used: u64) -> Option<DispatchOutcome> {
+pub(crate) fn over_cap(max_tokens: Option<u64>, used: u64) -> Option<DispatchOutcome> {
     let max = max_tokens.filter(|max| used > *max)?;
     Some(DispatchOutcome::BudgetExceeded {
         cause: Failure::TokenBudget { used, max },

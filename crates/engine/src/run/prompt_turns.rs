@@ -2,11 +2,13 @@
 //! widening for `kind: prompt` nodes.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{FailureCause, RefusalCause, ScopeAnswer, TokenUsage};
 use yunta_core::expansion::Decision;
 use yunta_core::fence::{Advice, Fence};
+use yunta_core::port::Budget;
 use yunta_core::{ContentHash, FormatNote, Node, RunTool};
 
 use crate::run_tools::{unrecorded_storage_cause, BetweenTurnsFormat, RunToolsSession};
@@ -27,6 +29,10 @@ pub(super) struct NodeLoopState {
     pub(super) max_artifact_bytes: Option<u64>,
     pub(super) last_refused_state: Option<ContentHash>,
     pub(super) earlier_tokens: TokenUsage,
+    pub(super) initial_budget: Budget,
+    pub(super) stretch_budget: Budget,
+    pub(super) first_session_at: Option<Instant>,
+    pub(super) elapsed_before: Duration,
     pub(super) refreshed_context: bool,
     pub(super) resume_id: Option<yunta_core::SessionId>,
     pub(super) turn1_prompt: String,
