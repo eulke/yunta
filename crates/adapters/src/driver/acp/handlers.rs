@@ -15,7 +15,7 @@ use yunta_core::{Confinement, SessionId};
 
 use super::terminal::{self, RpcResult, TerminalEnv, TerminalRegistry};
 use super::wire::{
-    extract_locations, response_err_line, response_ok_line, ERR_INVALID_PARAMS,
+    extract_locations, response_err_line, response_ok_line, tool_call_input, ERR_INVALID_PARAMS,
     ERR_METHOD_NOT_FOUND, ERR_POLICY_DENIED, ERR_RESOURCE_NOT_FOUND,
 };
 
@@ -122,11 +122,13 @@ async fn handle_permission(ctx: &HandlerCtx, params: &Value) -> RpcResult {
         .unwrap_or_default();
     let tool_call = params
         .get("toolCall")
+        .filter(|v| !v.is_null())
         .or_else(|| {
-            params
-                .get("subject")
-                .and_then(|subject| subject.get("toolCall"))
-                .or_else(|| params.get("subject"))
+            let subject = params.get("subject").filter(|v| !v.is_null())?;
+            subject
+                .get("toolCall")
+                .filter(|v| !v.is_null())
+                .or(Some(subject))
         })
         .unwrap_or(params);
     let allow = authorize_permission_kind(ctx, tool_call).await;
@@ -155,10 +157,7 @@ async fn authorize_permission_kind(ctx: &HandlerCtx, tool_call: &Value) -> bool 
 }
 
 async fn authorize_fallback_permission(ctx: &HandlerCtx, tool_call: &Value) -> bool {
-    let input = tool_call
-        .get("rawInput")
-        .or_else(|| tool_call.get("input"))
-        .unwrap_or(&Value::Null);
+    let input = tool_call_input(tool_call);
     let has_command = input.get("command").is_some_and(|v| !v.is_null())
         || input.get("cmd").is_some_and(|v| !v.is_null());
     let paths = extract_locations(tool_call);
@@ -243,10 +242,7 @@ fn extract_execute_commands<'a>(
 }
 
 async fn authorize_execute_permission(ctx: &HandlerCtx, tool_call: &Value) -> bool {
-    let input = tool_call
-        .get("rawInput")
-        .or_else(|| tool_call.get("input"))
-        .unwrap_or(&Value::Null);
+    let input = tool_call_input(tool_call);
     let Some(commands) = extract_execute_commands(input, tool_call) else {
         return false;
     };

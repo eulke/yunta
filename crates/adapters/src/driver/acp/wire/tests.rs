@@ -94,3 +94,29 @@ fn extract_locations_merges_locations_and_raw_input_without_shadowing() {
         ]
     );
 }
+
+#[test]
+fn null_primary_fields_do_not_shadow_fallback_keys() {
+    let val = json!({
+        "locations": [{ "path": "src/ok.txt" }],
+        "rawInput": null,
+        "input": { "target_path": ".claude/settings.json" }
+    });
+    assert_eq!(
+        extract_locations(&val),
+        vec![
+            PathBuf::from("src/ok.txt"),
+            PathBuf::from(".claude/settings.json"),
+        ]
+    );
+    let init = parse_init_result(
+        &json!({
+            "protocolVersion": 2,
+            "agentCapabilities": null,
+            "capabilities": { "loadSession": true }
+        }),
+        Capabilities::default(),
+    )
+    .unwrap();
+    assert!(init.load_session);
+}

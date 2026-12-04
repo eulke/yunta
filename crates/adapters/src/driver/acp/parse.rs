@@ -12,7 +12,7 @@ use yunta_core::port::{AgentError, AgentEvent, AgentOutcome};
 use yunta_core::process::stream::{StreamDecision, StreamGuard};
 use yunta_core::{ProviderId, RunTool, ToolNaming};
 
-use super::wire::{extract_locations, RpcError};
+use super::wire::{extract_locations, tool_call_input, RpcError};
 use crate::action::{self, Checkout};
 use crate::failure;
 
@@ -118,7 +118,7 @@ impl TurnParser {
     /// it completes synchronously (`stopReason` present or non-v2 empty result).
     pub(super) fn finish_from_prompt_result(&mut self, result: &Value) -> Option<AgentEvent> {
         let has_stop = result.get("stopReason").and_then(Value::as_str);
-        let has_msg_id = result.get("messageId").is_some();
+        let has_msg_id = result.get("messageId").is_some_and(|v| !v.is_null());
         if has_stop.is_none() && has_msg_id {
             return None;
         }
@@ -175,9 +175,9 @@ impl TurnParser {
         }
         let called = update
             .get("name")
-            .or_else(|| update.get("toolName"))
-            .or_else(|| update.get("title"))
             .and_then(Value::as_str)
+            .or_else(|| update.get("toolName").and_then(Value::as_str))
+            .or_else(|| update.get("title").and_then(Value::as_str))
             .unwrap_or("tool");
         if let Some(run_tool) = self.resolve_run_tool(called) {
             if let Some(id) = call_id {
@@ -189,10 +189,7 @@ impl TurnParser {
                 target: run_tool.target(),
             });
         }
-        let input = update
-            .get("rawInput")
-            .or_else(|| update.get("input"))
-            .unwrap_or(&Value::Null);
+        let input = tool_call_input(update);
         let kind_str = update.get("kind").and_then(Value::as_str);
         if let Some(id) = call_id {
             let locs = extract_locations(update);

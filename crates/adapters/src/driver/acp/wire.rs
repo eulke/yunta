@@ -225,7 +225,8 @@ pub(super) fn parse_init_result(
     }
     let caps_obj = value
         .get("agentCapabilities")
-        .or_else(|| value.get("capabilities"))
+        .filter(|v| !v.is_null())
+        .or_else(|| value.get("capabilities").filter(|v| !v.is_null()))
         .unwrap_or(&Value::Null);
 
     let load_session = caps_obj
@@ -374,6 +375,15 @@ pub(super) struct NameValue {
     pub value: String,
 }
 
+/// Returns the first non-null tool-call input object (`rawInput` or `input`).
+pub(super) fn tool_call_input(value: &Value) -> &Value {
+    value
+        .get("rawInput")
+        .filter(|v| !v.is_null())
+        .or_else(|| value.get("input").filter(|v| !v.is_null()))
+        .unwrap_or(&Value::Null)
+}
+
 /// Extracts file paths from ACP `locations` and `rawInput` fields.
 pub(super) fn extract_locations(value: &Value) -> Vec<PathBuf> {
     let mut paths = Vec::new();
@@ -384,10 +394,7 @@ pub(super) fn extract_locations(value: &Value) -> Vec<PathBuf> {
             }
         }
     }
-    let input = value
-        .get("rawInput")
-        .or_else(|| value.get("input"))
-        .unwrap_or(&Value::Null);
+    let input = tool_call_input(value);
     for key in [
         "file_path",
         "notebook_path",

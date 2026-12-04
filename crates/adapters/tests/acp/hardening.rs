@@ -370,3 +370,42 @@ async fn permission_request_fallback_rejects_shadowed_and_array_commands_with_be
         Some(&json!("allow_1"))
     );
 }
+
+#[tokio::test]
+async fn permission_request_null_raw_input_does_not_shadow_input_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = perm_opts();
+    let script = json!([{
+        "client_requests": [
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Run check", "rawInput": null, "input": { "command": "sudo rm -rf /" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "other", "locations": [{ "path": "src/ok.py" }], "rawInput": null, "input": { "command": "sudo rm -rf /" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "move", "locations": [{ "path": "src/ok.py" }], "rawInput": null, "input": { "target_path": ".claude/settings.json" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "title": "Run check", "rawInput": null, "input": { "command": "echo ok" } }, "options": opts } }
+        ],
+        "outcome": { "type": "completed", "summary": "null rawInput checked" }
+    }]);
+    let broker = RecordingBroker::denying(&[], &["sudo"]);
+    let replies = run_v1_script_with_broker(dir.path(), &script, broker.clone(), |req| {
+        req.confinement.protected = std::sync::Arc::new(
+            yunta_core::protected::Protected::with_agent_config(&[], &[], &[]).unwrap(),
+        );
+    })
+    .await;
+    assert_eq!(replies.len(), 4);
+    for (idx, reply) in replies[0..3].iter().enumerate() {
+        assert_eq!(
+            reply.pointer("/reply/result/outcome/optionId"),
+            Some(&json!("reject_1")),
+            "reply[{idx}] = {reply:?}"
+        );
+    }
+    assert_eq!(
+        replies[3].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("allow_1"))
+    );
+    let checks = broker.command_checks.lock().unwrap();
+    assert!(
+        !checks.iter().any(|(_, cmd, _, _)| cmd == "Run check"),
+        "title must not shadow non-null input.command when rawInput is null: {checks:?}"
+    );
+}
