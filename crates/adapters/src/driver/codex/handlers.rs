@@ -197,8 +197,7 @@ fn escalates_network(ctx: &HandlerCtx, params: &Value, perms: Option<&Value>) ->
         return false;
     };
     net.as_object().is_none_or(|obj| {
-        obj.get("enabled")
-            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+        obj.get("enabled").and_then(Value::as_bool) != Some(false) || obj.len() > 1
     })
 }
 

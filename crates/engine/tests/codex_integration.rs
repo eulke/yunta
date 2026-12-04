@@ -469,3 +469,24 @@ async fn engine_skips_between_turn_formatter_for_declined_and_failed_file_change
     assert!(matches!(report.terminal, RunTerminal::Finished));
     assert_only_ok_formatted(&bench, &fmt_log);
 }
+
+#[tokio::test]
+async fn engine_enforces_codex_token_cap_when_camel_case_usage_is_null() {
+    let bench = Bench::new();
+    let aux = tempfile::tempdir().unwrap();
+    let script_path = aux.path().join("codex-null-cap.json");
+    let rpc_log = aux.path().join("codex-null-cap-rpc.jsonl");
+    let script = r#"[{"notifications":[{"method":"thread/tokenUsage/updated","params":{"threadId":"{THREAD_ID}","turnId":"{TURN_ID}","tokenUsage":{"total":{"inputTokens":null,"input_tokens":101,"outputTokens":null,"output_tokens":10}}}}],"wait_for_cancel":true}]"#;
+    std::fs::write(&script_path, script).unwrap();
+    let config_yaml = codex_config_yaml(
+        &script_path,
+        Some(&rpc_log),
+        "limits:\n  max_tokens_per_run: 100\n",
+    );
+    let workflow_yaml = "name: codex-null-cap\nnodes:\n  - id: work\n    kind: prompt\n    runner: executor\n    prompt: \"Enforce cap\"\n";
+    let report = bench.run_with_providers(workflow_yaml, &config_yaml).await;
+    assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
+    assert!(std::fs::read_to_string(&rpc_log)
+        .unwrap()
+        .contains("\"turn/interrupt\""));
+}

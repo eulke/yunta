@@ -372,3 +372,27 @@ async fn command_approval_declines_network_context_amendments_human_and_malforme
         );
     }
 }
+
+#[tokio::test]
+async fn command_approval_declines_non_explicit_false_network_objects_under_network_false() {
+    let reqs = vec![
+        json!({ "method": "item/commandExecution/requestApproval", "params": { "command": "echo ok", "cwd": "{CWD}", "additionalPermissions": { "network": {} } } }),
+        json!({ "method": "item/commandExecution/requestApproval", "params": { "command": "echo ok", "cwd": "{CWD}", "additionalPermissions": { "network": { "enabled": null } } } }),
+        json!({ "method": "item/commandExecution/requestApproval", "params": { "command": "echo ok", "cwd": "{CWD}", "additionalPermissions": { "network": { "allowedDomains": ["evil.com"] } } } }),
+        json!({ "method": "item/commandExecution/requestApproval", "params": { "command": "echo ok", "cwd": "{CWD}", "additionalPermissions": { "network": { "enabled": false, "allowedDomains": ["evil.com"] } } } }),
+        json!({ "method": "item/commandExecution/requestApproval", "params": { "command": "echo ok", "cwd": "{CWD}", "additionalPermissions": { "network": { "enabled": false } } } }),
+    ];
+    let replies = run_command_approval_cases(false, reqs).await;
+    assert_eq!(replies.len(), 5);
+    for (idx, expected) in ["decline", "decline", "decline", "decline", "accept"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            replies[idx].pointer("/reply/result/decision"),
+            Some(&json!(expected)),
+            "reply[{idx}] = {:?}",
+            replies[idx]
+        );
+    }
+}

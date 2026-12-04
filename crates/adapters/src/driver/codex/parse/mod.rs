@@ -37,8 +37,8 @@ impl TokenCounts {
         let field = |camel: &str, snake: &str| {
             value
                 .get(camel)
-                .or_else(|| value.get(snake))
                 .and_then(Value::as_u64)
+                .or_else(|| value.get(snake).and_then(Value::as_u64))
         };
         Self {
             input: field("inputTokens", "input_tokens"),
@@ -104,12 +104,15 @@ impl TokenUsageTracker {
 
     /// Computes the incremental usage event from one `thread/tokenUsage/updated` payload.
     pub(super) fn record_notification(&mut self, params: &Value) -> Option<AgentEvent> {
-        let usage = params.get("tokenUsage").unwrap_or(params);
-        let total_val = usage.get("total").unwrap_or(usage);
+        let usage = params
+            .get("tokenUsage")
+            .filter(|v| !v.is_null())
+            .unwrap_or(params);
+        let total_val = usage.get("total").filter(|v| !v.is_null()).unwrap_or(usage);
         let total = TokenCounts::from_breakdown(total_val);
         if self.resumed_unseeded {
             self.resumed_unseeded = false;
-            if let Some(last_val) = usage.get("last") {
+            if let Some(last_val) = usage.get("last").filter(|v| !v.is_null()) {
                 let last = TokenCounts::from_breakdown(last_val);
                 self.reported = total.saturating_sub(last);
             }

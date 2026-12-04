@@ -172,3 +172,27 @@ fn completed_file_change_with_empty_changes_uses_fallback_for_tool_use_and_writt
             if name == "file_change" && target.display() == Some("src/ok.txt")
     ));
 }
+
+#[test]
+fn null_camel_case_token_fields_do_not_shadow_snake_case_counts() {
+    let mut tracker = TokenUsageTracker::new(false);
+    assert_eq!(
+        tracker.record_notification(&json!({
+            "tokenUsage": {
+                "total": {
+                    "inputTokens": null,
+                    "input_tokens": 101,
+                    "outputTokens": null,
+                    "output_tokens": 10,
+                    "cachedInputTokens": null,
+                    "cached_input_tokens": 7
+                }
+            }
+        })),
+        Some(AgentEvent::Usage {
+            input_tokens: Some(101),
+            output_tokens: Some(10),
+            cached_input_tokens: Some(7),
+        })
+    );
+}

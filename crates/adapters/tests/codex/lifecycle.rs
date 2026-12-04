@@ -81,3 +81,42 @@ async fn turn_cancel_flushes_interrupt_and_allows_subsequent_events_drain() {
         .iter()
         .any(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("turn/interrupt")));
 }
+
+#[tokio::test]
+async fn token_usage_null_camel_case_keys_emit_usage_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = json!([{
+        "notifications": [{
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "{THREAD_ID}",
+                "turnId": "{TURN_ID}",
+                "tokenUsage": {
+                    "total": { "inputTokens": null, "input_tokens": 101, "outputTokens": null, "output_tokens": 10 }
+                }
+            }
+        }],
+        "outcome": { "type": "completed" }
+    }]);
+    let script_path = write_script(dir.path(), &script);
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let mut session = driver()
+        .open_session(
+            base_request(dir.path(), &script_path, &rpc_log),
+            allow_all_broker(),
+        )
+        .await
+        .unwrap();
+    let events = run_turn(&mut *session, "usage null aliasing")
+        .await
+        .unwrap();
+    close_session(session).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Usage {
+            input_tokens: Some(101),
+            output_tokens: Some(10),
+            cached_input_tokens: None
+        }
+    )));
+}
