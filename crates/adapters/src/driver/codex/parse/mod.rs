@@ -192,7 +192,7 @@ impl TurnParser {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if !will_retry {
-                    if let Some(err) = params.get("error") {
+                    if let Some(err) = params.get("error").filter(|v| !v.is_null()) {
                         self.last_error = Some(err.clone());
                     }
                 }
@@ -350,7 +350,10 @@ impl TurnParser {
                 cause: FailureCause::Refused(RefusalCause::Final),
             }),
             "failed" => {
-                let carrier = turn.get("error").or(self.last_error.as_ref());
+                let carrier = turn
+                    .get("error")
+                    .filter(|v| !v.is_null())
+                    .or(self.last_error.as_ref());
                 let message = carrier
                     .and_then(|c| c.get("message"))
                     .and_then(Value::as_str)

@@ -196,3 +196,72 @@ fn null_camel_case_token_fields_do_not_shadow_snake_case_counts() {
         })
     );
 }
+
+fn parse_null_turn_error(msg: &str, info: &str) -> Option<AgentEvent> {
+    let mut parser = TurnParser::new(
+        ProviderId::from("codex"),
+        Checkout::at(std::path::Path::new("/")),
+        StreamGuard::continuing(),
+    );
+    let mut tracker = TokenUsageTracker::new(false);
+    let err_outcome = parser.parse_notification(
+        "error",
+        &json!({
+            "threadId": "t1",
+            "turnId": "turn-1",
+            "willRetry": false,
+            "error": { "message": msg, "codexErrorInfo": info },
+        }),
+        &mut tracker,
+        None,
+    );
+    assert!(err_outcome.terminal.is_none());
+    // A later null-error notification must not overwrite `last_error`.
+    let null_err = parser.parse_notification(
+        "error",
+        &json!({ "threadId": "t1", "turnId": "turn-1", "willRetry": false, "error": null }),
+        &mut tracker,
+        None,
+    );
+    assert!(null_err.terminal.is_none());
+    parser
+        .parse_notification(
+            "turn/completed",
+            &json!({
+                "threadId": "t1",
+                "turn": { "id": "turn-1", "items": [], "status": "failed", "error": null }
+            }),
+            &mut tracker,
+            None,
+        )
+        .terminal
+}
+
+#[test]
+fn null_turn_error_preserves_last_error_message_and_codex_error_info() {
+    for (msg, info, expected) in [
+        (
+            "rate limited on account",
+            "usageLimitExceeded",
+            FailureCause::Limit { resets_at: None },
+        ),
+        (
+            "conversation exceeds window",
+            "contextWindowExceeded",
+            FailureCause::Refused(RefusalCause::ContextExhausted),
+        ),
+        (
+            "upstream socket closed",
+            "httpConnectionFailed",
+            FailureCause::Refused(RefusalCause::Unreachable),
+        ),
+    ] {
+        match parse_null_turn_error(msg, info) {
+            Some(AgentEvent::Failed { error, cause }) => {
+                assert_eq!(error.message, msg);
+                assert_eq!(cause, expected);
+            }
+            other => panic!("expected Failed terminal, got {other:?}"),
+        }
+    }
+}
