@@ -379,7 +379,13 @@ pub(super) fn extract_locations(value: &Value) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(arr) = value.get("locations").and_then(Value::as_array) {
         for loc in arr {
-            if let Some(path) = loc.get("path").or(Some(loc)).and_then(Value::as_str) {
+            if let Some(path) = loc
+                .get("path")
+                .or(Some(loc))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 paths.push(PathBuf::from(path));
             }
         }
@@ -390,7 +396,12 @@ pub(super) fn extract_locations(value: &Value) -> Vec<PathBuf> {
             .or_else(|| value.get("input"))
             .unwrap_or(&Value::Null);
         for key in ["file_path", "notebook_path", "path", "target_path"] {
-            if let Some(path) = input.get(key).and_then(Value::as_str) {
+            if let Some(path) = input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 paths.push(PathBuf::from(path));
             }
         }

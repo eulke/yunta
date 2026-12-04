@@ -4,6 +4,7 @@
 //! `terminal/*` process-group cleanup, `BrokenPipe`, and idempotent lifecycle.
 
 mod handlers;
+mod hardening;
 mod lifecycle;
 mod negotiation;
 

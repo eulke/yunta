@@ -318,3 +318,23 @@ fn a_protected_path_under_a_root_is_refused() -> Result<(), ProtectedError> {
     assert!(by_project, "{verdict:?}");
     Ok(())
 }
+
+#[test]
+fn a_write_into_case_variants_of_protected_paths_or_git_register_is_refused(
+) -> Result<(), ProtectedError> {
+    let protected = Protected::with_agent_config(&[], &[], &[])?;
+    let confinement = confined(PermissionProfile::Edit, &[], None, protected);
+    let fence = Fence::everything(Advice::ReportFinding);
+    for (target, expected) in [
+        (".CLAUDE/settings.json", Protection::AgentConfig),
+        (".MCP.json", Protection::AgentConfig),
+        (".GIT/config", Protection::GitRegister),
+    ] {
+        let Verdict::Refused(refusal) = fence.judge(&worktree(), Path::new(target), &confinement)
+        else {
+            panic!("expected refusal for {target}");
+        };
+        assert_eq!(refusal.protection, Some(expected), "target: {target}");
+    }
+    Ok(())
+}

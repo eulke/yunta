@@ -399,3 +399,53 @@ fn check_refuses_unknown_setting_on_configured_provider() {
         "{said}"
     );
 }
+
+#[test]
+fn run_refuses_unknown_provider_candidate_like_check() {
+    let unknown = Checkout::new()
+        .file(
+            ".yunta/config.yaml",
+            "runners:\n  executor:\n    - { provider: ghost-provider }\n",
+        )
+        .file(
+            "workflow.yaml",
+            "name: fixture\nnodes:\n  - id: work\n    kind: prompt\n    runner: executor\n    prompt: hi\n",
+        )
+        .committed();
+
+    let check = yunta_at!(&unknown, &["check", "workflow.yaml"]);
+    let run = yunta_at!(&unknown, &["run", "workflow.yaml"]);
+    assert!(!check.status.success() && !run.status.success());
+    for (command, said) in [("check", stderr(&check)), ("run", stderr(&run))] {
+        let text = unwrapped(&said);
+        assert!(
+            text.contains("ghost-provider") && text.contains("neither built in nor defined"),
+            "`{command}` reports unknown provider: {said}"
+        );
+    }
+}
+
+#[test]
+fn run_refuses_invalid_provider_settings_like_check() {
+    let bad_settings = Checkout::new()
+        .file(
+            ".yunta/config.yaml",
+            "providers:\n  custom-acp:\n    protocol: acp\n    command: /bin/true\n    settings:\n      bogus_key: true\nrunners:\n  executor:\n    - { provider: custom-acp }\n",
+        )
+        .file(
+            "workflow.yaml",
+            "name: fixture\nnodes:\n  - id: work\n    kind: prompt\n    runner: executor\n    prompt: hi\n",
+        )
+        .committed();
+
+    let check = yunta_at!(&bad_settings, &["check", "workflow.yaml"]);
+    let run = yunta_at!(&bad_settings, &["run", "workflow.yaml"]);
+    assert!(!check.status.success() && !run.status.success());
+    for (command, said) in [("check", stderr(&check)), ("run", stderr(&run))] {
+        let text = unwrapped(&said);
+        assert!(
+            text.contains("unknown setting `bogus_key`") && text.contains("custom-acp"),
+            "`{command}` reports invalid provider setting: {said}"
+        );
+    }
+}

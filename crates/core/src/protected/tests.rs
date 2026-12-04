@@ -146,3 +146,50 @@ fn extra_provider_protected_paths_compose_with_defaults_and_link_roots() {
         .rooted
         .contains(&":(glob).kimi/**".to_string()));
 }
+
+#[test]
+fn case_variants_of_protected_paths_and_git_register_are_protected() {
+    assert!(is_register(Path::new(".GIT")));
+    assert!(is_register(Path::new("./.GIT/config")));
+    assert!(is_register(Path::new(".Git/HEAD")));
+
+    let set = Protected::with_agent_config(&[], &[], &[]).unwrap();
+    assert_eq!(
+        set.reason_of(Path::new(".CLAUDE/settings.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".MCP.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".GIT/config")),
+        Some(Protection::GitRegister)
+    );
+    assert_eq!(
+        set.reason_of(Path::new("agents.md")),
+        Some(Protection::AgentInstructions)
+    );
+    assert_eq!(
+        set.reached_by(&ScopeGlob::from(".CLAUDE/**")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reached_by(&ScopeGlob::from(".MCP.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reached_by(&ScopeGlob::from(".GIT/config")),
+        Some(Protection::GitRegister)
+    );
+    let trespasses = set.trespasses(
+        &[
+            PathBuf::from(".CLAUDE/settings.json"),
+            PathBuf::from(".MCP.json"),
+            PathBuf::from(".GIT/config"),
+        ],
+        &[],
+        Closing::Every,
+    );
+    assert_eq!(trespasses.len(), 3);
+}

@@ -187,19 +187,27 @@ pub(super) async fn create(ctx: TerminalEnv<'_>, params: &Value) -> RpcResult {
     Ok(json!({ "terminalId": terminal_id }))
 }
 
-fn spawn_terminal_child(
-    ctx: &TerminalEnv<'_>,
-    req: &TerminalCreateParams,
+fn terminal_command(
+    program: &std::path::Path,
+    args: &[String],
     term_cwd: &PathBuf,
-) -> std::result::Result<(tokio::process::Child, Pid), (i64, String)> {
-    let mut std_cmd = std::process::Command::new(&req.command);
+    env: &SessionEnv,
+    req_env: &[NameValue],
+    mark: &SessionMark,
+) -> std::process::Command {
+    let mut std_cmd = std::process::Command::new(program);
     std_cmd
-        .args(&req.args)
+        .args(args)
         .current_dir(term_cwd)
-        .envs(&ctx.env.plain)
-        .envs(ctx.env.secret.iter().map(|(k, v)| (k, v.expose())))
-        .envs(req.env.iter().map(|kv| (&kv.name, &kv.value)))
-        .env(MARK_VAR, ctx.mark.as_str())
+        .envs(&env.plain)
+        .envs(env.secret.iter().map(|(k, v)| (k, v.expose())))
+        .envs(
+            req_env
+                .iter()
+                .filter(|kv| kv.name != MARK_VAR)
+                .map(|kv| (&kv.name, &kv.value)),
+        )
+        .env(MARK_VAR, mark.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -208,6 +216,22 @@ fn spawn_terminal_child(
         use std::os::unix::process::CommandExt;
         std_cmd.process_group(0);
     }
+    std_cmd
+}
+
+fn spawn_terminal_child(
+    ctx: &TerminalEnv<'_>,
+    req: &TerminalCreateParams,
+    term_cwd: &PathBuf,
+) -> std::result::Result<(tokio::process::Child, Pid), (i64, String)> {
+    let std_cmd = terminal_command(
+        std::path::Path::new(&req.command),
+        &req.args,
+        term_cwd,
+        ctx.env,
+        &req.env,
+        ctx.mark,
+    );
     let child = tokio::process::Command::from(std_cmd)
         .kill_on_drop(true)
         .spawn()
@@ -378,4 +402,40 @@ pub(super) async fn release(registry: &TerminalRegistry, params: &Value) -> RpcR
     // best-effort: terminal process group may have already exited before release
     let _ = force_kill_group(handle.pgid).await;
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use yunta_core::RunId;
+
+    #[test]
+    fn terminal_command_keeps_the_session_mark_over_a_requested_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = SessionEnv::default();
+        let run_id: RunId = "01HZYXW8M6D4V2T0R9Q7P5N3M5".parse().unwrap();
+        let mark = SessionMark::new(&run_id);
+        let req_env = vec![
+            NameValue {
+                name: MARK_VAR.to_string(),
+                value: "forged-mark".to_string(),
+            },
+            NameValue {
+                name: "SAFE_VAR".to_string(),
+                value: "ok".to_string(),
+            },
+        ];
+        let cmd = terminal_command(
+            std::path::Path::new("/bin/sh"),
+            &[],
+            &dir.path().to_path_buf(),
+            &env,
+            &req_env,
+            &mark,
+        );
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new(MARK_VAR), Some(OsStr::new(mark.as_str())))));
+        assert!(envs.contains(&(OsStr::new("SAFE_VAR"), Some(OsStr::new("ok")))));
+    }
 }

@@ -175,7 +175,7 @@ async fn authorize_fallback_permission(ctx: &HandlerCtx, tool_call: &Value) -> b
 }
 
 async fn authorize_write_paths(ctx: &HandlerCtx, paths: &[PathBuf]) -> bool {
-    if paths.is_empty() {
+    if paths.is_empty() || paths.iter().any(|path| path.as_os_str().is_empty()) {
         return false;
     }
     if !matches!(

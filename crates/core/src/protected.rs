@@ -10,7 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use globset::{GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::glob::{might_overlap, scope_globset, InvalidScopeGlob, ScopeGlob};
+use crate::glob::{
+    case_insensitive_globset, might_overlap_case_insensitive, InvalidScopeGlob, ScopeGlob,
+};
 
 mod links;
 
@@ -243,7 +245,7 @@ impl Protected {
     pub fn reached_by(&self, glob: &ScopeGlob) -> Option<Protection> {
         self.entries
             .iter()
-            .filter(|entry| might_overlap(glob, &entry.glob))
+            .filter(|entry| might_overlap_case_insensitive(glob, &entry.glob))
             .map(|entry| entry.reason)
             .min_by_key(|reason| reason.person_may_grant())
     }
@@ -274,7 +276,8 @@ impl Protected {
             .iter()
             .filter(|glob| {
                 self.entries.iter().any(|entry| {
-                    entry.reason.person_may_grant() && might_overlap(glob, &entry.glob)
+                    entry.reason.person_may_grant()
+                        && might_overlap_case_insensitive(glob, &entry.glob)
                 })
             })
             .cloned()
@@ -287,7 +290,7 @@ impl Protected {
     pub fn lifting(&self, granted: &[ScopeGlob]) -> Protected {
         Protected {
             granted: granted.to_vec(),
-            lifted: scope_globset(granted).unwrap_or_else(|_| GlobSet::empty()),
+            lifted: case_insensitive_globset(granted).unwrap_or_else(|_| GlobSet::empty()),
             ..self.clone()
         }
     }
@@ -353,7 +356,10 @@ impl TryFrom<Vec<Entry>> for Protected {
         let build = |globs: Vec<&ScopeGlob>| {
             let mut set = GlobSetBuilder::new();
             for glob in globs {
-                set.add(glob.compiled().clone());
+                set.add(
+                    glob.compile_case_insensitive()
+                        .map_err(|source| ProtectedError::Build { source })?,
+                );
             }
             set.build()
                 .map_err(|source| ProtectedError::Build { source })
@@ -408,12 +414,17 @@ impl PartialEq for Protected {
 impl Eq for Protected {}
 
 /// Whether a worktree-relative path is the git register: its first component
-/// that is not `.` is `.git`. A linked worktree leaves that name as a file.
+/// that is not `.` is `.git` (case-insensitively). A linked worktree leaves that name as a file.
 pub fn is_register(relative: &Path) -> bool {
     relative
         .components()
         .find(|component| *component != Component::CurDir)
-        .is_some_and(|first| first.as_os_str() == ".git")
+        .is_some_and(|first| {
+            first
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        })
 }
 
 #[cfg(test)]
