@@ -379,107 +379,40 @@ pub(super) fn extract_locations(value: &Value) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(arr) = value.get("locations").and_then(Value::as_array) {
         for loc in arr {
-            if let Some(path) = loc
-                .get("path")
-                .or(Some(loc))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                paths.push(PathBuf::from(path));
+            if let Some(path) = loc.get("path").or(Some(loc)).and_then(Value::as_str) {
+                push_unique_path(&mut paths, path);
             }
         }
     }
-    if paths.is_empty() {
-        let input = value
-            .get("rawInput")
-            .or_else(|| value.get("input"))
-            .unwrap_or(&Value::Null);
-        for key in ["file_path", "notebook_path", "path", "target_path"] {
-            if let Some(path) = input
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                paths.push(PathBuf::from(path));
-            }
+    let input = value
+        .get("rawInput")
+        .or_else(|| value.get("input"))
+        .unwrap_or(&Value::Null);
+    for key in [
+        "file_path",
+        "notebook_path",
+        "path",
+        "target_path",
+        "destination",
+        "new_path",
+    ] {
+        if let Some(path) = input.get(key).and_then(Value::as_str) {
+            push_unique_path(&mut paths, path);
         }
     }
     paths
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_incoming_ignores_banners_and_rejects_malformed_json_frames() {
-        assert!(matches!(parse_incoming(""), ParsedLine::Ignore));
-        assert!(matches!(
-            parse_incoming("ACP server listening"),
-            ParsedLine::Ignore
-        ));
-        assert!(matches!(
-            parse_incoming("{not-valid-json"),
-            ParsedLine::Invalid(_)
-        ));
-        assert!(matches!(
-            parse_incoming("[1, 2, 3]"),
-            ParsedLine::Invalid(_)
-        ));
-        assert!(matches!(
-            parse_incoming(r#"{"jsonrpc":"2.0"}"#),
-            ParsedLine::Invalid(_)
-        ));
-        assert!(matches!(
-            parse_incoming(r#"{"jsonrpc":"2.0","id":1}"#),
-            ParsedLine::Invalid(_)
-        ));
-        assert!(matches!(
-            parse_incoming(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
-            ParsedLine::Frame(Incoming::Response { id: 1, .. })
-        ));
+fn push_unique_path(paths: &mut Vec<PathBuf>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
     }
-
-    #[test]
-    fn parse_init_result_honors_permission_profiles_custom_agents_and_network_isolation() {
-        let minimum = Capabilities {
-            network_isolation: true,
-            permission_profiles: true,
-            custom_agents: true,
-            ..Capabilities::default()
-        };
-        let off = parse_init_result(
-            &json!({
-                "protocolVersion": 2,
-                "capabilities": {
-                    "permission_profiles": false,
-                    "custom_agents": false,
-                    "network_isolation": false,
-                }
-            }),
-            minimum,
-        )
-        .unwrap();
-        assert!(!off.capabilities.permission_profiles);
-        assert!(!off.capabilities.custom_agents);
-        assert!(!off.capabilities.network_isolation);
-
-        let camel_off = parse_init_result(
-            &json!({
-                "protocolVersion": 2,
-                "capabilities": {
-                    "permissionProfiles": false,
-                    "customAgents": false,
-                    "networkIsolation": false,
-                }
-            }),
-            minimum,
-        )
-        .unwrap();
-        assert!(!camel_off.capabilities.permission_profiles);
-        assert!(!camel_off.capabilities.custom_agents);
-        assert!(!camel_off.capabilities.network_isolation);
+    let pb = PathBuf::from(trimmed);
+    if !paths.contains(&pb) {
+        paths.push(pb);
     }
 }
+
+#[cfg(test)]
+mod tests;

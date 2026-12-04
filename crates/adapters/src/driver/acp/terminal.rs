@@ -2,7 +2,7 @@
 //! authorization, bounded output capture, and `SessionMark`/pgid cleanup.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -12,12 +12,14 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
+use yunta_core::fence::lexical_absolute;
+use yunta_core::port::policy_broker::{resolve_canonical_with_suffix, ResolvedTarget};
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{CommandDecision, PolicyBroker};
 use yunta_core::process::group::force_kill_group;
 use yunta_core::process::mark::{SessionMark, MARK_VAR};
 use yunta_core::process::signal::{signal_group, Signal};
-use yunta_core::{Pid, SessionId};
+use yunta_core::{Commands, Confinement, Pid, SessionId};
 
 use super::wire::{NameValue, ERR_INVALID_PARAMS, ERR_POLICY_DENIED, ERR_RESOURCE_NOT_FOUND};
 
@@ -131,8 +133,62 @@ pub(super) struct TerminalEnv<'a> {
     pub cwd: &'a PathBuf,
     pub env: &'a SessionEnv,
     pub mark: &'a SessionMark,
+    pub confinement: &'a Confinement,
     pub broker: &'a Arc<dyn PolicyBroker>,
     pub registry: &'a TerminalRegistry,
+}
+
+/// Resolves `raw_cwd` against `ctx_cwd` and enforces `confinement` when
+/// commands are confined.
+pub(super) fn resolve_terminal_cwd(
+    ctx_cwd: &Path,
+    confinement: &Confinement,
+    raw_cwd: Option<&str>,
+) -> std::result::Result<PathBuf, (i64, String)> {
+    let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ctx_cwd.to_path_buf());
+    };
+    let raw_path = Path::new(raw);
+    if confinement.commands == Commands::Unconfined {
+        return Ok(lexical_absolute(ctx_cwd, raw_path));
+    }
+    let resolved = ResolvedTarget::resolve(ctx_cwd, raw_path).map_err(|e| {
+        (
+            ERR_POLICY_DENIED,
+            format!("cannot resolve terminal cwd: {e}"),
+        )
+    })?;
+    if resolved.target_is_symlink {
+        return Err((
+            ERR_POLICY_DENIED,
+            format!("refusing terminal cwd through symlink: {raw}"),
+        ));
+    }
+    if resolved.symlink_before_parent_dir {
+        return Err((
+            ERR_POLICY_DENIED,
+            format!("refusing terminal cwd traversing parent after symlink: {raw}"),
+        ));
+    }
+    if resolved.escaped_cwd(ctx_cwd) {
+        return Err((
+            ERR_POLICY_DENIED,
+            format!("terminal cwd escapes worktree: {raw}"),
+        ));
+    }
+    let in_cwd = resolved.canonical.starts_with(&resolved.canonical_cwd);
+    let in_root = confinement
+        .roots
+        .iter()
+        .filter_map(|root| resolve_canonical_with_suffix(root).ok())
+        .any(|root| resolved.canonical.starts_with(&root));
+    if !in_cwd && !in_root {
+        return Err((
+            ERR_POLICY_DENIED,
+            format!("terminal cwd outside session confinement: {raw}"),
+        ));
+    }
+    Ok(resolved.canonical)
 }
 
 pub(super) async fn create(ctx: TerminalEnv<'_>, params: &Value) -> RpcResult {
@@ -142,11 +198,7 @@ pub(super) async fn create(ctx: TerminalEnv<'_>, params: &Value) -> RpcResult {
             format!("invalid terminal/create params: {e}"),
         )
     })?;
-    let term_cwd = req
-        .cwd
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.cwd.clone());
+    let term_cwd = resolve_terminal_cwd(ctx.cwd, ctx.confinement, req.cwd.as_deref())?;
     if let CommandDecision::Deny { reason } = ctx
         .broker
         .authorize_command(ctx.session_id, &req.command, &req.args, &term_cwd)
@@ -405,37 +457,4 @@ pub(super) async fn release(registry: &TerminalRegistry, params: &Value) -> RpcR
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::OsStr;
-    use yunta_core::RunId;
-
-    #[test]
-    fn terminal_command_keeps_the_session_mark_over_a_requested_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let env = SessionEnv::default();
-        let run_id: RunId = "01HZYXW8M6D4V2T0R9Q7P5N3M5".parse().unwrap();
-        let mark = SessionMark::new(&run_id);
-        let req_env = vec![
-            NameValue {
-                name: MARK_VAR.to_string(),
-                value: "forged-mark".to_string(),
-            },
-            NameValue {
-                name: "SAFE_VAR".to_string(),
-                value: "ok".to_string(),
-            },
-        ];
-        let cmd = terminal_command(
-            std::path::Path::new("/bin/sh"),
-            &[],
-            &dir.path().to_path_buf(),
-            &env,
-            &req_env,
-            &mark,
-        );
-        let envs: Vec<_> = cmd.get_envs().collect();
-        assert!(envs.contains(&(OsStr::new(MARK_VAR), Some(OsStr::new(mark.as_str())))));
-        assert!(envs.contains(&(OsStr::new("SAFE_VAR"), Some(OsStr::new("ok")))));
-    }
-}
+mod tests;

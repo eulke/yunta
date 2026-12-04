@@ -14,9 +14,10 @@ fn reverse_rpc_replies(rpc_log: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-async fn run_v1_script(
+async fn run_v1_script_with_broker(
     dir: &Path,
     script: &serde_json::Value,
+    broker: std::sync::Arc<RecordingBroker>,
     configure: impl FnOnce(&mut SessionOpenRequest),
 ) -> Vec<serde_json::Value> {
     let script_path = write_script(dir, script);
@@ -27,14 +28,19 @@ async fn run_v1_script(
     )]));
     let mut req = base_request(dir, &script_path, &rpc_log);
     configure(&mut req);
-    let mut session = driver
-        .open_session(req, RecordingBroker::new())
-        .await
-        .unwrap();
+    let mut session = driver.open_session(req, broker).await.unwrap();
     let events = run_turn(&mut *session, "exercise hardening").await.unwrap();
     close_session(session).await;
     assert!(matches!(events.last(), Some(AgentEvent::Completed { .. })));
     reverse_rpc_replies(&rpc_log)
+}
+
+async fn run_v1_script(
+    dir: &Path,
+    script: &serde_json::Value,
+    configure: impl FnOnce(&mut SessionOpenRequest),
+) -> Vec<serde_json::Value> {
+    run_v1_script_with_broker(dir, script, RecordingBroker::new(), configure).await
 }
 
 #[tokio::test]
@@ -140,4 +146,145 @@ async fn fs_write_text_file_denies_case_variants_of_protected_paths_when_lowerca
             target.display()
         );
     }
+}
+
+fn perm_opts() -> serde_json::Value {
+    json!([
+        { "optionId": "allow_1", "name": "Allow", "kind": "allow_once" },
+        { "optionId": "reject_1", "name": "Reject", "kind": "reject_once" }
+    ])
+}
+
+#[tokio::test]
+async fn permission_request_gates_fetch_by_confinement_network() {
+    let dir_off = tempfile::tempdir().unwrap();
+    let dir_on = tempfile::tempdir().unwrap();
+    let script = json!([{
+        "client_requests": [{
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "toolCall": { "kind": "fetch", "rawInput": { "url": "https://example.com" } },
+                "options": perm_opts()
+            }
+        }],
+        "outcome": { "type": "completed", "summary": "fetch checked" }
+    }]);
+    let denied = run_v1_script(dir_off.path(), &script, |req| {
+        req.confinement.network = false
+    })
+    .await;
+    assert_eq!(
+        denied[0].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("reject_1"))
+    );
+    let allowed = run_v1_script(dir_on.path(), &script, |req| req.confinement.network = true).await;
+    assert_eq!(
+        allowed[0].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("allow_1"))
+    );
+}
+
+#[tokio::test]
+async fn permission_request_move_with_shadowed_raw_input_protected_target_is_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = perm_opts();
+    let script = json!([{
+        "client_requests": [
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "move", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "target_path": ".claude/settings.json" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "move", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "destination": ".MCP.json" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "move", "locations": [{ "path": "src/ok.txt" }], "rawInput": { "new_path": "src/dest.txt" } }, "options": opts } }
+        ],
+        "outcome": { "type": "completed", "summary": "move checked" }
+    }]);
+    let broker = RecordingBroker::new();
+    let replies = run_v1_script_with_broker(dir.path(), &script, broker.clone(), |req| {
+        req.confinement.protected = std::sync::Arc::new(
+            yunta_core::protected::Protected::with_agent_config(&[], &[], &[]).unwrap(),
+        );
+    })
+    .await;
+    assert_eq!(replies.len(), 3);
+    assert_eq!(
+        replies[0].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("reject_1"))
+    );
+    assert_eq!(
+        replies[1].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("reject_1"))
+    );
+    assert_eq!(
+        replies[2].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("allow_1"))
+    );
+    assert!(broker.written_files.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn permission_request_execute_rejects_empty_whitespace_and_alternate_cmd_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = perm_opts();
+    let script = json!([{
+        "client_requests": [
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "rawInput": { "command": "   " } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "rawInput": {} }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "rawInput": { "cmd": "sudo rm -rf /" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "rawInput": { "command": "   ", "cmd": "sudo id" } }, "options": opts } },
+            { "method": "session/request_permission", "params": { "sessionId": "s1", "toolCall": { "kind": "execute", "rawInput": { "cmd": "echo ok" } }, "options": opts } }
+        ],
+        "outcome": { "type": "completed", "summary": "execute checked" }
+    }]);
+    let broker = RecordingBroker::denying(&[], &["sudo"]);
+    let replies = run_v1_script_with_broker(dir.path(), &script, broker, |_| {}).await;
+    assert_eq!(replies.len(), 5);
+    for (idx, reply) in replies[0..4].iter().enumerate() {
+        assert_eq!(
+            reply.pointer("/reply/result/outcome/optionId"),
+            Some(&json!("reject_1")),
+            "reply[{idx}] = {reply:?}"
+        );
+    }
+    assert_eq!(
+        replies[4].pointer("/reply/result/outcome/optionId"),
+        Some(&json!("allow_1"))
+    );
+}
+
+#[tokio::test]
+async fn terminal_create_resolves_relative_cwd_to_worktree_and_rejects_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    let subdir = worktree.join("subdir");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let script = json!([{
+        "client_requests": [
+            { "method": "terminal/create", "params": { "sessionId": "s1", "command": "pwd", "cwd": "subdir" } },
+            { "method": "terminal/wait_for_exit", "params": { "sessionId": "s1", "terminalId": "term-1" } },
+            { "method": "terminal/output", "params": { "sessionId": "s1", "terminalId": "term-1" } },
+            { "method": "terminal/create", "params": { "sessionId": "s1", "command": "pwd", "cwd": "../../outside" } },
+            { "method": "terminal/create", "params": { "sessionId": "s1", "command": "pwd", "cwd": "../outside" } }
+        ],
+        "outcome": { "type": "completed", "summary": "terminal cwd checked" }
+    }]);
+    let replies = run_v1_script(&worktree, &script, |_| {}).await;
+    assert_eq!(replies.len(), 5);
+    let pwd_out = replies[2]
+        .pointer("/reply/result/output")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .trim();
+    assert_eq!(
+        pwd_out,
+        std::fs::canonicalize(&subdir).unwrap().to_string_lossy()
+    );
+    assert_eq!(
+        replies[3].pointer("/reply/error/code"),
+        Some(&json!(-32000))
+    );
+    assert_eq!(
+        replies[4].pointer("/reply/error/code"),
+        Some(&json!(-32000))
+    );
 }

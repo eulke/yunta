@@ -64,6 +64,7 @@ impl HandlerCtx {
             cwd: &self.cwd,
             env: &self.env,
             mark: &self.mark,
+            confinement: &self.confinement,
             broker: &self.broker,
             registry: &self.terminals,
         }
@@ -142,7 +143,8 @@ async fn handle_permission(ctx: &HandlerCtx, params: &Value) -> RpcResult {
 
 async fn authorize_permission_kind(ctx: &HandlerCtx, tool_call: &Value) -> bool {
     match tool_call.get("kind").and_then(Value::as_str) {
-        Some("read" | "search" | "think" | "fetch") => true,
+        Some("read" | "search" | "think") => true,
+        Some("fetch") => ctx.confinement.network,
         Some("edit" | "delete" | "move" | "write") => {
             let paths = extract_locations(tool_call);
             authorize_write_paths(ctx, &paths).await
@@ -159,6 +161,7 @@ async fn authorize_fallback_permission(ctx: &HandlerCtx, tool_call: &Value) -> b
         .unwrap_or(&Value::Null);
     let has_command = input
         .get("command")
+        .or_else(|| input.get("cmd"))
         .and_then(Value::as_str)
         .is_some_and(|cmd| !cmd.trim().is_empty());
     let paths = extract_locations(tool_call);
@@ -189,16 +192,27 @@ async fn authorize_write_paths(ctx: &HandlerCtx, paths: &[PathBuf]) -> bool {
         .all(|path| verify_write_target(ctx, path).is_ok())
 }
 
+fn extract_execute_command<'a>(input: &'a Value, tool_call: &'a Value) -> Option<&'a str> {
+    [
+        input.get("command"),
+        input.get("cmd"),
+        tool_call.get("title"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|cmd| !cmd.is_empty())
+}
+
 async fn authorize_execute_permission(ctx: &HandlerCtx, tool_call: &Value) -> bool {
     let input = tool_call
         .get("rawInput")
         .or_else(|| tool_call.get("input"))
         .unwrap_or(&Value::Null);
-    let command = input
-        .get("command")
-        .and_then(Value::as_str)
-        .or_else(|| tool_call.get("title").and_then(Value::as_str))
-        .unwrap_or("");
+    let Some(command) = extract_execute_command(input, tool_call) else {
+        return false;
+    };
     let args: Vec<String> = input
         .get("args")
         .and_then(Value::as_array)
@@ -209,11 +223,13 @@ async fn authorize_execute_permission(ctx: &HandlerCtx, tool_call: &Value) -> bo
                 .collect()
         })
         .unwrap_or_default();
-    let cmd_cwd = input
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.cwd.clone());
+    let Ok(cmd_cwd) = super::terminal::resolve_terminal_cwd(
+        &ctx.cwd,
+        &ctx.confinement,
+        input.get("cwd").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
     matches!(
         ctx.broker
             .authorize_command(&ctx.session_id, command, &args, &cmd_cwd)
