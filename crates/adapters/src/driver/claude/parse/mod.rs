@@ -288,13 +288,16 @@ fn write_tool_path(called: &str, input: &Value) -> Option<PathBuf> {
     let raw = match called {
         "NotebookEdit" => input
             .get("notebook_path")
-            .or_else(|| input.get("file_path"))
-            .or_else(|| input.get("path")),
-        "Edit" | "Write" | "MultiEdit" => input.get("file_path").or_else(|| input.get("path")),
+            .and_then(Value::as_str)
+            .or_else(|| input.get("file_path").and_then(Value::as_str))
+            .or_else(|| input.get("path").and_then(Value::as_str)),
+        "Edit" | "Write" | "MultiEdit" => input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .or_else(|| input.get("path").and_then(Value::as_str)),
         _ => return None,
     };
-    raw.and_then(Value::as_str)
-        .map(str::trim)
+    raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
 }

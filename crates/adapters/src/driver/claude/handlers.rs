@@ -184,13 +184,16 @@ fn extract_write_paths(
     let raw = if tool_name == "NotebookEdit" {
         input
             .get("notebook_path")
-            .or_else(|| input.get("file_path"))
-            .or_else(|| input.get("path"))
+            .and_then(Value::as_str)
+            .or_else(|| input.get("file_path").and_then(Value::as_str))
+            .or_else(|| input.get("path").and_then(Value::as_str))
     } else {
-        input.get("file_path").or_else(|| input.get("path"))
+        input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .or_else(|| input.get("path").and_then(Value::as_str))
     };
     let path = raw
-        .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("missing target path for `{tool_name}`"))?;
