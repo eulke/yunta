@@ -403,3 +403,66 @@ async fn engine_does_not_emit_spurious_or_duplicate_capability_degraded_events()
         "unexpected capability_degraded events: {degraded:?}"
     );
 }
+
+#[tokio::test]
+async fn engine_enforces_token_cap_on_null_aliased_usage_update() {
+    let bench = Bench::new();
+    let aux = tempfile::tempdir().unwrap();
+    let script_path = aux.path().join("acp-null-usage-cap.json");
+    let rpc_log = aux.path().join("acp-null-usage-cap-rpc.jsonl");
+    write_acp_script(
+        &script_path,
+        &json!([{
+            "updates": [{
+                "sessionUpdate": "usage_update",
+                "inputTokens": null, "input_tokens": 101,
+                "outputTokens": null, "output_tokens": 10
+            }],
+            "wait_for_cancel": true,
+            "outcome": { "type": "completed", "summary": "should cancel before finish" }
+        }]),
+    );
+    let config_yaml = acp_config_yaml(
+        "v2",
+        &script_path,
+        Some(&rpc_log),
+        r#"{"loadSession":false,"mcp":{"http":true}}"#,
+        "limits:\n  max_tokens_per_run: 100\n",
+    );
+    let workflow_yaml = "name: acp-null-cap\nnodes:\n  - id: work\n    kind: prompt\n    runner: executor\n    prompt: \"Enforce cap\"\n";
+    let report = bench.run_with_providers(workflow_yaml, &config_yaml).await;
+    assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
+    let rpc = std::fs::read_to_string(&rpc_log).unwrap();
+    assert!(rpc.contains("\"session/cancel\""), "missing cancel: {rpc}");
+}
+
+#[tokio::test]
+async fn engine_logs_capability_degraded_on_null_primary_keys() {
+    let bench = Bench::new();
+    let aux = tempfile::tempdir().unwrap();
+    let script_path = aux.path().join("acp-null-deg.json");
+    write_acp_script(
+        &script_path,
+        &json!([{ "updates": [], "outcome": { "type": "completed", "summary": "ok" } }]),
+    );
+    let config_yaml = acp_config_yaml(
+        "v2",
+        &script_path,
+        None,
+        r#"{"loadSession":false,"networkIsolation":null,"network_isolation":false,"usageReporting":null,"usage":false}"#,
+        "limits:\n  max_tokens_per_run: 100\n",
+    );
+    let workflow_yaml = "name: acp-null-deg\nnodes:\n  - id: work\n    kind: prompt\n    runner: executor\n    prompt: \"Check degraded\"\n";
+    let report = bench.run_with_providers(workflow_yaml, &config_yaml).await;
+    assert!(matches!(report.terminal, RunTerminal::Finished));
+    let events = bench.storage.events_for_run(&bench.run_id).unwrap();
+    let has_usage_deg = events.iter().any(|ev| {
+        matches!(
+            ev.payload(),
+            Some(EventPayload::Session(SessionEvent::CapabilityDegraded(d)))
+                if d.capability == Capability::UsageReporting
+                    && d.policy == PolicyApplied::Known(Policy::NoTokenBudget)
+        )
+    });
+    assert!(has_usage_deg, "expected UsageReporting CapabilityDegraded");
+}

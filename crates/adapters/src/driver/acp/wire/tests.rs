@@ -120,3 +120,51 @@ fn null_primary_fields_do_not_shadow_fallback_keys() {
     .unwrap();
     assert!(init.load_session);
 }
+
+#[test]
+fn null_primary_capability_keys_do_not_shadow_false_fallbacks() {
+    use yunta_core::{Capability, TieredCapabilities};
+
+    let minimum = Capabilities {
+        network_isolation: true,
+        permission_profiles: true,
+        custom_agents: true,
+        usage_reporting: true,
+        mid_session_token_cap: true,
+        skills: true,
+        run_tools: true,
+        ..Capabilities::default()
+    };
+    let init = parse_init_result(
+        &json!({
+            "protocolVersion": 2,
+            "agentCapabilities": {
+                "networkIsolation": null, "network_isolation": false,
+                "usageReporting": null, "usage": false,
+                "permissionProfiles": null, "permission_profiles": false,
+                "customAgents": null, "custom_agents": false,
+                "midSessionTokenCap": null, "mid_session_token_cap": false,
+                "mcpCapabilities": { "http": null }, "mcp": { "http": false },
+                "permissions": true
+            }
+        }),
+        minimum,
+    )
+    .unwrap();
+    let degraded = TieredCapabilities {
+        minimum,
+        negotiated: Some(init.capabilities),
+    }
+    .degraded();
+    for cap in [
+        Capability::NetworkIsolation,
+        Capability::UsageReporting,
+        Capability::PermissionProfiles,
+        Capability::CustomAgents,
+        Capability::MidSessionTokenCap,
+        Capability::RunTools,
+        Capability::Skills,
+    ] {
+        assert!(degraded.contains(&cap), "expected {cap:?} in {degraded:?}");
+    }
+}

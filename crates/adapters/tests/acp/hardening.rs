@@ -5,7 +5,10 @@ use serde_json::json;
 use yunta_core::port::{AgentEvent, ProviderRuntime, SessionOpenRequest};
 use yunta_testkit_core::adapter::run_turn;
 
-use super::{acp_driver, base_request, close_session, read_rpc_log, write_script, RecordingBroker};
+use super::{
+    acp_driver, base_request, close_session, open_v2_session, read_rpc_log, write_script,
+    RecordingBroker,
+};
 
 fn reverse_rpc_replies(rpc_log: &Path) -> Vec<serde_json::Value> {
     read_rpc_log(rpc_log)
@@ -408,4 +411,60 @@ async fn permission_request_null_raw_input_does_not_shadow_input_alias() {
         !checks.iter().any(|(_, cmd, _, _)| cmd == "Run check"),
         "title must not shadow non-null input.command when rawInput is null: {checks:?}"
     );
+}
+
+#[tokio::test]
+async fn usage_update_null_primary_keys_do_not_shadow_snake_case_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = json!([{
+        "updates": [{
+            "sessionUpdate": "usage_update",
+            "inputTokens": null, "input_tokens": 101,
+            "outputTokens": null, "output_tokens": 10,
+            "cachedInputTokens": null, "cache_read_input_tokens": 7
+        }],
+        "outcome": { "type": "completed", "summary": "usage parsed" }
+    }]);
+    let (_driver, mut session) = open_v2_session(dir.path(), &script, vec![]).await;
+    let events = run_turn(&mut *session, "usage null aliasing")
+        .await
+        .unwrap();
+    close_session(session).await;
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Usage {
+            input_tokens: Some(101),
+            output_tokens: Some(10),
+            cached_input_tokens: Some(7),
+        }
+    )));
+}
+
+#[tokio::test]
+async fn null_primary_capability_keys_degrade_instead_of_staying_enabled() {
+    use yunta_core::{Capability, TieredCapabilities};
+
+    let dir = tempfile::tempdir().unwrap();
+    let caps = json!({
+        "networkIsolation": null, "network_isolation": false,
+        "usageReporting": null, "usage": false,
+        "mcpCapabilities": { "http": null }, "mcp": { "http": false }
+    });
+    let (driver, session) = open_v2_session(
+        dir.path(),
+        &json!([]),
+        vec![("ACP_STUB_CAPABILITIES_JSON", caps.to_string())],
+    )
+    .await;
+    let negotiated = session.capabilities().expect("negotiated");
+    close_session(session).await;
+    assert!(!negotiated.network_isolation && !negotiated.usage_reporting && !negotiated.run_tools);
+    let degraded = TieredCapabilities {
+        minimum: driver.tiered_capabilities().minimum,
+        negotiated: Some(negotiated),
+    }
+    .degraded();
+    assert!(degraded.contains(&Capability::UsageReporting));
+    assert!(degraded.contains(&Capability::RunTools));
+    assert!(degraded.contains(&Capability::Skills));
 }

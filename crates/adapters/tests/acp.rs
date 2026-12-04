@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use yunta_adapters::AcpDriver;
 use yunta_core::port::{
-    AgentSession, CommandDecision, PolicyBroker, RunToolsEndpoint, SessionOpenRequest,
-    WriteDecision,
+    AgentSession, CommandDecision, PolicyBroker, ProviderRuntime, RunToolsEndpoint,
+    SessionOpenRequest, WriteDecision,
 };
 use yunta_core::{ProviderConfig, ProviderId, Secret, SessionId};
 use yunta_testkit_core::adapter::request;
@@ -155,4 +155,26 @@ pub(super) fn endpoint(token: &str) -> RunToolsEndpoint {
 pub(super) async fn close_session(mut session: Box<dyn AgentSession>) {
     session.kill().await.unwrap();
     session.release().await.unwrap();
+}
+
+pub(super) async fn open_v2_session(
+    dir: &Path,
+    script: &serde_json::Value,
+    extra_env: Vec<(&str, String)>,
+) -> (AcpDriver, Box<dyn AgentSession>) {
+    let script_path = write_script(dir, script);
+    let rpc_log = dir.join("rpc.jsonl");
+    let mut env = HashMap::from([("ACP_STUB_PROTOCOL_MODE".into(), "v2".into())]);
+    for (k, v) in extra_env {
+        env.insert(k.into(), v);
+    }
+    let driver = acp_driver(env);
+    let session = driver
+        .open_session(
+            base_request(dir, &script_path, &rpc_log),
+            RecordingBroker::new(),
+        )
+        .await
+        .unwrap();
+    (driver, session)
 }

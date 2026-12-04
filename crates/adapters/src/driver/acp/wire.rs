@@ -250,8 +250,7 @@ pub(super) fn parse_init_result(
 fn bool_cap(caps: &Value, keys: &[&str], allowed: bool) -> bool {
     let flag = keys
         .iter()
-        .find_map(|key| caps.get(*key))
-        .and_then(Value::as_bool);
+        .find_map(|key| caps.get(*key).and_then(Value::as_bool));
     !matches!(flag, Some(false)) && allowed
 }
 
@@ -263,8 +262,8 @@ fn derive_capabilities(
 ) -> Capabilities {
     let mcp_http = caps_obj
         .pointer("/mcpCapabilities/http")
-        .or_else(|| caps_obj.pointer("/mcp/http"))
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or_else(|| caps_obj.pointer("/mcp/http").and_then(Value::as_bool));
     let run_tools = !matches!(mcp_http, Some(false)) && minimum.run_tools;
     let fence = if protocol_version == ACP_V1 || v2_supports_tool_fence(caps_obj) {
         minimum.fence

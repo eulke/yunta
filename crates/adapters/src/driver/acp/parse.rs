@@ -124,8 +124,8 @@ impl TurnParser {
         }
         let summary = result
             .get("summary")
-            .or_else(|| result.get("text"))
             .and_then(Value::as_str)
+            .or_else(|| result.get("text").and_then(Value::as_str))
             .map(str::to_string)
             .unwrap_or_else(|| self.last_note.clone());
         let ev = match has_stop {
@@ -252,8 +252,8 @@ impl TurnParser {
         let stop_reason = update.get("stopReason").and_then(Value::as_str);
         let summary = update
             .get("summary")
-            .or_else(|| update.get("text"))
             .and_then(Value::as_str)
+            .or_else(|| update.get("text").and_then(Value::as_str))
             .map(str::to_string)
             .unwrap_or_else(|| self.last_note.clone());
         match (state, stop_reason) {
@@ -335,21 +335,24 @@ impl TurnParser {
     }
 
     fn parse_usage(&self, update: &Value) -> Option<AgentEvent> {
-        let obj = update.get("usage").unwrap_or(update);
-        let input_tokens = obj
-            .get("inputTokens")
-            .or_else(|| obj.get("input_tokens"))
-            .and_then(Value::as_u64);
-        let output_tokens = obj
-            .get("outputTokens")
-            .or_else(|| obj.get("output_tokens"))
-            .and_then(Value::as_u64);
-        let cached_input_tokens = obj
-            .get("cachedInputTokens")
-            .or_else(|| obj.get("cached_input_tokens"))
-            .or_else(|| obj.get("cachedReadTokens"))
-            .or_else(|| obj.get("cache_read_input_tokens"))
-            .and_then(Value::as_u64);
+        let obj = update
+            .get("usage")
+            .filter(|v| !v.is_null())
+            .unwrap_or(update);
+        let input_tokens = ["inputTokens", "input_tokens"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(Value::as_u64));
+        let output_tokens = ["outputTokens", "output_tokens"]
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(Value::as_u64));
+        let cached_input_tokens = [
+            "cachedInputTokens",
+            "cached_input_tokens",
+            "cachedReadTokens",
+            "cache_read_input_tokens",
+        ]
+        .iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_u64));
         if input_tokens.is_some() || output_tokens.is_some() || cached_input_tokens.is_some() {
             return Some(AgentEvent::Usage {
                 input_tokens,
@@ -418,3 +421,6 @@ fn first_location_str(update: &Value) -> Option<&str> {
         .and_then(|loc| loc.get("path").or(Some(loc)))
         .and_then(Value::as_str)
 }
+
+#[cfg(test)]
+mod tests;
