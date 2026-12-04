@@ -361,3 +361,56 @@ async fn can_use_tool_blocks_symlinks_protected_trees_git_register_and_outside_r
         );
     }
 }
+
+#[tokio::test]
+async fn can_use_tool_allows_skill_and_mcp_resource_tools_under_full_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let creqs = [
+        ("tu-skill", "Skill", json!({ "skill": "grill" })),
+        ("tu-list", "ListMcpResourcesTool", json!({ "server": "yunta-run" })),
+        (
+            "tu-read",
+            "ReadMcpResourceTool",
+            json!({ "server": "yunta-run", "uri": "skill://grill/SKILL.md" }),
+        ),
+        ("tu-unknown", "UnknownCustomTool", json!({})),
+    ]
+    .into_iter()
+    .map(|(id, name, input)| {
+        json!({ "request": { "subtype": "can_use_tool", "tool_name": name, "tool_use_id": id, "input": input } })
+    })
+    .collect::<Vec<_>>();
+    let script_path = write_script(
+        dir.path(),
+        &json!([{ "control_requests": creqs, "outcome": { "type": "completed" } }]),
+    );
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    confine(
+        &mut req,
+        PermissionProfile::Full,
+        EditSandbox::default(),
+        false,
+        true,
+    )
+    .unwrap();
+
+    let broker = allow_all_broker();
+    let mut session = driver().open_session(req, broker).await.unwrap();
+    let events = run_turn(&mut *session, "skills").await.unwrap();
+    close_session(session).await;
+    assert!(matches!(events.last(), Some(AgentEvent::Completed { .. })));
+
+    let replies = reverse_rpc_replies(&rpc_log);
+    let behaviors: Vec<_> = replies
+        .iter()
+        .map(|r| {
+            r.pointer("/reply/response/response/behavior")
+                .and_then(|v| v.as_str())
+        })
+        .collect();
+    assert_eq!(
+        behaviors,
+        vec![Some("allow"), Some("allow"), Some("allow"), Some("deny")]
+    );
+}

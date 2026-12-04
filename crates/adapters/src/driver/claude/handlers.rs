@@ -158,7 +158,13 @@ async fn evaluate_tool_permission(
                 .await
         }
         "Bash" | "PowerShell" => authorize_shell_tool(ctx, input).await,
-        "Read" | "Glob" | "Grep" | "LS" => Ok(()),
+        "Read"
+        | "Glob"
+        | "Grep"
+        | "LS"
+        | "Skill"
+        | "ListMcpResourcesTool"
+        | "ReadMcpResourceTool" => Ok(()),
         "WebFetch" | "WebSearch" => {
             if ctx.confinement.network {
                 Ok(())
