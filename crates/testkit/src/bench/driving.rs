@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use yunta_adapters::{MockAdapter, MockFixture, RunPaths};
+use yunta_adapters::{MockDriver, MockFixture, RunPaths};
 use yunta_core::port::{HumanInteraction, NoInteraction};
 use yunta_core::{ConfigLayer, Workflow};
 use yunta_engine::{create_run, execute_run, BirthArtifact, CreateRunParams, RunEnv, RunReport};
@@ -149,12 +149,8 @@ impl Bench {
         &self,
         workflow_yaml: &str,
     ) -> Result<std::path::PathBuf, yunta_engine::RunError> {
-        self.try_create(
-            workflow_yaml,
-            "dialect: claude-code\nsessions: []\n",
-            MOCK_CONFIG,
-        )
-        .await
+        self.try_create(workflow_yaml, "sessions: []\n", MOCK_CONFIG)
+            .await
     }
 
     /// Executes the run this bench already created, keeping the refusal
@@ -394,7 +390,7 @@ impl Bench {
         fixture_yaml: &str,
         run_dir: &std::path::Path,
         tree: &std::path::Path,
-    ) -> Arc<MockAdapter> {
+    ) -> Arc<MockDriver> {
         let fixture = MockFixture::parse(
             fixture_yaml,
             &RunPaths {
@@ -404,18 +400,11 @@ impl Bench {
             },
         )
         .expect("parse mock fixture");
-        let mock = MockAdapter::new(fixture);
+        let mock = MockDriver::new(fixture);
         Arc::new(match self.capabilities {
             Some(capabilities) => mock.narrowed(capabilities),
             None => mock,
         })
-    }
-
-    /// The rail command a bench run carries. The bench runs no binary: a mock
-    /// session plans its hook from this name and never runs it. Its writes are
-    /// asked of the engine's rail, as in any run.
-    fn bench_rail_command() -> yunta_core::rail::RailCommand {
-        yunta_core::rail::RailCommand::new(std::path::PathBuf::from("yunta"))
     }
 
     /// The one `execute_run` this harness makes, its refusal kept.
@@ -464,7 +453,6 @@ impl Bench {
             cancel: &self.cancel,
             ambient: self.ambient.as_ref(),
             secrets,
-            rail_command: Some(Self::bench_rail_command()),
             observer: self.observer.clone(),
         })
         .await?;

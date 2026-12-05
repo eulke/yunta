@@ -124,3 +124,72 @@ fn the_set_is_stored_as_its_entries_and_grants_and_built_again_on_read() {
     assert_eq!(read, lifted);
     assert_eq!(read.reason_of(Path::new("AGENTS.md")), None);
 }
+
+#[test]
+fn extra_provider_protected_paths_compose_with_defaults_and_link_roots() {
+    let extra = [ScopeGlob::from(".kimi/**"), ScopeGlob::from(".claude/**")];
+    let set = Protected::with_agent_config(&[], &[], &extra).unwrap();
+    assert_eq!(
+        set.reason_of(Path::new(".kimi/mcp.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".kimi")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".claude/settings.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert!(set
+        .pathspecs()
+        .rooted
+        .contains(&":(glob).kimi/**".to_string()));
+}
+
+#[test]
+fn case_variants_of_protected_paths_and_git_register_are_protected() {
+    assert!(is_register(Path::new(".GIT")));
+    assert!(is_register(Path::new("./.GIT/config")));
+    assert!(is_register(Path::new(".Git/HEAD")));
+
+    let set = Protected::with_agent_config(&[], &[], &[]).unwrap();
+    assert_eq!(
+        set.reason_of(Path::new(".CLAUDE/settings.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".MCP.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reason_of(Path::new(".GIT/config")),
+        Some(Protection::GitRegister)
+    );
+    assert_eq!(
+        set.reason_of(Path::new("agents.md")),
+        Some(Protection::AgentInstructions)
+    );
+    assert_eq!(
+        set.reached_by(&ScopeGlob::from(".CLAUDE/**")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reached_by(&ScopeGlob::from(".MCP.json")),
+        Some(Protection::AgentConfig)
+    );
+    assert_eq!(
+        set.reached_by(&ScopeGlob::from(".GIT/config")),
+        Some(Protection::GitRegister)
+    );
+    let trespasses = set.trespasses(
+        &[
+            PathBuf::from(".CLAUDE/settings.json"),
+            PathBuf::from(".MCP.json"),
+            PathBuf::from(".GIT/config"),
+        ],
+        &[],
+        Closing::Every,
+    );
+    assert_eq!(trespasses.len(), 3);
+}

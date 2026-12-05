@@ -259,19 +259,19 @@ workflow:
 config:
   runners:
     executor:
-    - adapter: mock
+    - provider: mock
       model: gpt-6-luna
     mechanical:
-    - adapter: mock
+    - provider: mock
       model: gpt-6-luna
     planner:
-    - adapter: mock
+    - provider: mock
       model: gpt-6-luna
     reviewer:
-    - adapter: mock
+    - provider: mock
       model: gpt-6-luna
     reviewer-alt:
-    - adapter: mock
+    - provider: mock
       model: gpt-6-luna
   project:
     base_branch: main
@@ -295,7 +295,7 @@ base_commit: 36aeaf5927afd4e0d3f17907d2e043e38836d1c1
 isolation: worktree
 max_parallel_nodes: 3
 workflow_hash: 5a219857503f0e9bc2727b46c0713bab8d2906b1fdb3f0fa3e2109067d53c8a7
-config_hash: 2daf2ef925d87f37c22a96f4e06e39e9eacc3190f14fd7a022ad65af4de4d7fd
+config_hash: 48bfe36aeba207c03ffe30279e4e5d952e0f082babede18a87253cc4aea51d29
 project:
   git_common_dir: /designed/worktree/.git
 frozen:

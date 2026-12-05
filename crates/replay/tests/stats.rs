@@ -61,7 +61,7 @@ fn workflow(nodes: Vec<Node>) -> Workflow {
 
 fn candidate() -> RunnerCandidate {
     RunnerCandidate {
-        adapter: "mock".into(),
+        provider: "mock".into(),
         model: Some("mock-model".into()),
         agent: None,
         effort: None,

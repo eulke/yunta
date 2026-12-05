@@ -34,7 +34,6 @@ nodes:
 
 /// The task's session builds, and writes its work.
 const BUILDS: &str = "\
-dialect: claude-code
 sessions:
   - effects:
       - { path: target/marker, content: built }

@@ -31,7 +31,6 @@ nodes:
     // A fixture that writes outside the scope anyway: the hook timed out,
     // which this CLI lets through.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -81,7 +80,6 @@ nodes:
     permissions: read-only
 "#;
     let fixture = r#"
-dialect: claude-code
 effects:
   - { path: .claude/hooks.json, content: "{}\n" }
 outcome: { type: completed, summary: "done" }
@@ -131,7 +129,6 @@ nodes:
     // A fixture that writes outside the scope anyway: the hook timed out,
     // which this CLI lets through.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - effects:
@@ -172,7 +169,6 @@ nodes:
     scope: ["a.txt"]
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - turns:
       - effects:

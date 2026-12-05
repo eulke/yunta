@@ -8,7 +8,7 @@ use yunta_core::process::signal::{liveness, signal_process, Liveness, Signal};
 use yunta_core::process::stream::StreamGuard;
 use yunta_core::process::subprocess::{self, Launch, LaunchInput, LineParser};
 use yunta_core::process::SearchPath;
-use yunta_core::{AdapterId, Pid, RunId};
+use yunta_core::{Pid, ProviderId, Redactor, RunId};
 use yunta_testkit_core::adapter::{child_pid_fifo, grandchild_pid, wait_until_gone};
 
 /// A parser that fails on the first line it is given, so its reader ends
@@ -23,19 +23,19 @@ impl LineParser for FailsOnFirstLine {
 
 #[tokio::test]
 async fn a_failed_reader_does_not_make_the_kill_of_a_closed_group_fail() {
-    static ADAPTER: AdapterId = AdapterId::from_static("probe");
     let dir = tempfile::tempdir().unwrap();
     let env = SessionEnv {
         plain: BTreeMap::new(),
         secret: BTreeMap::new(),
     };
     let mut session = subprocess::open(Launch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("probe"),
         binary: Path::new("/bin/sh"),
         search_path: &SearchPath::default(),
         args: vec!["-c".into(), "echo first; sleep 30".into()],
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &yunta_core::process::mark::SessionMark::new(&yunta_core::RunId::from(
             "01HZYXW8M6D4V2T0R9Q7P5N3K3",
         )),
@@ -96,7 +96,6 @@ fn starts_two_commands(under: &Path, orphaned: &Path) -> String {
 /// command in a group of its own under the CLI nor one whose parent left.
 #[tokio::test]
 async fn a_dropped_session_leaves_no_command_behind() {
-    static ADAPTER: AdapterId = AdapterId::from_static("probe");
     let dir = tempfile::tempdir().unwrap();
     let (under_dir, orphaned_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let under = child_pid_fifo(under_dir.path());
@@ -104,12 +103,13 @@ async fn a_dropped_session_leaves_no_command_behind() {
     let env = SessionEnv::default();
     let mark = SessionMark::new(&RunId::from("01HZYXW8M6D4V2T0R9Q7P5N3K5"));
     let session = subprocess::open(Launch {
-        adapter: &ADAPTER,
+        provider: ProviderId::from_static("probe"),
         binary: Path::new("/bin/sh"),
         search_path: &SearchPath::default(),
         args: vec!["-c".into(), starts_two_commands(&under, &orphaned)],
         cwd: dir.path(),
         env: &env,
+        redactor: Redactor::default(),
         mark: &mark,
         input: LaunchInput::OneShot(""),
         parser: Box::new(ReadsNothing),

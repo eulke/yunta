@@ -21,7 +21,7 @@ use surco::line::{Line, Tone};
 use surco::look::Look;
 use surco::width::{cell_width, id_column, NAME_GAP};
 use yunta_core::step::{Arg, NextStep};
-use yunta_core::{AdapterId, Workflow};
+use yunta_core::{ProviderId, Workflow};
 use yunta_replay::history::{PriorEstimation, RunSummary};
 
 use super::Page;
@@ -50,7 +50,7 @@ pub struct Catalog {
     /// them: those the project's runners name that this binary builds, as admission reads
     /// them; none where the project did not resolve. What a new run offers on its adapter
     /// row; the page itself draws none of them.
-    pub pinnable: Vec<AdapterId>,
+    pub pinnable: Vec<ProviderId>,
 }
 
 /// One workflow the catalog offers, by the name a person runs it with, as

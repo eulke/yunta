@@ -130,7 +130,6 @@ nodes:
 
 /// A session that does the task's work.
 const SESSION: &str = "\
-dialect: claude-code
 sessions:
   - effects:
       - { path: made.txt, content: made }

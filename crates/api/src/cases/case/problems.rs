@@ -16,7 +16,7 @@ use super::{stopped_by, Played, TestCase};
 /// case's own account of what the run does.
 pub(super) fn unclaimed_problems(
     fixture_path: &Path,
-    script: Option<&Arc<yunta_adapters::MockAdapter>>,
+    script: Option<&Arc<yunta_adapters::MockDriver>>,
 ) -> Vec<CaseProblem> {
     let unclaimed = script.map(|mock| mock.unconsumed()).unwrap_or_default();
     if unclaimed.is_empty() {

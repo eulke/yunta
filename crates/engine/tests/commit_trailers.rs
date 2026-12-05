@@ -35,7 +35,6 @@ nodes:
 "#;
 
 const SESSIONS: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool

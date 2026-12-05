@@ -4,7 +4,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::AdapterId;
+use crate::ids::ProviderId;
 
 /// What a session's failure says about the request. An adapter reads it
 /// from its CLI's own fields and words, and the engine turns it into a
@@ -41,7 +41,7 @@ pub enum RefusalCause {
 /// A refusal kept whole: the adapter's message and its cause.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SessionRefusal {
-    pub adapter: AdapterId,
+    pub adapter: ProviderId,
     pub cause: RefusalCause,
     pub message: String,
 }

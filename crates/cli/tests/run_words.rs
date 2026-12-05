@@ -129,11 +129,11 @@ fn project(repo: &std::path::Path, speaker: Speaker, said: &[&str]) {
     // A session that holds is ended by its node's timeout within a minute
     // if a test dies before it cancels the run.
     let mut config = format!(
-        "defaults:\n  isolation: none\n  timeout_minutes: 1\nrunners:\n  executor:\n    - {{ adapter: {adapter}, model: m }}\nsecrets: [WORDS_TOKEN]\n"
+        "defaults:\n  isolation: none\n  timeout_minutes: 1\nrunners:\n  executor:\n    - {{ provider: {adapter}, model: m }}\nsecrets: [WORDS_TOKEN]\n"
     );
     if let Some(binary) = binary {
         config.push_str(&format!(
-            "adapters:\n  {adapter}:\n    binary: {}\n",
+            "providers:\n  {adapter}:\n    command: {}\n",
             binary.display()
         ));
     }
@@ -187,8 +187,6 @@ fn scripts(repo: &std::path::Path, said: &[&str]) {
         .collect();
     write(
         &repo.join("fixture.yaml"),
-        &format!(
-            "dialect: claude-code\nsessions:\n  - steps:\n{notes}    outcome: {{ type: hang }}\n"
-        ),
+        &format!("sessions:\n  - steps:\n{notes}    outcome: {{ type: hang }}\n"),
     );
 }

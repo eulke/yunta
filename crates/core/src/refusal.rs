@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use crate::diagnostic::Report;
 use crate::events::{Asks, Withheld};
-use crate::{AdapterId, NodeId, OptionId, PackRef, PackScope, Publisher, RunnerName, SchemaRange};
+use crate::{NodeId, OptionId, PackRef, PackScope, ProviderId, Publisher, RunnerName, SchemaRange};
 
 /// Why a decision put to a run is not recorded. Each variant's display is
 /// its code; the words a person reads are render's.
@@ -86,15 +86,15 @@ pub enum Unservable {
     NoCandidateOnPin {
         node: NodeId,
         runner: RunnerName,
-        pin: AdapterId,
-        candidates: Vec<AdapterId>,
+        pin: ProviderId,
+        candidates: Vec<ProviderId>,
     },
     /// The pinned adapter is not one `runners:` names that this binary
     /// builds; `runnable` lists those it does, sorted.
     #[error("unbuilt_pin")]
     UnbuiltPin {
-        pin: AdapterId,
-        runnable: Vec<AdapterId>,
+        pin: ProviderId,
+        runnable: Vec<ProviderId>,
     },
     /// A mock run written before runs froze their adapter: its log shows it
     /// was scripted, and nothing kept the fixture it was scripted from.
@@ -103,7 +103,7 @@ pub enum Unservable {
     /// Nodes that open sessions, and no adapter `runners:` names that this
     /// binary builds; `built` names the ones it builds.
     #[error("no_adapter")]
-    NoAdapter { built: Vec<AdapterId> },
+    NoAdapter { built: Vec<ProviderId> },
     /// Adapters the run reaches that answered their health check unhealthy,
     /// each by its name and what it said.
     #[error("unhealthy")]

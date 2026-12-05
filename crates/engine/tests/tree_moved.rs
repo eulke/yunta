@@ -101,7 +101,7 @@ fn missed_fixture() -> String {
 }
 
 /// One attempt that makes the criterion pass.
-const MADE_IT: &str = "dialect: claude-code\nsessions:\n  - match_prompt_contains: \"task-1\"\n    effects:\n      - { path: a1.txt, content: \"a\" }\n    outcome: { type: completed, summary: did-1 }\n";
+const MADE_IT: &str = "sessions:\n  - match_prompt_contains: \"task-1\"\n    effects:\n      - { path: a1.txt, content: \"a\" }\n    outcome: { type: completed, summary: did-1 }\n";
 
 /// A run parked on its task's red criterion, with the attempt's check on the
 /// log before anyone decides.
@@ -186,7 +186,7 @@ const COVERAGE_WORKFLOW: &str =
     "name: covered\nnodes:\n  - { id: gate, kind: check, builtin: coverage_gate }\n";
 
 /// The fixture of a workflow that opens no session.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// A run parked on its coverage gate, which measured 50% against 80.
 async fn parked_on_coverage() -> Bench {

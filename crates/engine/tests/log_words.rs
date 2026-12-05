@@ -11,7 +11,7 @@ use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{Bench, ScriptedInteraction, MOCK_CONFIG};
 
 /// A mock run with no sessions to play.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// Keys of a line that hold no words: the envelope, and the host's own
 /// environment, which the run records as it found it (its PATH may hold a
@@ -248,7 +248,7 @@ async fn a_refused_request_leaves_its_cause() {
 #[tokio::test]
 async fn a_note_keeps_its_size_and_its_digest() {
     let bench = Bench::new();
-    let fixture = "dialect: claude-code\nsessions:\n  - steps:\n      - { type: note, text: \"thinking about SECRET-TOKEN-123 carefully\" }\n    outcome: { type: completed, summary: \"done\" }\n";
+    let fixture = "sessions:\n  - steps:\n      - { type: note, text: \"thinking about SECRET-TOKEN-123 carefully\" }\n    outcome: { type: completed, summary: \"done\" }\n";
     let RunReport { terminal, .. } = bench.run(SESSION_EVENTS_WORKFLOW, fixture).await;
     assert_eq!(terminal, RunTerminal::Finished);
     let events = bench.events();

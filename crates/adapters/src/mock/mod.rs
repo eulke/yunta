@@ -1,4 +1,4 @@
-//! The `mock` adapter — a first-class adapter, not a test helper: it
+//! The `mock` driver — a first-class driver, not a test helper: it
 //! reproduces sessions from YAML fixtures (a script of events plus
 //! filesystem effects), with injectable failures and latency, so the
 //! engine's whole cycle — tasks, degradation, cancellation, resume,
@@ -6,15 +6,10 @@
 //! without spending a token. A fixture scripts every session of a run in
 //! spawn order; see [`MockFixture`].
 //!
-//! A fixture names the CLI it stands for. The mock plans each launch with
-//! that CLI's own planner, so its argv, mounts, sandbox and coverage are the
-//! ones the real adapter builds, and it prints each step as that CLI prints
-//! it and reads the lines back with that CLI's reader.
-//!
 //! Spawning a session is claiming a script and handing it to
-//! [`script::play`], which owns everything after that: the adapter
+//! [`script::play`], which owns everything after that: the driver
 //! decides *which* script a request gets and what the session is born
-//! with, the player decides what the session then does. What the adapter
+//! with, the player decides what the session then does. What the driver
 //! keeps is the record of what it was asked to mount, which is how an
 //! engine test proves a skill, an agent or a run-tools endpoint reached
 //! the session without a real CLI.
@@ -25,9 +20,11 @@ mod effects;
 mod error;
 mod file_act;
 mod fixture;
-mod launch;
 mod line;
+mod registry;
 mod run_tool;
+
+pub use registry::registry;
 mod script;
 mod session;
 mod stand_in;
@@ -40,28 +37,32 @@ pub use fixture::{
     RunPaths, SessionScript, ToolExpectation, TurnScript,
 };
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use yunta_core::port::{
-    AgentSession, ProbeReport, ProviderRuntime, RailCodec, RunToolsEndpoint, SessionOpenRequest,
+    AgentSession, PolicyBroker, ProbeReport, ProviderRuntime, RunToolsEndpoint, SessionOpenRequest,
 };
 use yunta_core::process::subprocess::Held;
 use yunta_core::process::SearchPath;
 use yunta_core::{
-    AdapterError, AdapterId, AdapterSettings, AgentName, Capabilities, ConfigLayer, EditSandbox,
-    FenceLevel, ModelName, Result, ScopeGlob, SessionId,
+    AdapterError, AgentName, Capabilities, EditSandbox, FenceLevel, ModelName, ProviderConfig,
+    ProviderId, ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities,
 };
 
+use crate::action::Checkout;
+use crate::driver::ProtocolDriver;
+use crate::mount::MountPlan;
 use crate::session::typed_settings;
 use claims::Claims;
 use session::{MockShared, SessionShared};
 
-/// The id config names this adapter by.
-pub static ID: AdapterId = AdapterId::from_static("mock");
+/// The id config names this driver by.
+pub static ID: ProviderId = ProviderId::from_static("mock");
 
 /// The start of every session id the mock opens. A run whose log holds
 /// such an id was driven by the mock.
@@ -70,11 +71,19 @@ pub const MOCK_SESSION_PREFIX: &str = "mock-session-";
 /// The name of the file a mock keeps its claims in, when its caller keeps them.
 pub const CLAIMS_FILE: &str = "mock-claims.json";
 
-pub struct MockAdapter {
+/// Typed `settings:` accepted by [`MockDriver`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct MockSettings {
+    sandbox: EditSandbox,
+}
+
+const KNOWN_SETTINGS: &[&str] = &["sandbox"];
+
+pub struct MockDriver {
+    id: ProviderId,
     fixture: MockFixture,
-    /// The settings the adapter was built with. The planner of the
-    /// fixture's CLI reads them for every session, as the real adapter does.
-    settings: AdapterSettings,
+    config: ProviderConfig,
     /// Shared state handed to opened [`MockSession`](session::MockSession)s.
     shared: Arc<MockShared>,
     /// Every opened session's `req.skills`, in open order.
@@ -91,34 +100,56 @@ pub struct MockAdapter {
     artifact_dirs_seen: Mutex<Vec<Option<PathBuf>>>,
     /// Every request a session was opened with, in open order.
     requests_seen: Mutex<Vec<SessionOpenRequest>>,
-    /// The argv each opened session's launch plan gives its CLI, in open order.
+    /// The argv each opened session's launch recorded, in open order.
     argvs_seen: Mutex<Vec<Vec<String>>>,
     /// How many times its service was probed.
     probes: AtomicU64,
 }
 
-impl MockAdapter {
-    /// One adapter for a fixture, built with default settings.
-    pub fn new(fixture: MockFixture) -> Self {
-        Self::with_settings(fixture, AdapterSettings::default())
+impl MockDriver {
+    fn default_capabilities(fixture: &MockFixture) -> Capabilities {
+        Capabilities {
+            resume_session: true,
+            fence: FenceLevel::ToolCalls,
+            permission_profiles: true,
+            custom_agents: true,
+            usage_reporting: true,
+            skills: true,
+            run_tools: true,
+            network_isolation: true,
+            mid_session_token_cap: true,
+            tool_naming: fixture.tool_naming,
+        }
     }
 
-    /// One adapter for a fixture, built with the settings a real adapter of
-    /// that CLI would be given.
-    pub fn with_settings(fixture: MockFixture, settings: AdapterSettings) -> Self {
-        let capabilities = fixture.dialect().capabilities();
+    /// One driver for a fixture, built with default config.
+    pub fn new(fixture: MockFixture) -> Self {
+        Self::with_id(ID.clone(), fixture, ProviderConfig::default())
+    }
+
+    /// One driver for a fixture, built with the provider config it should use.
+    pub fn with_config(fixture: MockFixture, config: ProviderConfig) -> Self {
+        Self::with_id(ID.clone(), fixture, config)
+    }
+
+    /// One driver for a custom provider id, fixture, and provider config.
+    pub fn with_id(id: ProviderId, fixture: MockFixture, config: ProviderConfig) -> Self {
+        let capabilities = Self::default_capabilities(&fixture);
+        let tiered_capabilities = TieredCapabilities::fixed(capabilities);
         let claims = Mutex::new(Claims::fresh(fixture.sessions.len()));
         let shared = Arc::new(MockShared {
+            provider: id.clone(),
             fixture: fixture.clone(),
-            capabilities,
+            tiered_capabilities,
             claims,
             turns_seen: Mutex::new(Vec::new()),
             prompts_seen: Mutex::new(Vec::new()),
             interrogated: Arc::new(AtomicBool::new(false)),
         });
         Self {
+            id,
             fixture,
-            settings,
+            config,
             shared,
             skills_seen: Mutex::new(Vec::new()),
             agents_seen: Mutex::new(Vec::new()),
@@ -132,16 +163,23 @@ impl MockAdapter {
         }
     }
 
-    /// The same mock, answering with `capabilities` instead of its dialect's,
-    /// for a test of how the engine copes with a narrower CLI.
-    pub fn narrowed(mut self, capabilities: Capabilities) -> Self {
+    /// The same mock, answering with fixed `capabilities`, for a test of how
+    /// the engine copes with a narrower provider.
+    pub fn narrowed(self, capabilities: Capabilities) -> Self {
+        self.with_tiered_capabilities(TieredCapabilities::fixed(capabilities))
+    }
+
+    /// The same mock, answering with explicit two-tier capabilities (`minimum`
+    /// and optional session-negotiated capabilities).
+    pub fn with_tiered_capabilities(mut self, tiered_capabilities: TieredCapabilities) -> Self {
         let claims = std::mem::replace(
             &mut *self.shared.claims.lock().unwrap_or_else(|e| e.into_inner()),
             Claims::fresh(0),
         );
         self.shared = Arc::new(MockShared {
+            provider: self.id.clone(),
             fixture: self.fixture.clone(),
-            capabilities,
+            tiered_capabilities,
             claims: Mutex::new(claims),
             turns_seen: Mutex::new(Vec::new()),
             prompts_seen: Mutex::new(Vec::new()),
@@ -150,7 +188,7 @@ impl MockAdapter {
         self
     }
 
-    /// Whether any session this adapter opened was asked how it exited.
+    /// Whether any session this driver opened was asked how it exited.
     pub fn interrogated(&self) -> bool {
         self.shared.interrogated.load(Ordering::SeqCst)
     }
@@ -167,7 +205,7 @@ impl MockAdapter {
             .collect()
     }
 
-    /// One adapter from a fixture that names no run directory — every
+    /// One driver from a fixture that names no run directory — every
     /// caller with a run in hand goes through [`MockFixture::parse`]
     /// instead, and a fixture that names a directory is refused here.
     pub fn from_yaml(yaml: &str) -> std::result::Result<Self, FixtureError> {
@@ -176,105 +214,159 @@ impl MockAdapter {
 }
 
 #[async_trait]
-impl ProviderRuntime for MockAdapter {
-    fn id(&self) -> &'static AdapterId {
-        &ID
+impl ProtocolDriver for MockDriver {
+    fn id(&self) -> &ProviderId {
+        &self.id
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.shared.capabilities
+    fn protocol(&self) -> ProviderProtocol {
+        ProviderProtocol::Mock
+    }
+
+    fn tiered_capabilities(&self) -> TieredCapabilities {
+        self.shared.tiered_capabilities
     }
 
     fn own_config(&self) -> Vec<ScopeGlob> {
-        self.fixture.dialect().own_config()
+        Vec::new()
     }
 
     fn edit_sandbox(&self) -> EditSandbox {
-        self.fixture.dialect().edit_sandbox(&self.settings)
+        typed_settings::<MockSettings>(&self.id, self.config.settings.as_ref(), KNOWN_SETTINGS)
+            .map(|settings| settings.sandbox)
+            .unwrap_or_default()
     }
 
-    /// The settings are read the way the fixture's CLI reads them, so a key
-    /// it does not know is an error here, as it is for the real adapter. The
-    /// fixture is the CLI, so nothing is looked up on the search path.
+    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
+        MountPlan::of(".claude/skills", req).staged()
+    }
+
+    fn validate_settings(&self) -> Result<()> {
+        typed_settings::<MockSettings>(&self.id, self.config.settings.as_ref(), KNOWN_SETTINGS)
+            .map(|_| ())
+    }
+
     async fn probe(&self, _search_path: &SearchPath) -> Result<ProbeReport> {
-        typed_settings::<serde::de::IgnoredAny>(
-            &ID,
-            self.settings.adapter_settings.as_ref(),
-            self.fixture.dialect().known_settings(),
-        )?;
+        typed_settings::<MockSettings>(&self.id, self.config.settings.as_ref(), KNOWN_SETTINGS)?;
         Ok(ProbeReport::Healthy {
             version: Some("mock-0.1".to_string()),
         })
     }
 
-    /// Down for as many probes as the fixture says, then up.
     async fn reachable(
         &self,
         _req: &SessionOpenRequest,
-        _shell: &std::collections::BTreeMap<String, String>,
+        _shell: &BTreeMap<String, String>,
     ) -> Option<bool> {
         let probed = self.probes.fetch_add(1, Ordering::SeqCst);
         Some(probed >= u64::from(self.fixture.service_down_for))
     }
 
-    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>> {
-        self.open_scripted(req, None)
+    async fn open_session(
+        &self,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
+        self.open_scripted(req, None, broker)
     }
 
-    /// Opens a session under `session` id and records `resumes_seen`, so Turn 1
-    /// emits `SessionOpened { session_id: session, .. }` and plays the next
-    /// matching script.
     async fn resume_session(
         &self,
         session: &SessionId,
         req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
     ) -> Result<Box<dyn AgentSession>> {
         record(&self.resumes_seen, session.clone());
-        self.open_scripted(req, Some(session.clone()))
-    }
-
-    /// The mounts the fixture's CLI would make for this request, as a plan
-    /// makes them. A request the CLI would refuse has none.
-    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
-        self.plan(req, None)
-            .map(|plan| plan.mounts.staged())
-            .unwrap_or_default()
-    }
-
-    /// The codec of the fixture's CLI, for a fixture whose fence is judged per
-    /// tool call; there is no codec otherwise.
-    fn rail_codec(&self) -> Option<&dyn RailCodec> {
-        match self.shared.capabilities.fence {
-            FenceLevel::ToolCalls => self.fixture.dialect().rail_codec(),
-            FenceLevel::None | FenceLevel::Filesystem => None,
-        }
+        self.open_scripted(req, Some(session.clone()), broker)
     }
 }
 
-impl MockAdapter {
-    /// Plans the launch this request asks for, reserves a session slot,
-    /// installs mounts and scratch files, and returns a [`MockSession`](session::MockSession).
+#[async_trait]
+impl ProviderRuntime for MockDriver {
+    fn id(&self) -> &ProviderId {
+        ProtocolDriver::id(self)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.shared.tiered_capabilities.minimum
+    }
+
+    fn tiered_capabilities(&self) -> TieredCapabilities {
+        ProtocolDriver::tiered_capabilities(self)
+    }
+
+    fn own_config(&self) -> Vec<ScopeGlob> {
+        ProtocolDriver::own_config(self)
+    }
+
+    fn edit_sandbox(&self) -> EditSandbox {
+        ProtocolDriver::edit_sandbox(self)
+    }
+
+    async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {
+        ProtocolDriver::probe(self, search_path).await
+    }
+
+    async fn reachable(
+        &self,
+        req: &SessionOpenRequest,
+        shell: &BTreeMap<String, String>,
+    ) -> Option<bool> {
+        ProtocolDriver::reachable(self, req, shell).await
+    }
+
+    async fn open_session(
+        &self,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
+        ProtocolDriver::open_session(self, req, broker).await
+    }
+
+    async fn load_session(
+        &self,
+        session: &SessionId,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
+        ProtocolDriver::load_session(self, session, req, broker).await
+    }
+
+    async fn resume_session(
+        &self,
+        session: &SessionId,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>> {
+        ProtocolDriver::resume_session(self, session, req, broker).await
+    }
+
+    fn staged_paths(&self, req: &SessionOpenRequest) -> Vec<PathBuf> {
+        ProtocolDriver::staged_paths(self, req)
+    }
+}
+
+impl MockDriver {
+    /// Reserves a session slot, installs skill mounts, and returns a [`MockSession`](session::MockSession).
     fn open_scripted(
         &self,
         req: SessionOpenRequest,
         resume_as: Option<SessionId>,
+        broker: Arc<dyn PolicyBroker>,
     ) -> Result<Box<dyn AgentSession>> {
-        let plan = self.plan(&req, resume_as.as_ref())?;
+        let _settings = typed_settings::<MockSettings>(
+            &self.id,
+            self.config.settings.as_ref(),
+            KNOWN_SETTINGS,
+        )?;
+        let mounts = MountPlan::of(".claude/skills", &req);
         let session_id = self
             .shared
             .claims
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reserve(resume_as)?;
-        if let Err(err) = plan.write_scratch(&ID) {
-            self.shared
-                .claims
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .cancel_reservation();
-            return Err(err);
-        }
-        let held: Box<dyn Held> = match plan.mounts.install(&ID) {
+        let held: Box<dyn Held> = match mounts.install(&self.id) {
             Ok(mounts) => Box::new(mounts),
             Err(err) => {
                 self.shared
@@ -285,22 +377,17 @@ impl MockAdapter {
                 return Err(err);
             }
         };
+        let checkout = Checkout::at(&req.cwd);
         self.record_mount(&req);
-        record(&self.argvs_seen, plan.args);
+        record(&self.argvs_seen, vec![self.id.to_string()]);
         Ok(session::open(SessionShared {
             adapter: Arc::clone(&self.shared),
             session_id,
             req,
-            coverage: plan.coverage,
-            checkout: plan.checkout,
+            broker,
+            checkout,
             held,
         }))
-    }
-
-    /// Whether this mock's CLI judges each write as the session makes it, by
-    /// asking the engine's rail.
-    fn asks_per_write(&self) -> bool {
-        self.shared.capabilities.fence == FenceLevel::ToolCalls
     }
 
     /// Records what this session was asked to mount, in open order.
@@ -318,12 +405,17 @@ impl MockAdapter {
 }
 
 /// Claims the next matching unconsumed script for Turn 1's `prompt`.
-fn claim_script(fixture: &MockFixture, claims: &Mutex<Claims>, prompt: &str) -> Result<usize> {
+fn claim_script(
+    provider: &ProviderId,
+    fixture: &MockFixture,
+    claims: &Mutex<Claims>,
+    prompt: &str,
+) -> Result<usize> {
     let mut claims = claims.lock().unwrap_or_else(|e| e.into_inner());
-    let index = match named(fixture, claims.consumed(), prompt)? {
+    let index = match named(provider, fixture, claims.consumed(), prompt)? {
         Some(index) => index,
         None => unnamed(fixture, claims.consumed()).ok_or_else(|| AdapterError::Adapter {
-            adapter: ID.clone(),
+            adapter: provider.clone(),
             message: format!(
                 "fixture exhausted: {}, none left unconsumed and matching this \
                  request; add a session to the fixture for every session the run \
@@ -337,7 +429,12 @@ fn claim_script(fixture: &MockFixture, claims: &Mutex<Claims>, prompt: &str) -> 
 }
 
 /// The unconsumed script that named this turn's prompt by a substring, if one did.
-fn named<'a>(fixture: &'a MockFixture, consumed: &[bool], prompt: &str) -> Result<Option<usize>> {
+fn named<'a>(
+    provider: &ProviderId,
+    fixture: &'a MockFixture,
+    consumed: &[bool],
+    prompt: &str,
+) -> Result<Option<usize>> {
     let matching: Vec<(usize, &'a str)> = fixture
         .sessions
         .iter()
@@ -355,7 +452,7 @@ fn named<'a>(fixture: &'a MockFixture, consumed: &[bool], prompt: &str) -> Resul
     needles.dedup();
     if needles.len() > 1 {
         return Err(AdapterError::Adapter {
-            adapter: ID.clone(),
+            adapter: provider.clone(),
             message: format!(
                 "fixture ambiguous: {} unconsumed scripts with different needles match \
                  this request's prompt (`match_prompt_contains`: {}); make the needles \
@@ -379,24 +476,6 @@ fn unnamed(fixture: &MockFixture, consumed: &[bool]) -> Option<usize> {
             consumed.get(*i) != Some(&true) && script.match_prompt_contains.is_none()
         })
         .map(|(i, _)| i)
-}
-
-/// The mock standing in for every adapter the config names, so the
-/// same workflow resolves the same runners with no LLM behind them.
-pub fn registry(
-    config: &ConfigLayer,
-    mock: Arc<MockAdapter>,
-) -> HashMap<AdapterId, Arc<dyn ProviderRuntime>> {
-    let mut adapters: HashMap<AdapterId, Arc<dyn ProviderRuntime>> = HashMap::new();
-    adapters.insert(ID.clone(), mock.clone());
-    if let Some(runners) = &config.runners {
-        for candidate in runners.values().flatten() {
-            adapters
-                .entry(candidate.adapter.clone())
-                .or_insert_with(|| mock.clone());
-        }
-    }
-    adapters
 }
 
 /// Appends to one of the mock's records of what it was asked.

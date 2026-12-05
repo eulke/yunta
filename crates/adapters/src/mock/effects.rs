@@ -1,89 +1,56 @@
 //! What a scripted session writes, which of it its fence or its confinement
-//! keeps out, and how the writes its CLI judges one by one are asked of the
-//! engine.
+//! keeps out, and how writes judged one by one are asked of the engine's
+//! [`PolicyBroker`].
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
 
 use yunta_core::fence::{Fence, Verdict};
-use yunta_core::port::SessionOpenRequest;
-use yunta_core::rail::answer::{HookAnswer, WriteAnswer};
-use yunta_core::rail::hook::{settle, RailFailure};
-use yunta_core::rail::window::{AskBudget, Wait};
-use yunta_core::rail::{RailEndpoint, RailEvent};
-use yunta_core::{AdapterError, FenceLevel, Result, SessionId};
+use yunta_core::port::{PolicyBroker, SessionOpenRequest, WriteDecision};
+use yunta_core::{AdapterError, FenceLevel, ProviderId, Result, SessionId};
 
 use super::fixture::{MockEffect, Via};
-use super::ID;
-use crate::dialect::DialectName;
 
-/// A turn's effects, each asked of the engine before it is written, as
-/// the CLI's own write hook asks.
+/// A turn's effects, each asked of the engine's policy broker before it is written.
 pub(super) struct Asked {
-    pub(super) dialect: DialectName,
-    pub(super) rail: RailEndpoint,
+    pub(super) provider: ProviderId,
+    pub(super) broker: Arc<dyn PolicyBroker>,
     pub(super) cwd: PathBuf,
     pub(super) effects: Vec<MockEffect>,
 }
 
 impl Asked {
     /// Whether any effect is asked of the engine: a write made through a shell
-    /// command reaches no hook.
+    /// command reaches no policy broker write check.
     pub(super) fn asks(&self) -> bool {
         self.effects.iter().any(|effect| effect.via == Via::Tool)
     }
 
-    /// Asks the engine about each tool effect and writes the ones it allows.
-    /// A refused write is skipped: the engine's refusal is the answer, not a
-    /// failed session. A write made through a shell command reaches no write
-    /// hook, so the command effects handed here, which have landed, are
-    /// written as they are made, with nothing asked and nothing reported.
+    /// Asks the policy broker about each tool effect and writes the ones it
+    /// allows, then notifies `on_file_written`. A refused write is skipped: the
+    /// broker's refusal is the answer, not a failed session. A write made
+    /// through a shell command reaches no tool write check, so the command
+    /// effects handed here, which have landed, are written as they are made.
     pub(super) async fn written(&self, session: &SessionId) -> std::result::Result<(), String> {
         for effect in &self.effects {
             if effect.via == Via::Command {
-                write_effect(&self.cwd, effect).map_err(|e| e.to_string())?;
+                write_effect(&self.provider, &self.cwd, effect).map_err(|e| e.to_string())?;
                 continue;
             }
-            let answer: WriteAnswer =
-                ask_hook(self.dialect, &self.rail, session, &effect.path).await;
-            if answer != WriteAnswer::Proceed {
+            let decision = self
+                .broker
+                .authorize_write(session, std::slice::from_ref(&effect.path))
+                .await;
+            if decision != WriteDecision::Allow {
                 continue;
             }
-            write_effect(&self.cwd, effect).map_err(|e| e.to_string())?;
+            write_effect(&self.provider, &self.cwd, effect).map_err(|e| e.to_string())?;
+            self.broker
+                .on_file_written(session, std::slice::from_ref(&effect.path))
+                .await;
         }
         Ok(())
     }
-}
-
-/// Asks the engine about a write, as its CLI's hook asks: the stdin the CLI
-/// sends is decoded by the dialect's codec, and the engine's answer is
-/// settled as the real hook settles it, within the write window. A call
-/// that cannot be asked gets the moment's unasked answer, so no write fails
-/// the session.
-pub(super) async fn ask_hook<A: HookAnswer + Send + 'static>(
-    dialect: DialectName,
-    rail: &RailEndpoint,
-    session: &SessionId,
-    path: &Path,
-) -> A {
-    let call = match dialect.rail_codec() {
-        Some(codec) => {
-            let stdin = dialect.hook_stdin(A::MOMENT, session, path);
-            codec
-                .decode(A::MOMENT, &stdin)
-                .map_err(|e| RailFailure::Undecodable(e.to_string()))
-        }
-        None => Err(RailFailure::Undecodable(
-            "the CLI has no hook codec".to_string(),
-        )),
-    };
-    let wait = match A::MOMENT {
-        RailEvent::BeforeWrite => Wait::Write(AskBudget::from_process_start(Instant::now())),
-    };
-    let rail = rail.clone();
-    tokio::task::spawn_blocking(move || settle::<A>(Ok(&rail), call, wait))
-        .await
-        .unwrap_or_else(|e| A::unasked(&format!("the {} hook did not finish: {e}", A::MOMENT)))
 }
 
 /// Whether an effect lands. A command effect lands by the confinement's
@@ -91,7 +58,7 @@ pub(super) async fn ask_hook<A: HookAnswer + Send + 'static>(
 /// A tool effect under a filesystem fence lands by the same judgement of
 /// its path: that sandbox knows nothing of globs, so no scope is judged
 /// here. A fence judged per tool call, or none at all, lets a tool effect
-/// land, and the engine's rail or its post-check judges what follows.
+/// land, and the engine's policy broker or its post-check judges what follows.
 fn lands(req: &SessionOpenRequest, fence_level: FenceLevel, effect: &MockEffect) -> bool {
     match effect.via {
         Via::Command => req
@@ -108,8 +75,8 @@ fn lands(req: &SessionOpenRequest, fence_level: FenceLevel, effect: &MockEffect)
 }
 
 /// The effects a session that asks the engine per write is handed: every
-/// tool effect, which the rail judges as it is asked, and each command
-/// effect that lands, since no hook sees a command's write.
+/// tool effect, which the policy broker judges as it is asked, and each command
+/// effect that lands, since no broker sees a command's write.
 pub(super) fn landing(
     req: &SessionOpenRequest,
     fence_level: FenceLevel,
@@ -125,8 +92,9 @@ pub(super) fn landing(
 /// Applies one turn's effects under the request's `cwd`, leaving out
 /// the ones that do not land: a write the fence or the confinement refuses
 /// is blocked before it lands. A refused write is reported by nothing, as
-/// a CLI's own sandbox reports nothing.
+/// a sandbox reports nothing.
 pub(super) fn apply_effects(
+    provider: &ProviderId,
     effects: &[MockEffect],
     req: &SessionOpenRequest,
     fence_level: FenceLevel,
@@ -135,16 +103,16 @@ pub(super) fn apply_effects(
         if !lands(req, fence_level, effect) {
             continue;
         }
-        write_effect(&req.cwd, effect)?;
+        write_effect(provider, &req.cwd, effect)?;
     }
     Ok(())
 }
 
 /// Writes one scripted effect under `cwd`, creating what it lies under.
-pub(super) fn write_effect(cwd: &Path, effect: &MockEffect) -> Result<()> {
+pub(super) fn write_effect(provider: &ProviderId, cwd: &Path, effect: &MockEffect) -> Result<()> {
     let full_path = cwd.join(&effect.path);
     let io_err = |action: String, source: std::io::Error| AdapterError::AdapterIo {
-        adapter: ID.clone(),
+        adapter: provider.clone(),
         action,
         source,
     };

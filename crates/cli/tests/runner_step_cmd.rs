@@ -29,7 +29,7 @@ fn project(root: &Path) -> Checkout {
 const AGENT_WORKFLOW: &str =
     "name: wf\nnodes:\n  - id: plan\n    kind: prompt\n    prompt: plan it\n";
 
-const SNIPPET_LINE: &str = "- { adapter: claude-code }";
+const SNIPPET_LINE: &str = "- { provider: claude-code }";
 
 fn markers() -> (tempfile::TempDir, PathBuf) {
     let root = tempfile::tempdir().unwrap();
@@ -55,7 +55,7 @@ fn init_declares_the_runner_on_the_adapter_this_machine_answers_for() {
     let config = std::fs::read_to_string(checkout.repo.join(".yunta/config.yaml")).unwrap();
     assert!(
         config.ends_with(
-            "\nrunners:\n  implementer:\n    - adapter: claude-code\ndefaults:\n  runner: implementer\n"
+            "\nrunners:\n  implementer:\n    - provider: claude-code\ndefaults:\n  runner: implementer\n"
         ),
         "{config}"
     );
@@ -91,7 +91,7 @@ fn init_where_no_adapter_answers_ends_with_the_runner_step() {
     let said = yunta_testkit::unwrapped(&stdout(&init));
     assert!(
         said.contains("no adapter CLI answered on this machine")
-            && said.contains("- { adapter: <adapter> }")
+            && said.contains("- { provider: <provider> }")
             && said.contains("runner: implementer"),
         "{said}"
     );

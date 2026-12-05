@@ -15,14 +15,18 @@
 //! asks a runtime what an earlier session did.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use super::session_env::{RunToolsEndpoint, SessionEnv};
+use super::PolicyBroker;
 use crate::confinement::{Confinement, EditSandbox};
 use crate::events::SessionExit;
 use crate::fence::{Coverage, Fence};
-use crate::rail::{answer::WriteAnswer, RailCall, RailCommand, RailEndpoint, RailEvent};
-use crate::{AdapterError, AdapterId, Capabilities, Capability, ModelName, Pid, Result, SessionId};
+use crate::{
+    AdapterError, Capabilities, Capability, ModelName, Pid, ProviderId, Result, SessionId,
+    TieredCapabilities,
+};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
@@ -84,20 +88,11 @@ pub struct SessionOpenRequest {
     /// adapter that can build none of it ignores the field, and the
     /// engine already recorded the degradation.
     pub fence: Fence,
-    /// The command a CLI's hooks run to ask the engine — before a write,
-    /// first of all. `None` only in a harness with no binary to run; an
-    /// adapter whose fence needs it and does not have it fails the
-    /// session rather than opening one that writes freely.
-    pub rail_command: Option<RailCommand>,
-    /// Where those hooks reach the engine: the rail route of this
-    /// session's own listener, with the same per-session token as its
-    /// tools. `None` when the session has no listener.
-    pub rail: Option<RailEndpoint>,
     pub budget: Budget,
-    /// Adapter-specific settings with no portable expression — model,
+    /// Provider-specific settings with no portable expression — model,
     /// agent and confinement are typed fields above precisely so this
     /// stays for what genuinely has nowhere else to go.
-    pub adapter_settings: serde_json::Map<String, serde_json::Value>,
+    pub provider_settings: serde_json::Map<String, serde_json::Value>,
     /// Skill directories to expose to the agent — absolute paths the
     /// engine already resolved; the adapter mounts them by its native
     /// mechanism, and only when it declared `capabilities().skills`
@@ -286,9 +281,14 @@ pub enum AgentEvent {
 /// construction and never require I/O to report.
 #[async_trait]
 pub trait ProviderRuntime: Send + Sync {
-    fn id(&self) -> &'static AdapterId;
+    fn id(&self) -> &ProviderId;
 
     fn capabilities(&self) -> Capabilities;
+
+    /// Returns static Tier 1 minimum and optional Tier 2 negotiated capabilities.
+    fn tiered_capabilities(&self) -> TieredCapabilities {
+        TieredCapabilities::fixed(self.capabilities())
+    }
 
     /// Whether the CLI is there, found on `search_path` as a session's
     /// launch finds it, and answers `--version` — with a version this
@@ -305,14 +305,14 @@ pub trait ProviderRuntime: Send + Sync {
         Vec::new()
     }
 
-    /// The trees of a checkout this adapter's CLI loads configuration from
+    /// The trees of a checkout this provider's CLI loads configuration from
     /// that runs code or mounts tools — its settings with their hooks, its
     /// MCP servers. No session of any run writes under them, whichever
-    /// adapter the run drives: a pooled checkout outlives the session that
+    /// provider the run drives: a pooled checkout outlives the session that
     /// wrote one, and the next session to open there would run what it says
     /// outside its sandbox. Every run protects the trees in
-    /// [`crate::protected::AGENT_CONFIG`], which holds every adapter's.
-    /// Default: none.
+    /// [`crate::protected::DEFAULT_AGENT_CONFIG`] plus any configured
+    /// `protected_paths`. Default: none.
     fn own_config(&self) -> Vec<crate::ScopeGlob> {
         Vec::new()
     }
@@ -325,19 +325,16 @@ pub trait ProviderRuntime: Send + Sync {
         EditSandbox::default()
     }
 
-    /// How this adapter translates between its CLI's hooks and the
-    /// engine's rail. `Some` exactly when `capabilities().fence` is
-    /// [`crate::FenceLevel::ToolCalls`]: a sandbox needs no codec, and
-    /// nothing to build needs none either.
-    fn rail_codec(&self) -> Option<&dyn RailCodec> {
-        None
-    }
-
     /// The variables this adapter's CLI reaches its service by — a
     /// proxy, a base URL — which the shell captures for [`Self::reachable`].
     /// Default: none.
     fn service_vars(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Validates `providers.<id>.settings` without spawning a subprocess.
+    fn validate_settings(&self) -> Result<()> {
+        Ok(())
     }
 
     /// Whether the service a session opened for `req` talks to answers
@@ -355,7 +352,11 @@ pub trait ProviderRuntime: Send + Sync {
     }
 
     /// Opens a fresh logical session for `req`.
-    async fn open_session(&self, req: SessionOpenRequest) -> Result<Box<dyn AgentSession>>;
+    async fn open_session(
+        &self,
+        req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
+    ) -> Result<Box<dyn AgentSession>>;
 
     /// Loads an existing session by `session` id. Default delegates to
     /// [`Self::resume_session`].
@@ -363,8 +364,9 @@ pub trait ProviderRuntime: Send + Sync {
         &self,
         session: &SessionId,
         req: SessionOpenRequest,
+        broker: Arc<dyn PolicyBroker>,
     ) -> Result<Box<dyn AgentSession>> {
-        self.resume_session(session, req).await
+        self.resume_session(session, req, broker).await
     }
 
     /// Resumes an existing session by `session` id. Default: unsupported.
@@ -373,6 +375,7 @@ pub trait ProviderRuntime: Send + Sync {
         &self,
         _session: &SessionId,
         _req: SessionOpenRequest,
+        _broker: Arc<dyn PolicyBroker>,
     ) -> Result<Box<dyn AgentSession>> {
         Err(AdapterError::Unsupported {
             adapter: self.id().clone(),
@@ -399,6 +402,12 @@ pub trait AgentSession: Send + Sync {
     /// The session's identifier once known (immediately when assigned at
     /// `open_session`, or once Turn 1 emits `AgentEvent::SessionOpened`).
     fn session_id(&self) -> Option<&SessionId> {
+        None
+    }
+
+    /// Session-negotiated capabilities once `initialize` completes, when
+    /// distinct from the runtime's static minimum.
+    fn capabilities(&self) -> Option<Capabilities> {
         None
     }
 
@@ -466,35 +475,4 @@ pub trait Turn: Send {
     /// Requests cancellation of this turn (via RPC cancel when supported, or
     /// signal interrupt).
     async fn cancel(&mut self) -> Result<()>;
-}
-
-/// What one CLI's hooks send and expect back. The adapter writes only
-/// this: what the engine answers is the engine's, the same for every
-/// adapter.
-pub trait RailCodec: Send + Sync {
-    /// The call, read out of what the CLI sent on stdin for `event`. A
-    /// call that does not read, or a write that names no path, is an
-    /// error: there is no call to skip.
-    fn decode(&self, event: RailEvent, stdin: &[u8]) -> std::result::Result<RailCall, CodecError>;
-
-    /// The engine's answer to a write, in the shape this CLI reads.
-    fn before_write(&self, answer: &WriteAnswer) -> HookReply;
-}
-
-/// What the hook process leaves behind: a CLI reads the exit code, the
-/// streams, or both.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HookReply {
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-    pub exit: i32,
-}
-
-/// A hook call this adapter's codec cannot read.
-#[derive(Debug, thiserror::Error)]
-pub enum CodecError {
-    #[error("the hook call is not JSON")]
-    Json(#[from] serde_json::Error),
-    #[error("the hook call has no `{0}`")]
-    MissingField(&'static str),
 }

@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 use yunta_core::port::RunToolsEndpoint;
-use yunta_core::RunTool;
+use yunta_core::{RunTool, ToolNaming};
 
 use super::subject::{claude_capabilities, Outcome, Script, Step};
 
@@ -330,4 +330,95 @@ pub(super) fn mock_outcome(outcome: &Outcome) -> Value {
         Outcome::Failed(message) => json!({ "type": "failed", "message": message }),
         Outcome::Crash => json!({ "type": "crash" }),
     }
+}
+
+/// JSONL script lines consumed by `acp_stub.py` via `ACP_STUB_LINES_FILE`.
+pub fn acp_lines(script: &Script) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(model) = &script.model {
+        lines.push(json!({ "kind": "meta", "model": model }).to_string());
+    }
+    for (idx, step) in script.steps.iter().enumerate() {
+        if let Some(upd) = acp_update(step, idx + 1) {
+            lines.push(json!({ "kind": "update", "update": upd }).to_string());
+        }
+    }
+    let outcome = match &script.outcome {
+        Outcome::Completed(summary) => {
+            json!({ "kind": "outcome", "type": "completed", "summary": summary })
+        }
+        Outcome::Failed(message) => {
+            json!({ "kind": "outcome", "type": "rpc_error", "message": message })
+        }
+        Outcome::Crash => json!({ "kind": "outcome", "type": "crash" }),
+    };
+    lines.push(outcome.to_string());
+    lines
+}
+
+fn acp_update(step: &Step, n: usize) -> Option<Value> {
+    match step {
+        Step::Note(text) | Step::BeforeOpen(text) => Some(json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": text },
+        })),
+        Step::Reasoning(text) => Some(json!({
+            "sessionUpdate": "agent_thought_chunk",
+            "content": { "type": "text", "text": text },
+        })),
+        Step::RetryNotice => Some(json!({
+            "sessionUpdate": "state_update",
+            "state": "retrying",
+            "message": "Reconnecting...",
+        })),
+        Step::UnknownLine => Some(json!({ "sessionUpdate": "plan", "entries": [] })),
+        Step::Usage {
+            input,
+            output,
+            cached,
+        } => {
+            let mut upd = json!({
+                "sessionUpdate": "usage_update",
+                "inputTokens": input,
+                "outputTokens": output,
+            });
+            if let Some(cached) = cached {
+                upd["cachedInputTokens"] = json!(cached);
+            }
+            Some(upd)
+        }
+        _ => acp_tool_update(step, n),
+    }
+}
+
+fn acp_tool_update(step: &Step, n: usize) -> Option<Value> {
+    let id = format!("acp_call_{n}");
+    match step {
+        Step::ToolUse { name, target } => Some(json!({
+            "sessionUpdate": "tool_call", "toolCallId": id,
+            "title": name, "rawInput": { "command": target },
+        })),
+        Step::RunToolCalled(tool) => Some(json!({
+            "sessionUpdate": "tool_call", "toolCallId": id,
+            "title": tool.called(ToolNaming::McpPrefixed), "rawInput": {},
+        })),
+        Step::ReadFile(path) => Some(acp_file_call(&id, "read", "Read", path)),
+        Step::EditFile(path) => Some(acp_file_call(&id, "edit", "Edit", path)),
+        Step::WriteFile(path) => Some(acp_file_call(&id, "write", "Write", path)),
+        Step::OtherMcp { server, tool } => Some(json!({
+            "sessionUpdate": "tool_call", "toolCallId": id,
+            "title": format!("mcp__{server}__{tool}"), "rawInput": {},
+        })),
+        _ => None,
+    }
+}
+
+fn acp_file_call(id: &str, kind: &str, title: &str, path: &str) -> Value {
+    json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "kind": kind,
+        "title": title,
+        "locations": [{ "path": path }],
+    })
 }

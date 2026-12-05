@@ -112,6 +112,15 @@ fn runner_words(error: &CheckError) -> Option<String> {
         CheckError::UnknownRunner { node, runner, .. } => format!(
             "node `{node}` references runner `{runner}`, which `runners:` does not define"
         ),
+        CheckError::UnknownProvider {
+            node,
+            runner,
+            provider,
+            ..
+        } => format!(
+            "node `{node}`: runner `{runner}` references provider `{provider}`, which is neither \
+             built in nor defined under `providers:`"
+        ),
         CheckError::RunnerHasNoCandidates { node, runner } => format!(
             "node `{node}` references runner `{runner}`, which `runners:` defines with zero candidates"
         ),
@@ -158,6 +167,9 @@ fn config_words(error: &CheckError) -> Option<String> {
         }
         CheckError::BaselineWithoutSuite { sites } => {
             format!("{sites}: {}", ConfigKey::BaselineSuite)
+        }
+        CheckError::InvalidProviderConfig { provider, detail } => {
+            format!("provider `{provider}`: {detail}")
         }
         _ => return None,
     })

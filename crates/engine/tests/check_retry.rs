@@ -28,7 +28,7 @@ nodes:
 "#;
 
 /// The fixture of a run that scripts no session, so a wake reaches only its gates.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// Where a command counts its own runs: outside the tree, so counting
 /// never changes what it judges.

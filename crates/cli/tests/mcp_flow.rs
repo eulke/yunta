@@ -1406,7 +1406,7 @@ fn parked_on_its_questions(repo: &Path, home: &Path) -> String {
     write(&repo.join("fixture.yaml"), ASKING_FIXTURE);
     write(
         &repo.join(".yunta/config.yaml"),
-        "runners:\n  executor:\n    - { adapter: claude-code, model: claude-model }\n",
+        "runners:\n  executor:\n    - { provider: claude-code, model: claude-model }\n",
     );
     git(repo, &["add", "."]);
     git(repo, &["commit", "-q", "-m", "fixtures"]);
@@ -1528,7 +1528,6 @@ nodes:
 "#;
 
 const ASKING_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -1564,7 +1563,7 @@ async fn answer_questions_pre_seeds_the_answer_and_resume_finishes_the_node() {
     // engine's own step gives it with no session.
     write(
         &repo.join(".yunta/config.yaml"),
-        "runners:\n  executor:\n    - { adapter: claude-code, model: claude-model }\n",
+        "runners:\n  executor:\n    - { provider: claude-code, model: claude-model }\n",
     );
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "fixtures"]);

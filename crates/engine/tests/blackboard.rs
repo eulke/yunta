@@ -33,7 +33,6 @@ fn blackboard_fixture(a_first: bool) -> String {
     let (a_delay, b_delay) = if a_first { (0, 60) } else { (60, 0) };
     format!(
         r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "as A"
     steps:
@@ -169,7 +168,6 @@ nodes:
         prompt: "Review as A."
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: run_tool, tool: yunta_get_blackboard }
@@ -200,7 +198,6 @@ nodes:
     prompt: "Do the thing."
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -226,7 +223,6 @@ nodes:
     prompt: "Do the thing."
 "#;
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "done" }
 "#;
@@ -255,7 +251,6 @@ async fn a_blackboard_child_on_a_capability_less_adapter_fails_actionably() {
     // failure with a diagnostic — never silent emulation, never a
     // silently-missing blackboard.
     let fixture = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: completed, summary: "never reached" }
   - outcome: { type: completed, summary: "never reached" }

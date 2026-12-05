@@ -40,7 +40,7 @@ const FINISHES: &str = "name: done\nnodes:\n  - { id: first, kind: bash, run: \"
                         - { id: second, kind: bash, run: \"true\", depends_on: [first] }\n";
 
 /// A mock fixture with no sessions: the workflow opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// A node an agent works, then one that finishes after it: what the agent's session
 /// ran on is a row only the printed stats show.
@@ -50,8 +50,7 @@ const WORKED: &str =
                       - { id: second, kind: bash, run: \"true\", depends_on: [first] }\n";
 
 /// The agent's one session, which ends done.
-const SAYS_DONE: &str =
-    "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n";
+const SAYS_DONE: &str = "sessions:\n  - outcome: { type: completed, summary: done }\n";
 
 /// A repository's configuration that prices a model: what a run cost then says what its
 /// tokens cost.

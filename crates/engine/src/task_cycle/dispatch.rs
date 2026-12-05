@@ -6,6 +6,7 @@
 //! service answers again, falling back to `ProviderRuntime::resume_session`
 //! only if the live session died.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -14,14 +15,14 @@ use yunta_core::events::{
     EventPayload, Failure, ServiceReachablePayload, ServiceUnreachablePayload, SessionEvent,
     TaskCause, Timed, TokenUsage,
 };
-use yunta_core::port::{Budget, ProviderRuntime, SessionOpenRequest};
+use yunta_core::port::{Budget, PolicyBroker, ProviderRuntime, SessionOpenRequest};
 use yunta_core::AdapterError;
 use yunta_storage::StorageError;
 
 use super::session::SessionObserver;
 use super::stream::emit_audit;
 use super::DispatchOutcome;
-use crate::run_tools::{Arrivals, SessionRails};
+use crate::run_tools::Arrivals;
 
 /// How a session dispatch failed: the runtime refused, a session it ended
 /// could not be taken back, the engine could not stop a session it asked to
@@ -69,6 +70,53 @@ impl DispatchError {
             other => other,
         }
     }
+
+    /// Redacts any session secrets from adapter/release messages carried by this error.
+    pub(crate) fn redacted(self, redactor: &yunta_core::Redactor) -> Self {
+        match self {
+            DispatchError::Adapter(err) => {
+                DispatchError::Adapter(redact_adapter_error(err, redactor))
+            }
+            DispatchError::Release(err) => {
+                DispatchError::Release(redact_adapter_error(err, redactor))
+            }
+            DispatchError::NotStopped {
+                detail,
+                release,
+                tokens,
+                groups,
+            } => DispatchError::NotStopped {
+                detail: redactor.text(&detail),
+                release: release.map(|r| Box::new(redact_adapter_error(*r, redactor))),
+                tokens,
+                groups,
+            },
+            other @ DispatchError::Audit(_) => other,
+        }
+    }
+}
+
+fn redact_adapter_error(err: AdapterError, redactor: &yunta_core::Redactor) -> AdapterError {
+    match err {
+        AdapterError::Adapter { adapter, message } => AdapterError::Adapter {
+            adapter,
+            message: redactor.text(&message),
+        },
+        AdapterError::UnreadableSettings { adapter, detail } => AdapterError::UnreadableSettings {
+            adapter,
+            detail: redactor.text(&detail),
+        },
+        AdapterError::NotClosed {
+            adapter,
+            groups,
+            detail,
+        } => AdapterError::NotClosed {
+            adapter,
+            groups,
+            detail: redactor.text(&detail),
+        },
+        other => other,
+    }
 }
 
 /// The failure a node records when its session could not be stopped: the
@@ -92,6 +140,8 @@ pub(crate) struct Dispatched {
     pub confinement: Option<yunta_core::events::ConfinementRecord>,
     /// The sessions the stream opened, in order.
     pub sessions: Vec<yunta_core::SessionId>,
+    /// Effective negotiated capabilities of the session.
+    pub capabilities: yunta_core::Capabilities,
 }
 
 /// Prior spend and elapsed time carried into a fresh session opened for the
@@ -104,17 +154,31 @@ pub(crate) struct BudgetCarry {
     pub(crate) elapsed_before: Duration,
 }
 
+impl BudgetCarry {
+    pub(crate) fn of(
+        initial: Budget,
+        earlier_tokens: TokenUsage,
+        elapsed_before: Duration,
+    ) -> Self {
+        Self {
+            initial,
+            earlier_tokens,
+            elapsed_before,
+        }
+    }
+}
+
 /// How a session opens: the task it works, if any, the conversation it
 /// continues, if any, the run tools whose calls say which of the session's
-/// rejections reached a server, the rail its CLI asks through, and any
-/// prior budget spend/elapsed carried from earlier stretches or attempts.
+/// rejections reached a server, the policy broker governing writes and commands,
+/// and any prior budget spend/elapsed carried from earlier stretches or attempts.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Opening<'a> {
     pub(crate) task: Option<&'a yunta_core::TaskId>,
     pub(crate) resume: Option<Resume<'a>>,
     pub(crate) arrivals: Option<&'a Arrivals>,
-    /// The rail the session's CLI asks through.
-    pub(crate) rails: Option<&'a SessionRails>,
+    pub(crate) broker: Option<&'a Arc<dyn PolicyBroker>>,
+    pub(crate) run_tools_required: bool,
     pub(crate) budget_carry: Option<BudgetCarry>,
 }
 

@@ -31,7 +31,7 @@ async fn a_project_command_runs_as_written() {
     let RunReport { terminal, .. } = bench
         .run_with_config(
             "name: w\nnodes:\n  - { id: make, kind: bash, run: { command: stamp } }\n",
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &config("commands:\n  stamp: \"printf '%s' '{{run.branch}}' > stamp.txt\"\n"),
         )
         .await;
@@ -50,7 +50,7 @@ async fn a_hook_runs_a_project_command() {
     let RunReport { terminal, .. } = bench
         .run_with_config(
             workflow,
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &config("commands:\n  note: \"echo noted > noted.txt\"\n"),
         )
         .await;
@@ -76,7 +76,7 @@ async fn a_command_the_frozen_config_lacks_fails_unset() {
     let RunReport { terminal, .. } = bench
         .run_with_config(
             "name: w\nnodes:\n  - { id: lint, kind: bash, run: { command: lint } }\n",
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &config(""),
         )
         .await;
@@ -104,7 +104,7 @@ async fn no_reroute_is_spent_on_a_command_the_frozen_config_lacks() {
             "name: w\nnodes:\n  \
              - { id: lint, kind: bash, run: { command: lint }, on_failure: { goto: fix, max_reroutes: 1 } }\n  \
              - { id: fix, kind: bash, run: \"true\" }\n",
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &config(""),
         )
         .await;
@@ -133,7 +133,7 @@ async fn permissions_commands_govern_a_project_command() {
     let RunReport { terminal, .. } = bench
         .run_with_config(
             "name: w\nnodes:\n  - { id: clean, kind: bash, run: { command: wipe } }\n",
-            "dialect: claude-code\nsessions: []\n",
+            "sessions: []\n",
             &config(
                 "commands:\n  wipe: \"rm -rf build\"\npermissions:\n  commands:\n    deny: [\"rm -rf*\"]\n",
             ),

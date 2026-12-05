@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 use yunta_core::port::{AgentSession, SessionOpenRequest, Turn};
 use yunta_core::process::mark::MARK_VAR;
-use yunta_core::{AdapterSettings, Pid, Secret};
+use yunta_core::{Pid, ProviderConfig, Secret};
 use yunta_testkit_core::adapter::{
-    child_pid_fifo, drain_for_exit, drain_turn, grandchild_pid, turn_request, wait_until_gone,
-    write_lines,
+    allow_all_broker, child_pid_fifo, drain_for_exit, drain_turn, grandchild_pid, turn_request,
+    wait_until_gone, write_lines,
 };
 
 use super::cases::fresh;
@@ -32,8 +32,8 @@ async fn spawn_live_with(
     req: SessionOpenRequest,
     prompt: &str,
 ) -> (Box<dyn AgentSession>, Box<dyn Turn>) {
-    let adapter = subject.adapter(AdapterSettings::default());
-    let mut session = adapter.open_session(req).await.unwrap();
+    let adapter = subject.adapter(ProviderConfig::default());
+    let mut session = adapter.open_session(req, allow_all_broker()).await.unwrap();
     let turn = session.send_turn(turn_request(prompt)).await.unwrap();
     (session, turn)
 }
@@ -68,8 +68,8 @@ pub async fn a_dead_sessions_stderr_tail_never_carries_a_value_from_its_env(subj
     let said = write_lines(dir.path(), "stderr.txt", &[line.as_str()]);
     knob(subject, &mut req, "STDERR_FILE", said.display());
     knob(subject, &mut req, "EXIT", 1);
-    let adapter = subject.adapter(AdapterSettings::default());
-    let session = adapter.open_session(req).await.unwrap();
+    let adapter = subject.adapter(ProviderConfig::default());
+    let session = adapter.open_session(req, allow_all_broker()).await.unwrap();
     let (_, exit) = drain_for_exit(session).await.unwrap();
     let tail = exit.expect("the session ended with a process").stderr_tail;
     assert_eq!(tail, ["auth failed for bearer [redacted]"]);

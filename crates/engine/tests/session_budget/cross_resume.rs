@@ -41,7 +41,7 @@ fn tokens(input: u64) -> TokenUsage {
 
 #[tokio::test]
 async fn loop_node_cross_resume_retry_reports_cumulative_token_budget() {
-    let fixture = "dialect: claude-code\nsessions:\n  - steps: [{ type: usage, input_tokens: 60, output_tokens: 0 }]\n    outcome: { type: limited }\n  - steps: [{ type: usage, input_tokens: 50, output_tokens: 0 }]\n    effects: [{ path: out.txt, content: done }]\n    outcome: { type: completed, summary: a2 }\n";
+    let fixture = "sessions:\n  - steps: [{ type: usage, input_tokens: 60, output_tokens: 0 }]\n    outcome: { type: limited }\n  - steps: [{ type: usage, input_tokens: 50, output_tokens: 0 }]\n    effects: [{ path: out.txt, content: done }]\n    outcome: { type: completed, summary: a2 }\n";
     let bench = Bench::new();
     let first = bench
         .run_with_config(LOOP_BUDGET_WORKFLOW, fixture, PROMPT_CAPPED_CONFIG)
@@ -78,7 +78,7 @@ nodes:
       after:
         - run: "test -f out.txt"
 "#;
-    let fixture = "dialect: claude-code\nsessions:\n  - steps: [{ type: usage, input_tokens: 60, output_tokens: 0 }]\n    outcome: { type: completed, summary: a1 }\n  - steps: [{ type: usage, input_tokens: 50, output_tokens: 0 }]\n    effects: [{ path: out.txt, content: done }]\n    outcome: { type: completed, summary: a2 }\n";
+    let fixture = "sessions:\n  - steps: [{ type: usage, input_tokens: 60, output_tokens: 0 }]\n    outcome: { type: completed, summary: a1 }\n  - steps: [{ type: usage, input_tokens: 50, output_tokens: 0 }]\n    effects: [{ path: out.txt, content: done }]\n    outcome: { type: completed, summary: a2 }\n";
     let bench = Bench::new();
     let first = bench
         .run_with_config(workflow, fixture, PROMPT_CAPPED_CONFIG)
@@ -120,7 +120,7 @@ nodes:
       after:
         - run: "test -f out.txt"
 "#;
-    let fixture = "dialect: claude-code\nsessions:\n  - steps: [{ type: usage, input_tokens: 20, output_tokens: 0 }]\n    outcome: { type: completed, summary: prep }\n  - steps: [{ type: usage, input_tokens: 50, output_tokens: 0 }]\n    outcome: { type: completed, summary: a1 }\n  - steps: [{ type: usage, input_tokens: 35, output_tokens: 0 }]\n    effects: [{ path: out.txt, content: done }]\n    outcome: { type: completed, summary: a2 }\n";
+    let fixture = "sessions:\n  - steps: [{ type: usage, input_tokens: 20, output_tokens: 0 }]\n    outcome: { type: completed, summary: prep }\n  - steps: [{ type: usage, input_tokens: 50, output_tokens: 0 }]\n    outcome: { type: completed, summary: a1 }\n  - steps: [{ type: usage, input_tokens: 35, output_tokens: 0 }]\n    effects: [{ path: out.txt, content: done }]\n    outcome: { type: completed, summary: a2 }\n";
     let bench = Bench::new();
     let first = bench
         .run_with_config(workflow, fixture, PROMPT_CAPPED_CONFIG)
@@ -157,7 +157,7 @@ nodes:
     until: all_tasks_complete
     prompt: "Implement your task."
 "#;
-    let fixture = "dialect: claude-code\nsessions:\n  - steps: [{ type: usage, input_tokens: 100, output_tokens: 0 }]\n    effects: [{ path: one.txt, content: one }]\n    outcome: { type: completed, summary: t1 }\n  - effects: [{ path: two.txt, content: two }]\n    outcome: { type: completed, summary: t2 }\n";
+    let fixture = "sessions:\n  - steps: [{ type: usage, input_tokens: 100, output_tokens: 0 }]\n    effects: [{ path: one.txt, content: one }]\n    outcome: { type: completed, summary: t1 }\n  - effects: [{ path: two.txt, content: two }]\n    outcome: { type: completed, summary: t2 }\n";
     let bench = Bench::new();
     let RunReport { terminal, state } = bench
         .run_with_config(workflow, fixture, PROMPT_CAPPED_CONFIG)
@@ -187,7 +187,7 @@ nodes:
     depends_on: [g]
     prompt: "Step B."
 "#;
-    let fixture = "dialect: claude-code\nsessions:\n  - steps: [{ type: usage, input_tokens: 45, output_tokens: 0 }]\n    outcome: { type: completed, summary: a_done }\n  - steps: [{ type: usage, input_tokens: 10, output_tokens: 0 }]\n    outcome: { type: completed, summary: b_done }\n";
+    let fixture = "sessions:\n  - steps: [{ type: usage, input_tokens: 45, output_tokens: 0 }]\n    outcome: { type: completed, summary: a_done }\n  - steps: [{ type: usage, input_tokens: 10, output_tokens: 0 }]\n    outcome: { type: completed, summary: b_done }\n";
     let bench = Bench::new();
     let interaction = SequencedInteraction::choosing(&["approve"]);
     let RunReport { terminal, state } = bench

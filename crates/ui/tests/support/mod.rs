@@ -22,7 +22,7 @@ use yunta_testkit_ui::sandbox::{now, workspace};
 use yunta_ui::{Input, News, Operation, Outcome, Performer, Request, State};
 
 /// A mock fixture with no sessions: the runs a field is made of open none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// How long a following takes at most to hand a bench's run read whole: its looks come a
 /// tenth of a second apart, so only one that never reads the run waits this long.

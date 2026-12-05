@@ -8,7 +8,7 @@
 //! close the cycle on their own terms. A criterion is reused only while
 //! the tree and the config behind it are unchanged.
 
-use yunta_adapters::MockAdapter;
+use yunta_adapters::MockDriver;
 use yunta_core::events::{
     CriteriaCheckedPayload, CriterionResult, EventPayload, Failure, NodeEvent, Phase, RefusalCause,
     TaskLedger, Timed, Unanswered,
@@ -41,7 +41,7 @@ fn bare_setup(run_dir: &std::path::Path) -> yunta_engine::SessionSetup {
         run_dir.to_path_buf(),
         yunta_core::NodeId::from_static("build"),
         yunta_core::RunnerCandidate {
-            adapter: "mock".into(),
+            provider: "mock".into(),
             model: Some("mock-model".into()),
             agent: None,
             effort: None,
@@ -50,10 +50,10 @@ fn bare_setup(run_dir: &std::path::Path) -> yunta_engine::SessionSetup {
 }
 
 /// A scripted CLI that answers with no capability at all, as a fixture that
-/// declares none did: its session opens without a hook, and its effects land
+/// declares none did: its session opens without a broker fence, and its effects land
 /// as the fixture writes them.
-fn scripted(yaml: &str) -> MockAdapter {
-    MockAdapter::from_yaml(yaml)
+fn scripted(yaml: &str) -> MockDriver {
+    MockDriver::from_yaml(yaml)
         .unwrap()
         .narrowed(Capabilities::default())
 }
@@ -120,7 +120,7 @@ async fn run_once(
     unit: &Unit,
     run: &std::path::Path,
     t: &Task,
-    adapter: &MockAdapter,
+    adapter: &MockDriver,
     budget: Budget,
 ) -> TaskCycleReport {
     let memo = Memo::new(yunta_core::sha256_hex(b"config-hash"));
@@ -228,8 +228,7 @@ async fn a_session_that_makes_the_criterion_pass_reaches_done() {
         vec![cmd("test -f output.txt")],
     );
     let adapter = scripted(
-        r#"dialect: claude-code
-effects:
+        r#"effects:
   - { path: output.txt, content: "hello\n" }
 outcome: { type: completed, summary: "wrote it" }
 "#,
@@ -283,8 +282,7 @@ async fn an_agent_that_claims_success_without_meeting_criteria_never_reaches_don
     // this proves the engine, not the
     // agent's self-report, decides done.
     let adapter = scripted(
-        r#"dialect: claude-code
-sessions:
+        r#"sessions:
   - turns:
       - outcome: { type: completed, summary: "all done, trust me" }
       - outcome: { type: completed, summary: "unchanged" }
@@ -326,10 +324,7 @@ async fn a_trivial_criterion_blocks_before_any_attempt_runs() {
 
     // `true` always exits 0 — a non-guard criterion that already passes.
     let t = task("trivial", &["output.txt"], vec![cmd("true")]);
-    let adapter = scripted(
-        r#"dialect: claude-code
-outcome: { type: completed, summary: "ok" }"#,
-    );
+    let adapter = scripted(r#"outcome: { type: completed, summary: "ok" }"#);
 
     let report = run_task(
         &t,
@@ -380,10 +375,7 @@ async fn a_broken_guard_blocks_before_any_attempt_runs() {
         &["output.txt"],
         vec![cmd("test -f output.txt"), guard("false")],
     );
-    let adapter = scripted(
-        r#"dialect: claude-code
-outcome: { type: completed, summary: "ok" }"#,
-    );
+    let adapter = scripted(r#"outcome: { type: completed, summary: "ok" }"#);
     let report = run_once(&owner, &unit, run.path(), &t, &adapter, Budget::default()).await;
     assert!(report.attempts.is_empty());
     match report.outcome {
@@ -416,7 +408,7 @@ async fn an_edit_outside_scope_is_a_violation_even_if_criteria_pass() {
         vec![cmd("test -f marker.txt")],
     );
     let adapter = scripted(
-        "dialect: claude-code\nsessions:\n  - turns:\n      - effects:\n          - { path: marker.txt, content: \"in scope\\n\" }\n          - { path: elsewhere.txt, content: \"not allowed here\\n\" }\n        outcome: { type: completed, summary: \"done\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n",
+        "sessions:\n  - turns:\n      - effects:\n          - { path: marker.txt, content: \"in scope\\n\" }\n          - { path: elsewhere.txt, content: \"not allowed here\\n\" }\n        outcome: { type: completed, summary: \"done\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n",
     );
     let (node, cancel, setup) = (
         build_node(),
@@ -807,7 +799,7 @@ async fn a_hung_session_is_cut_by_its_timeout() {
     let memo = Memo::new(yunta_core::sha256_hex(b"config-hash"));
 
     let t = task("timeout", &["output.txt"], vec![cmd("test -f output.txt")]);
-    let adapter = scripted("dialect: claude-code\noutcome: { type: hang }");
+    let adapter = scripted("outcome: { type: hang }");
     let budget = Budget {
         timeout: Some(std::time::Duration::from_secs(1)),
         ..Default::default()
@@ -865,7 +857,6 @@ async fn exceeding_max_tokens_cuts_the_session_before_its_outcome() {
     // dispatch must never see because the budget is 100.
     let adapter = scripted(
         r#"
-dialect: claude-code
 steps:
   - { type: usage, input_tokens: 60, output_tokens: 20 }
   - { type: usage, input_tokens: 50, output_tokens: 20 }
@@ -1218,7 +1209,6 @@ async fn a_cycle_with_its_store_down(down: Down) -> yunta_engine::TaskCycleError
     let t = task("write-output", &["output.txt"], vec![cmd("cat output.txt")]);
     let adapter = scripted(
         r#"
-dialect: claude-code
 effects:
   - { path: output.txt, content: "hello\n" }
 outcome: { type: completed, summary: "wrote it" }
@@ -1321,7 +1311,7 @@ async fn cycle(
     unit: &Unit,
     run_dir: &std::path::Path,
     t: &Task,
-    adapter: &MockAdapter,
+    adapter: &MockDriver,
 ) -> yunta_engine::TaskCycleReport {
     let memo = Memo::new(yunta_core::sha256_hex(b"config-hash"));
     run_task(
@@ -1358,10 +1348,7 @@ async fn a_criterion_that_cannot_run_blocks_before_any_attempt() {
         &["output.txt"],
         vec![cmd("yunta-no-such-tool --version")],
     );
-    let adapter = scripted(
-        r#"dialect: claude-code
-outcome: { type: completed, summary: "ok" }"#,
-    );
+    let adapter = scripted(r#"outcome: { type: completed, summary: "ok" }"#);
 
     let report = cycle(&owner, &unit, run.path(), &t, &adapter).await;
 
@@ -1416,7 +1403,6 @@ async fn a_criterion_that_cannot_run_after_an_attempt_ends_the_cycle() {
     );
     let adapter = scripted(
         r#"
-dialect: claude-code
 sessions:
   - effects:
       - { path: made.txt, content: "made" }
@@ -1490,7 +1476,7 @@ async fn work_that_no_longer_applies_blocks_the_task_and_leaves_the_checkout_as_
     let repo = dir.path();
     let (unit, left) = a_unit_the_left_work_no_longer_fits(&owner, repo).await;
     let memo = Memo::new(yunta_core::sha256_hex(b"config-hash"));
-    let adapter = scripted("dialect: claude-code\nsessions: []\n");
+    let adapter = scripted("sessions: []\n");
 
     let report = run_task(
         &task("carried", &["a.txt"], vec![cmd("grep -q left a.txt")]),

@@ -30,7 +30,7 @@ const FINISHES: &str = "name: done\nnodes:\n  - { id: first, kind: bash, run: \"
                         - { id: second, kind: bash, run: \"true\", depends_on: [first] }\n";
 
 /// A mock fixture with no sessions: the workflow opens none.
-const NO_SESSIONS: &str = "dialect: claude-code\nsessions: []\n";
+const NO_SESSIONS: &str = "sessions: []\n";
 
 /// The state root of `bench`'s repository: where its runs and log are.
 fn root_of(bench: &Bench) -> &Path {

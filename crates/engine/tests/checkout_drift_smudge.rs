@@ -73,10 +73,7 @@ async fn checkout_drift_is_detected_for_failing_required_smudge_filter_on_add_an
     let bench = Bench::new().pooled();
     commit_failing_required_smudge_filter_drift(&bench.worktree);
     let workflow = "name: smudge-drift\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
-    let err = bench
-        .try_run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await
-        .unwrap_err();
+    let err = bench.try_run(workflow, "sessions: []\n").await.unwrap_err();
     assert!(
         matches!(err, RunError::Worktree(WorktreeError::CheckoutDrift { .. })),
         "{err:?}"

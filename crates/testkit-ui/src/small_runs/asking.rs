@@ -45,7 +45,6 @@ nodes:
 /// The notes' session: it writes the notes the gate shows, and the changelog's
 /// entry the change carries.
 const WRITES_NOTES: &str = r#"
-dialect: claude-code
 sessions:
   - effects:
       - path: "{{run.staging}}/notes/release-notes.md"
@@ -136,12 +135,11 @@ nodes:
 "#;
 
 /// The executor on the mock, and a token cap its first session overshoots.
-const CAPPED_TOKENS: &str = "runners:\n  executor:\n    - { adapter: mock, model: mock-model }\n\
+const CAPPED_TOKENS: &str = "runners:\n  executor:\n    - { provider: mock, model: mock-model }\n\
                              limits:\n  max_tokens_per_run: 100\n";
 
 /// A session that spends past the cap in one burst, then the ones after it.
 const OVERSPENDS: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 150, output_tokens: 50 }
@@ -176,8 +174,8 @@ nodes:
 
 /// The planner and the executor on the mock, and a loop's cap of two
 /// iterations.
-const CAPPED_LOOPS: &str = "runners:\n  planner:\n    - { adapter: mock, model: mock-model }\n  \
-                            executor:\n    - { adapter: mock, model: mock-model }\n\
+const CAPPED_LOOPS: &str = "runners:\n  planner:\n    - { provider: mock, model: mock-model }\n  \
+                            executor:\n    - { provider: mock, model: mock-model }\n\
                             limits:\n  max_loop_iterations: 2\n";
 
 /// Three tasks, each after the one before, so the loop wants a third
@@ -214,7 +212,7 @@ pub async fn failure() -> SmallRun {
 const PLAN_THEN_GATE: &str = yunta_testkit::workflows::PLAN_THEN_GATE;
 
 /// The planner on the mock.
-const PLANNER: &str = "runners:\n  planner:\n    - { adapter: mock, model: mock-model }\n";
+const PLANNER: &str = "runners:\n  planner:\n    - { provider: mock, model: mock-model }\n";
 
 /// The plan the planner hands over, both times.
 const TWO_TASKS: &str = "summary: \"Make the two files\"\ndescription: \"Writes the files the run is about.\"\n\
@@ -288,7 +286,6 @@ nodes:
 
 /// The round: a name typed, which nobody can do without, and a choice one can.
 const ROUND: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool
@@ -366,7 +363,6 @@ nodes:
 
 /// A plan that writes a greeting, and the spec that holds it to its test.
 const SPECIFYING: &str = r#"
-dialect: claude-code
 sessions:
   - match_prompt_contains: "Hand over the tasks"
     steps:
@@ -398,7 +394,7 @@ const SPEC_OF_ANOTHER_SHAPE: &[u8] = b"specs: 7\n";
 /// the run waits on cannot be read.
 pub async fn unread() -> SmallRun {
     let place = Place::of(&id("VNREAD"), &[], |bench| bench);
-    let planner = "runners:\n  planner:\n    - { adapter: mock, model: mock-model }\n";
+    let planner = "runners:\n  planner:\n    - { provider: mock, model: mock-model }\n";
     woken(&place, SPECIFIED, SPECIFYING, planner).await;
     place.moves(30);
     accepted_again(&place, "spec", ArtifactKind::Spec, SPEC_OF_ANOTHER_SHAPE).await;
@@ -438,19 +434,13 @@ async fn accepted_again(place: &Place, node: &str, kind: ArtifactKind, bytes: &[
 /// The mock's fixture whose one session, a planner's, hands `tasks` over: a
 /// tasks document, as YAML.
 fn planned(tasks: &str) -> String {
-    format!(
-        "dialect: claude-code\nsessions:\n{}",
-        submits(tasks, "planned", None)
-    )
+    format!("sessions:\n{}", submits(tasks, "planned", None))
 }
 
 /// The mock's fixture whose first session, a planner's, waits for `word`, then
 /// hands `tasks` over.
 fn held_planner(tasks: &str, word: &str) -> String {
-    format!(
-        "dialect: claude-code\nsessions:\n{}",
-        submits(tasks, "planned", Some(word))
-    )
+    format!("sessions:\n{}", submits(tasks, "planned", Some(word)))
 }
 
 /// A planner's session that waits for `word`, then hands `tasks` over again.

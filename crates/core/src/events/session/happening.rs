@@ -8,7 +8,7 @@ use crate::events::{
 };
 use crate::fence::Coverage;
 use crate::port::PolicyApplied;
-use crate::{AdapterId, AgentName, Capability, ModelName, SessionId};
+use crate::{AgentName, Capability, ModelName, ProviderId, SessionId};
 
 /// One thing that happened inside a node's session.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,7 +44,7 @@ pub enum Happening {
     },
     Degraded {
         capability: Capability,
-        adapter: AdapterId,
+        adapter: ProviderId,
         /// What the engine did instead. A degradation naming only what
         /// was missing leaves a reader guessing whether anything holds.
         policy: PolicyApplied,

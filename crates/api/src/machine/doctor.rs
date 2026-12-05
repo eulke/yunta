@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use yunta_core::check::CheckError;
 use yunta_core::port::ProbeReport;
-use yunta_core::{AdapterId, ConfigKey, ConfigLayer, Detected, MachineAdapters, Workflow};
+use yunta_core::{ConfigKey, ConfigLayer, Detected, MachineAdapters, ProviderId, Workflow};
 use yunta_engine::{CheckoutPool, PoolReport};
 use yunta_render::declare;
 use yunta_render::page::doctor::{AdapterHealth, CheckoutsKeep, Finding, PoolKept};
@@ -96,14 +96,14 @@ impl Project {
     async fn probe_adapters(
         &self,
         findings: &mut Vec<Finding>,
-    ) -> (BTreeSet<AdapterId>, MachineAdapters) {
+    ) -> (BTreeSet<ProviderId>, MachineAdapters) {
         let adapters = super::real_adapters(&self.config);
         if adapters.is_empty() {
             let answered = self.no_runner_declared(findings).await;
             return (BTreeSet::new(), answered);
         }
         let mut healthy = BTreeSet::new();
-        let mut names: Vec<&AdapterId> = adapters.keys().collect();
+        let mut names: Vec<&ProviderId> = adapters.keys().collect();
         names.sort();
         let catalog = self.workspace.catalog_workflows();
         for name in names {
@@ -187,14 +187,14 @@ impl Project {
     /// nothing a session could add, and the checks above already name them.
     async fn probe_sessions(
         &self,
-        healthy: &BTreeSet<AdapterId>,
+        healthy: &BTreeSet<ProviderId>,
         findings: &mut Vec<Finding>,
         remarks: &dyn Remarks,
         stop: &Stop,
     ) {
         let bindings: Vec<session::Binding> = session::bindings(&self.config)
             .into_iter()
-            .filter(|binding| healthy.contains(&binding.candidate.adapter))
+            .filter(|binding| healthy.contains(&binding.candidate.provider))
             .collect();
         if bindings.is_empty() {
             findings.push(Finding::NoBinding);
@@ -210,7 +210,7 @@ impl Project {
 /// that takes a session on a runner naming it as a candidate, as runner resolution may pick it
 /// there, or a pin.
 fn served(
-    adapter: &AdapterId,
+    adapter: &ProviderId,
     config: &ConfigLayer,
     catalog: &[(String, Workflow)],
 ) -> Vec<String> {

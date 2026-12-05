@@ -10,7 +10,9 @@ use std::path::{Component, Path, PathBuf};
 use globset::{GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::glob::{might_overlap, scope_globset, InvalidScopeGlob, ScopeGlob};
+use crate::glob::{
+    case_insensitive_globset, might_overlap_case_insensitive, InvalidScopeGlob, ScopeGlob,
+};
 
 mod links;
 
@@ -164,24 +166,39 @@ pub enum ProtectedError {
     Pattern(#[from] InvalidScopeGlob),
 }
 
-/// What every agent CLI yunta drives loads from a checkout as its own
+/// What every built-in agent CLI yunta drives loads from a checkout as its own
 /// configuration: Claude Code's tree and MCP file, Codex's tree, and the
-/// skills root Codex scans. Protected in every run, whichever adapters the
-/// run uses, so no session rewrites what another CLI loads. The rest of
-/// `.agents/` is the project's: no CLI loads it.
-pub const AGENT_CONFIG: &[&str] = &[".claude/**", ".mcp.json", ".codex/**", ".agents/skills/**"];
+/// skills root Codex scans. Protected in every run alongside any configured
+/// `providers.*.protected_paths`, so no session rewrites what another CLI
+/// loads. The rest of `.agents/` is the project's: no CLI loads it.
+pub const DEFAULT_AGENT_CONFIG: &[&str] =
+    &[".claude/**", ".mcp.json", ".codex/**", ".agents/skills/**"];
 
 impl Protected {
-    /// The one union. The agents' configuration, the instruction files and
-    /// the git register are fixed here, and so is the root of each tree a
-    /// CLI loads, with every directory above it, on the way.
+    /// The union with [`DEFAULT_AGENT_CONFIG`] alone.
     pub fn new(project: &[ScopeGlob], approved: &[ScopeGlob]) -> Result<Self, ProtectedError> {
+        Self::with_agent_config(project, approved, &[])
+    }
+
+    /// The one union, composing [`DEFAULT_AGENT_CONFIG`] with
+    /// `extra_agent_config` (configured `providers.*.protected_paths`) and
+    /// adding every root and ancestor directory on the way.
+    pub fn with_agent_config(
+        project: &[ScopeGlob],
+        approved: &[ScopeGlob],
+        extra_agent_config: &[ScopeGlob],
+    ) -> Result<Self, ProtectedError> {
         let fixed = |list: &[&str]| -> Result<Vec<ScopeGlob>, ProtectedError> {
             list.iter()
                 .map(|glob| glob.parse::<ScopeGlob>().map_err(ProtectedError::from))
                 .collect()
         };
-        let config = fixed(AGENT_CONFIG)?;
+        let mut config = fixed(DEFAULT_AGENT_CONFIG)?;
+        for glob in extra_agent_config {
+            if !config.contains(glob) {
+                config.push(glob.clone());
+            }
+        }
         let mut entries = Vec::new();
         for (reason, globs) in [
             (Protection::ProjectDeny, project.to_vec()),
@@ -201,14 +218,15 @@ impl Protected {
         Protected::try_from(entries)
     }
 
-    /// The set a run reads: [`Protected::new`]'s, grown by what the links its
-    /// base commit holds where an agent CLI loads carry.
+    /// The set a run reads: [`Protected::with_agent_config`]'s, grown by what
+    /// the links its base commit holds where an agent CLI loads carry.
     pub fn of_run(
         project: &[ScopeGlob],
         approved: &[ScopeGlob],
+        extra_agent_config: &[ScopeGlob],
         links: &[LoadedLink],
     ) -> Result<Self, ProtectedError> {
-        Protected::new(project, approved)?.following(links)
+        Protected::with_agent_config(project, approved, extra_agent_config)?.following(links)
     }
 
     /// Every protected glob, in the order the reasons are read: what a
@@ -227,7 +245,7 @@ impl Protected {
     pub fn reached_by(&self, glob: &ScopeGlob) -> Option<Protection> {
         self.entries
             .iter()
-            .filter(|entry| might_overlap(glob, &entry.glob))
+            .filter(|entry| might_overlap_case_insensitive(glob, &entry.glob))
             .map(|entry| entry.reason)
             .min_by_key(|reason| reason.person_may_grant())
     }
@@ -258,7 +276,8 @@ impl Protected {
             .iter()
             .filter(|glob| {
                 self.entries.iter().any(|entry| {
-                    entry.reason.person_may_grant() && might_overlap(glob, &entry.glob)
+                    entry.reason.person_may_grant()
+                        && might_overlap_case_insensitive(glob, &entry.glob)
                 })
             })
             .cloned()
@@ -271,7 +290,7 @@ impl Protected {
     pub fn lifting(&self, granted: &[ScopeGlob]) -> Protected {
         Protected {
             granted: granted.to_vec(),
-            lifted: scope_globset(granted).unwrap_or_else(|_| GlobSet::empty()),
+            lifted: case_insensitive_globset(granted).unwrap_or_else(|_| GlobSet::empty()),
             ..self.clone()
         }
     }
@@ -337,7 +356,10 @@ impl TryFrom<Vec<Entry>> for Protected {
         let build = |globs: Vec<&ScopeGlob>| {
             let mut set = GlobSetBuilder::new();
             for glob in globs {
-                set.add(glob.compiled().clone());
+                set.add(
+                    glob.compile_case_insensitive()
+                        .map_err(|source| ProtectedError::Build { source })?,
+                );
             }
             set.build()
                 .map_err(|source| ProtectedError::Build { source })
@@ -392,12 +414,17 @@ impl PartialEq for Protected {
 impl Eq for Protected {}
 
 /// Whether a worktree-relative path is the git register: its first component
-/// that is not `.` is `.git`. A linked worktree leaves that name as a file.
+/// that is not `.` is `.git` (case-insensitively). A linked worktree leaves that name as a file.
 pub fn is_register(relative: &Path) -> bool {
     relative
         .components()
         .find(|component| *component != Component::CurDir)
-        .is_some_and(|first| first.as_os_str() == ".git")
+        .is_some_and(|first| {
+            first
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+        })
 }
 
 #[cfg(test)]

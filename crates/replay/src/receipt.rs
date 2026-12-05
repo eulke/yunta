@@ -386,7 +386,7 @@ fn runner_usage(state: &RunState) -> Vec<RunnerUsage> {
             let usage = RunnerUsage {
                 node_id: node_id.clone(),
                 runner: resolved.runner.clone(),
-                adapter: resolved.chosen.adapter.clone(),
+                adapter: resolved.chosen.provider.clone(),
                 model: resolved
                     .chosen
                     .model

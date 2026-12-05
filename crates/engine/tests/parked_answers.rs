@@ -276,7 +276,6 @@ nodes:
 "#;
 
 const PAST_ITS_SHARE_FIXTURE: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 60, output_tokens: 0 }
@@ -344,7 +343,6 @@ async fn an_engine_that_died_before_the_attempt_leaves_the_answer_standing() {
 /// Two nodes under a cap of 100: the second session spends what is left of it and dies,
 /// which is a failure the cap did not cause, and its next attempt has work to do.
 const FAILS_AT_THE_CAP: &str = r#"
-dialect: claude-code
 sessions:
   - steps:
       - { type: usage, input_tokens: 50, output_tokens: 0 }

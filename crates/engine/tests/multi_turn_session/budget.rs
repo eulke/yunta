@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
-use yunta_adapters::MockAdapter;
+use yunta_adapters::MockDriver;
 use yunta_core::events::{TaskCause, Timed};
 use yunta_core::port::{AgentEvent, Budget};
 use yunta_core::{Capabilities, ScopeExpansionMode};
@@ -94,7 +94,6 @@ async fn context_exhausted_timeout_carryover_stops_with_initial_timeout() {
     let msg = "Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row.";
     let yaml = format!(
         r#"
-dialect: claude-code
 sessions:
   - steps:
       - {{ type: note, text: "slow", after_ms: 100 }}
@@ -102,7 +101,7 @@ sessions:
   - outcome: {{ type: hang }}
 "#
     );
-    let runtime = MockAdapter::from_yaml(&yaml)
+    let runtime = MockDriver::from_yaml(&yaml)
         .unwrap()
         .narrowed(Capabilities::default());
     let budget = Budget {

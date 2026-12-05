@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn a_refused_session_says_its_message_and_its_cause() {
         let cause = TaskCause::SessionRefused(yunta_core::events::SessionRefusal {
-            adapter: yunta_core::AdapterId::from_static("mock"),
+            adapter: yunta_core::ProviderId::from_static("mock"),
             cause: yunta_core::events::RefusalCause::Authentication,
             message: "Invalid API key".to_string(),
         });

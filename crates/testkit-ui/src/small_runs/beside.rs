@@ -53,7 +53,6 @@ nodes:
 /// `grill`'s session, refused by a CLI nobody logged in to, in the words Claude Code
 /// says it in.
 const NOT_LOGGED_IN: &str = r#"
-dialect: claude-code
 sessions:
   - outcome: { type: failed, message: "Not logged in · Please run /login" }
 "#;

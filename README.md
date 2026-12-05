@@ -114,7 +114,7 @@ where you want one rather than the adapter's own:
 ```yaml
 runners:
   executor:
-    - { adapter: claude-code, model: claude-sonnet-4-6 }
+    - { provider: claude-code, model: claude-sonnet-4-6 }
 ```
 
 **4. Check it before spending a token.**

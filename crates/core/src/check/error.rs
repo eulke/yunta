@@ -39,6 +39,25 @@ pub enum CheckError {
     #[error("runner_has_no_candidates")]
     RunnerHasNoCandidates { node: NodeId, runner: RunnerName },
 
+    /// A runner candidate names a provider that is neither built in nor
+    /// declared under `providers:`.
+    #[error("unknown_provider")]
+    UnknownProvider {
+        node: NodeId,
+        runner: RunnerName,
+        provider: crate::ProviderId,
+        /// The provider id that is one slip away.
+        near: Option<String>,
+    },
+
+    /// A `providers.<id>` entry lacks a valid `protocol` or carries an
+    /// unreadable or unknown setting under `settings:`.
+    #[error("invalid_provider_config")]
+    InvalidProviderConfig {
+        provider: crate::ProviderId,
+        detail: String,
+    },
+
     /// A config key the node's kind cannot run without, left unset. A
     /// run freezes its config when it is created, so the node would stop
     /// the run every time it is reached.
@@ -427,6 +446,7 @@ impl CheckError {
     pub fn near(&self) -> Option<&str> {
         match self {
             CheckError::UnknownRunner { near, .. }
+            | CheckError::UnknownProvider { near, .. }
             | CheckError::Unset { near, .. }
             | CheckError::CommandUnsetIn { near, .. } => near.as_deref(),
             _ => None,

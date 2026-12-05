@@ -7,7 +7,7 @@ use surco::components::{Check, Fix, Found};
 use yunta_core::caution::Caution;
 use yunta_core::check::CheckError;
 use yunta_core::step::NextStep;
-use yunta_core::{AdapterId, GitHubRepo, PackRef, PackScope, RunnerCandidate, RunnerName};
+use yunta_core::{GitHubRepo, PackRef, PackScope, ProviderId, RunnerCandidate, RunnerName};
 
 use super::packs;
 use super::pool::PoolKept;
@@ -20,7 +20,7 @@ pub enum Finding {
     /// An adapter `runners:` names, as probing it answered, and the catalog workflows it
     /// serves: those with a node that takes a session on a runner naming it as a candidate.
     Adapter {
-        adapter: AdapterId,
+        adapter: ProviderId,
         health: AdapterHealth,
         serving: Vec<String>,
     },
@@ -333,7 +333,7 @@ impl Finding {
 
 /// What probing `adapter` answered, as its row: a healthy one folds as its
 /// id and the version number it reported.
-fn adapter_check(adapter: &AdapterId, health: &AdapterHealth) -> Check {
+fn adapter_check(adapter: &ProviderId, health: &AdapterHealth) -> Check {
     match health {
         AdapterHealth::Healthy { version } => {
             let said = version
@@ -353,7 +353,7 @@ fn adapter_check(adapter: &AdapterId, health: &AdapterHealth) -> Check {
 
 /// What names a healthy adapter where the checks that hold fold: its id,
 /// and the version number its CLI reported, when it reported one.
-pub(super) fn versioned(adapter: &AdapterId, version: Option<&str>) -> String {
+pub(super) fn versioned(adapter: &ProviderId, version: Option<&str>) -> String {
     match version_number(version) {
         Some(number) => format!("{adapter} {number}"),
         None => adapter.to_string(),

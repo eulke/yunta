@@ -133,7 +133,7 @@ fn the_probe_names_the_submit_tool_the_way_its_adapter_calls_it() {
 
 #[test]
 fn an_adapter_this_binary_does_not_build_names_the_submit_tool_bare() {
-    let unbuilt = AdapterId::from_static("unbuilt");
+    let unbuilt = ProviderId::from_static("unbuilt");
     assert_eq!(
         submit_called(&unbuilt),
         RunTool::Submit(ArtifactKind::Questions).name()

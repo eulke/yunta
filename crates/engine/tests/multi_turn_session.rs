@@ -6,12 +6,16 @@
 
 #[path = "multi_turn_session/budget.rs"]
 mod budget;
+#[path = "multi_turn_session/capabilities.rs"]
+mod capabilities;
 #[path = "multi_turn_session/dead_persistent.rs"]
 mod dead_persistent;
 #[path = "multi_turn_session/scripted.rs"]
 mod scripted;
 #[path = "multi_turn_session/tools.rs"]
 mod tools;
+#[path = "multi_turn_session/turn.rs"]
+mod turn;
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -89,8 +93,12 @@ async fn multi_turn_oscillation_stop_ends_without_sending_third_turn() {
 async fn live_session_grant_widens_scope_and_fence_in_place_for_next_turn() {
     let task = simple_task(&["a.txt"], "test -f b.txt");
     let plan = SessionPlan::from_turns(vec![
-        TurnStep::of(|req, _| Box::pin(request_scope_and_assert_refused(req))),
-        TurnStep::of(|req, turn| Box::pin(verify_granted_and_write(req, turn))),
+        TurnStep::with_broker(|req, _, broker| {
+            Box::pin(request_scope_and_assert_refused(req, broker))
+        }),
+        TurnStep::with_broker(|req, turn, broker| {
+            Box::pin(verify_granted_and_write(req, turn, broker))
+        }),
     ]);
     let runtime = ScriptedRuntime::new(vec![plan]);
     let (report, events) = drive_task(
@@ -243,7 +251,7 @@ async fn cancel_calls_turn_cancel_then_interrupt_allow_exit_and_kill_fallback() 
         ignore_rpc_cancel: false,
         emit_cancelled_end_on_rpc_cancel: false,
         on_stream_start: Some(Arc::clone(&started)),
-        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+        action: Box::new(|_, _, _| Box::pin(async move { Vec::new() })),
     }]);
     plan.ignore_interrupt = true;
     let runtime = ScriptedRuntime::new(vec![plan]);
@@ -272,7 +280,7 @@ async fn cancel_drains_turn_events_after_rpc_cancel_before_interrupt_fallback() 
         ignore_rpc_cancel: false,
         emit_cancelled_end_on_rpc_cancel: true,
         on_stream_start: Some(Arc::clone(&started)),
-        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+        action: Box::new(|_, _, _| Box::pin(async move { Vec::new() })),
     }]);
     plan.ignore_interrupt = true;
     let runtime = ScriptedRuntime::new(vec![plan]);
@@ -340,7 +348,7 @@ async fn stop_active_turn_not_stopped_still_releases_and_merges_release_error() 
         ignore_rpc_cancel: false,
         emit_cancelled_end_on_rpc_cancel: false,
         on_stream_start: Some(Arc::clone(&started)),
-        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+        action: Box::new(|_, _, _| Box::pin(async move { Vec::new() })),
     }]);
     plan.ignore_interrupt = true;
     plan.fail_kill_not_closed = true;
@@ -400,7 +408,7 @@ async fn cancel_escalates_after_grace_when_turn_ignores_rpc_cancel() {
         ignore_rpc_cancel: true,
         emit_cancelled_end_on_rpc_cancel: true,
         on_stream_start: Some(Arc::clone(&started)),
-        action: Box::new(|_, _| Box::pin(async move { Vec::new() })),
+        action: Box::new(|_, _, _| Box::pin(async move { Vec::new() })),
     }]);
     plan.ignore_interrupt = true;
     let runtime = ScriptedRuntime::new(vec![plan]);

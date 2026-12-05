@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::payloads::Finding;
 use crate::expansion::Denial;
 use crate::shown::Flaw;
-use crate::{AdapterId, ArtifactRefId, NodeId, ScopeGlob, TaskId};
+use crate::{ArtifactRefId, NodeId, ProviderId, ScopeGlob, TaskId};
 
 /// What a finding says: what a session wrote, or what the engine found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +34,7 @@ pub enum FindingCause {
     },
     /// Writes the fence should have stopped reached the diff.
     FenceBreached {
-        adapter: AdapterId,
+        adapter: ProviderId,
         paths: Vec<PathBuf>,
     },
     /// One comment of a review that requested changes, in its author's words.

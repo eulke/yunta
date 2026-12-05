@@ -9,11 +9,10 @@ use super::*;
 /// A Codex turn reports the usage its steps counted on the line that ends the
 /// turn, after the summary, wherever the usage steps sit in the script.
 #[tokio::test]
-async fn a_codex_session_closes_with_its_summary_and_the_usage_it_counted() {
+async fn a_mock_session_reports_each_usage_step_and_summary() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
+    let mock = MockDriver::from_yaml(
         r#"
-dialect: codex
 outcome: { type: completed, summary: "the fixture's summary" }
 steps:
   - { type: usage, input_tokens: 10, output_tokens: 5 }
@@ -24,7 +23,7 @@ steps:
     .unwrap();
 
     let events = drain(
-        mock.open_session(request(dir.path().to_path_buf()))
+        mock.open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -41,7 +40,11 @@ steps:
             _ => None,
         })
         .collect();
-    assert_eq!(usages, vec![(Some(12), Some(6))], "{events:?}");
+    assert_eq!(
+        usages,
+        vec![(Some(10), Some(5)), (Some(2), Some(1))],
+        "{events:?}"
+    );
     assert!(
         matches!(
             events.last().unwrap(),
@@ -56,9 +59,8 @@ steps:
 #[tokio::test]
 async fn a_run_tool_rejected_step_reports_the_rejection_without_a_call() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(
+    let mock = MockDriver::from_yaml(
         r#"
-dialect: claude-code
 outcome: { type: completed, summary: "done" }
 steps:
   - { type: run_tool_rejected, tool: yunta_check_artifact }
@@ -67,7 +69,7 @@ steps:
     .unwrap();
 
     let events = drain(
-        mock.open_session(request(dir.path().to_path_buf()))
+        mock.open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -88,25 +90,24 @@ steps:
 /// A fixture has no key for a retry, so it cannot state one for an auth failure.
 #[test]
 fn a_fixture_cannot_state_a_retry_for_an_auth_failure() {
-    let yaml = "dialect: claude-code\nsessions:\n  - outcome: {type: failed, message: \"401 Unauthorized\", retry: true}";
+    let yaml = "sessions:\n  - outcome: {type: failed, message: \"401 Unauthorized\", retry: true}";
     assert!(MockFixture::parse_without_a_run(yaml).is_err());
 }
 
 /// The instant a scripted limit resets at, in Unix seconds.
 const RESETS_AT: i64 = 1_792_022_586;
 
-/// A Claude Code session the account's limit stops ends failed on that
-/// limit, with the reset its rate-limit event names.
+/// A limited session ends on that limit, with the reset it names when one is given.
 #[tokio::test]
-async fn a_limited_claude_session_ends_on_the_limit_and_the_reset_it_names() {
+async fn a_limited_session_ends_on_the_limit_and_optional_reset() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml(&format!(
-        "dialect: claude-code\noutcome: {{ type: limited, resets_at: {RESETS_AT} }}\n"
+    let mock = MockDriver::from_yaml(&format!(
+        "outcome: {{ type: limited, resets_at: {RESETS_AT} }}\n"
     ))
     .unwrap();
 
     let events = drain(
-        mock.open_session(request(dir.path().to_path_buf()))
+        mock.open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -123,19 +124,12 @@ async fn a_limited_claude_session_ends_on_the_limit_and_the_reset_it_names() {
     );
 }
 
-/// Codex prints no reset for a limit, so a Codex fixture cannot name one,
-/// and its limited session ends on a limit with no reset.
 #[tokio::test]
-async fn a_codex_limit_names_no_reset() {
-    let naming = format!(
-        "dialect: codex\nsessions:\n  - outcome: {{ type: limited, resets_at: {RESETS_AT} }}\n"
-    );
-    assert!(MockFixture::parse_without_a_run(&naming).is_err());
-
+async fn a_limited_session_without_reset_ends_with_none() {
     let dir = tempfile::tempdir().unwrap();
-    let mock = MockAdapter::from_yaml("dialect: codex\noutcome: { type: limited }\n").unwrap();
+    let mock = MockDriver::from_yaml("outcome: { type: limited }\n").unwrap();
     let events = drain(
-        mock.open_session(request(dir.path().to_path_buf()))
+        mock.open_session(request(dir.path().to_path_buf()), allow_all_broker())
             .await
             .unwrap(),
     )
@@ -156,10 +150,10 @@ async fn a_codex_limit_names_no_reset() {
 #[tokio::test]
 async fn a_hung_session_never_produces_a_second_event_on_its_own() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
+    let fixture = MockDriver::from_yaml("outcome: { type: hang }").unwrap();
 
     let mut session = fixture
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let mut turn = session
@@ -182,10 +176,10 @@ async fn a_hung_session_never_produces_a_second_event_on_its_own() {
 #[tokio::test]
 async fn killing_a_hung_session_before_draining_ends_the_stream_with_no_terminal_event() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
+    let fixture = MockDriver::from_yaml("outcome: { type: hang }").unwrap();
 
     let mut session = fixture
-        .open_session(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()), allow_all_broker())
         .await
         .unwrap();
     let turn = session

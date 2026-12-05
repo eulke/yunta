@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 
 use yunta_core::fence::{Fence, Verdict};
 use yunta_core::protected::Pathspecs;
-use yunta_core::rail::window;
 use yunta_core::{Confinement, ContentHash, FormatNote, Redactor, TreeId};
+
+/// Shared wall-clock budget (ms) for one between-turn formatting pass so slow
+/// formatters cannot stall turns indefinitely.
+const FORMAT_MS: u64 = 5_000;
 
 use super::host::Formatter;
 use crate::process::{spawn_governed, CommandOutput, GovernedCommand, Outcome, Supervision};
@@ -64,7 +67,7 @@ pub(crate) async fn format_between_turns(req: BetweenTurnsFormat<'_>) -> Vec<For
     if written.is_empty() {
         return Vec::new();
     }
-    let deadline = Instant::now() + Duration::from_millis(window::FORMAT_MS);
+    let deadline = Instant::now() + Duration::from_millis(FORMAT_MS);
     let mut notes = Vec::new();
     let mut taken: Vec<PathBuf> = Vec::new();
     for formatter in req.formatters {

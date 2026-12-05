@@ -422,7 +422,7 @@ fn knowledge_pack(dir: &Path, files: &[(&str, &str)]) {
 /// One session that completes only when its prompt holds `marker`.
 fn answered_holding(marker: &str) -> String {
     format!(
-        "dialect: claude-code\nsessions:\n  - match_prompt_contains: \"{marker}\"\n    \
+        "sessions:\n  - match_prompt_contains: \"{marker}\"\n    \
          outcome: {{ type: completed, summary: ok }}\n"
     )
 }
@@ -481,9 +481,7 @@ async fn two_user_packs_shipping_one_knowledge_file_collide() {
     knowledge_pack(&home.path().join("packs/globex/pack-b"), &file);
 
     let workflow = context_workflow("      - knowledge: { layers: [org] }\n");
-    let report = bench
-        .run(&workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let report = bench.run(&workflow, "sessions: []").await;
 
     match report.state.nodes.state("ask") {
         Some(NodeState::Failed { failure, .. }) => {

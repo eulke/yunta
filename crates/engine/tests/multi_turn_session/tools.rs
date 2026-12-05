@@ -1,5 +1,6 @@
-//! MCP and rail helpers plus grant-turn verifications for `multi_turn_session`.
+//! MCP tool and policy-broker helpers plus grant-turn verifications for `multi_turn_session`.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -8,7 +9,9 @@ use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::ServiceExt;
 use yunta_core::events::{EventDraft, EventPayload, SessionEvent};
-use yunta_core::port::{AgentEvent, AgentOutcome, SessionOpenRequest, TurnRequest};
+use yunta_core::port::{
+    AgentEvent, AgentOutcome, PolicyBroker, SessionOpenRequest, TurnRequest, WriteDecision,
+};
 use yunta_core::process::SearchPath;
 use yunta_core::protected::Protected;
 use yunta_core::{
@@ -94,12 +97,20 @@ pub(super) fn task_governance<'a>(
     }
 }
 
-pub(super) async fn request_scope_and_assert_refused(req: SessionOpenRequest) -> Vec<AgentEvent> {
-    let rail = req.rail.unwrap();
-    let (_, denied) = tokio::task::spawn_blocking(move || post_before_write(&rail, "b.txt"))
-        .await
-        .unwrap();
-    assert!(denied.contains("write refused"), "{denied}");
+pub(super) async fn request_scope_and_assert_refused(
+    req: SessionOpenRequest,
+    broker: Arc<dyn PolicyBroker>,
+) -> Vec<AgentEvent> {
+    let decision = broker
+        .authorize_write(
+            &SessionId::from("scripted-session-1"),
+            &[PathBuf::from("b.txt")],
+        )
+        .await;
+    assert!(
+        matches!(decision, WriteDecision::Deny { .. }),
+        "{decision:?}"
+    );
     let ep = req.run_tools_endpoint.unwrap();
     call_mcp_tool(
         &ep.url,
@@ -114,16 +125,14 @@ pub(super) async fn request_scope_and_assert_refused(req: SessionOpenRequest) ->
 pub(super) async fn verify_granted_and_write(
     req: SessionOpenRequest,
     turn: TurnRequest,
+    broker: Arc<dyn PolicyBroker>,
 ) -> Vec<AgentEvent> {
     assert!(turn.prompt.contains("was granted"), "{}", turn.prompt);
-    let rail = req.rail.unwrap();
-    let (status, body) = tokio::task::spawn_blocking(move || post_before_write(&rail, "b.txt"))
-        .await
-        .unwrap();
-    assert!(
-        status.starts_with("HTTP/1.1 200") && !body.contains("write refused"),
-        "{status} {body}"
-    );
+    let session_id = SessionId::from("scripted-session-1");
+    let decision = broker
+        .authorize_write(&session_id, &[PathBuf::from("b.txt")])
+        .await;
+    assert_eq!(decision, WriteDecision::Allow);
     let ep = req.run_tools_endpoint.unwrap();
     let task_view = call_mcp_tool(
         &ep.url,
@@ -134,6 +143,9 @@ pub(super) async fn verify_granted_and_write(
     .await;
     assert!(task_view.contains("b.txt"), "{task_view}");
     std::fs::write(req.cwd.join("b.txt"), "granted\n").unwrap();
+    broker
+        .on_file_written(&session_id, &[PathBuf::from("b.txt")])
+        .await;
     completed_turn("done")
 }
 
@@ -185,31 +197,6 @@ pub(super) async fn call_mcp_tool(
         .join("\n");
     client.cancel().await.unwrap();
     text
-}
-
-pub(super) fn post_before_write(
-    rail: &yunta_core::rail::RailEndpoint,
-    path: &str,
-) -> (String, String) {
-    use std::io::{Read, Write};
-    let authority = rail
-        .url
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap();
-    let body = serde_json::json!({ "session_id": "scripted-session-1", "act": { "event": "before-write", "paths": [path] } }).to_string();
-    let mut stream = std::net::TcpStream::connect(authority).unwrap();
-    write!(
-        stream,
-        "POST /rail/before-write HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        rail.token.expose(),
-        body.len()
-    )
-    .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    (response.lines().next().unwrap_or("").to_string(), response)
 }
 
 pub(super) fn opened_events(events: &[yunta_core::events::StoredEvent]) -> usize {
@@ -274,7 +261,7 @@ pub(super) fn task_setup(
         run_dir.to_path_buf(),
         NodeId::from_static("work"),
         RunnerCandidate {
-            adapter: "mock".into(),
+            provider: "mock".into(),
             model: Some("mock-model".into()),
             agent: None,
             effort: None,

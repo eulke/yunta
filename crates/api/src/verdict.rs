@@ -99,6 +99,7 @@ impl Project {
         let dir = &self.workspace.dir;
         let facts = crate::machine::declared_facts(config);
         let mut errors = yunta_engine::check(workflow, config, &facts);
+        errors.extend(crate::machine::check_providers(workflow, config));
         let mut cautions = yunta_engine::check_warnings(workflow, config, &facts);
         // Composition references (`use:`) resolve against the repo catalog
         // under the project's directory, then the project's packs, then the

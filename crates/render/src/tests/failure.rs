@@ -9,7 +9,7 @@ use yunta_core::events::{
     RedCheck, RefusalCause, SessionRefusal, TaskCause, TaskStop, UnpassableTask,
 };
 use yunta_core::protected::Protection;
-use yunta_core::{AdapterId, ArtifactKind, NodeId, RunId, TaskFault, TaskId};
+use yunta_core::{ArtifactKind, NodeId, ProviderId, RunId, TaskFault, TaskId};
 
 use crate::failure::{detail, headline, sentence};
 
@@ -250,7 +250,7 @@ fn a_limit_says_which_session_hit_it_and_until_when() {
     let failure = Failure::Limit {
         limit: AccountLimit {
             source: LimitSource::Session {
-                adapter: AdapterId::from_static("claude-code"),
+                adapter: ProviderId::from_static("claude-code"),
             },
             resets_at: Some(yunta_testkit_core::fixed_now()),
             message: "You've hit your usage limit".to_string(),
@@ -281,7 +281,7 @@ fn a_forge_limit_without_a_reset_says_only_what_the_forge_said() {
 fn a_refused_session_says_its_message_and_why_it_refused() {
     let failure = Failure::SessionRefused {
         session_refused: SessionRefusal {
-            adapter: AdapterId::from_static("mock"),
+            adapter: ProviderId::from_static("mock"),
             cause: RefusalCause::Authentication,
             message: "Invalid API key".to_string(),
         },

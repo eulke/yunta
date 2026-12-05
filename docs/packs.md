@@ -411,9 +411,9 @@ directory):
 ```yaml
 runners:
   reviewer:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   reviewer-alt:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 ```
 
 Then write cases under `.yunta/tests/`, same format any repo's own tests use

@@ -8,10 +8,9 @@
 //! fixture other sessions are still claiming from, and a stop ends it
 //! wherever it is.
 //!
-//! What the session says goes out the way its CLI prints it: each step is
-//! rendered as lines in that CLI's own format and read back by the reader
-//! the engine uses for that CLI, and every event read passes the stream
-//! guard, so the stream the engine sees is the one a real session makes.
+//! What the session says goes directly through the stream guard, so the
+//! stream the engine sees obeys every lifecycle invariant a real driver's
+//! stream obeys.
 //!
 //! Every send is checked: a receiver that is gone means the engine
 //! stopped reading this session, and a script that keeps playing into a
@@ -19,51 +18,46 @@
 //!
 //! A session reaches the engine by two ways: its stream, which the engine
 //! reads and appends to the run's log one event after another, and the calls
-//! it places, a run tool or a hook, whose answer the engine logs before it
-//! gives it. Each way keeps its own order on the log; between the two, the
-//! log holds what arrived first. A real CLI's turn lies between what it
-//! prints and the call it places next, and the engine reads the print in
-//! that time; a script plays both at once. So the player places a call only
-//! once the engine has read every event the session said before it
-//! ([`super::line`]), and a recording on the mock writes one log whatever
-//! the load. Holding each call by a word the recording gives once the log
-//! shows what came before would do the same, at every call of every fixture,
-//! and a fixture that missed one would race again.
+//! it places — a run tool or an in-memory [`yunta_core::port::PolicyBroker`]
+//! authorization — whose effects are sequenced after what came before. A
+//! real session's turn lies between what it emits and the call it places
+//! next, and the engine reads the stream in that time; a script plays both
+//! at once. So the player places a call only once the engine has read every
+//! event the session said before it ([`super::line`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use yunta_core::events::{FailureCause, RefusalCause, ToolAction, ToolTarget};
-use yunta_core::port::{AgentError, AgentEvent, RunToolsEndpoint};
+use yunta_core::fence::Coverage;
+use yunta_core::port::{AgentError, AgentEvent, AgentOutcome, RunToolsEndpoint};
 use yunta_core::process::stream::{StreamDecision, StreamGuard};
-use yunta_core::process::subprocess::LineParser;
-use yunta_core::{ModelName, RunTool, SessionId, ToolNaming};
+use yunta_core::{ModelName, ProviderId, RunTool, SessionId, ToolNaming};
 
 use super::effects::Asked;
 use super::line::Said;
 use super::run_tool::{call_run_tool, list_run_tools, RunToolCallError};
 use super::stops::Stops;
 use super::word::heard;
-use super::{MockOutcome, MockStep, ToolExpectation, ID};
-use crate::dialect::DialectName;
+use super::{FileAct, MockOutcome, MockStep, ToolExpectation};
+use crate::action::{self, Checkout};
 
 /// One turn of a session's script, cut loose from the fixture it was claimed from.
 pub(super) struct TurnPlay {
-    pub(super) dialect: DialectName,
+    pub(super) provider: ProviderId,
     pub(super) session_id: SessionId,
     pub(super) model: ModelName,
+    pub(super) fence: Option<Coverage>,
     /// `true` on Turn 1 (emits `SessionOpened` and lists tools), `false` on follow-up turns.
     pub(super) emit_open: bool,
-    /// Reads the lines the session's CLI prints, as the engine reads that
-    /// CLI's stream.
-    pub(super) reader: Box<dyn LineParser>,
-    /// How the session's CLI names the run tools it calls.
+    pub(super) checkout: Checkout,
+    /// How this mock names the run tools it calls.
     pub(super) naming: ToolNaming,
-    /// How long one run tool call may take: the CLI's own call timeout.
+    /// How long one run tool call may take: the driver's own call timeout.
     pub(super) within: Duration,
-    /// The effects this turn writes by asking the engine first, as a
-    /// CLI's hook does — `None` when they were judged before the turn opened.
+    /// The effects this turn writes by asking the policy broker first —
+    /// `None` when they were judged before the turn opened.
     pub(super) asked: Option<Asked>,
     pub(super) steps: Vec<MockStep>,
     pub(super) outcome: MockOutcome,
@@ -76,19 +70,17 @@ pub(super) struct TurnPlay {
 /// engine's run tools endpoint. Every event passes the stream guard before
 /// it is sent.
 struct Stream {
-    dialect: DialectName,
+    provider: ProviderId,
     naming: ToolNaming,
+    fence: Option<Coverage>,
     endpoint: Option<RunToolsEndpoint>,
-    /// How long one run tool call may take before the CLI gives up on it.
+    /// How long one run tool call may take before the driver gives up on it.
     within: Duration,
-    reader: Box<dyn LineParser>,
+    checkout: Checkout,
     guard: StreamGuard,
     said: Said,
     /// Cleared when the player ends, before `said` is dropped: see `Drop`.
     playing: Arc<AtomicBool>,
-    /// The usage steps played so far. A CLI that reports usage at the end of
-    /// its turn carries their sum on the line that closes the session.
-    usage: Vec<MockStep>,
 }
 
 impl Drop for Stream {
@@ -105,7 +97,7 @@ impl Stream {
     /// on: the event went out (or was a skipped duplicate open), it was not
     /// a terminal one, and the engine still reads.
     fn send(&mut self, event: AgentEvent) -> bool {
-        let event = match self.guard.step(event, ID.as_str()) {
+        let event = match self.guard.step(event, self.provider.as_str()) {
             StreamDecision::Admit(event) => event,
             StreamDecision::Skip => return true,
             StreamDecision::Closed => return false,
@@ -131,22 +123,62 @@ impl Stream {
         events.into_iter().all(|event| self.send(event))
     }
 
-    /// Reads the lines a CLI printed, sending each event they say.
-    fn read(&mut self, lines: Vec<String>) -> bool {
-        lines.iter().all(|line| {
-            let events = self.reader.parse(line);
-            self.emit(events)
-        })
-    }
-
-    /// Prints one step the way its CLI prints it, and reads the lines back. A
-    /// usage step is kept as well, for the line that closes the session.
+    /// Emits one step directly as [`AgentEvent`]s.
     fn say(&mut self, step: MockStep) -> bool {
-        if matches!(step, MockStep::Usage { .. }) {
-            self.usage.push(step.clone());
+        match step {
+            MockStep::Note { text, .. } | MockStep::BeforeOpen { text, .. } => {
+                self.send(AgentEvent::Note { text })
+            }
+            MockStep::Reasoning { .. }
+            | MockStep::RetryNotice { .. }
+            | MockStep::UnknownLine { .. } => true,
+            MockStep::ToolUse { name, target, .. } => {
+                let (emit_name, action, event_target) =
+                    if let Some(tool) = RunTool::from_called(&name, self.naming) {
+                        (tool.name().to_string(), tool.action(), tool.target())
+                    } else if let Some((server, tool)) = name
+                        .strip_prefix("mcp__")
+                        .and_then(|rest| rest.split_once("__"))
+                    {
+                        let (action, target) = action::of_other_server(server, tool);
+                        (name, action, target)
+                    } else {
+                        let (action, target) = action::of_command(&target, &self.checkout);
+                        (name, action, target)
+                    };
+                self.send(AgentEvent::ToolUse {
+                    name: emit_name,
+                    action,
+                    target: event_target,
+                })
+            }
+            MockStep::FileCall { action, path, .. } => {
+                let (tool_name, act) = match action {
+                    FileAct::Read => ("Read", ToolAction::Read),
+                    FileAct::Edit => ("Edit", ToolAction::Edit),
+                    FileAct::Write => ("Write", ToolAction::Write),
+                };
+                let (action, target) = action::of_path(act, &path, &self.checkout);
+                self.send(AgentEvent::ToolUse {
+                    name: tool_name.to_string(),
+                    action,
+                    target,
+                })
+            }
+            MockStep::Usage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+                ..
+            } => self.send(AgentEvent::Usage {
+                input_tokens: Some(input_tokens),
+                output_tokens: Some(output_tokens),
+                cached_input_tokens,
+            }),
+            MockStep::RunTool { .. }
+            | MockStep::RunToolRejected { .. }
+            | MockStep::AwaitsWord { .. } => true,
         }
-        let lines = self.dialect.render(&step, self.naming);
-        self.read(lines)
     }
 
     /// Ends the session failed with `message`.
@@ -219,22 +251,24 @@ impl Stream {
                 });
                 self.emit(events)
             }
-            (Err(_), _) => {
-                let mut events = call_rejection(&tool);
-                let message = RunTool::parse(&tool).map_or_else(
-                    || "run tool call failed".to_string(),
-                    |known| format!("run tool `{}` failed", known.name()),
-                );
-                events.push(AgentEvent::Failed {
-                    error: AgentError::message(message),
-                    cause: FailureCause::Refused(RefusalCause::Final),
-                });
-                self.emit(events);
-                false
-            }
+            (Err(_), _) => self.emit_run_tool_failure(&tool),
             (Ok(_), ToolExpectation::Refused) => self
                 .fail("fixture expected a refused run tool call and it was accepted".to_string()),
         }
+    }
+
+    fn emit_run_tool_failure(&mut self, tool: &str) -> bool {
+        let mut events = call_rejection(tool);
+        let message = RunTool::parse(tool).map_or_else(
+            || "run tool call failed".to_string(),
+            |known| format!("run tool `{}` failed", known.name()),
+        );
+        events.push(AgentEvent::Failed {
+            error: AgentError::message(message),
+            cause: FailureCause::Refused(RefusalCause::Final),
+        });
+        self.emit(events);
+        false
     }
 }
 
@@ -259,14 +293,16 @@ async fn opening(
     model: &ModelName,
     lists_tools: bool,
 ) -> bool {
-    // A line the CLI prints before its session opens goes out first, and the
+    // A line the session emits before it opens goes out first, and the
     // stream guard refuses it there: nothing after it is read.
     if !stepped(before_open, stream, stops).await {
         return false;
     }
-    // Otherwise SessionOpened is the first event: the CLI's own opening line,
-    // read back the way the engine reads that CLI.
-    if !stream.read(stream.dialect.render_open(session, Some(model))) {
+    if !stream.send(AgentEvent::SessionOpened {
+        session_id: session.clone(),
+        model: Some(model.clone()),
+        fence: stream.fence.clone(),
+    }) {
         return false;
     }
     if let (true, Some(endpoint)) = (lists_tools, &stream.endpoint) {
@@ -291,15 +327,15 @@ pub(super) async fn play(turn: TurnPlay, said: Said, stops: Stops, playing: Arc<
         StreamGuard::continuing()
     };
     let mut stream = Stream {
-        dialect: turn.dialect,
+        provider: turn.provider,
         naming: turn.naming,
+        fence: turn.fence,
         endpoint: turn.run_tools_endpoint,
         within: turn.within,
-        reader: turn.reader,
+        checkout: turn.checkout,
         guard,
         said,
         playing,
-        usage: Vec::new(),
     };
     let (before_open, steps) = before_opening(turn.steps);
     let opened = if turn.emit_open {
@@ -359,20 +395,30 @@ async fn stepped(steps: Vec<MockStep>, stream: &mut Stream, stops: &Stops) -> bo
     true
 }
 
-/// How a session that played its whole script ends. A completed, failed or
-/// limited session closes with the lines its CLI closes with, read back the
-/// way the engine reads that CLI, so the outcome and its cause come from the
-/// reader a real session's come from.
+/// How a session that played its whole script ends.
 async fn end(outcome: MockOutcome, stream: &mut Stream, stops: &Stops) {
-    match &outcome {
-        MockOutcome::Completed { .. }
-        | MockOutcome::Failed { .. }
-        | MockOutcome::Limited { .. } => {
-            let lines = stream.dialect.render_close(&outcome, &stream.usage);
-            stream.read(lines);
+    match outcome {
+        MockOutcome::Completed { summary } => {
+            stream.send(AgentEvent::Completed {
+                result: AgentOutcome { summary },
+            });
+        }
+        MockOutcome::Failed { message, .. } => {
+            let cause = crate::failure::classify(&message);
+            stream.send(AgentEvent::Failed {
+                error: AgentError::message(message),
+                cause,
+            });
+        }
+        MockOutcome::Limited { resets_at } => {
+            let resets_at = resets_at.and_then(|s| jiff::Timestamp::from_second(s).ok());
+            stream.send(AgentEvent::Failed {
+                error: AgentError::message("usage limit reached".to_string()),
+                cause: FailureCause::Limit { resets_at },
+            });
         }
         // Crash ends with no terminal event at all — a real crash: the engine
-        // synthesizes the failure, not the adapter. Hang additionally waits
+        // synthesizes the failure, not the driver. Hang additionally waits
         // for a stop before ending, simulating a stuck session a timeout
         // would have to act on.
         MockOutcome::Crash => {}

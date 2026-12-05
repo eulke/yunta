@@ -3,13 +3,14 @@
 //! what `run_task` does next.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use yunta_core::{ContentHash, ScopeGlob};
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::TokenUsage;
 use yunta_core::expansion::Decision;
 use yunta_core::fence::Fence;
-use yunta_core::port::{Budget, PermissionProfile, ProviderRuntime};
+use yunta_core::port::{Budget, PermissionProfile, PolicyBroker, ProviderRuntime};
 use yunta_core::protected::Protected;
 use yunta_core::{FormatNote, RunTool, Task};
 
@@ -19,16 +20,18 @@ use super::attempt_turns::{
 };
 pub(super) use super::attempt_verdict::failure_stop;
 use super::attempt_verdict::{delta_tokens, interrupted, judge_attempt, verdict};
-use super::dispatch::{BudgetCarry, DispatchError, Opening, Resume};
+use super::dispatch::{DispatchError, Opening, Resume};
 use super::judge::{format_notes_require_turn, state_with_format_notes, Judgement, Settle};
 use super::live::LiveSession;
 use super::memo::Memo;
-use super::open::{check_run_tools, check_unrecorded_rail, map_dispatch_error, prepare_attempt};
+use super::open::{
+    budget_carry, check_run_tools, check_unrecorded_policy, map_dispatch_error, prepare_attempt,
+};
 use super::record::Recorder;
 use super::session::{SessionObserver, SessionSetup};
 use super::{AttemptRecord, DispatchOutcome, TaskCycleError, TaskOutcome};
 use crate::process::Supervision;
-use crate::run_tools::{RunToolsSession, TaskAccess};
+use crate::run_tools::{EnginePolicyBroker, RunToolsSession, TaskAccess};
 
 /// Everything one attempt of [`run_task`](super::run_task) reads.
 pub(super) struct AttemptParams<'a> {
@@ -107,6 +110,7 @@ struct TurnCtx<'a> {
     params: &'a AttemptParams<'a>,
     recorder: &'a Recorder<'a>,
     access: &'a TaskAccess,
+    policy: &'a EnginePolicyBroker,
     run_tools: Option<&'a RunToolsSession>,
     last_staged: &'a [PathBuf],
 }
@@ -121,12 +125,15 @@ pub(super) async fn run_one_attempt(
     attempt: u32,
 ) -> Result<(Vec<PathBuf>, Vec<AttemptRecord>, AttemptStep), TaskCycleError> {
     let prepared = prepare_attempt(params, attempt).await?;
+    let policy = prepared.opened.policy;
     let run_tools = prepared.opened.run_tools;
+    let broker: Arc<dyn PolicyBroker> = policy.clone();
     let Some(live) = open_attempt_session(
         params,
         prepared.opened.request,
         prepared.initial_prompt,
         &prepared.brief,
+        &broker,
         run_tools.as_ref(),
     )
     .await?
@@ -152,6 +159,7 @@ pub(super) async fn run_one_attempt(
         params,
         recorder: &recorder,
         access: &prepared.access,
+        policy: &policy,
         run_tools: run_tools.as_ref(),
         last_staged: &prepared.last_staged,
     };
@@ -163,21 +171,19 @@ async fn open_attempt_session<'a>(
     request: yunta_core::port::SessionOpenRequest,
     initial_prompt: String,
     brief: &'a str,
+    broker: &'a Arc<dyn PolicyBroker>,
     run_tools: Option<&'a RunToolsSession>,
 ) -> Result<Option<LiveSession<'a>>, TaskCycleError> {
     let opening = Opening {
         task: Some(&params.task.id),
         arrivals: run_tools.map(RunToolsSession::arrivals),
-        rails: run_tools.map(RunToolsSession::rails),
+        broker: Some(broker),
+        run_tools_required: params.setup.run_tools_required.is_some(),
         resume: params.resume.map(|c| Resume {
             session: &c.session,
             fresh_prompt: Some(brief),
         }),
-        budget_carry: Some(BudgetCarry {
-            initial: params.initial_budget,
-            earlier_tokens: params.earlier_tokens,
-            elapsed_before: params.elapsed_before,
-        }),
+        budget_carry: Some(budget_carry(params)),
     };
     LiveSession::open(
         params.adapter,
@@ -227,7 +233,7 @@ async fn finish_turn_loop(
             }
             Err(map_dispatch_error(&cx.params.task.id, err))
         }
-        TurnLoopStop::RailError(err, stopped) => {
+        TurnLoopStop::PolicyError(err, stopped) => {
             close_on_loop_error(live, stopped).await;
             Err(err)
         }
@@ -235,6 +241,7 @@ async fn finish_turn_loop(
             Box::pin(close_interrupted(
                 cx.params,
                 cx.recorder,
+                cx.policy,
                 cx.run_tools,
                 cx.last_staged,
                 live,
@@ -248,6 +255,7 @@ async fn finish_turn_loop(
                 cx.params,
                 cx.recorder,
                 cx.access,
+                cx.policy,
                 cx.run_tools,
                 cx.last_staged,
                 live,
@@ -276,7 +284,7 @@ enum TurnLoopControl {
 
 enum TurnLoopStop {
     DispatchError(DispatchError),
-    RailError(TaskCycleError, bool),
+    PolicyError(TaskCycleError, bool),
     Interrupted(bool),
     NonCompleted(DispatchOutcome, bool),
     Verdict(String, Box<Judgement>),
@@ -292,8 +300,8 @@ async fn step_live_turn(
         Ok(turn_run) => turn_run,
         Err(err) => return Ok(TurnLoopControl::Stop(TurnLoopStop::DispatchError(err))),
     };
-    if let Err(err) = check_unrecorded_rail(cx.params, cx.run_tools) {
-        return Ok(TurnLoopControl::Stop(TurnLoopStop::RailError(
+    if let Err(err) = check_unrecorded_policy(cx.params, cx.policy, cx.run_tools) {
+        return Ok(TurnLoopControl::Stop(TurnLoopStop::PolicyError(
             err,
             turn_run.stopped_already,
         )));
@@ -323,6 +331,7 @@ async fn finish_completed_live_turn(
 ) -> Result<TurnLoopControl, TaskCycleError> {
     let format_notes = Box::pin(run_between_turns_format(
         cx.params,
+        cx.policy,
         live,
         state,
         turn_start_tree,
@@ -361,7 +370,7 @@ async fn close_with_verdict(
         .close(DispatchOutcome::Completed { summary }, false)
         .await
         .map_err(|e| map_dispatch_error(&cx.params.task.id, e))?;
-    check_run_tools(cx.params, cx.run_tools, &dispatched).await?;
+    check_run_tools(cx.params, cx.policy, cx.run_tools, &dispatched).await?;
     let tokens = delta_tokens(dispatched.tokens, state.prev_tokens);
     verdict(
         cx.params,
@@ -478,6 +487,7 @@ async fn try_in_place_grant(
         apply_in_place_grant(
             cx.params,
             cx.access,
+            cx.policy,
             cx.run_tools,
             live,
             state,

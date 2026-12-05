@@ -13,8 +13,8 @@ use surco::golden::{assert_golden, ENVIRONMENTS};
 use surco::look::{Look, Width};
 use surco::surface::{Surface, Terminal};
 use yunta_core::{
-    AdapterId, CommandName, Detected, Ecosystem, GitHubRepo, ModelName, PackRef, PackScope,
-    ProbedAdapter, RunnerName,
+    CommandName, Detected, Ecosystem, GitHubRepo, ModelName, PackRef, PackScope, ProbedAdapter,
+    ProviderId, RunnerName,
 };
 
 use crate::page::{
@@ -94,7 +94,7 @@ fn rust_on_github() -> Detected {
 /// `id` probed: answering where `healthy` says, not on the PATH otherwise.
 fn probed(id: &'static str, healthy: bool) -> ProbedAdapter {
     ProbedAdapter {
-        id: AdapterId::from_static(id),
+        id: ProviderId::from_static(id),
         healthy,
         detail: match healthy {
             true => "2.1.0".to_string(),
@@ -105,15 +105,15 @@ fn probed(id: &'static str, healthy: bool) -> ProbedAdapter {
 
 /// The adapters this machine answers for, in the order they were found: Claude Code, then
 /// Codex.
-fn answering() -> Vec<AdapterId> {
+fn answering() -> Vec<ProviderId> {
     vec![
-        AdapterId::from_static("claude-code"),
-        AdapterId::from_static("codex"),
+        ProviderId::from_static("claude-code"),
+        ProviderId::from_static("codex"),
     ]
 }
 
 /// `runner` proposed on every adapter of `adapters`, in order, with no model.
-fn on<'a>(runner: &'a RunnerName, adapters: &'a [AdapterId]) -> ProposedRole<'a> {
+fn on<'a>(runner: &'a RunnerName, adapters: &'a [ProviderId]) -> ProposedRole<'a> {
     ProposedRole {
         runner,
         candidates: adapters
@@ -464,7 +464,7 @@ fn a_setup_and_what_init_wrote_say_the_language_never_the_ecosystems_name() {
     let (wrote, nothing) = (vec![".yunta/config.yaml".to_string()], Vec::new());
     let implementer = RunnerName::PROPOSED;
     let on_claude = [yunta_core::RunnerCandidate {
-        adapter: AdapterId::from_static("claude-code"),
+        provider: ProviderId::from_static("claude-code"),
         model: None,
         agent: None,
         effort: None,

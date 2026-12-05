@@ -161,7 +161,7 @@ fn a_row_ends_on_what_it_runs_on() {
     node.runner = Some(yunta_core::events::ResolvedRunner {
         runner: "planner".into(),
         chosen: yunta_core::RunnerCandidate {
-            adapter: "mock".into(),
+            provider: "mock".into(),
             model: Some("mock-model".into()),
             agent: None,
             effort: None,

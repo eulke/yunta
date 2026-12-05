@@ -56,18 +56,15 @@ fn a_workflow_needing_agents_is_refused_before_creating_any_run() {
     init_repo(&repo);
     let home = root.path().join("state");
 
-    // `adapter:` isn't a closed enum in the schema — any name `runners:`
-    // declares that `real_adapters` doesn't recognize is exactly "an
-    // adapter this binary can't run." Both real adapters this binary
-    // does build (`claude-code`; `codex`) are ruled out on
-    // purpose, so this can't accidentally start passing once a third
-    // one lands.
+    // `mock` is a valid provider for `yunta test`, so `check_providers`
+    // accepts it, while `real_adapters` excludes it so `yunta run` refuses
+    // with `NoAdapter` and directs the user to `yunta test`.
     write(
         &repo.join(".yunta/config.yaml"),
         r#"
 runners:
   executor:
-    - { adapter: some-future-cli, model: some-model }
+    - { provider: mock, model: mock-model }
 "#,
     );
     write(
@@ -122,10 +119,10 @@ fn an_adapter_that_reports_itself_unhealthy_without_saying_why_is_refused_by_nam
             r#"
 runners:
   executor:
-    - {{ adapter: claude-code, model: some-model }}
-adapters:
+    - {{ provider: claude-code, model: some-model }}
+providers:
   claude-code:
-    binary: {binary}
+    command: {binary}
 "#,
             binary = silent.display()
         ),

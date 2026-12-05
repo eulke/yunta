@@ -1,7 +1,7 @@
 use surco::components::Fix;
 use yunta_core::check::CheckError;
 use yunta_core::{
-    AdapterId, CommandName, ConfigKey, Detected, MachineAdapters, NodeId, RunnerName,
+    CommandName, ConfigKey, Detected, MachineAdapters, NodeId, ProviderId, RunnerName,
 };
 
 use super::{fix_for, in_files};
@@ -10,7 +10,7 @@ use super::{fix_for, in_files};
 fn on_codex() -> Detected {
     Detected {
         adapters: MachineAdapters {
-            healthy: vec![AdapterId::from_static("codex")],
+            healthy: vec![ProviderId::from_static("codex")],
             ..MachineAdapters::default()
         },
         ..Detected::default()
@@ -27,7 +27,7 @@ fn a_runner_a_node_names_is_declared_on_an_adapter_that_answers() {
     let fix = fix_for(&error, &on_codex()).expect("a runner to declare");
     assert_eq!(
         fix.paste,
-        ["runners:", "  planner:", "    - { adapter: codex }"]
+        ["runners:", "  planner:", "    - { provider: codex }"]
     );
 }
 

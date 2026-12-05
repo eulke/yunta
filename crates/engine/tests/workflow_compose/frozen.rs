@@ -15,8 +15,7 @@ use super::{children_created, manifest_of, EMPTY_FIXTURE};
 const LEAF: &str = "name: leaf\nnodes:\n  - { id: work, kind: bash, run: \"true\" }\n";
 
 /// One session that completes, for a child whose only node is a prompt.
-const ONE_SESSION: &str =
-    "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: planned }\n";
+const ONE_SESSION: &str = "sessions:\n  - outcome: { type: completed, summary: planned }\n";
 
 /// A parent that calls the `pub/leaf` workflow of the pack.
 const CALLS_PACK_CHILD: &str =
@@ -232,8 +231,8 @@ async fn a_child_fanning_out_over_runners_is_born_with_each_clones_prompt() {
         "Review carefully.",
     );
     commit(&bench.worktree);
-    let config = "runners:\n  alpha:\n    - { adapter: mock, model: m }\n  beta:\n    - { adapter: mock, model: m }\n";
-    let fixture = "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: one }\n  - outcome: { type: completed, summary: two }\n";
+    let config = "runners:\n  alpha:\n    - { provider: mock, model: m }\n  beta:\n    - { provider: mock, model: m }\n";
+    let fixture = "sessions:\n  - outcome: { type: completed, summary: one }\n  - outcome: { type: completed, summary: two }\n";
     let parent = "name: parent\nnodes:\n  - { id: call, kind: workflow, use: fanned }\n";
     let RunReport { terminal, .. } = bench.run_with_config(parent, fixture, config).await;
     assert_eq!(terminal, RunTerminal::Finished);

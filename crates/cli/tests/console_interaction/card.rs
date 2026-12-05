@@ -183,7 +183,7 @@ fn adjusting_with(root: &Path, flags: &[&str]) -> Terminal {
         )
         .file(
             "fixture.yaml",
-            "dialect: claude-code\nsessions:\n  - steps:\n      - { type: note, text: \"one\" }\n    \
+            "sessions:\n  - steps:\n      - { type: note, text: \"one\" }\n    \
              outcome: { type: completed, summary: planned }\n  - steps:\n      - { type: note, \
              text: \"two\" }\n    outcome: { type: completed, summary: planned again }\n",
         )

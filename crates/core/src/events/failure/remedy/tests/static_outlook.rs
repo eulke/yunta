@@ -81,7 +81,7 @@ fn a_capability_child_or_read_the_run_froze_is_stuck_on_the_config_too() {
             Failure::CapabilityMissing {
                 node: crate::NodeId::from("implement"),
                 capability: Capability::CustomAgents,
-                adapter: AdapterId::from_static("mock"),
+                adapter: ProviderId::from_static("mock"),
                 used_for: None,
                 agent: None,
             },
@@ -152,7 +152,7 @@ fn a_failure_the_outside_settles_waits_for_the_outside_to_change() {
             Failure::RunnerUnresolved {
                 runner: RunnerName::from_static("local"),
                 runner_refusal: RunnerRefusal::NoCandidate {
-                    tried: vec![AdapterId::from_static("codex")],
+                    tried: vec![ProviderId::from_static("codex")],
                 },
             },
         ],

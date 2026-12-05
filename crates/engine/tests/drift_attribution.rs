@@ -101,9 +101,7 @@ async fn checkout_drift_in_scoped_unit_records_failure_without_tokens() {
     let bench = Bench::new();
     commit_smudge_filter_drift(&bench.worktree);
     let workflow = "name: drift\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
-    let report = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let report = bench.run(workflow, "sessions: []\n").await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "g.txt", "clean filter");
     assert_drift_escalation(&bench).await;
@@ -114,9 +112,7 @@ async fn checkout_drift_in_read_only_unit_records_failure_without_tokens() {
     let bench = Bench::new();
     commit_smudge_filter_drift(&bench.worktree);
     let workflow = "name: drift\nnodes:\n  - { id: grill, kind: prompt, runner: executor, permissions: read-only, prompt: \"Check.\" }\n";
-    let report = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let report = bench.run(workflow, "sessions: []\n").await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "g.txt", "clean filter");
     assert_drift_escalation(&bench).await;
@@ -141,7 +137,7 @@ async fn checkout_drift_in_loop_unit_records_failure_without_tokens() {
     let config = format!("{MOCK_CONFIG}defaults:\n  isolation: none\n");
     let workflow = "name: loop-drift\nnodes:\n  - { id: work, kind: loop, runner: executor, until: all_tasks_complete, prompt: \"Do it.\" }\n";
     let report = bench
-        .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", &config)
+        .run_with_config(workflow, "sessions: []\n", &config)
         .await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "g.txt", "clean filter");
@@ -165,7 +161,7 @@ async fn checkout_drift_in_child_workflow_records_failure_without_tokens() {
     let workflow =
         "name: parent\nnodes:\n  - { id: child, kind: workflow, use: sub, isolation: worktree }\n";
     let report = bench
-        .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", &config)
+        .run_with_config(workflow, "sessions: []\n", &config)
         .await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "f.txt", "line ending");
@@ -177,9 +173,7 @@ async fn pooled_worktree_crlf_drift_records_failure_and_pauses_with_retry() {
     let bench = Bench::new().pooled();
     commit_eol_crlf_drift(&bench.worktree);
     let workflow = "name: pooled-crlf\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
-    let report = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let report = bench.run(workflow, "sessions: []\n").await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "f.txt", "line ending");
     assert_drift_escalation(&bench).await;
@@ -190,9 +184,7 @@ async fn pooled_worktree_failing_clean_filter_records_failure_without_crashing_c
     let bench = Bench::new().pooled();
     commit_failing_required_clean_filter_drift(&bench.worktree);
     let workflow = "name: pooled-filter\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
-    let report = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let report = bench.run(workflow, "sessions: []\n").await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "config.secret", "clean filter");
     assert_drift_escalation(&bench).await;
@@ -210,9 +202,7 @@ async fn pooled_worktree_bash_before_loop_detects_crlf_drift_before_normalizing(
     git(&bench.worktree, &["commit", "-q", "-m", "eol=lf"]);
 
     let workflow = "name: bash-then-loop\nnodes:\n  - id: plan\n    kind: bash\n    run: |\n      mkdir -p \"{{node.artifacts}}\"\n      cat > \"{{node.artifacts}}/tasks.yaml\" <<'EOF'\n      tasks:\n        - id: T1\n          title: One\n          scope: [\"src/**\"]\n          criteria:\n            - cmd: \"test -f src/a.txt\"\n      EOF\n    artifacts:\n      produces: [tasks]\n  - id: build\n    kind: loop\n    runner: executor\n    depends_on: [plan]\n    until: all_tasks_complete\n    prompt: \"Do it.\"\n";
-    let report = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let report = bench.run(workflow, "sessions: []\n").await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "data/crlf.txt", "line ending");
     assert_drift_escalation(&bench).await;
@@ -265,9 +255,7 @@ async fn pooled_worktree_apfs_case_collision_records_failure_and_pauses_with_ret
     commit_case_collision(&bench.worktree);
 
     let workflow = "name: pooled-case\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
-    let report = bench
-        .run(workflow, "dialect: claude-code\nsessions: []\n")
-        .await;
+    let report = bench.run(workflow, "sessions: []\n").await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "Dup.txt", "case collision");
     assert_drift_escalation(&bench).await;
@@ -299,7 +287,7 @@ async fn scoped_unit_with_failing_required_smudge_filter_records_checkout_drift_
     let config = format!("{MOCK_CONFIG}defaults:\n  isolation: none\n");
     let workflow = "name: smudge-unit\nnodes:\n  - { id: ask, kind: prompt, runner: executor, scope: [\"*\"], prompt: \"Edit.\" }\n";
     let report = bench
-        .run_with_config(workflow, "dialect: claude-code\nsessions: []\n", &config)
+        .run_with_config(workflow, "sessions: []\n", &config)
         .await;
     assert!(matches!(report.terminal, RunTerminal::Paused { .. }));
     assert_drift_events(&bench, "config.secret", "smudge filter");

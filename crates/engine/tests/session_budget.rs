@@ -15,9 +15,9 @@ use yunta_testkit::Bench;
 const CAPPED: &str = r#"
 runners:
   planner:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   max_tokens_per_run: 1000
 "#;
@@ -76,8 +76,7 @@ nodes:
 /// children of a group it includes among them, as a run without modes does.
 #[tokio::test]
 async fn a_mode_shares_the_cap_with_the_children_of_a_group_it_includes() {
-    let session =
-        "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n";
+    let session = "sessions:\n  - outcome: { type: completed, summary: done }\n";
     let moded = format!("{GROUPED}modes:\n  only: {{ include: [group] }}\n");
     let mut shares = Vec::new();
     for (workflow, bench) in [
@@ -100,7 +99,7 @@ async fn a_mode_shares_the_cap_with_the_children_of_a_group_it_includes() {
 const PROMPT_CAPPED_CONFIG: &str = r#"
 runners:
   executor:
-    - { adapter: mock, model: mock-model }
+    - { provider: mock, model: mock-model }
 limits:
   max_tokens_per_run: 100
 "#;
@@ -148,7 +147,7 @@ fn assert_token_budget_pause(terminal: &RunTerminal, expected_node: &str, used: 
 #[tokio::test]
 async fn prompt_node_context_exhausted_stretch_enforces_cumulative_budget() {
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - steps: [{{ type: usage, input_tokens: 80, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - steps: [{{ type: usage, input_tokens: 30, output_tokens: 0 }}]\n    effects: [{{ path: out.txt, content: done }}]\n    outcome: {{ type: completed, summary: s2 }}\n"
+        "sessions:\n  - steps: [{{ type: usage, input_tokens: 80, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - steps: [{{ type: usage, input_tokens: 30, output_tokens: 0 }}]\n    effects: [{{ path: out.txt, content: done }}]\n    outcome: {{ type: completed, summary: s2 }}\n"
     );
     let bench = Bench::new();
     let RunReport { terminal, .. } = bench
@@ -176,7 +175,7 @@ async fn prompt_node_context_exhausted_stretch_enforces_cumulative_budget() {
 #[tokio::test]
 async fn prompt_node_stretch_stops_immediately_when_earlier_tokens_exhaust_budget() {
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - steps: [{{ type: usage, input_tokens: 100, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - effects: [{{ path: out.txt, content: nope }}]\n    outcome: {{ type: completed, summary: s2 }}\n"
+        "sessions:\n  - steps: [{{ type: usage, input_tokens: 100, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - effects: [{{ path: out.txt, content: nope }}]\n    outcome: {{ type: completed, summary: s2 }}\n"
     );
     let bench = Bench::new();
     let RunReport { terminal, .. } = bench
@@ -214,7 +213,7 @@ nodes:
 #[tokio::test]
 async fn loop_task_context_exhausted_retry_enforces_cumulative_budget() {
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - steps: [{{ type: usage, input_tokens: 80, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - steps: [{{ type: usage, input_tokens: 30, output_tokens: 0 }}]\n    effects: [{{ path: out.txt, content: done }}]\n    outcome: {{ type: completed, summary: a2 }}\n"
+        "sessions:\n  - steps: [{{ type: usage, input_tokens: 80, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - steps: [{{ type: usage, input_tokens: 30, output_tokens: 0 }}]\n    effects: [{{ path: out.txt, content: done }}]\n    outcome: {{ type: completed, summary: a2 }}\n"
     );
     let bench = Bench::new();
     let RunReport { terminal, .. } = bench
@@ -242,7 +241,7 @@ async fn loop_task_context_exhausted_retry_enforces_cumulative_budget() {
 #[tokio::test]
 async fn prompt_node_context_exhausted_stretch_records_combined_tokens_on_finish() {
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - steps: [{{ type: usage, input_tokens: 80, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - steps: [{{ type: usage, input_tokens: 15, output_tokens: 0 }}]\n    effects: [{{ path: out.txt, content: done }}]\n    outcome: {{ type: completed, summary: s2 }}\n"
+        "sessions:\n  - steps: [{{ type: usage, input_tokens: 80, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - steps: [{{ type: usage, input_tokens: 15, output_tokens: 0 }}]\n    effects: [{{ path: out.txt, content: done }}]\n    outcome: {{ type: completed, summary: s2 }}\n"
     );
     let bench = Bench::new();
     let RunReport { terminal, state } = bench
@@ -274,7 +273,7 @@ async fn prompt_node_context_exhausted_stretch_records_combined_tokens_on_finish
 #[tokio::test]
 async fn loop_task_retry_stops_immediately_when_earlier_tokens_exhaust_budget() {
     let fixture = format!(
-        "dialect: claude-code\nsessions:\n  - steps: [{{ type: usage, input_tokens: 100, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - effects: [{{ path: out.txt, content: nope }}]\n    outcome: {{ type: completed, summary: a2 }}\n"
+        "sessions:\n  - steps: [{{ type: usage, input_tokens: 100, output_tokens: 0 }}]\n    outcome: {{ type: failed, message: \"{CONTEXT_EXHAUSTED_MSG}\" }}\n  - effects: [{{ path: out.txt, content: nope }}]\n    outcome: {{ type: completed, summary: a2 }}\n"
     );
     let bench = Bench::new();
     let RunReport { terminal, .. } = bench

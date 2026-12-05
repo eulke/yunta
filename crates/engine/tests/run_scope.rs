@@ -741,9 +741,7 @@ nodes:
     run: "mkdir -p bar && echo two > bar/x.txt"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
 
     assert_eq!(
         terminal,
@@ -780,9 +778,7 @@ nodes:
     run: "mkdir -p bar && echo two > bar/x.txt && echo mine > loose.txt"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
 
     assert!(
         !matches!(terminal, RunTerminal::Finished),
@@ -813,9 +809,7 @@ nodes:
     run: "mkdir -p ok && echo a > ok/a.txt && echo stray > stray.txt"
 "#;
 
-    let RunReport { terminal, state } = bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, state } = bench.run(workflow, "sessions: []").await;
 
     // The write outside scope is its own and fails, naming `stray.txt`, not
     // the whole tree of the run.
@@ -847,9 +841,7 @@ nodes:
 async fn a_start_records_the_tree_its_attempt_began_from() {
     let bench = Bench::new();
     let workflow = "name: recorded\nnodes:\n  - id: work\n    kind: bash\n    run: \"true\"\n";
-    bench
-        .run(workflow, "dialect: claude-code\nsessions: []")
-        .await;
+    bench.run(workflow, "sessions: []").await;
 
     let started = bench
         .events()

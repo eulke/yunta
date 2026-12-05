@@ -45,7 +45,6 @@ nodes:
 fn fixture(staging: &std::path::Path, required: bool) -> String {
     format!(
         r##"
-dialect: claude-code
 sessions:
   - steps:
       - type: run_tool

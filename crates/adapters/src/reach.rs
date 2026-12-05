@@ -70,7 +70,7 @@ mod tests {
     /// adapter, or the probe would look past the proxy its CLI goes through.
     #[test]
     fn every_adapter_names_the_proxies_its_probe_honors() {
-        let settings = yunta_core::AdapterSettings::default();
+        let settings = yunta_core::ProviderConfig::default();
         let adapters: [Box<dyn ProviderRuntime>; 2] = [
             Box::new(crate::ClaudeCodeAdapter::new(&settings)),
             Box::new(crate::CodexAdapter::new(&settings)),

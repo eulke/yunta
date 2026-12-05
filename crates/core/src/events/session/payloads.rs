@@ -12,7 +12,7 @@ use crate::confinement::{Commands, Confinement, Worktree};
 use crate::events::LoggedWords;
 use crate::fence::Coverage;
 use crate::hash::ContentHash;
-use crate::ids::{AdapterId, AgentName, ModelName, SessionId, TaskId};
+use crate::ids::{AgentName, ModelName, ProviderId, SessionId, TaskId};
 use crate::port::{PermissionProfile, Policy, PolicyApplied};
 use crate::{Capabilities, Capability};
 
@@ -184,9 +184,9 @@ pub struct AgentSessionOpenedPayload {
 }
 
 /// A write the fence refused before it happened. The engine writes it from
-/// the session's rail, when the fence refuses a write the session's hook
-/// asked about, before it answers the hook; no adapter reports one, so a
-/// write a CLI's own sandbox denies is not here.
+/// the session's policy broker, when the fence refuses a write the session's
+/// tool asked about, before returning the refusal; a write a CLI's own sandbox
+/// denies is not here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WriteRefusedPayload {
     /// The session that was open when the fence refused the write.
@@ -349,10 +349,10 @@ impl AgentMessagePayload {
 /// silent one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CapabilityDegradedPayload {
-    /// The capability the engine consulted and the adapter does not declare.
+    /// The capability the engine consulted and the provider does not declare.
     pub capability: Capability,
-    /// The adapter that does not declare it.
-    pub adapter: AdapterId,
+    /// The provider that does not declare it.
+    pub adapter: ProviderId,
     /// What the engine did instead. A log that stored a sentence under
     /// `policy_applied` reads it back as `PolicyApplied::Recorded`.
     #[serde(alias = "policy_applied")]
@@ -361,7 +361,7 @@ pub struct CapabilityDegradedPayload {
 }
 
 impl CapabilityDegradedPayload {
-    /// A capability the adapter does not have, and what the engine did
+    /// A capability the provider does not have, and what the engine did
     /// instead.
     ///
     /// Both halves are the point: a degradation that names only what was
@@ -369,7 +369,7 @@ impl CapabilityDegradedPayload {
     /// and one that names only the fallback hides that something was
     /// asked for and refused. The engine writes them together or not at
     /// all.
-    pub fn new(capability: Capability, adapter: AdapterId, policy: Policy) -> Self {
+    pub fn new(capability: Capability, adapter: ProviderId, policy: Policy) -> Self {
         CapabilityDegradedPayload {
             capability,
             adapter,

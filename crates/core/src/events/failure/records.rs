@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::diagnostic::{ArtifactFailure, Report};
 use crate::glob::ScopeGlob;
 use crate::hash::ContentHash;
-use crate::ids::{AdapterId, ExecutorName, NodeId, RunId, SkillName};
+use crate::ids::{ExecutorName, NodeId, ProviderId, RunId, SkillName};
 use crate::inputs::InputsProblem;
 use crate::protected::Protection;
 use crate::run_dir::OBJECTS_DIR;
@@ -235,8 +235,8 @@ pub enum Interruption {
 pub enum RunnerRefusal {
     /// No `runners:` entry defines the runner.
     Unknown,
-    /// None of the runner's candidates is available; `tried` names the adapters it looked at.
-    NoCandidate { tried: Vec<AdapterId> },
+    /// None of the runner's candidates is available; `tried` names the providers it looked at.
+    NoCandidate { tried: Vec<ProviderId> },
 }
 
 /// What a node needs a capability for.
@@ -280,7 +280,7 @@ impl Failure {
     /// A session of `adapter` that ended without a terminal event.
     /// `exit` is what its process left behind, absent for a session
     /// with no process of its own.
-    pub fn session_died(adapter: AdapterId, exit: Option<SessionExit>) -> Self {
+    pub fn session_died(adapter: ProviderId, exit: Option<SessionExit>) -> Self {
         Failure::SessionDied {
             died: SessionDeath { adapter, exit },
         }

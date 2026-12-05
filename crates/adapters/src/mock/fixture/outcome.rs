@@ -6,7 +6,6 @@ use serde::Deserialize;
 use yunta_core::events::{FailureCause, RefusalCause};
 
 use super::FixtureError;
-use crate::dialect::DialectName;
 
 /// The refusals a fixture may state, as a person writes them. A fixture
 /// states what its message says, never a retry: whether a session is
@@ -64,15 +63,8 @@ pub enum MockOutcome {
 }
 
 impl MockOutcome {
-    /// Refuses a declared cause that the message does not read as under
-    /// `dialect`, the CLI the fixture stands for, and a limit's reset that
-    /// CLI never prints.
-    pub(crate) fn check(&self, dialect: DialectName) -> Result<(), FixtureError> {
-        if let MockOutcome::Limited { resets_at: Some(_) } = self {
-            if !dialect.prints_a_reset() {
-                return Err(FixtureError::UnprintedReset);
-            }
-        }
+    /// Refuses a declared cause that the message does not read as.
+    pub(crate) fn check(&self) -> Result<(), FixtureError> {
         let MockOutcome::Failed {
             message,
             cause: Some(declared),
@@ -81,7 +73,7 @@ impl MockOutcome {
             return Ok(());
         };
         let declared = FailureCause::from(*declared);
-        let actual = dialect.failure_cause(message);
+        let actual = crate::failure::classify(message);
         if declared == actual {
             return Ok(());
         }

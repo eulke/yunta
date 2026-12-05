@@ -25,9 +25,7 @@ nodes:
 async fn a_parallel_group_with_join_any_fails_naming_every_child_when_all_fail() {
     let bench = Bench::new();
 
-    let RunReport { terminal, .. } = bench
-        .run(RACE_OF_FAILURES, "dialect: claude-code\nsessions: []")
-        .await;
+    let RunReport { terminal, .. } = bench.run(RACE_OF_FAILURES, "sessions: []").await;
     let failure = match terminal {
         RunTerminal::Paused {
             reason: PauseReason::NodeFailed { node, failure },

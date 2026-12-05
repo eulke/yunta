@@ -8,16 +8,16 @@ use jiff::Timestamp;
 
 use crate::events::meta::EventMeta;
 use crate::events::session::kinds::SessionEvent;
-use crate::ids::{AdapterId, NodeId};
+use crate::ids::{NodeId, ProviderId};
 use crate::port::PolicyApplied;
 use crate::Capability;
 
 /// One `capability_degraded`: the capability the engine consulted, the
-/// adapter that does not declare it, and the policy applied instead.
+/// provider that does not declare it, and the policy applied instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Degradation {
     pub capability: Capability,
-    pub adapter: AdapterId,
+    pub adapter: ProviderId,
     pub policy: PolicyApplied,
     pub node: Option<NodeId>,
     pub at: Timestamp,

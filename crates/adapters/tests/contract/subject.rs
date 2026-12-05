@@ -9,11 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use tokio::signal::unix::{signal, Signal, SignalKind};
-use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter, MockAdapter};
+use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter, MockDriver};
 use yunta_core::port::{AgentEvent, ProviderRuntime, SessionOpenRequest};
-use yunta_core::rail::RailEvent;
-use yunta_core::{AdapterSettings, Capabilities, FenceLevel, RunTool, ToolNaming};
-use yunta_testkit_core::adapter::{drain_turn, turn_request, write_lines};
+use yunta_core::{Capabilities, FenceLevel, ProviderConfig, RunTool, ToolNaming};
+use yunta_testkit_core::adapter::{allow_all_broker, drain_turn, turn_request, write_lines};
 use yunta_testkit_core::stubs;
 
 use super::read_back::{mock_fixture, read_claude, read_codex};
@@ -95,8 +94,6 @@ pub struct Asks {
     pub sandbox: Option<String>,
     /// Whether the commands may reach the network.
     pub network: bool,
-    /// Each hook the CLI runs, with the seconds the CLI waits for it.
-    pub hooks: Vec<(RailEvent, u64)>,
     pub effort: Option<String>,
     pub model: Option<String>,
     /// Whether the CLI loads none of the person's own configuration.
@@ -105,14 +102,31 @@ pub struct Asks {
     pub instructions: Option<String>,
 }
 
-/// One CLI, or the mock standing for one, as the cases drive it.
+/// One driver, or the mock standing for one, as the cases drive it.
 #[async_trait::async_trait]
 pub trait Subject: Sync {
     /// The name a case reports under: `claude_code`, `codex` or `mock`.
     fn name(&self) -> &'static str;
 
-    /// The runtime this subject plays, built from `settings`.
-    fn adapter(&self, settings: AdapterSettings) -> Box<dyn ProviderRuntime>;
+    /// Whether this subject launches a CLI process with flags/settings that
+    /// `read_back` can inspect.
+    fn reads_cli_flags(&self) -> bool {
+        true
+    }
+
+    /// Whether this subject stages skills via worktree symlinks.
+    fn stages_worktree_skills(&self) -> bool {
+        true
+    }
+
+    /// Whether this subject discovers its session id from a stdout line
+    /// emitted during Turn 1 (rather than during `open_session`).
+    fn emits_open_from_turn_stream(&self) -> bool {
+        true
+    }
+
+    /// The runtime this subject plays, built from `config`.
+    fn adapter(&self, config: ProviderConfig) -> Box<dyn ProviderRuntime>;
 
     /// Plays `script` in `cwd` with `prompt`: the events the adapter emits,
     /// and the argv it was given.
@@ -169,11 +183,12 @@ impl Subject for MockSubject {
         "mock"
     }
 
-    fn adapter(&self, settings: AdapterSettings) -> Box<dyn ProviderRuntime> {
-        Box::new(MockAdapter::with_settings(
-            mock_fixture(&[idle()]),
-            settings,
-        ))
+    fn reads_cli_flags(&self) -> bool {
+        false
+    }
+
+    fn adapter(&self, config: ProviderConfig) -> Box<dyn ProviderRuntime> {
+        Box::new(MockDriver::with_config(mock_fixture(&[idle()]), config))
     }
 
     async fn play_with_prompt(
@@ -183,9 +198,9 @@ impl Subject for MockSubject {
         prompt: &str,
         script: &Script,
     ) -> Played {
-        let mock = MockAdapter::new(mock_fixture(std::slice::from_ref(script)));
+        let mock = MockDriver::new(mock_fixture(std::slice::from_ref(script)));
         let mut session = mock
-            .open_session(req)
+            .open_session(req, allow_all_broker())
             .await
             .expect("the scripted session opens");
         let turn = session
@@ -204,9 +219,9 @@ impl Subject for MockSubject {
         req: SessionOpenRequest,
         turns: &[Script],
     ) -> Vec<Played> {
-        let mock = MockAdapter::new(mock_fixture(turns));
+        let mock = MockDriver::new(mock_fixture(turns));
         let mut session = mock
-            .open_session(req)
+            .open_session(req, allow_all_broker())
             .await
             .expect("the scripted session opens");
         let argv = mock.argvs_seen().into_iter().next().unwrap_or_default();
@@ -226,8 +241,15 @@ impl Subject for MockSubject {
         played
     }
 
-    fn read_back(&self, played: &Played) -> Asks {
-        read_claude(played)
+    fn read_back(&self, _played: &Played) -> Asks {
+        Asks {
+            sandbox: None,
+            network: true,
+            effort: None,
+            model: None,
+            isolated: false,
+            instructions: None,
+        }
     }
 
     fn version(&self) -> &'static str {
@@ -235,7 +257,7 @@ impl Subject for MockSubject {
     }
 
     fn expected_capabilities(&self) -> Capabilities {
-        claude_capabilities()
+        mock_capabilities()
     }
 
     fn stub_var(&self, knob: &str) -> String {
@@ -249,12 +271,12 @@ impl Subject for ClaudeCodeSubject {
         "claude_code"
     }
 
-    fn adapter(&self, mut settings: AdapterSettings) -> Box<dyn ProviderRuntime> {
+    fn adapter(&self, mut config: ProviderConfig) -> Box<dyn ProviderRuntime> {
         catch_interrupt();
-        if settings.binary.is_none() {
-            settings.binary = Some(stubs::claude_code());
+        if config.command.is_none() {
+            config.command = Some(stubs::claude_code());
         }
-        Box::new(ClaudeCodeAdapter::new(&settings))
+        Box::new(ClaudeCodeAdapter::new(&config))
     }
 
     async fn play_with_prompt(
@@ -304,12 +326,12 @@ impl Subject for CodexSubject {
         "codex"
     }
 
-    fn adapter(&self, mut settings: AdapterSettings) -> Box<dyn ProviderRuntime> {
+    fn adapter(&self, mut config: ProviderConfig) -> Box<dyn ProviderRuntime> {
         catch_interrupt();
-        if settings.binary.is_none() {
-            settings.binary = Some(stubs::codex());
+        if config.command.is_none() {
+            config.command = Some(stubs::codex());
         }
-        Box::new(CodexAdapter::new(&settings))
+        Box::new(CodexAdapter::new(&config))
     }
 
     async fn play_with_prompt(
@@ -353,12 +375,11 @@ impl Subject for CodexSubject {
     }
 }
 
-/// What claude-code declares: every capability it has, with the run tools
-/// named the way its CLI lists them.
+/// What claude-code declares: filesystem fence and `McpPrefixed` run tools.
 pub(super) fn claude_capabilities() -> Capabilities {
     Capabilities {
         resume_session: true,
-        fence: FenceLevel::ToolCalls,
+        fence: FenceLevel::Filesystem,
         permission_profiles: true,
         custom_agents: true,
         usage_reporting: true,
@@ -380,10 +401,19 @@ fn codex_capabilities() -> Capabilities {
     }
 }
 
+/// What the mock driver declares by default: tool-call fence exercised via
+/// `PolicyBroker`, with `McpPrefixed` naming.
+fn mock_capabilities() -> Capabilities {
+    Capabilities {
+        fence: FenceLevel::ToolCalls,
+        ..claude_capabilities()
+    }
+}
+
 /// Plays one or more turns through the subject's scripted CLI, which streams
 /// them from a file and records its argv in another, both reached through the
 /// subject's knobs.
-async fn play_stub(
+pub(super) async fn play_stub(
     subject: &dyn Subject,
     cwd: &Path,
     mut req: SessionOpenRequest,
@@ -401,8 +431,8 @@ async fn play_stub(
         args_file.display().to_string(),
     );
     let mut session = subject
-        .adapter(AdapterSettings::default())
-        .open_session(req)
+        .adapter(ProviderConfig::default())
+        .open_session(req, allow_all_broker())
         .await
         .expect("the scripted session opens");
     let mut played = Vec::with_capacity(turns.len());
@@ -451,7 +481,7 @@ static INTERRUPT: Mutex<Option<Signal>> = Mutex::new(None);
 /// and a child cannot trap a signal it inherits as ignored. A caught signal is
 /// reset to its default at exec, so the CLI meets SIGINT as it does under the
 /// engine. The listener lives in a static, so it outlasts every test.
-fn catch_interrupt() {
+pub(super) fn catch_interrupt() {
     let mut held = INTERRUPT.lock().unwrap_or_else(PoisonError::into_inner);
     if held.is_none() {
         *held = Some(signal(SignalKind::interrupt()).expect("this process can catch SIGINT"));
