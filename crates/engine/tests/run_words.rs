@@ -213,7 +213,7 @@ fn holding(root: &std::path::Path, text: &str) -> Vec<std::path::PathBuf> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reader_of_a_runs_socket_gets_what_its_session_says() {
     let token = tokio_util::sync::CancellationToken::new();
-    let bench = Bench::new().with_cancel(token.clone());
+    let bench = Bench::with_run_id("run-words-reader").with_cancel(token.clone());
     let run_dir = bench.run_dir();
 
     let (report, (heard, socket)) = tokio::join!(bench.run(TALKS, SAYS_THEN_HOLDS), async {
@@ -246,7 +246,7 @@ async fn a_reader_of_a_runs_socket_gets_what_its_session_says() {
 async fn a_run_that_finishes_or_pauses_takes_its_socket_away() {
     for exit in [0, 1] {
         let marks = tempfile::tempdir().unwrap();
-        let bench = Bench::new();
+        let bench = Bench::with_run_id(&format!("run-words-close-{exit}"));
         let run_dir = bench.run_dir();
         let workflow = talks_then_holds(marks.path(), exit);
 
@@ -270,7 +270,7 @@ async fn a_run_that_finishes_or_pauses_takes_its_socket_away() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_next_engine_replaces_the_socket_a_crashed_one_left() {
     let marks = tempfile::tempdir().unwrap();
-    let bench = Bench::new();
+    let bench = Bench::with_run_id(&format!("run-words-replace-{}", std::process::id()));
     let run_dir = bench.run_dir();
     let left = expected_socket(&run_dir, bench.run_id.as_str());
     // A socket nobody serves, left where this run's socket goes after the

@@ -221,7 +221,7 @@
       "minLength": 1
     },
     "AdapterSettings": {
-      "description": "Adapter-specific settings: a portable binary override plus the\nreference config's opaque `adapter_settings` map — this is\nonly for what has NO portable expression; model/agent/permissions\nare typed request fields precisely so this stays small. Passed\nthrough to `SessionRequest.adapter_settings` untouched; the adapter\nvalidates what it can in `probe()` and rejects what it doesn't know.",
+      "description": "Adapter-specific settings: a portable binary override plus the\nreference config's opaque `adapter_settings` map — this is\nonly for what has NO portable expression; model/agent/permissions\nare typed request fields precisely so this stays small. Passed\nthrough to `SessionOpenRequest.adapter_settings` untouched; the adapter\nvalidates what it can in `probe()` and rejects what it doesn't know.",
       "type": "object",
       "properties": {
         "adapter_settings": {

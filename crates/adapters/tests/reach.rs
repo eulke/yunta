@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::net::TcpListener;
 
 use yunta_adapters::ClaudeCodeAdapter;
-use yunta_core::port::Adapter;
+use yunta_core::port::ProviderRuntime;
 use yunta_core::AdapterSettings;
 
 fn shell(name: &str, port: u16) -> BTreeMap<String, String> {

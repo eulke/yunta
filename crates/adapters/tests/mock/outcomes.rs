@@ -23,7 +23,12 @@ steps:
     )
     .unwrap();
 
-    let events = drain(mock.spawn(request(dir.path().to_path_buf())).await.unwrap()).await;
+    let events = drain(
+        mock.open_session(request(dir.path().to_path_buf()))
+            .await
+            .unwrap(),
+    )
+    .await;
 
     let usages: Vec<_> = events
         .iter()
@@ -61,7 +66,12 @@ steps:
     )
     .unwrap();
 
-    let events = drain(mock.spawn(request(dir.path().to_path_buf())).await.unwrap()).await;
+    let events = drain(
+        mock.open_session(request(dir.path().to_path_buf()))
+            .await
+            .unwrap(),
+    )
+    .await;
 
     assert!(
         events.contains(&AgentEvent::RunToolRejected {
@@ -95,7 +105,12 @@ async fn a_limited_claude_session_ends_on_the_limit_and_the_reset_it_names() {
     ))
     .unwrap();
 
-    let events = drain(mock.spawn(request(dir.path().to_path_buf())).await.unwrap()).await;
+    let events = drain(
+        mock.open_session(request(dir.path().to_path_buf()))
+            .await
+            .unwrap(),
+    )
+    .await;
 
     let reset = jiff::Timestamp::from_second(RESETS_AT).ok();
     assert!(
@@ -119,7 +134,12 @@ async fn a_codex_limit_names_no_reset() {
 
     let dir = tempfile::tempdir().unwrap();
     let mock = MockAdapter::from_yaml("dialect: codex\noutcome: { type: limited }\n").unwrap();
-    let events = drain(mock.spawn(request(dir.path().to_path_buf())).await.unwrap()).await;
+    let events = drain(
+        mock.open_session(request(dir.path().to_path_buf()))
+            .await
+            .unwrap(),
+    )
+    .await;
 
     assert!(
         matches!(
@@ -139,10 +159,14 @@ async fn a_hung_session_never_produces_a_second_event_on_its_own() {
     let fixture = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
 
     let mut session = fixture
-        .spawn(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()))
         .await
         .unwrap();
-    let mut stream = session.events();
+    let mut turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    let mut stream = turn.events();
 
     assert!(matches!(
         stream.next().await,
@@ -161,12 +185,16 @@ async fn killing_a_hung_session_before_draining_ends_the_stream_with_no_terminal
     let fixture = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
 
     let mut session = fixture
-        .spawn(request(dir.path().to_path_buf()))
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let turn = session
+        .send_turn(turn_request("do the thing"))
         .await
         .unwrap();
     session.kill().await.unwrap();
 
-    let events = tokio::time::timeout(Duration::from_millis(200), drain(session))
+    let events = tokio::time::timeout(Duration::from_millis(200), drain_turn(turn))
         .await
         .expect("kill should let the session wind down promptly");
 

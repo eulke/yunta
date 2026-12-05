@@ -41,6 +41,7 @@ mod process_group_runs;
 mod process_kill;
 mod process_mark;
 mod process_start;
+mod process_stdio;
 mod process_tail;
 mod process_tree;
 mod project_commands;

@@ -45,7 +45,7 @@ nodes:{before}
 /// breaks what the suite checks.
 fn session(breaks: bool) -> String {
     let broken = if breaks {
-        "\n      - { path: broken.txt, content: broken }"
+        "\n          - { path: broken.txt, content: broken }"
     } else {
         ""
     };
@@ -53,9 +53,11 @@ fn session(breaks: bool) -> String {
         "\
 dialect: claude-code
 sessions:
-  - effects:
-      - {{ path: made.txt, content: made }}{broken}
-    outcome: {{ type: completed, summary: made }}
+  - turns:
+      - effects:
+          - {{ path: made.txt, content: made }}{broken}
+        outcome: {{ type: completed, summary: made }}
+      - outcome: {{ type: completed, summary: unchanged }}
 "
     )
 }
@@ -116,7 +118,9 @@ async fn a_post_check_records_the_suite_waiting_while_the_task_s_criterion_is_re
     let sessions = "\
 dialect: claude-code
 sessions:
-  - outcome: { type: completed, summary: nothing made }
+  - turns:
+      - outcome: { type: completed, summary: nothing made }
+      - outcome: { type: completed, summary: unchanged }
 ";
     let RunReport { terminal, .. } = bench
         .run_with_config(&workflow("[made.txt]", ""), sessions, &config())

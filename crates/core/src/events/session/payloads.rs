@@ -14,12 +14,9 @@ use crate::fence::Coverage;
 use crate::hash::ContentHash;
 use crate::ids::{AdapterId, AgentName, ModelName, SessionId, TaskId};
 use crate::port::{PermissionProfile, Policy, PolicyApplied};
-use crate::rail::hook::RailFailureCause;
-use crate::rail::RailEvent;
 use crate::{Capabilities, Capability};
 
 pub use super::usage::TokenUsage;
-pub use crate::rail::timing::RailSummaryPayload;
 
 /// The closed reason a run tool call failed, without adapter error text:
 /// `approval_blocked`, the call never reached the server because the CLI
@@ -201,87 +198,6 @@ pub struct WriteRefusedPayload {
 impl WriteRefusedPayload {
     pub fn new(session_id: SessionId, target: ToolTarget) -> Self {
         WriteRefusedPayload { session_id, target }
-    }
-}
-
-/// What the engine formatted the moment a session wrote it. The formatters
-/// of one write share the rail's format window, and one still running when
-/// it closes is cut: `-2` and `timed_out`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct WriteFormattedPayload {
-    /// The session that wrote them.
-    pub session_id: SessionId,
-    /// The project command that formatted them.
-    pub run: crate::ids::CommandName,
-    /// Every file it was handed, relative to the worktree.
-    pub paths: Vec<std::path::PathBuf>,
-    /// The ones whose content it changed.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub changed: Vec<std::path::PathBuf>,
-    /// How the command exited; `-2` when the window cut it.
-    pub exit_code: i32,
-    /// How long the command took, which the session waited.
-    pub duration_ms: u64,
-    /// What the command printed, redacted and kept under its hash. Absent
-    /// when the store did not keep it, and in logs written before this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<ContentHash>,
-    /// Whether the bound stopped the command before it finished.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub timed_out: bool,
-}
-
-/// A failure of the rail, with the moment it was for and its closed cause.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct RailFailedPayload {
-    /// The session the failure belongs to; absent when no session does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<SessionId>,
-    /// The moment the failed call was for; absent when none could be read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event: Option<RailEvent>,
-    /// The closed reason the rail failed.
-    pub cause: RailFailureCause,
-}
-
-/// A session that asked to stop with work its close would not take, told
-/// why and sent back to it — at most once for one state of that work.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct StopRefusedPayload {
-    pub session_id: SessionId,
-    /// What the work stood at: the tree the session left and, for a
-    /// node's own session, what the run holds of the documents it owes.
-    pub state: ContentHash,
-    /// What kept the work from closing, in the order the close judges it.
-    pub why: Vec<StopRefusal>,
-    /// The task a loop's session works; absent for a node's own session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<TaskId>,
-}
-
-/// One reason a session's work would not close.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum StopRefusal {
-    /// A criterion of its task is red, or a guard after one waits.
-    CriteriaRed,
-    /// It changed a path outside its scope.
-    OutsideScope,
-    /// A document its node declares was never handed over.
-    ArtifactMissing,
-    /// A document was handed over, and the close would refuse it.
-    ArtifactRefused,
-}
-
-impl StopRefusal {
-    /// The word the log and a reader call it by.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            StopRefusal::CriteriaRed => "criteria_red",
-            StopRefusal::OutsideScope => "outside_scope",
-            StopRefusal::ArtifactMissing => "artifact_missing",
-            StopRefusal::ArtifactRefused => "artifact_refused",
-        }
     }
 }
 

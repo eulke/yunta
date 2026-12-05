@@ -75,7 +75,7 @@ pub struct EngineProcessFile {
 }
 
 mod write;
-pub use write::{register, ProcessRegistry};
+pub use write::{keep_groups, register, PgidRegistration, ProcessRegistry};
 
 /// Where a run's registry lives: `run.dir/scratch/engine.json`.
 pub fn registry_path(run_dir: &Path) -> PathBuf {

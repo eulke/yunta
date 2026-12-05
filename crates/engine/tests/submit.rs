@@ -265,19 +265,21 @@ async fn a_structural_problem_is_reported_with_its_path() {
     let fixture = r#"
 dialect: claude-code
 sessions:
-  - steps:
-      - type: run_tool
-        tool: yunta_submit_tasks
-        expect: refused
-        arguments:
-          document:
-            tasks:
-              - id: alpha
-                title: "First"
-                scope: "src/alpha/**"
-                criteria:
-                  - cmd: "cargo test alpha"
-    outcome: { type: completed, summary: "gave up" }
+  - turns:
+      - steps:
+          - type: run_tool
+            tool: yunta_submit_tasks
+            expect: refused
+            arguments:
+              document:
+                tasks:
+                  - id: alpha
+                    title: "First"
+                    scope: "src/alpha/**"
+                    criteria:
+                      - cmd: "cargo test alpha"
+        outcome: { type: completed, summary: "gave up" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#;
     bench.run(PLAN_NODE, fixture).await;
 
@@ -766,14 +768,14 @@ async fn a_session_that_never_listed_its_run_tools_is_reported() {
     };
     assert_eq!(
         degraded(
-            "dialect: claude-code\nlists_tools: false\nsessions:\n  - outcome: { type: completed, summary: done }\n"
+            "dialect: claude-code\nlists_tools: false\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n"
         )
         .await,
         1
     );
     assert_eq!(
         degraded(
-            "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n"
+            "dialect: claude-code\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n"
         )
         .await,
         0,
@@ -784,15 +786,16 @@ async fn a_session_that_never_listed_its_run_tools_is_reported() {
 #[tokio::test]
 async fn a_session_that_holds_none_of_its_run_tools_is_reported_when_its_session_ends() {
     let bench = Bench::new();
-    // The server is mounted and the session holds not one of its tools —
-    // what a client that refuses the tool list leaves behind. The node
-    // can only end owing the document it declares, so the cause is on
-    // the log when the session ends, before the node fails.
+    // The server is mounted and the session holds not one of its tools — what a client that
+    // refuses the tool list leaves behind. The node can only end owing the document it
+    // declares, so the cause is on the log when the session ends, before the node fails.
     let fixture = r#"
 dialect: claude-code
 lists_tools: false
 sessions:
-  - outcome: { type: completed, summary: "nothing to submit with" }
+  - turns:
+      - outcome: { type: completed, summary: "nothing to submit with" }
+      - outcome: { type: completed, summary: "unchanged" }
 "#;
 
     let RunReport { terminal, state } = bench.run(PLAN_NODE, fixture).await;
@@ -842,7 +845,7 @@ async fn a_listed_session_is_not_degraded_by_the_cli_count() {
     let _ = bench
         .run(
             PLAN_NODE,
-            "dialect: claude-code\nsessions:\n  - outcome: { type: completed, summary: done }\n",
+            "dialect: claude-code\nsessions:\n  - turns:\n      - outcome: { type: completed, summary: done }\n      - outcome: { type: completed, summary: unchanged }\n",
         )
         .await;
     let degraded = bench.events().iter().any(|event| {

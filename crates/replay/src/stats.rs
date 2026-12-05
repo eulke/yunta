@@ -46,8 +46,6 @@ use jiff::Timestamp;
 
 use crate::{FindingActivity, RunState, Submissions, TimeSpent};
 use yunta_core::events::{NodeRecord, Spend, Suspensions, TokenUsage, UnknownKindCount};
-use yunta_core::rail::timing::Histogram;
-use yunta_core::rail::RailEvent;
 use yunta_core::{ModelName, Node, NodeId, RunnerName, Workflow};
 
 /// One node's contribution to a run's stats — declaration order (`parallel`
@@ -174,9 +172,6 @@ pub struct RunStats {
     pub findings_effective: u64,
     /// How many of those a proof or a person settled.
     pub findings_settled: u64,
-    /// How long the rail's calls took at each moment, merged over every
-    /// session of the run; empty when no rail call was made.
-    pub rails: BTreeMap<RailEvent, Histogram>,
 }
 
 impl RunStats {
@@ -262,7 +257,6 @@ fn observed(state: &RunState, workflow: &Workflow, observed_at: Option<Timestamp
         findings_by_node: activity.findings_by_node.clone(),
         findings_effective: state.findings.effective().len() as u64,
         findings_settled: findings_settled(state),
-        rails: activity.rails.clone(),
     }
 }
 

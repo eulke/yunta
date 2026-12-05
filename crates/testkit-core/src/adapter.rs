@@ -18,15 +18,18 @@ use yunta_core::rail::{RailCommand, RailEndpoint};
 use futures::StreamExt;
 use yunta_core::events::SessionExit;
 use yunta_core::port::session::SessionEnv;
-use yunta_core::port::{AgentEvent, AgentSession, Budget, PermissionProfile, SessionRequest};
+use yunta_core::port::{
+    AgentEvent, AgentSession, Budget, PermissionProfile, ProviderRuntime, SessionOpenRequest, Turn,
+    TurnRequest,
+};
 use yunta_core::process::signal::{liveness, Liveness};
 use yunta_core::{Confinement, ConfinementInput, EditSandbox, Pid, Unbuildable};
 
-/// A session request with nothing declared: the baseline a test varies
+/// A session open request with nothing declared: the baseline a test varies
 /// one field of, so what it asserts about is the field it set. Its
 /// confinement is the edit session a node that declares nothing gets
 /// under the default network.
-pub fn request(cwd: PathBuf) -> SessionRequest {
+pub fn request(cwd: PathBuf) -> SessionOpenRequest {
     let cwd_scratch = cwd.join(".yunta-scratch");
     // An edit session with its network open is always buildable, so the
     // base request never refuses.
@@ -42,13 +45,11 @@ pub fn request(cwd: PathBuf) -> SessionRequest {
         git_register: None,
     })
     .expect("an edit session with its network open is buildable");
-    SessionRequest {
-        prompt: "do the thing".to_string(),
+    SessionOpenRequest {
         cwd,
         model: None,
         agent: None,
         effort: None,
-        formats: false,
         cli_config: yunta_core::CliConfig::Inherit,
         confinement,
         env: SessionEnv::default(),
@@ -80,7 +81,7 @@ pub fn request(cwd: PathBuf) -> SessionRequest {
 /// network a test states, the way the engine resolves one for a session
 /// with no shared directories. Its artifact directory is the request's.
 pub fn confine(
-    req: &mut SessionRequest,
+    req: &mut SessionOpenRequest,
     profile: PermissionProfile,
     edit: EditSandbox,
     scoped: bool,
@@ -100,9 +101,50 @@ pub fn confine(
     Ok(())
 }
 
-/// Every event `session` produces, to the end of its stream.
+/// A turn request with `prompt` and the default budget.
+pub fn turn_request(prompt: impl Into<String>) -> TurnRequest {
+    TurnRequest {
+        prompt: prompt.into(),
+        budget: Budget::default(),
+    }
+}
+
+/// Every event `turn` produces, to the end of its stream.
+pub async fn drain_turn(mut turn: Box<dyn Turn>) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    let mut stream = turn.events();
+    while let Some(event) = stream.next().await {
+        events.push(event);
+    }
+    events
+}
+
+/// Sends one turn with `prompt` on `session` and drains its events to the end.
+pub async fn run_turn(
+    session: &mut dyn AgentSession,
+    prompt: impl Into<String>,
+) -> yunta_core::Result<Vec<AgentEvent>> {
+    let turn = session.send_turn(turn_request(prompt)).await?;
+    Ok(drain_turn(turn).await)
+}
+
+/// Opens a session on `runtime`, sends one turn with `prompt`, and drains its
+/// events to the end.
+pub async fn open_and_drain_turn(
+    runtime: &dyn ProviderRuntime,
+    req: SessionOpenRequest,
+    prompt: impl Into<String>,
+) -> yunta_core::Result<Vec<AgentEvent>> {
+    let mut session = runtime.open_session(req).await?;
+    run_turn(&mut *session, prompt).await
+}
+
+/// Sends one baseline turn on `session` and drains every event it produces, to
+/// the end of the turn's stream.
 pub async fn drain(mut session: Box<dyn AgentSession>) -> Vec<AgentEvent> {
-    to_the_end(&mut session).await
+    run_turn(&mut *session, "do the thing")
+        .await
+        .expect("baseline turn opens")
 }
 
 /// The same, and how the session's process ended — the pair the engine
@@ -111,18 +153,9 @@ pub async fn drain(mut session: Box<dyn AgentSession>) -> Vec<AgentEvent> {
 pub async fn drain_for_exit(
     mut session: Box<dyn AgentSession>,
 ) -> yunta_core::Result<(Vec<AgentEvent>, Option<SessionExit>)> {
-    let events = to_the_end(&mut session).await;
+    let events = run_turn(&mut *session, "do the thing").await?;
     let exit = session.exit().await?;
     Ok((events, exit))
-}
-
-async fn to_the_end(session: &mut Box<dyn AgentSession>) -> Vec<AgentEvent> {
-    let mut events = Vec::new();
-    let mut stream = session.events();
-    while let Some(event) = stream.next().await {
-        events.push(event);
-    }
-    events
 }
 
 /// Writes `lines` as a file under `dir`, newline-terminated — what a

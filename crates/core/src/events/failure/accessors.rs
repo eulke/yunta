@@ -270,6 +270,7 @@ impl Failure {
                     TaskCause::CarriedWorkNoLongerApplies { .. } => false,
                     TaskCause::CommandDenied { .. } | TaskCause::ScopeDecisionOwed => false,
                     TaskCause::CriterionUnpassable { .. } => false,
+                    TaskCause::TokenBudget { .. } | TaskCause::TimedOut { .. } => false,
                 };
                 let every = !stopped.is_empty() && stopped.iter().all(owed);
                 every.then_some(stopped.len())

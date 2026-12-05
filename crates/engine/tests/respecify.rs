@@ -40,18 +40,20 @@ const SAYS_HI: &str = "test \"$(cat greeting.txt 2>/dev/null)\" = Hi\n";
 /// the test that wants Hello.
 fn departing_from_the_test() -> String {
     "  - match_prompt_contains: \"Implement your task\"
-    effects:
-      - { path: greeting.txt, content: Hi }
-    steps:
-      - type: run_tool
-        tool: yunta_declare_deviation
-        arguments:
-          kind: departure
-          from: { criterion: \"sh tests/greet.sh\" }
-          planned: \"the greeting says Hello\"
-          instead: \"it says Hi\"
-          why: \"the brief asks for Hi\"
-    outcome: { type: completed, summary: wrote-hi }
+    turns:
+      - effects:
+          - { path: greeting.txt, content: Hi }
+        steps:
+          - type: run_tool
+            tool: yunta_declare_deviation
+            arguments:
+              kind: departure
+              from: { criterion: \"sh tests/greet.sh\" }
+              planned: \"the greeting says Hello\"
+              instead: \"it says Hi\"
+              why: \"the brief asks for Hi\"
+        outcome: { type: completed, summary: wrote-hi }
+      - outcome: { type: completed, summary: unchanged }
 "
     .to_string()
 }
@@ -62,7 +64,7 @@ fn rewriting(rewritten: &str) -> String {
     plan_session(PLAN)
         + &specifying(&[(&spec_of("greet", GREETS, "sh tests/greet.sh"), true)])
         + &departing_from_the_test()
-        + &specifying(&[(rewritten, true)])
+        + &respecifying(&[(rewritten, true)])
 }
 
 /// Approves, accepts the departure saying what the test should hold,
@@ -138,22 +140,17 @@ async fn the_spec_session_is_told_the_departure_and_what_the_person_said() {
         )
         .await;
 
-    let requests = bench.mock().requests_seen();
-    let again = requests
+    let prompts = bench.mock().prompts_seen();
+    let again = prompts
         .iter()
-        .filter(|request| request.prompt.contains("Write the tests"))
-        .nth(1)
+        .find(|prompt| prompt.contains("Write those tasks' tests again"))
         .expect("the spec writer ran again");
     for told in [
         "task `greet` departs from the criterion `sh tests/greet.sh`",
         "its work instead it says Hi",
         "the person said: the greeting says Hi",
     ] {
-        assert!(
-            again.prompt.contains(told),
-            "`{told}` is missing from:\n{}",
-            again.prompt
-        );
+        assert!(again.contains(told), "`{told}` is missing from:\n{again}");
     }
 }
 
@@ -211,7 +208,7 @@ async fn a_respecification_with_a_task_done_runs_only_the_tests_written_again() 
       - { path: hello.txt, content: hello }
     outcome: { type: completed, summary: hello }
 " + &departing_from_the_test()
-        + &specifying(&[(&both(SAYS_HI), true)]);
+        + &respecifying(&[(&both(SAYS_HI), true)]);
     let bench = Bench::new();
     let RunReport { terminal, state } = bench
         .run_with_interaction(&approved_loop(), &fixture, &approving_twice())
@@ -325,7 +322,7 @@ async fn a_spec_written_again_that_changes_another_tasks_spec_is_refused_naming_
       - { path: hello.txt, content: hello }
     outcome: { type: completed, summary: hello }
 " + &departing_from_the_test()
-        + &specifying(&[(&rewrites_hello, false), (&both(SAYS_HI), true)]);
+        + &respecifying(&[(&rewrites_hello, false), (&both(SAYS_HI), true)]);
     let bench = Bench::new();
     let RunReport { terminal, .. } = bench
         .run_with_interaction(&approved_loop(), &fixture, &approving_twice())
@@ -341,7 +338,7 @@ async fn a_spec_written_again_that_gives_the_task_the_same_tests_is_refused() {
     let fixture = plan_session(PLAN)
         + &specifying(&[(&same, true)])
         + &departing_from_the_test()
-        + &specifying(&[
+        + &respecifying(&[
             (&same, false),
             (&spec_of("greet", SAYS_HI, "sh tests/greet.sh"), true),
         ]);

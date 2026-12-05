@@ -7,11 +7,11 @@
 
  implement · loop                                   executor on mock/mock-model
 
- ⠼ task-1  Write the greeting · attempt 1
+ ⠸ task-1  Write the greeting · attempt 1
    proved   red
    by      test -f greeting.txt
 
- ⠼ task-2  Write the farewell · attempt 1
+ ⠸ task-2  Write the farewell · attempt 1
    proved   red
    by      test -f farewell.txt
 

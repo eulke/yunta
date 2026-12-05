@@ -1,6 +1,3 @@
-use std::collections::BTreeMap;
-use std::time::Duration;
-
 use surco::paint::PaintExt;
 
 use yunta_core::events::{
@@ -11,10 +8,7 @@ use yunta_core::events::{
     PromotionSignaledPayload, RerouteOrigin, RunEvent, SessionEvent, StoredEvent,
 };
 use yunta_core::events::{Claim, Escalation, FailureMenu, GateEvent, GateOption, Menu};
-use yunta_core::events::{FindingEvent, RailFailedPayload, RailSummaryPayload, TokenUsage};
-use yunta_core::rail::hook::RailFailureCause;
-use yunta_core::rail::timing::Histogram;
-use yunta_core::rail::RailEvent;
+use yunta_core::events::{FindingEvent, TokenUsage};
 use yunta_core::reserved::ReservedOption;
 use yunta_core::NonEmpty;
 use yunta_replay::frame::chronicle as derive_chronicle;
@@ -328,77 +322,6 @@ fn every_kind_earns_its_words_once() {
             "`{kind}` reached a reader as a Rust value: {said:?}"
         );
     }
-}
-
-/// A formatter the engine stopped at its bound is a stopped command, not a
-/// failed one: its recorded code is the one a stopped command gets, so the
-/// line says it was stopped and names no exit code.
-#[test]
-fn a_formatter_stopped_at_its_bound_reads_as_stopped_not_as_a_failed_exit() {
-    let stopped = yunta_core::events::WriteFormattedPayload {
-        session_id: "s1".into(),
-        run: "fmt".into(),
-        paths: vec!["a.rs".into()],
-        changed: Vec::new(),
-        exit_code: -2,
-        duration_ms: 5_000,
-        output: None,
-        timed_out: true,
-    };
-    assert_eq!(
-        said_for(EventPayload::Session(SessionEvent::WriteFormatted(stopped))),
-        "run: `fmt` was stopped while formatting what it wrote"
-    );
-}
-
-/// A failed call of the rail says the moment it was for and the cause the
-/// log closed it under.
-#[test]
-fn a_rail_failure_says_its_moment_and_cause() {
-    let failed = EventPayload::Session(SessionEvent::RailFailed(RailFailedPayload {
-        session_id: Some("s1".into()),
-        event: Some(RailEvent::BeforeWrite),
-        cause: RailFailureCause::Timeout,
-    }));
-    assert_eq!(
-        said_for(failed),
-        "run: rail failed before a write: no answer within its window"
-    );
-
-    let unread = EventPayload::Session(SessionEvent::RailFailed(RailFailedPayload {
-        session_id: None,
-        event: None,
-        cause: RailFailureCause::Decode,
-    }));
-    assert_eq!(
-        said_for(unread),
-        "run: rail failed: a call the engine could not read"
-    );
-}
-
-/// What the rail heard of a session is a record, not a failure: it says how
-/// many calls it answered and the model it heard.
-#[test]
-fn a_rail_summary_says_its_calls_and_model() {
-    let observed = |calls: u32| {
-        let mut histogram = Histogram::default();
-        for _ in 0..calls {
-            histogram.observe(Duration::from_millis(3));
-        }
-        histogram
-    };
-    let summary = EventPayload::Session(SessionEvent::RailSummary(RailSummaryPayload {
-        session_id: "s1".into(),
-        model: Some("claude-haiku-4-5".into()),
-        moments: BTreeMap::from([
-            (RailEvent::BeforeWrite, observed(4)),
-            (RailEvent::AfterWrite, observed(3)),
-        ]),
-    }));
-    assert_eq!(
-        said_for(summary),
-        "run: the rail answered 7 calls, model claude-haiku-4-5"
-    );
 }
 
 mod calls;

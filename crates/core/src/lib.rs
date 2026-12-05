@@ -11,7 +11,8 @@
 //!   `persisted`, and `receipt`, built from the log alone; `run_dir`, where a
 //!   reader finds what a run holds under its directory.
 //! - What a session may call and write: `port`, `capabilities`, `run_tool`,
-//!   `confinement`, `protected`, `glob`, `fence`, `rail` and `expansion`.
+//!   `confinement`, `protected`, `glob`, `fence`, `rail`, `format` and
+//!   `expansion`.
 //! - What Yunta found by reading, for a page to say: `pack_audit`, what a
 //!   pack's own workflows would do, and `detected`, what a repository and the
 //!   machine it is on answer for.
@@ -64,6 +65,7 @@ pub mod events;
 pub mod expansion;
 pub mod fence;
 mod findings;
+pub mod format;
 mod glob;
 pub mod graph;
 mod hash;
@@ -128,6 +130,7 @@ pub use findings::{
     FindingEntry, FindingsFile, FoundEntry, HeldEntry, HeldFindings, InvalidLocation, LineRange,
     Location, ProposedCriterionEntry, RelativePath, Withdrawal,
 };
+pub use format::FormatNote;
 pub use glob::{
     listed_globs, might_overlap, reaches_any, scope_globset, InvalidScopeGlob, ScopeGlob,
 };

@@ -204,7 +204,9 @@ nodes:
         "tasks:\n{}",
         task_yaml("T001", "Impossible", "missing.txt", "test -f missing.txt")
     ));
-    fixture.push_str("  - outcome: { type: completed, summary: \"attempt 1\" }\n");
+    fixture.push_str(
+        "  - turns:\n      - outcome: { type: completed, summary: \"attempt 1\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n",
+    );
 
     let RunReport { terminal, state } = bench.run(workflow, &fixture).await;
 
@@ -513,7 +515,7 @@ nodes:
     // and the task blocks.
     for _ in 0..2 {
         fixture.push_str(
-            "  - match_prompt_contains: \"task-b\"\n    effects:\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-b }\n",
+            "  - match_prompt_contains: \"task-b\"\n    turns:\n      - effects:\n          - { path: b.txt, content: \"b\" }\n        outcome: { type: completed, summary: did-b }\n      - outcome: { type: completed, summary: unchanged }\n",
         );
     }
 

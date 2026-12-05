@@ -145,15 +145,27 @@ pub fn session_token_budget(cap: u64, spent: u64, non_terminal_nodes: usize) -> 
     remaining.min(cap / non_terminal_nodes.max(1) as u64)
 }
 
+/// Cumulative budget seed for a node's session or task cycle: the node's
+/// allocated cap across attempts, what the node already spent before this
+/// invocation, and the remaining budget for the next session.
+pub(crate) struct SessionBudget {
+    pub(crate) initial: yunta_core::port::Budget,
+    pub(crate) prior_tokens: yunta_core::events::TokenUsage,
+    pub(crate) remaining: Result<yunta_core::port::Budget, crate::task_cycle::BudgetExhausted>,
+}
+
 impl RunCtx<'_> {
-    /// The [`Budget`](yunta_core::port::Budget) for one agent session: an equal
-    /// share of the remaining run cap
-    /// ([`session_token_budget`]'s policy). Unlimited — exactly
-    /// the pre-limits behavior — when no cap is declared, or when a
-    /// human already answered `continue` this invocation (their lift
-    /// must not resurface as a zero-token session budget). `timeout` is
+    /// The [`SessionBudget`] for one node's next session or task cycle: an
+    /// equal share of the remaining run cap ([`session_token_budget`]'s policy)
+    /// carried cumulatively over prior spend on `node`. Unlimited — exactly
+    /// the pre-limits behavior — when no cap is declared, or when a human
+    /// already answered `continue` this invocation (their lift must not
+    /// resurface as a zero-token session budget). `timeout` is
     /// `defaults.timeout_minutes` on every path, cap or no cap.
-    pub(crate) async fn session_budget(&self) -> Result<yunta_core::port::Budget, RunError> {
+    pub(crate) async fn session_budget(
+        &self,
+        node: &yunta_core::NodeId,
+    ) -> Result<SessionBudget, RunError> {
         // `defaults.timeout_minutes` applies on every path — time the
         // host is awake is orthogonal to the token cap and to a human's
         // `continue`.
@@ -162,10 +174,7 @@ impl RunCtx<'_> {
             .budget_lifted
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Ok(yunta_core::port::Budget {
-                timeout,
-                ..Default::default()
-            });
+            return Ok(unlimited_session_budget(timeout));
         }
         let Some(cap) = self
             .manifest
@@ -174,11 +183,17 @@ impl RunCtx<'_> {
             .as_ref()
             .and_then(|limits| limits.max_tokens_per_run)
         else {
-            return Ok(yunta_core::port::Budget {
-                timeout,
-                ..Default::default()
-            });
+            return Ok(unlimited_session_budget(timeout));
         };
+        self.capped_session_budget(node, cap, timeout).await
+    }
+
+    async fn capped_session_budget(
+        &self,
+        node: &yunta_core::NodeId,
+        cap: u64,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<SessionBudget, RunError> {
         let state = self.run_view().await?.state;
         // A run whose adapter reports no usage cannot count what it
         // spends, so it does not hand sessions a cap it has no way to
@@ -187,30 +202,65 @@ impl RunCtx<'_> {
             .degradations
             .already_stated(yunta_core::Capability::UsageReporting)
         {
-            return Ok(yunta_core::port::Budget {
-                timeout,
-                ..Default::default()
-            });
+            return Ok(unlimited_session_budget(timeout));
         }
-        Ok(yunta_core::port::Budget {
-            max_tokens: Some(session_token_budget(
-                cap,
-                state.spend().so_far().total(),
-                self.nodes_still_owed(&state),
-            )),
+        let run_spent = state.spend().so_far();
+        let node_spent = state
+            .nodes
+            .get(node)
+            .map(|record| record.spend.so_far())
+            .unwrap_or_default();
+        let remaining_share =
+            session_token_budget(cap, run_spent.total(), self.nodes_still_owed(&state));
+        let other_spent = run_spent.total().saturating_sub(node_spent.total());
+        let node_ceiling = cap.saturating_sub(other_spent);
+        let initial_max = node_spent
+            .total()
+            .saturating_add(remaining_share)
+            .min(node_ceiling);
+        let initial = yunta_core::port::Budget {
+            max_tokens: Some(initial_max),
             timeout,
+        };
+        let remaining =
+            crate::task_cycle::remaining_budget(&initial, &node_spent, std::time::Duration::ZERO);
+        Ok(SessionBudget {
+            initial,
+            prior_tokens: node_spent,
+            remaining,
         })
     }
 
-    /// How many of the nodes this run reaches are short of a terminal —
-    /// what the remaining cap is shared among.
+    /// How many token-spending nodes this run reaches are short of a terminal —
+    /// what the remaining cap is shared among. Non-agent nodes (`gate`, `bash`,
+    /// `check`, `executor`, `pull_request`) open no sessions and claim no share.
     fn nodes_still_owed(&self, state: &yunta_replay::RunState) -> usize {
-        yunta_replay::modes::reached(
-            &self.manifest.workflow,
-            state.run.mode(),
-            state.run.left_out(),
-        )
+        count_nodes_still_owed(&self.manifest.workflow, state)
+    }
+}
+
+fn unlimited_session_budget(timeout: Option<std::time::Duration>) -> SessionBudget {
+    let initial = yunta_core::port::Budget {
+        timeout,
+        ..Default::default()
+    };
+    let prior_tokens = yunta_core::events::TokenUsage::default();
+    let remaining =
+        crate::task_cycle::remaining_budget(&initial, &prior_tokens, std::time::Duration::ZERO);
+    SessionBudget {
+        initial,
+        prior_tokens,
+        remaining,
+    }
+}
+
+fn count_nodes_still_owed(
+    workflow: &yunta_core::Workflow,
+    state: &yunta_replay::RunState,
+) -> usize {
+    yunta_replay::modes::reached(workflow, state.run.mode(), state.run.left_out())
         .into_iter()
+        .filter(|node| spends_tokens(&node.kind))
         .filter(|node| {
             !matches!(
                 state.nodes.state(&node.id),
@@ -218,5 +268,107 @@ impl RunCtx<'_> {
             )
         })
         .count()
+        .max(1)
+}
+
+fn spends_tokens(kind: &yunta_core::NodeKind) -> bool {
+    match kind {
+        yunta_core::NodeKind::Prompt { .. }
+        | yunta_core::NodeKind::Loop { .. }
+        | yunta_core::NodeKind::Workflow { .. }
+        | yunta_core::NodeKind::Parallel { .. } => true,
+        yunta_core::NodeKind::Bash { .. }
+        | yunta_core::NodeKind::Check(_)
+        | yunta_core::NodeKind::Executor { .. }
+        | yunta_core::NodeKind::Gate { .. }
+        | yunta_core::NodeKind::PullRequest { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use yunta_core::{CheckBuiltin, LoopUntil, NodeKind, PromptSource, Workflow};
+
+    fn workflow_with_non_agent_nodes() -> Workflow {
+        yunta_core::yaml::parse(
+            r#"
+name: mixed
+nodes:
+  - { id: a, kind: prompt, runner: executor, prompt: "first" }
+  - { id: g, kind: gate, assignee: lead, depends_on: [a] }
+  - { id: sh, kind: bash, run: "true", depends_on: [g] }
+  - { id: chk, kind: check, builtin: baseline_compare, depends_on: [sh] }
+  - { id: ex, kind: executor, executor: probe, depends_on: [chk] }
+  - { id: b, kind: prompt, runner: executor, prompt: "second", depends_on: [ex] }
+  - { id: pr, kind: pull_request, title: "Ship", depends_on: [b] }
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn non_agent_nodes_are_excluded_from_owed_token_shares() {
+        let workflow = workflow_with_non_agent_nodes();
+        let state = yunta_replay::RunState::default();
+        assert_eq!(super::count_nodes_still_owed(&workflow, &state), 2);
+
+        let no_agent_workflow: Workflow = yunta_core::yaml::parse(
+            r#"
+name: gates-only
+nodes:
+  - { id: g, kind: gate, assignee: lead }
+  - { id: sh, kind: bash, run: "true", depends_on: [g] }
+"#,
+        )
+        .unwrap();
+        assert_eq!(super::count_nodes_still_owed(&no_agent_workflow, &state), 1);
+    }
+
+    #[test]
+    fn spends_tokens_classifies_every_node_kind() {
+        assert!(super::spends_tokens(&NodeKind::Prompt {
+            prompt: PromptSource::Inline(String::new()),
+        }));
+        assert!(super::spends_tokens(&NodeKind::Loop {
+            until: LoopUntil::AllTasksComplete,
+            prompt: PromptSource::Inline(String::new()),
+            concurrency: None,
+            scope_expansion: None,
+        }));
+        assert!(super::spends_tokens(&NodeKind::Workflow {
+            r#use: "child".into(),
+            inputs: Default::default(),
+            isolation: Default::default(),
+            mounts: Vec::new(),
+        }));
+        assert!(super::spends_tokens(&NodeKind::Parallel {
+            join: Default::default(),
+            coordination: Default::default(),
+            nodes: Vec::new(),
+        }));
+        assert!(!super::spends_tokens(&NodeKind::Bash {
+            run: yunta_core::RunCommand::from("true"),
+        }));
+        assert!(!super::spends_tokens(&NodeKind::Check(
+            CheckBuiltin::BaselineCompare,
+        )));
+        assert!(!super::spends_tokens(&NodeKind::Executor {
+            executor: "probe".into(),
+            with: Default::default(),
+            timeout_seconds: None,
+        }));
+        assert!(!super::spends_tokens(&NodeKind::Gate {
+            assignee: "lead".into(),
+            message: None,
+            options: Vec::new(),
+            on: Default::default(),
+            shows: Vec::new(),
+            external: None,
+        }));
+        assert!(!super::spends_tokens(&NodeKind::PullRequest {
+            title: "Ship".into(),
+            body: None,
+            receipt: None,
+        }));
     }
 }

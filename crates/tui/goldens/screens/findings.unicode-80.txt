@@ -19,6 +19,6 @@
  finding global-paths-ignore-yunta-home major: Global pack paths ignore the co…
  call    yunta_post_finding
 
- 25.2M tokens ▁▁▂▂▁█▁▁▁▁▁▁▁▁▁ · 1h02m at work · 38m51s waiting on you
+ 25.2M tokens ▁▁▂▂▁█▁▁▁▁▁▁▁▁▁ · 58m07s at work · 38m51s waiting on you
  ◆ EZRPE9 needs you: node `grill` failed: session `mock` refused…  · a go there
  j k finding · tab nodes · s stats · q field, it keeps going · ? keys

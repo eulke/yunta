@@ -322,10 +322,24 @@ fn unpassable_of(stopped: &[TaskStop]) -> Option<Failure> {
     (!unpassable.is_empty()).then_some(Failure::PlanUnpassable { unpassable })
 }
 
-/// What the tasks the ledger holds stopped end the loop on: the account's
-/// limit when a session hit one, and otherwise the stops themselves as data.
-/// `None` when no task stopped.
+/// What the tasks the ledger holds stopped end the loop on: a token/time
+/// budget stop, the account's limit when a session hit one, and otherwise the
+/// stops themselves as data. `None` when no task stopped.
 fn stopped_failure(stopped: Vec<TaskStop>) -> Option<Failure> {
+    let budget = stopped.iter().find_map(|stop| match &stop.cause {
+        TaskCause::TokenBudget { used, max } => Some(Failure::TokenBudget {
+            used: *used,
+            max: *max,
+        }),
+        TaskCause::TimedOut { after_ms, timed } => Some(Failure::TimedOut {
+            after_ms: *after_ms,
+            timed: timed.clone(),
+        }),
+        _ => None,
+    });
+    if let Some(budget) = budget {
+        return Some(budget);
+    }
     let limit = stopped.iter().find_map(|stop| match &stop.cause {
         TaskCause::SessionLimited(limit) => Some(limit.clone()),
         _ => None,

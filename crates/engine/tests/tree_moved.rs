@@ -97,7 +97,7 @@ fn missed_fixture() -> String {
     plan_session(&format!(
         "tasks:\n{}",
         task_yaml("task-1", "t1", "a1.txt", "test -f a1.txt")
-    )) + "  - match_prompt_contains: \"task-1\"\n    outcome: { type: completed, summary: missed }\n"
+    )) + "  - match_prompt_contains: \"task-1\"\n    turns:\n      - outcome: { type: completed, summary: missed }\n      - outcome: { type: completed, summary: unchanged }\n"
 }
 
 /// One attempt that makes the criterion pass.

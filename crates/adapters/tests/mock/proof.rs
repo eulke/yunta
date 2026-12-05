@@ -13,30 +13,44 @@ fn stubborn() -> MockAdapter {
         .unwrap()
 }
 
+async fn open_turn(
+    adapter: &MockAdapter,
+    cwd: &Path,
+) -> (
+    Box<dyn yunta_core::port::AgentSession>,
+    Box<dyn yunta_core::port::Turn>,
+) {
+    let mut session = adapter
+        .open_session(request(cwd.to_path_buf()))
+        .await
+        .unwrap();
+    let turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
+    (session, turn)
+}
+
 #[tokio::test]
 async fn interrupt_and_kill_are_observably_different() {
     let dir = tempfile::tempdir().unwrap();
 
     // An ordered stop the session ignores: the stream stays open.
-    let mut session = stubborn()
-        .spawn(request(dir.path().to_path_buf()))
-        .await
-        .unwrap();
+    let stubborn_adapter = stubborn();
+    let (mut session, turn) = open_turn(&stubborn_adapter, dir.path()).await;
     session.interrupt().await.unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), drain(session))
+        tokio::time::timeout(Duration::from_millis(200), drain_turn(turn))
             .await
             .is_err(),
         "a session that ignores interrupt keeps its stream open"
     );
 
     // A forced stop ends it regardless.
-    let mut session = stubborn()
-        .spawn(request(dir.path().to_path_buf()))
-        .await
-        .unwrap();
+    let stubborn_adapter = stubborn();
+    let (mut session, turn) = open_turn(&stubborn_adapter, dir.path()).await;
     session.kill().await.unwrap();
-    let events = tokio::time::timeout(Duration::from_millis(200), drain(session))
+    let events = tokio::time::timeout(Duration::from_millis(200), drain_turn(turn))
         .await
         .expect("kill ends the stream promptly");
     assert!(matches!(
@@ -46,12 +60,9 @@ async fn interrupt_and_kill_are_observably_different() {
 
     // A session that honors the ordered stop ends on interrupt alone.
     let obedient = MockAdapter::from_yaml("dialect: claude-code\noutcome: { type: hang }").unwrap();
-    let mut session = obedient
-        .spawn(request(dir.path().to_path_buf()))
-        .await
-        .unwrap();
+    let (mut session, turn) = open_turn(&obedient, dir.path()).await;
     session.interrupt().await.unwrap();
-    let events = tokio::time::timeout(Duration::from_millis(200), drain(session))
+    let events = tokio::time::timeout(Duration::from_millis(200), drain_turn(turn))
         .await
         .expect("interrupt ends a session that honors it");
     assert!(matches!(
@@ -75,11 +86,12 @@ sessions:
     )
     .unwrap();
 
-    let error = adapter
-        .spawn(prompt_request(
-            dir.path().to_path_buf(),
-            "please review this",
-        ))
+    let mut session = adapter
+        .open_session(request(dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let error = session
+        .send_turn(turn_request("please review this"))
         .await
         .err()
         .expect("two differently named scripts claiming one prompt is a fixture error");
@@ -106,9 +118,13 @@ sessions:
     .unwrap();
 
     for expected in ["first", "second"] {
-        let events = drain(
-            adapter
-                .spawn(prompt_request(dir.path().to_path_buf(), "please review"))
+        let mut session = adapter
+            .open_session(request(dir.path().to_path_buf()))
+            .await
+            .unwrap();
+        let events = drain_turn(
+            session
+                .send_turn(turn_request("please review"))
                 .await
                 .unwrap(),
         )
@@ -128,7 +144,7 @@ async fn session_ids_count_per_adapter_not_per_process() {
         let adapter = MockAdapter::from_yaml(fixture).unwrap();
         let events = drain(
             adapter
-                .spawn(request(dir.path().to_path_buf()))
+                .open_session(request(dir.path().to_path_buf()))
                 .await
                 .unwrap(),
         )
@@ -170,7 +186,7 @@ sessions:
 
     drain(
         adapter
-            .spawn(request(dir.path().to_path_buf()))
+            .open_session(request(dir.path().to_path_buf()))
             .await
             .unwrap(),
     )
@@ -199,11 +215,18 @@ async fn a_dropped_session_stops_its_player() {
     };
 
     let before = alive();
-    let mut session = adapter.spawn(request(std::env::temp_dir())).await.unwrap();
+    let mut session = adapter
+        .open_session(request(std::env::temp_dir()))
+        .await
+        .unwrap();
+    let mut turn = session
+        .send_turn(turn_request("do the thing"))
+        .await
+        .unwrap();
     {
         // Reading the opening event proves the player is past it and
         // into the step it has to wait for.
-        let mut events = session.events();
+        let mut events = turn.events();
         assert!(matches!(
             events.next().await,
             Some(AgentEvent::SessionOpened { .. })
@@ -214,6 +237,7 @@ async fn a_dropped_session_stops_its_player() {
         "the session's script is played by a task of its own",
     );
 
+    drop(turn);
     drop(session);
     // Cancellation lands when the runtime next drives the task, so the
     // test hands it the turns rather than waiting a wall-clock interval.
@@ -242,7 +266,7 @@ async fn a_mock_session_stages_the_skill_its_cli_would() {
         "the mock declares the mount its CLI would"
     );
     let link = req.cwd.join(&staged[0]);
-    let session = mock.spawn(req).await.unwrap();
+    let session = mock.open_session(req).await.unwrap();
     assert!(
         link.symlink_metadata().is_ok(),
         "linked while the session lives"
@@ -278,12 +302,13 @@ async fn a_mock_run_tool_call_ends_within_the_call_timeout() {
         url: format!("http://{addr}/mcp"),
         token: Secret::new("token".to_string()),
     });
-    let events = tokio::time::timeout(
-        Duration::from_secs(20),
-        drain(mock.spawn(req).await.unwrap()),
-    )
-    .await
-    .expect("ends within the call timeout");
+    let mut session = mock.open_session(req).await.unwrap();
+    let mut turn_req = turn_request("do the thing");
+    turn_req.budget.timeout = Some(Duration::from_millis(300));
+    let turn = session.send_turn(turn_req).await.unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(20), drain_turn(turn))
+        .await
+        .expect("ends within the call timeout");
     assert!(
         matches!(events.last(), Some(AgentEvent::Failed { .. })),
         "{events:?}"

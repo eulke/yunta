@@ -1,14 +1,8 @@
-use std::collections::BTreeMap;
-
 use surco::look::Look;
 use surco::paint::{Paint, PaintExt};
 use yunta_core::events::{
-    EventBody, EventPayload, Failure, NodeEvent, RailFailedPayload, RailSummaryPayload, RunEvent,
-    SessionEvent, StoredEvent, TokenUsage,
+    EventBody, EventPayload, Failure, NodeEvent, RunEvent, StoredEvent, TokenUsage,
 };
-use yunta_core::rail::hook::RailFailureCause;
-use yunta_core::rail::timing::Histogram;
-use yunta_core::rail::RailEvent;
 use yunta_render::chronicle;
 use yunta_replay::frame::chronicle as derive_chronicle;
 use yunta_testkit_core::Log;
@@ -173,62 +167,4 @@ fn a_host_suspension_stays_above_the_live_region() {
         yunta_core::events::HostSuspendedPayload::slept(std::time::Duration::from_secs(38 * 60)),
     ));
     assert!(kept_from_event(payload));
-}
-
-/// A failed call of the rail is a moment a person can act on: a watched
-/// terminal keeps it above its region.
-#[test]
-fn a_rail_failure_is_kept() {
-    let failed = EventPayload::Session(SessionEvent::RailFailed(RailFailedPayload {
-        session_id: Some("s1".into()),
-        event: Some(RailEvent::BeforeWrite),
-        cause: RailFailureCause::Timeout,
-    }));
-    assert!(
-        kept_from_event(failed),
-        "a failed rail call closed something"
-    );
-}
-
-/// What the rail heard of a session is a record, not a failure: a watched
-/// terminal keeps none of it above its region.
-#[test]
-fn a_rail_summary_is_not_kept() {
-    let summary = EventPayload::Session(SessionEvent::RailSummary(RailSummaryPayload {
-        session_id: "s1".into(),
-        model: Some("claude-haiku-4-5".into()),
-        moments: BTreeMap::from([(RailEvent::BeforeWrite, Histogram::default())]),
-    }));
-    assert!(
-        !kept_from_event(summary),
-        "a summary of the rail is the run working"
-    );
-}
-
-/// A formatter the bound stopped is the project's to fix, so a watched
-/// terminal keeps it; one that finished is the run working.
-#[test]
-fn a_stopped_formatter_is_kept_and_a_finished_one_is_not() {
-    let formatted = |timed_out: bool| {
-        EventPayload::Session(SessionEvent::WriteFormatted(
-            yunta_core::events::WriteFormattedPayload {
-                session_id: "s1".into(),
-                run: "fmt".into(),
-                paths: vec!["a.rs".into()],
-                changed: Vec::new(),
-                exit_code: if timed_out { -2 } else { 0 },
-                duration_ms: 5_000,
-                output: None,
-                timed_out,
-            },
-        ))
-    };
-    assert!(
-        kept_from_event(formatted(true)),
-        "a stopped formatter is kept"
-    );
-    assert!(
-        !kept_from_event(formatted(false)),
-        "a finished formatter is not kept"
-    );
 }

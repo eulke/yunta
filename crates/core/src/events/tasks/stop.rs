@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::node::payloads::CriterionResult;
 use crate::events::tasks::payloads::{CriterionUnpassablePayload, DeviationDeclaredPayload};
-use crate::events::{AccountLimit, DeniedRule, SessionDeath, SessionRefusal};
+use crate::events::{AccountLimit, DeniedRule, SessionDeath, SessionRefusal, Timed};
 use crate::ids::TaskId;
 use crate::NonEmpty;
 
@@ -61,6 +61,14 @@ pub enum TaskCause {
     /// further session retries it, and the planner rewrites the tasks.
     CriterionUnpassable {
         declared: CriterionUnpassablePayload,
+    },
+    /// The session spent more tokens than its budget.
+    TokenBudget { used: u64, max: u64 },
+    /// The session ran past its wall-clock budget.
+    TimedOut {
+        after_ms: u64,
+        #[serde(default)]
+        timed: Timed,
     },
 }
 
@@ -163,6 +171,14 @@ mod tests {
                 rule: denied_rule(),
             },
             TaskCause::ScopeDecisionOwed,
+            TaskCause::TokenBudget {
+                used: 110,
+                max: 100,
+            },
+            TaskCause::TimedOut {
+                after_ms: 5000,
+                timed: Timed::Session,
+            },
         ]
     }
 

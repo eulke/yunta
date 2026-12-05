@@ -5,10 +5,8 @@
 
 use std::time::Duration;
 
-use yunta_core::events::{
-    CriterionType, EventPayload, NodeEvent, RunEvent, StoredEvent, TaskLedger,
-};
-use yunta_core::{Criterion, Task};
+use yunta_core::events::{EventPayload, NodeEvent, RunEvent, StoredEvent, TaskLedger};
+use yunta_core::Task;
 use yunta_engine::{pre_check, Memo, RunReport, RunTerminal};
 use yunta_testkit::{init_repo, Bench, Owner, MOCK_CONFIG};
 
@@ -162,30 +160,11 @@ async fn a_check_before_the_work_runs_no_guard_the_measurement_found_red() {
     let suite = format!("echo . >> {}; false", runs.display());
     let memo = Memo::new(yunta_core::sha256_hex(b"config"));
     memo.held().expect(std::slice::from_ref(&suite));
-    let task = Task {
-        id: "T001".into(),
-        title: "Write".to_string(),
-        scope: vec!["a.txt".into()],
-        criteria: vec![
-            Criterion {
-                cmd: "true".to_string(),
-                r#type: None,
-                proves: None,
-            },
-            Criterion {
-                cmd: suite.clone(),
-                r#type: Some(CriterionType::Guard),
-                proves: None,
-            },
-        ],
-        depends_on: Vec::new(),
-        notes: None,
-        description: None,
-        changes: Vec::new(),
-        outcome: None,
-        uses: Vec::new(),
-        invariants: Vec::new(),
-    };
+    let task: Task = yunta_core::yaml::parse(&format!(
+        "id: T001\ntitle: Write\nscope: [a.txt]\ncriteria:\n  - cmd: \"true\"\n  - cmd: {}\n    type: guard\n",
+        serde_json::to_string(&suite).unwrap()
+    ))
+    .unwrap();
     memo.held().settle(&suite, false);
 
     let ran = pre_check(

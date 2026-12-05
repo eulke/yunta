@@ -1,9 +1,93 @@
 //! The helpers' own promises.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::{child_pid_fifo, recorded_pid_within};
+use futures::stream::{self, BoxStream};
+use yunta_core::port::{AgentEvent, AgentOutcome, AgentSession, Turn, TurnRequest};
+
+use super::{child_pid_fifo, recorded_pid_within, run_turn, turn_request};
+
+struct StubTurn {
+    events: Vec<AgentEvent>,
+}
+
+impl Turn for StubTurn {
+    fn events(&mut self) -> BoxStream<'_, AgentEvent> {
+        let events = std::mem::take(&mut self.events);
+        Box::pin(stream::iter(events))
+    }
+
+    fn cancel<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> Pin<Box<dyn Future<Output = yunta_core::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct StubSession;
+
+impl AgentSession for StubSession {
+    fn send_turn<'life0, 'async_trait>(
+        &'life0 mut self,
+        turn: TurnRequest,
+    ) -> Pin<Box<dyn Future<Output = yunta_core::Result<Box<dyn Turn>>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            Ok(Box::new(StubTurn {
+                events: vec![AgentEvent::Completed {
+                    result: AgentOutcome {
+                        summary: turn.prompt,
+                    },
+                }],
+            }) as Box<dyn Turn>)
+        })
+    }
+
+    fn interrupt<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> Pin<Box<dyn Future<Output = yunta_core::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn kill<'life0, 'async_trait>(
+        &'life0 mut self,
+    ) -> Pin<Box<dyn Future<Output = yunta_core::Result<()>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn run_turn_forwards_prompt_and_drains_events() {
+    let mut session = StubSession;
+    let events = run_turn(&mut session, "hello").await.unwrap();
+    assert_eq!(
+        events,
+        vec![AgentEvent::Completed {
+            result: AgentOutcome {
+                summary: "hello".to_string(),
+            },
+        }]
+    );
+    assert_eq!(turn_request("hello").prompt, "hello");
+}
 
 /// A stub that never records its child's pid ends the wait for it with no
 /// pid instead of hanging it: a runtime waits for its blocking tasks before

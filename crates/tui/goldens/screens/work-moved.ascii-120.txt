@@ -7,7 +7,7 @@
 
    + grill                  36s  | plan ; prompt                                             planner on mock/gpt-6-luna
    + brief                  22s  |
- * / plan                        | what it hands over
+ * \ plan                        | what it hands over
    . spec                        | + tasks  the engine read it and accepted it
    . approve-plan                |
    . implement                   | what it is doing ; 8 calls

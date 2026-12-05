@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use yunta_core::port::session::SessionEnv;
 use yunta_core::port::{AgentEvent, ProbeReport};
 use yunta_core::process::mark::SessionMark;
-use yunta_core::process::subprocess::{self, probe_version, Launch, LineParser};
+use yunta_core::process::stream::StreamGuard;
+use yunta_core::process::subprocess::{self, probe_version, Launch, LaunchInput, LineParser};
 use yunta_core::process::SearchPath;
 use yunta_core::{AdapterId, RunId};
 use yunta_testkit_core::program;
@@ -71,8 +72,9 @@ async fn a_launch_finds_its_cli_where_the_probe_does() {
         cwd: dir.path(),
         env: &env,
         mark: &mark,
-        prompt: "",
+        input: LaunchInput::OneShot(""),
         parser: Box::new(ReadsNothing),
+        guard: StreamGuard::default(),
         held: None,
     })
     .await;
@@ -109,8 +111,9 @@ async fn a_cli_named_by_a_relative_path_is_the_one_where_the_session_runs() {
         cwd: dir.path(),
         env: &env,
         mark: &mark,
-        prompt: "",
+        input: LaunchInput::OneShot(""),
         parser: Box::new(ReadsNothing),
+        guard: StreamGuard::default(),
         held: None,
     })
     .await;

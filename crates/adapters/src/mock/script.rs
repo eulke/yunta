@@ -30,31 +30,31 @@
 //! shows what came before would do the same, at every call of every fixture,
 //! and a fixture that missed one would race again.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use yunta_core::events::{FailureCause, RefusalCause, ToolAction, ToolTarget};
 use yunta_core::port::{AgentError, AgentEvent, RunToolsEndpoint};
-use yunta_core::process::stream::StreamGuard;
+use yunta_core::process::stream::{StreamDecision, StreamGuard};
 use yunta_core::process::subprocess::LineParser;
-use yunta_core::rail::answer::StopAnswer;
 use yunta_core::{ModelName, RunTool, SessionId, ToolNaming};
 
-use super::effects::{ask_hook, Asked};
+use super::effects::Asked;
 use super::line::Said;
 use super::run_tool::{call_run_tool, list_run_tools, RunToolCallError};
 use super::stops::Stops;
 use super::word::heard;
-use super::{KillBehavior, MockOutcome, MockStep, ToolExpectation, ID};
+use super::{MockOutcome, MockStep, ToolExpectation, ID};
 use crate::dialect::DialectName;
 
-/// One session's script, cut loose from the fixture it was claimed from.
-pub(super) struct Script {
+/// One turn of a session's script, cut loose from the fixture it was claimed from.
+pub(super) struct TurnPlay {
     pub(super) dialect: DialectName,
     pub(super) session_id: SessionId,
     pub(super) model: ModelName,
+    /// `true` on Turn 1 (emits `SessionOpened` and lists tools), `false` on follow-up turns.
+    pub(super) emit_open: bool,
     /// Reads the lines the session's CLI prints, as the engine reads that
     /// CLI's stream.
     pub(super) reader: Box<dyn LineParser>,
@@ -62,41 +62,14 @@ pub(super) struct Script {
     pub(super) naming: ToolNaming,
     /// How long one run tool call may take: the CLI's own call timeout.
     pub(super) within: Duration,
-    /// The effects this session writes by asking the engine first, as a
-    /// CLI's hook does — `None` when they were judged before it opened.
+    /// The effects this turn writes by asking the engine first, as a
+    /// CLI's hook does — `None` when they were judged before the turn opened.
     pub(super) asked: Option<Asked>,
-    /// What the session does when its stop is sent back, when it asks
-    /// the engine before it stops.
-    pub(super) before_stop: Option<BeforeStop>,
     pub(super) steps: Vec<MockStep>,
     pub(super) outcome: MockOutcome,
     pub(super) run_tools_endpoint: Option<RunToolsEndpoint>,
-    /// Whether the session lists its run tools before anything else.
+    /// Whether the session lists its run tools before Turn 1.
     pub(super) lists_tools: bool,
-    /// The scripted `kill` behavior, read by the session that starts this
-    /// player; the player itself never reads it.
-    pub(super) kill: Option<KillBehavior>,
-}
-
-/// What a session that asks before it stops does when it is sent back.
-pub(super) struct BeforeStop {
-    /// Its writes, asked about as a CLI's write hook asks.
-    pub(super) writes: Asked,
-    pub(super) steps: Vec<MockStep>,
-}
-
-impl BeforeStop {
-    /// The engine's answer to this session's wish to stop. A stop names no
-    /// path, so the hook is asked with an empty one.
-    async fn asked(&self, session: &SessionId) -> StopAnswer {
-        ask_hook(
-            self.writes.dialect,
-            &self.writes.rail,
-            session,
-            Path::new(""),
-        )
-        .await
-    }
 }
 
 /// What a played session says on its stream, and the calls it makes on the
@@ -129,11 +102,13 @@ impl Drop for Stream {
 
 impl Stream {
     /// Sends one event the guard admits. `true` while the session may go
-    /// on: the event went out, it was not a terminal one, and the engine
-    /// still reads.
+    /// on: the event went out (or was a skipped duplicate open), it was not
+    /// a terminal one, and the engine still reads.
     fn send(&mut self, event: AgentEvent) -> bool {
-        let Some(event) = self.guard.admit(event, ID.as_str()) else {
-            return false;
+        let event = match self.guard.step(event, ID.as_str()) {
+            StreamDecision::Admit(event) => event,
+            StreamDecision::Skip => return true,
+            StreamDecision::Closed => return false,
         };
         let terminal = matches!(
             event,
@@ -307,73 +282,46 @@ fn before_opening(steps: Vec<MockStep>) -> (Vec<MockStep>, Vec<MockStep>) {
         .partition(|step| matches!(step, MockStep::BeforeOpen { .. }))
 }
 
-/// Plays `script` down the line `said` until it runs out, a stop arrives, or
+/// Plays `turn` down the line `said` until it runs out, a stop arrives, or
 /// the engine stops listening. `playing` is cleared as it ends.
-pub(super) async fn play(script: Script, said: Said, stops: Stops, playing: Arc<AtomicBool>) {
-    let Script {
-        dialect,
-        session_id,
-        model,
-        reader,
-        naming,
-        within,
-        run_tools_endpoint,
-        lists_tools,
-        asked,
-        before_stop,
-        steps,
-        outcome,
-        kill: _,
-    } = script;
+pub(super) async fn play(turn: TurnPlay, said: Said, stops: Stops, playing: Arc<AtomicBool>) {
+    let guard = if turn.emit_open {
+        StreamGuard::default()
+    } else {
+        StreamGuard::continuing()
+    };
     let mut stream = Stream {
-        dialect,
-        naming,
-        endpoint: run_tools_endpoint,
-        within,
-        reader,
-        guard: StreamGuard::default(),
+        dialect: turn.dialect,
+        naming: turn.naming,
+        endpoint: turn.run_tools_endpoint,
+        within: turn.within,
+        reader: turn.reader,
+        guard,
         said,
         playing,
         usage: Vec::new(),
     };
-    let (before_open, steps) = before_opening(steps);
-    if !opening(
-        &mut stream,
-        &stops,
-        before_open,
-        &session_id,
-        &model,
-        lists_tools,
-    )
-    .await
+    let (before_open, steps) = before_opening(turn.steps);
+    let opened = if turn.emit_open {
+        opening(
+            &mut stream,
+            &stops,
+            before_open,
+            &turn.session_id,
+            &turn.model,
+            turn.lists_tools,
+        )
+        .await
+    } else {
+        stepped(before_open, &mut stream, &stops).await
+    };
+    if !opened
+        || !wrote(turn.asked, &turn.session_id, &mut stream, &stops).await
+        || !stepped(steps, &mut stream, &stops).await
     {
         return;
     }
-    if !wrote(asked, &session_id, &mut stream, &stops).await {
-        return;
-    }
-    if !stepped(steps, &mut stream, &stops).await {
-        return;
-    }
-    if !stop_before_end(before_stop, &outcome, &session_id, &mut stream, &stops).await {
-        return;
-    }
-    end(outcome, &mut stream, &stops).await;
-}
-
-/// Runs the stop a completed session's script asks for before the session
-/// ends. `false` once the session has ended or the engine stopped listening.
-async fn stop_before_end(
-    before_stop: Option<BeforeStop>,
-    outcome: &MockOutcome,
-    session: &SessionId,
-    stream: &mut Stream,
-    stops: &Stops,
-) -> bool {
-    match (before_stop, outcome) {
-        (Some(stop), MockOutcome::Completed { .. }) => stopped(stop, session, stream, stops).await,
-        _ => true,
-    }
+    end(turn.outcome, &mut stream, &stops).await;
 }
 
 /// The session's writes that it asks the engine about, once the engine has
@@ -394,46 +342,6 @@ async fn wrote(
         Ok(()) => true,
         Err(message) => stream.fail(message),
     }
-}
-
-/// Asks the engine before the session stops, as a CLI's stop hook does.
-/// Sent back, the session does what its script says — once — and asks
-/// again; sent back again with nothing left to do, it asks as it is,
-/// which the engine answers by letting it go. `false` once the session
-/// has failed or gone unheard.
-async fn stopped(
-    stop: BeforeStop,
-    session: &SessionId,
-    stream: &mut Stream,
-    stops: &Stops,
-) -> bool {
-    let mut after = Some((stop.writes.effects.clone(), stop.steps.clone()));
-    for _ in 0..3 {
-        if !stream.read_out(stops).await {
-            return false;
-        }
-        match stop.asked(session).await {
-            StopAnswer::Proceed => return true,
-            StopAnswer::Refuse { .. } => {}
-        }
-        let Some((effects, steps)) = after.take() else {
-            continue;
-        };
-        let writes = Asked {
-            dialect: stop.writes.dialect,
-            rail: stop.writes.rail.clone(),
-            cwd: stop.writes.cwd.clone(),
-            effects,
-            formats: stop.writes.formats,
-        };
-        if let Err(message) = writes.written(session).await {
-            return stream.fail(message);
-        }
-        if !stepped(steps, stream, stops).await {
-            return false;
-        }
-    }
-    stream.fail("the engine sent the stop back three times".to_string())
 }
 
 /// Plays `steps`, each after its delay. `false` once a stop arrives first,

@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use yunta_core::port::SessionRequest;
+use yunta_core::port::SessionOpenRequest;
 use yunta_core::process::subprocess::Held;
 use yunta_core::{AdapterError, AdapterId, Result};
 
@@ -29,7 +29,7 @@ pub(crate) struct MountPlan {
 
 impl MountPlan {
     /// Pure: each skill directory of `req`, named after the directory, under `root`.
-    pub(crate) fn of(root: &str, req: &SessionRequest) -> Self {
+    pub(crate) fn of(root: &str, req: &SessionOpenRequest) -> Self {
         let links = req
             .skills
             .iter()

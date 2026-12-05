@@ -3,8 +3,8 @@
  ● fragua (standard) · running · for 1h02m           Q78GRR
  ━━ ━━ ━━ ━━ ━━ ━━ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄ ┄┄
  nothing needs you: it is moving
- its whole chronicle · 104 moments
- … 100 above
+ its whole chronicle · 100 moments
+ … 96 above
  implement  run     cargo xtask
  implement  run     cargo check
  implement  read    crates/cli/src/commands/pack_audit.rs

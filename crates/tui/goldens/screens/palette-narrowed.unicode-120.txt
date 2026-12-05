@@ -7,7 +7,7 @@
 
    ✓ grill                  36s  │ plan · prompt                                             planner on mock/gpt-6-luna
    ✓ brief        ╭ what do you want to do? ─────────────────────────────────────────────────────────╮
- ▸ ⠹ plan         │ ▸ st                                                                             │
+ ▸ ⠋ plan         │ ▸ st                                                                             │
    ◌ spec         │                                                                                  │
    ◌ approve-plan │▸ stop it and everything under it         c     yunta cancel Q78GRR               │
    ◌ implement    │  start a new run                         n     yunta run <workflow>              │

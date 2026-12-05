@@ -2,7 +2,7 @@
 //! writes: a file under a tree is covered by the tree's own glob.
 
 use yunta_adapters::{ClaudeCodeAdapter, CodexAdapter};
-use yunta_core::port::Adapter;
+use yunta_core::port::ProviderRuntime;
 use yunta_core::AdapterSettings;
 
 fn claude() -> ClaudeCodeAdapter {

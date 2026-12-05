@@ -7,7 +7,7 @@
 
    + grill                  36s  | plan ; prompt                                             planner on mock/gpt-6-luna
    + brief                  22s  |
- * - plan                   . stop Q78GRR? ------------------------------------------------.
+ * | plan                   . stop Q78GRR? ------------------------------------------------.
    . spec                   | It stops now, with every session under it, and waits where   |
    . approve-plan           | it stopped until you continue it or close it.                |
    . implement              |                                                              |

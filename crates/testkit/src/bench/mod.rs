@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use yunta_adapters::MockAdapter;
-use yunta_core::port::{Adapter, RunObserver};
+use yunta_core::port::{ProviderRuntime, RunObserver};
 use yunta_core::{AdapterId, Capabilities, Clock, RunAdapter, RunId};
 use yunta_engine::BirthArtifact;
 use yunta_storage::Storage;
@@ -119,7 +119,7 @@ pub(super) struct Driven {
     run_dir: std::path::PathBuf,
     /// The checkout the run works in.
     tree: std::path::PathBuf,
-    adapters: HashMap<AdapterId, Arc<dyn Adapter>>,
+    adapters: HashMap<AdapterId, Arc<dyn ProviderRuntime>>,
     /// The adapter the run used, so a test can ask what each session was
     /// actually handed.
     mock: Arc<MockAdapter>,

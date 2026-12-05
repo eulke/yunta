@@ -48,6 +48,16 @@ pub fn spec_of(task: &str, test: &str, cmd: &str) -> String {
 
 /// The spec session: each document in turn, the last one accepted.
 pub fn specifying(documents: &[(&str, bool)]) -> String {
+    specifying_matching("Write the tests", documents)
+}
+
+/// The resumed spec session sent back to write tests again after a person
+/// accepted a departure.
+pub fn respecifying(documents: &[(&str, bool)]) -> String {
+    specifying_matching("Write those tasks' tests again", documents)
+}
+
+fn specifying_matching(needle: &str, documents: &[(&str, bool)]) -> String {
     let steps: String = documents
         .iter()
         .map(|(document, accepted)| {
@@ -63,7 +73,7 @@ pub fn specifying(documents: &[(&str, bool)]) -> String {
         })
         .collect();
     format!(
-        "  - match_prompt_contains: \"Write the tests\"\n    steps:\n{steps}\
+        "  - match_prompt_contains: \"{needle}\"\n    steps:\n{steps}\
          \x20   outcome: {{ type: completed, summary: specified }}\n"
     )
 }
@@ -119,12 +129,18 @@ pub fn building(effects: &str) -> String {
 /// [`building`], on `plan`.
 pub fn building_on(plan: &str, effects: &str) -> String {
     let spec = spec_of("greet", GREETS, "sh tests/greet.sh");
+    let indented: String = effects
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
     plan_session(plan)
         + &specifying(&[(&spec, true)])
         + &format!(
             "  - match_prompt_contains: \"Implement your task\"
-    effects:
-{effects}    outcome: {{ type: completed, summary: built }}
+    turns:
+      - effects:
+{indented}        outcome: {{ type: completed, summary: built }}
+      - outcome: {{ type: completed, summary: unchanged }}
 "
         )
 }

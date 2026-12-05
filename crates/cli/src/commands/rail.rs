@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use yunta_core::port::{HookReply, RailCodec};
-use yunta_core::rail::answer::{FormatAnswer, HookAnswer, StopAnswer, WriteAnswer};
+use yunta_core::rail::answer::{HookAnswer, WriteAnswer};
 use yunta_core::rail::hook::{settle, RailFailure};
 use yunta_core::rail::window::{AskBudget, Wait};
 use yunta_core::rail::{RailEndpoint, RailEvent};
@@ -25,10 +25,6 @@ const MISCONFIGURED: i32 = 2;
 /// Answers one hook call at its moment and writes the answer the codec
 /// reads. A write waits for the engine inside the window this process has
 /// left, counted from `started`, and is refused once that window is spent.
-/// An after-write waits the same way and is told what its formatters did.
-/// A stop waits for the engine's judgement without a window of its own; a
-/// stop that cannot be asked lets the session stop, and the attempt's close
-/// still judges the work.
 pub fn run(
     codec: Option<&dyn RailCodec>,
     event: RailEvent,
@@ -46,8 +42,6 @@ pub fn run(
     let window = Wait::Write(AskBudget::from_process_start(started));
     match event {
         RailEvent::BeforeWrite => settle::<WriteAnswer>(endpoint, call, window).reply(codec),
-        RailEvent::AfterWrite => settle::<FormatAnswer>(endpoint, call, window).reply(codec),
-        RailEvent::BeforeStop => settle::<StopAnswer>(endpoint, call, Wait::Judgement).reply(codec),
     }
 }
 

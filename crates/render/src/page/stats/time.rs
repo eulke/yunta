@@ -2,7 +2,6 @@
 //! went, and, under its heading, a bar of its parts across the line with
 //! each part's mark and words under it.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use surco::bars::parts as apportioned;
@@ -10,10 +9,7 @@ use surco::figures::duration;
 use surco::glyphs::Mark;
 use surco::line::{Line, Tone};
 use surco::look::Look;
-use surco::width::{id_column, middle_cut, INDENT};
 use surco::words::{AT_WORK, WAITING_ON_YOU};
-use yunta_core::rail::timing::Histogram;
-use yunta_core::rail::RailEvent;
 use yunta_core::NodeId;
 use yunta_replay::TimeSpent;
 
@@ -90,7 +86,6 @@ pub(super) fn gist(time: &TimeSpent, at: Option<&NodeId>) -> Option<String> {
     };
     let (spent, on) = [
         (time.working, format!("agents and the engine {AT_WORK}")),
-        (time.rails, "formatting what sessions wrote".to_string()),
         (time.checks, "checks on the tasks' trees".to_string()),
         (
             time.measuring,
@@ -115,10 +110,9 @@ pub(super) fn gist(time: &TimeSpent, at: Option<&NodeId>) -> Option<String> {
 
 /// Each part of a run's time in the one order, with what it is called, what
 /// it took, and the tone it is drawn in.
-fn parts(time: &TimeSpent) -> [(&'static str, Duration, Tone); 8] {
+fn parts(time: &TimeSpent) -> [(&'static str, Duration, Tone); 7] {
     [
         ("working", time.working, Tone::Running),
-        ("rails", time.rails, Tone::Running),
         ("checks", time.checks, Tone::Done),
         ("measuring", time.measuring, Tone::Done),
         (WAITING_ON_YOU, time.people, Tone::NeedsYou),
@@ -126,39 +120,6 @@ fn parts(time: &TimeSpent) -> [(&'static str, Duration, Tone); 8] {
         ("parked", time.parked, Tone::Muted),
         ("between", time.between, Tone::Faint),
     ]
-}
-
-/// The latency of each moment the rail answered, one line per moment that
-/// has a sample: its median and its 95th percentile, read from the
-/// histogram the run's summaries merged. A run that asked the rail nothing
-/// draws no block.
-pub(super) fn rail_latency(rails: &BTreeMap<RailEvent, Histogram>, look: &Look) -> Vec<Line> {
-    let moments: Vec<(&str, Duration, Duration)> = rails
-        .iter()
-        .filter(|(_, histogram)| histogram.count > 0)
-        .filter_map(|(moment, histogram)| {
-            Some((
-                moment.as_str(),
-                histogram.percentile(0.5)?,
-                histogram.percentile(0.95)?,
-            ))
-        })
-        .collect();
-    if moments.is_empty() {
-        return Vec::new();
-    }
-    let column = id_column(moments.iter().map(|(moment, _, _)| *moment));
-    let mut lines = vec![Line::new(), Line::new().plain("rails:")];
-    for (moment, median, high) in moments {
-        lines.push(Line::new().plain(format!(
-            "{INDENT}{} p50 {} {} p95 {}",
-            middle_cut(moment, column, look.glyphs),
-            surco::figures::latency(median),
-            look.glyphs.sep(),
-            surco::figures::latency(high),
-        )));
-    }
-    lines
 }
 
 #[cfg(test)]
@@ -277,27 +238,5 @@ mod tests {
     #[test]
     fn a_run_that_spent_no_time_has_no_block() {
         assert!(render(&TimeSpent::default(), &Look::plain()).is_empty());
-    }
-
-    #[test]
-    fn a_moment_the_rail_answered_reads_its_median_and_its_95th_percentile() {
-        let mut before_write = Histogram::default();
-        for _ in 0..20 {
-            before_write.observe(Duration::from_millis(3));
-        }
-        let rails = BTreeMap::from([
-            (RailEvent::BeforeWrite, before_write),
-            (RailEvent::AfterWrite, Histogram::default()),
-        ]);
-
-        assert_eq!(
-            text(&rail_latency(&rails, &Look::plain())),
-            "\nrails:\n  before-write p50 3 ms ; p95 3 ms\n"
-        );
-    }
-
-    #[test]
-    fn a_run_that_asked_the_rail_nothing_draws_no_block() {
-        assert!(rail_latency(&BTreeMap::new(), &Look::plain()).is_empty());
     }
 }

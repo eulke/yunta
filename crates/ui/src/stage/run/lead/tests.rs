@@ -84,19 +84,19 @@ fn posted(node: &'static str, id: &'static str) -> Option<(Option<NodeId>, Findi
 #[tokio::test]
 async fn the_finding_pointer_stands_on_the_first_finding_no_node_answered_else_on_the_last() {
     // Its four findings posted, none answered: the first posted.
-    let none_answered = findings_at(200).await;
+    let none_answered = findings_at(191).await;
     assert_eq!(
         finding_led(&none_answered),
         posted("review@reviewer", "global-paths-ignore-yunta-home")
     );
     // `conform`'s and the first reviewer's answered: the first posted of the other two.
-    let two_answered = findings_at(225).await;
+    let two_answered = findings_at(213).await;
     assert_eq!(
         finding_led(&two_answered),
         posted("review@reviewer-alt", "global-commands-ignore-yunta-home")
     );
     // Every one answered: the last posted.
-    let all_answered = findings_at(229).await;
+    let all_answered = findings_at(217).await;
     assert_eq!(
         finding_led(&all_answered),
         posted("conform", "target-outside-declared-file")

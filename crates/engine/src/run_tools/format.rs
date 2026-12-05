@@ -1,218 +1,300 @@
-//! What a session writes, formatted the moment it writes it.
+//! What a session writes, formatted between turns before criteria or scope
+//! judgement runs.
 //!
-//! A CLI's hook tells the engine after every write. Each file the session
-//! may write that a `format:` rule covers is handed to that rule's command,
-//! the way the project formats it, with every such file of the write as an
-//! argument. The formatters of one write share one time bound, and a
-//! command still running when it ends is stopped. The engine compares the
-//! files on either side of the run, records `write_formatted`, and tells the
-//! session only when something changed — so it reads the file again ahead of
-//! its next edit — or the command failed or was stopped. A format a session
-//! never has to think about leaves nothing for a lint to find later.
+//! Each candidate path from the turn's tool writes/edits and the worktree
+//! diff that the active fence allows and a `format:` rule covers is handed
+//! to that rule's command, with every such file as an argument. The
+//! formatters of one between-turn pass share one time bound, and a command
+//! still running when it ends is stopped. The engine compares file digests
+//! on either side of the run and returns [`FormatNote`]s for changed,
+//! failed, or timed-out formatters so a follow-up turn sees them.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use yunta_core::events::{EventPayload, SessionEvent, WriteFormattedPayload};
-use yunta_core::fence::Verdict;
-use yunta_core::rail::answer::{FormatAnswer, FormatNote};
-use yunta_core::rail::hook::RailFailureCause;
+use yunta_core::fence::{Fence, Verdict};
+use yunta_core::protected::Pathspecs;
 use yunta_core::rail::window;
-use yunta_core::rail::RailEvent;
-use yunta_core::{ContentHash, SessionId};
+use yunta_core::{Confinement, ContentHash, FormatNote, Redactor, TreeId};
 
 use super::host::Formatter;
-use super::session::SessionTools;
-use crate::artifacts::store::ObjectStore;
-use crate::process::{spawn_governed, CommandOutput, GovernedCommand, Outcome};
+use crate::process::{spawn_governed, CommandOutput, GovernedCommand, Outcome, Supervision};
 
-/// What one run of a formatter left: what the log keeps, and what the session reads.
+/// What one run of a formatter left: exit code, timeout flag, elapsed ms,
+/// and redacted output tail lines.
 struct Ran {
     exit_code: i32,
     timed_out: bool,
     duration_ms: u64,
-    output: Option<ContentHash>,
     printed: Vec<String>,
 }
 
-/// What a formatter's command left when it ended: the bytes its output is kept from.
+/// What a formatter's command left when it ended.
 struct Spawned {
     exit_code: i32,
     timed_out: bool,
-    bytes: Vec<u8>,
     lines: Vec<String>,
 }
 
-impl SessionTools {
-    /// What the session is told after it wrote `paths`. The formatters of
-    /// one write share one bound, which starts here.
-    pub(super) async fn after_write(&self, session: &SessionId, paths: &[PathBuf]) -> FormatAnswer {
-        if self.host.formatters.is_empty() {
-            return FormatAnswer::Proceed;
-        }
-        let deadline = Instant::now() + Duration::from_millis(window::FORMAT_MS);
-        let written = self.formattable(paths).await;
-        let mut notes = Vec::new();
-        let mut taken: Vec<&PathBuf> = Vec::new();
-        for formatter in &self.host.formatters {
-            let covered: Vec<PathBuf> = written
-                .iter()
-                .filter(|path| !taken.contains(path) && formatter.covers(path))
-                .cloned()
-                .collect();
-            if covered.is_empty() {
-                continue;
-            }
-            taken.extend(written.iter().filter(|path| covered.contains(path)));
-            notes.extend(self.formatted(session, formatter, covered, deadline).await);
-        }
-        match notes.is_empty() {
-            true => FormatAnswer::Proceed,
-            false => FormatAnswer::Tell { notes },
-        }
-    }
+/// Inputs for a between-turn formatter pass over a checkout.
+pub(crate) struct BetweenTurnsFormat<'a> {
+    pub(crate) formatters: &'a [Formatter],
+    pub(crate) cwd: &'a Path,
+    pub(crate) fence: &'a Fence,
+    pub(crate) confinement: &'a Confinement,
+    pub(crate) written_targets: &'a [PathBuf],
+    pub(crate) turn_start_tree: Option<&'a TreeId>,
+    pub(crate) pathspecs: &'a Pathspecs,
+    pub(crate) redactor: &'a Redactor,
+    pub(crate) supervision: Supervision<'a>,
+}
 
-    /// Of `paths`, the files this session may write that exist now, each
-    /// once and relative to the worktree.
-    async fn formattable(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        let Some((fence, confinement)) = self.rails.fence_of() else {
-            return Vec::new();
-        };
-        let mut files = Vec::new();
-        for path in paths {
-            if !matches!(fence.judge(&self.cwd, path, confinement), Verdict::Allowed) {
-                continue;
-            }
-            let absolute = self.cwd.join(path);
-            let Ok(relative) = absolute.strip_prefix(&self.cwd).map(Path::to_path_buf) else {
-                continue;
-            };
-            let is_file = tokio::fs::metadata(&absolute)
-                .await
-                .is_ok_and(|meta| meta.is_file());
-            if is_file && !files.contains(&relative) {
-                files.push(relative);
-            }
-        }
-        files
+/// Formats candidate files modified during a turn before criteria and scope
+/// checks run. Returns notes for formatters that changed files, failed, or
+/// timed out.
+pub(crate) async fn format_between_turns(req: BetweenTurnsFormat<'_>) -> Vec<FormatNote> {
+    if req.formatters.is_empty() {
+        return Vec::new();
     }
-
-    /// Runs `formatter` on `paths` and records what it did; what the
-    /// session is told of it, when anything.
-    async fn formatted(
-        &self,
-        session: &SessionId,
-        formatter: &Formatter,
-        paths: Vec<PathBuf>,
-        deadline: Instant,
-    ) -> Option<FormatNote> {
-        let before = digests(&self.cwd, &paths).await;
-        let run = self
-            .run_formatter(session, formatter, &paths, deadline)
-            .await;
-        let after = digests(&self.cwd, &paths).await;
-        let changed: Vec<PathBuf> = paths
+    let candidates = collect_candidates(&req).await;
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let written = formattable(req.cwd, req.fence, req.confinement, &candidates).await;
+    if written.is_empty() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + Duration::from_millis(window::FORMAT_MS);
+    let mut notes = Vec::new();
+    let mut taken: Vec<PathBuf> = Vec::new();
+    for formatter in req.formatters {
+        let covered: Vec<PathBuf> = written
             .iter()
-            .zip(before.iter().zip(&after))
-            .filter(|(_, (before, after))| before != after)
-            .map(|(path, _)| path.clone())
+            .filter(|path| !taken.contains(*path) && formatter.covers(path))
+            .cloned()
             .collect();
-        let payload = EventPayload::Session(SessionEvent::WriteFormatted(WriteFormattedPayload {
-            session_id: session.clone(),
-            run: formatter.run.clone(),
-            paths,
-            changed: changed.clone(),
-            exit_code: run.exit_code,
-            duration_ms: run.duration_ms,
-            output: run.output.clone(),
-            timed_out: run.timed_out,
-        }));
-        if let Err(error) = self.append(payload).await {
-            self.rails.left_unrecorded(error);
+        if covered.is_empty() {
+            continue;
         }
-        told(formatter, changed, &run)
+        taken.extend(covered.iter().cloned());
+        if let Some(note) = formatted(
+            req.cwd,
+            formatter,
+            covered,
+            deadline,
+            req.redactor,
+            req.supervision,
+        )
+        .await
+        {
+            notes.push(note);
+        }
     }
+    notes
+}
 
-    /// `formatter`'s command over `paths`, stopped at `deadline`. What it
-    /// printed is kept redacted, and the session reads that same version.
-    async fn run_formatter(
-        &self,
-        session: &SessionId,
-        formatter: &Formatter,
-        paths: &[PathBuf],
-        deadline: Instant,
-    ) -> Ran {
-        let started = Instant::now();
-        let spawned = self
-            .spawned(
-                session,
-                formatter,
-                paths,
-                deadline.saturating_duration_since(started),
+/// Union of `written_targets` from `ToolUse` events and git diff paths since
+/// `turn_start_tree` (when in a git checkout), preserving order without
+/// duplicates.
+async fn collect_candidates(req: &BetweenTurnsFormat<'_>) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = req.written_targets.to_vec();
+    if let Some(start_tree) = req.turn_start_tree {
+        if let Ok(now_tree) =
+            crate::task_cycle::content_of(req.cwd, req.pathspecs, req.supervision).await
+        {
+            if let Ok(diff_paths) = crate::scope::changed_between(
+                req.cwd,
+                start_tree.as_str(),
+                now_tree.as_str(),
+                req.supervision,
             )
-            .await;
-        let duration_ms = yunta_core::units::whole_millis(started.elapsed());
-        // The output is read back by the hash its event names, which verifies it.
-        let output = ObjectStore::at(&self.host.run_dir)
-            .put_redacted(&spawned.bytes, &self.host.redactor)
             .await
-            // best-effort: a store that fails leaves the event without output.
-            .ok();
-        let printed: Vec<String> = spawned
-            .lines
-            .iter()
-            .map(|line| self.host.redactor.text(line))
-            .collect();
-        Ran {
-            exit_code: spawned.exit_code,
-            timed_out: spawned.timed_out,
-            duration_ms,
-            output,
-            printed,
-        }
-    }
-
-    /// `formatter`'s command over `paths`, given `limit` to finish in: what
-    /// it left when it ended, or was stopped.
-    async fn spawned(
-        &self,
-        session: &SessionId,
-        formatter: &Formatter,
-        paths: &[PathBuf],
-        limit: Duration,
-    ) -> Spawned {
-        let script = format!("{} \"$@\"", formatter.command);
-        let command = paths
-            .iter()
-            .fold(
-                GovernedCommand::shell(&self.cwd, &script).arg("yunta-format"),
-                |command, path| command.arg(path.display().to_string()),
-            )
-            .timeout(limit);
-        match spawn_governed(command, self.host.supervision(&self.stop)).await {
-            Ok(outcome) => {
-                let printed = CommandOutput::of(&outcome);
-                Spawned {
-                    exit_code: outcome.exit_code(),
-                    timed_out: matches!(outcome, Outcome::TimedOut { .. }),
-                    bytes: printed.bytes().to_vec(),
-                    lines: printed.tail(),
+            {
+                for path in diff_paths {
+                    if !candidates.contains(&path) {
+                        candidates.push(path);
+                    }
                 }
             }
-            Err(error) => {
-                self.failed(
-                    Some(session),
-                    Some(RailEvent::AfterWrite),
-                    RailFailureCause::FormatterFailed,
-                )
-                .await;
-                let text = error.to_string();
-                Spawned {
-                    exit_code: -1,
-                    timed_out: false,
-                    bytes: text.clone().into_bytes(),
-                    lines: vec![text],
-                }
+        }
+    }
+    candidates
+}
+
+/// Normalizes `path` relative to `cwd` when it sits under `cwd`, stripping
+/// leading `./` components.
+fn normalize_relative(cwd: &Path, path: &Path) -> Option<PathBuf> {
+    let stripped = if path.is_absolute() {
+        path.strip_prefix(cwd).ok()?
+    } else {
+        path
+    };
+    let mut clean = PathBuf::new();
+    for component in stripped.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => clean.push(part),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+/// Of `paths`, existing non-symlink regular files inside `cwd` whose resolved
+/// parent stays within `cwd` and whose resolved path is allowed by `fence`,
+/// each once and relative to `cwd`.
+async fn formattable(
+    cwd: &Path,
+    fence: &Fence,
+    confinement: &Confinement,
+    paths: &[PathBuf],
+) -> Vec<PathBuf> {
+    let Ok(canonical_cwd) = tokio::fs::canonicalize(cwd).await else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for path in paths {
+        let Some(relative) = normalize_relative(cwd, path) else {
+            continue;
+        };
+        if !matches!(fence.judge(cwd, &relative, confinement), Verdict::Allowed) {
+            continue;
+        }
+        if is_confined_regular_file(cwd, &canonical_cwd, &relative, fence, confinement).await
+            && !files.contains(&relative)
+        {
+            files.push(relative);
+        }
+    }
+    files
+}
+
+/// Checks that `relative` under `cwd` is a real regular file (not a symlink)
+/// whose canonicalized parent stays within `canonical_cwd` and whose real
+/// path is also allowed by `fence`.
+async fn is_confined_regular_file(
+    cwd: &Path,
+    canonical_cwd: &Path,
+    relative: &Path,
+    fence: &Fence,
+    confinement: &Confinement,
+) -> bool {
+    let absolute = cwd.join(relative);
+    let Ok(meta) = tokio::fs::symlink_metadata(&absolute).await else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return false;
+    }
+    let Some(parent) = absolute.parent() else {
+        return false;
+    };
+    let Ok(canonical_parent) = tokio::fs::canonicalize(parent).await else {
+        return false;
+    };
+    let Ok(canonical_rel_parent) = canonical_parent.strip_prefix(canonical_cwd) else {
+        return false;
+    };
+    let Some(name) = relative.file_name() else {
+        return false;
+    };
+    let canonical_rel = canonical_rel_parent.join(name);
+    matches!(
+        fence.judge(cwd, &canonical_rel, confinement),
+        Verdict::Allowed
+    )
+}
+
+/// Runs `formatter` on `paths` and returns what the session should be told,
+/// if anything.
+async fn formatted(
+    cwd: &Path,
+    formatter: &Formatter,
+    paths: Vec<PathBuf>,
+    deadline: Instant,
+    redactor: &Redactor,
+    supervision: Supervision<'_>,
+) -> Option<FormatNote> {
+    let before = digests(cwd, &paths).await;
+    let run = run_formatter(cwd, formatter, &paths, deadline, redactor, supervision).await;
+    let after = digests(cwd, &paths).await;
+    let changed: Vec<PathBuf> = paths
+        .iter()
+        .zip(before.iter().zip(&after))
+        .filter(|(_, (before, after))| before != after)
+        .map(|(path, _)| path.clone())
+        .collect();
+    told(formatter, changed, &run)
+}
+
+/// `formatter`'s command over `paths`, stopped at `deadline`.
+async fn run_formatter(
+    cwd: &Path,
+    formatter: &Formatter,
+    paths: &[PathBuf],
+    deadline: Instant,
+    redactor: &Redactor,
+    supervision: Supervision<'_>,
+) -> Ran {
+    let started = Instant::now();
+    let spawned = spawned(
+        cwd,
+        formatter,
+        paths,
+        deadline.saturating_duration_since(started),
+        supervision,
+    )
+    .await;
+    let duration_ms = yunta_core::units::whole_millis(started.elapsed());
+    let printed: Vec<String> = spawned
+        .lines
+        .iter()
+        .map(|line| redactor.text(line))
+        .collect();
+    Ran {
+        exit_code: spawned.exit_code,
+        timed_out: spawned.timed_out,
+        duration_ms,
+        printed,
+    }
+}
+
+/// `formatter`'s command over `paths`, given `limit` to finish in.
+async fn spawned(
+    cwd: &Path,
+    formatter: &Formatter,
+    paths: &[PathBuf],
+    limit: Duration,
+    supervision: Supervision<'_>,
+) -> Spawned {
+    let script = format!("{} \"$@\"", formatter.command);
+    let command = paths
+        .iter()
+        .fold(
+            GovernedCommand::shell(cwd, &script).arg("yunta-format"),
+            |command, path| command.arg(path.display().to_string()),
+        )
+        .timeout(limit);
+    match spawn_governed(command, supervision).await {
+        Ok(outcome) => {
+            let printed = CommandOutput::of(&outcome);
+            Spawned {
+                exit_code: outcome.exit_code(),
+                timed_out: matches!(outcome, Outcome::TimedOut { .. }),
+                lines: printed.tail(),
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                formatter = %formatter.run,
+                error = %error,
+                "between-turn formatter failed to spawn"
+            );
+            let text = error.to_string();
+            Spawned {
+                exit_code: -1,
+                timed_out: false,
+                lines: vec![text],
             }
         }
     }

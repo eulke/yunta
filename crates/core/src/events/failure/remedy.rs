@@ -404,6 +404,8 @@ fn stop_outlook(cause: &TaskCause, facts: &Facts) -> Outlook {
             retry(Precondition::TreeChanged)
         }
         TaskCause::CarriedWorkNoLongerApplies { .. } => Outlook::Stuck(Stuck::TreeUnchanged),
+        TaskCause::TokenBudget { .. } => past_the_cap(),
+        TaskCause::TimedOut { .. } => outside(),
     }
 }
 

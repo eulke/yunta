@@ -51,6 +51,8 @@ pub fn sentence(cause: &TaskCause) -> String {
             "criterion `{}` cannot pass on the work of this plan: {}",
             declared.criterion, declared.why
         ),
+        TaskCause::TokenBudget { used, max } => failure::token_budget(*used, *max),
+        TaskCause::TimedOut { after_ms, timed } => failure::timed_out(*after_ms, timed),
     }
 }
 

@@ -34,8 +34,9 @@ fn fixture(first: &str) -> String {
         "tasks:\n{}",
         task_yaml("task-h", "h", "a.rs", "sh check.sh")
     ));
+    let indented: String = first.lines().map(|line| format!("    {line}\n")).collect();
     fixture.push_str(&format!(
-        "  - match_prompt_contains: \"task-h\"\n    effects:\n      - {{ path: a.rs, content: \"a\" }}\n{first}    outcome: {{ type: completed, summary: did-h }}\n\
+        "  - match_prompt_contains: \"task-h\"\n    turns:\n      - effects:\n          - {{ path: a.rs, content: \"a\" }}\n{indented}        outcome: {{ type: completed, summary: did-h }}\n      - effects:\n          - {{ path: b.rs, content: \"b\" }}\n        outcome: {{ type: completed, summary: did-b }}\n\
          \x20 - match_prompt_contains: \"task-h\"\n    outcome: {{ type: completed, summary: retried-h }}\n\
          \x20 - match_prompt_contains: \"was granted\"\n    effects:\n      - {{ path: b.rs, content: \"b\" }}\n    outcome: {{ type: completed, summary: did-b }}\n"
     ));
@@ -70,10 +71,13 @@ async fn refused_write_named_with_a_location_in_red_output_is_granted_and_sessio
         criterion: "sh check.sh".into(),
     };
     assert_eq!(granted_by(&bench), Some(evidence));
-    assert_eq!(
-        bench.mock().resumes_seen().len(),
-        1,
-        "the refused session goes on"
+    assert!(
+        bench
+            .mock()
+            .prompts_seen()
+            .iter()
+            .any(|prompt| prompt.contains("was granted")),
+        "the refused session goes on in place"
     );
 }
 
@@ -209,14 +213,16 @@ async fn a_request_the_rules_refuse_is_granted_on_a_red_guard_that_locates_it() 
     git(&bench.worktree, &["commit", "-q", "-m", "guard"]);
     let tasks = "tasks:\n  - id: task-g\n    title: \"g\"\n    scope: [\"a.rs\"]\n    criteria:\n      - cmd: \"test -f a.rs\"\n      - { cmd: \"sh guard.sh\", type: guard }\n";
     let mut fixture = plan_session(tasks);
+    let request: String = request_step(serde_json::json!({
+        "paths": ["b.rs"],
+        "reason": "its caller breaks",
+        "proposed_criterion": { "cmd": "true" },
+    }))
+    .lines()
+    .map(|line| format!("    {line}\n"))
+    .collect();
     fixture.push_str(&format!(
-        "  - match_prompt_contains: \"task-g\"\n    effects:\n      - {{ path: a.rs, content: \"a\" }}\n{}    outcome: {{ type: completed, summary: did-g }}\n\
-         \x20 - match_prompt_contains: \"was granted\"\n    effects:\n      - {{ path: b.rs, content: \"b\" }}\n    outcome: {{ type: completed, summary: did-b }}\n",
-        request_step(serde_json::json!({
-            "paths": ["b.rs"],
-            "reason": "its caller breaks",
-            "proposed_criterion": { "cmd": "true" },
-        })),
+        "  - match_prompt_contains: \"task-g\"\n    turns:\n      - effects:\n          - {{ path: a.rs, content: \"a\" }}\n{request}        outcome: {{ type: completed, summary: did-g }}\n      - effects:\n          - {{ path: b.rs, content: \"b\" }}\n        outcome: {{ type: completed, summary: did-b }}\n",
     ));
 
     let RunReport { terminal, state } = bench
@@ -343,8 +349,19 @@ async fn a_request_reaching_an_agent_config_file_is_refused_whole() {
         "reason": "x",
         "proposed_criterion": { "cmd": "test -f nonexistent-marker" },
     }));
+    let indented: String = request
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
+    let mut custom = plan_session(&format!(
+        "tasks:\n{}",
+        task_yaml("task-h", "h", "a.rs", "sh check.sh")
+    ));
+    custom.push_str(&format!(
+        "  - match_prompt_contains: \"task-h\"\n    turns:\n      - effects:\n          - {{ path: a.rs, content: \"a\" }}\n{indented}        outcome: {{ type: completed, summary: did-h }}\n      - outcome: {{ type: completed, summary: unchanged }}\n"
+    ));
     bench
-        .run(&scope_expansion_workflow("rules", None), &fixture(&request))
+        .run(&scope_expansion_workflow("rules", None), &custom)
         .await;
     assert_eq!(granted_by(&bench), None, "{:?}", bench.events());
     assert!(

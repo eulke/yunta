@@ -1,20 +1,21 @@
-//! One agent session for a task: opening it, folding its events into
-//! the log as they arrive, and closing it when the attempt ends or is
-//! interrupted.
+//! One agent session for a task or prompt node: opening it, folding its
+//! events into the log as turns run, and closing it when the attempt ends
+//! or is interrupted.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{EventPayload, SessionEvent, TokenUsage};
-use yunta_core::port::{Adapter, AgentSession, SessionRequest};
+use yunta_core::port::{AgentSession, ProviderRuntime, SessionOpenRequest};
 use yunta_core::protected::Protected;
 use yunta_storage::StorageError;
 
-use super::dispatch::{read_and_end, DispatchError, Dispatched, Opening, Resume};
-use super::stream::{counts_tokens_mid_session, emit_audit, record_rail_summary, Terms, Totals};
-use super::{DispatchOutcome, RunToolsNeed};
+use super::dispatch::{Away, BudgetCarry, DispatchError, Opening, Resume};
+use super::live::LiveSession;
+use super::stream::{counts_tokens_mid_session, emit_audit, Terms, Totals};
+use super::RunToolsNeed;
 
 /// Everything about *how* one node's sessions open, resolved
 /// once by the engine and threaded through the cycle: the mounted
@@ -48,6 +49,10 @@ pub struct SessionSetup {
     /// spec carries them, and they leave it before the current ones go in.
     pub superseded: std::collections::BTreeMap<yunta_core::TaskId, Vec<PathBuf>>,
     pub skills: Vec<PathBuf>,
+    /// Resolved skills served by `SessionTools` over MCP resources and instructions.
+    pub mcp_skills: Vec<(yunta_core::SkillName, PathBuf)>,
+    /// Format rules run in-engine between turns.
+    pub formatters: Vec<crate::run_tools::Formatter>,
     pub adapter_settings: serde_json::Map<String, serde_json::Value>,
     pub env: yunta_core::port::session::SessionEnv,
     /// Where the session's CLI is found when its adapter names it without a
@@ -136,6 +141,8 @@ impl SessionSetup {
             held: Vec::new(),
             superseded: Default::default(),
             skills: Vec::new(),
+            mcp_skills: Vec::new(),
+            formatters: Vec::new(),
             adapter_settings: serde_json::Map::new(),
             env: yunta_core::port::session::SessionEnv::default(),
             search_path: yunta_core::process::SearchPath::default(),
@@ -247,138 +254,80 @@ pub trait KeepsOutput: Sync {
 /// closes cleanly on interrupt to actually do so, short enough that a
 /// session that ignores it doesn't stall the attempt. One that leaves
 /// sooner is killed — what is left of its group — the moment it does.
-const INTERRUPT_GRACE_PERIOD: Duration = Duration::from_millis(200);
+pub(super) const INTERRUPT_GRACE_PERIOD: Duration = Duration::from_millis(200);
 
-/// Spawns one session from `request`, drains it to a terminal outcome and
-/// reports what it spent — and whether it ended because it lost the
-/// service behind it.
-///
-/// The adapter passes `request.budget` along if its CLI supports it, but
-/// enforcement is the engine's job either way: this counts `Usage` and
-/// races the timeout — time the host is awake — independent of that, and
-/// cuts the session with `interrupt` → grace → `kill` when either budget
-/// is exceeded.
-pub(super) async fn stream_session(
-    adapter: &dyn Adapter,
-    request: SessionRequest,
-    cancel: &CancellationToken,
-    audit: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
-    opening: Opening<'_>,
-) -> Result<(Dispatched, bool), DispatchError> {
+/// Opens (or resumes) one live `AgentSession` on `runtime` for `request`,
+/// ready to execute one or more turns via [`LiveSession::run_turn`].
+/// Returns `None` when `cancel` fires before the host settles.
+pub(crate) async fn open_live_session<'a>(
+    runtime: &'a dyn ProviderRuntime,
+    request: SessionOpenRequest,
+    initial_prompt: String,
+    cancel: &'a CancellationToken,
+    audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
+    opening: Opening<'a>,
+) -> Result<Option<LiveSession<'a>>, DispatchError> {
     // A host that just woke may sleep again within the minute, and a
     // session opened then hangs until its timeout: none opens until the
     // host has stayed awake.
     if !host_settled(audit, cancel).await? {
-        let nothing = Dispatched {
-            outcome: DispatchOutcome::Cancelled,
-            tokens: TokenUsage::default(),
-            fence: None,
-            confinement: None,
-            sessions: Vec::new(),
-        };
-        return Ok((nothing, false));
+        return Ok(None);
     }
-    let terms = Terms {
-        adapter,
-        audit,
-        agent: request.agent.as_ref().map(|agent| agent.name.clone()),
-        effort: request.effort,
-        budget: request.budget,
-        confinement: yunta_core::events::ConfinementRecord::of(&request.confinement),
-        counts_cap_mid_session: counts_tokens_mid_session(adapter),
-        redactor: request.redactor(),
-    };
+    let terms = build_terms(runtime, &request, audit, opening.budget_carry);
     record_cap_at_session_end(&terms).await?;
-    let (mut session, continues) = spawn_or_resume(adapter, request, audit, opening.resume).await?;
+    let (session, continues, effective_prompt) = spawn_or_resume(
+        runtime,
+        request.clone(),
+        audit,
+        opening.resume,
+        initial_prompt,
+    )
+    .await?;
     // On the map for a separate `yunta cancel` while it lives.
     let registration = crate::process_registry::register(
         audit.and_then(|(observer, _)| observer.process_registry()),
         session.pgid(),
     );
-    let drained = drain(&mut *session, cancel, &terms, opening, continues).await;
-    // A group the engine could not stop may still run, so it stays on the map.
-    if let (Some(registration), Err(DispatchError::NotStopped { groups, .. })) =
-        (registration, &drained)
-    {
-        registration.keep_with(groups);
+    Ok(Some(LiveSession {
+        runtime,
+        request,
+        session,
+        registration,
+        cancel,
+        terms,
+        opening,
+        continues,
+        initial_prompt: effective_prompt,
+        totals: Totals::default(),
+        away: Away::default(),
+        started_at: Instant::now(),
+    }))
+}
+
+fn build_terms<'a>(
+    runtime: &'a dyn ProviderRuntime,
+    request: &SessionOpenRequest,
+    audit: Option<(&'a dyn SessionObserver, &'a yunta_core::NodeId)>,
+    budget_carry: Option<BudgetCarry>,
+) -> Terms<'a> {
+    let carry = budget_carry.unwrap_or(BudgetCarry {
+        initial: request.budget,
+        earlier_tokens: TokenUsage::default(),
+        elapsed_before: Duration::ZERO,
+    });
+    Terms {
+        adapter: runtime,
+        audit,
+        agent: request.agent.as_ref().map(|agent| agent.name.clone()),
+        effort: request.effort,
+        budget: request.budget,
+        initial_budget: carry.initial,
+        earlier_tokens: carry.earlier_tokens,
+        elapsed_before: carry.elapsed_before,
+        confinement: yunta_core::events::ConfinementRecord::of(&request.confinement),
+        counts_cap_mid_session: counts_tokens_mid_session(runtime),
+        redactor: request.redactor(),
     }
-    drained
-}
-
-/// Reads an opened session to its terminal outcome, releases it, and writes
-/// the summary of its rail's calls once the outcome is decided. Every way the
-/// read ends passes through that write.
-async fn drain(
-    session: &mut dyn AgentSession,
-    cancel: &CancellationToken,
-    terms: &Terms<'_>,
-    opening: Opening<'_>,
-    continues: Option<&yunta_core::SessionId>,
-) -> Result<(Dispatched, bool), DispatchError> {
-    let drained = read_and_release(session, cancel, terms, opening, continues).await;
-    record_rail_summary(terms, opening.rails).await;
-    drained
-}
-
-/// Reads an opened session to its terminal outcome, ends it, and says what it
-/// spent and whether it ended on a lost service. The session is released
-/// whatever the read and the end did.
-async fn read_and_release(
-    session: &mut dyn AgentSession,
-    cancel: &CancellationToken,
-    terms: &Terms<'_>,
-    opening: Opening<'_>,
-    continues: Option<&yunta_core::SessionId>,
-) -> Result<(Dispatched, bool), DispatchError> {
-    let mut totals = Totals::default();
-    // The read, and the end of a read cut short, give one result; the session
-    // is released whatever that result is.
-    let ended = read_and_end(session, cancel, terms, opening, continues, &mut totals).await;
-    let released = session.release().await;
-    let (terminal, cancelled) = match (ended, released) {
-        (Ok(read), Ok(())) => read,
-        (Ok(_), Err(release)) => return Err(DispatchError::Release(release)),
-        (
-            Err(DispatchError::NotStopped {
-                detail,
-                tokens,
-                groups,
-                ..
-            }),
-            Err(release),
-        ) => {
-            return Err(DispatchError::NotStopped {
-                detail,
-                release: Some(Box::new(release)),
-                tokens,
-                groups,
-            })
-        }
-        (Err(error), Ok(())) => return Err(error),
-        // The error that ended the session is the one reported; a release
-        // that failed after it is only logged.
-        (Err(error), Err(release)) => {
-            tracing::debug!(%release, "a session's release failed after the session ended");
-            return Err(error);
-        }
-    };
-    let outcome = match (cancelled, terminal) {
-        (true, _) => DispatchOutcome::Cancelled,
-        (false, Some(outcome)) => outcome,
-        // Only the one that fell silent is asked: a session that closed
-        // its turn said how it ended.
-        (false, None) => DispatchOutcome::Crashed {
-            exit: session.exit().await?,
-        },
-    };
-    let dispatched = Dispatched {
-        outcome,
-        tokens: totals.tokens,
-        fence: totals.fence,
-        confinement: totals.confinement,
-        sessions: totals.opened.into_iter().collect(),
-    };
-    Ok((dispatched, totals.cut_off))
 }
 
 /// Waits until the host has stayed awake long enough to open a session on,
@@ -419,35 +368,40 @@ async fn record_cap_at_session_end(terms: &Terms<'_>) -> Result<(), DispatchErro
 }
 
 /// Opens the session `request` describes, or picks back up the conversation
-/// `resume` names when the adapter can. A conversation the adapter cannot
+/// `resume` names when the runtime can. A conversation the runtime cannot
 /// pick up opens fresh on the brief `resume` carries, and the log says so;
 /// with no brief, the caller already verified the capability and not
-/// resuming is its failure to report. Returns the session, and the
-/// conversation it continues when it continues one.
-async fn spawn_or_resume<'a>(
-    adapter: &dyn Adapter,
-    request: SessionRequest,
+/// resuming is its failure to report. Returns the session, the conversation
+/// it continues when it continues one, and the effective turn-1 prompt.
+async fn spawn_or_resume(
+    runtime: &dyn ProviderRuntime,
+    request: SessionOpenRequest,
     audit: Option<(&dyn SessionObserver, &yunta_core::NodeId)>,
-    resume: Option<Resume<'a>>,
-) -> Result<(Box<dyn AgentSession>, Option<&'a yunta_core::SessionId>), DispatchError> {
+    resume: Option<Resume<'_>>,
+    initial_prompt: String,
+) -> Result<(Box<dyn AgentSession>, Option<yunta_core::SessionId>, String), DispatchError> {
     let Some(resume) = resume else {
-        return Ok((adapter.spawn(request).await?, None));
+        return Ok((runtime.open_session(request).await?, None, initial_prompt));
     };
-    let can_resume = adapter
+    let can_resume = runtime
         .capabilities()
         .declares(yunta_core::Capability::ResumeSession);
     let resumed = match (resume.fresh_prompt, can_resume) {
         (Some(_), false) => None,
-        _ => Some(adapter.resume(resume.session, request.clone()).await),
+        _ => Some(
+            runtime
+                .resume_session(resume.session, request.clone())
+                .await,
+        ),
     };
     match resumed {
-        Some(Ok(session)) => Ok((session, Some(resume.session))),
+        Some(Ok(session)) => Ok((session, Some(resume.session.clone()), initial_prompt)),
         Some(Err(error)) if resume.fresh_prompt.is_none() => Err(error.into()),
         _ => {
-            let brief = resume.fresh_prompt.unwrap_or_default();
+            let brief = resume.fresh_prompt.unwrap_or_default().to_string();
             let degraded = yunta_core::events::CapabilityDegradedPayload::new(
                 yunta_core::Capability::ResumeSession,
-                adapter.id().clone(),
+                runtime.id().clone(),
                 yunta_core::port::Policy::FreshSession,
             );
             emit_audit(
@@ -456,8 +410,7 @@ async fn spawn_or_resume<'a>(
             )
             .await
             .map_err(DispatchError::Audit)?;
-            let fresh = crate::run::session_plan::with_prompt(request, brief.to_string());
-            Ok((adapter.spawn(fresh).await?, None))
+            Ok((runtime.open_session(request).await?, None, brief))
         }
     }
 }

@@ -69,16 +69,10 @@ pub(super) fn kept(happening: &Happening) -> bool {
         Happening::Node(node::happening::Happening::Rerouted(_)) => true,
         Happening::Node(_) => false,
         Happening::Session(session::happening::Happening::Degraded { .. })
-        | Happening::Session(session::happening::Happening::RailFailed { .. })
         | Happening::Session(session::happening::Happening::RunToolFailed { .. })
         | Happening::Session(session::happening::Happening::RunToolRefused { .. })
         | Happening::Session(session::happening::Happening::CutOff { .. })
         | Happening::Session(session::happening::Happening::Reconnected { .. }) => true,
-        // A formatter the bound stopped is the project's to fix; one that
-        // finished is the run working.
-        Happening::Session(session::happening::Happening::Formatted { timed_out, .. }) => {
-            *timed_out
-        }
         Happening::Session(_) => false,
         Happening::Gates(gates::happening::Happening::Escalated(_))
         | Happening::Gates(gates::happening::Happening::Resolved(_))

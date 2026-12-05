@@ -10,9 +10,9 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use yunta_adapters::{MockAdapter, MockFixture};
 use yunta_core::events::ToolAction;
-use yunta_core::port::{Adapter, AgentEvent};
+use yunta_core::port::{AgentEvent, ProviderRuntime};
 use yunta_testkit::Hold;
-use yunta_testkit_core::adapter::request;
+use yunta_testkit_core::adapter::{request, turn_request};
 
 /// The CLIs a fixture stands for: the step is the mock's own, so each holds alike.
 const DIALECTS: [&str; 2] = ["claude-code", "codex"];
@@ -92,10 +92,14 @@ async fn a_session_whose_word_never_comes_ends_once_its_directory_is_gone() {
         let hold = Hold::new();
         let mock = held_between_two_reads(dialect, checkout.path(), &hold.word(WORD));
         let mut session = mock
-            .spawn(request(checkout.path().to_path_buf()))
+            .open_session(request(checkout.path().to_path_buf()))
             .await
             .unwrap();
-        let mut events = session.events();
+        let mut turn = session
+            .send_turn(turn_request("do the thing"))
+            .await
+            .unwrap();
+        let mut events = turn.events();
 
         until_read(&mut events, "a", dialect).await;
         drop(hold);
@@ -121,10 +125,14 @@ async fn a_session_held_by_a_word_goes_on_once_the_word_is_given() {
         let hold = Hold::new();
         let mock = held_between_two_reads(dialect, checkout.path(), &hold.word(WORD));
         let mut session = mock
-            .spawn(request(checkout.path().to_path_buf()))
+            .open_session(request(checkout.path().to_path_buf()))
             .await
             .unwrap();
-        let mut events = session.events();
+        let mut turn = session
+            .send_turn(turn_request("do the thing"))
+            .await
+            .unwrap();
+        let mut events = turn.events();
 
         until_read(&mut events, "a", dialect).await;
         let (held, ended) = held_now(&mut events);

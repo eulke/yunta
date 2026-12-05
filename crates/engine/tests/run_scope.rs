@@ -103,24 +103,26 @@ async fn a_granted_expansion_widens_what_the_final_scope_check_accepts() {
     );
     // The final scope check judges b.txt only if the write reaches the diff,
     // so the session writing it runs without a fence.
+    let indented: String = request_step(serde_json::json!({
+        "paths": ["b.txt"],
+        "reason": "small adjacent fix",
+        "proposed_criterion": { "cmd": "test -f nonexistent-marker" },
+    }))
+    .lines()
+    .map(|line| format!("    {line}\n"))
+    .collect();
     let session = format!(
-        "  - match_prompt_contains: \"task-w\"\n    effects:\n      - {{ path: a.txt, content: \"a\" }}\n      - {{ path: b.txt, content: \"b\" }}\n{}    outcome: {{ type: completed, summary: did-w }}\n",
-        request_step(serde_json::json!({
-            "paths": ["b.txt"],
-            "reason": "small adjacent fix",
-            "proposed_criterion": { "cmd": "test -f nonexistent-marker" },
-        })),
+        "  - match_prompt_contains: \"task-w\"\n    turns:\n      - effects:\n          - {{ path: a.txt, content: \"a\" }}\n          - {{ path: b.txt, content: \"b\" }}\n{indented}        outcome: {{ type: completed, summary: did-w }}\n      - outcome: {{ type: completed, summary: unchanged }}\n",
     );
 
-    // Granted: `rules` mode, a red criterion and one file in bounds.
+    let granted_fixture = format!("{}{session}", plan_session(&tasks));
     let granted_bench = fenceless_bench();
-    let granted_workflow = scope_expansion_workflow("rules", None);
-    let mut granted_fixture = plan_session(&tasks);
-    granted_fixture.push_str(&session);
     let RunReport {
         terminal: granted_terminal,
         state: granted_state,
-    } = granted_bench.run(&granted_workflow, &granted_fixture).await;
+    } = granted_bench
+        .run(&scope_expansion_workflow("rules", None), &granted_fixture)
+        .await;
     assert_eq!(granted_terminal, RunTerminal::Finished);
     assert_eq!(
         granted_state.tasks.status("task-w"),
@@ -128,17 +130,14 @@ async fn a_granted_expansion_widens_what_the_final_scope_check_accepts() {
         "a granted expansion must let b.txt through the final scope check"
     );
 
-    // Denied: same diff, `deny` mode — b.txt is never granted, so the
-    // same write is now a real violation and the task never satisfies
-    // its own scope check.
+    // Denied: same diff, `deny` mode — b.txt stays a real violation.
     let denied_bench = fenceless_bench();
-    let denied_workflow = scope_expansion_workflow("deny", None);
-    let mut denied_fixture = plan_session(&tasks);
-    denied_fixture.push_str(&session);
     let RunReport {
         state: denied_state,
         ..
-    } = denied_bench.run(&denied_workflow, &denied_fixture).await;
+    } = denied_bench
+        .run(&scope_expansion_workflow("deny", None), &granted_fixture)
+        .await;
     assert_eq!(
         denied_state.tasks.status("task-w"),
         Some(yunta_core::events::TaskStatus::Blocked),
@@ -246,19 +245,20 @@ async fn an_engine_granted_expansion_is_followed_by_the_one_attempt_it_makes_dif
     );
     // The attempt that asks writes what its scope allows and the request;
     // the write to b.txt is what a fence would have refused.
-    let asks = format!(
-        "  - match_prompt_contains: \"task-w\"\n    effects:\n      - {{ path: a.txt, content: \"a\" }}\n{}    outcome: {{ type: completed, summary: asked }}\n",
-        request_step(serde_json::json!({
-            "paths": ["b.txt"],
-            "reason": "the criterion needs it",
-            "proposed_criterion": { "cmd": "test -f nonexistent-marker" },
-        })),
+    let indented: String = request_step(serde_json::json!({
+        "paths": ["b.txt"],
+        "reason": "the criterion needs it",
+        "proposed_criterion": { "cmd": "test -f nonexistent-marker" },
+    }))
+    .lines()
+    .map(|line| format!("    {line}\n"))
+    .collect();
+    let session = format!(
+        "  - match_prompt_contains: \"task-w\"\n    turns:\n      - effects:\n          - {{ path: a.txt, content: \"a\" }}\n{indented}        outcome: {{ type: completed, summary: asked }}\n      - effects:\n          - {{ path: b.txt, content: \"b\" }}\n        outcome: {{ type: completed, summary: wrote }}\n",
     );
-    let writes = "  - match_prompt_contains: \"task-w\"\n    effects:\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: wrote }\n";
     let bench = Bench::new();
     let mut fixture = plan_session(&tasks);
-    fixture.push_str(&asks);
-    fixture.push_str(writes);
+    fixture.push_str(&session);
     let RunReport { terminal, state } = bench
         .run(&scope_expansion_workflow("rules", None), &fixture)
         .await;
@@ -267,18 +267,15 @@ async fn an_engine_granted_expansion_is_followed_by_the_one_attempt_it_makes_dif
         state.tasks.status("task-w"),
         Some(yunta_core::events::TaskStatus::Done)
     );
-    assert_eq!(
-        implement_sessions(&bench),
-        2,
-        "the grant's attempt, and no other"
-    );
+    assert_eq!(implement_sessions(&bench), 1, "grant continues in place");
+    assert!(bench
+        .mock()
+        .prompts_seen()
+        .iter()
+        .any(|p| p.contains("was granted: b.txt")));
 
-    // Denied, nothing changed for a next session: the task blocks after
-    // the one attempt.
+    // Denied, nothing changed for a next turn: the task blocks after the one session.
     let bench = Bench::new();
-    let mut fixture = plan_session(&tasks);
-    fixture.push_str(&asks);
-    fixture.push_str(writes);
     let RunReport { state, .. } = bench
         .run(&scope_expansion_workflow("deny", None), &fixture)
         .await;
@@ -314,7 +311,7 @@ async fn an_ask_mode_request_granted_by_a_human_lets_the_retry_use_the_expanded_
         "  - match_prompt_contains: \"task-h\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-h }\n",
     );
     fixture.push_str(
-        "  - match_prompt_contains: \"task-h\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-h }\n",
+        "  - match_prompt_contains: \"was granted: b.txt\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: did-h }\n",
     );
 
     let interaction = ScriptedInteraction::new(yunta_core::events::HumanChoice {
@@ -469,7 +466,7 @@ nodes:
         "  - match_prompt_contains: \"task-a\"\n    effects:\n      - { path: a.txt, content: \"a\" }\n    outcome: { type: completed, summary: did-a }\n",
     );
     fixture.push_str(
-        "  - match_prompt_contains: \"task-c\"\n    outcome: { type: completed, summary: \"tried and failed\" }\n",
+        "  - match_prompt_contains: \"task-c\"\n    turns:\n      - outcome: { type: completed, summary: \"tried and failed\" }\n      - outcome: { type: completed, summary: \"unchanged\" }\n",
     );
     fixture.push_str(&tasks_session(&tasks_v2, "replanned"));
     fixture.push_str(
@@ -949,8 +946,8 @@ async fn a_granted_request_resumes_the_session_the_cycle_ended_in() {
         in_units.iter().all(|cwd| *cwd == in_units[0]),
         "the session picks back up in the checkout it saw"
     );
-    let resumed = requests.last().unwrap();
-    assert!(resumed.prompt.contains("yunta_task"), "{}", resumed.prompt);
+    let resumed = bench.mock().prompts_seen().last().cloned().unwrap();
+    assert!(resumed.contains("yunta_task"), "{resumed}");
 }
 
 /// An adapter that cannot resume still keeps the work: a fresh session
@@ -1000,23 +997,37 @@ fn task_sessions(bench: &Bench, task: &str) -> Vec<yunta_core::events::AgentSess
         .collect()
 }
 
-/// An engine grant changes what the next attempt may write, and nothing
-/// else: that attempt resumes the session that asked, in the same unit.
+/// An engine grant changes what the next turn may write, and nothing else:
+/// that turn continues in place in the same session, in the same unit.
 #[tokio::test]
 async fn the_attempt_after_an_engine_grant_resumes_the_session_that_asked() {
-    let (_, fixture) = asks_then(
-        "  - match_prompt_contains: \"was granted: b.txt\"\n    effects:\n      - { path: b.txt, content: \"b\" }\n    outcome: { type: completed, summary: wrote-b }\n",
+    let tasks = format!(
+        "tasks:\n{}",
+        task_yaml("task-h", "h", "a.txt", "test -f a.txt && test -f b.txt")
     );
+    let indented: String = request_step(serde_json::json!({
+        "paths": ["b.txt"],
+        "reason": "the criterion needs b.txt",
+        "proposed_criterion": { "cmd": "test -f nonexistent-marker" },
+    }))
+    .lines()
+    .map(|line| format!("    {line}\n"))
+    .collect();
+    let session = format!(
+        "  - match_prompt_contains: \"task-h\"\n    turns:\n      - effects:\n          - {{ path: a.txt, content: \"a\" }}\n{indented}        outcome: {{ type: completed, summary: asked }}\n      - effects:\n          - {{ path: b.txt, content: \"b\" }}\n        outcome: {{ type: completed, summary: wrote-b }}\n",
+    );
+    let fixture = plan_session(&tasks) + &session;
     let bench = Bench::new();
     let RunReport { terminal, .. } = bench
         .run(&scope_expansion_workflow("rules", None), &fixture)
         .await;
     assert_eq!(terminal, RunTerminal::Finished);
     let opened = task_sessions(&bench, "task-h");
-    assert_eq!(opened.len(), 2, "{opened:?}");
-    assert_eq!(opened[1].continues.as_ref(), Some(&opened[0].session_id));
-    assert_eq!(
-        bench.mock().resumes_seen(),
-        vec![opened[0].session_id.clone()]
-    );
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert!(bench.mock().resumes_seen().is_empty());
+    assert!(bench
+        .mock()
+        .prompts_seen()
+        .iter()
+        .any(|p| p.contains("was granted: b.txt")));
 }
