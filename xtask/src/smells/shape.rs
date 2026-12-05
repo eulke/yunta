@@ -194,20 +194,6 @@ pub fn has_parenthesized_plural(line: &str) -> bool {
     })
 }
 
-/// How many function bodies in `source` exceed `max` lines, measured from
-/// the line after the body's opening `{` to its matching `}` — the span a
-/// reader scrolls. The bodies are the ones the language's reader finds
-/// (`surco::code::items`), so a brace inside a string or a comment never
-/// opens or closes a body. A deliberate heuristic, not a parser: it only
-/// ever gates *growth* against a baseline, so an occasional miscount is
-/// stable and harmless.
-pub fn functions_over(source: &str, max: usize) -> usize {
-    bodies(source)
-        .iter()
-        .filter(|body| body.lines() > max)
-        .count()
-}
-
 /// Counts `std::fs::` calls inside an `async fn` body, except those covered
 /// by a `// blocking:` line directly above or by the argument list of
 /// `spawn_blocking(`.
@@ -253,13 +239,6 @@ struct Body {
     header: usize,
     open: usize,
     close: usize,
-}
-
-impl Body {
-    /// How many lines a reader scrolls between the braces.
-    fn lines(&self) -> usize {
-        self.close.saturating_sub(self.open + 1)
-    }
 }
 
 /// Every function body in `source`, in source order: what the language's reader finds at the
