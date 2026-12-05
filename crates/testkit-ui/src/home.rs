@@ -47,6 +47,7 @@ use yunta_core::{OptionId, Responder, RunId};
 use yunta_testkit::reference_pack::{self, ReferencePack};
 use yunta_testkit::workflows::{ASKS, HANDS_ONE_QUESTION_OVER};
 use yunta_testkit::Bench;
+use yunta_testkit_core::FIXED_VERSION;
 
 use crate::cut::{Built, Cut, HomePlace, Shown, Stands, TARGET_CUTS};
 use crate::sandbox::{workspace, workspace_on_git_alone, workspace_reaching};
@@ -299,7 +300,7 @@ impl Home {
         let to_set_up_alone = repository(root.path(), "to-set-up-alone").await;
         let every_project = root.path().join(EVERY_PROJECT);
         let to_set_up_for_every_project = repository(&every_project, "to-set-up").await;
-        let reference_pack = ReferencePack::made(&root.path().join(UPSTREAM));
+        let reference_pack = ReferencePack::made(&root.path().join(UPSTREAM), FIXED_VERSION);
         let clis = crate::sandbox::claude_answering(root.path());
         let packed = crate::sandbox::with_a_pack_installed(&root.path().join("packed")).await;
         let (tools, _) = crate::sandbox::pack_with_an_executor(root.path());

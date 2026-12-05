@@ -16,7 +16,7 @@ use yunta_engine::{
 };
 use yunta_testkit::{init_repo, write, Bench, Owner};
 
-mod common;
+use crate::common;
 use common::{context_sources, context_workflow};
 
 const LEAF: &str = "name: leaf\nnodes:\n  - { id: work, kind: bash, run: \"true\" }\n";
@@ -32,9 +32,9 @@ const COMPOSES: &str = "name: parent\nnodes:\n  - { id: sub, kind: workflow, use
 const ASKS: &str = "name: ask\nnodes:\n  - { id: audit, kind: prompt, runner: executor, agent: acme/auditor, prompt: \"x\" }\n";
 
 /// A lock that pins `acme/review-pack` to one commit.
-const LOCK: &str = "packs:\n  acme/review-pack:\n    publisher: acme\n    name: review-pack\n    \
-    source: https://example.invalid/acme/review-pack\n    ref: v1.2.3\n    \
-    commit: abcdef0123456789abcdef0123456789abcdef01\n    \
+const LOCK: &str = "schema_version: 2\npacks:\n  acme/review-pack:\n    publisher: acme\n    name: review-pack\n    \
+    origin:\n      kind: git\n      source: https://example.invalid/acme/review-pack\n      \
+      ref: v1.2.3\n      commit: abcdef0123456789abcdef0123456789abcdef01\n    \
     content_hash: 4862f447f2c7f272fa2f4aaf89dadb3b1ac09105bd5864f8d1a0c9452bb0a226\n";
 
 /// A project, and a user state root apart from it.

@@ -2,8 +2,30 @@
 //! wrote around what its failing call reported, which is the one thing the
 //! step says of itself. A sentence an older log stored reads as it was written.
 
+use std::path::PathBuf;
+
 use surco::text;
 use yunta_core::events::{EngineError, EngineStep};
+
+/// A checkout that failed to round-trip `HEAD` before any session ran.
+pub(super) fn checkout_drift(files: &[PathBuf], reason: &str) -> String {
+    if files.is_empty() {
+        format!("checkout does not round-trip `HEAD` ({reason})")
+    } else {
+        format!(
+            "checkout does not round-trip `HEAD` ({reason}): {}",
+            super::paths_listed(files)
+        )
+    }
+}
+
+/// The headline of a checkout drift over several files: how many drifted.
+pub(super) fn checkout_drift_headline(files: &[PathBuf], reason: &str) -> String {
+    format!(
+        "checkout does not round-trip `HEAD` ({reason}): {}",
+        text::counted(files.len(), "file")
+    )
+}
 
 /// The failure an engine step records, in the words a reader sees.
 pub fn failed(error: &EngineError) -> String {

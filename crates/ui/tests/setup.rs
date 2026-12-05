@@ -31,7 +31,7 @@ use yunta_ui::{
     Ticket,
 };
 
-mod support;
+use crate::support;
 
 #[path = "setup/audit.rs"]
 mod audit;
@@ -39,6 +39,8 @@ mod audit;
 mod field;
 #[path = "setup/goes.rs"]
 mod goes;
+#[path = "setup/recovery.rs"]
+mod recovery;
 #[path = "setup/work.rs"]
 mod work;
 

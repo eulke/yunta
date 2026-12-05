@@ -23,6 +23,19 @@ pub use updated::Updated;
 
 use std::path::Path;
 
+use yunta_core::PackOrigin;
+
+/// Compact origin fact printed in `Installed` headlines.
+pub(super) fn origin_fact(origin: &PackOrigin) -> String {
+    match origin {
+        PackOrigin::Git { commit, .. } => commit.abbreviated().to_string(),
+        PackOrigin::Archive { archive_sha256, .. } => {
+            format!("archive {}", archive_sha256.abbreviated())
+        }
+        PackOrigin::Directory { path } => format!("directory {}", path.display()),
+    }
+}
+
 /// Where a pack of the user's store stands, as a row about it says after the pack: among the
 /// packs every project reads.
 pub(crate) const AMONG_THE_USERS_PACKS: &str = "among the user's packs";

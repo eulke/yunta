@@ -26,7 +26,7 @@ impl Tree {
 
     /// `cwd` as it stands now. The content is every file a checkout
     /// shows — untracked ones included, ignored ones not unless they lie
-    /// under `covered` — staged through an index of this call's own,
+    /// under `covered` — staged through an ephemeral index of this call's own,
     /// which starts as a copy of the checkout's so only what changed is
     /// hashed again, and which no other capture of the same checkout
     /// shares.
@@ -36,21 +36,7 @@ impl Tree {
         covered: &Pathspecs,
         supervision: Supervision<'_>,
     ) -> Result<Self, TaskCycleError> {
-        let own = crate::git::read(
-            cwd,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-            supervision,
-        )
-        .await?;
-        let staging = tempfile::tempdir().map_err(TaskCycleError::TreeIndex)?;
-        let index = staging.path().join("index");
-        if let Err(source) = tokio::fs::copy(own.trim(), &index).await {
-            // A checkout with no index yet stages from nothing.
-            if source.kind() != std::io::ErrorKind::NotFound {
-                return Err(TaskCycleError::TreeIndex(source));
-            }
-        }
-        let content = crate::worktree::capture_tree(cwd, &index, covered, supervision)
+        let content = crate::worktree::capture_tree(cwd, covered, supervision)
             .await
             .map_err(|source| TaskCycleError::TreeContent(Box::new(source)))?;
         let head = match with_head {

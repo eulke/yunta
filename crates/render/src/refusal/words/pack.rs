@@ -5,7 +5,10 @@
 use std::path::Path;
 
 use crate::command;
-use yunta_core::refusal::{PackRefusal, PackVerb, SourceDirectoryFault, SourcePart};
+use yunta_core::refusal::{
+    ArchiveFault, NonGitOrigin, PackRefusal, PackSizeLimit, PackVerb, SourceDirectoryFault,
+    SourcePart,
+};
 use yunta_core::step::{Arg, NextStep};
 use yunta_core::{PackRef, PackScope};
 
@@ -15,74 +18,26 @@ use yunta_core::{PackRef, PackScope};
 pub(in crate::refusal) fn pack(refusal: &PackRefusal) -> String {
     match refusal {
         PackRefusal::AlreadyInstalled { pack, at, scope } => already_installed(pack, at, *scope),
-        PackRefusal::NotInstalled {
-            pack,
-            scope,
-            found_in,
-        } => not_installed(pack, *scope, *found_in),
-        PackRefusal::NothingToRemove {
-            pack,
-            scope,
-            found_in,
-        } => nothing_to_remove(pack, *scope, *found_in),
-        PackRefusal::NotVendored {
-            pack,
-            root,
-            found_in,
-            ..
-        } => not_vendored(pack, root, *found_in),
-        PackRefusal::SchemaOutside {
-            pack,
-            range,
-            speaks,
-        } => format!(
-            "`{pack}` declares `yunta_schema: \"{range}\"`, and this binary speaks schema \
-             {speaks}. Install a version of yunta inside that range, or a release of the pack \
-             that accepts this one."
-        ),
-        PackRefusal::PublisherNotAllowed {
-            publisher,
-            allowed,
-            declared_by,
-        } => format!(
-            "publisher `{publisher}` is not in `permissions.packs.publishers.allow` \
-             (declared by the {} config {}); allowed: {}. Add the publisher there, or \
-             install a pack from an allowed publisher.",
-            declared_by.join("/"),
-            surco::text::agreeing(declared_by.len(), "layer", "layers"),
-            allowed
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        PackRefusal::ExecutorsDenied {
-            executors,
-            declared_by,
-            verb,
-        } => format!(
-            "this pack declares {} and `permissions.packs.executors` \
-             is `deny` (declared by the {} config {}): `--yes` cannot override a \
-             permissions ceiling. Change the policy there, or {} a pack \
-             without executors.",
-            surco::text::counted(*executors, "executor"),
-            declared_by.join("/"),
-            surco::text::agreeing(declared_by.len(), "layer", "layers"),
-            pack_verb(*verb),
-        ),
-        PackRefusal::ExecutorsUnconfirmed { executors, verb } => format!(
-            "this pack declares {}: executable code, not just \
-             declarative YAML. Review the inventory above, then re-run with `--yes` to \
-             confirm the {}.",
-            surco::text::counted(*executors, "executor"),
-            pack_verb(*verb),
-        ),
-        PackRefusal::AnotherPack {
-            pack,
-            reference,
-            cloned_from,
-            is,
-        } => format!(
+        PackRefusal::NotInstalled { pack, scope, found_in } => {
+            not_installed(pack, *scope, *found_in)
+        }
+        PackRefusal::NothingToRemove { pack, scope, found_in } => {
+            nothing_to_remove(pack, *scope, *found_in)
+        }
+        PackRefusal::NotVendored { pack, root, found_in, .. } => {
+            not_vendored(pack, root, *found_in)
+        }
+        PackRefusal::SchemaOutside { pack, range, speaks } => schema_outside(pack, range, *speaks),
+        PackRefusal::PublisherNotAllowed { publisher, allowed, declared_by } => {
+            publisher_not_allowed(publisher, allowed, declared_by)
+        }
+        PackRefusal::ExecutorsDenied { executors, declared_by, verb } => {
+            executors_denied(*executors, declared_by, *verb)
+        }
+        PackRefusal::ExecutorsUnconfirmed { executors, verb } => {
+            executors_unconfirmed(*executors, *verb)
+        }
+        PackRefusal::AnotherPack { pack, reference, cloned_from, is } => format!(
             "`{reference}` of `{cloned_from}` identifies itself as `{is}`, not `{pack}`; \
              refusing to update a pack into a different one"
         ),
@@ -90,17 +45,132 @@ pub(in crate::refusal) fn pack(refusal: &PackRefusal) -> String {
             "{} already exists; choose another name or remove it first",
             dir.display()
         ),
-        PackRefusal::SourceDirectory {
-            named,
-            directory,
-            why,
-        } => source_directory(named, directory, why),
+        PackRefusal::SourceDirectory { named, directory, why } => {
+            source_directory(named, directory, why)
+        }
         PackRefusal::LinkInPack { named, link } => format!(
             "`{named}` holds `{link}`, a symbolic link: a pack ships regular files only, so \
              nothing of it is read through a link that could lead out of it"
         ),
+        PackRefusal::HardlinkInPack { named, path } => format!(
+            "`{named}` holds `{path}`, a hardlink: a pack ships regular files only, never \
+             shared inodes that could reach outside it"
+        ),
+        PackRefusal::SpecialFileInPack { named, path } => format!(
+            "`{named}` holds `{path}`, a special file: a pack ships regular files only"
+        ),
+        PackRefusal::ArchiveUnsafe { named, why } => archive_unsafe(named, why),
+        PackRefusal::PackTooLarge { named, limit } => pack_too_large(named, limit),
+        PackRefusal::InsecureArchiveUrl { named } => format!(
+            "`{named}` uses plain HTTP: remote pack archives require HTTPS"
+        ),
+        PackRefusal::RefOnNonGitSource { named, reference } => format!(
+            "`{named}` is not a git repository, so `@{reference}` cannot select a git ref"
+        ),
+        PackRefusal::UpdateNeedsSource { pack, origin } => update_needs_source(pack, *origin),
+        PackRefusal::UpdateRequiresRef { pack } => format!(
+            "`{pack}` needs a target ref or `--from <source>` to update"
+        ),
+        PackRefusal::ConflictingUpdateRef { pack, reference, from_reference } => format!(
+            "`{pack}` was given both ref `{reference}` and `--from ...@{from_reference}`; pass one ref"
+        ),
         PackRefusal::ReadsAsAnOption { named, part } => reads_as_an_option(named, part),
     }
+}
+
+fn schema_outside(pack: &PackRef, range: &yunta_core::SchemaRange, speaks: u32) -> String {
+    format!(
+        "`{pack}` declares `yunta_schema: \"{range}\"`, and this binary speaks schema \
+         {speaks}. Install a version of yunta inside that range, or a release of the pack \
+         that accepts this one."
+    )
+}
+
+fn publisher_not_allowed(
+    publisher: &yunta_core::Publisher,
+    allowed: &[yunta_core::Publisher],
+    declared_by: &[&'static str],
+) -> String {
+    format!(
+        "publisher `{publisher}` is not in `permissions.packs.publishers.allow` \
+         (declared by the {} config {}); allowed: {}. Add the publisher there, or \
+         install a pack from an allowed publisher.",
+        declared_by.join("/"),
+        surco::text::agreeing(declared_by.len(), "layer", "layers"),
+        allowed
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn executors_denied(executors: usize, declared_by: &[&'static str], verb: PackVerb) -> String {
+    format!(
+        "this pack declares {} and `permissions.packs.executors` \
+         is `deny` (declared by the {} config {}): `--yes` cannot override a \
+         permissions ceiling. Change the policy there, or {} a pack \
+         without executors.",
+        surco::text::counted(executors, "executor"),
+        declared_by.join("/"),
+        surco::text::agreeing(declared_by.len(), "layer", "layers"),
+        pack_verb(verb),
+    )
+}
+
+fn executors_unconfirmed(executors: usize, verb: PackVerb) -> String {
+    format!(
+        "this pack declares {}: executable code, not just \
+         declarative YAML. Review the inventory above, then re-run with `--yes` to \
+         confirm the {}.",
+        surco::text::counted(executors, "executor"),
+        pack_verb(verb),
+    )
+}
+
+fn archive_unsafe(named: &str, why: &ArchiveFault) -> String {
+    match why {
+        ArchiveFault::PathEscapes { path } => format!(
+            "archive `{named}` contains unsafe entry path `{path}`: archive entries stay inside the pack"
+        ),
+        ArchiveFault::Symlink { path } => format!(
+            "archive `{named}` contains symbolic link `{path}`: packs ship regular files only"
+        ),
+        ArchiveFault::Hardlink { path } => format!(
+            "archive `{named}` contains hardlink `{path}`: packs ship regular files only"
+        ),
+        ArchiveFault::SpecialFile { path } => format!(
+            "archive `{named}` contains special file `{path}`: packs ship regular files only"
+        ),
+        ArchiveFault::Corrupt { detail } => {
+            format!("archive `{named}` could not be read safely: {detail}")
+        }
+    }
+}
+
+fn pack_too_large(named: &str, limit: &PackSizeLimit) -> String {
+    match limit {
+        PackSizeLimit::ArchiveBytes { max, found } => {
+            format!("archive `{named}` is {found} bytes, exceeding the {max}-byte archive limit")
+        }
+        PackSizeLimit::FileCount { max, found } => {
+            format!("`{named}` holds {found} files, exceeding the {max}-file pack limit")
+        }
+        PackSizeLimit::FileBytes { path, max, found } => format!(
+            "`{named}` holds `{path}` of {found} bytes, exceeding the {max}-byte file limit"
+        ),
+        PackSizeLimit::TotalBytes { max, found } => {
+            format!("`{named}` totals {found} bytes, exceeding the {max}-byte pack limit")
+        }
+    }
+}
+
+fn update_needs_source(pack: &PackRef, origin: NonGitOrigin) -> String {
+    let kind = match origin {
+        NonGitOrigin::Archive => "an archive",
+        NonGitOrigin::Directory => "a local directory",
+    };
+    format!("`{pack}` was installed from {kind} and needs `--from <source>` to update")
 }
 
 /// Why the pack source `named` is refused for `part`, a repository or a ref that begins
@@ -151,7 +221,8 @@ fn pack_verb(verb: PackVerb) -> &'static str {
 fn already_installed(pack: &PackRef, dest: &Path, scope: PackScope) -> String {
     let update = NextStep::PackUpdate {
         pack: pack.clone(),
-        reference: Arg::Blank,
+        reference: Some(Arg::Blank),
+        from: None,
         scope,
     };
     let remove = NextStep::PackRemove {
@@ -174,7 +245,8 @@ fn not_installed(pack: &PackRef, scope: PackScope, found_in: Option<PackScope>) 
         // A second install would shadow the copy the other store holds.
         let update = |scope| NextStep::PackUpdate {
             pack: pack.clone(),
-            reference: Arg::Blank,
+            reference: Some(Arg::Blank),
+            from: None,
             scope,
         };
         let there = elsewhere(found_in, update);

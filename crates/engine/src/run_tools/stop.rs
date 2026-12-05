@@ -104,7 +104,7 @@ impl SessionTools {
     ) -> Result<Judgement, RunToolError> {
         let reads = self.task_reads(access, sessions).await?;
         let tree = self.tree_now(&access.unit.worktree).await?;
-        let (_turn, stop) = access.checks.take(tree, &self.stop, &access.index).await;
+        let (_turn, stop) = access.checks.take(tree, &self.stop).await;
         self.append(EventPayload::Tasks(TaskEvent::CheckStarted(
             TaskCheckStartedPayload {
                 task_id: access.task.id.clone(),

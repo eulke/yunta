@@ -7,12 +7,13 @@ use yunta_core::PackRef;
 
 #[derive(Subcommand)]
 pub(super) enum PackAction {
-    /// Clone, vendor to `.yunta/packs/<publisher>/<name>/` (with
-    /// `--global`, the state root's `packs/<publisher>/<name>/`), and lock a
-    /// pack. `<source>` is a git URL, `host/publisher/name` shorthand or
-    /// local path, followed by `//<directory>` where the pack stands below
-    /// the repository's root, and optionally suffixed `@<ref>` (tag, branch
-    /// or commit-ish).
+    /// Vendor a pack to `.yunta/packs/<publisher>/<name>/` (with
+    /// `--global`, the state root's `packs/<publisher>/<name>/`), and lock
+    /// it. `<source>` is a git URL, `host/publisher/name` shorthand,
+    /// `.tar.gz` or `.tgz` archive URL or local file path, or an unpacked
+    /// local directory. Git and archive sources take `//<directory>` where
+    /// the pack stands below the root, and git sources take `@<ref>` (tag,
+    /// branch or commit-ish).
     Add {
         /// Installs it among the user's packs, read by every project, instead
         /// of in this project.
@@ -31,7 +32,7 @@ pub(super) enum PackAction {
         #[arg(long)]
         run_tests: bool,
     },
-    /// Re-clone an installed pack at a new ref and re-vendor it.
+    /// Update an installed pack to a new ref or from a new source.
     Update {
         /// Acts on the user's packs, read by every project, instead of this
         /// project's.
@@ -39,9 +40,13 @@ pub(super) enum PackAction {
         global: bool,
         /// `publisher/name`.
         pack: PackRef,
-        r#ref: String,
-        /// Confirms updating to a ref that declares executors, the same
-        /// gate as `add`: a new ref is where new executable code first
+        /// Target git ref (tag, branch or commit-ish) for git-installed packs.
+        r#ref: Option<String>,
+        /// Relocated git source, `.tar.gz`/`.tgz` archive or local directory.
+        #[arg(long, value_name = "source")]
+        from: Option<String>,
+        /// Confirms updating to a version that declares executors, the same
+        /// gate as `add`: a new version is where new executable code first
         /// appears. `permissions.packs.executors: deny` refuses
         /// regardless; `allow` skips the confirmation.
         #[arg(long)]

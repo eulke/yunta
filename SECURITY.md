@@ -34,9 +34,9 @@ particularly relevant to that shape:
 - Anything that lets a run's own state be forged or replayed into an
   inconsistent result (the event log is the sole source of truth for
   everything `status`/`resume`/`verify` report).
-- Supply-chain issues in a published artifact (crates.io, the release
-  binaries, the container image, the Homebrew formula) — a checksum
-  mismatch, a compromised build step, or a signing gap.
+- Supply-chain issues in a published artifact (the release binaries, the
+  container image) — a checksum mismatch, a build provenance attestation
+  that does not verify, a compromised build step, or a signing gap.
 
 General bugs that don't have a security impact belong in a regular issue.
 

@@ -251,6 +251,14 @@ pub enum CapabilityUse {
     LoopTasks,
 }
 
+/// A freshly cleaned checkout failed to round-trip `HEAD` before any session
+/// ran in it: which paths drifted from `HEAD`, and the git mismatch reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct CheckoutDrift {
+    pub files: Vec<PathBuf>,
+    pub reason: String,
+}
+
 /// The wall-clock bound a run's work went past: a session's own, or an executor's.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -316,6 +324,28 @@ impl Failure {
         Failure::PathsDenied {
             denied_paths: paths,
             reasons,
+            returned_to_pool: false,
+        }
+    }
+
+    /// Work in a unit checkout that reached `paths`, which no session of the
+    /// run may write; the unit checkout is returned to the pool after failure.
+    pub fn paths_denied_in_unit(paths: Vec<PathBuf>, reasons: Vec<Protection>) -> Self {
+        Failure::PathsDenied {
+            denied_paths: paths,
+            reasons,
+            returned_to_pool: true,
+        }
+    }
+
+    /// A freshly cleaned checkout that failed to round-trip `HEAD` before
+    /// any session ran in it.
+    pub fn checkout_drift(files: Vec<PathBuf>, reason: impl Into<String>) -> Self {
+        Failure::CheckoutDrift {
+            checkout_drift: CheckoutDrift {
+                files,
+                reason: reason.into(),
+            },
         }
     }
 

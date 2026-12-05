@@ -65,12 +65,12 @@ impl NewRun<'_> {
     }
 
     /// What stands under the request: what the workflow declares of the input the request
-    /// stands in, or that it takes no request where no input does, then how the workflow asks
-    /// where a node the chosen mode runs asks questions; none where neither stands.
+    /// stands in ([`Workflow::request`]), or that it takes no request where no input does, then
+    /// how the workflow asks where a node the chosen mode runs asks questions; none where
+    /// neither stands.
     pub fn hint(&self) -> Option<String> {
-        let request = self.workflow.inputs.values().find(|spec| spec.is_request());
-        let declared = match request {
-            Some(spec) => spec.description().map(str::to_string),
+        let declared = match self.workflow.request() {
+            Some((_, spec)) => spec.description().map(str::to_string),
             None => Some(format!("{} takes no request", self.workflow.name)),
         };
         let clauses: Vec<String> = declared.into_iter().chain(self.asking()).collect();

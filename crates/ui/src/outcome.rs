@@ -14,7 +14,7 @@ use yunta_api::{
 use yunta_core::receipt::{EventChainStatus, Receipt};
 use yunta_core::step::NextStep;
 use yunta_core::{
-    CommitSha, PackAudit, PackManifest, PackRef, PackScope, PricingEntry, RunId, WorkflowShape,
+    PackAudit, PackManifest, PackOrigin, PackRef, PackScope, PricingEntry, RunId, WorkflowShape,
 };
 use yunta_render::page::doctor::Finding;
 use yunta_render::page::pack::{Cases, Installed, Listed, Needs, NewPackCheck};
@@ -178,12 +178,11 @@ pub enum PackOutcome {
     Fetched(Arc<PackFetched>),
     /// A pack installed, as `yunta pack add` says it.
     Installed(Arc<PackInstalled>),
-    /// A pack updated, as `yunta pack update` says it: to the ref `to`, at
-    /// `commit`.
+    /// A pack updated, as `yunta pack update` says it: to `to`, from `origin`.
     Updated {
         pack: PackRef,
         to: String,
-        commit: CommitSha,
+        origin: PackOrigin,
     },
 }
 
@@ -283,14 +282,14 @@ impl SetupPackFetch {
     }
 }
 
-/// A pack installed, as `yunta pack add` says it: what it declares, the commit it
+/// A pack installed, as `yunta pack add` says it: what it declares, the origin it
 /// was vendored from, where, as a reader in the repository names it, its own cases
 /// counted, and what its workflows need from the project, or what stopped reading
 /// that: the pack is installed whatever did.
 #[derive(Debug)]
 pub struct PackInstalled {
     pub manifest: PackManifest,
-    pub commit: CommitSha,
+    pub origin: PackOrigin,
     pub at: String,
     pub cases: Cases,
     pub needs: Result<Needs, String>,
@@ -304,7 +303,7 @@ impl PackInstalled {
         let needs = self.needs.as_ref().unwrap_or(&unread);
         let page = Installed {
             manifest: &self.manifest,
-            commit: &self.commit,
+            origin: &self.origin,
             at: &self.at,
             cases: &self.cases,
             needs,

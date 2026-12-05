@@ -2,7 +2,7 @@
 //! handed over, for a person who answers the round from somewhere else; and a run
 //! that waits on none, refused as a run that waits on no decision is.
 
-mod bench_project;
+use crate::bench_project;
 
 use yunta_api::Error;
 use yunta_render::refusal::Refused;

@@ -5,7 +5,7 @@ use std::path::Path;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{Bench, ScriptedInteraction};
 
-mod common;
+use crate::common;
 use common::*;
 use yunta_core::events::{
     AskedScope, EventPayload, FindingCause, FindingSays, GateEvent, ScopeAsker, ScopeEvent,

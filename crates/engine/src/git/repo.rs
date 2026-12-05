@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use yunta_core::RunId;
 
-use super::{change, exit_error, lossy, read, run, split_once, Effect, GitError};
+use super::{change_in, exit_error, lossy, read, run, split_once, Effect, GitError, GitMode};
 use crate::process::Supervision;
 
 /// The git directory every worktree of the repository at `repo` shares,
@@ -133,7 +133,7 @@ fn identity(ident: &str) -> Identity {
 /// Pushes what `repo` has checked out to `branch` on `remote`, and sets it as
 /// the checkout's upstream. Never forced: a remote branch that moved
 /// elsewhere refuses the push, and a push of what the remote already holds
-/// changes nothing.
+/// changes nothing. Preserves `pre-push` hooks via [`GitMode::RemotePush`].
 pub async fn push_branch(
     repo: &Path,
     remote: &str,
@@ -141,13 +141,21 @@ pub async fn push_branch(
     sup: Supervision<'_>,
 ) -> Result<(), GitError> {
     let refspec = format!("HEAD:refs/heads/{branch}");
-    change(
+    change_in(
+        GitMode::RemotePush,
         repo,
         Effect::Refs,
         &["push", "-q", "-u", remote, &refspec],
         sup,
     )
     .await?;
+    Ok(())
+}
+
+/// Pushes the branch `repo` has checked out to its configured upstream.
+/// Preserves `pre-push` hooks via [`GitMode::RemotePush`].
+pub async fn push_upstream(repo: &Path, sup: Supervision<'_>) -> Result<(), GitError> {
+    change_in(GitMode::RemotePush, repo, Effect::Refs, &["push"], sup).await?;
     Ok(())
 }
 

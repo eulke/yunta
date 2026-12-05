@@ -91,7 +91,8 @@ impl PackAsked {
             PackAsked::Reference { pack, .. } => (
                 PackOperation::FetchUpdate {
                     pack: pack.clone(),
-                    reference: typed,
+                    reference: (!typed.trim().is_empty()).then_some(typed),
+                    from: None,
                     scope,
                 },
                 pack.to_string(),
@@ -282,8 +283,8 @@ pub(super) fn installing_screen(
             (Doc::new().with(installing), Legend::new())
         }
         PacksShown::Installed(installed) => (installed.page(look), page),
-        PacksShown::Updated { pack, to, commit } => {
-            let updated = Updated { pack, to, commit };
+        PacksShown::Updated { pack, to, origin } => {
+            let updated = Updated { pack, to, origin };
             (updated.document(look), page)
         }
         PacksShown::Listing

@@ -4,7 +4,7 @@
 //! confirmed first, said installing while it is, or left unconfirmed with no copy behind.
 //! `g` turns the listing to the user's packs, and what is done there is done to them.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -176,7 +176,8 @@ async fn a_pack_with_an_executor_installs_the_commit_its_audit_read() {
     let [installed] = packs.as_slice() else {
         panic!("{packs:?}");
     };
-    assert_eq!(installed.locked.commit.to_string(), audited);
+    let locked = installed.locked.origin.commit().map(ToString::to_string);
+    assert_eq!(locked.as_deref(), Some(audited.as_str()));
 }
 
 /// A pack whose executors are confirmed shows that it is installing while it is, `esc`

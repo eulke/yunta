@@ -369,7 +369,6 @@ impl Watched {
 pub(crate) fn frozen(workflow: &str) -> Manifest {
     Manifest {
         schema_version: 1,
-        yunta_version: "0.0.0".to_string(),
         workflow: yunta_core::yaml::parse(workflow).expect("the test's workflow parses"),
         config: yunta_core::ConfigLayer::default(),
         inputs: std::collections::BTreeMap::new(),

@@ -1,7 +1,10 @@
-# cargo-deny config (`cargo deny check`, wired into CI's `test` gate).
+# cargo-deny config (`cargo deny check`).
 # Checks four things: known security advisories, license compatibility
 # with Apache-2.0 distribution, banned/duplicate crates, and that every
-# dependency actually comes from crates.io.
+# dependency actually comes from crates.io. CI's lint job checks the last
+# three on every pull request, since a change brings them in. An advisory
+# arrives by date rather than by a change, so the audit workflow checks it
+# every day and before every release.
 
 [graph]
 all-features = false
@@ -51,6 +54,12 @@ ignore = false
 # named here with the reason it stays until its upstream converges.
 multiple-versions = "deny"
 wildcards = "deny"
+# The workspace's crates name each other by path with no version, which
+# counts as a wildcard. This allows that only in a crate marked
+# `publish = false`, as every one of them is, since no crate goes to a
+# registry. A crate that drops the mark fails here for each crate of the
+# workspace it names.
+allow-wildcard-paths = true
 allow-workspace = true
 skip = [
     # Proc-macro crates in the tree still split between syn 2 and syn 3.

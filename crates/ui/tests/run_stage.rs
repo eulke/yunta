@@ -3,7 +3,7 @@
 //! node pointed at or not, the acts it offers, what each key does (`keys`), leaving it for
 //! the field (`leaving`), and its marks turning as the reader's look asks.
 
-mod support;
+use crate::support;
 
 #[path = "run_stage/feed.rs"]
 mod feed;

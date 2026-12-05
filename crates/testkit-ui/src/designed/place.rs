@@ -9,17 +9,17 @@
 //! in a place [`Place::of`] makes with the files it names.
 //!
 //! Nodes the run starts together race to the log as they start, so each is
-//! held before its first event: the engine opens a node that only reads a
-//! checkout of its own, through an index of its own, and the `git` here holds
-//! the first call made through a held node's index until its word is given.
+//! held before its first event: the engine commits the snapshot tree a node
+//! started from, and the `git` here holds that `commit-tree` call for a held
+//! node until its word is given.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use yunta_testkit::{bare_origin, git, git_output, Bench, Hold};
-use yunta_testkit_core::{fixed_now, HostClock};
+use yunta_testkit::{bare_origin, git, git_output, Appends, Bench, Hold};
+use yunta_testkit_core::{fixed_now, program, HostClock};
 
 use super::forge::DesignedForge;
 use super::{IDEA, RUN};
@@ -154,23 +154,36 @@ esac
 exit 0
 "#;
 
-/// The `git` the engine finds: the machine's own, but that the first call made
-/// through the index of a unit the recording holds waits for its word, and
+/// The `git` the engine finds: the machine's own, but that the `commit-tree`
+/// call recording the tree a held node started from waits for its word, and
 /// that while the recording holds the pool's surveys, each survey waits for
 /// the word naming the process that makes it.
 const GIT: &str = r#"#!/bin/sh
 words='@words@'
-case "$GIT_INDEX_FILE" in
-*.commit)
-  unit=$(basename "$GIT_INDEX_FILE" .commit)
-  if [ -f "$words/arm-$unit" ]; then
-    rm -f "$words/arm-$unit"
-    : > "$words/held-$unit"
-    until [ -f "$words/$unit" ] || [ ! -d "$words" ]; do sleep 0.02; done
-    rm -f "$words/$unit" "$words/held-$unit"
-  fi
-  ;;
-esac
+hold_start() {
+  while [ "$1" = -c ]; do shift 2; done
+  [ "$1" = commit-tree ] || return 0
+  while [ $# -gt 0 ]; do
+    if [ "$1" = -m ]; then
+      case "$2" in
+        "the tree node "*)
+          rest=${2#"the tree node "}
+          node=${rest%%" started from"*}
+          unit="start-$node"
+          if [ -f "$words/arm-$unit" ]; then
+            rm -f "$words/arm-$unit"
+            : > "$words/held-$unit"
+            until [ -f "$words/$unit" ] || [ ! -d "$words" ]; do sleep 0.02; done
+            rm -f "$words/$unit" "$words/held-$unit"
+          fi
+          ;;
+      esac
+      return 0
+    fi
+    shift
+  done
+}
+hold_start "$@"
 case " $* " in
 *" worktree list --porcelain "*)
   if [ -f "$words/arm-surveys" ]; then
@@ -194,6 +207,9 @@ pub(crate) struct Place {
     pub(crate) clock: Arc<HostClock>,
     /// The words the run's sessions and commands wait for.
     words: Hold,
+    /// What the runs of the place append to their logs, which a wait for
+    /// an event is woken by.
+    pub(crate) appends: Arc<Appends>,
 }
 
 impl Place {
@@ -251,11 +267,18 @@ impl Place {
             ("GIT_CONFIG_GLOBAL".to_string(), "/dev/null".to_string()),
             ("GIT_CONFIG_SYSTEM".to_string(), "/dev/null".to_string()),
         ];
-        let bench = configured(bench.with_clock(clock.clone()).with_subprocess_vars(vars));
+        let appends = Appends::new();
+        let bench = configured(
+            bench
+                .with_clock(clock.clone())
+                .with_subprocess_vars(vars)
+                .with_observer(appends.clone()),
+        );
         Place {
             bench,
             clock,
             words,
+            appends,
         }
     }
 
@@ -335,11 +358,11 @@ impl Place {
             .exists()
     }
 
-    /// The name the start of `unit` is held by: the index the engine opens its
-    /// checkout through is named by the hash of the unit's name, `node/<id>`
-    /// for a node.
+    /// The name the start of `unit` is held by: `start-<node>` matching the
+    /// `commit-tree` subject `the tree node <node> started from`.
     pub(crate) fn start_of(unit: &str) -> String {
-        yunta_core::sha256_hex(unit.as_bytes()).as_str().to_string()
+        let node = unit.strip_prefix("node/").unwrap_or(unit);
+        format!("start-{node}")
     }
 }
 
@@ -352,14 +375,15 @@ fn with_words(text: &str, words: &Path) -> String {
 /// given in `words`: the directory they stand in.
 fn programs(root: &Path, words: &Path) -> std::path::PathBuf {
     let bin = root.join("bin");
-    write_executable(&bin.join("cargo"), &with_words(CARGO, words));
+    std::fs::create_dir_all(&bin).expect("a directory for the programs");
+    program::write(&bin.join("cargo"), &with_words(CARGO, words));
     let git_of_the_machine = SYSTEM
         .iter()
         .map(|dir| Path::new(dir).join("git"))
         .find(|git| git.exists())
         .expect("git stands on the machine");
     let shim = with_words(GIT, words).replace("@git@", &git_of_the_machine.display().to_string());
-    write_executable(&bin.join("git"), &shim);
+    program::write(&bin.join("git"), &shim);
     bin
 }
 
@@ -385,14 +409,4 @@ fn repository(worktree: &Path, root: &Path, before: &[(&str, &str)]) {
     let commit = commit.display().to_string();
     let initial = git_output(worktree, &["hash-object", "-t", "commit", "-w", &commit]);
     git(worktree, &["update-ref", "HEAD", &initial]);
-}
-
-/// `content` written at `path` as a program its owner runs.
-fn write_executable(path: &Path, content: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path.parent().expect("a program stands in a directory"))
-        .expect("a directory for the program");
-    std::fs::write(path, content).expect("the program");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .expect("a program that runs");
 }

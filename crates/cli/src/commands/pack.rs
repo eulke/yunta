@@ -55,7 +55,7 @@ pub async fn add(
     let unread = Needs::default();
     let page = |needs| Installed {
         manifest: &installed.manifest,
-        commit: &installed.commit,
+        origin: &installed.origin,
         at: &at,
         cases: &cases,
         needs,
@@ -67,24 +67,28 @@ pub async fn add(
 }
 
 /// `yunta pack update`: the pack installed in the store `scope` names fetched
-/// at `new_ref`, held to the gates an install meets; its audit shown when it
-/// ships executors, since a new ref is where new executor code first appears;
-/// then installed.
+/// at `new_ref` or `from` source, held to the gates an install meets; its audit
+/// shown when it ships executors, since a new version is where new executor
+/// code first appears; then installed.
 pub async fn update(
     shell: &Shell,
     scope: PackScope,
     pack: &PackRef,
-    new_ref: &str,
+    new_ref: Option<&str>,
+    from: Option<&str>,
     confirmed_executors: bool,
     look: &Look,
 ) -> Result<Outcome, CliError> {
     let stop = shell.stop();
     let packs = shell.workspace().packs(scope)?;
     let fetched = packs
-        .fetch_update(pack, new_ref, confirmed_executors, &stop)
+        .fetch_update(pack, new_ref, from, confirmed_executors, &stop)
         .await?;
+    let target = fetched
+        .updating_target()
+        .unwrap_or_else(|| new_ref.or(from).unwrap_or_default().to_string());
     if !fetched.manifest.declares.executors.is_empty() {
-        // A new ref is where new executor code first appears: whoever
+        // A new ref or source is where new executor code first appears: whoever
         // updates sees the same evidence `add` shows, whatever the policy.
         let audit = fetched.audit();
         let inventory = Inventory::Updating {
@@ -98,8 +102,8 @@ pub async fn update(
     let installed = fetched.install(&say, &stop).await?;
     let updated = Updated {
         pack,
-        to: new_ref,
-        commit: &installed.commit,
+        to: &target,
+        origin: &installed.origin,
     };
     show(look, &updated);
     Ok(Outcome::Success)

@@ -9,7 +9,7 @@ use yunta_api::Workspace;
 use yunta_core::disk::SystemDisk;
 use yunta_core::events::Channel;
 use yunta_core::{Env, ProcessSecrets, SystemIdSource};
-use yunta_testkit_core::FixedClock;
+use yunta_testkit_core::{FixedClock, FIXED_VERSION};
 
 use super::Performer;
 use crate::{Operation, Request, State};
@@ -25,6 +25,7 @@ fn performer(dir: PathBuf) -> Arc<Performer> {
         secrets: Arc::new(ProcessSecrets),
         forges: Arc::new(yunta_api::DeclaredForge),
         binary: PathBuf::from("yunta"),
+        binary_version: FIXED_VERSION,
         disk: Arc::new(SystemDisk),
     };
     Arc::new(Performer::new(workspace, Channel::Mcp))

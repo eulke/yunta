@@ -30,6 +30,8 @@ mod add;
 mod fit;
 mod follow;
 mod give;
+mod none_clean;
+mod prepared;
 mod record;
 mod release;
 mod room;
@@ -48,13 +50,14 @@ use std::sync::{Arc, RwLock};
 use yunta_core::protected::{Pathspecs, Protected};
 use yunta_core::{Clock, CommitSha};
 
-use super::capture::clean_covered;
 use super::{head_tree, Unit, UnitHome, UnitId, WorktreeError};
-use crate::git::Effect;
 use crate::lock::{self, LockOwner};
 use crate::process::Supervision;
+pub(super) use none_clean::verify_none_clean;
+use prepared::PreparedCheckout;
 
 pub use give::clear_work;
+pub(crate) use prepared::verify_round_trip;
 pub use release::{
     adopt_unit_branches, adoptable_unit_branches, forget_run_units, hand_over_run_checkout,
     release_run_checkout, release_unit_checkouts, still_the_runs,
@@ -213,14 +216,19 @@ impl CheckoutPool {
             .as_ref()
             .and_then(|storage| storage.pool.as_ref());
         let pool = Self::reached(root, repo, Some(holder.to_path_buf()), known, limits, clock);
+        pool.protect(Self::protected_pathspecs(manifest));
+        pool
+    }
+
+    /// The pathspecs of paths protected by `manifest`, which any checkout
+    /// handed out or handed over for that run must be cleaned of.
+    pub fn protected_pathspecs(manifest: &yunta_core::Manifest) -> Pathspecs {
         let links = &manifest.loaded_links;
-        let protected = Protected::of_run(manifest.config.denied_paths(), &[], links)
+        Protected::of_run(manifest.config.denied_paths(), &[], links)
             .or_else(|_| Protected::of_run(&[], &[], links))
             .or_else(|_| Protected::new(&[], &[]))
             .map(|set| set.pathspecs())
-            .unwrap_or_default();
-        pool.protect(protected);
-        pool
+            .unwrap_or_default()
     }
 
     /// The pool of the project `repo` is a checkout of, for the run whose
@@ -378,17 +386,24 @@ impl CheckoutPool {
         let keeps = super::UnitRef::of(home.run_id, &who, attempt);
         let refs = super::UnitRef::of_unit(home.run_id, &who);
         let user = fit::User::Unit { refs: &refs };
-        let (checkout, lease) = match Box::pin(self.take(user, home.base, supervision)).await? {
+        let prepared = match Box::pin(self.take(user, home.base, supervision)).await? {
             Taken::Held(checkout, lease) => {
-                let protected = self.pathspecs();
-                reset(&checkout, None, home.base, &protected, supervision).await?;
-                (checkout, lease)
+                PreparedCheckout::reset_to(
+                    checkout,
+                    lease,
+                    None,
+                    home.base,
+                    &self.pathspecs(),
+                    supervision,
+                )
+                .await?
             }
             Taken::Nothing { listed } => {
                 let fresh = Fresh::Detached { base: home.base };
                 self.add(listed, home.repo, fresh, supervision).await?
             }
         };
+        let (checkout, lease) = prepared.into_parts();
         lease.keep_for(Some(&keeps)).await;
         let from = head_tree(&checkout, supervision).await?;
         let unit = Unit {
@@ -410,32 +425,25 @@ impl CheckoutPool {
         base: &CommitSha,
         supervision: Supervision<'_>,
     ) -> Result<(PathBuf, Lease), WorktreeError> {
-        match Box::pin(self.take(fit::User::Passing, base, supervision)).await? {
+        let prepared = match Box::pin(self.take(fit::User::Passing, base, supervision)).await? {
             Taken::Held(checkout, lease) => {
-                let detach = [
-                    "switch",
-                    "--discard-changes",
-                    "-q",
-                    "--detach",
-                    base.as_str(),
-                ];
-                crate::git::change(&checkout, Effect::Metadata, &detach, supervision).await?;
-                crate::git::change(
-                    &checkout,
-                    Effect::Checkout,
-                    &["clean", "-q", "-ffd"],
+                PreparedCheckout::reset_to(
+                    checkout,
+                    lease,
+                    None,
+                    base,
+                    &self.pathspecs(),
                     supervision,
                 )
-                .await?;
-                clean_covered(&checkout, &self.pathspecs(), supervision).await?;
-                Ok((checkout, lease))
+                .await?
             }
             Taken::Nothing { listed } => {
                 let repo = self.repo.clone();
                 self.add(listed, &repo, Fresh::Detached { base }, supervision)
-                    .await
+                    .await?
             }
-        }
+        };
+        Ok(prepared.into_parts())
     }
 }
 
@@ -460,41 +468,5 @@ async fn settled(path: &Path) -> PathBuf {
             }
             _ => return path.to_path_buf(),
         }
-    }
-}
-
-/// Puts `checkout` at `base` — on `branch`, cut anew there, or on none —
-/// with nothing of whoever worked there before but what git ignores
-/// outside the protected paths `protected` names.
-async fn reset(
-    checkout: &Path,
-    branch: Option<&str>,
-    base: &CommitSha,
-    protected: &Pathspecs,
-    supervision: Supervision<'_>,
-) -> Result<(), WorktreeError> {
-    let mut switch = vec!["switch", "--discard-changes", "-q"];
-    match branch {
-        Some(branch) => switch.extend(["-C", branch]),
-        None => switch.push("--detach"),
-    }
-    switch.push(base.as_str());
-    crate::git::change(checkout, Effect::Metadata, &switch, supervision).await?;
-    crate::git::change(
-        checkout,
-        Effect::Checkout,
-        &["clean", "-q", "-ffd"],
-        supervision,
-    )
-    .await?;
-    clean_covered(checkout, protected, supervision).await?;
-    let request = checkout.join(crate::scope_expansion::SCOPE_EXPANSION_REQUEST_FILE);
-    match tokio::fs::remove_file(&request).await {
-        Err(source) if source.kind() != std::io::ErrorKind::NotFound => Err(WorktreeError::Io {
-            action: "clear the scope request a unit left".to_string(),
-            path: request,
-            source,
-        }),
-        _ => Ok(()),
     }
 }

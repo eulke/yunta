@@ -73,7 +73,16 @@ impl FailureDetail<'_> {
             Failure::PathsDenied {
                 denied_paths,
                 reasons,
+                ..
             } if denied_paths.len() > 1 => denied_says(denied_paths, reasons),
+            Failure::CheckoutDrift { checkout_drift } if checkout_drift.files.len() > 1 => listed(
+                "paths that drifted from `HEAD`:",
+                checkout_drift
+                    .files
+                    .iter()
+                    .map(|path| plain(path))
+                    .collect(),
+            ),
             Failure::Message { outcome } if outcome.as_str().contains('\n') => {
                 FailureSays::Text(lines_of(outcome.as_str()))
             }
@@ -87,6 +96,7 @@ impl FailureDetail<'_> {
             } => FailureSays::Text(words::detail(failure)),
             Failure::ScopeViolated { .. }
             | Failure::PathsDenied { .. }
+            | Failure::CheckoutDrift { .. }
             | Failure::Message { .. }
             | Failure::ScopeRequested { .. }
             | Failure::Unset { .. }
@@ -416,8 +426,22 @@ pub(crate) fn stuck_words(stuck: &Stuck) -> String {
             no attempt of it can read the file as it was: start a new run to read it as it \
             now stands"
             .to_string(),
-        Stuck::ProjectDenies => "the project's permissions refuse it, so no attempt goes \
-            differently: change what they refuse, or the permissions themselves"
+        Stuck::ProjectDenies => "the project's permissions (`permissions.paths.deny` or command \
+            rules) refuse it, so no attempt goes differently: change what they refuse, or the \
+            permissions themselves"
+            .to_string(),
+        Stuck::AgentConfig => "an agent CLI's own configuration may not be written by any \
+            session, so no attempt goes differently: leave those configuration paths untouched"
+            .to_string(),
+        Stuck::AgentInstructions => "an agent instruction file (`AGENTS.md` or `CLAUDE.md`) may \
+            only be granted by a person: grant it explicitly to a session that asks for it, or \
+            leave it untouched"
+            .to_string(),
+        Stuck::ApprovedTest => "an approved test for a task spec may not be overwritten by any \
+            session, so no attempt goes differently: change the implementation instead of the test"
+            .to_string(),
+        Stuck::GitRegister => "the run's git register (`.git`) may not be written by any \
+            session, so no attempt goes differently: leave `.git` untouched"
             .to_string(),
         Stuck::NoGrant => "this run does not grant the scope the work needs, so no attempt goes \
             differently: change the work to stay inside the node's scope"

@@ -28,7 +28,7 @@ use surco::components::{Legend, Note};
 use surco::doc::Doc;
 use surco::look::Look;
 use yunta_api::{AuditedPack, Remark};
-use yunta_core::{CommitSha, PackRef, PackScope};
+use yunta_core::{PackOrigin, PackRef, PackScope};
 use yunta_render::page::pack::{Inventory, Listed, NewPack};
 use yunta_render::page::Page;
 
@@ -111,7 +111,7 @@ enum PacksShown {
     Updated {
         pack: PackRef,
         to: String,
-        commit: CommitSha,
+        origin: PackOrigin,
     },
 }
 

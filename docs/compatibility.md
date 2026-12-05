@@ -7,8 +7,10 @@ line by line.
 
 ## The binary: semver
 
-The `yunta` binary and the `yunta-core`/`yunta-storage`/`yunta-adapters`/
-`yunta-engine` library crates follow [semver](https://semver.org/):
+The `yunta` binary follows [semver](https://semver.org/). The library crates
+of the workspace (`yunta-core`, `yunta-engine` and the rest) are parts of that
+binary. None is published, and their APIs carry no promise between releases.
+A version moves by what the binary does:
 
 - **Patch** (`0.1.x`) — bug fixes, no behavior a workflow author could have
   depended on changes.
@@ -98,7 +100,8 @@ A scope pattern — a node's or task's `scope`, or an entry of
 `permissions.paths.deny` — reads with a literal separator: `*` never crosses a
 `/`, so `src/*.rs` names the files directly under `src/` and `src/**` names
 everything beneath it. A workflow that expects `*` to descend into
-subdirectories writes `**`.
+subdirectories writes `**`. Neither `?` nor a character class stands for a
+`/`: `src[!x]main.rs` does not name `src/main.rs`.
 
 A denied pattern covers only the paths it can select: `**/*.lock` denies
 `Cargo.lock` and `crates/x/Cargo.lock`, never `src/main.rs`. Two patterns with
@@ -161,7 +164,10 @@ is: every field this binary needs is either there or optional.
 A key this binary does not know is kept rather than dropped, and written back
 when the file is rewritten — so an older binary that reads a file a newer one
 wrote does not silently delete what the newer one recorded. A reader that wants
-to say what it did not understand can name those keys; `yunta status` does.
+to say what it did not understand can name those keys; `yunta status` does. A
+key an older binary wrote and this one retired, such as a manifest's
+`yunta_version`, is the other way round: the file is older, so the key is read
+past, never named, and left out when the file is rewritten.
 
 The receipt is the exception to being read back: nothing reads a `receipt.json`,
 because `yunta receipt` derives it from the log every time. Its `schema_version`

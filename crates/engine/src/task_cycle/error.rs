@@ -92,8 +92,6 @@ pub enum TaskCycleError {
     },
     #[error(transparent)]
     Git(#[from] GitError),
-    #[error("failed to stage what the working tree holds for memoization")]
-    TreeIndex(#[source] std::io::Error),
     #[error("failed to read what the working tree holds for memoization")]
     TreeContent(#[source] Box<crate::worktree::WorktreeError>),
 }

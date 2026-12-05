@@ -174,9 +174,11 @@ async fn successor_tree(
     // be built again.
     Ok(match manifest.isolation {
         Isolation::Worktree => {
+            let covered = crate::worktree::CheckoutPool::protected_pathspecs(manifest);
             crate::worktree::hand_over_run_checkout(
                 predecessor.worktree,
                 successor_id,
+                &covered,
                 supervision,
             )
             .await?;

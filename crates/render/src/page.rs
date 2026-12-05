@@ -118,6 +118,7 @@ pub use review::Review;
 pub use run::{Places, Run, RunInABrowser, RunScope};
 pub use schema::Schema;
 pub use setup::offered::OfferedPack;
+pub use setup::out_of_reach::PackOutOfReach;
 pub use setup::{
     Candidates, Choosing, CommitsAs, Pointed, ProposedCandidate, ProposedRole, RepositoryPast,
     Setup, Typing,

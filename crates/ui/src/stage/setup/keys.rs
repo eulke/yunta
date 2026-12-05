@@ -49,7 +49,7 @@ impl SetupStage {
                 attends: true,
                 ..quiet
             },
-            Setting::Audit { .. } => StageKeys {
+            Setting::Audit { .. } | Setting::OutOfReach { .. } => StageKeys {
                 beyond: yunta_render::screen::setup_audit_keys_beyond(),
                 attends: true,
                 scrolls: true,
@@ -67,13 +67,43 @@ impl SetupStage {
     /// the same whether it scrolls or not; none away from the audit.
     pub(crate) fn page(&self) -> Option<Scroll> {
         match &self.setting {
-            Setting::Audit { scroll, .. } => Some(*scroll),
+            Setting::Audit { scroll, .. } | Setting::OutOfReach { scroll, .. } => Some(*scroll),
             Setting::Finding { .. }
             | Setting::Unfound
             | Setting::Rows(_)
             | Setting::Fetching { .. }
             | Setting::Writing { .. }
             | Setting::Written { .. } => None,
+        }
+    }
+
+    /// Handles keys pressed while viewing a scrollable setup sub-page (`Audit` or `OutOfReach`).
+    pub(super) fn pressed_on_subpage(
+        &mut self,
+        stroke: Stroke,
+        followed: &FollowedRuns,
+        now: jiff::Timestamp,
+    ) -> Vec<Want> {
+        let on_audit = matches!(self.setting, Setting::Audit { .. });
+        match stroke {
+            stroke if Scroll::moves_by(stroke) => {
+                if let Setting::Audit { scroll, .. } | Setting::OutOfReach { scroll, .. } =
+                    &mut self.setting
+                {
+                    scroll.pressed(stroke);
+                }
+                Vec::new()
+            }
+            Stroke::Enter if on_audit => self.confirming(),
+            Stroke::Decline => {
+                self.back_to_the_rows();
+                Vec::new()
+            }
+            Stroke::Insert('a') => {
+                super::super::over_the_field::attending_from_a_setup(followed, now)
+            }
+            Stroke::Insert('q') | Stroke::Interrupt => vec![Want::Leave],
+            _ => Vec::new(),
         }
     }
 }

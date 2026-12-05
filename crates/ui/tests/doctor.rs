@@ -4,7 +4,7 @@
 //! opened only once the person confirms each spends a prompt, what it remarks shown as it
 //! comes, stopped with Escape, and what they find doctor's wherever it stands as it lands.
 
-mod support;
+use crate::support;
 
 use surco::components::Region;
 use surco::surface::{Markdown, Surface};

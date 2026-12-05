@@ -113,3 +113,6 @@ impl Page for WhatItTakes<'_> {
         doc.with(checklist)
     }
 }
+
+#[cfg(test)]
+mod tests;

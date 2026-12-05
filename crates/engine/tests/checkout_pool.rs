@@ -5,7 +5,7 @@
 //! still somebody's — committed and not landed, or uncommitted — is never
 //! handed to another unit.
 
-mod pool_world;
+use crate::pool_world;
 
 use pool_world::{canonical, delete, ignore_builds, write, World};
 use tokio_util::sync::CancellationToken;
@@ -218,7 +218,6 @@ async fn a_seeded_private_index_captures_what_a_fresh_one_does() {
 
     let captured = yunta_engine::capture_tree(
         &world.repo,
-        &scratch.path().join("seeded-index"),
         &yunta_core::protected::Pathspecs::default(),
         world.owner.supervision(),
     )

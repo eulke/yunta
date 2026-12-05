@@ -1,8 +1,9 @@
 //! The one compilation rule for a scope glob — a node's `scope`, a
 //! task's `scope`, a `permissions.paths.deny` entry. `*` never crosses a
-//! `/`; `**` is how a pattern asks for recursion. A scope is a ceiling on
-//! what may change, and a ceiling reads with the strictest
-//! interpretation its syntax allows.
+//! `/`, and neither does `?` nor a character class, negated or not; `**`
+//! is how a pattern asks for recursion. A scope is a ceiling on what may
+//! change, and a ceiling reads with the strictest interpretation its
+//! syntax allows.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -358,6 +359,24 @@ mod tests {
         assert!(!set.is_match("src/deep/nested.rs"));
         let set = scope_globset(&["src/**".into()]).unwrap();
         assert!(set.is_match("src/deep/nested.rs"));
+    }
+
+    #[test]
+    fn a_class_and_a_question_mark_never_stand_for_a_separator() {
+        for (pattern, across) in [
+            ("src[!x]main.rs", "src/main.rs"),
+            ("a[.-0]b", "a/b"),
+            ("abc[/]def", "abc/def"),
+            ("src?main.rs", "src/main.rs"),
+        ] {
+            let set = scope_globset(&[pattern.into()]).unwrap();
+            assert!(!set.is_match(across), "`{pattern}` selects `{across}`");
+        }
+        let set = scope_globset(&["docs/[!_]*.md".into(), "a[.-0]b".into()]).unwrap();
+        assert!(set.is_match("docs/a.md"));
+        assert!(!set.is_match("docs/_a.md"));
+        assert!(set.is_match("a.b"));
+        assert!(set.is_match("a0b"));
     }
 
     #[test]

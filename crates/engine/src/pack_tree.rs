@@ -10,10 +10,21 @@
 //! holds to what was walked as each was installed.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+/// Maximum number of regular files permitted inside a single pack tree.
+pub const MAX_PACK_FILES: usize = 4_096;
+
+/// Maximum byte size permitted for any individual file in a pack tree.
+pub const MAX_PACK_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum cumulative byte size permitted across all files in a pack tree.
+pub const MAX_PACK_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
 /// A pack's directory and every regular file in it, walked once and found to hold no
-/// symbolic link. Not the directory alone, which a link inside could lead out of.
+/// symbolic link, hardlink, special file, or size limit violation. Not the directory alone,
+/// which a link inside could lead out of.
 #[derive(Debug, Clone)]
 pub struct PackTree {
     root: PathBuf,
@@ -21,12 +32,22 @@ pub struct PackTree {
     files: BTreeSet<PathBuf>,
 }
 
-/// Why a pack's tree could not be walked: a symbolic link in it, by its path under the
-/// pack's directory, or an entry the disk would not read.
+/// Why a pack's tree could not be walked: a symbolic link, hardlink, special file,
+/// limit violation, or an entry the disk would not read.
 #[derive(Debug, thiserror::Error)]
 pub enum PackWalkError {
     #[error("`{}` is a symbolic link", link.display())]
     Link { link: PathBuf },
+    #[error("`{}` has {nlink} hardlinks", path.display())]
+    Hardlink { path: PathBuf, nlink: u64 },
+    #[error("`{}` is not a regular file", path.display())]
+    SpecialFile { path: PathBuf },
+    #[error("pack holds {found} files, exceeding the limit of {max}")]
+    TooManyFiles { max: usize, found: usize },
+    #[error("`{}` is {found} bytes, exceeding the single-file limit of {max} bytes", path.display())]
+    FileTooLarge { path: PathBuf, max: u64, found: u64 },
+    #[error("pack totals {found} bytes, exceeding the limit of {max} bytes")]
+    TotalTooLarge { max: u64, found: u64 },
     #[error("failed to read `{}`: {source}", path.display())]
     Read {
         path: PathBuf,
@@ -37,13 +58,24 @@ pub enum PackWalkError {
 
 impl PackTree {
     /// The tree under `root`, a pack's own directory: every regular file in it, `.git`
-    /// passed over; refused at the first symbolic link, which is never followed.
+    /// passed over; refused at the first symbolic link, hardlink, special file, or limit
+    /// violation, never following links.
     pub fn walk(root: &Path) -> Result<PackTree, PackWalkError> {
-        let mut files = BTreeSet::new();
-        collect(root, root, &mut files)?;
+        // blocking: verify the pack root itself is not a symbolic link before reading it.
+        let root_meta = std::fs::symlink_metadata(root).map_err(|source| PackWalkError::Read {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(PackWalkError::Link {
+                link: root.to_path_buf(),
+            });
+        }
+        let mut budget = WalkBudget::default();
+        collect(root, root, &mut budget)?;
         Ok(PackTree {
             root: root.to_path_buf(),
-            files,
+            files: budget.files,
         })
     }
 
@@ -100,9 +132,62 @@ fn inside(path: &Path) -> Option<PathBuf> {
     Some(inside)
 }
 
-/// Every regular file under `dir`, by its path under `root`, put in `files`; `.git` passed
-/// over and a symbolic link refused.
-fn collect(root: &Path, dir: &Path, files: &mut BTreeSet<PathBuf>) -> Result<(), PackWalkError> {
+#[derive(Default)]
+struct WalkBudget {
+    files: BTreeSet<PathBuf>,
+    total_bytes: u64,
+}
+
+impl WalkBudget {
+    fn record_file(
+        &mut self,
+        under: PathBuf,
+        metadata: &fs::Metadata,
+    ) -> Result<(), PackWalkError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let nlink = metadata.nlink();
+            if nlink > 1 {
+                return Err(PackWalkError::Hardlink { path: under, nlink });
+            }
+        }
+        let len = metadata.len();
+        if len > MAX_PACK_FILE_BYTES {
+            return Err(PackWalkError::FileTooLarge {
+                path: under,
+                max: MAX_PACK_FILE_BYTES,
+                found: len,
+            });
+        }
+        if self.files.len() >= MAX_PACK_FILES {
+            return Err(PackWalkError::TooManyFiles {
+                max: MAX_PACK_FILES,
+                found: self.files.len() + 1,
+            });
+        }
+        let next_total = self
+            .total_bytes
+            .checked_add(len)
+            .ok_or(PackWalkError::TotalTooLarge {
+                max: MAX_PACK_TOTAL_BYTES,
+                found: u64::MAX,
+            })?;
+        if next_total > MAX_PACK_TOTAL_BYTES {
+            return Err(PackWalkError::TotalTooLarge {
+                max: MAX_PACK_TOTAL_BYTES,
+                found: next_total,
+            });
+        }
+        self.total_bytes = next_total;
+        self.files.insert(under);
+        Ok(())
+    }
+}
+
+/// Every regular file under `dir`, by its path under `root`, put in `budget`; `.git` passed
+/// over and symlinks, hardlinks, special files, or oversized trees refused.
+fn collect(root: &Path, dir: &Path, budget: &mut WalkBudget) -> Result<(), PackWalkError> {
     let unread = |path: &Path| {
         let path = path.to_path_buf();
         move |source| PackWalkError::Read { path, source }
@@ -122,9 +207,11 @@ fn collect(root: &Path, dir: &Path, files: &mut BTreeSet<PathBuf>) -> Result<(),
             return Err(PackWalkError::Link { link: under });
         }
         if metadata.is_dir() {
-            collect(root, &path, files)?;
+            collect(root, &path, budget)?;
+        } else if !metadata.is_file() {
+            return Err(PackWalkError::SpecialFile { path: under });
         } else {
-            files.insert(under);
+            budget.record_file(under, &metadata)?;
         }
     }
     Ok(())
@@ -175,6 +262,75 @@ mod tests {
         let refused = PackTree::walk(pack.path());
         assert!(
             matches!(&refused, Err(PackWalkError::Link { link }) if link == Path::new("workflows/linked")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn hardlinks_and_special_files_refuse_the_walk() {
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(pack.path().join("sub")).unwrap();
+        std::fs::write(pack.path().join("pack.yaml"), "name: a\n").unwrap();
+        assert!(PackTree::walk(pack.path()).is_ok());
+
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "top secret").unwrap();
+        std::fs::hard_link(&secret, pack.path().join("sub/leak.txt")).unwrap();
+        let refused = PackTree::walk(pack.path());
+        assert!(
+            matches!(&refused, Err(PackWalkError::Hardlink { path, .. }) if path == Path::new("sub/leak.txt"))
+        );
+        std::fs::remove_file(pack.path().join("sub/leak.txt")).unwrap();
+
+        let fifo = pack.path().join("sub/pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let refused = PackTree::walk(pack.path());
+        assert!(
+            matches!(&refused, Err(PackWalkError::SpecialFile { path }) if path == Path::new("sub/pipe"))
+        );
+    }
+
+    #[test]
+    fn file_and_total_size_limits_refuse_the_walk() {
+        let pack = tempfile::tempdir().unwrap();
+        let big = pack.path().join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(super::MAX_PACK_FILE_BYTES + 1)
+            .unwrap();
+        let refused = PackTree::walk(pack.path());
+        assert!(
+            matches!(&refused, Err(PackWalkError::FileTooLarge { path, .. }) if path == Path::new("big.bin"))
+        );
+        std::fs::remove_file(&big).unwrap();
+
+        for i in 0..5 {
+            let chunk = pack.path().join(format!("chunk_{i}.bin"));
+            std::fs::File::create(&chunk)
+                .unwrap()
+                .set_len(super::MAX_PACK_FILE_BYTES)
+                .unwrap();
+        }
+        assert!(matches!(
+            PackTree::walk(pack.path()),
+            Err(PackWalkError::TotalTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn too_many_files_refuses_the_walk() {
+        let pack = tempfile::tempdir().unwrap();
+        for i in 0..=super::MAX_PACK_FILES {
+            std::fs::write(pack.path().join(format!("f_{i}")), b"").unwrap();
+        }
+        let refused = PackTree::walk(pack.path());
+        assert!(
+            matches!(&refused, Err(PackWalkError::TooManyFiles { max, .. }) if *max == super::MAX_PACK_FILES),
             "{refused:?}"
         );
     }

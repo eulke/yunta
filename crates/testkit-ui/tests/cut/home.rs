@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use yunta_api::{Committer, Error, FieldReach, Remark, Repository, RunRequest, Stop, Workspace};
 use yunta_core::{InputName, NodeKind, Workflow};
 use yunta_replay::frame::RunPhase;
-use yunta_testkit::reference_pack::{VERSION_TAG, YUNTA_REPOSITORY};
+use yunta_testkit::reference_pack::YUNTA_REPOSITORY;
 use yunta_testkit_ui::cut::{Stands, TARGET_CUTS};
 use yunta_testkit_ui::home::Home;
 
@@ -255,15 +255,11 @@ async fn pack_out_of_reach(workspace: &Workspace, target: &str) {
 /// name, its request's input and the other one.
 fn beside_the_request(catalog: &[(String, Workflow)]) -> Option<(String, InputName, InputName)> {
     catalog.iter().find_map(|(name, workflow)| {
-        let request = workflow
-            .inputs
-            .iter()
-            .find(|(_, spec)| spec.is_request())?
-            .0;
+        let (request, _) = workflow.request()?;
         let other = workflow
             .inputs
             .iter()
-            .find(|(_, spec)| !spec.is_request() && spec.is_required())?
+            .find(|(name, spec)| *name != request && spec.is_required())?
             .0;
         Some((name.to_string(), request.clone(), other.clone()))
     })
@@ -282,9 +278,10 @@ async fn never_set_up(workspace: &Workspace, target: &str) {
     );
 }
 
-/// The Yunta repository cloned under `into` and checked out at the binary's version, by
-/// the git `workspace` hands its processes: refused, without asking the network, where
-/// that git does not point the Yunta repository's URL at a place of the test's.
+/// The Yunta repository cloned under `into` and checked out at the tag of the version
+/// `workspace` says its binary has, by the git `workspace` hands its processes: refused,
+/// without asking the network, where that git does not point the Yunta repository's URL at
+/// a place of the test's.
 fn fetched(workspace: &Workspace, into: &Path, target: &str) -> std::process::Output {
     let vars = &workspace.env.subprocess_vars;
     let pointed = vars
@@ -294,11 +291,12 @@ fn fetched(workspace: &Workspace, into: &Path, target: &str) -> std::process::Ou
         pointed,
         "`{target}`: its git does not point the Yunta repository's URL anywhere"
     );
+    let tag = workspace.binary_version.tag();
     let args = [
         "clone",
         "--quiet",
         "--branch",
-        VERSION_TAG,
+        &tag,
         YUNTA_REPOSITORY,
         "yunta",
     ];

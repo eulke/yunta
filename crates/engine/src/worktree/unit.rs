@@ -99,34 +99,12 @@ pub struct UnitHome<'a> {
 /// later.
 pub async fn snapshot_commit(
     repo: &Path,
-    index: &Path,
     message: &str,
     supervision: Supervision<'_>,
 ) -> Result<CommitSha, WorktreeError> {
-    let tree = super::capture::capture_for_commit(repo, index, supervision).await?;
+    let tree = super::capture::capture_for_commit(repo, supervision).await?;
     let head = head_commit(repo, supervision).await?;
-    let printed = git::change(
-        repo,
-        Effect::Objects,
-        &[
-            "commit-tree",
-            tree.as_str(),
-            "-p",
-            head.as_str(),
-            "-m",
-            message,
-        ],
-        supervision,
-    )
-    .await?;
-    printed
-        .trim()
-        .parse()
-        .map_err(|source: yunta_core::InvalidId| WorktreeError::NotACommit {
-            args: "commit-tree".to_string(),
-            cwd: repo.to_path_buf(),
-            source,
-        })
+    super::commit::commit_tree_object(repo, &tree, &head, message, supervision).await
 }
 
 /// Puts the work committed at `left` back as uncommitted changes on the
@@ -209,7 +187,7 @@ pub async fn carry_work(
             // for the checkout to be back as it began.
             for undo in [
                 ["reset", "-q", "--hard", unit.base.as_str()].as_slice(),
-                ["clean", "-q", "-fd"].as_slice(),
+                ["clean", "-q", "-ffd"].as_slice(),
             ] {
                 git::change(tree, Effect::Checkout, undo, supervision).await?;
             }
@@ -255,7 +233,14 @@ pub async fn stage_work(
     .await?;
     let bytes = git::read_bytes(
         &unit.worktree,
-        &["diff", "--cached", "--name-only", "-z"],
+        &[
+            "diff-index",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "HEAD",
+        ],
         supervision,
     )
     .await?;
@@ -270,14 +255,24 @@ pub async fn commit_staged(
     message: &str,
     supervision: Supervision<'_>,
 ) -> Result<(), WorktreeError> {
-    git::change(
+    let printed = git::change(
         &unit.worktree,
-        Effect::Checkout,
-        &["commit", "-q", "-m", message],
+        Effect::Objects,
+        &["write-tree"],
         supervision,
     )
     .await?;
-    let keep = ["update-ref", unit.keeps.name(), "HEAD"];
+    let tree: TreeId = printed
+        .trim()
+        .parse()
+        .map_err(|source: yunta_core::InvalidId| WorktreeError::NotATree {
+            args: "write-tree".to_string(),
+            cwd: unit.worktree.clone(),
+            source,
+        })?;
+    let commit =
+        super::commit::commit_onto_head(&unit.worktree, &tree, message, supervision).await?;
+    let keep = ["update-ref", unit.keeps.name(), commit.as_str()];
     git::change(&unit.worktree, Effect::Refs, &keep, supervision).await?;
     Ok(())
 }
@@ -403,7 +398,7 @@ async fn conflicted_paths(
 ) -> Result<Vec<PathBuf>, WorktreeError> {
     let bytes = git::read_bytes(
         worktree,
-        &["diff", "--name-only", "--diff-filter=U", "-z"],
+        &["diff-files", "--name-only", "--diff-filter=U", "-z"],
         supervision,
     )
     .await?;

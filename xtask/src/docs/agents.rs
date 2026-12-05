@@ -137,17 +137,18 @@ pub(super) struct Rule {
 /// What holds a rule.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Tag {
-    /// A test target of a crate, and the test in it when one is named.
+    /// A test file of a crate, a module of its suite or a test binary of its
+    /// own, and the test in it when one is named.
     Test {
         krate: String,
-        target: String,
+        file: String,
         item: Option<String>,
     },
     /// A smell counter.
     Smell(String),
     /// A review, and nothing a machine runs.
     Review,
-    /// A `[test …]` tag with no crate or no target, as written.
+    /// A `[test …]` tag with no crate or no file, as written.
     Malformed(String),
 }
 
@@ -215,8 +216,8 @@ fn read_rule_line(rule: &mut Rule, line: &str, paths_open: bool) -> bool {
     true
 }
 
-/// The tags a rule's text carries: `[test <crate>/<target>]`,
-/// `[test <crate>/<target>::<test>]`, `[smell <counter>]`, `[review]`.
+/// The tags a rule's text carries: `[test <crate>/<file>]`,
+/// `[test <crate>/<file>::<test>]`, `[smell <counter>]`, `[review]`.
 pub(super) fn tags(text: &str) -> Vec<Tag> {
     tag_pattern()
         .captures_iter(text)
@@ -226,18 +227,16 @@ pub(super) fn tags(text: &str) -> Vec<Tag> {
             match kind {
                 Some("smell") => Tag::Smell(named.to_string()),
                 Some("test") => {
-                    let (target, item) = match named.split_once("::") {
-                        Some((target, item)) => (target, Some(item.to_string())),
+                    let (file, item) = match named.split_once("::") {
+                        Some((file, item)) => (file, Some(item.to_string())),
                         None => (named, None),
                     };
-                    match target.split_once('/') {
-                        Some((krate, target)) if !krate.is_empty() && !target.is_empty() => {
-                            Tag::Test {
-                                krate: krate.to_string(),
-                                target: target.to_string(),
-                                item,
-                            }
-                        }
+                    match file.split_once('/') {
+                        Some((krate, file)) if !krate.is_empty() && !file.is_empty() => Tag::Test {
+                            krate: krate.to_string(),
+                            file: file.to_string(),
+                            item,
+                        },
                         _ => Tag::Malformed(format!("test {named}")),
                     }
                 }
@@ -338,7 +337,7 @@ mod tests {
             found[0].tags,
             [Tag::Test {
                 krate: "engine".into(),
-                target: "deps".into(),
+                file: "deps".into(),
                 item: Some("never".into())
             }]
         );

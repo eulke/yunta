@@ -25,6 +25,7 @@ use yunta_render::command;
 use yunta_testkit::reference_pack::ReferencePack;
 use yunta_testkit::workflows::GATED;
 use yunta_testkit::Bench;
+use yunta_testkit_core::FIXED_VERSION;
 use yunta_testkit_ui::driving::drive;
 use yunta_testkit_ui::sandbox::{now, workspace_reaching};
 use yunta_ui::prompt::Stroke;
@@ -55,7 +56,7 @@ const ROWS: usize = 4;
 /// fragua fetched to install as a pack. With the performer that carries its work out, and the
 /// workspace it works in.
 async fn on_the_rows_with_fragua(root: &Path) -> (State, Arc<Performer>, Workspace) {
-    let reference = ReferencePack::made(&root.join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.join("upstream/yunta"), FIXED_VERSION);
     let repo = never_set_up(root);
     let workspace = reaching(&repo, root, reference.reached());
     let performer = Arc::new(Performer::new(workspace.clone(), Channel::Tty));
@@ -119,7 +120,7 @@ async fn enter_on_the_write_row_shows_fraguas_audit_then_its_confirmation_asking
     assert_eq!(asks, format!("install {FRAGUA}?"));
     assert!(says.contains(WRITES_WITH_FRAGUA), "{says}");
     let fetched_from = NextStep::PackAdd {
-        source: Arg::Given(SetupPack::of_this_binary().source().to_string()),
+        source: Arg::Given(SetupPack::released_with(FIXED_VERSION).source().to_string()),
         scope: PackScope::Project,
     };
     for same in [fetched_from, NextStep::Init { interactive: false }] {
@@ -167,7 +168,7 @@ async fn enter_writes_the_setup_with_fragua_and_esc_without_it() {
     let packs = workspace
         .packs(PackScope::Project)
         .expect("the project's packs");
-    let source = SetupPack::of_this_binary();
+    let source = SetupPack::released_with(FIXED_VERSION);
     let fetched = packs.fetch(source.source(), false, &stop).await;
     let proposed = fetched.expect("fragua, fetched again").proposed();
     let with_fragua = ProjectDraft {
@@ -254,7 +255,7 @@ async fn the_confirmation_holds_through_followed_news() {
         .store_path()
         .parent()
         .expect("a bench's log stands in its root");
-    let reference = ReferencePack::made(&root.join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.join("upstream/yunta"), FIXED_VERSION);
     let workspace = workspace_reaching(&world.worktree, root, Vec::new(), reference.reached());
     let performer = Arc::new(Performer::new(workspace, Channel::Tty));
     let (opened, asked) = State::opened(now());

@@ -37,9 +37,9 @@ pub use exit::{
     Unanswered, STOPPED_EXIT_CODE, TAIL_LINES,
 };
 pub use records::{
-    skill_not_found, CapabilityUse, ChildRefusal, FrozenRead, Interruption, MountError,
-    NameProblem, ObjectProblem, OwedScope, RedCheck, RequestedScope, RunnerRefusal, Timed,
-    Unchanged, UnpassableTask,
+    skill_not_found, CapabilityUse, CheckoutDrift, ChildRefusal, FrozenRead, Interruption,
+    MountError, NameProblem, ObjectProblem, OwedScope, RedCheck, RequestedScope, RunnerRefusal,
+    Timed, Unchanged, UnpassableTask,
 };
 pub use remedy::{Facts, Outlook, Precondition, Remedy, Stuck};
 pub use step::{EngineError, EngineStep};
@@ -84,13 +84,17 @@ pub enum Failure {
     Unchanged { unchanged: Unchanged },
     /// The work reached paths no session of the run may write, each with
     /// the reason it is protected: `reasons` lines up with `denied_paths`
-    /// by index. No failure widens them: a person grants an instruction file
+    /// by index. `returned_to_pool` is true when the failure occurred in a
+    /// unit checkout that is returned to the pool rather than the user's
+    /// checkout. No failure widens them: a person grants an instruction file
     /// only to a session that asks for it, so the work goes, or the project
     /// changes its config.
     PathsDenied {
         denied_paths: Vec<PathBuf>,
         #[serde(default)]
         reasons: Vec<Protection>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        returned_to_pool: bool,
     },
     /// A command the node ran exited non-zero, and what it printed last
     /// is the reason a person reads.
@@ -262,6 +266,9 @@ pub enum Failure {
         runner: RunnerName,
         runner_refusal: RunnerRefusal,
     },
+    /// A freshly cleaned checkout failed to round-trip its own `HEAD` before
+    /// any session ran in it: `checkout_drift` names the drifted paths and git reason.
+    CheckoutDrift { checkout_drift: CheckoutDrift },
     /// Reads a log line that carries `outcome:` alone; no writer creates it.
     /// The words are the sentence an older log stored, kept as written.
     Message { outcome: LoggedWords },
@@ -368,6 +375,7 @@ mod tests {
             Failure::PathsDenied {
                 denied_paths: vec!["a.txt".into(), ".claude/x".into()],
                 reasons: Vec::new(),
+                returned_to_pool: false,
             }
         );
     }

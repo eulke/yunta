@@ -12,7 +12,7 @@ use surco::glyphs::Glyphs;
 use yunta_core::Workflow;
 use yunta_render::page::{FirstRequest, NewRun};
 
-use super::rows::{adapters, declared_modes, workflows};
+use super::rows::{adapters, declared_modes, other_inputs, workflows};
 use super::{Row, StartStage};
 
 impl StartStage {
@@ -94,11 +94,7 @@ impl StartStage {
     /// A row for each input other than the request `workflow` declares, as typed so far, what
     /// admission refused of it under it.
     fn input_rows(&self, workflow: &Workflow) -> Vec<FormRow> {
-        let inputs = workflow
-            .inputs
-            .iter()
-            .filter(|(_, spec)| !spec.is_request());
-        inputs
+        other_inputs(workflow)
             .map(|(name, spec)| {
                 let (before, after) = self.inputs.get(name).cloned().unwrap_or_default().split();
                 let row = Row::Input(name.clone());

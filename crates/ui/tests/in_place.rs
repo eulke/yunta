@@ -12,7 +12,7 @@
 //! desk `desk`'s, the plan read from a card among it; a prompt put aside and brought back is
 //! `aside`'s, and an answer given elsewhere `elsewhere`'s.
 
-mod support;
+use crate::support;
 
 #[path = "in_place/aside.rs"]
 mod aside;

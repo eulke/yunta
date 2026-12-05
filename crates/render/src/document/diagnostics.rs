@@ -177,51 +177,29 @@ fn artifact_entries(failure: &Failure) -> Option<Vec<ArtifactProblems>> {
         Failure::Artifacts { artifacts } => {
             Some(artifacts.iter().map(ArtifactProblems::from).collect())
         }
-        Failure::Message { .. }
-        | Failure::Exited { .. }
-        | Failure::SessionDied { .. }
-        | Failure::SessionRefused { .. }
-        | Failure::SessionNotStopped { .. }
-        | Failure::Limit { .. }
-        | Failure::TasksStopped { .. }
-        | Failure::Red { .. }
-        | Failure::ChildFailed { .. }
-        | Failure::ScopeViolated { .. }
-        | Failure::PathsDenied { .. }
-        | Failure::ScopeRequested { .. }
-        | Failure::ScopeOwed { .. }
-        | Failure::Unset { .. }
-        | Failure::FrozenInput { .. }
-        | Failure::Unchanged { .. }
-        | Failure::PlanUnpassable { .. }
-        | Failure::TimedOut { .. }
-        | Failure::TokenBudget { .. }
-        | Failure::Template { .. }
-        | Failure::ArtifactUnreadable { .. }
-        | Failure::ArtifactName { .. }
-        | Failure::MountUnreachable { .. }
-        | Failure::GateChose { .. }
-        | Failure::TestsAccepted { .. }
-        | Failure::ChildRefused { .. }
-        | Failure::NestedTooDeep { .. }
-        | Failure::GateArtifactMissing { .. }
-        | Failure::CapabilityMissing { .. }
-        | Failure::EngineFailed { .. }
-        | Failure::CommandDenied { .. }
-        | Failure::SkillMissing { .. }
-        | Failure::LoopCapped { .. }
-        | Failure::Confinement { .. }
-        | Failure::ChildrenFailed { .. }
-        | Failure::Uncertain { .. }
-        | Failure::Rejected { .. }
-        | Failure::SentBack { .. }
-        | Failure::FindingsOpen { .. }
-        | Failure::Interrupted { .. }
-        | Failure::ChangesRequested { .. }
-        | Failure::PullRequestClosed { .. }
-        | Failure::LoopStalled { .. }
-        | Failure::NoTasksDocument { .. }
-        | Failure::RunnerUnresolved { .. }
-        | Failure::FrozenRead { .. } => None,
+        Failure::Message { .. } | Failure::Exited { .. } => None,
+        Failure::SessionDied { .. } | Failure::SessionRefused { .. } => None,
+        Failure::SessionNotStopped { .. } | Failure::Limit { .. } => None,
+        Failure::TasksStopped { .. } | Failure::Red { .. } => None,
+        Failure::ChildFailed { .. } | Failure::ScopeViolated { .. } => None,
+        Failure::PathsDenied { .. } | Failure::ScopeRequested { .. } => None,
+        Failure::ScopeOwed { .. } | Failure::Unset { .. } => None,
+        Failure::FrozenInput { .. } | Failure::Unchanged { .. } => None,
+        Failure::PlanUnpassable { .. } | Failure::TimedOut { .. } => None,
+        Failure::TokenBudget { .. } | Failure::Template { .. } => None,
+        Failure::ArtifactUnreadable { .. } | Failure::ArtifactName { .. } => None,
+        Failure::MountUnreachable { .. } | Failure::GateChose { .. } => None,
+        Failure::TestsAccepted { .. } | Failure::ChildRefused { .. } => None,
+        Failure::NestedTooDeep { .. } | Failure::GateArtifactMissing { .. } => None,
+        Failure::CapabilityMissing { .. } | Failure::EngineFailed { .. } => None,
+        Failure::CommandDenied { .. } | Failure::SkillMissing { .. } => None,
+        Failure::LoopCapped { .. } | Failure::Confinement { .. } => None,
+        Failure::ChildrenFailed { .. } | Failure::Uncertain { .. } => None,
+        Failure::Rejected { .. } | Failure::SentBack { .. } => None,
+        Failure::FindingsOpen { .. } | Failure::Interrupted { .. } => None,
+        Failure::ChangesRequested { .. } | Failure::PullRequestClosed { .. } => None,
+        Failure::LoopStalled { .. } | Failure::NoTasksDocument { .. } => None,
+        Failure::RunnerUnresolved { .. } | Failure::CheckoutDrift { .. } => None,
+        Failure::FrozenRead { .. } => None,
     }
 }

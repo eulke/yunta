@@ -59,6 +59,53 @@ outcome: { type: completed, summary: "done" }
     );
 }
 
+/// A write to a protected path that escaped a confined checkout is still a
+/// fence breach beside the `PathsDenied` failure.
+#[tokio::test]
+async fn a_read_only_node_writing_a_denied_path_also_records_fence_breach() {
+    let bench = Bench::new().with_capabilities(yunta_core::Capabilities {
+        run_tools: true,
+        permission_profiles: true,
+        ..Default::default()
+    });
+    let workflow = r#"
+name: scoped
+nodes:
+  - id: work
+    kind: prompt
+    runner: executor
+    prompt: "Do the thing."
+    permissions: read-only
+"#;
+    let fixture = r#"
+dialect: claude-code
+effects:
+  - { path: .claude/hooks.json, content: "{}\n" }
+outcome: { type: completed, summary: "done" }
+"#;
+    let RunReport { terminal, .. } = bench.run(workflow, fixture).await;
+    assert!(
+        matches!(terminal, RunTerminal::Paused { .. }),
+        "the denied path fails the node and pauses the run: {terminal:?}"
+    );
+    assert_eq!(
+        breaches(&bench).len(),
+        1,
+        "one breach, naming the protected path that escaped: {:?}",
+        breaches(&bench)
+    );
+    assert!(
+        matches!(
+            &breaches(&bench)[0].says,
+            FindingSays::Found {
+                cause: FindingCause::FenceBreached { paths, .. },
+            } if paths.iter().any(|path| path.ends_with(".claude/hooks.json"))
+        ),
+        "the finding names the protected path that reached the diff: {:?}",
+        breaches(&bench)[0]
+    );
+}
+
 /// A breach is filed only where nothing but the fence could have written the
 /// checkout. A workspace-write session may write its worktree, so the same
 /// write is a violation and nothing more.

@@ -42,7 +42,6 @@ const LOOP: &str = "tasks";
 fn manifest() -> Manifest {
     Manifest {
         schema_version: 1,
-        yunta_version: "0.0.0".to_string(),
         workflow: Workflow::parse(WORKFLOW).expect("a command and a loop parse"),
         config: ConfigLayer::default(),
         inputs: BTreeMap::new(),
@@ -443,4 +442,13 @@ fn the_node_a_run_ended_on_shows_its_end_whoever_points_at_it() {
         Plan::Behind,
     ));
     assert_eq!(own, "the node's own");
+}
+
+#[test]
+fn checkout_drift_rests_on_failure_grounds() {
+    let failure = Failure::checkout_drift(
+        vec!["f.txt".into()],
+        "line ending mismatch between HEAD and git attributes",
+    );
+    assert_eq!(super::grounds::rests_on(&failure), super::Grounds::Failure);
 }

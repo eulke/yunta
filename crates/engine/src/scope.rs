@@ -103,11 +103,10 @@ pub struct Ceiling<'a> {
 pub async fn changed_since(
     cwd: &Path,
     from: &TreeId,
-    index: &Path,
     covered: &Pathspecs,
     supervision: Supervision<'_>,
 ) -> Result<Vec<PathBuf>, ScopeCheckError> {
-    let now = crate::worktree::capture_tree(cwd, index, covered, supervision).await?;
+    let now = crate::worktree::capture_tree(cwd, covered, supervision).await?;
     changed_between(cwd, from.as_str(), now.as_str(), supervision).await
 }
 
@@ -137,13 +136,12 @@ pub fn violations(
 pub async fn audit(
     cwd: &Path,
     from: &TreeId,
-    index: &Path,
     ceiling: Ceiling<'_>,
     staged: &[PathBuf],
     supervision: Supervision<'_>,
 ) -> Result<ScopeCheckResult, ScopeCheckError> {
     let pathspecs = ceiling.protected.pathspecs();
-    let now = crate::worktree::capture_tree(cwd, index, &pathspecs, supervision).await?;
+    let now = crate::worktree::capture_tree(cwd, &pathspecs, supervision).await?;
     audit_tree(cwd, from, &now, ceiling, staged, supervision).await
 }
 
@@ -185,14 +183,13 @@ pub async fn audit_tree(
 pub async fn protection_audit(
     cwd: &Path,
     from: &str,
-    index: &Path,
     protected: &Protected,
     closing: Closing,
     staged: &[PathBuf],
     supervision: Supervision<'_>,
 ) -> Result<ScopeCheckResult, ScopeCheckError> {
     let pathspecs = protected.pathspecs();
-    let now = crate::worktree::capture_tree(cwd, index, &pathspecs, supervision).await?;
+    let now = crate::worktree::capture_tree(cwd, &pathspecs, supervision).await?;
     let diff = changed_between(cwd, from, now.as_str(), supervision).await?;
     let (denied, denied_by): (Vec<PathBuf>, Vec<Protection>) = protected
         .trespasses(&diff, staged, closing)
@@ -270,8 +267,20 @@ pub async fn changed_between(
     to: &str,
     supervision: Supervision<'_>,
 ) -> Result<Vec<PathBuf>, ScopeCheckError> {
-    let bytes =
-        crate::git::read_bytes(cwd, &["diff", "--name-only", "-z", from, to], supervision).await?;
+    let bytes = crate::git::read_bytes(
+        cwd,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            from,
+            to,
+        ],
+        supervision,
+    )
+    .await?;
     Ok(nul_separated_paths(&bytes))
 }
 
@@ -371,7 +380,6 @@ mod tests {
         let result = protection_audit(
             dir.path(),
             base.trim(),
-            &dir.path().join("audit.check"),
             &protected,
             Closing::Every,
             &[],

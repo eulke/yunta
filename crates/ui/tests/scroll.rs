@@ -13,7 +13,7 @@
 //! `crates/ui/src/stage/field.rs`, `crates/surco/src/surface/terminal/mod.rs`,
 //! `crates/surco/src/surface/terminal/pane.rs`
 
-mod support;
+use crate::support;
 
 #[path = "scroll/feed.rs"]
 mod feed;

@@ -3,7 +3,9 @@
 //! created in. The link is written ahead of the child, so a crash in
 //! between leaves a reference the next resume supersedes.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 
 use tokio_util::sync::CancellationToken;
 use yunta_core::events::{
@@ -54,40 +56,52 @@ struct Ready {
     redactor: Redactor,
 }
 
+type BornStep<'a> = Pin<Box<dyn Future<Output = Result<Step<Born>, RunError>> + Send + 'a>>;
+type OpenedRunTree<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<(PathBuf, crate::worktree::Lease), crate::worktree::WorktreeError>,
+            > + Send
+            + 'a,
+    >,
+>;
+
 /// Births the child `admitted` describes: freezes its manifest, settles it with
 /// the roots and isolation its node declares, links it on the parent's log and
 /// creates its run directory. A cut or a refusal ends the node.
-pub(super) async fn birth(
-    ctx: &RunCtx<'_>,
-    node: &Node,
-    cancel: &CancellationToken,
-    call: &WorkflowCall<'_>,
-    admitted: Admitted<'_>,
-    state: &RunState,
-) -> Result<Step<Born>, RunError> {
-    let mode = admitted.workflow.first_mode();
-    let frozen = match freeze(ctx, node, cancel, call.use_name, admitted, state).await? {
-        Step::Proceed(frozen) => frozen,
-        Step::Ended(end) => return Ok(Step::Ended(end)),
-    };
-    let ready = match settle(ctx, node, call, frozen).await? {
-        Step::Proceed(ready) => ready,
-        Step::Ended(end) => return Ok(Step::Ended(end)),
-    };
-    let run_dir =
-        match link_and_create(ctx, node, cancel, state, mode, &ready, call.use_name).await? {
-            Step::Proceed(run_dir) => run_dir,
+pub(super) fn birth<'a>(
+    ctx: &'a RunCtx<'_>,
+    node: &'a Node,
+    cancel: &'a CancellationToken,
+    call: &'a WorkflowCall<'_>,
+    admitted: Admitted<'a>,
+    state: &'a RunState,
+) -> BornStep<'a> {
+    Box::pin(async move {
+        let mode = admitted.workflow.first_mode();
+        let frozen = match freeze(ctx, node, cancel, call.use_name, admitted, state).await? {
+            Step::Proceed(frozen) => frozen,
             Step::Ended(end) => return Ok(Step::Ended(end)),
         };
-    let Ready {
-        id, manifest, tree, ..
-    } = ready;
-    Ok(Step::Proceed(Born {
-        id,
-        manifest,
-        run_dir,
-        tree,
-    }))
+        let ready = match settle(ctx, node, call, frozen).await? {
+            Step::Proceed(ready) => ready,
+            Step::Ended(end) => return Ok(Step::Ended(end)),
+        };
+        let run_dir =
+            match link_and_create(ctx, node, cancel, state, mode, &ready, call.use_name).await? {
+                Step::Proceed(run_dir) => run_dir,
+                Step::Ended(end) => return Ok(Step::Ended(end)),
+            };
+        let Ready {
+            id, manifest, tree, ..
+        } = ready;
+        Ok(Step::Proceed(Born {
+            id,
+            manifest,
+            run_dir,
+            tree,
+        }))
+    })
 }
 
 /// Settles the frozen manifest with the state roots and isolation the node
@@ -243,19 +257,17 @@ async fn open_tree(
         Isolation::Worktree => {
             // Boxed: a child's tree is taken at the bottom of every composed
             // run's stack.
-            let opened = Box::pin(ctx.pool.open_run(
-                id,
-                &manifest.base_commit,
-                crate::worktree::Birth::of(&manifest.workflow),
-                ctx.root_supervision(),
-            ))
-            .await;
+            let opened = open_and_verify_run_tree(ctx, id, manifest).await;
             match opened {
                 Ok((tree, _held)) => Ok(Step::Proceed(tree)),
                 // Somebody stopped the run while its child's tree was
                 // being made: that is not the node failing, it is the
                 // node being cut.
                 Err(e) if e.cancelled() => ended(cancelled_end(ctx, node).await),
+                Err(crate::worktree::WorktreeError::CheckoutDrift { files, reason, .. }) => ended(
+                    super::super::node_close::fail_drift_after_start(ctx, node, files, reason)
+                        .await,
+                ),
                 Err(e) => {
                     let engine_error = EngineError::Step {
                         step: EngineStep::ChildCheckout { child: id.clone() },
@@ -266,6 +278,26 @@ async fn open_tree(
             }
         }
     }
+}
+
+fn open_and_verify_run_tree<'a>(
+    ctx: &'a RunCtx<'_>,
+    id: &'a RunId,
+    manifest: &'a Manifest,
+) -> OpenedRunTree<'a> {
+    Box::pin(async move {
+        let (tree, held) = ctx
+            .pool
+            .open_run(
+                id,
+                &manifest.base_commit,
+                crate::worktree::Birth::of(&manifest.workflow),
+                ctx.root_supervision(),
+            )
+            .await?;
+        crate::worktree::verify_round_trip(&tree, ctx.root_supervision()).await?;
+        Ok((tree, held))
+    })
 }
 
 /// Records the child on the parent's log: its identity pair, ahead of its birth.

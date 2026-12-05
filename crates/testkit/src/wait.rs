@@ -7,9 +7,16 @@
 //! a guessed duration, and gives up after one shared deadline with the
 //! caller's own words for what did not happen — composed at failure time,
 //! so the message can carry the last thing the test observed.
+//!
+//! A run the test drives in its own process is waited on through what it
+//! appends to its log ([`Appends`]): asked again at each append, never
+//! polled.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use yunta_core::port::{Observed, RunObserver};
 
 /// The longest any test waits for another process to make progress.
 /// Generous next to the milliseconds a step takes, so a loaded runner
@@ -67,6 +74,46 @@ where
         what,
     )
     .await;
+}
+
+/// The events the runs of a bench append to their logs, counted as the
+/// engine appends them: what wakes a test waiting for a log to say
+/// something. A bench takes it with `Bench::with_observer`.
+///
+/// Not [`wait_until_async`] over a read of the log. The run and the test
+/// share the test's thread, so each read takes that thread from the run,
+/// and a wait that reads at every turn slows the run it waits on.
+pub struct Appends {
+    count: tokio::sync::watch::Sender<u64>,
+}
+
+impl Appends {
+    /// A count of none, to hand to a bench.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Appends {
+            count: tokio::sync::watch::Sender::new(0),
+        })
+    }
+
+    /// Waits until `holds`, asking it again each time a run appends an
+    /// event. Panics after [`WAIT_DEADLINE`] with the sentence `what`
+    /// composes, as [`wait_until_async`] does.
+    pub async fn until(&self, mut holds: impl FnMut() -> bool, what: impl FnOnce() -> String) {
+        let deadline = tokio::time::Instant::now() + WAIT_DEADLINE;
+        let mut appended = self.count.subscribe();
+        while !holds() {
+            let Ok(changed) = tokio::time::timeout_at(deadline, appended.changed()).await else {
+                panic!("{}", what());
+            };
+            changed.expect("the count outlives whoever waits on it");
+        }
+    }
+}
+
+impl RunObserver for Appends {
+    fn observe(&self, _event: Observed<'_>) {
+        self.count.send_modify(|count| *count += 1);
+    }
 }
 
 /// Runs `action` once `delay` has passed, on a thread of its own. The delay

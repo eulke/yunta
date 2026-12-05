@@ -4,7 +4,7 @@
 
 use yunta_api::{Error, Stop};
 use yunta_core::refusal::{PackRefusal, SourcePart};
-use yunta_core::PackScope;
+use yunta_core::{PackOrigin, PackScope};
 use yunta_render::refusal::Refused;
 use yunta_testkit::{git, init_repo};
 
@@ -79,13 +79,21 @@ async fn a_repository_or_a_ref_that_reads_as_an_option_is_refused() {
         assert_eq!(reads_as_an_option(fetched), part, "`{source}`");
     }
     let (pack, mut entry) = other_entry();
-    entry.source = "-u@host:repo".to_string();
+    if let PackOrigin::Git { source, .. } = &mut entry.origin {
+        *source = "-u@host:repo".to_string();
+    }
     write_lock(&repo, &(pack.clone(), entry.clone()));
-    let fetched = packs.fetch_update(&pack, "main", false, &stop).await;
+    let fetched = packs
+        .fetch_update(&pack, Some("main"), None, false, &stop)
+        .await;
     assert_eq!(reads_as_an_option(fetched), repository("-u@host:repo"));
-    entry.source = upstream.display().to_string();
+    if let PackOrigin::Git { source, .. } = &mut entry.origin {
+        *source = upstream.display().to_string();
+    }
     write_lock(&repo, &(pack.clone(), entry));
-    let fetched = packs.fetch_update(&pack, "--orphan", false, &stop).await;
+    let fetched = packs
+        .fetch_update(&pack, Some("--orphan"), None, false, &stop)
+        .await;
     assert_eq!(reads_as_an_option(fetched), reference("--orphan"));
 }
 

@@ -19,13 +19,25 @@ workflow's `criteria` do, by running and exiting `0`.
 
 Each release publishes a binary for Linux (x86_64 and aarch64, static musl) and
 macOS (x86_64 and aarch64); Yunta isn't published to crates.io.
-[`install.sh`](install.sh) installs the latest release's binary for your platform to
-`~/.local/bin` (or `$YUNTA_INSTALL_DIR`), no sudo, once it matches the release's
-SHA-256 checksums; `YUNTA_VERSION=v0.0.5` pins a release:
+
+On macOS and Linux with Homebrew, install the prebuilt binary and shell
+completions from the tap:
+
+```bash
+brew install eulke/tap/yunta
+```
+
+Without Homebrew, [`install.sh`](install.sh) installs the latest release's binary
+for your platform to `~/.local/bin` (or `$YUNTA_INSTALL_DIR`), no sudo, once it
+matches the release's SHA-256 checksums; `YUNTA_VERSION=v0.0.6` pins a release:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/eulke/yunta/main/install.sh | sh
 ```
+
+Each archive also carries a build provenance attestation: `gh attestation verify
+<archive> --repo eulke/yunta` shows it was built by this repository's release
+workflow, at the commit the release tags.
 
 Or, from a clone already on disk, `./install.sh`. Where no release matches the
 version and the platform, the script builds a static binary from source instead,
@@ -200,7 +212,7 @@ work held to its plan, PR). Setting a repository up in the application installs
 | `yunta verify <run> [--json]` | Checks a run's evidence end to end, reporting the two guarantees apart: its event hash chain, recomputed from the log as persisted, and the bytes of every artifact that log accepted, read back and hashed against its own name. `--json` prints the report as one document. |
 | `yunta receipt <run> [--json]` | Generates a Verified Work Receipt for a finished run — markdown + JSON, derived entirely from the event log, written to the run's own directory; a run that failed names each node that failed and why. A `pull_request` node puts the same receipt in the pull request it opens. |
 | `yunta doctor [--session] [--full] [--json]` | Health-checks every adapter your `runners:` name — the binary there and answering `--version`, every setting read — or, when it names none, gives the runner to declare on the adapters this machine answers for. At a glance the checks that hold fold into one row that names each, and every other check has its own row with what it means and how to make it hold; `--full` gives every check its own row, who git commits a run's work as among them. It checks every installed pack's `requires:` against your config: runners resolvable, mcp servers defined, commands on `PATH`. It fails only on what would stop a workflow in the catalog: a runner one needs, a forge token one opening a pull request needs. `--session` goes further and opens one real session per binding, which is the only way to find out whether a CLI accepts the configuration a run writes it; it spends a prompt each. `--json` prints the report as one document. |
-| `yunta pack add [--global] <source>[//directory][@ref] [--yes] [--run-tests]` / `new <publisher>/<name>` / `update [--global] <publisher>/<name> <ref> [--yes]` / `remove [--global] <publisher>/<name>` / `list [--global]` | Clones, vendors and locks a third-party pack under `.yunta/packs/`, from its repository's root or the `//directory` in it the pack stands at, `yunta.lock` tracking exactly what's installed; nothing of the pack runs unless `--run-tests` asks for its own cases after the install. `--global` acts on the user's packs instead, under the state root (`~/.yunta/packs/`, `~/.yunta/yunta.lock`), which every project reads after its own; a project's pack of the same name shadows the user's whole. Its workflows are then addressable as `publisher/name` (`yunta run acme/review`, `use: acme/qa-review`) — see [packs](docs/packs.md#packs-for-every-project). `permissions.packs` governs both verbs: a non-empty publisher allow-list restricts sources, and the executors policy (`prompt` default: `--yes` to confirm; `deny`: refused outright; `allow`: no confirmation) gates packs that ship executable code. `check` refuses any node that exceeds the pack's own declared permissions ceiling. |
+| `yunta pack add [--global] <source>[//directory][@ref] [--yes] [--run-tests]` / `new <publisher>/<name>` / `update [--global] <publisher>/<name> [<ref>] [--from <source>] [--yes]` / `remove [--global] <publisher>/<name>` / `list [--global]` | Fetches (from git, `.tar.gz`/`.tgz` archive, or local directory, honoring machine-only `packs.mirrors`), vendors and locks a third-party pack under `.yunta/packs/`, from its root or the `//directory` in it the pack stands at, `yunta.lock` tracking `{origin, content_hash}`; `update` moves to `<ref>` or a `--from <source>` across transports. Nothing of the pack runs unless `--run-tests` asks for its own cases after the install. `--global` acts on the user's packs instead, under the state root (`~/.yunta/packs/`, `~/.yunta/yunta.lock`), which every project reads after its own; a project's pack of the same name shadows the user's whole. Its workflows are then addressable as `publisher/name` (`yunta run acme/review`, `use: acme/qa-review`) — see [packs](docs/packs.md#packs-for-every-project). `permissions.packs` governs both verbs: a non-empty publisher allow-list restricts sources, and the executors policy (`prompt` default: `--yes` to confirm; `deny`: refused outright; `allow`: no confirmation) gates packs that ship executable code. `check` refuses any node that exceeds the pack's own declared permissions ceiling. |
 | `yunta pack audit [--global] <publisher>/<name>` | Prints a full static inventory of a pack's own workflows — every command, context source, per-node permission, agent, mcp server, executor and full untrimmed prompt — plus whether it ships tests and whether they pass. `add` runs this automatically before vendoring. |
 | `yunta mcp` | Runs the MCP control plane over stdio: `document_shape`, `list_workflows`, `run_workflow`, `workflow_status`, `resume_run`, `resolve_gate`, `answer_questions`. `resolve_gate` takes what `yunta resolve-gate` takes, so an agent can authorize going past a token cap as a person can. |
 | `yunta gc [--dry-run]` | Removes orphaned run and worktree directories, respecting `storage.retention_days`. |

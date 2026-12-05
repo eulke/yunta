@@ -1,10 +1,11 @@
 //! Adding a checkout to the pool, when none of those it keeps fits its
 //! next user.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use super::prepared::PreparedCheckout;
 use super::slot::{self, clearable, SLOT};
-use super::{CheckoutPool, Fresh, Lease, Located};
+use super::{CheckoutPool, Fresh, Located};
 use crate::git::{self, MutationLock};
 use crate::lock::Contention;
 use crate::process::Supervision;
@@ -12,14 +13,37 @@ use crate::worktree::WorktreeError;
 
 impl CheckoutPool {
     /// Adds a checkout to the pool under the lowest number nobody uses,
-    /// held for its caller.
+    /// held for its caller and verified clean (including `HEAD` round-trip).
     pub(super) async fn add(
         &self,
         listed: std::collections::HashSet<u32>,
         repo: &Path,
         fresh: Fresh<'_>,
         supervision: Supervision<'_>,
-    ) -> Result<(PathBuf, Lease), WorktreeError> {
+    ) -> Result<PreparedCheckout, WorktreeError> {
+        self.add_with(listed, repo, fresh, true, supervision).await
+    }
+
+    /// Adds a checkout to the pool under the lowest number nobody uses,
+    /// held for its caller and cleaned without verifying `HEAD` round-trip.
+    pub(super) async fn add_clean(
+        &self,
+        listed: std::collections::HashSet<u32>,
+        repo: &Path,
+        fresh: Fresh<'_>,
+        supervision: Supervision<'_>,
+    ) -> Result<PreparedCheckout, WorktreeError> {
+        self.add_with(listed, repo, fresh, false, supervision).await
+    }
+
+    async fn add_with(
+        &self,
+        listed: std::collections::HashSet<u32>,
+        repo: &Path,
+        fresh: Fresh<'_>,
+        verify: bool,
+        supervision: Supervision<'_>,
+    ) -> Result<PreparedCheckout, WorktreeError> {
         let Located { home, common_dir } = self.located(supervision).await?;
         let home = home.clone();
         create_home(&home).await?;
@@ -55,7 +79,11 @@ impl CheckoutPool {
             // A checkout just added holds its source and no build.
             super::space::emptied(&home, number, supervision.clock.now());
             let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
-            return Ok((path, lease));
+            return if verify {
+                PreparedCheckout::prepare(path, lease, &self.pathspecs(), supervision).await
+            } else {
+                PreparedCheckout::prepare_clean(path, lease, &self.pathspecs(), supervision).await
+            };
         }
     }
 }
@@ -95,6 +123,15 @@ async fn make(
         Err(stopped) if stopped.cancelled() => {
             crate::worktree::undo_half_added(&held, repo, path, made, supervision).await;
             Err(stopped)
+        }
+        Err(WorktreeError::Git(git_err)) => {
+            if let Some(drift) =
+                PreparedCheckout::filter_failure_drift(repo, path, &git_err, supervision).await
+            {
+                crate::worktree::undo_half_added(&held, repo, path, made, supervision).await;
+                return Err(drift);
+            }
+            Err(WorktreeError::Git(git_err))
         }
         added => added,
     }

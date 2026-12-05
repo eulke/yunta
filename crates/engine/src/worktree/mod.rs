@@ -59,6 +59,7 @@ pub use integrity::{RunWorktree, WorktreeIntegrity};
 pub(crate) use listing::checkouts;
 pub use old_layouts::{remove_old_checkouts, OldCheckout};
 pub use overlay::{remove_files, tree_with, write_files};
+pub(crate) use pool::verify_round_trip;
 pub use pool::{
     adopt_unit_branches, adoptable_unit_branches, clear_work, forget_attempts, forget_run_units,
     hand_over_run_checkout, pool_home, release_run_checkout, release_unit_checkouts,
@@ -101,11 +102,7 @@ pub async fn prepare_worktree(
             add_worktree(repo, worktree_path, base_commit, branch_name, supervision).await
         }
         Isolation::None => {
-            if !is_clean(repo, supervision).await? {
-                return Err(WorktreeError::DirtyTree {
-                    path: repo.to_path_buf(),
-                });
-            }
+            pool::verify_none_clean(repo, supervision).await?;
             lock(repo, supervision).await
         }
     }
@@ -398,12 +395,6 @@ pub async fn head_commit(
             cwd: repo.to_path_buf(),
             source,
         })
-}
-
-/// Whether `repo`'s tree is clean, by the one definition `git::tree_state`
-/// gives.
-async fn is_clean(repo: &Path, supervision: Supervision<'_>) -> Result<bool, WorktreeError> {
-    Ok(git::tree_state(repo, &[], supervision).await?.clean)
 }
 
 /// The lock `none` isolation takes, in the repository's common git dir:

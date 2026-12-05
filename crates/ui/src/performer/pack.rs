@@ -41,13 +41,17 @@ impl Performer {
             PackOperation::FetchUpdate {
                 pack,
                 reference,
+                from,
                 scope,
             } => {
                 let packs = workspace.packs(scope)?;
-                let fetched = packs.fetch_update(&pack, &reference, false, stop).await?;
+                let fetched = packs
+                    .fetch_update(&pack, reference.as_deref(), from.as_deref(), false, stop)
+                    .await?;
                 let installs_as = NextStep::PackUpdate {
                     pack,
-                    reference: Arg::Given(reference),
+                    reference: reference.map(Arg::Given),
+                    from: from.map(Arg::Given),
                     scope,
                 };
                 self.kept_fetched(ticket, fetched, installs_as)?
@@ -80,7 +84,7 @@ impl Performer {
             pack: fetched.manifest.reference(),
             audit: fetched.audit(),
             waits_on_yes: fetched.waits_on_yes(),
-            updating_to: fetched.updating_to().map(str::to_string),
+            updating_to: fetched.updating_target(),
             checkout: fetched.checkout().to_path_buf(),
         };
         match self.held().keep(ticket, Found::Pack(Box::new(fetched))) {
@@ -104,11 +108,11 @@ async fn installed(
         true => fetched.confirmed(),
         false => fetched,
     };
-    let updating_to = fetched.updating_to().map(str::to_string);
+    let updating_to = fetched.updating_target();
     let installed = fetched.install(remarks, stop).await?;
     if let Some(to) = updating_to {
-        let (pack, commit) = (installed.pack, installed.commit);
-        return Ok(PackOutcome::Updated { pack, to, commit });
+        let (pack, origin) = (installed.pack, installed.origin);
+        return Ok(PackOutcome::Updated { pack, to, origin });
     }
     let said = said_installed(project, installed, stop).await;
     Ok(PackOutcome::Installed(Arc::new(said)))
@@ -132,7 +136,7 @@ pub(super) async fn said_installed(
         cases: installed.shipped_cases(),
         needs,
         manifest: installed.manifest,
-        commit: installed.commit,
+        origin: installed.origin,
     }
 }
 

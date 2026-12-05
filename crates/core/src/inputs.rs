@@ -35,10 +35,11 @@ pub enum InputSpec {
         pattern: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_length: Option<u32>,
-        /// Whether this input is what the person asked the run for, in
-        /// their words: what a page about the run's work quotes as asked.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        request: bool,
+        /// What this input says of being what the person asked the run
+        /// for: `request: true`, `request: false`, or nothing, which
+        /// leaves it to the workflow ([`Workflow::request`](crate::Workflow::request)).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<bool>,
     },
     Number {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,9 +105,27 @@ impl InputSpec {
         }
     }
 
-    /// Whether this input is what the person asked the run for.
-    pub fn is_request(&self) -> bool {
-        matches!(self, InputSpec::String { request: true, .. })
+    /// Whether this input says it is what the person asks the run for:
+    /// a string input with `request: true`. Not whether it is the
+    /// workflow's request, which an input that says nothing can be
+    /// ([`Workflow::request`](crate::Workflow::request)).
+    pub fn says_request(&self) -> bool {
+        matches!(
+            self,
+            InputSpec::String {
+                request: Some(true),
+                ..
+            }
+        )
+    }
+
+    /// Whether this input leaves open if it is what the person asks the
+    /// run for: a string input that says neither `request: true` nor
+    /// `request: false`. Not whether it is the workflow's request, which
+    /// it is only where the workflow requires no other such input
+    /// ([`Workflow::request`](crate::Workflow::request)).
+    pub fn leaves_request_open(&self) -> bool {
+        matches!(self, InputSpec::String { request: None, .. })
     }
 
     pub fn description(&self) -> Option<&str> {
@@ -204,10 +223,19 @@ enum AuthoredInputSpec {
         pattern: Option<String>,
         #[serde(default)]
         min_length: Option<u32>,
-        /// What the person asks the run for, in their words: a page about
-        /// the run's work quotes it as what they asked. One input at most.
+        /// Whether this input is what the person asks the run for, in
+        /// their words: a new run asks for it once, in the request's box,
+        /// and a page about the run's work quotes it as what they asked.
+        /// One input at most says `request: true`. Where none says it, the
+        /// request is the one string input the workflow requires (it has
+        /// no `default`) that does not say `request: false`, so a workflow
+        /// that needs one thing typed in words is asked for it once; where
+        /// it requires two or more such inputs, it reads none as its
+        /// request.
         #[serde(default)]
-        request: bool,
+        // Unsaid has no boolean to stand for it, so the schema states no default.
+        #[schemars(with = "bool", skip_serializing_if = "Option::is_none")]
+        request: Option<bool>,
     },
     Number {
         #[serde(default)]

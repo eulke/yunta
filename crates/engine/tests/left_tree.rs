@@ -6,7 +6,7 @@ use yunta_core::TreeId;
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::SequencedInteraction;
 
 /// The tree each finish of `node` names, oldest first.
@@ -23,13 +23,11 @@ fn left(bench: &Bench, node: &str) -> Vec<Option<TreeId>> {
 }
 
 /// The tree the bench's worktree holds now, captured the way the engine
-/// captures one, through an index of the test's own.
+/// captures one.
 async fn tree_now(bench: &Bench) -> TreeId {
-    let index = tempfile::tempdir().unwrap();
     let owner = yunta_testkit::Owner::new();
     yunta_engine::capture_tree(
         &bench.worktree,
-        &index.path().join("index"),
         &yunta_core::protected::Pathspecs::default(),
         owner.supervision(),
     )

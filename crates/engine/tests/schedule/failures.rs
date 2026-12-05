@@ -262,3 +262,29 @@ fn a_retry_on_a_red_check_runs_the_node_once_a_wake_finds_the_tree_moved() {
         Decision::Execute(vec![(NodeId::from("plan"), 2)]),
     );
 }
+
+#[test]
+fn a_read_only_node_environmental_or_scope_failure_offers_outside_retry_not_grant_or_stuck() {
+    use yunta_core::protected::Protection;
+
+    let outside_retry = Outlook::Choose(vec![Remedy {
+        option: ReservedOption::Retry,
+        precondition: Some(Precondition::OutsideTreeChanged),
+    }]);
+    let failures = [
+        Failure::scope_violated(vec!["outside.txt".into()]),
+        Failure::paths_denied_in_unit(vec![".git/config".into()], vec![Protection::GitRegister]),
+        Failure::checkout_drift(
+            vec!["f.txt".into()],
+            "line ending mismatch between HEAD and git attributes",
+        ),
+    ];
+    for failure in failures {
+        match grantable("audit", failure.clone(), &policy()) {
+            Decision::EscalateFailure { outlook, .. } => {
+                assert_eq!(outlook, outside_retry, "{failure:?}");
+            }
+            other => panic!("expected EscalateFailure, got {other:?}"),
+        }
+    }
+}

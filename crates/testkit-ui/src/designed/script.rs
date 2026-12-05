@@ -341,12 +341,13 @@ pub(crate) async fn acted(place: &Place, acts: &[Act]) {
     for act in acts {
         match *act {
             Logged(kind, node, count) => {
-                waited(
-                    place,
-                    || logged(&place.bench.events(), kind, node) >= count,
-                    || format!("{count} `{kind}` of {node:?}"),
-                )
-                .await
+                place
+                    .appends
+                    .until(
+                        || logged(&place.bench.events(), kind, node) >= count,
+                        || stands(place, &format!("{count} `{kind}` of {node:?}")),
+                    )
+                    .await
             }
             Held(name) => waited(place, || place.holds(name), || format!("`{name}` held")).await,
             Moves(seconds) => place.moves(seconds),
@@ -397,29 +398,33 @@ fn logged(events: &[StoredEvent], kind: &str, node: Option<&str>) -> usize {
         .count()
 }
 
-/// Waits until `holds`; when it never does, says what it waited for and where
-/// the run's log stands.
+/// Waits until `holds`, which reads no log: a file a command or the pool
+/// writes. When it never does, says what it waited for and where the run's
+/// log stands.
 async fn waited(place: &Place, mut holds: impl FnMut() -> bool, what: impl FnOnce() -> String) {
     wait_until_async(
         || {
             let held = holds();
             async move { held }
         },
-        || {
-            let events = place.bench.events();
-            let tail: Vec<String> = events
-                .iter()
-                .rev()
-                .take(TAIL)
-                .rev()
-                .map(|event| serde_json::to_string(event).expect("an event as the log keeps it"))
-                .collect();
-            format!(
-                "the recording waited for {} and the log ends:\n{}",
-                what(),
-                tail.join("\n")
-            )
-        },
+        || stands(place, &what()),
     )
     .await;
+}
+
+/// That the recording waited in vain for `what`, and where the run's log
+/// stands.
+fn stands(place: &Place, what: &str) -> String {
+    let events = place.bench.events();
+    let tail: Vec<String> = events
+        .iter()
+        .rev()
+        .take(TAIL)
+        .rev()
+        .map(|event| serde_json::to_string(event).expect("an event as the log keeps it"))
+        .collect();
+    format!(
+        "the recording waited for {what} and the log ends:\n{}",
+        tail.join("\n")
+    )
 }

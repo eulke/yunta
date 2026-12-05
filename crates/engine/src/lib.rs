@@ -123,7 +123,9 @@ pub use inputs::{resolve_inputs, ResolvedInputs};
 pub use manifest::{build_manifest, FrozenRun, ManifestError};
 pub use pack_audit::audit_pack;
 pub use pack_requires::{check_pack_requires, retired_permissions_sentence, PackRequiresGap};
-pub use pack_tree::{PackTree, PackWalkError};
+pub use pack_tree::{
+    PackTree, PackWalkError, MAX_PACK_FILES, MAX_PACK_FILE_BYTES, MAX_PACK_TOTAL_BYTES,
+};
 pub use permissions::command_violation;
 pub use process_registry::{
     read_engine, read_registry, registry_path, running_groups, EngineProcessFile, ProcessRegistry,

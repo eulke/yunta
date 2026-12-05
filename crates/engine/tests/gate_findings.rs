@@ -5,7 +5,7 @@
 //! settles every finding it showed; one who sends the run back or stops
 //! settles nothing.
 
-mod common;
+use crate::common;
 
 use common::*;
 use yunta_core::events::{EventPayload, Finding, FindingAnswer, FindingSays, GateEvent};

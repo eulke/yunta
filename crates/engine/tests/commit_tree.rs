@@ -16,17 +16,12 @@ async fn a_repo() -> (tempfile::TempDir, std::path::PathBuf) {
 #[tokio::test]
 async fn committing_a_clean_tree_makes_no_commit() {
     let owner = Owner::new();
-    let (root, repo) = a_repo().await;
+    let (_root, repo) = a_repo().await;
     let before = head_commit(&repo, owner.supervision()).await.unwrap();
 
-    let made = commit_tree(
-        &repo,
-        &root.path().join("index"),
-        "nothing",
-        owner.supervision(),
-    )
-    .await
-    .unwrap();
+    let made = commit_tree(&repo, "nothing", owner.supervision())
+        .await
+        .unwrap();
 
     assert_eq!(made.commit, None);
     assert_eq!(
@@ -46,28 +41,18 @@ async fn committing_a_clean_tree_makes_no_commit() {
 #[tokio::test]
 async fn a_committed_tree_leaves_its_checkout_clean_and_its_tree_id_unchanged() {
     let owner = Owner::new();
-    let (root, repo) = a_repo().await;
+    let (_root, repo) = a_repo().await;
     let before = head_commit(&repo, owner.supervision()).await.unwrap();
     tokio::fs::write(repo.join("made.txt"), "made\n")
         .await
         .unwrap();
-    let captured = capture_tree(
-        &repo,
-        &root.path().join("probe"),
-        &Pathspecs::default(),
-        owner.supervision(),
-    )
-    .await
-    .unwrap();
+    let captured = capture_tree(&repo, &Pathspecs::default(), owner.supervision())
+        .await
+        .unwrap();
 
-    let made = commit_tree(
-        &repo,
-        &root.path().join("index"),
-        "made it",
-        owner.supervision(),
-    )
-    .await
-    .unwrap();
+    let made = commit_tree(&repo, "made it", owner.supervision())
+        .await
+        .unwrap();
     let (commit, tree) = (made.commit.expect("a changed tree is committed"), made.tree);
 
     assert_eq!(tree, captured);
@@ -89,7 +74,7 @@ async fn a_committed_tree_leaves_its_checkout_clean_and_its_tree_id_unchanged() 
 #[tokio::test]
 async fn a_commit_of_the_tree_runs_no_hook() {
     let owner = Owner::new();
-    let (root, repo) = a_repo().await;
+    let (_root, repo) = a_repo().await;
     let hook = repo.join(".git/hooks/pre-commit");
     tokio::fs::write(&hook, "#!/bin/sh\nexit 1\n")
         .await
@@ -102,14 +87,9 @@ async fn a_commit_of_the_tree_runs_no_hook() {
         .await
         .unwrap();
 
-    let made = commit_tree(
-        &repo,
-        &root.path().join("index"),
-        "made it",
-        owner.supervision(),
-    )
-    .await
-    .unwrap();
+    let made = commit_tree(&repo, "made it", owner.supervision())
+        .await
+        .unwrap();
 
     assert!(
         made.commit.is_some(),
@@ -134,12 +114,11 @@ fn names_in(repo: &std::path::Path, tree: &str) -> Vec<String> {
 }
 
 /// An ignored path under a protected glob belongs to the tree a close
-/// judges, never to a commit: a commit through the same index holds only
-/// what git sees.
+/// judges, never to a commit: a commit holds only what git sees.
 #[tokio::test]
 async fn a_commit_never_holds_an_ignored_path_a_capture_staged() {
     let owner = Owner::new();
-    let (root, repo) = a_repo().await;
+    let (_root, repo) = a_repo().await;
     ignoring(&repo, "settings.local.json\n");
     tokio::fs::create_dir_all(repo.join(".claude"))
         .await
@@ -150,13 +129,12 @@ async fn a_commit_never_holds_an_ignored_path_a_capture_staged() {
     tokio::fs::write(repo.join("made.txt"), "made\n")
         .await
         .unwrap();
-    let index = root.path().join("index");
     let covered = Protected::new(&[], &[]).unwrap().pathspecs();
 
-    let judged = capture_tree(&repo, &index, &covered, owner.supervision())
+    let judged = capture_tree(&repo, &covered, owner.supervision())
         .await
         .unwrap();
-    let made = commit_tree(&repo, &index, "made it", owner.supervision())
+    let made = commit_tree(&repo, "made it", owner.supervision())
         .await
         .unwrap();
 
@@ -173,7 +151,7 @@ async fn a_commit_never_holds_an_ignored_path_a_capture_staged() {
 #[tokio::test]
 async fn a_capture_never_enters_an_ignored_directory_for_a_glob_that_names_none() {
     let owner = Owner::new();
-    let (root, repo) = a_repo().await;
+    let (_root, repo) = a_repo().await;
     ignoring(&repo, "build/\nCLAUDE.md\n");
     tokio::fs::create_dir_all(repo.join("build/out"))
         .await
@@ -186,14 +164,9 @@ async fn a_capture_never_enters_an_ignored_directory_for_a_glob_that_names_none(
         .unwrap();
     let covered = Protected::new(&[], &[]).unwrap().pathspecs();
 
-    let tree = capture_tree(
-        &repo,
-        &root.path().join("index"),
-        &covered,
-        owner.supervision(),
-    )
-    .await
-    .unwrap();
+    let tree = capture_tree(&repo, &covered, owner.supervision())
+        .await
+        .unwrap();
 
     let held = names_in(&repo, tree.as_str());
     assert!(held.contains(&"CLAUDE.md".to_string()), "{held:?}");
@@ -206,10 +179,9 @@ async fn a_capture_never_enters_an_ignored_directory_for_a_glob_that_names_none(
 #[tokio::test]
 async fn the_request_file_is_not_part_of_the_captured_tree() {
     let owner = Owner::new();
-    let (root, repo) = a_repo().await;
-    let probe = root.path().join("probe");
+    let (_root, repo) = a_repo().await;
     let spec = Protected::default().pathspecs();
-    let without = capture_tree(&repo, &probe, &spec, owner.supervision())
+    let without = capture_tree(&repo, &spec, owner.supervision())
         .await
         .unwrap();
     tokio::fs::write(
@@ -219,9 +191,55 @@ async fn the_request_file_is_not_part_of_the_captured_tree() {
     .await
     .unwrap();
     assert_eq!(
-        capture_tree(&repo, &probe, &spec, owner.supervision())
+        capture_tree(&repo, &spec, owner.supervision())
             .await
             .unwrap(),
         without
+    );
+}
+
+#[tokio::test]
+async fn consecutive_captures_share_no_private_index_state() {
+    let owner = Owner::new();
+    let (_root, repo) = a_repo().await;
+    let covered = Protected::new(&[], &[]).unwrap().pathspecs();
+    tokio::fs::create_dir_all(repo.join(".claude"))
+        .await
+        .unwrap();
+    tokio::fs::write(repo.join(".claude/settings.local.json"), "{}\n")
+        .await
+        .unwrap();
+    let first = capture_tree(&repo, &covered, owner.supervision())
+        .await
+        .unwrap();
+
+    // Removing the protected file and ignoring it on the next capture must
+    // not leak stale entries from the first capture's ephemeral index.
+    tokio::fs::remove_file(repo.join(".claude/settings.local.json"))
+        .await
+        .unwrap();
+    ignoring(&repo, ".claude/\n");
+    let second = capture_tree(&repo, &Pathspecs::default(), owner.supervision())
+        .await
+        .unwrap();
+
+    assert_ne!(first, second);
+    assert!(!names_in(&repo, second.as_str()).contains(&".claude/settings.local.json".to_string()));
+}
+
+#[tokio::test]
+async fn a_capture_propagates_a_broken_index_instead_of_falling_back_to_empty() {
+    let owner = Owner::new();
+    let (_root, repo) = a_repo().await;
+    let index = repo.join(".git/index");
+    let _ = tokio::fs::remove_file(&index).await;
+    tokio::fs::create_dir_all(&index).await.unwrap();
+
+    let err = capture_tree(&repo, &Pathspecs::default(), owner.supervision())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, yunta_engine::WorktreeError::Io { .. }),
+        "expected Io error for directory at .git/index, got {err:?}"
     );
 }

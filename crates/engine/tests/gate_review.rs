@@ -15,7 +15,7 @@ use yunta_core::{ArtifactKind, HeldEntry};
 use yunta_engine::{current_escalation, RunError, RunReport, RunTerminal};
 use yunta_testkit::{Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// A planner, and the gate that shows its plan and may send it back.

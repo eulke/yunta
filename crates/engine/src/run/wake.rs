@@ -119,14 +119,17 @@ async fn waiting_failure_tree(
     ctx: &RunCtx<'_>,
     view: &RunView,
 ) -> Result<Option<TreeId>, RunError> {
-    let failed = ctx.manifest.workflow.nodes.iter().find(|node| {
-        matches!(
-            view.state.nodes.state(&node.id),
-            Some(NodeState::Failed { .. })
-        )
+    let failed = ctx.manifest.workflow.nodes.iter().find_map(|node| {
+        match view.state.nodes.state(&node.id) {
+            Some(NodeState::Failed { failure, .. }) => Some((node, failure)),
+            _ => None,
+        }
     });
     match failed {
-        Some(node) => {
+        Some((_node, yunta_core::events::Failure::CheckoutDrift { .. })) => Ok(Some(
+            crate::worktree::head_tree(ctx.worktree, ctx.root_supervision()).await?,
+        )),
+        Some((node, _)) => {
             // A capture takes in the ignored paths the project protects, and this
             // invocation's context holds none until the set is read from the log.
             ctx.renew_protected(super::protected::of(ctx, &view.events).await?);

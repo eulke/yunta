@@ -5,7 +5,7 @@
 //! name where it still reads; and the row admission's refusal names.
 
 use yunta_core::inputs::InputsProblem;
-use yunta_core::{AdapterId, InputName, ModeName, Workflow};
+use yunta_core::{AdapterId, InputName, InputSpec, ModeName, Workflow};
 use yunta_render::page::{Catalog, ReadableWorkflow};
 use yunta_render::refusal::Refused;
 
@@ -38,13 +38,10 @@ impl StartStage {
     /// adapter.
     pub(super) fn rows(&self) -> Vec<Row> {
         let chosen = self.chosen().map(|(_, workflow)| workflow);
-        let inputs = chosen.into_iter().flat_map(|workflow| {
-            workflow
-                .inputs
-                .iter()
-                .filter(|(_, spec)| !spec.is_request())
-                .map(|(name, _)| Row::Input(name.clone()))
-        });
+        let inputs = chosen
+            .into_iter()
+            .flat_map(other_inputs)
+            .map(|(name, _)| Row::Input(name.clone()));
         let mode = chosen.and_then(declared_modes).map(|_| Row::Mode);
         let workflow = self.catalog.as_ref().map(|_| Row::Workflow);
         [Row::Request]
@@ -111,10 +108,10 @@ impl StartStage {
         };
         let name = input_named(problem)?;
         let (_, workflow) = self.chosen()?;
-        let spec = workflow.inputs.get(name)?;
-        Some(match spec.is_request() {
-            true => Row::Request,
-            false => Row::Input(name.clone()),
+        let (declared, _) = workflow.inputs.get_key_value(name)?;
+        Some(match workflow.request() {
+            Some((request, _)) if request == declared => Row::Request,
+            _ => Row::Input(declared.clone()),
         })
     }
 
@@ -214,6 +211,16 @@ fn readable<'c>(catalog: &'c Catalog, name: &str) -> Option<&'c ReadableWorkflow
         .iter()
         .find(|offered| offered.name == name)
         .and_then(|offered| offered.workflow.as_ref().ok())
+}
+
+/// Each input `workflow` declares but the one it reads as its request (`Workflow::request`), in
+/// its order: the inputs a new run gives a row of their own.
+pub(super) fn other_inputs(workflow: &Workflow) -> impl Iterator<Item = (&InputName, &InputSpec)> {
+    let request = workflow.request().map(|(name, _)| name);
+    workflow
+        .inputs
+        .iter()
+        .filter(move |(name, _)| Some(*name) != request)
 }
 
 /// The modes `workflow` declares, in its order, the first first; none where it declares none.

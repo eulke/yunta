@@ -3,8 +3,6 @@
 //! the refusal of a confinement the CLI cannot close.
 
 use super::*;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
 
 use yunta_core::port::ProbeReport;
 use yunta_core::process::SearchPath;
@@ -16,12 +14,7 @@ use yunta_core::{AdapterError, Unbuildable};
 async fn a_codex_older_than_the_profile_floor_is_unhealthy_at_probe() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("codex");
-    tokio::fs::write(&binary, "#!/bin/sh\necho codex-cli 0.156.0\n")
-        .await
-        .unwrap();
-    tokio::fs::set_permissions(&binary, Permissions::from_mode(0o755))
-        .await
-        .unwrap();
+    yunta_testkit_core::program::write(&binary, "#!/bin/sh\necho codex-cli 0.156.0\n");
     let adapter = CodexAdapter::new(&AdapterSettings {
         adapter_settings: None,
         binary: Some(binary),

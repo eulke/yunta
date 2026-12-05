@@ -145,7 +145,7 @@ const REGIONS: [Region; 8] = [
         screen: "setup-unreachable",
         columns: 120,
         cells: 118,
-        rows: 11,
+        rows: 8,
         tone: Tone::Faint,
     },
     Region {

@@ -7,7 +7,7 @@ use yunta_core::events::{Decider, EventPayload, ScopeEvent, TaskEvent, TaskStatu
 use yunta_engine::{RunReport, RunTerminal};
 use yunta_testkit::{git, Bench};
 
-mod common;
+use crate::common;
 use common::*;
 
 /// Red until `b.rs` exists: it points there on its first line, then

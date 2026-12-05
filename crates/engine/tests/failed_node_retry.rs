@@ -13,7 +13,7 @@ use yunta_core::ConfigKey;
 use yunta_engine::{current_escalation, RunReport, RunTerminal};
 use yunta_testkit::{write, Bench, MOCK_CONFIG};
 
-mod common;
+use crate::common;
 
 #[path = "failed_node_retry/loop_menu.rs"]
 mod loop_menu;

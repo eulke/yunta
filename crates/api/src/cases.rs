@@ -192,7 +192,11 @@ mod tests {
     /// included, holds nothing a thread cannot hand on. This fails to compile where
     /// it does not.
     /// Reached by: `crates/engine/src/run/aside.rs`, `crates/engine/src/run/exec.rs`,
-    /// `crates/engine/src/run/node_exec.rs`, `crates/engine/src/run/workflow_exec/child.rs`
+    /// `crates/engine/src/run/loop_exec/iteration.rs`, `crates/engine/src/run/loop_exec/mod.rs`,
+    /// `crates/engine/src/run/node_close/drift.rs`, `crates/engine/src/run/node_exec.rs`,
+    /// `crates/engine/src/run/node_start.rs`, `crates/engine/src/run/workflow_exec/child.rs`,
+    /// `crates/engine/src/run/workflow_exec/children.rs`,
+    /// `crates/engine/src/run/workflow_exec/hooks.rs`
     #[test]
     fn running_the_cases_can_move_between_threads() {
         fn sendable<T: Send>(_: &T) {}

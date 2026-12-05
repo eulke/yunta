@@ -3,7 +3,7 @@
 //! declaration repeats. A repeat is the same failure again: the run pauses
 //! for a person rather than routing the planner a second time.
 
-mod common;
+use crate::common;
 
 use common::*;
 use yunta_core::events::{EventPayload, Failure, SessionEvent};

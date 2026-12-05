@@ -14,6 +14,11 @@
 //! output, [`ask`] for an exit that means yes or no, and [`change`] for a
 //! mutation. An [`Effect`] says whether a mutation takes the mutation
 //! lock, which only worktree metadata needs.
+//!
+//! [`GitMode::Engine`] isolates every local call from repository, global,
+//! and template hooks, GPG commit signing, submodule recursion, fsmonitor,
+//! and background upkeep. [`GitMode::RemotePush`] leaves `pre-push` hooks
+//! active so tools such as `git-lfs` run when a branch is pushed.
 
 mod error;
 mod mutation;
@@ -22,13 +27,17 @@ mod objects;
 mod program;
 mod repo;
 mod status;
+#[cfg(test)]
+mod tests;
 
 pub use error::{Cause, GitError, Invocation, Stopped};
 pub use mutation::{mutation_lock, MutationLock};
 pub use numstat::{numstat, Numstat};
 pub use objects::blobs;
-pub use repo::{committer, common_dir, push_branch, remote_url, run_branches, words_in, Identity};
-pub use status::{tree_state, Status};
+pub use repo::{
+    committer, common_dir, push_branch, push_upstream, remote_url, run_branches, words_in, Identity,
+};
+pub use status::{dirty_entries, dirty_paths, tree_state, DirtyEntry, DirtyKind, Status};
 
 use std::path::Path;
 use std::process::Output;
@@ -39,6 +48,82 @@ use crate::process::{
     spawn_governed, Capture, Drain, GovernedCommand, Outcome, SpawnError, Supervision,
 };
 use mutation::held_for;
+
+/// Which repository hooks and settings a git invocation permits.
+///
+/// [`Engine`](GitMode::Engine) isolates local worktrees, audits, landings
+/// and commits from user hooks, signing, submodule recursion and background
+/// daemons. [`RemotePush`](GitMode::RemotePush) leaves `pre-push` hooks active
+/// so tools such as `git-lfs` run when a branch is pushed.
+/// [`PackFetch`](GitMode::PackFetch) extends [`Engine`](GitMode::Engine) with
+/// non-interactive credential and low-speed timeouts for pack clones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitMode {
+    /// Hermetic local execution: hooks, commit signing, submodule recursion,
+    /// fsmonitor and background upkeep are disabled.
+    Engine,
+    /// Remote push: keeps `pre-push` hooks active while suppressing
+    /// background upkeep.
+    RemotePush,
+    /// Pack fetch: hermetic engine settings plus non-interactive credential
+    /// prompts and HTTP low-speed timeout bounds.
+    PackFetch,
+}
+
+/// Config overrides applied to every [`GitMode::Engine`] invocation.
+const ENGINE_CONFIG: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("commit.gpgsign", "false"),
+    ("submodule.recurse", "false"),
+    ("core.fsmonitor", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+];
+
+/// Config overrides applied to [`GitMode::RemotePush`]: preserves `core.hooksPath`
+/// so `pre-push` runs, while preventing background upkeep from holding pipes.
+const REMOTE_PUSH_CONFIG: &[(&str, &str)] = &[("gc.auto", "0"), ("maintenance.auto", "false")];
+
+/// Config overrides applied to [`GitMode::PackFetch`]: preserves hermeticity
+/// and fails fast on credential prompts or stalled HTTP connections.
+const PACK_FETCH_CONFIG: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("commit.gpgsign", "false"),
+    ("submodule.recurse", "false"),
+    ("core.fsmonitor", "false"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("credential.interactive", "never"),
+    ("http.lowSpeedLimit", "1000"),
+    ("http.lowSpeedTime", "30"),
+];
+
+impl GitMode {
+    fn config_args(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            GitMode::Engine => ENGINE_CONFIG,
+            GitMode::RemotePush => REMOTE_PUSH_CONFIG,
+            GitMode::PackFetch => PACK_FETCH_CONFIG,
+        }
+    }
+
+    fn env_vars(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            GitMode::PackFetch => &[("GIT_TERMINAL_PROMPT", "0")],
+            GitMode::Engine | GitMode::RemotePush => &[],
+        }
+    }
+
+    fn apply(self, mut command: GovernedCommand) -> GovernedCommand {
+        for (key, value) in self.config_args() {
+            command = command.arg("-c").arg(format!("{key}={value}"));
+        }
+        for (key, value) in self.env_vars() {
+            command = command.env(*key, *value);
+        }
+        command
+    }
+}
 
 /// What a mutation changes, which says whether it takes the mutation lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +161,17 @@ pub const BRANCH_DELETED: Exits = Exits { yes: 0, no: 1 };
 /// caller that needs the raw bytes, such as a `-z` listing whose paths may
 /// not be UTF-8, uses [`read_bytes`].
 pub async fn read(dir: &Path, args: &[&str], sup: Supervision<'_>) -> Result<String, GitError> {
-    Ok(lossy(&read_bytes(dir, args, sup).await?))
+    read_in(GitMode::Engine, dir, args, sup).await
+}
+
+/// [`read`] under an explicit [`GitMode`].
+pub async fn read_in(
+    mode: GitMode,
+    dir: &Path,
+    args: &[&str],
+    sup: Supervision<'_>,
+) -> Result<String, GitError> {
+    Ok(lossy(&read_bytes_in(mode, dir, args, sup).await?))
 }
 
 /// Raw stdout bytes on exit 0, so a `-z` listing's NUL-joined paths survive
@@ -86,7 +181,17 @@ pub async fn read_bytes(
     args: &[&str],
     sup: Supervision<'_>,
 ) -> Result<Vec<u8>, GitError> {
-    let output = run(dir, args, sup).await?;
+    read_bytes_in(GitMode::Engine, dir, args, sup).await
+}
+
+/// [`read_bytes`] under an explicit [`GitMode`].
+pub async fn read_bytes_in(
+    mode: GitMode,
+    dir: &Path,
+    args: &[&str],
+    sup: Supervision<'_>,
+) -> Result<Vec<u8>, GitError> {
+    let output = run_in(mode, dir, args, sup).await?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
@@ -139,12 +244,26 @@ pub async fn change(
     args: &[&str],
     sup: Supervision<'_>,
 ) -> Result<String, GitError> {
+    change_in(GitMode::Engine, dir, effect, args, sup).await
+}
+
+/// [`change`] under an explicit [`GitMode`].
+pub async fn change_in(
+    mode: GitMode,
+    dir: &Path,
+    effect: Effect,
+    args: &[&str],
+    sup: Supervision<'_>,
+) -> Result<String, GitError> {
     match effect {
         Effect::Metadata => {
             let held = held_for(dir, args, sup).await?;
-            change_held(&held, dir, args, sup).await
+            read_in(mode, dir, args, sup)
+                .await
+                .inspect(|_| drop(held))
+                .inspect_err(|_| ())
         }
-        Effect::Objects | Effect::Refs | Effect::Checkout => read(dir, args, sup).await,
+        Effect::Objects | Effect::Refs | Effect::Checkout => read_in(mode, dir, args, sup).await,
     }
 }
 
@@ -172,9 +291,19 @@ pub async fn attempt_held(
     yes_or_no(dir, args, exits, sup).await
 }
 
-/// [`run_with`] with nothing for git to read on its stdin.
+/// [`run_with`] under [`GitMode::Engine`] with nothing for git to read on its stdin.
 async fn run(dir: &Path, args: &[&str], sup: Supervision<'_>) -> Result<Output, GitError> {
-    run_with(dir, args, None, sup).await
+    run_in(GitMode::Engine, dir, args, sup).await
+}
+
+/// [`run_with`] with nothing for git to read on its stdin.
+async fn run_in(
+    mode: GitMode,
+    dir: &Path,
+    args: &[&str],
+    sup: Supervision<'_>,
+) -> Result<Output, GitError> {
+    run_with(mode, dir, args, None, sup).await
 }
 
 /// One governed `git`, run to its end: its exit status and both streams.
@@ -187,6 +316,7 @@ async fn run(dir: &Path, args: &[&str], sup: Supervision<'_>) -> Result<Output, 
 /// that stopped reading is an error too, since what git wrote may not be
 /// all there.
 async fn run_with(
+    mode: GitMode,
     dir: &Path,
     args: &[&str],
     input: Option<Vec<u8>>,
@@ -199,11 +329,8 @@ async fn run_with(
     // of the process group the engine supervises, and works on in the run's
     // repository beside its commits and suites, holding the pipes the engine
     // reads git through.
-    let mut command = GovernedCommand::new(program, dir)
-        .arg("-c")
-        .arg("gc.auto=0")
-        .arg("-c")
-        .arg("maintenance.auto=false")
+    let mut command = mode
+        .apply(GovernedCommand::new(program, dir))
         .stdout(Capture::Collect)
         .stderr(Capture::Collect);
     for arg in args {
@@ -311,63 +438,4 @@ fn spawn_io(error: SpawnError) -> std::io::Error {
 /// Bytes git wrote, read as text: a byte that is not UTF-8 is replaced.
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Who git commits as is handed as what it is: the name, and the address apart from it,
-    /// without the brackets git writes around the address or the time it adds. The identity
-    /// is set where git reads it first, the command's own environment, over whatever the
-    /// test's process carries, so no `GIT_COMMITTER_*`, `GIT_AUTHOR_*` or `EMAIL` there moves
-    /// it.
-    #[tokio::test]
-    async fn who_git_commits_as_is_a_name_and_an_address_apart() {
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let identity = [
-            ("GIT_AUTHOR_NAME", "Marta Ruiz"),
-            ("GIT_AUTHOR_EMAIL", "marta.ruiz@example.com"),
-            ("GIT_COMMITTER_NAME", "Marta Ruiz"),
-            ("GIT_COMMITTER_EMAIL", "marta.ruiz@example.com"),
-        ]
-        .map(|(key, value)| (key.to_string(), value.to_string()));
-        let supervision = Supervision::outside_any_run(&cancel, &yunta_testkit_core::FixedClock)
-            .with_env(&identity);
-        let repo = tempfile::tempdir().unwrap();
-        yunta_testkit::init_repo(repo.path());
-
-        let who = committer(repo.path(), supervision).await.unwrap();
-
-        assert_eq!(
-            who,
-            Identity {
-                name: "Marta Ruiz".to_string(),
-                address: "marta.ruiz@example.com".to_string(),
-            }
-        );
-    }
-
-    /// The engine's git starts no upkeep of its own: whatever the
-    /// repository configures, the commands it runs read `gc.auto` as 0
-    /// and `maintenance.auto` as off.
-    #[tokio::test]
-    async fn the_engine_s_git_starts_no_upkeep_of_its_own() {
-        let cancel = tokio_util::sync::CancellationToken::new();
-        let supervision = Supervision::outside_any_run(&cancel, &yunta_testkit_core::FixedClock);
-        let repo = tempfile::tempdir().unwrap();
-        yunta_testkit::init_repo(repo.path());
-        yunta_testkit::git(repo.path(), &["config", "gc.auto", "6700"]);
-
-        let gc = read(repo.path(), &["config", "--get", "gc.auto"], supervision).await;
-        let maintenance = read(
-            repo.path(),
-            &["config", "--get", "maintenance.auto"],
-            supervision,
-        )
-        .await;
-
-        assert_eq!(gc.unwrap().trim(), "0");
-        assert_eq!(maintenance.unwrap().trim(), "false");
-    }
 }

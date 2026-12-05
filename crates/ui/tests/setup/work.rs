@@ -17,6 +17,7 @@ use yunta_core::events::Channel;
 use yunta_core::{PackRef, PackScope, RunnerName};
 use yunta_render::screen;
 use yunta_testkit::reference_pack::ReferencePack;
+use yunta_testkit_core::FIXED_VERSION;
 use yunta_testkit_ui::driving::{driven_through, pressed_while, Inputs, Withheld};
 use yunta_testkit_ui::sandbox::now;
 use yunta_ui::prompt::Stroke;
@@ -72,7 +73,7 @@ async fn the_pack_landing_before_or_after_the_project_comes_to_the_same_rows_and
     let mut drawn = Vec::new();
     for fetch_first in [true, false] {
         let root = tempfile::tempdir().expect("a temporary root");
-        let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+        let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
         let repo = never_set_up(root.path());
         committing_as_marta(&repo);
         let workspace = reaching(&repo, root.path(), reference.reached());
@@ -159,7 +160,7 @@ async fn twin_set_up(workspace: &Workspace, with_the_pack: bool) {
     let stop = yunta_api::Stop::new();
     if with_the_pack {
         let quiet = |_: yunta_api::Remark| {};
-        let source = SetupPack::of_this_binary();
+        let source = SetupPack::released_with(FIXED_VERSION);
         let packs = workspace
             .packs(PackScope::Project)
             .expect("the project's packs");
@@ -182,7 +183,7 @@ async fn twin_set_up(workspace: &Workspace, with_the_pack: bool) {
 #[tokio::test]
 async fn the_setup_finds_who_commits_then_fetches_fragua_with_its_audit_and_roles() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let repo = never_set_up(root.path());
     committing_as_marta(&repo);
     let workspace = reaching(&repo, root.path(), reference.reached());
@@ -241,7 +242,7 @@ async fn the_setup_written_with_and_without_its_pack_leaves_what_its_twin_does()
     ] {
         let with_the_pack = installs != InstallsThePack::No;
         let root = tempfile::tempdir().expect("a temporary root");
-        let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+        let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
         let set_up = root.path().join("set-up");
         let repo = never_set_up(&set_up);
         let workspace = reaching(&repo, root.path(), reference.reached());
@@ -337,12 +338,12 @@ async fn a_pack_out_of_reach_says_gits_words_and_the_setup_is_written_alone() {
 #[tokio::test]
 async fn a_pack_installed_already_is_said_installed_with_no_network_asked() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let repo = never_set_up(root.path());
     let workspace = reaching(&repo, root.path(), reference.reached());
     let stop = yunta_api::Stop::new();
     let quiet = |_: yunta_api::Remark| {};
-    let source = SetupPack::of_this_binary();
+    let source = SetupPack::released_with(FIXED_VERSION);
     let packs = workspace
         .packs(PackScope::Project)
         .expect("the project's packs");
@@ -435,7 +436,7 @@ async fn a_setup_opened_over_while_it_writes_comes_back_written() {
 async fn a_setup_whose_detection_fails_lets_go_the_pack_fetched_for_it() {
     for fetched_first in [true, false] {
         let root = tempfile::tempdir().expect("a temporary root");
-        let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+        let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
         let repo = never_set_up(root.path());
         let workspace = reaching(&repo, root.path(), reference.reached());
         let performer = Arc::new(Performer::new(workspace, Channel::Tty));

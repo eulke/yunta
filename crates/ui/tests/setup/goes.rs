@@ -14,6 +14,7 @@ use yunta_api::{SetupPack, Stop, Workspace};
 use yunta_core::events::Channel;
 use yunta_core::PackScope;
 use yunta_testkit::reference_pack::ReferencePack;
+use yunta_testkit_core::FIXED_VERSION;
 use yunta_testkit_ui::driving::{carried_out, drive};
 use yunta_testkit_ui::sandbox::now;
 use yunta_ui::prompt::Stroke;
@@ -71,7 +72,7 @@ async fn installed(workspace: &Workspace, scope: PackScope) {
     let stop = Stop::new();
     let quiet = |_: yunta_api::Remark| {};
     let packs = workspace.packs(scope).expect("the store's packs");
-    let source = SetupPack::of_this_binary();
+    let source = SetupPack::released_with(FIXED_VERSION);
     let fetched = packs.fetch(source.source(), true, &stop).await;
     let fetched = fetched.expect("the setup's pack, fetched");
     fetched.install(&quiet, &stop).await.expect("installed");
@@ -96,7 +97,7 @@ fn left_in(repo: &Path, store: &Path) -> (String, String, BTreeMap<PathBuf, Vec<
 #[tokio::test]
 async fn every_project_taken_says_where_the_pack_goes_and_confirms_it_there() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let (mut state, _, _) = on_the_rows(root.path(), &reference, false).await;
     assert!(workflow_row(&state).contains("to install as a pack"));
     on_the_workflow_row(&mut state);
@@ -135,7 +136,7 @@ async fn every_project_taken_says_where_the_pack_goes_and_confirms_it_there() {
 #[tokio::test]
 async fn written_for_every_project_it_leaves_what_pack_add_global_and_init_leave() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let setting_up = root.path().join("setting-up");
     let (mut state, performer, workspace) = on_the_rows(&setting_up, &reference, false).await;
     going(&mut state, Stroke::Right);
@@ -176,7 +177,7 @@ async fn written_for_every_project_it_leaves_what_pack_add_global_and_init_leave
 #[tokio::test]
 async fn among_the_users_packs_every_project_writes_alone_and_this_project_fetches_a_copy() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let (state, performer, _) = on_the_rows(root.path(), &reference, true).await;
     let row = workflow_row(&state);
     assert!(row.contains("among the user's packs"), "{row}");
@@ -205,5 +206,38 @@ async fn among_the_users_packs_every_project_writes_alone_and_this_project_fetch
     assert!(
         page.contains("pack yunta/fragua") && page.contains("installing"),
         "{page}"
+    );
+}
+
+/// When `yunta/fragua` is already among the user's packs and the upstream git source is
+/// unreachable, choosing `this project` promotes locally from the user store without any
+/// network clone.
+#[tokio::test]
+async fn among_the_users_this_project_promotes_locally_when_upstream_is_out_of_reach() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
+    let repo = never_set_up(root.path());
+    let reachable = reaching(&repo, root.path(), reference.reached());
+    installed(&reachable, PackScope::User).await;
+    let unreachable = super::out_of_reach(&repo, root.path());
+    let performer = Arc::new(Performer::new(unreachable, Channel::Tty));
+    let (opened, asked) = State::opened(now());
+    let (mut state, _) = drive(opened, asked, &performer, &[]).await;
+    assert!(workflow_row(&state).contains("among the user's packs"));
+    going(&mut state, Stroke::Left);
+    let (state, surfaced) = drive(
+        state,
+        Vec::new(),
+        &performer,
+        &[Stroke::Enter, Stroke::Enter, Stroke::Enter],
+    )
+    .await;
+    assert!(surfaced.is_empty(), "{surfaced:?}");
+    assert!(repo.join(".yunta/packs/yunta/fragua/pack.yaml").is_file());
+    assert!(repo.join(".yunta/yunta.lock").is_file());
+    assert!(
+        main_region(&state).contains("pack yunta/fragua"),
+        "{}",
+        main_region(&state)
     );
 }

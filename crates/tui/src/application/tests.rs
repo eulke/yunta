@@ -32,6 +32,12 @@ const SIGNPOST_WORD: &str = "repository";
 /// A word of the signpost's legend, on the screen's last row.
 const SIGNPOST_KEY_WORD: &str = "machine";
 
+/// The argument only the binary run again in a pseudo-terminal carries: a second filter,
+/// which names no test, beside the one that names the test it runs there. Naming a test
+/// exactly is not enough to tell that run: a runner that gives each test a process of its
+/// own names every test exactly, with no terminal to hold.
+const RUN_AGAIN: &str = "run-again-in-a-pseudo-terminal";
+
 /// The application run again in a pseudo-terminal, at `columns` by `rows`.
 fn running(columns: u16, rows: u16) -> Terminal {
     let binary = std::env::current_exe().expect("the test's own binary");
@@ -39,6 +45,7 @@ fn running(columns: u16, rows: u16) -> Terminal {
     let args = [
         "--exact",
         "application::tests::the_application_run_again",
+        RUN_AGAIN,
         "--nocapture",
     ];
     Terminal::open_sized(
@@ -310,11 +317,7 @@ fn what_the_state_asks_is_carried_out_in_order_leaving_last() {
 /// ended said once the terminal is given back. Run with the rest, it runs nothing.
 #[test]
 fn the_application_run_again() {
-    let arguments: Vec<String> = std::env::args().collect();
-    let named = arguments
-        .iter()
-        .any(|argument| argument == "application::tests::the_application_run_again");
-    if !(named && arguments.iter().any(|argument| argument == "--exact")) {
+    if !std::env::args().any(|argument| argument == RUN_AGAIN) {
         return;
     }
     let root = tempfile::tempdir().expect("a directory outside any repository");

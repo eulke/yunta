@@ -59,7 +59,7 @@ impl Failure {
             Failure::Interrupted { .. } | Failure::ChangesRequested { .. } => &[],
             Failure::PullRequestClosed { .. } | Failure::LoopStalled { .. } => &[],
             Failure::NoTasksDocument { .. } | Failure::RunnerUnresolved { .. } => &[],
-            Failure::Message { .. } => &[],
+            Failure::CheckoutDrift { .. } | Failure::Message { .. } => &[],
         }
     }
 
@@ -101,7 +101,7 @@ impl Failure {
             Failure::Interrupted { .. } | Failure::ChangesRequested { .. } => None,
             Failure::PullRequestClosed { .. } | Failure::LoopStalled { .. } => None,
             Failure::NoTasksDocument { .. } | Failure::RunnerUnresolved { .. } => None,
-            Failure::Message { .. } => None,
+            Failure::CheckoutDrift { .. } | Failure::Message { .. } => None,
         }
     }
 
@@ -134,7 +134,7 @@ impl Failure {
             Failure::Interrupted { .. } | Failure::ChangesRequested { .. } => &[],
             Failure::PullRequestClosed { .. } | Failure::LoopStalled { .. } => &[],
             Failure::NoTasksDocument { .. } | Failure::RunnerUnresolved { .. } => &[],
-            Failure::Message { .. } => &[],
+            Failure::CheckoutDrift { .. } | Failure::Message { .. } => &[],
         }
     }
 
@@ -167,7 +167,7 @@ impl Failure {
             Failure::Interrupted { .. } | Failure::ChangesRequested { .. } => false,
             Failure::PullRequestClosed { .. } | Failure::LoopStalled { .. } => false,
             Failure::NoTasksDocument { .. } | Failure::RunnerUnresolved { .. } => false,
-            Failure::Message { .. } => false,
+            Failure::CheckoutDrift { .. } | Failure::Message { .. } => false,
         }
     }
 
@@ -207,7 +207,7 @@ impl Failure {
             Failure::Interrupted { .. } | Failure::ChangesRequested { .. } => Ok(Vec::new()),
             Failure::PullRequestClosed { .. } | Failure::LoopStalled { .. } => Ok(Vec::new()),
             Failure::NoTasksDocument { .. } | Failure::RunnerUnresolved { .. } => Ok(Vec::new()),
-            Failure::Message { .. } => Ok(Vec::new()),
+            Failure::CheckoutDrift { .. } | Failure::Message { .. } => Ok(Vec::new()),
         }
     }
 
@@ -251,7 +251,7 @@ impl Failure {
             Failure::Interrupted { .. } | Failure::ChangesRequested { .. } => [].iter(),
             Failure::PullRequestClosed { .. } | Failure::LoopStalled { .. } => [].iter(),
             Failure::NoTasksDocument { .. } | Failure::RunnerUnresolved { .. } => [].iter(),
-            Failure::Message { .. } => [].iter(),
+            Failure::CheckoutDrift { .. } | Failure::Message { .. } => [].iter(),
         }
     }
 
@@ -296,7 +296,8 @@ impl Failure {
             Failure::FindingsOpen { .. } | Failure::Interrupted { .. } => None,
             Failure::ChangesRequested { .. } | Failure::PullRequestClosed { .. } => None,
             Failure::LoopStalled { .. } | Failure::NoTasksDocument { .. } => None,
-            Failure::RunnerUnresolved { .. } | Failure::Message { .. } => None,
+            Failure::RunnerUnresolved { .. } | Failure::CheckoutDrift { .. } => None,
+            Failure::Message { .. } => None,
         }
     }
 }

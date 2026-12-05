@@ -16,6 +16,7 @@ use yunta_testkit::reference_pack::ReferencePack;
 use yunta_testkit::workflows::FINISHES;
 use yunta_testkit::{
     git, stderr, stdout, wait_until, yunta_at, yunta_in, yunta_on_terminal, Checkout, Terminal,
+    BUILD_VERSION,
 };
 
 use super::{given_back, opened, taken_from_the_palette};
@@ -132,7 +133,7 @@ fn set_up_with_fragua(terminal: &mut Terminal) {
 /// the source a setup fetches it from, its git as `git` points it, then `init -i` at a terminal
 /// with `vars`, every question left but the model of [`TYPED_FOR`], typed.
 fn set_up_at_a_shell(twin: &Checkout, git: &[(String, String)], vars: &[(&str, &str)]) {
-    let source = SetupPack::of_this_binary();
+    let source = SetupPack::released_with(BUILD_VERSION);
     let adding = ["pack", "add", source.source(), "--yes"];
     let added = yunta_in!(&twin.repo, &twin.home, &adding, git);
     assert!(added.status.success(), "{}", stderr(&added));
@@ -173,7 +174,7 @@ fn a_repository_never_set_up_opens_on_its_setup_and_writes_what_init_writes_with
 {
     let bins = tempfile::tempdir().expect("a temporary root");
     let path = only_claude(bins.path());
-    let reference = ReferencePack::made(&bins.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&bins.path().join("upstream/yunta"), BUILD_VERSION);
     let git = reference.reached();
     let vars = on_the_path(&path, &git);
     let never = Checkout::new().file("README.md", PROJECT).committed();

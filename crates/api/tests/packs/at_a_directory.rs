@@ -64,7 +64,7 @@ async fn a_pack_at_a_directory_of_its_repository_installs_as_one_at_a_root_does(
         locked_at_directory.content_hash,
         locked_at_root.content_hash
     );
-    assert_eq!(locked_at_directory.source, source);
+    assert_eq!(locked_at_directory.origin.source_spec(), source);
 }
 
 /// A directory written to climb out with `..` is refused before anything is

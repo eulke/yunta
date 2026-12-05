@@ -1,5 +1,5 @@
 //! The pack a setup installs, and the runner roles a setup proposes with it: the Yunta
-//! repository's reference pack at this binary's version tag, fetched here from the
+//! repository's reference pack at the tag of the binary's version, fetched here from the
 //! test kit's stand-in for that repository, the tag alone; a draft proposing with it
 //! fetched proposes what `init` proposes once that pack is installed; and a setup writes
 //! the default runner of the proposal it was answered from.
@@ -10,26 +10,30 @@ use std::sync::Arc;
 use yunta_api::{ProposedRunners, SetupPack, SetupPackFound, Stop, Workspace};
 use yunta_core::disk::SystemDisk;
 use yunta_core::process::SearchPath;
-use yunta_core::{Env, PackRef, PackScope, ProcessSecrets, RunnerName, SystemIdSource};
-use yunta_testkit::reference_pack::{
-    out_of_reach, ReferencePack, FRAGUA, VERSION_TAG, YUNTA_REPOSITORY,
+use yunta_core::{
+    BinaryVersion, Env, PackRef, PackScope, ProcessSecrets, RunnerName, SystemIdSource,
 };
+use yunta_testkit::reference_pack::{out_of_reach, ReferencePack, YUNTA_REPOSITORY};
 use yunta_testkit::{git_output, init_repo, write};
-use yunta_testkit_core::FixedClock;
+use yunta_testkit_core::{FixedClock, FIXED_VERSION};
 
+/// The setup's pack is fragua, fetched from the Yunta repository's `packs/fragua` at the
+/// tag of the version handed in, whatever version this build is at.
 #[test]
-fn the_setup_pack_names_this_binary_s_version() {
-    let pack = SetupPack::of_this_binary();
+fn the_setup_pack_is_fetched_at_the_tag_of_the_version_handed_in() {
+    let pack = SetupPack::released_with(BinaryVersion::from_static("1.2.3"));
     let fragua: PackRef = "yunta/fragua".parse().expect("a pack");
     assert_eq!(pack.pack(), &fragua);
-    let at_the_version = format!("{YUNTA_REPOSITORY}//{FRAGUA}@{VERSION_TAG}");
-    assert_eq!(pack.source(), at_the_version);
-    assert!(
-        pack.source()
-            .ends_with(&format!("@v{}", env!("CARGO_PKG_VERSION"))),
-        "{}",
-        pack.source()
-    );
+    let source = format!("{YUNTA_REPOSITORY}//packs/fragua@v1.2.3");
+    assert_eq!(pack.source(), source);
+}
+
+/// A version whose parts run to two digits is tagged whole.
+#[test]
+fn a_version_of_wider_parts_is_tagged_whole() {
+    let pack = SetupPack::released_with(BinaryVersion::from_static("10.20.30"));
+    let source = format!("{YUNTA_REPOSITORY}//packs/fragua@v10.20.30");
+    assert_eq!(pack.source(), source);
 }
 
 /// A repository with no workflow, its draft proposing with the reference pack fetched,
@@ -38,7 +42,7 @@ fn the_setup_pack_names_this_binary_s_version() {
 #[tokio::test]
 async fn a_repository_with_no_workflow_proposes_the_fetched_pack_s_roles() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let proposing = never_set_up(root.path(), "proposing");
     let installed = never_set_up(root.path(), "installed");
 
@@ -68,7 +72,7 @@ async fn a_repository_with_no_workflow_proposes_the_fetched_pack_s_roles() {
 #[tokio::test]
 async fn the_repository_s_own_roles_come_before_the_pack_s() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let proposing = never_set_up(root.path(), "proposing");
     let installed = never_set_up(root.path(), "installed");
     for repo in [&proposing, &installed] {
@@ -100,7 +104,7 @@ async fn the_repository_s_own_roles_come_before_the_pack_s() {
 #[tokio::test]
 async fn the_user_s_packs_propose_as_they_will_once_the_project_installs_its_pack() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let users = root.path().join("home/packs");
     stored_pack(&users, ("acme", "docs-pack"), "docs", DOCS);
     stored_pack(&users, ("yunta", "fragua"), "audit", AUDIT);
@@ -143,7 +147,9 @@ async fn the_users_copy_of_the_setups_pack_is_read_and_nothing_is_fetched() {
     let workspace = workspace_reaching(&repo, root.path(), nowhere);
     let stop = Stop::new();
 
-    let found = SetupPack::of_this_binary().found(&workspace, &stop).await;
+    let found = SetupPack::released_with(FIXED_VERSION)
+        .found(&workspace, &stop)
+        .await;
 
     let Ok(SetupPackFound::AmongTheUsers { version }) = found else {
         panic!("the user's copy is read, nothing fetched");
@@ -163,7 +169,9 @@ async fn the_users_copy_of_the_setups_pack_is_read_and_nothing_is_fetched() {
         "audit",
         AUDIT,
     );
-    let vendored = SetupPack::of_this_binary().found(&workspace, &stop).await;
+    let vendored = SetupPack::released_with(FIXED_VERSION)
+        .found(&workspace, &stop)
+        .await;
     assert!(
         matches!(vendored, Ok(SetupPackFound::Vendored)),
         "the repository's own copy is read first"
@@ -202,12 +210,13 @@ nodes:
 #[tokio::test]
 async fn the_setup_s_pack_is_cloned_at_its_tag_alone() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made_with_history(&root.path().join("upstream/yunta"));
+    let upstream = root.path().join("upstream/yunta");
+    let reference = ReferencePack::made_with_history(&upstream, FIXED_VERSION);
     let repo = never_set_up(root.path(), "fetching");
     let reached = reference.reached_through_its_url();
     let workspace = workspace_reaching(&repo, root.path(), reached);
 
-    let found = SetupPack::of_this_binary()
+    let found = SetupPack::released_with(FIXED_VERSION)
         .found(&workspace, &Stop::new())
         .await
         .expect("the setup's pack, fetched");
@@ -217,7 +226,7 @@ async fn the_setup_s_pack_is_cloned_at_its_tag_alone() {
 
     let commits = git_output(fetched.checkout(), &["rev-list", "--count", "HEAD"]);
     assert_eq!(commits, "1", "the tag's commit alone");
-    let tagged = git_output(reference.repository(), &["rev-parse", VERSION_TAG]);
+    let tagged = git_output(reference.repository(), &["rev-parse", &FIXED_VERSION.tag()]);
     let cloned = git_output(fetched.checkout(), &["rev-parse", "HEAD"]);
     assert_eq!(cloned, tagged, "the commit the tag names");
 }
@@ -229,7 +238,7 @@ async fn the_setup_s_pack_is_cloned_at_its_tag_alone() {
 #[tokio::test]
 async fn a_workflow_added_after_the_answer_leaves_the_default_written() {
     let root = tempfile::tempdir().expect("a temporary root");
-    let reference = ReferencePack::made(&root.path().join("upstream/yunta"));
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
     let repo = never_set_up(root.path(), "answered");
     let workspace = workspace(&repo, root.path(), &reference);
     let stop = Stop::new();
@@ -240,7 +249,11 @@ async fn a_workflow_added_after_the_answer_leaves_the_default_written() {
     let fetched = workspace
         .packs(PackScope::Project)
         .expect("this project's packs")
-        .fetch(SetupPack::of_this_binary().source(), false, &stop)
+        .fetch(
+            SetupPack::released_with(FIXED_VERSION).source(),
+            false,
+            &stop,
+        )
         .await
         .expect("the setup's pack, fetched");
     detected.proposing(&fetched);
@@ -267,6 +280,73 @@ async fn a_workflow_added_after_the_answer_leaves_the_default_written() {
         answered_from.as_ref().map(RunnerName::as_str),
         "the default of the proposal answered:\n{config}"
     );
+}
+
+#[tokio::test]
+async fn setup_pack_promotes_from_user_store_locally_without_network() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let reference = ReferencePack::made(&root.path().join("upstream/yunta"), FIXED_VERSION);
+    let seed_repo = never_set_up(root.path(), "seed");
+    let seed_ws = workspace(&seed_repo, root.path(), &reference);
+    let stop = Stop::new();
+    let quiet = |_: yunta_api::Remark| {};
+    let user_installed = seed_ws
+        .packs(PackScope::User)
+        .unwrap()
+        .fetch(
+            SetupPack::released_with(FIXED_VERSION).source(),
+            true,
+            &stop,
+        )
+        .await
+        .unwrap()
+        .install(&quiet, &stop)
+        .await
+        .unwrap();
+
+    // New repo with unreachable git remote: must promote from user store with zero network.
+    let repo = never_set_up(root.path(), "promoted");
+    let nowhere = out_of_reach(&root.path().join("nowhere"));
+    let ws = workspace_reaching(&repo, root.path(), nowhere);
+
+    let fetched = SetupPack::released_with(FIXED_VERSION)
+        .fetched_for_the_project(&ws, &stop)
+        .await
+        .expect("local user promotion succeeds without network");
+    assert_eq!(fetched.origin(), &user_installed.origin);
+    let project_installed = fetched.confirmed().install(&quiet, &stop).await.unwrap();
+    assert_eq!(project_installed.origin, user_installed.origin);
+    assert!(repo.join(".yunta/packs/yunta/fragua/pack.yaml").exists());
+}
+
+#[tokio::test]
+async fn setup_pack_promotes_unlocked_user_dir_as_directory_origin_without_network() {
+    let root = tempfile::tempdir().expect("a temporary root");
+    let user_pack_dir = root.path().join("home/packs/yunta/fragua");
+    stored_pack(
+        &root.path().join("home/packs"),
+        ("yunta", "fragua"),
+        "audit",
+        AUDIT,
+    );
+    let repo = never_set_up(root.path(), "promoted-dir");
+    let nowhere = out_of_reach(&root.path().join("nowhere"));
+    let ws = workspace_reaching(&repo, root.path(), nowhere);
+    let stop = Stop::new();
+    let quiet = |_: yunta_api::Remark| {};
+
+    let fetched = SetupPack::released_with(FIXED_VERSION)
+        .fetched_for_the_project(&ws, &stop)
+        .await
+        .expect("unlocked user pack promotes as Directory origin");
+    assert_eq!(
+        fetched.origin(),
+        &yunta_core::PackOrigin::Directory {
+            path: user_pack_dir
+        }
+    );
+    let installed = fetched.install(&quiet, &stop).await.unwrap();
+    assert_eq!(installed.pack.to_string(), "yunta/fragua");
 }
 
 /// A workflow added late, whose first node names a role no other workflow names and whose
@@ -327,7 +407,11 @@ async fn proposed_with_the_pack_fetched(
     let fetched = workspace
         .packs(PackScope::Project)
         .expect("this project's packs")
-        .fetch(SetupPack::of_this_binary().source(), false, &stop)
+        .fetch(
+            SetupPack::released_with(FIXED_VERSION).source(),
+            false,
+            &stop,
+        )
         .await
         .expect("the setup's pack, fetched");
     detected.proposing(&fetched);
@@ -347,7 +431,11 @@ async fn proposed_after_the_install(
     workspace
         .packs(PackScope::Project)
         .expect("this project's packs")
-        .fetch(SetupPack::of_this_binary().source(), true, &stop)
+        .fetch(
+            SetupPack::released_with(FIXED_VERSION).source(),
+            true,
+            &stop,
+        )
         .await
         .expect("the setup's pack, fetched")
         .install(&quiet, &stop)
@@ -392,6 +480,7 @@ fn workspace_reaching(repo: &Path, root: &Path, reached: Vec<(String, String)>) 
         secrets: Arc::new(ProcessSecrets),
         forges: Arc::new(yunta_api::DeclaredForge),
         binary: "yunta".into(),
+        binary_version: FIXED_VERSION,
         disk: Arc::new(SystemDisk),
     }
 }

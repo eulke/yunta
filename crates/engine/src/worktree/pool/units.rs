@@ -56,6 +56,7 @@ impl CheckoutPool {
                 }
                 continue;
             };
+            super::take::clear_stopped_git(&slot.path, supervision).await?;
             let base = match left {
                 None => head,
                 Some(left) if head == *left => {

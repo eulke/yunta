@@ -168,6 +168,7 @@ fn a_denial_read_from_a_log_without_reasons_names_its_paths() {
     let failure = Failure::PathsDenied {
         denied_paths: vec!["a.txt".into(), ".claude/x".into()],
         reasons: Vec::new(),
+        returned_to_pool: false,
     };
     assert_eq!(
         sentence(&failure),
@@ -180,6 +181,7 @@ fn a_denial_says_why_each_path_is_denied() {
     let failure = Failure::PathsDenied {
         denied_paths: vec!["a.txt".into(), ".claude/x".into()],
         reasons: vec![Protection::ProjectDeny, Protection::AgentConfig],
+        returned_to_pool: false,
     };
     assert_eq!(
         sentence(&failure),
@@ -187,6 +189,45 @@ fn a_denial_says_why_each_path_is_denied() {
          `permissions.paths.deny`), .claude/x (an agent CLI's own configuration); undo those \
          changes"
     );
+}
+
+#[test]
+fn a_denial_in_a_returned_unit_checkout_omits_undo_hint() {
+    let failure =
+        Failure::paths_denied_in_unit(vec![".claude/x".into()], vec![Protection::AgentConfig]);
+    let rendered = sentence(&failure);
+    assert_eq!(
+        rendered,
+        "wrote what no session of the run may write: .claude/x (an agent CLI's own configuration)"
+    );
+    assert!(!rendered.contains("undo those changes"), "{rendered}");
+}
+
+#[test]
+fn checkout_drift_renders_exact_files_and_reason_without_blame_or_undo_hint() {
+    let single = Failure::checkout_drift(
+        vec!["f.txt".into()],
+        "line ending mismatch between HEAD and git attributes",
+    );
+    assert_eq!(
+        sentence(&single),
+        "checkout does not round-trip `HEAD` (line ending mismatch between HEAD and git attributes): f.txt"
+    );
+    assert_eq!(headline(&single), sentence(&single));
+    assert!(detail(&single).is_empty());
+    assert!(!sentence(&single).contains("permissions.paths.deny"));
+    assert!(!sentence(&single).contains("undo those changes"));
+    assert!(!sentence(&single).contains("wrote"));
+
+    let multi = Failure::checkout_drift(
+        vec!["a.txt".into(), "b.txt".into()],
+        "case collision on a case-insensitive filesystem",
+    );
+    assert_eq!(
+        headline(&multi),
+        "checkout does not round-trip `HEAD` (case collision on a case-insensitive filesystem): 2 files"
+    );
+    assert_eq!(detail(&multi), vec!["a.txt", "b.txt"]);
 }
 
 #[test]

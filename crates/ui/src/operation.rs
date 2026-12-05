@@ -30,13 +30,13 @@ pub enum Operation {
     /// performer holds the project detected under this work's ticket, for its setup to
     /// write.
     DetectProject,
-    /// The pack a setup installs ([`SetupPack::of_this_binary`]) fetched, unless the repository
+    /// The pack a setup installs ([`SetupPack::released_with`]) fetched, unless the repository
     /// vendors it already or its user's packs hold it: work of its own, asked beside the
     /// detection as the setup opens, so a person waits for the slower of the two. It needs
     /// nothing the detection finds; the performer holds its copy with the project the
     /// detection keeps, whichever lands second.
     ///
-    /// [`SetupPack::of_this_binary`]: yunta_api::SetupPack::of_this_binary
+    /// [`SetupPack::released_with`]: yunta_api::SetupPack::released_with
     FetchSetupPack,
     /// The pack a setup installs fetched for a copy of the repository's own where its user's
     /// packs hold it already, which [`Operation::FetchSetupPack`] reads and fetches nothing
@@ -235,11 +235,12 @@ pub enum PackOperation {
     /// store, as `yunta pack add` fetches it: the performer holds the copy its audit
     /// reads under this work's ticket, for its install to vendor.
     Fetch { source: String, scope: PackScope },
-    /// `reference` of the installed `pack` fetched to update it to, as `yunta pack
-    /// update` fetches it, its copy held as a fetch's is.
+    /// `reference` or `from` source of the installed `pack` fetched to update it to,
+    /// as `yunta pack update` fetches it, its copy held as a fetch's is.
     FetchUpdate {
         pack: PackRef,
-        reference: String,
+        reference: Option<String>,
+        from: Option<String>,
         scope: PackScope,
     },
     /// The pack held under `held`, the ticket that fetched it, installed from the

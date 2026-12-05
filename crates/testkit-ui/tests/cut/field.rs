@@ -8,8 +8,8 @@ use yunta_core::RunId;
 use yunta_replay::frame::{NodeStanding, RunPhase};
 use yunta_testkit_ui::cut::{Cut, Pointed, TARGET_CUTS};
 
-use crate::design;
-use crate::screens::field_here;
+use super::design;
+use super::screens::field_here;
 
 /// The node the design's run asks about at its own terminal in the design's field.
 const ASKED_AT: &str = "tests";

@@ -8,7 +8,7 @@
 //! loses nothing. The run's tree and its `HEAD` are then the same
 //! content, less what git ignores.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use yunta_core::commit_message::CommitMessage;
 use yunta_core::events::{EngineError, EngineStep, Failure, NodeState, TokenUsage};
@@ -79,10 +79,8 @@ pub(super) async fn at_close(
     let Some(close) = close_of(ctx, node, landing).await? else {
         return Ok(AtClose::default());
     };
-    let index =
-        crate::run_dir::index_for(ctx.run_dir, &crate::worktree::UnitId::Node(node.id.clone()));
     // Boxed: a close runs at the bottom of every composed run's stack.
-    let (refused, changed) = Box::pin(refuse_denied(ctx, node, &index, staged)).await?;
+    let (refused, changed) = Box::pin(refuse_denied(ctx, node, staged)).await?;
     let said = match close.failed_at {
         Some(attempt) => {
             CommitMessage::of_failed_node(ctx.run_id, &node.id, attempt, &close.beside)
@@ -97,7 +95,6 @@ pub(super) async fn at_close(
     };
     let captured = Box::pin(crate::worktree::commit_tree(
         ctx.worktree,
-        &index,
         &said.text(),
         ctx.root_supervision(),
     ))
@@ -121,13 +118,12 @@ async fn node_judged(ctx: &RunCtx<'_>, node: &Node) -> Result<Protected, RunErro
 async fn refuse_denied(
     ctx: &RunCtx<'_>,
     node: &Node,
-    index: &Path,
     staged: &[PathBuf],
 ) -> Result<(Vec<Trespass>, Vec<PathBuf>), RunError> {
     let protected = node_judged(ctx, node).await?;
     let pathspecs = ctx.protected().pathspecs();
     let supervision = ctx.root_supervision();
-    let tree = crate::worktree::capture_tree(ctx.worktree, index, &pathspecs, supervision).await?;
+    let tree = crate::worktree::capture_tree(ctx.worktree, &pathspecs, supervision).await?;
     let head = crate::worktree::head_commit(ctx.worktree, supervision).await?;
     let added =
         crate::scope::changed_between(ctx.worktree, head.as_str(), tree.as_str(), supervision)
@@ -155,15 +151,12 @@ async fn refused_in_place(
 ) -> Result<AtClose, RunError> {
     let state = ctx.run_view().await?.state;
     let protected = super::node_scope::judged_by(&ctx.protected(), &state, node);
-    let index =
-        crate::run_dir::index_for(ctx.run_dir, &crate::worktree::UnitId::Node(node.id.clone()));
     let refused = match state.nodes.from_tree(&node.id).cloned() {
         Some(from) => {
             let pathspecs = ctx.protected().pathspecs();
             let diff = crate::scope::changed_since(
                 ctx.worktree,
                 &from,
-                &index,
                 &pathspecs,
                 ctx.root_supervision(),
             )
@@ -177,7 +170,6 @@ async fn refused_in_place(
             crate::scope::protection_audit(
                 ctx.worktree,
                 base.as_str(),
-                &index,
                 &protected,
                 closing_of(node),
                 staged,
@@ -278,12 +270,9 @@ pub(super) async fn found(
     let Some(message) = found_message(ctx, node).await? else {
         return Ok(None);
     };
-    let index =
-        crate::run_dir::index_for(ctx.run_dir, &crate::worktree::UnitId::Node(node.id.clone()));
     Ok(Some(
         Box::pin(crate::worktree::commit_tree(
             tree,
-            &index,
             &message,
             ctx.root_supervision(),
         ))
@@ -301,11 +290,9 @@ pub(super) async fn found(
 /// later name the same kind of tree for the same node.
 pub(super) async fn recorded_tree(ctx: &RunCtx<'_>, node: &Node) -> Result<TreeId, RunError> {
     if !commits_here(ctx) || !shares_the_tree(ctx, node) {
-        return tree_of(ctx, node).await;
+        return tree_of(ctx).await;
     }
-    let index =
-        crate::run_dir::index_for(ctx.run_dir, &crate::worktree::UnitId::Node(node.id.clone()));
-    Ok(crate::worktree::capture_for_commit(ctx.worktree, &index, ctx.root_supervision()).await?)
+    Ok(crate::worktree::capture_for_commit(ctx.worktree, ctx.root_supervision()).await?)
 }
 
 /// Lands what a node did in its own checkout onto the run's tree, and says
@@ -396,7 +383,7 @@ async fn found_message(ctx: &RunCtx<'_>, node: &Node) -> Result<Option<String>, 
 
 /// Whether this run commits what its nodes leave in its tree: only a run
 /// with a worktree of its own.
-fn commits_here(ctx: &RunCtx<'_>) -> bool {
+pub(super) fn commits_here(ctx: &RunCtx<'_>) -> bool {
     ctx.manifest.isolation == Isolation::Worktree
 }
 

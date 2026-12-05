@@ -18,6 +18,7 @@ impl Board<'_> {
             continuable: self.state.tasks.continuable_by(&node.id),
             may_grant: self.grantable(node, failure),
             tree_moved: self.state.tree_moved_since_failure(&node.id),
+            read_only: !node.writes_worktree(),
         }
     }
 }

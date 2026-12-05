@@ -825,6 +825,17 @@ fn a_workflow_whose_request_is_two_inputs_is_a_check_error() {
     assert!(!check(&wf, &ConfigLayer::default())
         .iter()
         .any(|e| matches!(e, CheckError::MoreThanOneRequest { .. })));
+    let unsaid = std::collections::BTreeMap::from([
+        ("idea".into(), input_spec("type: string\n")),
+        ("issue".into(), input_spec("type: string\n")),
+    ]);
+    let wf = workflow_with_inputs(vec![bash("plan", "true", &[])], unsaid);
+    assert!(
+        !check(&wf, &ConfigLayer::default())
+            .iter()
+            .any(|e| matches!(e, CheckError::MoreThanOneRequest { .. })),
+        "two inputs that say nothing of the request are not two requests"
+    );
 }
 
 #[test]

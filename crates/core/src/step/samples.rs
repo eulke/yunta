@@ -215,12 +215,26 @@ fn steps_of_a_pack_store(scope: PackScope) -> Vec<NextStep> {
         },
         NextStep::PackUpdate {
             pack: pack(),
-            reference: Arg::Given("v2".to_string()),
+            reference: Some(Arg::Given("v2".to_string())),
+            from: None,
             scope,
         },
         NextStep::PackUpdate {
             pack: pack(),
-            reference: Arg::Blank,
+            reference: Some(Arg::Blank),
+            from: None,
+            scope,
+        },
+        NextStep::PackUpdate {
+            pack: pack(),
+            reference: None,
+            from: Some(Arg::Given("https://example.com/pack.tar.gz".to_string())),
+            scope,
+        },
+        NextStep::PackUpdate {
+            pack: pack(),
+            reference: None,
+            from: Some(Arg::Blank),
             scope,
         },
         NextStep::PackRemove {

@@ -13,7 +13,10 @@ what this repository is
                 you@example.com` (without `--global`, for this repository
                 alone); git said: fatal: unable to auto-detect email address
   ^ workflow    yunta/fragua, out of reach: fatal: '/home/nowhere' does not
-                appear to be a git repository
+                appear to be a git repository; fatal: Could not read from remote
+                repository.
+  . recover     set packs.mirrors, or yunta pack add a .tar.gz/.tgz archive or
+                local directory
 
 who does the work
   + planner     claude-code/opus                then codex
