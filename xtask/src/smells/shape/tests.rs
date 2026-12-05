@@ -100,19 +100,22 @@ fn a_dash_in_a_doc_comment_counts_where_it_is_help() {
 }
 
 #[test]
-fn functions_over_counts_only_bodies_past_the_budget() {
-    let short = "fn a() {\n    let x = 1;\n}\n";
-    assert_eq!(functions_over(short, 5), 0);
-    let long = format!("fn b() {{\n{}}}\n", "    let x = 1;\n".repeat(10));
-    assert_eq!(functions_over(&long, 5), 1);
+fn a_brace_inside_a_string_neither_opens_nor_closes_a_body() {
+    // The `}` in the string does not end the async body, so the call after
+    // it is still inside; the trait method with no body holds nothing, so
+    // the call in the function after it is not in an async body.
+    let source = "\
+async fn a() -> &'static str {
+    let text = \"} not a brace {\";
+    let _ = std::fs::read(text);
+    text
 }
-
-#[test]
-fn functions_over_ignores_a_brace_inside_a_string() {
-    // The `{` in the string must not open a body, and the trait method
-    // declaration with no body must not count.
-    let source = "fn a() -> &'static str {\n    \"} not a brace {\"\n}\ntrait T { fn m(&self); }\n";
-    assert_eq!(functions_over(source, 0), 1);
+trait T { async fn m(&self); }
+fn sync_reader() {
+    let _ = std::fs::read(\"a\");
+}
+";
+    assert_eq!(sync_fs_in_async(source), 1);
 }
 
 #[test]
@@ -168,58 +171,40 @@ fn test_mod_mask_covers_a_cfg_test_module() {
 fn a_raw_string_holding_a_block_comment_opener_hides_no_function() {
     // The quote inside the literal does not close it: only a quote with
     // the opener's one hash does.
-    let source = format!(
-        "const GLOBS: &str = r#\"\nsrc/** \"quoted\"\n\"#;\nfn long() {{\n{}}}\n",
-        "    let step = 1;\n".repeat(52)
-    );
-    assert_eq!(functions_over(&source, 50), 1);
+    let source = "const GLOBS: &str = r#\"\nsrc/** \"quoted\"\n\"#;\nasync fn reads() {\n    let _ = std::fs::read(\"a\");\n}\n";
+    assert_eq!(sync_fs_in_async(source), 1);
 }
 
 #[test]
 fn a_multi_line_string_holding_a_block_comment_opener_hides_no_function() {
-    let source = format!(
-        "const TASKS: &str = \"\nsrc/**\n\";\nfn long() {{\n{}}}\n",
-        "    let step = 1;\n".repeat(52)
-    );
-    assert_eq!(functions_over(&source, 50), 1);
+    let source = "const TASKS: &str = \"\nsrc/**\n\";\nasync fn reads() {\n    let _ = std::fs::read(\"a\");\n}\n";
+    assert_eq!(sync_fs_in_async(source), 1);
 }
 
 #[test]
 fn a_char_literal_holding_a_quote_opens_no_string() {
-    let source = format!(
-        "fn quote() -> char {{\n    '\"'\n}}\nfn long() {{\n{}}}\n",
-        "    let step = 1;\n".repeat(52)
-    );
-    assert_eq!(functions_over(&source, 50), 1);
+    let source = "fn quote() -> char {\n    '\"'\n}\nasync fn reads() {\n    let _ = std::fs::read(\"a\");\n}\n";
+    assert_eq!(sync_fs_in_async(source), 1);
 }
 
 #[test]
 fn a_byte_string_holding_a_glob_hides_no_function() {
     // The escaped quote is a character of the literal, not its end.
-    let source = format!(
-        "const GLOBS: &[u8] = b\"src/** \\\"quoted\";\nfn long() {{\n{}}}\n",
-        "    let step = 1;\n".repeat(52)
-    );
-    assert_eq!(functions_over(&source, 50), 1);
+    let source = "const GLOBS: &[u8] = b\"src/** \\\"quoted\";\nasync fn reads() {\n    let _ = std::fs::read(\"a\");\n}\n";
+    assert_eq!(sync_fs_in_async(source), 1);
 }
 
 #[test]
 fn a_byte_raw_string_holding_a_glob_hides_no_function() {
     // The quotes inside are text: only a quote with the opener's one hash
     // ends the literal.
-    let source = format!(
-        "const GLOBS: &[u8] = br#\"src/** \"quoted\"#;\nfn long() {{\n{}}}\n",
-        "    let step = 1;\n".repeat(52)
-    );
-    assert_eq!(functions_over(&source, 50), 1);
+    let source = "const GLOBS: &[u8] = br#\"src/** \"quoted\"#;\nasync fn reads() {\n    let _ = std::fs::read(\"a\");\n}\n";
+    assert_eq!(sync_fs_in_async(source), 1);
 }
 
 #[test]
 fn a_one_line_raw_string_holding_a_block_comment_opener_hides_no_function() {
     // The quote that precedes `open` is text, so the literal ends at the hash.
-    let source = format!(
-        "const OPENER: &str = r#\"/* \"open\"#;\nfn long() {{\n{}}}\n",
-        "    let step = 1;\n".repeat(52)
-    );
-    assert_eq!(functions_over(&source, 50), 1);
+    let source = "const OPENER: &str = r#\"/* \"open\"#;\nasync fn reads() {\n    let _ = std::fs::read(\"a\");\n}\n";
+    assert_eq!(sync_fs_in_async(source), 1);
 }

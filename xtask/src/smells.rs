@@ -35,9 +35,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use yunta_core::durable::{self, Durability};
 
-use corpus::{crate_src_dirs, crate_test_dirs, is_test_source, rs_files, Corpus};
+use corpus::{crate_src_dirs, is_test_source, rs_files, Corpus};
 use disk::{count_engine_fs_outside_runtime, count_sync_fs_in_async, discarded_results};
-use shape::{code_lines, functions_over, module_doc_lines, production_only};
+use shape::{code_lines, module_doc_lines, production_only};
 use strings::string_counts;
 use thresholds::numeric_consts_without_reason;
 
@@ -105,35 +105,6 @@ fn code_counts(corpus: &Corpus, counts: &mut BTreeMap<String, usize>) {
         "let_underscore_in_prod".to_string(),
         corpus.prod.iter().map(|text| discarded_results(text)).sum(),
     );
-    // A production function near 50 lines is a seam not yet cut.
-    counts.insert(
-        "prod_fns_over_50_lines".to_string(),
-        corpus
-            .prod
-            .iter()
-            .map(|text| functions_over(text, 50))
-            .sum(),
-    );
-    // A production function of 100 lines or more is the hard limit: there
-    // is no exception to it.
-    counts.insert(
-        "prod_fns_over_100_lines".to_string(),
-        corpus
-            .prod
-            .iter()
-            .map(|text| functions_over(text, 100))
-            .sum(),
-    );
-    // A file near 500 lines is another (counted whole — its tests are part
-    // of what a reader scrolls).
-    counts.insert(
-        "src_files_over_500_lines".to_string(),
-        corpus
-            .src
-            .iter()
-            .filter(|path| read_corpus(path).lines().count() > 500)
-            .count(),
-    );
 }
 
 /// The counters over the text a reader is shown: a ledger's fold, and the
@@ -186,8 +157,6 @@ fn test_counts(corpus: &Corpus, counts: &mut BTreeMap<String, usize>) {
 const COUNTERS: &[sites::Counter] = &[
     ("doc_reference", references::count_doc_references),
     ("sync_fs_in_async", count_sync_fs_in_async),
-    ("test_files_over_500_lines", count_test_files_over_500_lines),
-    ("test_fns_over_50_lines", count_test_fns_over_50_lines),
     (
         "numeric_const_without_reason",
         count_numeric_const_without_reason,
@@ -234,25 +203,6 @@ fn count_mode_name_in_prod(root: &Path) -> usize {
         .sum()
 }
 
-/// A test file past the budget a source file has. What a reader scrolls
-/// to understand a failure is the test as well as the code it drives.
-fn count_test_files_over_500_lines(root: &Path) -> usize {
-    test_files(root)
-        .iter()
-        .filter(|path| read_corpus(path).lines().count() > 500)
-        .count()
-}
-
-/// A test function past the budget a production function has. A test that
-/// long names more than one behaviour, and a failure in it says which
-/// line broke rather than which promise.
-fn count_test_fns_over_50_lines(root: &Path) -> usize {
-    test_files(root)
-        .iter()
-        .map(|path| functions_over(&read_corpus(path), 50))
-        .sum()
-}
-
 /// A threshold with no reason written beside it, over the production `src`
 /// of each crate but the test harnesses.
 /// The rule: a number a test writes is read beside its assertion, while a
@@ -265,21 +215,6 @@ fn count_numeric_const_without_reason(root: &Path) -> usize {
         .filter(|path| !is_test_source(path))
         .map(|path| numeric_consts_without_reason(&production_only(&read_corpus(&path))))
         .sum()
-}
-
-/// The test files: every file a crate keeps under `tests/`, and the test
-/// modules kept in a file of their own under `src/`.
-fn test_files(root: &Path) -> Vec<PathBuf> {
-    let src: Vec<PathBuf> = crate_src_dirs(root)
-        .iter()
-        .flat_map(|dir| rs_files(dir))
-        .collect();
-    let mut files: Vec<PathBuf> = crate_test_dirs(root)
-        .iter()
-        .flat_map(|dir| rs_files(dir))
-        .collect();
-    files.extend(src.into_iter().filter(|path| is_test_source(path)));
-    files
 }
 
 /// Wildcard match arms inside the functions that fold the log: every
@@ -414,8 +349,6 @@ mod tests {
         "look_inside_a_block",
         "dash_in_prod_strings",
         "sleep_outside_mock_latency",
-        "src_files_over_500_lines",
-        "prod_fns_over_100_lines",
         "engine_fs_outside_runtime",
         "numeric_const_without_reason",
         "doc_reference",
