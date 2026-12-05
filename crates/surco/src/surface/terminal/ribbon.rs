@@ -2,7 +2,7 @@
 
 use super::page;
 use crate::components::{Ribbon, Stretch};
-use crate::line::{Line, Tone};
+use crate::line::{tone_of, Line, Tone};
 use crate::look::Look;
 use crate::width::cell_width;
 use crate::words::Standing;
@@ -17,7 +17,7 @@ impl Ribbon {
     /// node's cell where its events put it, drawn strong, and only when the
     /// ribbon has events. Where the names do not fit the line, the strokes
     /// alone ([`Ribbon::strokes`]).
-    pub(in crate::surface) fn lines(&self, look: &Look) -> Vec<Line> {
+    pub(crate) fn lines(&self, look: &Look) -> Vec<Line> {
         if self.stretches.is_empty() {
             return Vec::new();
         }
@@ -106,7 +106,7 @@ fn name_tone(standing: Standing) -> Tone {
     match standing {
         Standing::Finished => Tone::Muted,
         Standing::NeverRan | Standing::Skipped => Tone::Faint,
-        standing => Tone::of(standing.mark()),
+        standing => tone_of(standing.mark()),
     }
 }
 

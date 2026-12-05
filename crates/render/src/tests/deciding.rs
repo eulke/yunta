@@ -51,7 +51,7 @@ fn what_weighs_on_a_decision_matches_its_goldens() {
     for environment in &ENVIRONMENTS {
         assert_golden(
             &environment.golden(&goldens(), "before-you-decide"),
-            &Terminal::on(Look::of(environment)).draw(&doc),
+            &Terminal::on(surco::look::of(environment)).draw(&doc),
         );
     }
     assert_golden(

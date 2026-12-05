@@ -7,7 +7,7 @@ use crate::glyphs::{Glyphs, Mark};
 use crate::golden::{assert_golden, ENVIRONMENTS, RICH};
 use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
-use crate::paint::{strip_sgr, Paint};
+use crate::paint::{strip_sgr, Paint, PaintExt};
 use crate::surface::{Markdown, Surface, Terminal};
 use crate::width::{cell_width, INDENT, LABEL_WIDTH};
 
@@ -168,7 +168,7 @@ fn a_node_id_keeps_its_column_and_a_note_is_cut_to_the_line() {
 fn every_block_reads_the_same_once_its_color_is_taken_out() {
     let doc = catalog();
     for glyphs in [Glyphs::Unicode, Glyphs::Ascii] {
-        let mut look = Look::of(&ENVIRONMENTS[0]);
+        let mut look = crate::look::of(&ENVIRONMENTS[0]);
         look.glyphs = glyphs;
         look.paint = Paint::Plain;
         let flat = paint(&doc, &look);
@@ -191,7 +191,7 @@ fn every_block_reads_the_same_once_its_color_is_taken_out() {
 /// the paint's to decide, which its own tests hold.
 #[test]
 fn an_evidence_path_links_to_the_file_it_names() {
-    let lines = Terminal::on(Look::of(&ENVIRONMENTS[0])).block(&evidence(3).into());
+    let lines = Terminal::on(crate::look::of(&ENVIRONMENTS[0])).block(&evidence(3).into());
     let target = "file:///home/me/.yunta/runs/01K3W48MFW7H0ZZA5PZ07E5PH4/objects/9f2c";
     let linked = lines
         .iter()
@@ -294,7 +294,7 @@ fn every_block() -> Doc {
 fn blocks_match_their_goldens() {
     let blocks = every_block();
     for environment in &ENVIRONMENTS {
-        let look = Look::of(environment);
+        let look = crate::look::of(environment);
         assert_golden(
             &environment.golden(&goldens(), "every-block"),
             &paint(&blocks, &look),

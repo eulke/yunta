@@ -144,7 +144,7 @@ impl TaskProof {
             _ => glyphs.mark(mark).to_string(),
         };
         let row = Line::new()
-            .push(Tone::of(mark), sign)
+            .push(surco::line::tone_of(mark), sign)
             .plain(" ")
             .push(Tone::Strong, self.task.as_str());
         let row = match &self.title {

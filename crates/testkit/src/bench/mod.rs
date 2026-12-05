@@ -17,6 +17,7 @@ mod reading;
 pub use driving::no_secrets;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use tempfile::TempDir;
@@ -131,13 +132,22 @@ impl Default for Bench {
 }
 
 impl Bench {
-    /// A bench whose run is `run-test-1`.
+    /// A bench whose run is `run-<pid>-<n>`, an id no other bench holds while it lives,
+    /// in this process or another. Where the scratch path is too long for a socket's
+    /// address, the engine puts the run's socket at `/tmp/yunta-<uid>/<run id>.sock`, a
+    /// directory every process of the user shares, so two test processes that each hand
+    /// the engine one fixed id remove and replace each other's socket. The id stays short
+    /// so the scratch path still fits under a short temporary directory.
     pub fn new() -> Self {
-        Self::with_run_id("run-test-1")
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed);
+        Self::with_run_id(&format!("run-{}-{n}", std::process::id()))
     }
 
     /// A bench whose run carries a caller-chosen id — for a test that reads
-    /// or asserts on the id, or runs several benches side by side.
+    /// or asserts on the id, or runs several benches side by side. Not for a
+    /// test that reads the run's socket: a fixed id shares that socket with
+    /// every other process that runs the same test, as [`Bench::new`] says.
     pub fn with_run_id(run_id: &str) -> Self {
         let root = tempfile::tempdir().expect("tempdir");
         let worktree = root.path().join("worktree");

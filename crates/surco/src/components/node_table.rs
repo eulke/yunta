@@ -97,7 +97,7 @@ impl NodeRow {
     /// the table holds, a person's time in the person's tone.
     fn cells(&self, glyphs: Glyphs, took: bool, spent: bool) -> Vec<Cell> {
         let mut cells = vec![
-            Cell::toned(Tone::of(self.mark), self.word),
+            Cell::toned(self.mark.tone(), self.word),
             self.id_in(glyphs),
             Cell::toned(Tone::Muted, self.note.as_str()),
         ];

@@ -136,7 +136,7 @@ fn the_name_matches_its_goldens() {
     };
     let doc = Doc::new().with(Wordmark);
     for environment in ENVIRONMENTS.iter().chain([&wide]) {
-        let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+        let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
         assert_golden(&environment.golden(&goldens(), "name"), &drawn);
     }
 }

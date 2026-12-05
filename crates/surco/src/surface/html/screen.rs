@@ -208,7 +208,10 @@ pub(super) fn screen(screen: &Screen) -> String {
     let main = &screen.main;
     lines.push(region(&mut reader, main, "main", screen.main_focused()));
     lines.push("</main>".to_string());
-    let meter = screen.meter.iter().map(|meter| meter.said(GLYPHS));
+    let meter = screen
+        .meter
+        .iter()
+        .map(|meter| crate::surface::terminal::meter_line(meter, GLYPHS));
     lines.extend(meter.map(|said| super::blocks::lines(&[said])));
     let said = match &screen.noted {
         Some(said) => Some(noted(said)),

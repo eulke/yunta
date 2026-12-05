@@ -28,8 +28,8 @@ use surco::look::{Look, Width};
 use surco::surface::{Paned, Terminal};
 use surco::width::cell_width;
 
-use crate::cells;
-use crate::layout::{self, Areas, Beside, Boxed, Holds, LEAST_COLUMNS, LEAST_ROWS};
+use surco_tui::cells;
+use surco_tui::layout::{self, Areas, Beside, Boxed, Holds, LEAST_COLUMNS, LEAST_ROWS};
 
 /// `screen` drawn into `frame` in `look`'s glyphs, paint and motion, each part at the
 /// width of the area it stands in, every text in ASCII where the glyphs are; what was laid

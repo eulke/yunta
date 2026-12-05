@@ -193,7 +193,7 @@ fn standing_section(standing: &StandingFinding, glyphs: Glyphs) -> Section {
 fn titled(severity: FindingSeverity, title: &str) -> Line {
     let mark = mark(severity);
     Line::new()
-        .push(Tone::of(mark), severity.as_str())
+        .push(surco::line::tone_of(mark), severity.as_str())
         .plain(format!(": {title}"))
 }
 

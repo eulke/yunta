@@ -35,7 +35,7 @@ pub fn still(frame: &RunFrame, state: &RunState, glyphs: Glyphs) -> Option<Line>
     let done = Mark::Done;
     Some(
         Line::new()
-            .push(Tone::of(done), glyphs.mark(done).to_string())
+            .push(surco::line::tone_of(done), glyphs.mark(done).to_string())
             .plain(" ")
             .plain(crate::chronicle::resolution(answer))
             .push(Tone::Muted, format!(" {} {TAKEN_UP}", glyphs.sep())),

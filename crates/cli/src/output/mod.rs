@@ -165,14 +165,18 @@ pub fn print_json<T: serde::Serialize>(value: &T) -> Result<Outcome, CliError> {
 /// so a warning said before a run starts is not lost among the lines
 /// around it.
 pub fn warn(message: impl Display) {
-    eprintln!("{}: {message}", warning_word());
+    use std::io::Write;
+    // best-effort: a closed stderr pipe or terminal gets no more; the exit status still says what happened.
+    let _ = writeln!(std::io::stderr(), "{}: {message}", warning_word());
 }
 
 /// An informational block to stderr — verification findings and the
 /// like, printed beside a command's own output without claiming to be an
 /// error.
 pub fn note(message: impl Display) {
-    eprintln!("{message}");
+    use std::io::Write;
+    // best-effort: a closed stderr pipe or terminal gets no more; the exit status still says what happened.
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 /// Writes the refusal `error` for a command run in `mode`. Under `--json`
@@ -198,12 +202,18 @@ pub(crate) fn refused(error: &CliError, mode: Mode, look: &Look) {
 /// redirected away from the terminal does not decide how a page on the
 /// terminal looks.
 pub(crate) fn show_on_stderr(look: &Look, page: &impl Page) {
+    use std::io::Write;
     let stderr = Look {
         paint: stderr_paint(),
         width: stderr_width(),
         ..*look
     };
-    eprint!("{}", draw(page.document(&stderr), &stderr));
+    // best-effort: a closed stderr pipe or terminal gets no more; the exit status still says what happened.
+    let _ = write!(
+        std::io::stderr(),
+        "{}",
+        draw(page.document(&stderr), &stderr)
+    );
 }
 
 /// `blocks`, in order, laid out the same way.

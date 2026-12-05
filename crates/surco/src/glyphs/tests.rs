@@ -1,5 +1,6 @@
 #[test]
 fn every_glyph_a_diagram_is_drawn_with_is_ascii_in_the_ascii_set() {
+    use crate::diagram::{Shape, Stroke};
     let ways = [false, true];
     let strokes = [Stroke::Arrow, Stroke::Open, Stroke::Dotted, Stroke::Thick];
     let mut drawn = Vec::new();

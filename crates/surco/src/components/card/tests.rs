@@ -146,7 +146,7 @@ fn a_card_in_a_document_matches_its_goldens_in_every_environment() {
     for (name, card) in cards().into_iter().filter(|(name, _)| *name != "choosing") {
         let doc = Doc::new().with(card);
         for environment in ENVIRONMENTS.iter().chain(&RICH) {
-            let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+            let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
             assert_golden(&environment.golden(&goldens(), name), &drawn);
         }
     }
@@ -197,7 +197,9 @@ fn in_a_pane(card: &Card, glyphs: Glyphs, cells: usize, rows: usize) -> Vec<Stri
         width: Width::exact(cells),
         motion: Motion::Moves,
     };
-    card.drawn(&look, rows)
+    Terminal::on(look)
+        .cli()
+        .draw_card(&crate::adapt::card_to_surco(card), rows)
         .lines
         .iter()
         .map(|line| line.text())
@@ -387,7 +389,9 @@ fn a_filter_typed_on_the_answered_round_stands_at_the_least_size() {
         width: Width::exact(58),
         motion: Motion::Moves,
     };
-    let placed = card.drawn(&look, 6);
+    let placed = Terminal::on(look)
+        .cli()
+        .draw_card(&crate::adapt::card_to_surco(&card), 6);
     let rows: Vec<String> = placed.lines.iter().map(|line| line.text()).collect();
     let at = rows.iter().position(|row| row.trim_end().ends_with("▸ g"));
     let at = at.unwrap_or_else(|| panic!("no row narrowed on `g`: {rows:#?}"));

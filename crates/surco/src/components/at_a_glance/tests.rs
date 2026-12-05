@@ -7,7 +7,6 @@ use super::AtAGlance;
 use crate::components::{Binding, Keys};
 use crate::doc::Doc;
 use crate::golden::{assert_golden, ENVIRONMENTS, RICH};
-use crate::look::Look;
 use crate::surface::{Html, Markdown, Surface, Terminal};
 
 fn goldens() -> PathBuf {
@@ -67,7 +66,7 @@ fn a_run_at_a_glance_matches_its_goldens_on_every_surface() {
         assert_golden(&goldens().join(format!("{case}.md")), &Markdown.draw(&doc));
         assert_golden(&goldens().join(format!("{case}.html")), &Html.body(&doc));
         for environment in ENVIRONMENTS.iter().chain(&RICH) {
-            let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+            let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
             assert_golden(&environment.golden(&goldens(), case), &drawn);
         }
     }

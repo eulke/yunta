@@ -399,3 +399,69 @@ fn every_region_keeps_to_its_rows_at_the_widest() {
         broken.join("\n")
     );
 }
+
+pub(super) fn draw_card(card: &crate::components::Card, look: &Look, rows: usize) -> super::Placed {
+    Terminal::on(*look)
+        .cli()
+        .draw_card(&crate::adapt::card_to_surco(card), rows)
+}
+
+pub(super) fn draw_whole(card: &crate::components::Card, look: &Look) -> super::Placed {
+    draw_card(card, look, usize::MAX)
+}
+
+pub(super) fn draw_choices(
+    choices: crate::components::Choices,
+    look: &Look,
+    rows: usize,
+) -> Vec<Line> {
+    let card = crate::components::Card {
+        question: String::new(),
+        edge: None,
+        about: Vec::new(),
+        body: crate::components::CardBody::Choosing {
+            choices,
+            then: None,
+        },
+        legend: crate::components::Legend::default(),
+    };
+    let wide = Look {
+        width: Width::of(Some(look.width.cells() + 2), None),
+        ..*look
+    };
+    let (budget, skip) = match rows {
+        usize::MAX => (usize::MAX, 2),
+        n => (n + 2, 1),
+    };
+    draw_card(&card, &wide, budget)
+        .lines
+        .into_iter()
+        .skip(skip)
+        .map(strip_card_edge)
+        .collect()
+}
+
+fn strip_card_edge(line: Line) -> Line {
+    let mut out = Line::new();
+    let mut to_strip = if line.text().starts_with("▎ ") {
+        "▎ ".len()
+    } else {
+        0
+    };
+    for span in line.spans() {
+        if to_strip > 0 {
+            if span.text.len() <= to_strip {
+                to_strip -= span.text.len();
+                continue;
+            }
+            let rest = &span.text[to_strip..];
+            to_strip = 0;
+            if !rest.is_empty() {
+                out = out.push(span.tone, rest);
+            }
+        } else {
+            out = out.push(span.tone, span.text.as_str());
+        }
+    }
+    out
+}

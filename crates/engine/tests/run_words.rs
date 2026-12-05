@@ -270,7 +270,7 @@ async fn a_run_that_finishes_or_pauses_takes_its_socket_away() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_next_engine_replaces_the_socket_a_crashed_one_left() {
     let marks = tempfile::tempdir().unwrap();
-    let bench = Bench::with_run_id("run-words-stale");
+    let bench = Bench::new();
     let run_dir = bench.run_dir();
     let left = expected_socket(&run_dir, bench.run_id.as_str());
     // A socket nobody serves, left where this run's socket goes after the

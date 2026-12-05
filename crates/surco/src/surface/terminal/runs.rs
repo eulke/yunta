@@ -26,7 +26,7 @@
 use super::{Terminal, APART};
 use crate::components::{Edge, RunLine, Runs};
 use crate::doc::Block;
-use crate::line::{Line, Tone};
+use crate::line::{tone_of, Line, Tone};
 use crate::look::Look;
 use crate::width::{cell_width, truncate, INDENT};
 
@@ -51,7 +51,7 @@ const SAID_LEAST: usize = 16;
 /// up down the page: the widest handle, name, furrow and edge among all their rows. Not
 /// [`Columns`], what one line is laid out with.
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct LinedUp {
+pub(crate) struct LinedUp {
     handle: usize,
     name: usize,
     furrow: usize,
@@ -60,7 +60,7 @@ pub(super) struct LinedUp {
 
 impl LinedUp {
     /// What the lists of runs among `blocks` share; nothing for blocks that hold none.
-    pub(super) fn among(blocks: &[Block]) -> LinedUp {
+    pub(crate) fn among(blocks: &[Block]) -> LinedUp {
         blocks
             .iter()
             .filter_map(|block| match block {
@@ -96,7 +96,7 @@ impl Runs {
     /// Each run on a row, its handle, what it runs, its furrow, what holds
     /// it and its edge each in a column of their own, lined up with every
     /// list of runs of its document as `lined` says.
-    pub(super) fn lines(&self, look: &Look, lined: LinedUp) -> Vec<Line> {
+    pub(crate) fn lines(&self, look: &Look, lined: LinedUp) -> Vec<Line> {
         let columns = Columns::of(lined, look);
         self.rows
             .iter()
@@ -156,7 +156,7 @@ impl RunLine {
         let mut line = Line::new()
             .then(Line::pointer(self.pointed, look.glyphs))
             .then(picked)
-            .push(Tone::of(mark), look.glyphs.mark(mark).to_string())
+            .push(tone_of(mark), look.glyphs.mark(mark).to_string())
             .plain(" ")
             .push(
                 Tone::Strong,

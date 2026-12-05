@@ -10,7 +10,7 @@ use crate::golden::assert_golden;
 use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
 use crate::motion::Motion;
-use crate::paint::Paint;
+use crate::paint::{Paint, PaintExt};
 use crate::surface::Terminal;
 use crate::width::cell_width;
 

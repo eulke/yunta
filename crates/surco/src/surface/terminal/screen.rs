@@ -1,43 +1,16 @@
-//! A screen's rows that are no region's document, as a terminal draws them: where the
-//! person is with how many runs stand at each word that asks for a look, the rule under
-//! that row, what the screen is about across it, each region's title with its edge at the
-//! far end, the edge between the side region and the main one, and the note that stands in
-//! the attention row's place. An engine of cells lays the rows out; every word, tone and
-//! mark in them is drawn here.
-//!
-//! What a screen is about is a band across it, not a page: its blocks stand one under
-//! another with no blank row between them, and in the rows the engine leaves it a ribbon's
-//! names give way first, its strokes standing alone, before the band is cut from its last
-//! row. Not [`Terminal::lines`], which lays a document out as a page with a blank row
-//! between two blocks.
+//! Screen chrome on a terminal: trail with Yunta `Standing` counts, ribbon
+//! collapse in `across`, rule, edge, region title, noted, and window title.
 
 use super::{at_ends, Terminal, APART};
 use crate::components::{Count, Furrow, Noted, Region, Screen, Tally};
-use crate::diagram::Stroke;
 use crate::doc::{Block, Doc};
 use crate::glyphs::{Glyphs, InAscii};
-use crate::line::{Line, Tone};
+use crate::line::{tone_of, Line, Tone};
 use crate::width::cell_width;
 use crate::words::NOTHING_NEEDS_YOU;
 
-impl Noted {
-    /// The mark in its tone, then the sentence plain: what Markdown and a page say of a
-    /// note, and what a terminal draws where it fits.
-    pub(in crate::surface) fn said(&self, glyphs: Glyphs) -> Line {
-        Line::new()
-            .push(Tone::of(self.mark), glyphs.mark(self.mark).to_string())
-            .plain(format!(" {}", self.said))
-    }
-}
-
 impl Terminal {
-    /// Where the person is, from the outermost place, the first strong and the rest
-    /// plain, and the tally at the row's end: each count with its standing's mark, in its
-    /// tone, or, where the runs counted need nothing, `nothing needs you`, muted. A tally
-    /// that counts nothing leaves the trail alone. A row too short for both lets the tally's
-    /// words go first, its marks and counts staying (`◆ 1 · ▲ 1`), and the trail is never cut
-    /// for them; a row too short for the trail beside the marks and counts cuts the trail and
-    /// keeps them whole where they fit; a tally wider than the row is cut.
+    /// Where the person is, from the outermost place, and the tally at the row's end.
     pub fn trail(&self, trail: &[String], tally: &Tally) -> Line {
         let glyphs = self.look.glyphs;
         let cells = self.look.width.cells();
@@ -68,9 +41,8 @@ impl Terminal {
         at_ends(places.cut(room, glyphs), Some(counted), cells)
     }
 
-    /// What `about` says across a screen in at most `rows` rows: its blocks one under
-    /// another, no blank row between two; where the rows fall short, each ribbon draws its
-    /// strokes alone, its names giving way first, then the band is cut from its last row.
+    /// What `about` says across a screen in at most `rows` rows, collapsing any
+    /// `Ribbon` block to strokes alone before truncating rows.
     pub fn across(&self, about: &Doc, rows: usize) -> Vec<Line> {
         let blocks = about.blocks();
         let mut drawn: Vec<Vec<Line>> = blocks.iter().map(|block| self.block(block)).collect();
@@ -90,8 +62,7 @@ impl Terminal {
         band
     }
 
-    /// The rule under the trail: the furrow of no node, ground not yet plowed across the
-    /// width.
+    /// The rule under the trail: the furrow of no node.
     pub fn rule(&self) -> Line {
         Furrow(Vec::new())
             .lines(&self.look)
@@ -100,20 +71,12 @@ impl Terminal {
             .unwrap_or_default()
     }
 
-    /// The edge between the side region and the main one, on each of their rows: an upright
-    /// with a cell either side, faint. Its cells are what an engine of cells leaves for it.
+    /// The edge between the side region and the main one.
     pub fn edge(&self) -> Line {
-        let upright = self
-            .look
-            .glyphs
-            .joint(true, true, false, false, Stroke::Open);
-        Line::new().push(Tone::Faint, format!(" {upright} "))
+        self.cli().edge()
     }
 
-    /// A region's title row: its parts as a desk's title draws them, the first strong where the
-    /// keys act on the region and muted elsewhere, and its edge, muted, at the row's far end. A
-    /// row too short for both cuts the title and keeps the edge whole where the edge fits; an
-    /// edge wider than the row is cut.
+    /// A region's title row with optional far-end edge label.
     pub fn title(&self, region: &Region, focused: bool) -> Line {
         let glyphs = self.look.glyphs;
         let cells = self.look.width.cells();
@@ -135,26 +98,26 @@ impl Terminal {
         )
     }
 
-    /// The note's row: its mark in its tone and its sentence plain, untinted, cut at the
-    /// row's end with the ellipsis.
+    /// The note's row, cut at the row's end with the ellipsis.
     pub fn noted(&self, noted: &Noted) -> Line {
-        noted
-            .said(self.look.glyphs)
-            .cut(self.look.width.cells(), self.look.glyphs)
+        self.cli().noted(noted)
+    }
+
+    /// Window title while `screen` stands, in ASCII where `look.glyphs` is `Ascii`.
+    pub fn window_title(&self, screen: &Screen) -> Option<String> {
+        match self.look.glyphs {
+            Glyphs::Ascii => screen.title.in_ascii(),
+            Glyphs::Unicode => screen.title.clone(),
+        }
     }
 }
 
-/// Whether a tally says each count's words, `1 needs you`, or gave them way to the trail and
-/// says its figure alone, `1`. Not a component's [`Said`](crate::components::Said), what a
-/// session said.
 #[derive(Clone, Copy)]
 enum TallyWords {
     Kept,
     GivenWay,
 }
 
-/// Each of `counts` with its standing's mark, in its tone, with its words where `words`
-/// keeps them, a muted separator between two.
 fn counted(counts: &[Count], glyphs: Glyphs, words: TallyWords) -> Line {
     let sep = glyphs.spaced_sep();
     counts
@@ -170,13 +133,10 @@ fn counted(counts: &[Count], glyphs: Glyphs, words: TallyWords) -> Line {
                 TallyWords::Kept => count.said(),
                 TallyWords::GivenWay => count.runs.to_string(),
             };
-            line.push(Tone::of(mark), format!("{} {figure}", glyphs.mark(mark)))
+            line.push(tone_of(mark), format!("{} {figure}", glyphs.mark(mark)))
         })
 }
 
-/// A title's parts in `cells`, as a region's title and a desk's draw them: as many leading
-/// parts as fit stand whole, the first in `first` and the rest muted after the separator. A
-/// first part too wide for the cells is cut.
 pub(super) fn title_parts(parts: &[String], cells: usize, glyphs: Glyphs, first: Tone) -> Line {
     let sep = glyphs.spaced_sep();
     let mut width = 0;
@@ -208,15 +168,3 @@ pub(super) fn title_parts(parts: &[String], cells: usize, glyphs: Glyphs, first:
 
 #[cfg(test)]
 mod tests;
-
-impl Terminal {
-    /// What this terminal names its window while `screen` stands: the screen's title as it
-    /// draws the screen, in ASCII where its glyphs are, as a terminal that names no UTF-8
-    /// locale draws the screen's rows; none leaves the window its own.
-    pub fn window_title(&self, screen: &Screen) -> Option<String> {
-        match self.look.glyphs {
-            Glyphs::Ascii => screen.title.in_ascii(),
-            Glyphs::Unicode => screen.title.clone(),
-        }
-    }
-}

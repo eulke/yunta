@@ -223,7 +223,7 @@ fn own_row(node: &NodeFrame, times: &NodeTimes, glyphs: Glyphs, motion: Motion) 
         (true, Motion::Moves) => surco::motion::frame(glyphs, node.events).to_string(),
         _ => glyphs.mark(standing.mark()).to_string(),
     };
-    let tone = Tone::of(standing.mark());
+    let tone = surco::line::tone_of(standing.mark());
     let sign_tone = if quiet.is_some() { Tone::Muted } else { tone };
     let row = Line::new()
         .push(sign_tone, sign)

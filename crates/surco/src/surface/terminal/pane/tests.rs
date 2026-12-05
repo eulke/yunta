@@ -16,6 +16,7 @@ use crate::glyphs::{Glyphs, Mark};
 use crate::golden::{assert_golden, Environment, ENVIRONMENTS};
 use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
+use crate::paint::PaintExt;
 use crate::surface::terminal::card::tests::{card, eight_rows};
 use crate::surface::terminal::desk::tests::{desk, numbered};
 use crate::surface::Terminal;
@@ -28,7 +29,7 @@ fn goldens() -> PathBuf {
 fn pane_look(environment: &Environment) -> Look {
     Look {
         width: Width::exact(environment.width),
-        ..Look::of(environment)
+        ..crate::look::of(environment)
     }
 }
 

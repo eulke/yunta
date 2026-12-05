@@ -183,7 +183,12 @@ fn written(screen: &Screen, page: Page) -> String {
         parts.push(region(heading(&side.region), &side.region.doc, page));
     }
     parts.push(region(heading(&screen.main), &screen.main.doc, page));
-    parts.extend(screen.meter.iter().map(|meter| rows(&[meter.said(GLYPHS)])));
+    parts.extend(
+        screen
+            .meter
+            .iter()
+            .map(|meter| rows(&[crate::surface::terminal::meter_line(meter, GLYPHS)])),
+    );
     parts.extend(match &screen.noted {
         Some(said) => Some(noted(said)),
         None => screen.attention.as_ref().map(attention),

@@ -2,10 +2,10 @@
 //! screen after it: the question and the value that stands.
 
 use surco::line::Line;
+use surco::paint::PaintExt;
 use yunta_render::prompt::{ANSWER, FOLDED};
 use yunta_ui::prompt::LineAsked;
 
-use super::held::hold;
 use super::{Console, NoAnswer};
 
 /// Asks for one line under `asked`, with `kept` standing where no answer is given: a line
@@ -16,7 +16,7 @@ use super::{Console, NoAnswer};
 /// what is running: nothing of the prompt stays, and no value stands.
 pub(crate) fn ask_line(console: &Console, asked: &Line, kept: &str) -> Option<String> {
     let mut prompt = LineAsked::new(asked.clone());
-    let typed = match hold(console, &mut prompt) {
+    let typed = match console.hold(&mut prompt) {
         Ok(typed) => Some(typed),
         Err(NoAnswer::Interrupted) => return None,
         Err(_) => None,

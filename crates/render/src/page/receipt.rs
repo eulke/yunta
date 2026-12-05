@@ -156,7 +156,7 @@ pub fn verdicts(findings: &FindingsSummary, criteria: &CriteriaSummary, glyphs: 
     }
     .mark();
     Line::new()
-        .push(Tone::of(mark), glyphs.mark(mark).to_string())
+        .push(surco::line::tone_of(mark), glyphs.mark(mark).to_string())
         .plain(" ")
         .plain(said)
 }

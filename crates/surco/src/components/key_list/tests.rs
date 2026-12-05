@@ -38,7 +38,7 @@ pub(crate) fn help() -> KeyList {
 fn held(list: KeyList, cells: usize, rows: usize, top: usize) -> Vec<String> {
     let terminal = Terminal::on(Look {
         width: Width::exact(cells),
-        ..Look::of(&ENVIRONMENTS[2])
+        ..crate::look::of(&ENVIRONMENTS[2])
     });
     let paned = terminal.pane(
         &crate::components::Region::new(Doc::new().with(list)).in_sight(Sight::from_line(top)),

@@ -36,6 +36,8 @@ yunta-ui.workspace = true
 yunta-tui.workspace = true
 yunta-render.workspace = true
 yunta-surco = { workspace = true, features = ["clap"] }
+# Inline terminal prompts (`hold`, `CrosstermHost`, `restore_terminal`); `interact` stays restricted here so `yunta-surco` and `yunta-tui` do not pull `crossterm`.
+surco-cli = { workspace = true, features = ["interact"] }
 clap = { workspace = true, features = ["derive"] }
 clap_complete.workspace = true
 jiff.workspace = true
@@ -59,18 +61,11 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 # capture, which is what leaves the operator's scrollback, text selection
 # and typed Ctrl-C exactly as they were.
 indicatif.workspace = true
-# Reads a key at a time, for the prompts a gate and a questions artifact need. Already in the tree through indicatif.
+# Terminal sizes and `indicatif::TermLike` adapter in `output/stream.rs` and `surface/mod.rs`. Already in the tree through indicatif.
 console.workspace = true
 # `ConsoleInteraction` implements `yunta_core::port::HumanInteraction`, whose
 # method is dyn-safe async, as every crate implementing a port depends on it.
 async-trait.workspace = true
-# A prompt's key read turns the terminal's line discipline off, and a
-# read abandoned mid-key never turns it back on: this is what reads the
-# mode the console was handed and sets it back, on the one path the read
-# itself cannot reach. `term` alone — the signal and process halves stay
-# behind `yunta-adapters`, which already puts this crate in the binary,
-# so nothing new is linked in.
-nix = { workspace = true, features = ["term", "poll"] }
 # `yunta mcp` serves the control plane on stdio: `server` and
 # `transport-io` only, no HTTP transport and no client.
 rmcp = { workspace = true, features = ["server", "transport-io"] }

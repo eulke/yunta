@@ -148,7 +148,7 @@ fn a_form_matches_its_goldens_on_every_surface() {
         assert_golden(&goldens().join(format!("{case}.md")), &Markdown.draw(&doc));
         assert_golden(&goldens().join(format!("{case}.html")), &Html.body(&doc));
         for environment in ENVIRONMENTS.iter().chain(&RICH) {
-            let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+            let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
             assert_golden(&environment.golden(&goldens(), case), &drawn);
         }
     }

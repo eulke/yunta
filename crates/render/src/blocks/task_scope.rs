@@ -100,7 +100,7 @@ impl TaskScope {
             };
             let row = Line::new()
                 .plain(INDENT)
-                .push(Tone::of(mark), glyphs.mark(mark).to_string())
+                .push(surco::line::tone_of(mark), glyphs.mark(mark).to_string())
                 .plain(format!(" {}", path.glob.as_str()));
             match &path.granted {
                 None => row,

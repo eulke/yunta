@@ -17,32 +17,25 @@
 //! ([`Console::interrupt`]).
 
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use console::Term;
-use nix::sys::termios::{tcgetattr, tcsetattr, SetArg, Termios};
-use surco::paint::{
-    ALT_SCREEN_OFF, ALT_SCREEN_ON, ALT_SCROLL_OFF, ALT_SCROLL_ON, HIDE_CURSOR, HOME, SHOW_CURSOR,
-};
+use surco::look::Look;
+use surco::prompt::{Answerable as SurcoAnswerable, Laid, Press, Stroke};
+use surco::surface::{SurcoBlock, Terminal};
+use surco_cli::interact::{CrosstermHost, HostEvent, PromptHost};
+use surco_cli::{EnvNames, TerminalEnv as SurcoTerminalEnv, Theme};
 use yunta_core::process::signal::{signal_process, Signal};
 use yunta_core::{Env, Pid, Responder};
 use yunta_render::prompt::Escape;
+use yunta_ui::prompt::Answerable as YuntaAnswerable;
 
 use crate::output::warn;
 use crate::surface::{Diagnostics, TerminalEnv};
 
-/// Warns that `--interactive` has no terminal to ask on, before the `fallback` the
-/// command takes instead.
-pub(crate) fn no_terminal(fallback: &str) {
-    warn(yunta_render::prompt::no_terminal(fallback));
-}
-
 mod choose;
 mod decision;
-mod held;
-mod keyboard;
-mod keys;
 mod line;
 mod round;
 
@@ -50,105 +43,166 @@ pub(crate) use choose::choose;
 pub(crate) use decision::decide;
 pub(crate) use line::ask_line;
 pub(crate) use round::answer;
+pub(crate) use surco_cli::interact::{Answered, NoAnswer};
 
-/// The console the last prompt opened on this process's terminal, or
-/// `None` in a process where no prompt opened one.
-///
-/// One console, not a list: prompts open one at a time, each one ends
-/// before the next opens, and the terminal the last of them left is the
-/// terminal this process leaves behind.
-///
-/// A prompt holds the terminal in its own mode until it ends, and every
-/// ending it can reach puts that back. A panic is the one it cannot, and
-/// nothing runs after that thread except the process leaving, which is
-/// why what a prompt took is kept here and handed back by
-/// [`restore_terminal`].
-static PROMPTED_ON: Mutex<Option<Console>> = Mutex::new(None);
+/// Warns that `--interactive` has no terminal to ask on, before the `fallback` the
+/// command takes instead.
+pub(crate) fn no_terminal(fallback: &str) {
+    warn(yunta_render::prompt::no_terminal(fallback));
+}
 
 /// Hands the terminal back as this process leaves: the line discipline
-/// a key read turned off, and the cursor a list hid.
+/// a key read turned off, the alternate screen, and the cursor a list hid.
 ///
-/// A process that prompted nobody has nothing to hand back and touches
-/// nothing — a command with no question to ask never opens a console,
-/// so the terminal it was handed is the terminal it leaves. Handing
-/// back happens once: what is taken here is gone, so a second call is
+/// Handing back happens once: what is taken is gone, so a second call is
 /// no second put-back.
 pub(crate) fn restore_terminal() {
-    if let Some(console) = prompted_on().take() {
-        console.restore();
-    }
+    surco_cli::interact::restore_terminal();
 }
 
-/// The keeper, readable through a lock a panicking prompt cannot take
-/// away: a terminal left in raw mode is worse than a terminal handed
-/// back from behind a poisoned lock.
-fn prompted_on() -> MutexGuard<'static, Option<Console>> {
-    PROMPTED_ON.lock().unwrap_or_else(PoisonError::into_inner)
+/// Host adapter delegating terminal I/O and restoration to [`CrosstermHost`] while
+/// supplying Yunta's settled [`Look`] and discarding buffered input after `Press::Moved`.
+struct YuntaHost {
+    inner: CrosstermHost,
+    last_columns: Arc<AtomicUsize>,
+    just_moved: Arc<AtomicBool>,
 }
 
-/// A prompt that produced no answer, and why.
-///
-/// Every variant ends the same way for the engine — nothing is recorded
-/// and the run parks — so the reasons are kept apart here and turned
-/// into text once, where the caller degrades.
-#[derive(Debug)]
-pub(crate) enum NoAnswer {
-    /// Escape: the person chose not to answer now.
-    Declined,
-    /// Ctrl-C, already re-raised at this process so the run's own
-    /// cancellation is on its way.
-    Interrupted,
-    /// The console could not be read or drawn on.
-    Unreadable(std::io::Error),
-    /// The thread the prompt ran on ended without producing either.
-    Failed(String),
-}
-
-impl From<std::io::Error> for NoAnswer {
-    /// An interrupted read is Ctrl-C, never a console this surface
-    /// could not use: `console` turns the byte into this error kind and
-    /// re-raises the signal on its way out, so what reaches here is a
-    /// person stopping the run.
-    fn from(source: std::io::Error) -> Self {
-        match source.kind() {
-            std::io::ErrorKind::Interrupted => NoAnswer::Interrupted,
-            _ => NoAnswer::Unreadable(source),
+impl YuntaHost {
+    fn new(
+        inner: CrosstermHost,
+        last_columns: Arc<AtomicUsize>,
+        just_moved: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            inner,
+            last_columns,
+            just_moved,
         }
     }
 }
 
-/// What a prompt returns: the answer, or [`NoAnswer`].
-pub(crate) type Answered<T> = Result<T, NoAnswer>;
+impl PromptHost for YuntaHost {
+    fn is_attended(&self) -> bool {
+        self.inner.is_attended()
+    }
+
+    fn look(&self, columns: usize) -> Look {
+        self.last_columns.store(columns, Ordering::Release);
+        Look {
+            glyphs: crate::output::glyphs(),
+            paint: crate::output::stderr_paint(),
+            width: crate::output::row_width(columns),
+            motion: TerminalEnv::settled().motion,
+        }
+    }
+
+    fn size(&self) -> std::io::Result<(usize, usize)> {
+        if let Some((rows, cols)) = console::Term::stderr().size_checked() {
+            if cols > 0 && rows > 0 {
+                return Ok((usize::from(cols), usize::from(rows)));
+            }
+        }
+        self.inner.size()
+    }
+
+    fn enter_raw(&mut self) -> std::io::Result<()> {
+        self.inner.enter_raw()
+    }
+
+    fn leave_raw(&mut self) -> std::io::Result<()> {
+        self.inner.leave_raw()
+    }
+
+    fn enter_alt_screen(&mut self) -> std::io::Result<()> {
+        self.inner.enter_alt_screen()
+    }
+
+    fn leave_alt_screen(&mut self) -> std::io::Result<()> {
+        self.inner.leave_alt_screen()
+    }
+
+    fn discard_pending(&mut self) -> std::io::Result<()> {
+        self.inner.discard_pending()
+    }
+
+    fn poll_event(&mut self, timeout: Duration) -> std::io::Result<Option<HostEvent>> {
+        if self.just_moved.swap(false, Ordering::AcqRel) {
+            self.inner.discard_pending()?;
+        }
+        self.inner.poll_event(timeout)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_bytes(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+
+    fn emit_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.inner.emit_line(line)
+    }
+
+    fn cursor_escape(&self, shown: bool) -> &'static str {
+        self.inner.cursor_escape(shown)
+    }
+
+    fn should_stop(&self) -> bool {
+        self.inner.should_stop()
+    }
+
+    fn theme(&self) -> Option<&Theme> {
+        self.inner.theme()
+    }
+}
+
+/// Bridges a Yunta domain prompt onto [`SurcoAnswerable`], adapting its block via
+/// [`Terminal::to_surco_held`] and signalling when a key advances between questions.
+struct Bridged<'a, P> {
+    inner: &'a mut P,
+    last_columns: Arc<AtomicUsize>,
+    just_moved: Arc<AtomicBool>,
+}
+
+impl<P: YuntaAnswerable> SurcoAnswerable for Bridged<'_, P> {
+    type Answer = P::Answer;
+
+    fn press(&mut self, stroke: Stroke) -> Press<Self::Answer> {
+        let outcome = self.inner.press(stroke);
+        if matches!(outcome, Press::Moved) {
+            self.just_moved.store(true, Ordering::Release);
+        }
+        outcome
+    }
+
+    fn typing(&self) -> bool {
+        self.inner.typing()
+    }
+
+    fn block(&self, look: &Look) -> SurcoBlock {
+        let block = self.inner.block(look);
+        let columns = self.last_columns.load(Ordering::Acquire);
+        Terminal::on(*look).to_surco_held(&block, columns)
+    }
+
+    fn laid(&mut self, laid: Laid) {
+        self.inner.laid(laid);
+    }
+}
 
 /// A terminal a person can be prompted on: keystrokes read from stdin,
 /// lines drawn on stderr, leaving stdout to whatever the caller pipes.
-///
-/// Cloning duplicates the handle, never the terminal. What that is for
-/// is [`restore_terminal`]: the process keeps a handle of its own, so
-/// what a prompt took from the terminal is put back even where the
-/// prompt is left mid-read.
-#[derive(Clone)]
 pub(crate) struct Console {
     /// What Escape ends a prompt on this console with — the console
     /// knows, because whoever opened it knows whether a run is behind
     /// it, and every prompt then says the same thing without being
     /// told.
     escape: Escape,
-    term: Term,
-    /// The line discipline the terminal was handed over in — what every
-    /// key read turns off for as long as it reads, and what
-    /// [`Console::restore`] means by putting it back. `None` where the
-    /// terminal would not say what mode it is in.
-    mode: Option<Termios>,
-    /// Whether a prompt on this terminal has the cursor hidden. Two
-    /// paths put it back — the prompt as it ends, and the process where
-    /// the prompt cannot — and this is what keeps them from both doing
-    /// it, so what the terminal is handed back is one put-back for one
-    /// taking-away.
-    hidden: Arc<AtomicBool>,
-    /// Whether a prompt on this terminal is on its other screen, for the same reason:
-    /// one way back for one way there.
-    alternate: Arc<AtomicBool>,
+    host: Mutex<YuntaHost>,
+    last_columns: Arc<AtomicUsize>,
+    just_moved: Arc<AtomicBool>,
     /// Whether the run this console asks for says what was answered and by whom, in its own
     /// history. Nobody else does at `resolve-gate` or under `--quiet`, where the console says it.
     chronicled: bool,
@@ -163,7 +217,7 @@ impl Console {
     /// a terminal, which is what [`Console::open`] asks before it opens.
     pub(crate) fn attended() -> bool {
         std::io::stdin().is_terminal()
-            && Term::stderr().is_term()
+            && std::io::stderr().is_terminal()
             && !TerminalEnv::settled().is_dumb()
     }
 
@@ -171,35 +225,15 @@ impl Console {
     /// none.
     ///
     /// Both ends are established here because no prompt below checks
-    /// them: with stdin redirected, the key reader falls back to
-    /// `/dev/tty` and waits forever for a person who is not there; with
-    /// stderr redirected, every read answers with a key nobody pressed.
+    /// them: with stdin redirected, the key reader waits for a person who
+    /// is not there; with stderr redirected, there is nowhere to draw.
     /// A caller that gets `None` has no surface and degrades to parking
     /// the run.
-    ///
-    /// Nothing attended at all is the ordinary headless case and passes
-    /// without a word. A terminal that declares itself dumb is headless
-    /// too: it has said it draws nothing beyond text, so nobody is asked
-    /// there and the run parks, saying the command for each option. A
-    /// person at the keyboard whose run has nowhere to draw is not: the
-    /// run parks on them, so it says what was missing.
-    ///
-    /// What it has to say goes out through `diagnostics`, the run's own
-    /// door, rather than straight to stderr: a line written around a
-    /// pinned region lands inside the rows the region is redrawing, and
-    /// this is said while one may still be up. A command with no run to
-    /// draw — `yunta init`, `yunta new` — passes
-    /// [`Diagnostics::none`](crate::surface::Diagnostics::none), which
-    /// is the same door onto nothing.
     pub(crate) async fn open(diagnostics: &Diagnostics, escape: Escape) -> Option<Self> {
-        if TerminalEnv::settled().is_dumb() {
+        if TerminalEnv::settled().is_dumb() || !std::io::stdin().is_terminal() {
             return None;
         }
-        if !std::io::stdin().is_terminal() {
-            return None;
-        }
-        let term = Term::stderr();
-        if !term.is_term() {
+        if !std::io::stderr().is_terminal() {
             diagnostics
                 .raise(format!(
                     "{}: nothing was asked here, since a prompt draws on stderr and this run's is \
@@ -210,17 +244,26 @@ impl Console {
                 .await;
             return None;
         }
-        let console = Self {
-            term,
+        let surco_env = surco_terminal_env(
+            TerminalEnv::settled(),
+            std::io::stdout().is_terminal(),
+            true,
+        );
+        let stopped = Arc::new(AtomicBool::new(false));
+        let last_columns = Arc::new(AtomicUsize::new(0));
+        let just_moved = Arc::new(AtomicBool::new(false));
+        let inner = CrosstermHost::new(surco_env)
+            .with_tty(true, true)
+            .with_stop(Arc::clone(&stopped));
+        let host = YuntaHost::new(inner, Arc::clone(&last_columns), Arc::clone(&just_moved));
+        Some(Self {
             escape,
-            mode: handed_mode(diagnostics).await,
-            hidden: Arc::new(AtomicBool::new(false)),
-            alternate: Arc::new(AtomicBool::new(false)),
+            host: Mutex::new(host),
+            last_columns,
+            just_moved,
             chronicled: false,
-            stopped: Arc::new(AtomicBool::new(false)),
-        };
-        *prompted_on() = Some(console.clone());
-        Some(console)
+            stopped,
+        })
     }
 
     /// What Escape ends a prompt on this console with, for the line
@@ -235,9 +278,14 @@ impl Console {
         self
     }
 
+    /// The flag that stops any prompt on this console.
+    pub(crate) fn stopper(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stopped)
+    }
+
     /// One line, drawn as it is.
     pub(crate) fn say(&self, line: &str) -> std::io::Result<()> {
-        self.term.write_line(line)
+        self.lock_host().emit_line(line)
     }
 
     /// Says `line` unless the run says the same thing in its own history a moment later.
@@ -248,104 +296,63 @@ impl Console {
         }
     }
 
-    /// The terminal the prompt libraries draw their own blocks on.
-    pub(crate) fn term(&self) -> &Term {
-        &self.term
+    /// The columns and the rows of this terminal.
+    pub(crate) fn size(&self) -> (usize, usize) {
+        self.lock_host().size().unwrap_or_default()
     }
 
     /// How a line drawn on this terminal looks: the paint stderr gets,
     /// and rows no wider than the terminal's edge, since a prompt redraws
     /// its rows in place.
-    pub(crate) fn look(&self) -> surco::look::Look {
-        surco::look::Look {
-            glyphs: crate::output::glyphs(),
-            paint: crate::output::stderr_paint(),
-            width: crate::output::row_width(usize::from(self.term.size().1)),
-            motion: crate::surface::TerminalEnv::settled().motion,
-        }
+    pub(crate) fn look(&self) -> Look {
+        let host = self.lock_host();
+        let (columns, _) = host.size().unwrap_or_default();
+        host.look(columns)
     }
 
-    /// Shows the cursor again, when it is hidden: one put-back for one taking-away.
-    pub(crate) fn show_cursor(&self) -> std::io::Result<()> {
-        self.term.write_str(self.cursor_escape(true))
+    /// Puts `prompt` to the person inline until it is answered, declined, or interrupted.
+    pub(crate) fn hold<P: YuntaAnswerable>(&self, prompt: &mut P) -> Answered<P::Answer> {
+        self.just_moved.store(false, Ordering::Release);
+        let mut bridged = Bridged {
+            inner: prompt,
+            last_columns: Arc::clone(&self.last_columns),
+            just_moved: Arc::clone(&self.just_moved),
+        };
+        let res = {
+            let mut host = self.lock_host();
+            surco_cli::interact::hold(&mut *host, &mut bridged)
+        };
+        if matches!(res, Err(NoAnswer::Interrupted)) && !self.stopped.load(Ordering::Acquire) {
+            self.interrupt();
+        }
+        res
     }
 
-    /// What leaves the cursor shown where `shown` and hidden elsewhere, for a drawing to
-    /// write inside its own update, so a terminal never shows a frame with the cursor of the
-    /// one before: the escape where the cursor changes, nothing where it already stands so.
-    /// A cursor hidden is one [`Console::restore`] knows to put back.
-    pub(crate) fn cursor_escape(&self, shown: bool) -> &'static str {
-        match (shown, self.hidden.swap(!shown, Ordering::AcqRel)) {
-            (true, true) => SHOW_CURSOR,
-            (false, false) => HIDE_CURSOR,
-            _ => "",
+    /// Puts `prompt` to the person on the alternate screen until it is answered,
+    /// leaving the alternate screen before raising any typed Ctrl-C interrupt.
+    pub(crate) fn hold_on_alt_screen<P: YuntaAnswerable>(
+        &self,
+        prompt: &mut P,
+    ) -> Answered<P::Answer> {
+        self.just_moved.store(false, Ordering::Release);
+        let mut bridged = Bridged {
+            inner: prompt,
+            last_columns: Arc::clone(&self.last_columns),
+            just_moved: Arc::clone(&self.just_moved),
+        };
+        let (res, leave) = {
+            let mut host = self.lock_host();
+            host.enter_alt_screen()?;
+            let res = surco_cli::interact::hold(&mut *host, &mut bridged);
+            let leave = host.leave_alt_screen();
+            (res, leave)
+        };
+        if matches!(res, Err(NoAnswer::Interrupted)) && !self.stopped.load(Ordering::Acquire) {
+            self.interrupt();
         }
-    }
-
-    /// Puts the terminal on its other screen, once, with the cursor at its first cell and
-    /// the wheel sending arrows.
-    pub(crate) fn alternate_on(&self) -> std::io::Result<()> {
-        if !self.alternate.swap(true, Ordering::AcqRel) {
-            self.term
-                .write_str(&format!("{ALT_SCREEN_ON}{ALT_SCROLL_ON}{HOME}"))?;
-            self.term.flush()?;
-        }
-        Ok(())
-    }
-
-    /// Comes back from the other screen, to what was on this one.
-    pub(crate) fn alternate_off(&self) -> std::io::Result<()> {
-        if self.alternate.swap(false, Ordering::AcqRel) {
-            self.term
-                .write_str(&format!("{ALT_SCROLL_OFF}{ALT_SCREEN_OFF}"))?;
-            self.term.flush()?;
-        }
-        Ok(())
-    }
-
-    /// Puts back what a prompt takes from this terminal while it is
-    /// open: the line discipline every key read turns off, and the
-    /// cursor a list hides for as long as it is drawing.
-    ///
-    /// A prompt does this for itself as it ends, whichever way it ends.
-    /// The process does it for the one ending a prompt cannot reach
-    /// itself — a panic, where the prompt's own code never gets to put
-    /// them back. Left as the panic left it, the shell this run returns
-    /// to echoes nothing a person types into it, shows no cursor to
-    /// type at, and answers no Enter, and nothing that runs next puts
-    /// any of it back. The process and not whoever ended the prompt,
-    /// because a read that is still running turns raw mode back on
-    /// between its own reads: anything that hands the terminal over
-    /// while it still runs is handing over a terminal it takes again.
-    ///
-    /// The two are put back on different terms because they are taken
-    /// on different terms. Setting the terminal to the mode it was
-    /// handed is what "as it was found" means, and a terminal already
-    /// in that mode is unchanged by being told so, which is why both
-    /// paths may do it. Showing the cursor is a sequence written to the
-    /// terminal, and a second one is a second cursor as far as anything
-    /// reading that terminal can tell: whichever of the two paths
-    /// arrives first does that, and only that one.
-    pub(crate) fn restore(&self) {
-        if let Some(mode) = &self.mode {
-            // Now rather than once the output drains: the read this is
-            // putting the terminal back for is one nobody is coming to
-            // finish.
-            if let Err(e) = tcsetattr(std::io::stdin(), SetArg::TCSANOW, mode) {
-                warn(format!(
-                    "could not put this terminal back to reading a line at a time: {e}; \
-                     run `stty sane` to type into your shell again"
-                ));
-            }
-        }
-        if let Err(e) = self.alternate_off() {
-            warn(format!(
-                "could not come back from the terminal's other screen: {e}"
-            ));
-        }
-        if let Err(e) = self.show_cursor() {
-            warn(format!("could not put the terminal's cursor back: {e}"));
-        }
+        let answer = res?;
+        leave?;
+        Ok(answer)
     }
 
     /// Sends this process the interrupt the terminal did not.
@@ -359,38 +366,36 @@ impl Console {
             warn(format!("could not stop the run from this prompt: {e}"));
         }
     }
+
+    fn lock_host(&self) -> MutexGuard<'_, YuntaHost> {
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
-/// The line discipline stdin is in as this console opens — what a key
-/// read turns off and what [`Console::restore`] puts back.
-///
-/// A terminal that will not say what mode it is in is one whose mode
-/// cannot be put back either, so the reader is told once, here, rather
-/// than left to find it out in the shell this run returns to.
-async fn handed_mode(diagnostics: &Diagnostics) -> Option<Termios> {
-    match tcgetattr(std::io::stdin()) {
-        Ok(mode) => Some(mode),
-        Err(e) => {
-            diagnostics
-                .raise(format!(
-                    "{}: this terminal does not say what mode it is in ({e}); a prompt this \
-                     run leaves mid-read leaves it as the read left it; run `stty sane` to \
-                     type into your shell again",
-                    crate::error::warning_word()
-                ))
-                .await;
-            None
-        }
-    }
+/// Builds a [`SurcoTerminalEnv`] from Yunta's captured [`TerminalEnv`], forwarding
+/// all `TERMINAL_VARS` (`COLORFGBG`, `COLUMNS`, `NO_COLOR`, `YUNTA_*`, etc.) plus
+/// any explicit `term` override.
+fn surco_terminal_env(
+    settled: &TerminalEnv,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> SurcoTerminalEnv {
+    let names = EnvNames::new(
+        surco::paint::LOOK_VAR,
+        "YUNTA_HYPERLINKS",
+        surco::glyphs::OVERRIDE_VAR,
+        surco::motion::OVERRIDE_VAR,
+    );
+    SurcoTerminalEnv::from_lookup(
+        |name| settled.var(name).map(str::to_string),
+        &names,
+        stdout_tty,
+        stderr_tty,
+    )
 }
 
 /// Names the identity the answer is about to be recorded under, and
 /// returns it.
-///
-/// Whom an answer is recorded as: nothing at a console prompt authenticates who is
-/// typing, so the log gets the shell's own ambient identity, marked unverified, and
-/// says so. A run's own history says it in the identity it records, marked
-/// `unverified:`, so a console whose run keeps one leaves it to that.
 fn attributed(console: &Console, env: &Env) -> std::io::Result<Responder> {
     let responder = Responder::answering(None, env.user.as_deref());
     console.say_unless_chronicled(&yunta_render::prompt::attributed(&responder))?;
@@ -398,42 +403,4 @@ fn attributed(console: &Console, env: &Env) -> std::io::Result<Responder> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A handle on this process's stderr with no line discipline to put
-    /// back: what these tests read is which console the process hands
-    /// back, never what handing one back does to a terminal.
-    fn console() -> Console {
-        Console {
-            term: Term::stderr(),
-            escape: Escape::Parks,
-            mode: None,
-            hidden: Arc::new(AtomicBool::new(false)),
-            alternate: Arc::new(AtomicBool::new(false)),
-            chronicled: false,
-            stopped: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    #[test]
-    fn the_console_a_prompt_opened_is_handed_back_by_the_process_exactly_once() {
-        let console = console();
-        assert_eq!(
-            console.cursor_escape(false),
-            HIDE_CURSOR,
-            "a prompt hides it"
-        );
-        *prompted_on() = Some(console.clone());
-
-        restore_terminal();
-        assert!(
-            !console.hidden.load(Ordering::Acquire),
-            "the cursor a prompt hid is put back as the process leaves"
-        );
-        assert!(
-            prompted_on().is_none(),
-            "what was handed back is gone, so nothing hands it back a second time"
-        );
-    }
-}
+mod tests;

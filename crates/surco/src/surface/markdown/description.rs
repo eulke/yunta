@@ -1,34 +1,20 @@
-//! A forge's page: the description of a pull request, drawn as a Markdown
-//! file is, with what it leaves out said by whoever draws it.
+//! A forge's description page: the [`Markdown`] surface tuned for a page that
+//! carries a title of its own and can leave out code lines or folds, delegating
+//! [`Leaves`] to [`surco_markdown`].
 
+pub use surco_markdown::Leaves;
+
+use super::{drawn, Markdown, Page};
 use crate::doc::Doc;
 use crate::look::Look;
 use crate::surface::Surface;
 
-use super::Markdown;
-
-/// A forge's page: the description of a pull request, under the title the
-/// forge draws above it. It is drawn as a Markdown file is, except that its
-/// first headline is a line, since the forge's title heads the page, and a
-/// document's title is a heading of the second level; and it leaves out
-/// what `leaves` names, which whoever draws it says at its top.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A forge's description page, carrying its own title outside the document and
+/// leaving out `leaves` where a shorter summary is asked for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Description {
+    /// What this description leaves out of its blocks.
     pub leaves: Leaves,
-}
-
-/// What a description leaves out of the blocks it draws, each the one
-/// before it and more: what a reader misses least goes first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Leaves {
-    /// Nothing: every block whole.
-    #[default]
-    Nothing,
-    /// The lines of each code block: its title, what it is for and what is
-    /// said under it stay.
-    CodeLines,
-    /// Those, and what each fold holds: its title stays, as a line.
-    Folds,
 }
 
 impl Description {
@@ -37,20 +23,20 @@ impl Description {
     pub fn look(&self) -> Look {
         Markdown.look()
     }
+
+    pub(super) const fn page(&self) -> Page {
+        Page {
+            description: true,
+            leaves: self.leaves,
+            folded: false,
+        }
+    }
 }
 
 impl Surface for Description {
-    /// The description, its blocks separated by a blank line.
     type Output = String;
 
     fn draw(&self, doc: &Doc) -> String {
-        super::drawn(
-            doc,
-            super::Page {
-                description: true,
-                leaves: self.leaves,
-                folded: false,
-            },
-        )
+        drawn(doc, self.page())
     }
 }

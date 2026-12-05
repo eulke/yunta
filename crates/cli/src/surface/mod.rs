@@ -444,6 +444,7 @@ mod tests {
             stderr_is_terminal,
             term: term.map(str::to_string),
             motion: Motion::Moves,
+            vars: std::collections::BTreeMap::new(),
         }
     }
 

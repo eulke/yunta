@@ -282,7 +282,7 @@ fn field() -> Vec<FieldRow> {
 fn the_field_matches_its_goldens() {
     let goldens = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/field");
     for environment in &ENVIRONMENTS {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         let rows = field();
         let page = field_page(&rows, &[], Depth::Glance).document(&look);
         assert_golden(

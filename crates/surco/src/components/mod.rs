@@ -63,7 +63,7 @@ mod wordmark;
 pub use at_a_glance::AtAGlance;
 pub use attention::{Answer, Attention};
 pub use card::{Card, CardBody, ChoiceRow, Choices, RoundRow, RoundStanding, TypedRow};
-pub use checklist::{Check, Checklist, Fix, Found};
+pub use checklist::{fix_blocks, Check, Checklist, Fix, Found};
 pub use choice_list::ChoiceList;
 pub use concern::Concern;
 pub use decision::{Chosen, Decision, DecisionOption};

@@ -113,7 +113,7 @@ fn a_desk_is_written_whole_as_markdown_and_drawn_whole_on_a_page() {
 fn a_desk_in_a_document_matches_its_goldens_in_every_environment() {
     let doc = Doc::new().with(plan());
     for environment in ENVIRONMENTS.iter().chain(&RICH) {
-        let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+        let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
         assert_golden(&environment.golden(&goldens(), "plan"), &drawn);
     }
 }

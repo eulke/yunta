@@ -7,10 +7,10 @@
 //! terminal's own reading of Markdown, so a page and a terminal agree on
 //! where a fence starts and ends.
 
+use super::prose::{list_item, marked_spans, spans};
 use super::text;
 use crate::code::{heading_level, highlighted, painted, Fences, Language};
 use crate::diagram::split::{parts, Part};
-use crate::surface::terminal::markdown::prose::{list_item, marked_spans, spans};
 
 /// Markdown as a page draws it: its parts in the order it says them, each
 /// text read line by line and each diagram drawn. Nothing for what says nothing.

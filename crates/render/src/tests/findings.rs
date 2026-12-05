@@ -38,7 +38,7 @@ fn a_review_s_findings_match_their_golden() {
     for environment in &ENVIRONMENTS {
         assert_golden(
             &environment.golden(&goldens(), "findings"),
-            &Terminal::on(Look::of(environment)).draw(&doc),
+            &Terminal::on(surco::look::of(environment)).draw(&doc),
         );
     }
     assert_golden(&goldens().join("findings.md"), &Markdown.draw(&doc));

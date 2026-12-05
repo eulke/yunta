@@ -397,11 +397,11 @@ fn node_line(row: &NodeRow<'_>, shape: &Shape, glyphs: Glyphs) -> Line {
     let mark = row.display.standing.mark();
     let (time_tone, bar_tone, last_tone) = match row.person {
         true => (Tone::NeedsYou, Tone::NeedsYou, Tone::NeedsYou),
-        false => (Tone::Plain, Tone::of(mark), Tone::Plain),
+        false => (Tone::Plain, surco::line::tone_of(mark), Tone::Plain),
     };
     let line = Line::new()
         .plain(INDENT)
-        .push(Tone::of(mark), glyphs.mark(mark).to_string())
+        .push(surco::line::tone_of(mark), glyphs.mark(mark).to_string())
         .plain(format!(
             " {} {}  ",
             truncate(row.display.standing.word(), Standing::WIDEST, glyphs),

@@ -77,7 +77,7 @@ fn a_feed_matches_its_goldens_on_every_surface() {
         assert_golden(&goldens().join(format!("{case}.md")), &Markdown.draw(&doc));
         assert_golden(&goldens().join(format!("{case}.html")), &Html.body(&doc));
         for environment in &ENVIRONMENTS {
-            let look = Look::of(environment);
+            let look = crate::look::of(environment);
             let drawn = Terminal::on(look).draw(&Doc::new().with(feed(look.glyphs)));
             assert_golden(&environment.golden(&goldens(), case), &drawn);
         }

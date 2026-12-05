@@ -48,7 +48,7 @@ fn row(frame: &RunFrame, times: &RunTimes, glyphs: Glyphs) -> Line {
     let sep = glyphs.sep();
     let called = crate::state::called(&frame.workflow, &frame.mode);
     let said = Line::new()
-        .push(Tone::of(mark), glyphs.mark(mark).to_string())
+        .push(surco::line::tone_of(mark), glyphs.mark(mark).to_string())
         .plain(" ")
         .push(Tone::Strong, frame.run_id.handle())
         .plain(format!("  {called} {sep} {}", word.word()));

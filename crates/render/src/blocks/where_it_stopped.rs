@@ -218,7 +218,10 @@ impl AsLeft {
     /// Its labelled row: its mark and its name, then its attempt and how long it worked.
     fn row(&self, glyphs: Glyphs) -> (Line, String) {
         let label = Line::new()
-            .push(Tone::of(self.mark), glyphs.mark(self.mark).to_string())
+            .push(
+                surco::line::tone_of(self.mark),
+                glyphs.mark(self.mark).to_string(),
+            )
             .plain(" ")
             .plain(self.node.as_str());
         let attempt = format!("attempt {}", self.attempt);

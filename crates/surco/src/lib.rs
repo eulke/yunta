@@ -23,11 +23,11 @@
 //! - What it is drawn with: `glyphs`, `line`, `bars`, `motion`, `paint` and
 //!   `palette`, for a stream or a pane that `look` and `width` measure. A style
 //!   in `paint` is the one table of color every engine that draws reads.
-//! - What a document is made of: `doc`, `components`, `diagram`, and `code`, the
-//!   one lexer every reader of code reads with. A screen, in `components`, holds
+//! - What a document is made of: `doc`, `components`, `diagram`, `prompt` and `code`,
+//!   the one lexer every reader of code reads with. A screen, in `components`, holds
 //!   documents with no cell, pixel or color: each interface lays it out.
-//! - Who draws it: `surface`, and `golden` compares what a surface drew with what
-//!   was written down for it.
+//! - Who draws it: `surface`, `adapt` bridges domain blocks to `surco-core`,
+//!   and `golden` compares what a surface drew with what was written down for it.
 //!
 //! Not a module of `yunta-render` or a crate above `yunta-core`: a language that
 //! shares a crate with its documents, or that can see the domain's types, holds
@@ -42,6 +42,7 @@
     clippy::unreachable
 )]
 
+mod adapt;
 pub mod bars;
 pub mod code;
 pub mod components;
@@ -57,6 +58,7 @@ pub mod motion;
 pub mod paint;
 mod palette;
 pub mod paths;
+pub use surco_core::prompt;
 pub mod prose;
 pub mod surface;
 pub mod text;

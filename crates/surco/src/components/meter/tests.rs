@@ -59,7 +59,7 @@ fn matches_its_goldens(meter: Meter, name: &str) {
     assert_golden(&goldens().join(format!("{name}.md")), &Markdown.draw(&doc));
     assert_golden(&goldens().join(format!("{name}.html")), &Html.body(&doc));
     for environment in &ENVIRONMENTS {
-        let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+        let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
         assert_golden(&environment.golden(&goldens(), name), &drawn);
     }
 }

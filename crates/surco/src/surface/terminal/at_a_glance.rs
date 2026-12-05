@@ -7,16 +7,54 @@
 //! takes (seven cells, or the widest key and two), what it does after it and cut at the row's
 //! end, the key whole.
 
-use super::fields::LabelColumn;
-use super::key_list::key_column;
 use crate::components::AtAGlance;
 use crate::line::{Line, Tone};
 use crate::look::Look;
-use crate::width::{cell_width, wrap_unbroken};
+use crate::width::{cell_width, wrap_unbroken, INDENT};
+
+/// Minimum label column width in cells, matching Yunta's `width::LABEL_WIDTH`.
+const LABEL_WIDTH: usize = 12;
+/// Default key column width in cells, matching `key_list`.
+const KEY_COLUMN: usize = 7;
+/// Gap between a key wider than `KEY_COLUMN` and its description.
+const KEY_GAP: usize = 2;
+
+struct LabelColumn {
+    cells: usize,
+}
+
+impl LabelColumn {
+    fn of<'a>(labels: impl IntoIterator<Item = &'a str>) -> Self {
+        let widest = labels.into_iter().map(cell_width).max().unwrap_or(0);
+        Self {
+            cells: widest.max(LABEL_WIDTH),
+        }
+    }
+
+    fn opening(&self, label: &str) -> Line {
+        let pad = " ".repeat(self.cells.saturating_sub(cell_width(label)));
+        Line::new()
+            .plain(INDENT)
+            .push(Tone::Muted, format!("{label}{pad}"))
+            .plain(" ")
+    }
+
+    fn under(&self) -> String {
+        " ".repeat(cell_width(INDENT) + self.cells + 1)
+    }
+}
+
+fn key_column(keys: &[&str]) -> usize {
+    let widest = keys.iter().map(|key| cell_width(key)).max().unwrap_or(0);
+    match widest < KEY_COLUMN {
+        true => KEY_COLUMN,
+        false => widest + KEY_GAP,
+    }
+}
 
 impl AtAGlance {
     /// The facts that say something, then a blank row and the acts where both stand.
-    pub(in crate::surface) fn lines(&self, look: &Look) -> Vec<Line> {
+    pub(crate) fn lines(&self, look: &Look) -> Vec<Line> {
         let facts = self.fact_lines(look);
         let acts = self.act_lines(look);
         let apart = (!facts.is_empty() && !acts.is_empty()).then(Line::new);

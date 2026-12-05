@@ -147,7 +147,7 @@ fn a_command_of_several_words_folds_between_them() {
 fn on_a_page_a_word_wider_than_the_page_stands_whole_past_it() {
     let link = "https://github.com/eulke/a-repository-with-a-long-name//packs/fragua@v0.0.15";
     let doc = Doc::new().with(same(&[&format!("yunta pack add {link}")]));
-    let page = Terminal::on(Look::of(&ENVIRONMENTS[2])).draw(&doc);
+    let page = Terminal::on(crate::look::of(&ENVIRONMENTS[2])).draw(&doc);
     assert_eq!(page, format!("yunta pack add \\\n  {link}\n"));
 }
 
@@ -164,7 +164,7 @@ fn the_commands_match_their_goldens_on_every_surface() {
         assert_golden(&goldens().join(format!("{case}.md")), &Markdown.draw(&doc));
         assert_golden(&goldens().join(format!("{case}.html")), &Html.body(&doc));
         for environment in ENVIRONMENTS.iter().chain(&RICH) {
-            let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+            let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
             assert_golden(&environment.golden(&goldens(), case), &drawn);
         }
     }

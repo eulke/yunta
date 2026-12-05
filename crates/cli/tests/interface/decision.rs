@@ -7,7 +7,7 @@ use super::*;
 use surco::doc::Block;
 use surco::glyphs::Glyphs;
 use surco::look::{Look, Width};
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use yunta_testkit::workflows::GATED;
 use yunta_testkit::{
     full_run_id, run_id_from, runs_root, wait_until, yunta_at, yunta_on_terminal, Checkout,

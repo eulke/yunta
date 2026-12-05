@@ -10,7 +10,7 @@
 //! Reached by: `crates/ui/src/stage.rs`, `crates/ui/src/stage/run.rs`,
 //! `crates/ui/src/stage/run/feed.rs`, `crates/ui/src/stage/evidence.rs`,
 //! `crates/ui/src/stage/stats.rs`, `crates/ui/src/stage/graph.rs`,
-//! `crates/ui/src/stage/field.rs`, `crates/surco/src/surface/terminal/scrolled.rs`,
+//! `crates/ui/src/stage/field.rs`, `crates/surco/src/surface/terminal/mod.rs`,
 //! `crates/surco/src/surface/terminal/pane.rs`
 
 use crate::support;

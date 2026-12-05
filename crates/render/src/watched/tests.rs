@@ -1,5 +1,5 @@
 use surco::motion::Motion;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use yunta_core::NodeId;
 use yunta_replay::frame::RunFrame;
 use yunta_replay::frame::RunPhase;

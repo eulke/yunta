@@ -1,17 +1,14 @@
-//! A plan's desk, written as Markdown: its title with its edge, what it is
+//! A workspace desk, written as Markdown: its title with its edge, what it is
 //! about and what was asked, each group of its rail, the whole of what is
 //! being read under its title, then what is being asked with what answers it
-//! and its keys. What a terminal lays out in columns and scrolls, a file says
-//! whole and in order.
+//! and its keys.
 
-use super::card::typed_line;
-use super::{plain_text, screen, Markdown, GLYPHS};
-use crate::components::{Desk, DeskFoot, FootRow, Pane, RailGroup, RailRow};
+use super::{code_span, drawn, plain_text, screen, Page, GLYPHS};
+use crate::components::{Desk, DeskFoot, FootRow, Pane, RailGroup, RailRow, TypedRow};
 use crate::glyphs::Mark;
-use crate::surface::Surface;
 
 /// A desk as a Markdown file says it, each part a paragraph of its own.
-pub(super) fn desk(desk: &Desk) -> String {
+pub(super) fn desk(desk: &Desk, page: Page) -> String {
     let mut parts = vec![title(desk)];
     parts.extend(desk.gist.as_deref().map(plain_text));
     parts.extend(
@@ -20,7 +17,7 @@ pub(super) fn desk(desk: &Desk) -> String {
             .map(|asked| format!("you asked: {}", plain_text(asked))),
     );
     parts.extend(desk.rail.iter().map(group));
-    parts.push(pane(&desk.pane));
+    parts.push(pane(&desk.pane, page));
     parts.extend(foot(&desk.foot));
     parts.join("\n\n")
 }
@@ -54,9 +51,7 @@ fn group(group: &RailGroup) -> String {
         .join("\n")
 }
 
-/// One row of the rail: a place to stand on, marked by the pointer where the
-/// person stands; a count, with the key that shows it; what weighs on the
-/// decision; two things that go together; or the order things go in.
+/// One row of the rail.
 fn rail_row(row: &RailRow) -> String {
     match row {
         RailRow::Stop {
@@ -75,7 +70,9 @@ fn rail_row(row: &RailRow) -> String {
             format!("{pointer}{lead}{}", plain_text(name))
         }
         RailRow::Tally { what, count, key } => {
-            let key = key.map(|key| format!(" `{key}`")).unwrap_or_default();
+            let key = key
+                .map(|key| format!(" {}", code_span(&key.to_string())))
+                .unwrap_or_default();
             format!("{} {count}{key}", plain_text(what))
         }
         RailRow::Weighs(words) => plain_text(words),
@@ -83,15 +80,20 @@ fn rail_row(row: &RailRow) -> String {
 }
 
 /// What is being read: its title in bold with where it stands and its edge, then
-/// all of it, as a file writes a document.
-fn pane(pane: &Pane) -> String {
+/// all of it, drawn with Yunta's Markdown surface so nested prompts and domain
+/// blocks render cleanly.
+fn pane(pane: &Pane, page: Page) -> String {
     let sep = GLYPHS.spaced_sep();
     let head: Vec<String> = std::iter::once(format!("**{}**", plain_text(&pane.title)))
         .chain(pane.place.as_deref().map(plain_text))
         .chain(pane.edge.as_deref().map(plain_text))
         .collect();
-    let body = Markdown.draw(&pane.doc);
-    format!("{}\n\n{}", head.join(&sep), body.trim_end())
+    let body = drawn(&pane.doc, page);
+    if body.trim().is_empty() {
+        head.join(&sep)
+    } else {
+        format!("{}\n\n{}", head.join(&sep), body.trim_end())
+    }
 }
 
 /// What is being asked: the question under the mark of what needs a person, what
@@ -103,7 +105,19 @@ fn foot(foot: &DeskFoot) -> Vec<String> {
         GLYPHS.mark(Mark::NeedsYou),
         plain_text(&foot.question)
     );
-    let answers = match &foot.row {
+    let answers = foot_answers(&foot.row);
+    let typing = foot_typing(&foot.row);
+    let keys = screen::legend(&foot.legend);
+    [question, answers]
+        .into_iter()
+        .chain(typing)
+        .chain([keys])
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+fn foot_answers(row: &FootRow) -> String {
+    match row {
         FootRow::Options { named, more } => {
             let sep = GLYPHS.spaced_sep();
             let mut options: Vec<String> = named
@@ -124,28 +138,44 @@ fn foot(foot: &DeskFoot) -> Vec<String> {
             }
             said
         }
-    };
-    let typing =
-        match &foot.row {
-            FootRow::Saying {
-                asks,
-                typed,
-                refused,
-                ..
-            } => {
-                let mut typing = vec![format!("**{}**", plain_text(asks)), typed_line(typed)];
-                typing.extend(refused.as_deref().map(|refused| {
-                    format!("{} {}", GLYPHS.mark(Mark::Failed), plain_text(refused))
-                }));
-                typing
-            }
-            _ => Vec::new(),
-        };
-    let keys = screen::legend(&foot.legend);
-    [question, answers]
-        .into_iter()
-        .chain(typing)
-        .chain([keys])
-        .filter(|part| !part.is_empty())
-        .collect()
+    }
 }
+
+fn foot_typing(row: &FootRow) -> Vec<String> {
+    match row {
+        FootRow::Saying {
+            asks,
+            typed,
+            refused,
+            ..
+        } => {
+            let mut typing = vec![format!("**{}**", plain_text(asks)), typed_line(typed)];
+            typing.extend(
+                refused.as_deref().map(|refused| {
+                    format!("{} {}", GLYPHS.mark(Mark::Failed), plain_text(refused))
+                }),
+            );
+            typing
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The row words are typed on, whole, with what opens it.
+fn typed_line(typed: &TypedRow) -> String {
+    let sep = if !typed.prompt.is_empty()
+        && !typed.prompt.ends_with(char::is_whitespace)
+        && !typed.is_empty()
+    {
+        " "
+    } else {
+        ""
+    };
+    plain_text(&format!(
+        "{}{sep}{}{}",
+        typed.prompt, typed.before, typed.after
+    ))
+}
+
+#[cfg(test)]
+mod tests;

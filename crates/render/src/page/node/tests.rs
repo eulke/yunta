@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 
 use surco::golden::{assert_golden, ENVIRONMENTS};
-use surco::look::Look;
 use surco::surface::{Surface, Terminal};
 use yunta_core::events::StoredEvent;
 use yunta_core::{ConfigLayer, NodeId, NodeKind, Pid, RunId, TaskId, Workflow};
@@ -118,7 +117,7 @@ fn a_nodes_page_matches_its_goldens_in_each_way_a_node_stands() {
     ];
     for (name, page) in &cases {
         for environment in &ENVIRONMENTS {
-            let look = Look::of(environment);
+            let look = surco::look::of(environment);
             assert_golden(
                 &environment.golden(&goldens(), name),
                 &Terminal::on(look).draw(&page.document(&look)),
@@ -132,7 +131,7 @@ fn a_nodes_page_matches_its_goldens_in_each_way_a_node_stands() {
 #[test]
 fn a_feed_longer_than_the_page_prints_says_how_many_rows_stand_above() {
     let page = page("implement", 159, Driven::Alive);
-    let look = Look::of(&ENVIRONMENTS[1]);
+    let look = surco::look::of(&ENVIRONMENTS[1]);
     let drawn = Terminal::on(look).draw(&page.document(&look));
     let lines: Vec<&str> = drawn.lines().collect();
     let heading = lines
@@ -156,7 +155,7 @@ fn a_feed_longer_than_the_page_prints_says_how_many_rows_stand_above() {
 #[test]
 fn the_tokens_row_says_the_designs_words_then_its_tokens_in_and_out() {
     let page = page("brief", 42, Driven::Alive);
-    let look = Look::of(&ENVIRONMENTS[1]);
+    let look = surco::look::of(&ENVIRONMENTS[1]);
     let drawn = Terminal::on(look).draw(&page.document(&look));
     assert!(
         drawn

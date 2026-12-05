@@ -179,7 +179,7 @@ fn a_workflows_graph_matches_its_goldens_in_every_environment() {
     ];
     for (name, page) in &pages {
         for environment in &ENVIRONMENTS {
-            let look = Look::of(environment);
+            let look = surco::look::of(environment);
             let drawn = Terminal::on(look).draw(&page.document(&look));
             assert_golden(&environment.golden(&goldens(), name), &drawn);
         }

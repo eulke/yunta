@@ -9,7 +9,7 @@
 
 use surco::doc::Block;
 use surco::glyphs::Mark;
-use surco::line::{Line, Tone};
+use surco::line::Line;
 use surco::look::Look;
 use surco::width::{cell_width, wrap_unbroken};
 use yunta_core::events::ArtifactId;
@@ -96,7 +96,7 @@ impl HandsOver {
                 .flat_map(|line| wrap_unbroken(line.trim(), room));
             rows.push(
                 Line::new()
-                    .push(Tone::of(stands.mark()), mark)
+                    .push(surco::line::tone_of(stands.mark()), mark)
                     .plain(format!(" {name:<column$}"))
                     .plain(parts.next().unwrap_or_default()),
             );

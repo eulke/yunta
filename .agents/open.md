@@ -15,9 +15,9 @@ though the comment there says a later look confirms the membership.
 A wait of `yunta-testkit-core` and one of `memo_across_wakes.rs` each timed out once beside the same builds.
 
 ### The setup's confirmation at 60 columns has no cell left for a longer version
-Paths: `crates/surco/src/surface/terminal/boxed.rs`, `crates/surco/src/surface/terminal/boxed/**`, `crates/testkit-core/src/version.rs`
+Paths: `crates/surco/src/adapt/mod.rs`, `crates/surco/src/surface/terminal/boxed/**`, `crates/testkit-core/src/version.rs`
 At 60 columns the link `…//packs/fragua@v0.0.5` ends on the cell before the box's far upright. `0.0.10` has
-no cell there, and no test draws it: every screen is handed `FIXED_VERSION`.
+no cell there, and no test draws it: every screen is handed `FIXED_VERSION`. `surco-cli` draws the box.
 
 ### A test that waits 10 s for a run's next session misses it under load
 Paths: `crates/engine/tests/criteria_order.rs`, `crates/testkit/src/wait.rs`, `crates/testkit-ui/src/small_runs/past.rs`

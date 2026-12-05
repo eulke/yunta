@@ -203,7 +203,7 @@ fn an_over_full_furrow_keeps_to_its_column_and_shows_what_needs_the_person() {
         width: Width::exact(80),
         motion: crate::motion::Motion::Still,
     };
-    let needs = Tone::of(Standing::NeedsYou.mark());
+    let needs = crate::line::tone_of(Standing::NeedsYou.mark());
     let furrow_tones: Vec<Tone> = laid(&runs, look)[1]
         .spans()
         .iter()

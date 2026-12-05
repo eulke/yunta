@@ -157,3 +157,57 @@ fn a_dumb_terminal_and_a_pipe_get_the_field_printed() {
         stdout(&piped)
     );
 }
+
+/// Closing the terminal's master end after the first frame exits cleanly without panicking.
+#[cfg(unix)]
+#[test]
+fn closing_the_terminal_after_the_first_frame_exits_without_panicking() {
+    let root = tempfile::tempdir().unwrap();
+    let checkout = with_a_run(root.path());
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    for (repo, home) in [
+        (&checkout.repo, &checkout.home),
+        (&outside, &root.path().join("idle_home")),
+    ] {
+        let out = probe_closed_pty(repo, home);
+        assert_eq!(out.trim(), "RC=1", "{out}");
+    }
+}
+
+/// Spawns `yunta` on a `24x80` PTY, waits for its first frame, closes the master end, and returns stdout.
+#[cfg(unix)]
+fn probe_closed_pty(repo: &Path, home: &Path) -> String {
+    let script = concat!(
+        "import fcntl, os, pty, select, struct, subprocess, sys, termios, time\n",
+        "m_fd, s_fd = pty.openpty()\n",
+        "fcntl.ioctl(s_fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))\n",
+        "proc = subprocess.Popen([sys.argv[1]], stdin=s_fd, stdout=s_fd, stderr=s_fd, start_new_session=True)\n",
+        "os.close(s_fd)\n",
+        "buf = bytearray()\n",
+        "deadline = time.monotonic() + 5.0\n",
+        "while time.monotonic() < deadline:\n",
+        "    r, _, _ = select.select([m_fd], [], [], 0.2)\n",
+        "    if m_fd in r:\n",
+        "        chunk = os.read(m_fd, 4096)\n",
+        "        if not chunk:\n",
+        "            break\n",
+        "        buf.extend(chunk)\n",
+        "        if b'\\x1b[?2026l' in buf:\n",
+        "            break\n",
+        "assert b'\\x1b[?2026l' in buf, f'missing first frame: {bytes(buf[:200])!r}'\n",
+        "os.close(m_fd)\n",
+        "print(f'RC={proc.wait(timeout=3.0)}')\n",
+    );
+    let mut command = std::process::Command::new("python3");
+    yunta_testkit::hermetic(&mut command, repo, home);
+    command.args(["-c", script, env!("CARGO_BIN_EXE_yunta")]);
+    let output = command.output().unwrap();
+    let out = stdout(&output);
+    assert!(
+        output.status.success(),
+        "probe failed: {out} / {}",
+        yunta_testkit::stderr(&output)
+    );
+    out
+}

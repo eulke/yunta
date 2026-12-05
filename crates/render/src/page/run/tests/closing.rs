@@ -158,7 +158,7 @@ fn cases() -> Vec<(&'static str, Stopped)> {
 fn the_closing_block_matches_its_goldens() {
     for (case, stopped) in &cases() {
         for environment in &ENVIRONMENTS {
-            let look = Look::of(environment);
+            let look = surco::look::of(environment);
             assert_golden(
                 &environment.golden(&goldens(), case),
                 &draw_closing(stopped, &look),

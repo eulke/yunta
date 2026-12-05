@@ -33,9 +33,10 @@
 //! there are no far keys and no key that lists every key, and over a box there are none: its
 //! own keys stand for the screen's.
 
-use super::{Attention, Furrow, Laid, Legend, Meter, Sight};
+pub use surco_core::components::{Measure, Noted, ScreenLaid, SideAt};
+
+use super::{Attention, Furrow, Legend, Meter, Sight};
 use crate::doc::{Block, Doc};
-use crate::glyphs::Mark;
 use crate::words::{Standing, NEED_YOU};
 
 /// What a whole interface shows, with no cell, no pixel and no color. Not a
@@ -76,15 +77,6 @@ pub struct Screen {
     /// window its own. Only a terminal shows it, as its window's title:
     /// Markdown and HTML draw none of it. Not a region's title.
     pub title: Option<String>,
-}
-
-/// What an act came to, said once until the next key: a mark and a sentence,
-/// `✓ Recorded: approve.` Not a [`Note`](super::Note), a muted paragraph inside a
-/// document.
-pub struct Noted {
-    pub mark: Mark,
-    /// What the act did, as a sentence.
-    pub said: String,
 }
 
 /// What a screen counts of the runs it stands among. Not [`Count`], how many runs stand at
@@ -138,67 +130,6 @@ pub struct Region {
     pub lists_runs: bool,
 }
 
-/// The most cells a row of a region's words takes, as a page set to a line's measure is: where
-/// its pane is wider, its words stand in a column that wide, centred or at the pane's left
-/// edge, and the field in
-/// perspective its document ends with spans the pane under them, since it is no row of words. A
-/// line said across the column, as the sentence a setup opens over its rows, stands whole up to
-/// the pane's width, centred over the column. A screen that opens on a few words over the
-/// field, the first request, stands them lower on a tall pane; a setup, whose rows fill it,
-/// does not. A region beside the main one that keeps a measure stands that wide where an
-/// interface lays it beside, as a new run's panel does. A surface that lays its regions out in
-/// a column of its own, as Markdown and HTML do, keeps its own measure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Measure {
-    pub cells: usize,
-    /// Whether, over the field in perspective on a tall pane, the words stand lower in it.
-    pub lowered: bool,
-    /// Whether the column stands centred in a wider pane, or at its left edge, as a question's
-    /// box stands where a new run's request does.
-    pub centred: bool,
-}
-
-impl Measure {
-    /// A column of `cells`, standing where its words fall, centred in a wider pane.
-    pub fn of(cells: usize) -> Measure {
-        Measure {
-            cells,
-            lowered: false,
-            centred: true,
-        }
-    }
-
-    /// This measure with its column at the pane's left edge: a line asked on a page of its
-    /// own, whose box stands where a new run's request does.
-    pub fn from_the_left(self) -> Measure {
-        Measure {
-            centred: false,
-            ..self
-        }
-    }
-
-    /// This measure with its words lowered over the field on a tall pane: a screen that opens
-    /// on a few words over the field.
-    pub fn lowered(self) -> Measure {
-        Measure {
-            lowered: true,
-            ..self
-        }
-    }
-}
-
-/// What a surface laid out of a screen's regions: of the main one, of the one beside it
-/// where it stands, and of what is open over them where something is. A region holding
-/// a desk is laid out as its pane, and a region whose document ends with a feed as its
-/// feed: counted from the whole feed's first row, its page the feed's rows in sight at its
-/// end, whatever stands above the feed in the region.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ScreenLaid {
-    pub main: Laid,
-    pub side: Option<Laid>,
-    pub overlay: Option<Laid>,
-}
-
 /// The region beside the main one, the edge it stands at, whether the keys act on it
 /// rather than on the main one, and what the main region holds in its stead where it gives
 /// way.
@@ -211,17 +142,6 @@ pub struct Side {
     /// run its glance shows: none where nothing of it is acted on. An interface that shows the
     /// side region whole, or says it first, as Markdown and HTML do, holds none of it twice.
     pub instead: Vec<Block>,
-}
-
-/// The edge of a screen the region beside the main one stands at, where an interface lays
-/// its regions side by side: the left for a list a person moves along, as a run's nodes;
-/// the right for what is read beside the main region, as the field's glance. An interface
-/// that lays its regions in one column, as Markdown and HTML do, says the side region first
-/// at either edge. Not [`Side`], the region itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SideAt {
-    Left,
-    Right,
 }
 
 /// What opens over a screen and closes with `esc`: the palette, help, a

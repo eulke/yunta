@@ -100,6 +100,11 @@ impl Place {
         let len = len.clamp(1, rest.max(1));
         Some((source, before, len))
     }
+
+    /// Blank cells matching the width of [`Place::line`] for aligning marker lines under the gutter.
+    pub fn pad(&self) -> String {
+        " ".repeat(self.line.to_string().len())
+    }
 }
 
 /// What a command would not do, said whole, and where it looked when that

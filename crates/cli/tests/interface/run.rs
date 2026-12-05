@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::process::{Child, Stdio};
 
 use surco::doc::Block;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use yunta_api::FollowNews;
 use yunta_testkit::workflows::PROMOTABLE;

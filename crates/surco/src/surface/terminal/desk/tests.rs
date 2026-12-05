@@ -395,7 +395,19 @@ fn a_title_gives_up_whole_parts_from_its_end() {
 fn a_desk_held_close_reads_its_pane_in_its_own_blank_rows() {
     let (desk, look) = (desk(numbered(9)), look(Glyphs::Unicode, 60));
     let rows = |laid: Placed| laid.lines.iter().map(Line::text).collect::<Vec<_>>();
-    let close = rows(desk.drawn_close(&look, 10));
+    let close_paned = Terminal::on(look).pane_short_of_rows(
+        &crate::components::Region {
+            title: Vec::new(),
+            edge: None,
+            doc: crate::doc::Doc::new().with(self::desk(numbered(9))),
+            abridged: Vec::new(),
+            sight: crate::components::Sight::default(),
+            measure: None,
+            lists_runs: false,
+        },
+        10,
+    );
+    let close: Vec<String> = close_paned.lines.iter().map(Line::text).collect();
     assert!(close.iter().all(|row| !row.trim().is_empty()), "{close:#?}");
     assert!(close[1].starts_with(" Store packs"), "{close:#?}");
     assert_eq!(

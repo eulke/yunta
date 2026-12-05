@@ -74,7 +74,7 @@ fn workflow_keys() -> Doc {
         );
     let kinds = NodeKind::KINDS.iter().fold(Fields::new(), |fields, kind| {
         fields.push_if(
-            kind,
+            *kind,
             listed(NodeKind::keys(kind).unwrap_or_default().iter().copied()),
         )
     });
