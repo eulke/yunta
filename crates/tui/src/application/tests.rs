@@ -19,8 +19,8 @@ use yunta_testkit_ui::sandbox::workspace;
 use yunta_ui::prompt::Stroke;
 use yunta_ui::{Address, Performer, State};
 
-use super::{Application, Synchronized};
-use crate::full_screen::WindowTitle;
+use super::Application;
+use surco_tui::{Exit, Synchronized, WindowTitle};
 
 /// What the signpost, where the application opens outside a repository, says.
 const SIGNPOST: &str = "not in a repository";
@@ -176,7 +176,7 @@ fn a_drawing_that_changes_no_cell_writes_nothing() {
     };
     let (mut state, _) = State::opened(fixed_now());
     let mut first = Vec::new();
-    let _: Option<super::Exit<()>> = running
+    let _: Option<Exit<()>> = running
         .draw(&mut terminal, &mut state, &mut first)
         .expect("a drawing");
     let first = String::from_utf8_lossy(&first).to_string();
@@ -186,7 +186,7 @@ fn a_drawing_that_changes_no_cell_writes_nothing() {
     );
     assert!(first.contains("yunta"), "{first:?}");
     let mut again = Vec::new();
-    let _: Option<super::Exit<()>> = running
+    let _: Option<Exit<()>> = running
         .draw(&mut terminal, &mut state, &mut again)
         .expect("a drawing");
     assert!(again.is_empty(), "{:?}", String::from_utf8_lossy(&again));
@@ -229,11 +229,11 @@ fn a_drawing_under_the_least_terminal_tells_the_state_only_leaving_answers() {
     };
     let q = || yunta_ui::Input::Stroke(Stroke::Insert('q'));
     let (mut state, _) = State::opened(fixed_now());
-    let _: Option<super::Exit<()>> = running
+    let _: Option<Exit<()>> = running
         .draw(&mut drawn_on(59), &mut state, &mut Vec::new())
         .expect("a drawing");
     assert_eq!(state.update(q()), [yunta_ui::Request::Leave]);
-    let _: Option<super::Exit<()>> = running
+    let _: Option<Exit<()>> = running
         .draw(&mut drawn_on(60), &mut state, &mut Vec::new())
         .expect("a drawing");
     assert_eq!(
@@ -292,8 +292,8 @@ fn what_the_state_asks_is_carried_out_in_order_leaving_last() {
         yunta_ui::Request::ShowPage(Address::Page(second.clone())),
         yunta_ui::Request::Leave,
     ];
-    let exit: Option<super::Exit<()>> = running.carried_out(&mut state, asked, false);
-    assert_eq!(exit, Some(super::Exit::Left));
+    let exit: Option<Exit<()>> = running.carried_out(&mut state, asked, false);
+    assert_eq!(exit, Some(Exit::Left));
     let shown = SHOWN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

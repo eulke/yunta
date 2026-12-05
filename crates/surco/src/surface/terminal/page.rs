@@ -1,10 +1,9 @@
 //! The furrow and the gist, as they hang from a terminal page's headline.
 
-use crate::components::{Furrow, Gist};
+use crate::components::Furrow;
 use crate::glyphs::Plow;
-use crate::line::{Line, Tone};
+use crate::line::{tone_of, Line, Tone};
 use crate::look::Look;
-use crate::width::{cell_width, wrap_unbroken, INDENT};
 use crate::words::Standing;
 
 impl Furrow {
@@ -16,7 +15,7 @@ impl Furrow {
     /// strokes are the same with color and without: color repeats what the
     /// words beside them say. A furrow with no node is ground not yet plowed:
     /// the faint line a page about no one run stands under.
-    pub(in crate::surface) fn lines(&self, look: &Look) -> Vec<Line> {
+    pub(crate) fn lines(&self, look: &Look) -> Vec<Line> {
         let width = look.width.cells();
         if self.0.is_empty() {
             let stroke = look.glyphs.furrow(Plow::Ahead);
@@ -88,55 +87,20 @@ pub(super) fn stroke(line: Line, standing: Standing, takes: usize, look: &Look) 
     let (plow, tone) = match standing {
         Standing::Skipped => (Plow::Skipped, Tone::Faint),
         Standing::NeverRan => (Plow::Ahead, Tone::Faint),
-        _ => (Plow::Plowed, Tone::of(standing.mark())),
+        _ => (Plow::Plowed, tone_of(standing.mark())),
     };
     line.push(tone, look.glyphs.furrow(plow).to_string().repeat(takes))
-}
-
-impl Gist {
-    /// The sentence wrapped one step in, whole: a path wider than the room parted after the
-    /// last `/` that leaves its part within it, each part on a row of its own under the
-    /// sentence's first column, as a reader reads a path parted at a directory. On its one
-    /// row, it is cut where the row ends, by the one cut rule.
-    pub(in crate::surface) fn lines(&self, look: &Look) -> Vec<Line> {
-        let room = look.width.cells().saturating_sub(cell_width(INDENT));
-        if self.on_one_row {
-            let row = Line::new().plain(INDENT).plain(self.said.as_str());
-            return vec![row.cut(look.width.cells(), look.glyphs)];
-        }
-        wrap_unbroken(&self.said, room)
-            .into_iter()
-            .flat_map(|part| parted_after_a_slash(part, room))
-            .map(|part| Line::new().plain(INDENT).plain(part))
-            .collect()
-    }
-}
-
-/// `row` in rows of at most `room` cells, each but the last ending in the last `/` that leaves
-/// it within them; a row no `/` parts so stays whole, for its pane to fold.
-fn parted_after_a_slash(mut row: String, room: usize) -> Vec<String> {
-    let mut parts = Vec::new();
-    while cell_width(&row) > room {
-        let within = row
-            .char_indices()
-            .rev()
-            .find(|(at, slash)| *slash == '/' && cell_width(&row[..=*at]) <= room)
-            .map(|(at, _)| at);
-        let Some(at) = within.filter(|at| at + 1 < row.len()) else {
-            break;
-        };
-        let rest = row.split_off(at + 1);
-        parts.push(std::mem::replace(&mut row, rest));
-    }
-    parts.push(row);
-    parts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::Gist;
+    use crate::doc::Block;
     use crate::glyphs::Mark;
     use crate::look::Width;
+    use crate::surface::Terminal;
+    use crate::width::cell_width;
 
     /// A path wider than the gist's room is parted after the last `/` that leaves its part
     /// within it, each part under the sentence's first column, as the field's glance says why
@@ -150,7 +114,11 @@ mod tests {
             width: Width::exact(39),
             ..Look::plain()
         };
-        let rows: Vec<String> = gist.lines(&look).iter().map(Line::text).collect();
+        let rows: Vec<String> = Terminal::on(look)
+            .block(&Block::Gist(gist))
+            .iter()
+            .map(Line::text)
+            .collect();
         assert_eq!(
             rows,
             [
@@ -181,9 +149,9 @@ mod tests {
         assert_eq!(
             tones,
             [
-                Tone::of(Mark::NeedsYou),
-                Tone::of(Mark::Done),
-                Tone::of(Mark::Failed),
+                tone_of(Mark::NeedsYou),
+                tone_of(Mark::Done),
+                tone_of(Mark::Failed),
                 Tone::Faint,
             ]
         );
@@ -204,8 +172,8 @@ mod tests {
         assert_eq!(
             shares,
             [
-                (Tone::of(Mark::Done), 2),
-                (Tone::of(Mark::Running), 2),
+                (tone_of(Mark::Done), 2),
+                (tone_of(Mark::Running), 2),
                 (Tone::Faint, 2),
             ]
         );

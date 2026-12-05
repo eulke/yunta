@@ -20,7 +20,9 @@ pub(super) fn asked(reader: &mut Reader, block: &Block, depth: usize) -> String 
         Some(Prompt::TypedAnswer(asked)) => typed_answer(asked),
         Some(Prompt::ChoiceList(list)) => choice_list(list),
         Some(Prompt::Form(asked)) => form(asked),
-        Some(Prompt::Survey(survey)) => draw_all(reader, &survey.blocks(GLYPHS), depth),
+        Some(Prompt::Survey(survey)) => {
+            draw_all(reader, &crate::adapt::survey_blocks(survey, GLYPHS), depth)
+        }
         Some(Prompt::Card(_) | Prompt::Desk(_)) | None => String::new(),
     }
 }

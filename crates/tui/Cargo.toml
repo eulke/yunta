@@ -22,6 +22,8 @@ yunta-core.workspace = true
 yunta-ui.workspace = true
 # Every line written into a cell, and the one table its color is read from.
 yunta-surco.workspace = true
+# Full-screen terminal holding, layout geometry, Ratatui cell writing, key mapping, and synchronized output.
+surco-tui.workspace = true
 # The cells a screen is laid out in, and the frame written to the terminal; each layout
 # solved once for its size, kept in Ratatui's cache, since a screen redraws on every change.
 ratatui = { workspace = true, features = ["crossterm", "layout-cache"] }
@@ -31,8 +33,10 @@ crossterm = { workspace = true, features = ["event-stream"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 # The terminal's events, read as the stream the loop selects over.
 futures.workspace = true
-# The signal that stops the process on Ctrl-Z, once the terminal is given back.
-nix.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Level-triggered terminal input polling on Unix, avoiding kqueue hangs when a PTY master closes.
+nix = { workspace = true, features = ["poll"] }
 
 [dev-dependencies]
 # The states the target frames show, and the walk over every state the application reaches

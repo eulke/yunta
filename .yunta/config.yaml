@@ -1,4 +1,6 @@
 version: 1
+storage:
+    retention_days: 1
 
 project:
   name: yunta
@@ -10,18 +12,18 @@ project:
 runners:
   planner:
     - { adapter: claude-code, model: claude-opus-4-8 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { adapter: codex, model: gpt-6.2-sol }
   executor:
     - { adapter: claude-code, model: claude-sonnet-4-6 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { adapter: codex, model: gpt-6.2-sol }
   mechanical:
     - { adapter: claude-code, model: claude-haiku-4-5 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { adapter: codex, model: gpt-6.2-sol }
   reviewer:
     - { adapter: claude-code, model: claude-sonnet-4-6 }
-    - { adapter: codex, model: gpt-6-luna }
+    - { adapter: codex, model: gpt-6.2-sol }
   reviewer-alt:
-    - { adapter: codex, model: gpt-6-luna }
+    - { adapter: codex, model: gpt-6.2-sol }
 
 defaults:
   runner: executor

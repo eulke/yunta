@@ -14,6 +14,7 @@ mod diagram;
 mod markdown;
 mod notices;
 mod page;
+mod prose;
 mod screen;
 mod style;
 mod tables;

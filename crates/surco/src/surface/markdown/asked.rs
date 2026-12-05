@@ -4,9 +4,11 @@
 //! keys. A form says each of its rows the same way, one after the other, then what they
 //! come to; a survey says the blocks it holds.
 
-use super::card::{listed, typed_line};
-use super::{block, line, plain_text, rows, screen, Page, GLYPHS};
-use crate::components::{ChoiceList, Form, FormValue, Survey, TypedAnswer, TypedRow};
+use super::{block, line, plain_text, rows, screen, via_surco, Page, GLYPHS};
+use crate::components::{
+    ChoiceList, Choices, Form, FormValue, Legend, Survey, TypedAnswer, TypedRow,
+};
+use crate::doc::Block;
 use crate::glyphs::Mark;
 
 /// The question, then the row its answer is typed on, whole, or the row's prompt and the
@@ -31,10 +33,24 @@ fn typed_row(typed: &TypedRow, placeholder: Option<&str>) -> String {
     }
 }
 
+fn typed_line(typed: &TypedRow) -> String {
+    plain_text(&format!("{}{}{}", typed.prompt, typed.before, typed.after))
+}
+
+fn listed(choices: &Choices) -> String {
+    let list = ChoiceList {
+        filter: None,
+        choices: Some(choices.clone()),
+        legend: Legend::default(),
+    };
+    via_surco(&Block::ChoiceList(list), Page::default())
+}
+
 /// A survey `depth` sections deep, written as `page` says: the blocks it says, one after
 /// another, a blank line between two.
 pub(super) fn survey(survey: &Survey, depth: usize, page: Page) -> String {
-    let written: Vec<String> = (survey.blocks(GLYPHS).iter())
+    let written: Vec<String> = crate::adapt::survey_blocks(survey, GLYPHS)
+        .iter()
         .map(|said| block(said, depth, page))
         .collect();
     written.join("\n\n")
@@ -69,25 +85,5 @@ pub(super) fn form(form: &Form) -> String {
         parts.push(rows(&foot.said));
     }
     parts.retain(|part| !part.trim().is_empty());
-    parts.join("\n\n")
-}
-
-/// What was typed to narrow the list, the rows it leaves or that it leaves none, and
-/// its keys, each a paragraph of its own.
-pub(super) fn choice_list(list: &ChoiceList) -> String {
-    let mut parts: Vec<String> = list
-        .filter
-        .as_deref()
-        .map(|filter| format!("filter **{}**", plain_text(filter)))
-        .into_iter()
-        .collect();
-    parts.push(match &list.choices {
-        Some(choices) => listed(choices),
-        None => "nothing matches".to_string(),
-    });
-    let keys = screen::legend(&list.legend);
-    if !keys.is_empty() {
-        parts.push(keys);
-    }
     parts.join("\n\n")
 }

@@ -27,17 +27,23 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, stdout, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use crossterm::event::{Event, EventStream};
+use crossterm::event::Event;
+#[cfg(not(unix))]
+use crossterm::event::EventStream;
+#[cfg(not(unix))]
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use surco::components::ScreenLaid;
 use surco::look::{Look, Width};
-use surco::paint::{BELL, SYNC_BEGIN, SYNC_END};
+use surco::paint::BELL;
 use surco::surface::Terminal;
+use surco_tui::{
+    keys, layout, Exit, FullScreen, Room as LayoutRoom, Synchronized, TerminalFailure, WindowTitle,
+};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::time::MissedTickBehavior;
 use yunta_core::Clock;
@@ -45,9 +51,6 @@ use yunta_ui::prompt::Stroke;
 use yunta_ui::{Address, Input, Performer, Request, Room, State};
 
 use crate::drawn::drawn;
-use crate::full_screen::{FullScreen, WindowTitle};
-use crate::keys;
-use crate::layout;
 
 /// The application at a terminal, with what it is handed to run: the performer that
 /// carries its work out, the look it draws in, the clock it reads the time from, what
@@ -59,49 +62,6 @@ pub struct Application {
     show_page: fn(&Address) -> std::io::Result<()>,
     /// Whether calling the person rings the terminal's bell: whether they asked for one.
     bell: bool,
-}
-
-/// How the application ended: left, interrupted by Ctrl-C, or asked to end by what the
-/// binary handed in, with what asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exit<E> {
-    Left,
-    Interrupted,
-    AskedToEnd(E),
-}
-
-/// How the terminal failed the application, with what it said. Not how the application
-/// ended ([`Exit`]): the person or the process ends it; this, the terminal.
-#[derive(Debug)]
-pub enum TerminalFailure {
-    /// The terminal would not be held: it refused raw mode or its other screen, or did not
-    /// say its size. Nothing was drawn, so the binary can print as off a terminal.
-    Unheld(io::Error),
-    /// A write, a read or a stop failed once the application was open. The terminal was
-    /// given back.
-    Lost(io::Error),
-}
-
-impl std::fmt::Display for TerminalFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TerminalFailure::Unheld(error) => write!(f, "the terminal would not be held: {error}"),
-            TerminalFailure::Lost(error) => {
-                write!(
-                    f,
-                    "the terminal failed while the application was open: {error}"
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for TerminalFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            TerminalFailure::Unheld(error) | TerminalFailure::Lost(error) => Some(error),
-        }
-    }
 }
 
 impl Application {
@@ -139,6 +99,58 @@ impl Application {
     }
 
     /// The loop on the terminal `held`, from the application `opened` until it ends.
+    #[cfg(unix)]
+    async fn held<E>(
+        &self,
+        (mut full_screen, mut terminal, drawing): (FullScreen, Drawing, Synchronized),
+        opened: (State, Vec<Request>),
+        asked_to_end: impl Future<Output = E>,
+    ) -> io::Result<Exit<E>> {
+        let (inputs, mut answered) = mpsc::unbounded_channel();
+        let (_reader_guard, mut events) = crate::unix_events::spawn_reader()?;
+        let mut cadence = tokio::time::interval(State::TIME_EVERY);
+        cadence.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let (mut state, asked) = opened;
+        let mut running = Running::new(self, inputs, drawing, full_screen.window_title());
+        if let Some(exit) = running.carried_out(&mut state, asked, false) {
+            return Ok(exit);
+        }
+        tokio::pin!(asked_to_end);
+        loop {
+            if let Some(exit) = running.draw(&mut terminal, &mut state, &mut stdout())? {
+                return Ok(exit);
+            }
+            let arrived = tokio::select! {
+                ended = &mut asked_to_end => return Ok(Exit::AskedToEnd(ended)),
+                event = events.recv() => match event {
+                    Some(Ok(event)) => Arrived::Event(event),
+                    Some(Err(error)) => return Err(error),
+                    None => return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "terminal event stream closed",
+                    )),
+                },
+                Some(input) = answered.recv() => Arrived::Input(input),
+                _ = cadence.tick() => Arrived::Input(Input::Time(self.clock.now())),
+            };
+            let mut arrivals = vec![arrived];
+            while let Ok(ev) = events.try_recv() {
+                arrivals.push(Arrived::Event(ev?));
+            }
+            while let Ok(input) = answered.try_recv() {
+                arrivals.push(Arrived::Input(input));
+            }
+            for arrived in arrivals {
+                let held = (&mut full_screen, &mut terminal);
+                if let Some(exit) = running.arrived(&mut state, arrived, held)? {
+                    return Ok(exit);
+                }
+            }
+        }
+    }
+
+    /// The loop on the terminal `held`, from the application `opened` until it ends.
+    #[cfg(not(unix))]
     async fn held<E>(
         &self,
         (mut full_screen, mut terminal, drawing): (FullScreen, Drawing, Synchronized),
@@ -150,16 +162,7 @@ impl Application {
         let mut cadence = tokio::time::interval(State::TIME_EVERY);
         cadence.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let (mut state, asked) = opened;
-        let mut running = Running {
-            application: self,
-            inputs,
-            drawing,
-            room: Room::Enough,
-            laid: None,
-            on_screen: None,
-            title: full_screen.window_title(),
-            ringing: false,
-        };
+        let mut running = Running::new(self, inputs, drawing, full_screen.window_title());
         if let Some(exit) = running.carried_out(&mut state, asked, false) {
             return Ok(exit);
         }
@@ -224,7 +227,25 @@ struct Running<'a> {
     ringing: bool,
 }
 
-impl Running<'_> {
+impl<'a> Running<'a> {
+    fn new(
+        application: &'a Application,
+        inputs: UnboundedSender<Input>,
+        drawing: Synchronized,
+        title: WindowTitle,
+    ) -> Self {
+        Self {
+            application,
+            inputs,
+            drawing,
+            room: Room::Enough,
+            laid: None,
+            on_screen: None,
+            title,
+            ringing: false,
+        }
+    }
+
     /// What `arrived` does: a key or a paste handed in as strokes, Ctrl-Z suspending with
     /// the screen drawn whole after it, an input handed in; with each request carried out.
     /// How the application ended, where it did.
@@ -311,7 +332,10 @@ impl Running<'_> {
         let mut title = None;
         let mut room = self.room;
         let completed = terminal.draw(|frame| {
-            room = layout::room(frame.area());
+            room = match layout::room(frame.area()) {
+                LayoutRoom::Enough => Room::Enough,
+                LayoutRoom::Short => Room::Short,
+            };
             let columns = usize::from(layout::inner_columns(frame.area().width));
             let screen = state.screen(&Look {
                 width: Width::exact(columns),
@@ -355,58 +379,6 @@ impl Running<'_> {
 fn drawn_afresh(terminal: &mut Drawing) -> io::Result<()> {
     let size = terminal.size()?;
     terminal.resize(Rect::from((Position::ORIGIN, size)))
-}
-
-/// What a drawing writes, held until it ends, then written to the terminal whole as one
-/// synchronized update, or discarded where the drawing changed no cell. The backend writes
-/// into it and the loop writes it out: two handles on one hold.
-#[derive(Clone, Default)]
-struct Synchronized {
-    drawing: Arc<Mutex<Vec<u8>>>,
-}
-
-impl Synchronized {
-    /// The drawing held, written whole to `out` and the hold emptied.
-    fn written(&self, out: &mut impl Write) -> io::Result<()> {
-        let mut drawing = self
-            .drawing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if drawing.is_empty() {
-            return Ok(());
-        }
-        out.write_all(SYNC_BEGIN.as_bytes())
-            .and_then(|()| out.write_all(&drawing))
-            .and_then(|()| out.write_all(SYNC_END.as_bytes()))
-            .and_then(|()| out.flush())?;
-        drawing.clear();
-        Ok(())
-    }
-}
-
-impl Synchronized {
-    /// What the drawing held, dropped unwritten.
-    fn discarded(&self) {
-        self.drawing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-}
-
-impl Write for Synchronized {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.drawing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    /// Nothing reaches the terminal until the drawing ends.
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

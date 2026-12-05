@@ -16,7 +16,14 @@
 //! above them gives way, then what stands under them, and at the last the row pointed at
 //! stands alone with what counts the rest: what a key acts on never leaves sight.
 
-use super::{closed_up, Spacing, Terminal};
+use super::{Spacing, Terminal};
+
+fn closed_up(mut lines: Vec<Line>, spacing: Spacing) -> Vec<Line> {
+    if spacing == Spacing::Close {
+        lines.retain(|line| !line.text().is_empty());
+    }
+    lines
+}
 use crate::components::{Laid, Runs};
 use crate::doc::{Block, Doc};
 use crate::line::{Hidden, Line};

@@ -1,7 +1,7 @@
 //! The row that says what a watched run comes to.
 
 use surco::line::Tone;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use surco::words::Standing;
 use yunta_core::events::{NodeWait, PauseReason};
 use yunta_core::{NodeId, RunId};

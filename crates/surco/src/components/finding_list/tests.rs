@@ -10,6 +10,7 @@ use crate::glyphs::Mark;
 use crate::golden::{assert_golden, Environment, ENVIRONMENTS};
 use crate::line::{Fill, Line, Tone};
 use crate::look::{Look, Width};
+use crate::paint::PaintExt;
 use crate::surface::{Html, Markdown, Surface, Terminal};
 use crate::width::cell_width;
 
@@ -66,7 +67,7 @@ pub(crate) fn answered() -> FindingList {
 fn drawn(list: FindingList, environment: &Environment, cells: usize) -> Vec<Line> {
     let look = Look {
         width: Width::exact(cells),
-        ..Look::of(environment)
+        ..crate::look::of(environment)
     };
     Terminal::on(look).lines(&Doc::new().with(list))
 }

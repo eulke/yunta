@@ -297,7 +297,7 @@ fn a_plan_under_review_matches_its_goldens() {
         assert_fits(&doc, environment);
     }
     for environment in &ENVIRONMENTS {
-        let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+        let drawn = Terminal::on(surco::look::of(environment)).draw(&doc);
         assert_golden(&environment.golden(&goldens(), "plan-review"), &drawn);
     }
 }

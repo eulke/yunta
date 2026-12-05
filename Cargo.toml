@@ -105,6 +105,13 @@ ulid = "3"
 unicode-width = "0.2"
 uuid = "1"
 vt100 = "0.18"
+surco-tokens = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0", features = ["serde"] }
+surco-core = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+surco-cli = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0", default-features = false }
+surco-markdown = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+surco-web = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+surco-tui = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+surco-test = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0", default-features = false }
 
 # Lints apply to every crate, tests included, through `[lints]
 # workspace = true` in each manifest.

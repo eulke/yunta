@@ -59,4 +59,12 @@ impl Decision {
         };
         commands.get(&option.id).cloned()
     }
+
+    /// The heading introducing `otherwise` on HTML and Markdown surfaces.
+    pub(crate) fn otherwise_title(&self) -> &str {
+        match &self.chosen {
+            Chosen::Here { .. } => "or",
+            Chosen::OnTheForge { elsewhere, .. } => elsewhere.as_str(),
+        }
+    }
 }

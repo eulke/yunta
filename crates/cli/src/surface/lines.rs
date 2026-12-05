@@ -18,7 +18,7 @@ use std::io::Write;
 use surco::glyphs::Glyphs;
 use surco::look::Look;
 use surco::motion::Motion;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use yunta_core::RunId;
 use yunta_render::chronicle;
 use yunta_replay::frame::Moment;

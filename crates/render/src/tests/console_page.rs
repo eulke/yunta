@@ -67,7 +67,7 @@ pub(super) fn greet_escalation(review: &PlanReview) -> GateWaitingPayload {
 pub(super) fn unpainted(environment: &Environment) -> Look {
     Look {
         paint: Paint::Plain,
-        ..Look::of(environment)
+        ..surco::look::of(environment)
     }
 }
 
@@ -134,7 +134,7 @@ fn a_gate_s_page_at_a_terminal_matches_its_goldens() {
     }
     for environment in &ENVIRONMENTS {
         let page = console_page();
-        let drawn = Terminal::on(Look::of(environment)).draw(&page);
+        let drawn = Terminal::on(surco::look::of(environment)).draw(&page);
         assert_golden(&environment.golden(&gate_goldens(), "console"), &drawn);
     }
 }

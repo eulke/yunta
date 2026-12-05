@@ -1,5 +1,7 @@
 //! A decision held in place at a terminal, and the list it is answered from.
 
+pub use surco_core::components::{ChoiceRow, Choices, TypedRow};
+
 use super::Legend;
 
 /// A question a person answers here and now, with keys.
@@ -36,54 +38,6 @@ pub enum CardBody {
     /// A round of questions, in order, one of them answered at a time: a list open on it
     /// takes the lines the other rows leave, which only one list can.
     Round(Vec<RoundRow>),
-}
-
-/// A list with one row pointed at.
-pub struct Choices {
-    pub rows: Vec<ChoiceRow>,
-    pub at: usize,
-}
-
-/// One option of a list: what it is picked by, what it does and what choosing it
-/// costs, where those are said, and the key the screen under the list takes it by, where
-/// one does.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChoiceRow {
-    pub name: String,
-    pub said: Option<String>,
-    pub cost: Option<String>,
-    /// The key the screen under the list does the same by: a palette's act, beside what it
-    /// does and before the command that does it at a shell. A list whose rows carry keys
-    /// lays its rows out in those three columns where its width holds them.
-    pub key: Option<String>,
-}
-
-impl Choices {
-    /// Whether any of its rows carries a key, and so the list stands in three columns.
-    pub fn keyed(&self) -> bool {
-        self.rows.iter().any(|row| row.key.is_some())
-    }
-}
-
-/// The row words are being typed on: the one line asked of a person, wherever it is
-/// asked. Not a list narrowed by typing, whose filter stands on a row of the list's own.
-pub struct TypedRow {
-    /// What opens the row where it is written on one line, as Markdown and a page write
-    /// it: `> `. A terminal draws the row in a box instead.
-    pub prompt: String,
-    /// The words before the cursor, whole: a surface shows what fits, as a
-    /// terminal's box shows the part of them around the cursor.
-    pub before: String,
-    /// The words after the cursor, whole.
-    pub after: String,
-}
-
-impl TypedRow {
-    /// Whether nothing is typed on the row, before the cursor or after it: where what is
-    /// asked of the words, or a placeholder, stands in their place.
-    pub fn is_empty(&self) -> bool {
-        self.before.is_empty() && self.after.is_empty()
-    }
 }
 
 /// One question of a round.

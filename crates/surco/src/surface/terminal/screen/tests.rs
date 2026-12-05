@@ -9,6 +9,7 @@ use crate::glyphs::Mark;
 use crate::golden::{assert_golden, Environment, ENVIRONMENTS};
 use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
+use crate::paint::PaintExt;
 use crate::surface::Terminal;
 use crate::width::cell_width;
 use crate::words::Standing;
@@ -21,7 +22,7 @@ fn goldens() -> PathBuf {
 fn on(environment: &Environment, cells: usize) -> Terminal {
     Terminal::on(Look {
         width: Width::exact(cells),
-        ..Look::of(environment)
+        ..crate::look::of(environment)
     })
 }
 

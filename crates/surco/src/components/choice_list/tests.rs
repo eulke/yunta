@@ -12,7 +12,12 @@ use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
 use crate::motion::Motion;
 use crate::paint::Paint;
+use crate::surface::terminal::Placed;
 use crate::surface::{Html, Markdown, Surface, Terminal};
+
+fn drawn(list: &ChoiceList, look: &Look, rows: usize) -> Placed {
+    Terminal::on(*look).cli().draw_choice_list(list, rows)
+}
 
 fn goldens() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/choice_list")
@@ -49,7 +54,7 @@ fn a_choice_list_matches_its_goldens_on_every_surface() {
     assert_golden(&goldens().join("shapes.md"), &Markdown.draw(&doc));
     assert_golden(&goldens().join("shapes.html"), &Html.body(&doc));
     for environment in ENVIRONMENTS.iter().chain(&RICH) {
-        let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+        let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
         assert_golden(&environment.golden(&goldens(), "shapes"), &drawn);
     }
 }
@@ -63,7 +68,7 @@ fn a_list_the_filter_empties_says_nothing_matches() {
     };
     let doc = Doc::new().with(empty);
     assert!(Markdown.draw(&doc).contains("nothing matches"));
-    let look = Look::of(&ENVIRONMENTS[0]);
+    let look = crate::look::of(&ENVIRONMENTS[0]);
     let drawn = Terminal::on(look).draw(&doc);
     assert!(drawn.contains("nothing matches"), "{drawn}");
 }
@@ -72,11 +77,11 @@ fn a_list_the_filter_empties_says_nothing_matches() {
 /// its keys give way, and the row pointed at stays.
 #[test]
 fn a_list_short_of_rows_keeps_to_them_and_its_keys_give_way() {
-    let look = Look::of(&ENVIRONMENTS[1]);
+    let look = crate::look::of(&ENVIRONMENTS[1]);
     for rows in [1, 3] {
-        let drawn = shapes().drawn(&look, rows);
-        let text: Vec<String> = drawn.lines.iter().map(Line::text).collect();
-        assert!(drawn.lines.len() <= rows, "{rows} rows: {text:#?}");
+        let placed = drawn(&shapes(), &look, rows);
+        let text: Vec<String> = placed.lines.iter().map(Line::text).collect();
+        assert!(placed.lines.len() <= rows, "{rows} rows: {text:#?}");
         if rows == 3 {
             assert!(
                 text.iter().any(|line| line.contains("lint-fix")),
@@ -119,7 +124,7 @@ fn region(glyphs: Glyphs, cells: usize) -> Look {
 
 /// `list` held in `rows` rows of a region `cells` wide: each row's text.
 fn held(list: &ChoiceList, cells: usize, rows: usize) -> Vec<String> {
-    list.drawn(&region(Glyphs::Unicode, cells), rows)
+    drawn(list, &region(Glyphs::Unicode, cells), rows)
         .lines
         .iter()
         .map(Line::text)
@@ -166,7 +171,7 @@ fn a_list_scrolled_past_its_first_row_says_how_many_stand_above_it() {
 #[test]
 fn the_first_row_says_what_was_typed_or_that_typing_filters() {
     let mut list = named(&["staging", "production"], 0);
-    let rows = list.drawn(&region(Glyphs::Unicode, 40), usize::MAX).lines;
+    let rows = drawn(&list, &region(Glyphs::Unicode, 40), usize::MAX).lines;
     assert_eq!(rows[0].text(), " ▸ type to filter");
     assert_eq!(
         rows[0].spans().last().map(|span| span.tone),
@@ -174,7 +179,7 @@ fn the_first_row_says_what_was_typed_or_that_typing_filters() {
     );
     assert_eq!(rows[1].text(), "");
     list.filter = Some("pro".to_string());
-    let rows = list.drawn(&region(Glyphs::Ascii, 40), usize::MAX).lines;
+    let rows = drawn(&list, &region(Glyphs::Ascii, 40), usize::MAX).lines;
     assert_eq!(rows[0].text(), " * pro");
     assert_eq!(
         rows[0].spans().last().map(|span| span.tone),
@@ -189,15 +194,15 @@ fn the_first_row_says_what_was_typed_or_that_typing_filters() {
 fn the_cursor_stands_where_typing_lands_on_the_first_row() {
     let mut list = named(&["staging", "production"], 0);
     for cells in [120, 60] {
-        let placed = list.drawn(&region(Glyphs::Unicode, cells), usize::MAX);
+        let placed = drawn(&list, &region(Glyphs::Unicode, cells), usize::MAX);
         assert_eq!(placed.cursor, Some((0, 3)), "{cells} cells, nothing typed");
     }
     list.filter = Some("pro".to_string());
     for cells in [120, 60] {
-        let placed = list.drawn(&region(Glyphs::Ascii, cells), usize::MAX);
+        let placed = drawn(&list, &region(Glyphs::Ascii, cells), usize::MAX);
         assert_eq!(placed.cursor, Some((0, 6)), "{cells} cells, `pro` typed");
     }
-    let short = list.drawn(&region(Glyphs::Unicode, 60), 2);
+    let short = drawn(&list, &region(Glyphs::Unicode, 60), 2);
     assert_eq!(short.cursor, Some((0, 6)), "short of rows, the row stays");
 }
 

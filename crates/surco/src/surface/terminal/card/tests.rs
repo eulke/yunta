@@ -4,14 +4,14 @@
 
 use std::path::Path;
 
-use super::Said;
+use super::super::tests::{draw_card, draw_choices, draw_whole};
 use crate::components::{Card, CardBody, ChoiceRow, Choices, Legend, TypedRow};
 use crate::figures::files_moving;
 use crate::glyphs::Glyphs;
 use crate::golden::{assert_golden, ENVIRONMENTS, RICH};
 use crate::line::{Fill, Tone};
 use crate::look::{Look, Width};
-use crate::paint::Paint;
+use crate::paint::{Paint, PaintExt};
 use crate::width::cell_width;
 
 fn row(name: &str, said: Option<&str>, cost: Option<&str>) -> ChoiceRow {
@@ -92,7 +92,7 @@ fn look(glyphs: Glyphs, cells: usize) -> Look {
 }
 
 fn drawn(card: &Card, look: &Look) -> Vec<String> {
-    card.drawn(look, usize::MAX)
+    draw_card(card, look, usize::MAX)
         .lines
         .iter()
         .map(|line| line.text())
@@ -174,7 +174,7 @@ fn ascii_draws_its_own_edge_and_pointer() {
 fn a_field_opens_under_every_option_with_the_cursor_on_it() {
     let mut card = card(saying(("keep the ", "lock"), None), Glyphs::Unicode);
     card.legend = Legend::new().key("enter", "send it").key("esc", "go back");
-    let placed = card.drawn(&look(Glyphs::Unicode, 80), usize::MAX);
+    let placed = draw_card(&card, &look(Glyphs::Unicode, 80), usize::MAX);
     let rows: Vec<String> = placed.lines.iter().map(|line| line.text()).collect();
     let level = "─".repeat(76);
     assert_eq!(
@@ -203,7 +203,7 @@ fn a_field_opens_under_every_option_with_the_cursor_on_it() {
 #[test]
 fn a_refused_answer_is_said_under_its_field() {
     let body = saying(("", ""), Some("this option needs an answer"));
-    let placed = card(body, Glyphs::Unicode).drawn(&look(Glyphs::Unicode, 80), usize::MAX);
+    let placed = draw_whole(&card(body, Glyphs::Unicode), &look(Glyphs::Unicode, 80));
     let rows: Vec<String> = placed.lines.iter().map(|line| line.text()).collect();
     let asked = format!("▎ │ what should change?{} │", " ".repeat(55));
     assert_eq!(rows[8], asked);
@@ -220,7 +220,7 @@ fn a_row_says_only_what_it_has() {
         rows: vec![row("yes", None, None), row("no", None, Some("stops here"))],
         at: 0,
     };
-    let lines = choices.lines(&look(Glyphs::Unicode, 80), 80, usize::MAX, Said::Wrapped);
+    let lines = draw_choices(choices, &look(Glyphs::Unicode, 80), usize::MAX);
     let texts: Vec<String> = lines.iter().map(|line| line.text()).collect();
     assert_eq!(texts, ["▸ yes", "  no   stops here"]);
     assert_eq!(
@@ -239,7 +239,7 @@ fn a_long_list_shows_the_rows_around_the_pointer_and_counts_the_rest() {
             .into(),
         at: 4,
     };
-    let lines = choices.lines(&look(Glyphs::Unicode, 80), 80, 3, Said::Wrapped);
+    let lines = draw_choices(choices, &look(Glyphs::Unicode, 80), 3);
     let texts: Vec<String> = lines.iter().map(|line| line.text()).collect();
     assert_eq!(texts, ["  c", "  d", "▸ e", "… 2 more options"]);
 }
@@ -367,7 +367,7 @@ fn shortest_of_all_the_keys_give_way_before_the_question() {
 
 /// `card` in `rows` rows of a line 80 cells wide: each row's text.
 fn in_rows(card: &Card, rows: usize) -> Vec<String> {
-    card.drawn(&look(Glyphs::Unicode, 80), rows)
+    draw_card(card, &look(Glyphs::Unicode, 80), rows)
         .lines
         .iter()
         .map(|line| line.text())
@@ -389,7 +389,7 @@ fn a_long_question_keeps_its_first_row_on_a_short_narrow_terminal() {
     asked.question =
         "Plan and its tests registered, with every change it makes and each risk it takes?"
             .to_string();
-    let placed = asked.drawn(&look(Glyphs::Unicode, 40), 9);
+    let placed = draw_card(&asked, &look(Glyphs::Unicode, 40), 9);
     let rows: Vec<String> = placed.lines.iter().map(|line| line.text()).collect();
     assert!(rows.len() <= 9, "{rows:#?}");
     assert!(rows[0].starts_with("▎ ◆ Plan and its tests"), "{rows:#?}");
@@ -399,16 +399,18 @@ fn a_long_question_keeps_its_first_row_on_a_short_narrow_terminal() {
 /// The box a field is typed in spans what the card's edge leaves of the line.
 #[test]
 fn a_fields_box_spans_what_the_edge_leaves() {
-    assert_eq!(Card::typed_room(&look(Glyphs::Unicode, 80)), 78);
+    assert_eq!(look(Glyphs::Unicode, 80).width.cells() - 2, 78);
 }
 
 /// Every row is the decision's: tinted where a layer draws fills, its edge in the
 /// person's tone, and the row pointed at set apart.
 #[test]
 fn every_row_is_tinted_and_the_row_pointed_at_is_set_apart() {
-    let lines = card(choosing(1, None), Glyphs::Unicode)
-        .drawn(&look(Glyphs::Unicode, 80), usize::MAX)
-        .lines;
+    let lines = draw_whole(
+        &card(choosing(1, None), Glyphs::Unicode),
+        &look(Glyphs::Unicode, 80),
+    )
+    .lines;
     for line in &lines {
         assert_eq!(line.spans()[0].tone, Tone::NeedsYou, "{}", line.text());
     }
@@ -433,14 +435,13 @@ fn every_row_is_tinted_and_the_row_pointed_at_is_set_apart() {
 fn a_card_matches_its_goldens_in_every_environment() {
     let goldens = Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/card");
     for environment in ENVIRONMENTS.iter().chain(&RICH) {
-        let look = Look::of(environment);
+        let look = crate::look::of(environment);
         let then = format!(
             "review {times}2, conform {arrow} ship",
             arrow = look.glyphs.arrow(),
             times = look.glyphs.times(),
         );
-        let drawn: String = card(choosing(0, Some(&then)), look.glyphs)
-            .drawn(&look, usize::MAX)
+        let drawn: String = draw_whole(&card(choosing(0, Some(&then)), look.glyphs), &look)
             .lines
             .iter()
             .map(|line| look.paint.line(line) + "\n")

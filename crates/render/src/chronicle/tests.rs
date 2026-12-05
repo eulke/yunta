@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use surco::paint::PaintExt;
+
 use yunta_core::events::{
     AgentMessagePayload, BaselineCapturedPayload, BaselineOrigin, BaselineResults,
     CapabilityDegradedPayload, CriteriaCheckedPayload, CriterionResult, EventBody, EventPayload,

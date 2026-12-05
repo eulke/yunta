@@ -40,7 +40,7 @@ fn the_status_page_matches_its_goldens_at_every_depth() {
     for case in &cases() {
         for (depth, named) in DEPTHS {
             for environment in &ENVIRONMENTS {
-                let look = Look::of(environment);
+                let look = surco::look::of(environment);
                 assert_golden(
                     &environment.golden(&goldens(), &format!("{}.{named}", case.name)),
                     &draw(&case.page(RunScope::Status, depth), &look),
@@ -108,7 +108,7 @@ fn a_glance_at_sixty_columns_fits_twenty_rows_beside_its_decision() {
     for case in &cases() {
         let drawn = draw(
             &case.page(RunScope::Status, Depth::Glance),
-            &Look::of(narrow),
+            &surco::look::of(narrow),
         );
         // A decision is as long as its menu: what the glance owes is the
         // run above it.

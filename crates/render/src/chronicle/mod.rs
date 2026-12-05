@@ -34,7 +34,7 @@ use surco::components::Whole;
 use surco::doc::{Block, Depth, Doc};
 use surco::figures::duration;
 use surco::glyphs::{Glyphs, Mark};
-use surco::line::{Line, Tone};
+use surco::line::Line;
 use surco::look::Look;
 use surco::text::one_line;
 use yunta_core::events::{gates, node, run};
@@ -173,7 +173,10 @@ pub fn line(moment: &Moment, look: &Look) -> Line {
     let said = say(moment, look.glyphs);
     let line = match said.mark {
         Some(mark) => Line::new()
-            .push(Tone::of(mark), look.glyphs.mark(mark).to_string())
+            .push(
+                surco::line::tone_of(mark),
+                look.glyphs.mark(mark).to_string(),
+            )
             .plain(" "),
         None => Line::new(),
     };

@@ -11,7 +11,7 @@ use std::ffi::OsString;
 
 use clap::{ArgMatches, Command, CommandFactory};
 use surco::line::Tone;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use surco::width::{GAP, INDENT};
 use yunta_core::step::{Arg, NextStep, Reach};
 use yunta_render::command;

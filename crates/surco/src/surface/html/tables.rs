@@ -63,6 +63,8 @@ fn toned(tone: Tone, text: &str) -> String {
         (Some(class), _) => format!(r#"<span class="{class}">{text}</span>"#),
         (None, Tone::Strong) => format!("<b>{text}</b>"),
         (None, Tone::Command) => format!(r#"<code class="command">{text}</code>"#),
+        (None, Tone::Added) => format!("<ins>{text}</ins>"),
+        (None, Tone::Removed) => format!("<del>{text}</del>"),
         (None, _) => text.to_string(),
     }
 }
@@ -107,7 +109,11 @@ fn cell_html(cell: &Cell, holds: Holds) -> String {
     let text = match holds {
         Holds::Id => text::esc(&cell.text),
         Holds::State | Holds::Words | Holds::Figure | Holds::Rest | Holds::Prose => {
-            text::words(&cell.text)
+            if cell.tone == Tone::Command {
+                text::esc(&cell.text).replace('\n', "<br>")
+            } else {
+                text::words(&cell.text)
+            }
         }
     };
     toned(cell.tone, &text)
@@ -141,7 +147,7 @@ fn run_row(run: &RunLine) -> String {
     let state = format!(
         "{pointer}{} {}{picked}",
         text::mark(mark),
-        toned(Tone::of(mark), run.standing.word())
+        toned(mark.tone(), run.standing.word())
     );
     let cells = [
         element("td", Some("state"), &state),
@@ -195,11 +201,20 @@ fn whole_output(whole: &Whole) -> String {
             r#"<div class="steps">{} <span class="does">whole output</span></div>"#,
             text::command(command)
         ),
-        Whole::File { shown, path } => format!(
-            r#"<p class="above">whole output: <a href="{}"><code>{}</code></a></p>"#,
-            text::esc(&crate::line::file_url(path)),
-            text::esc(shown)
-        ),
+        Whole::File { shown, path } => {
+            let file_uri = crate::line::file_url(path);
+            match text::sanitize_url(&file_uri) {
+                Some(safe) => format!(
+                    r#"<p class="above">whole output: <a href="{}"><code>{}</code></a></p>"#,
+                    text::esc(&safe),
+                    text::esc(shown)
+                ),
+                None => format!(
+                    r#"<p class="above">whole output: <code>{}</code></p>"#,
+                    text::esc(shown)
+                ),
+            }
+        }
     }
 }
 

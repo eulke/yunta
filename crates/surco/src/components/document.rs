@@ -3,27 +3,11 @@
 //! the same mark, and a file's code, with what it is to the code that
 //! stands where it goes when a reader is told.
 
+pub use surco_core::code::{Against, Marks, Part};
+pub use surco_core::components::{Lead, Marked, Note, Prose, Title};
+
 use crate::doc::Block;
-use crate::glyphs::Mark;
 use crate::line::Line;
-
-/// What a whole document is, before anything it says: its name, and the
-/// facts it states beside it. A line too narrow for all of them breaks
-/// between two facts, never inside one, and goes on under the first fact.
-pub struct Title {
-    pub name: Line,
-    pub facts: Vec<String>,
-}
-
-impl Title {
-    /// A title that is its name alone.
-    pub fn named(name: Line) -> Self {
-        Title {
-            name,
-            facts: Vec::new(),
-        }
-    }
-}
 
 /// A section a reader opens when they want what it holds: a task's card
 /// under its step, a proof under its heading. A surface that folds draws
@@ -38,37 +22,6 @@ pub struct Section {
     pub lead: Option<Lead>,
     pub title: Line,
     pub blocks: Vec<Block>,
-}
-
-/// What leads a section's title: the mark its subject carries — a
-/// finding's severity — its place in a numbered list, or the pointer of
-/// sections a person moves through. A title too long for its line goes on
-/// past it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lead {
-    Mark(Mark),
-    Ordinal(usize),
-    /// The pointer, drawn where it is `on`: a terminal keeps its place before
-    /// every other section of the list so their titles stand in line, as the
-    /// pointer of a list of runs does; a file draws it before the one pointed
-    /// at alone.
-    Pointer {
-        on: bool,
-    },
-}
-
-/// A paragraph, wrapped to the line by whoever draws it.
-pub struct Prose(pub String);
-
-/// A remark beside what a page says: true and worth saying, and not what
-/// its reader came for. A terminal says it muted, a file in italics.
-pub struct Note(pub String);
-
-/// Items that each carry the same mark: the risks a plan runs, what it
-/// leaves out.
-pub struct Marked {
-    pub mark: Mark,
-    pub items: Vec<String>,
 }
 
 /// A file's code, or what of it a reader is shown: where it is, what it
@@ -91,54 +44,6 @@ pub struct Code {
     /// reader is told: said under its lines with its size, and marked in its
     /// words where it modifies that code.
     pub against: Option<Against>,
-}
-
-/// What code a reader is shown is to the code that stands where it goes
-/// today.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Against {
-    /// Nothing stands there: all of it is new.
-    New,
-    /// What stands there reads the same, word for word.
-    Unchanged,
-    /// It changes what stands there: its lines with the words it puts in and
-    /// takes out marked, or `None` where the two are too long to compare
-    /// word by word.
-    Modified(Option<Marks>),
-    /// Something of its name stands there, in code that is not compared.
-    Uncompared,
-}
-
-impl Against {
-    /// The words a reader is told it in: `new`, `unchanged`, `modified`,
-    /// `modified, too long to mark`, `exists, not compared`.
-    pub fn word(&self) -> &'static str {
-        match self {
-            Against::New => "new",
-            Against::Unchanged => "unchanged",
-            Against::Modified(Some(_)) => "modified",
-            Against::Modified(None) => "modified, too long to mark",
-            Against::Uncompared => "exists, not compared",
-        }
-    }
-}
-
-/// Code read against the code it changes, word by word: each of its lines
-/// as the parts it reads in, one entry a line of the code's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Marks {
-    pub lines: Vec<Vec<Part>>,
-}
-
-/// A run of a modified line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Part {
-    /// Text the code keeps of today's, or what stands between words.
-    Kept(String),
-    /// Words the code puts in, with what stands between them.
-    Added(String),
-    /// Words of today's code it takes out, where they stood.
-    Removed(String),
 }
 
 impl Code {

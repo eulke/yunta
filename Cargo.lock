@@ -2668,6 +2668,95 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "surco-cli"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "clap",
+ "crossterm",
+ "nix 0.32.0",
+ "surco-core",
+ "surco-tokens",
+]
+
+[[package]]
+name = "surco-core"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "clap",
+ "serde",
+ "strsim",
+ "surco-tokens",
+ "unicode-width",
+]
+
+[[package]]
+name = "surco-desktop"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "surco-core",
+ "surco-tokens",
+]
+
+[[package]]
+name = "surco-markdown"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "surco-core",
+ "surco-tokens",
+]
+
+[[package]]
+name = "surco-test"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "crossterm",
+ "surco-cli",
+ "surco-core",
+ "surco-desktop",
+ "surco-markdown",
+ "surco-tokens",
+ "surco-tui",
+ "surco-web",
+ "tempfile",
+ "vt100 0.18.1",
+]
+
+[[package]]
+name = "surco-tokens"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "surco-tui"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "crossterm",
+ "nix 0.32.0",
+ "ratatui",
+ "surco-cli",
+ "surco-core",
+ "surco-tokens",
+]
+
+[[package]]
+name = "surco-web"
+version = "0.1.0"
+source = "git+https://github.com/eulke/surco?tag=v0.1.0#d66b2e8a7a90231307abd91409986bbb94fb7b2e"
+dependencies = [
+ "surco-core",
+ "surco-tokens",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3604,10 +3693,10 @@ dependencies = [
  "console",
  "indicatif",
  "jiff",
- "nix 0.32.0",
  "rmcp",
  "serde",
  "serde_json",
+ "surco-cli",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3819,7 +3908,11 @@ version = "0.0.5"
 dependencies = [
  "clap",
  "serde",
- "strsim",
+ "surco-cli",
+ "surco-core",
+ "surco-markdown",
+ "surco-test",
+ "surco-tokens",
  "tempfile",
  "unicode-width",
 ]
@@ -3885,6 +3978,7 @@ dependencies = [
  "futures",
  "nix 0.32.0",
  "ratatui",
+ "surco-tui",
  "tempfile",
  "tokio",
  "yunta-api",

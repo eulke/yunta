@@ -1,7 +1,7 @@
 use super::*;
 use crate::doc::Doc;
 use crate::glyphs::Glyphs;
-use crate::line::Line;
+use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
 use crate::motion::Motion;
 use crate::paint::Paint;

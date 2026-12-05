@@ -5,7 +5,6 @@
 use std::path::{Path, PathBuf};
 
 use surco::golden::{assert_golden, ENVIRONMENTS};
-use surco::look::Look;
 use surco::surface::{Markdown, Surface, Terminal};
 use yunta_core::Workflow;
 
@@ -59,7 +58,7 @@ fn the_catalog_pointed_at_matches_its_goldens_in_every_environment() {
         pointed: "lint-fix",
     };
     for environment in &ENVIRONMENTS {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         let drawn = Terminal::on(look).draw(&page.document(&look));
         assert_golden(&environment.golden(&goldens(), "pointed"), &drawn);
     }

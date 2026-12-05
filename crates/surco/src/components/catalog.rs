@@ -424,7 +424,7 @@ fn every_block_matches_its_goldens_in_every_environment() {
     assert_golden(&goldens().join("markdown/catalog.md"), &Markdown.draw(&doc));
     assert_golden(&goldens().join("html/catalog.html"), &Html.body(&doc));
     for environment in ENVIRONMENTS.iter().chain(&RICH) {
-        let look = Look::of(environment);
+        let look = crate::look::of(environment);
         let drawn = Terminal::on(look).draw(&doc);
         for line in crate::paint::strip_sgr(&drawn).lines() {
             assert!(

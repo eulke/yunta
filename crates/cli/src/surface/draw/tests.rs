@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use surco::look::Look;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use yunta_core::events::{
     EventBody, EventPayload, Failure, NodeEvent, RailFailedPayload, RailSummaryPayload, RunEvent,
     SessionEvent, StoredEvent, TokenUsage,

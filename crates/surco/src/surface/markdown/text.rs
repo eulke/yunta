@@ -53,23 +53,6 @@ fn longest_run(text: &str) -> usize {
         .unwrap_or_default()
 }
 
-/// `text` as Markdown says it as written, with a backslash before each sign
-/// Markdown would read as markup inside a line. A run of underscores
-/// between two letters or digits opens and closes nothing, so a name or a
-/// path keeps the ones it is most often written with.
-pub(super) fn literal(text: &str) -> String {
-    let signs: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    for (at, &sign) in signs.iter().enumerate() {
-        let inert = sign == '_' && joined(&signs, at);
-        if matches!(sign, '\\' | '`' | '*' | '_' | '~' | '[' | ']' | '<' | '&') && !inert {
-            out.push('\\');
-        }
-        out.push(sign);
-    }
-    out
-}
-
 /// `text` as plain text, read as written. Each `<` gets a backslash before it,
 /// so no sign opens a tag. A backslash that ends the words, ends a line or comes
 /// before a `<` is doubled, so it escapes nothing written after it. A code span
@@ -135,14 +118,6 @@ fn double_held(out: &mut String) {
 fn push_escape(out: &mut String, escape: &str) {
     double_held(out);
     out.push_str(escape);
-}
-
-/// Whether the underscore at `at` in `signs` sits between two letters or
-/// digits, where Markdown opens and closes nothing with it.
-fn joined(signs: &[char], at: usize) -> bool {
-    let worded = |beside: Option<&char>| beside.is_some_and(|sign| sign.is_alphanumeric());
-    worded(signs[..at].iter().rev().find(|before| **before != '_'))
-        && worded(signs[at..].iter().find(|after| **after != '_'))
 }
 
 /// Where the code span that `rest` opens with `run` backticks ends: after the

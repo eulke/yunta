@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use surco::golden::{assert_golden, ENVIRONMENTS};
-use surco::look::Look;
 use surco::surface::{Surface, Terminal};
 use yunta_core::{
     AdapterId, CommandName, Detected, Ecosystem, GitHubRepo, ModelName, ProbedAdapter,
@@ -169,7 +168,7 @@ fn what_init_ends_with_matches_its_goldens_in_every_environment() {
             default: case.default.as_ref(),
         };
         for environment in &ENVIRONMENTS {
-            let look = Look::of(environment);
+            let look = surco::look::of(environment);
             let drawn = Terminal::on(look).draw(&page.document(&look));
             assert_golden(&environment.golden(&goldens(), case.name), &drawn);
         }

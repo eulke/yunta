@@ -15,10 +15,7 @@ mod decision_put;
 mod line_asked;
 mod picker;
 mod plan_desk;
-mod press;
 mod round;
-mod stroke;
-mod typed_line;
 
 pub use answerable::Answerable;
 pub use deciding::{Deciding, InFront, Opens};
@@ -27,7 +24,10 @@ pub use decision_put::DecisionPut;
 pub use line_asked::LineAsked;
 pub use picker::{Alternative, Picker};
 pub use plan_desk::{Asked, Left, PlanDesk};
-pub use press::Press;
 pub use round::{Round, SettledAnswers};
-pub use stroke::Stroke;
-pub use typed_line::{Edit, Typed, TypedLine};
+pub use surco::prompt::{Edit, Press, Stroke, Typed, TypedLine};
+
+#[cfg(test)]
+mod typed_line {
+    mod tests;
+}

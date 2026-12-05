@@ -5,7 +5,7 @@ use surco::components::{DecisionOption, Region};
 use surco::doc::{Block, Doc};
 use surco::golden::{assert_golden, Environment};
 use surco::look::Look;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use surco::surface::{Surface, Terminal};
 use yunta_core::events::{ArtifactId, ResolvedRunner, StoredEvent};
 use yunta_core::{
@@ -148,7 +148,7 @@ fn folded(lines: Vec<serde_json::Value>) -> RunState {
 
 /// `blocks` drawn in `environment` as a document holds them.
 fn drawn(blocks: Vec<Block>, environment: &Environment) -> String {
-    let look = Look::of(environment);
+    let look = surco::look::of(environment);
     Terminal::on(look).draw(&Doc::new().with_all(blocks))
 }
 
@@ -193,7 +193,7 @@ fn a_task_red_by_its_command_with_two_of_three_paths_written_matches_its_goldens
     let state = a_task_red();
     let task = TaskId::from(TASK);
     for environment in &IN_A_PANE {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         let proof = TaskProof::of(&task, Some(TITLE), &state).expect("a task registered");
         let scope = TaskScope::of(&task, &state).expect("a task registered");
         let blocks = proof
@@ -264,7 +264,7 @@ fn a_node_that_handed_one_document_accepted_and_one_unread_matches_its_goldens()
     )];
     let handed = HandsOver::of(&NodeId::from("plan"), &declared, &state, &unread);
     for environment in &IN_A_PANE {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         assert_golden(
             &environment.golden(&goldens(), "hands-over"),
             &drawn(handed.blocks(&look), environment),
@@ -288,7 +288,7 @@ fn a_plan_handed_over_by_an_attempt_sent_back_is_not_yet_handed_over_by_the_next
     let declared = [ArtifactSpec::Interpreted(ArtifactKind::Tasks)];
     let handed = HandsOver::of(&NodeId::from("plan"), &declared, &state, &[]);
     for environment in &IN_A_PANE {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         assert_golden(
             &environment.golden(&goldens(), "hands-over-not-yet"),
             &drawn(handed.blocks(&look), environment),
@@ -450,7 +450,7 @@ fn what_a_node_runs_is_its_command_or_the_suite_its_check_compares() {
     let runs = |node: &str, state: &RunState| {
         let (_, declared) = framed_node(&workflow, node, None);
         NodeCommand::of(&declared, &config, state).map(|command| {
-            let look = Look::of(&IN_A_PANE[1]);
+            let look = surco::look::of(&IN_A_PANE[1]);
             Terminal::on(look).draw(&Doc::new().with_all(command.blocks()))
         })
     };
@@ -474,7 +474,7 @@ fn what_a_node_runs_is_its_command_or_the_suite_its_check_compares() {
 /// waits on gives way whole and the two figures stay. A stop says why under the same rule.
 #[test]
 fn a_standstill_says_what_it_waits_on_then_its_facts_on_labelled_rows() {
-    let look = Look::of(&IN_A_PANE[1]);
+    let look = surco::look::of(&IN_A_PANE[1]);
     let terminal = Terminal::on(look);
     let no_room = WhereItStopped::NoRoom {
         waits_on: "no room on the disk".to_string(),

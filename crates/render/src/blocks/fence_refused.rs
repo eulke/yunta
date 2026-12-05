@@ -53,7 +53,7 @@ impl FenceRefused {
         let mark = format!("{} ", glyphs.mark(Mark::Failed));
         let rows = self.paths.iter().map(|path| {
             Line::new()
-                .push(Tone::of(Mark::Failed), mark.as_str())
+                .push(surco::line::tone_of(Mark::Failed), mark.as_str())
                 .plain(format!("{REFUSED}: "))
                 .push(Tone::Command, path.as_str())
         });

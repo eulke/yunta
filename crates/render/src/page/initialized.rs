@@ -109,7 +109,7 @@ impl Initialized<'_> {
         let heading = "no runner is declared, so a workflow's agent nodes cannot run until one is";
         let runners = declare::runners(roles, self.default.is_some(), &adapters);
         std::iter::once(Block::Heading(heading.to_string()))
-            .chain(runners.blocks())
+            .chain(surco::components::fix_blocks(&runners))
             .collect()
     }
 }

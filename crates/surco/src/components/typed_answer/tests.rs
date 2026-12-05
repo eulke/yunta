@@ -11,7 +11,12 @@ use crate::golden::{assert_golden, ENVIRONMENTS, RICH};
 use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
 use crate::paint::Paint;
+use crate::surface::terminal::Placed;
 use crate::surface::{Html, Markdown, Surface, Terminal};
+
+fn drawn(answer: &TypedAnswer, look: &Look) -> Placed {
+    Terminal::on(*look).cli().draw_typed_answer(answer)
+}
 
 fn goldens() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("goldens/typed_answer")
@@ -82,7 +87,7 @@ fn a_typed_answer_matches_its_goldens_on_every_surface() {
         assert_golden(&goldens().join(format!("{case}.md")), &Markdown.draw(&doc));
         assert_golden(&goldens().join(format!("{case}.html")), &Html.body(&doc));
         for environment in ENVIRONMENTS.iter().chain(&RICH) {
-            let drawn = Terminal::on(Look::of(environment)).draw(&doc);
+            let drawn = Terminal::on(crate::look::of(environment)).draw(&doc);
             assert_golden(&environment.golden(&goldens(), case), &drawn);
         }
     }
@@ -92,8 +97,8 @@ fn a_typed_answer_matches_its_goldens_on_every_surface() {
 /// question: on its middle row, past its upright and the cell inside it.
 #[test]
 fn a_held_answer_puts_the_cursor_where_the_typing_is() {
-    let look = Look::of(&ENVIRONMENTS[0]);
-    let held = named().drawn(&look);
+    let look = crate::look::of(&ENVIRONMENTS[0]);
+    let held = drawn(&named(), &look);
     assert_eq!(held.cursor, Some((2, "│ yunta-".chars().count())));
 }
 
@@ -102,7 +107,7 @@ fn a_held_answer_puts_the_cursor_where_the_typing_is() {
 /// the word stands there in its place.
 #[test]
 fn the_placeholder_shows_faint_only_while_nothing_is_typed() {
-    let empty = requested().drawn(&look(40));
+    let empty = drawn(&requested(), &look(40));
     assert_eq!(
         empty.lines[2].text(),
         "│ add support for installing a pack g… │"
@@ -113,11 +118,13 @@ fn the_placeholder_shows_faint_only_while_nothing_is_typed() {
     );
     assert_eq!(empty.cursor, Some((2, "│ ".chars().count())));
 
-    let typing = TypedAnswer {
-        typed: typed("a", ""),
-        ..requested()
-    }
-    .drawn(&look(40));
+    let typing = drawn(
+        &TypedAnswer {
+            typed: typed("a", ""),
+            ..requested()
+        },
+        &look(40),
+    );
     assert_eq!(typing.lines[2].text(), format!("│ a{} │", " ".repeat(35)));
     assert_eq!(
         tones(&typing.lines[2]),
@@ -130,7 +137,7 @@ fn the_placeholder_shows_faint_only_while_nothing_is_typed() {
 /// look; an answer with no hint ends with the box.
 #[test]
 fn a_hint_stands_muted_under_the_box_and_none_where_there_is_none() {
-    let hinted = requested().drawn(&look(40));
+    let hinted = drawn(&requested(), &look(40));
     assert_eq!(
         texts(&hinted.lines[3..]),
         [
@@ -143,11 +150,13 @@ fn a_hint_stands_muted_under_the_box_and_none_where_there_is_none() {
         assert_eq!(tones(row), [Tone::Muted], "{:?}", row.spans());
     }
 
-    let bare = TypedAnswer {
-        hint: None,
-        ..requested()
-    }
-    .drawn(&look(40));
+    let bare = drawn(
+        &TypedAnswer {
+            hint: None,
+            ..requested()
+        },
+        &look(40),
+    );
     assert_eq!(bare.lines.len(), 4, "{:#?}", texts(&bare.lines));
     assert_eq!(
         bare.lines[3].text(),
@@ -164,7 +173,7 @@ fn the_request_draws_the_designs_rows_for_the_same_words_at_the_same_width() {
         ..requested()
     };
     assert_eq!(
-        texts(&first_request.drawn(&look(72)).lines),
+        texts(&drawn(&first_request, &look(72)).lines),
         [
             "What do you want to build?",
             "╭──────────────────────────────────────────────────────────────────────╮",
@@ -173,7 +182,7 @@ fn the_request_draws_the_designs_rows_for_the_same_words_at_the_same_width() {
         ]
     );
     assert_eq!(
-        texts(&requested().drawn(&look(71)).lines),
+        texts(&drawn(&requested(), &look(71)).lines),
         [
             "What do you want to build?",
             "╭─────────────────────────────────────────────────────────────────────╮",

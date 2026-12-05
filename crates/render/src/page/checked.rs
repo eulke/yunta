@@ -36,7 +36,7 @@ impl Unrunnable {
             .chain(warnings)
             .cloned()
             .map(Block::from)
-            .chain(self.declare.iter().flat_map(surco::components::Fix::blocks))
+            .chain(self.declare.iter().flat_map(surco::components::fix_blocks))
             .collect()
     }
 }

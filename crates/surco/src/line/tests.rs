@@ -1,5 +1,5 @@
 use super::*;
-use crate::paint::Paint;
+use crate::paint::{Paint, PaintExt};
 
 #[test]
 fn a_line_wrapped_breaks_between_words_and_keeps_their_tones() {
@@ -18,6 +18,7 @@ fn a_line_wrapped_breaks_between_words_and_keeps_their_tones() {
 
 #[test]
 fn a_line_cut_to_fit_keeps_the_tone_of_every_span_it_keeps() {
+    use crate::glyphs::Glyphs;
     let line = Line::new()
         .push(Tone::NeedsYou, "needs you")
         .plain(": ")
@@ -125,6 +126,7 @@ fn a_space_put_back_takes_the_fill_of_the_first_whitespace_it_replaces() {
 /// A line's fill reaches every piece wrapped, cut or sliced from it.
 #[test]
 fn a_line_filled_as_a_whole_keeps_its_fill_in_every_piece() {
+    use crate::glyphs::Glyphs;
     let line = Line::new()
         .filled(Fill::Tint)
         .push_filled(Tone::Strong, Fill::Pill, "lint: exit 101")
@@ -163,6 +165,7 @@ fn text_reads_the_same_with_and_without_fills() {
 /// A cut or sliced line keeps the fill of each span it keeps.
 #[test]
 fn a_cut_or_sliced_line_keeps_the_fill_of_each_span_it_keeps() {
+    use crate::glyphs::Glyphs;
     let line = Line::new()
         .push(Tone::NeedsYou, "needs you")
         .plain(": ")
@@ -187,6 +190,7 @@ fn a_cut_or_sliced_line_keeps_the_fill_of_each_span_it_keeps() {
 /// A cut that ends a span marks the ellipsis in that span, not the next one.
 #[test]
 fn a_cut_that_ends_a_span_marks_it_in_that_span() {
+    use crate::glyphs::Glyphs;
     let line =
         Line::new()
             .push(Tone::Strong, "abcde")
@@ -316,7 +320,7 @@ fn a_word_wider_than_its_row_breaks_at_the_edge() {
 /// keeps the pointer's cells blank, so no row moves when the pointer does, and has no fill.
 #[test]
 fn a_pointed_row_leads_with_the_pointer_and_is_filled_with_the_selection() {
-    for glyphs in [Glyphs::Unicode, Glyphs::Ascii] {
+    for glyphs in [crate::glyphs::Glyphs::Unicode, crate::glyphs::Glyphs::Ascii] {
         let pointer = glyphs.pointer().to_string();
         let pointed = Line::pointed(true, glyphs).push(Tone::Strong, "adjust");
         assert_eq!(pointed.text(), format!("{pointer} adjust"));
@@ -338,6 +342,7 @@ fn a_pointed_row_leads_with_the_pointer_and_is_filled_with_the_selection() {
 /// the needs-you tone, the name strong, the rows around it as they read.
 #[test]
 fn a_pointed_row_and_its_neighbours_match_their_golden() {
+    use crate::glyphs::Glyphs;
     let environment = crate::golden::ENVIRONMENTS[0];
     let glyphs = Glyphs::Unicode;
     let rows = [

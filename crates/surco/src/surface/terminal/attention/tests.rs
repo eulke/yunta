@@ -1,12 +1,22 @@
 use std::path::{Path, PathBuf};
 
-use super::*;
+use crate::components::Attention;
 use crate::doc::Doc;
 use crate::glyphs::Glyphs;
 use crate::golden::{assert_golden, ENVIRONMENTS};
-use crate::look::Width;
-use crate::paint::Paint;
-use crate::surface::{Html, Markdown, Surface};
+use crate::line::{Fill, Line, Tone};
+use crate::look::{Look, Width};
+use crate::paint::{Paint, PaintExt};
+use crate::surface::{Html, Markdown, Surface, Terminal};
+use crate::width::cell_width;
+
+fn lines(attention: &Attention, look: &Look) -> Vec<Line> {
+    Terminal::on(*look)
+        .cli()
+        .block(&surco_core::Block::Attention(
+            crate::adapt::attention_to_surco(attention),
+        ))
+}
 
 /// A plain look `cells` wide, in Unicode.
 fn look(cells: usize) -> Look {
@@ -27,8 +37,8 @@ fn an_attention_cut_short_keeps_its_answer() {
     let command = Attention::command(asks, "yunta resolve-gate 7E5PH4 approve");
     let key = Attention::key(asks, "a", "go there").of("Q78GRR");
 
-    let by_command = command.lines(&look(60))[0].text();
-    let by_key = key.lines(&look(60))[0].text();
+    let by_command = lines(&command, &look(60))[0].text();
+    let by_key = lines(&key, &look(60))[0].text();
 
     assert_eq!(
         by_command,
@@ -52,15 +62,13 @@ fn a_command_attention_draws_the_regions_row() {
         .push(Tone::Strong, "yunta resolve-gate 7E5PH4 approve")
         .push(Tone::Muted, " (node `approve-plan`)");
 
-    assert_eq!(attention.lines(&look(100)), vec![region]);
+    assert_eq!(lines(&attention, &look(100)), vec![region]);
 }
 
 /// An attention that asks nothing has nothing to say, and draws nothing.
 #[test]
 fn an_attention_that_asks_nothing_draws_nothing() {
-    assert!(Attention::command(" ", "yunta status")
-        .lines(&look(80))
-        .is_empty());
+    assert!(lines(&Attention::command(" ", "yunta status"), &look(80)).is_empty());
 }
 
 /// An attention answered at another terminal says what is asked after the
@@ -69,13 +77,14 @@ fn an_attention_that_asks_nothing_draws_nothing() {
 fn an_attention_answered_elsewhere_says_what_is_asked() {
     let asked = Attention::elsewhere("node `implement` asks at its terminal");
 
-    let whole = asked.lines(&look(60));
-    let cut = Attention::elsewhere("node `implement` asks at its terminal")
-        .of("EKPBGE")
-        .lines(&Look {
+    let whole = lines(&asked, &look(60));
+    let cut = lines(
+        &Attention::elsewhere("node `implement` asks at its terminal").of("EKPBGE"),
+        &Look {
             width: Width::exact(40),
             ..look(60)
-        });
+        },
+    );
 
     assert_eq!(
         whole[0].text(),
@@ -106,7 +115,7 @@ fn exactly(cells: usize) -> Look {
 fn the_design_row_keeps_its_key_and_cuts_what_it_asks_before_a_number() {
     let attention = Attention::key(EXITS, "a", "go there").of("Q78GRR");
     for cells in 40..=100 {
-        let row = attention.lines(&exactly(cells))[0].text();
+        let row = lines(&attention, &exactly(cells))[0].text();
         assert!(cell_width(&row) <= cells, "at {cells} cells: {row}");
         assert!(row.ends_with("· a go there"), "at {cells} cells: {row}");
         let cut = row.split_once('…').map(|(kept, _)| kept);
@@ -116,7 +125,7 @@ fn the_design_row_keeps_its_key_and_cuts_what_it_asks_before_a_number() {
         );
     }
     assert_eq!(
-        attention.lines(&exactly(78))[0].text(),
+        lines(&attention, &exactly(78))[0].text(),
         "◆ Q78GRR needs you: `cargo test --workspace` passed at baseline…  · a go there"
     );
 }
@@ -126,12 +135,12 @@ fn the_design_row_keeps_its_key_and_cuts_what_it_asks_before_a_number() {
 #[test]
 fn an_unkeyed_attention_names_no_key_and_keeps_its_handle() {
     let asks = "node `grill` asks 3 questions: nothing is recorded until every one is answered";
-    let row = Attention::unkeyed(asks).of("Q78GRR").lines(&exactly(58));
+    let row = lines(&Attention::unkeyed(asks).of("Q78GRR"), &exactly(58));
     assert_eq!(
         row[0].text(),
         "◆ Q78GRR needs you: node `grill` asks 3 questions: nothin…"
     );
-    let narrow = Attention::unkeyed(EXITS).of("Q78GRR").lines(&exactly(80));
+    let narrow = lines(&Attention::unkeyed(EXITS).of("Q78GRR"), &exactly(80));
     assert_eq!(
         narrow[0].text(),
         "◆ Q78GRR needs you: `cargo test --workspace` passed at baseline but now exits…"
@@ -186,7 +195,7 @@ fn the_attention_rows_match_their_goldens_on_every_surface() {
         let on = |cells: usize| {
             Terminal::on(Look {
                 width: Width::exact(cells),
-                ..Look::of(environment)
+                ..crate::look::of(environment)
             })
         };
         let drawn: String = [78, 58]

@@ -29,7 +29,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle, T
 use surco::glyphs::Glyphs;
 use surco::line::Line;
 use surco::motion::Motion;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use surco::surface::Terminal;
 use yunta_core::port::Said;
 use yunta_core::RunId;

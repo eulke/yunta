@@ -3,7 +3,7 @@
 use surco::glyphs::Glyphs;
 use surco::look::Look;
 use surco::motion::Motion;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use yunta_core::port::Said;
 use yunta_core::{NodeId, SessionId, TaskId};
 use yunta_replay::frame::{NodeTimes, RunFrame};

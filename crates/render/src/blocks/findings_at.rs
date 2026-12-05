@@ -97,7 +97,10 @@ impl<'v> FindingsAt<'v> {
 fn answered(standing: &StandingFinding, glyphs: Glyphs) -> Option<Block> {
     let given = standing.answers.last()?;
     let answer = Line::new()
-        .push(Tone::of(Mark::Done), glyphs.mark(Mark::Done).to_string())
+        .push(
+            surco::line::tone_of(Mark::Done),
+            glyphs.mark(Mark::Done).to_string(),
+        )
         .plain(format!(" {}: {}", given.answer.as_str(), given.why));
     Some(Block::Lines(vec![answer]))
 }

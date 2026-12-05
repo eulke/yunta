@@ -8,6 +8,7 @@
 //! the desk does not show, and what weighs on it. What the card says is render's
 //! `prompt::card`.
 
+use surco_cli::interact::{DESK_COLUMNS, DESK_ROWS};
 use yunta_core::events::HumanChoice;
 use yunta_core::shown::ShownDocument;
 use yunta_core::{Env, RunId};
@@ -15,16 +16,7 @@ use yunta_render::page::{Gate, Page};
 use yunta_render::prompt::{card, FOLDED};
 use yunta_ui::prompt::{Deciding, DecisionPut, InFront, Opens, PickedOption, Press};
 
-use super::held::hold;
 use super::{attributed, Answered, Console, NoAnswer};
-
-/// The fewest columns a desk is drawn on: under them a task's title and where it is no longer
-/// share a row, and code wraps at every word.
-const DESK_COLUMNS: usize = 40;
-
-/// The fewest rows a desk is drawn on: its head, its foot and the rows left for a person to
-/// read something between them.
-const DESK_ROWS: usize = 12;
 
 /// Puts the decision `put` to the person as a card held where it opens, the plan's desk a
 /// key away, and returns what they chose. `env` is the ambient identity the choice is
@@ -57,7 +49,7 @@ fn answered(
     loop {
         match deciding.in_front() {
             InFront::TheCard(card) => {
-                let reply = hold(console, card)?;
+                let reply = console.hold(card)?;
                 if let Some(answer) = deciding.replied(reply) {
                     return Ok(answer);
                 }
@@ -69,10 +61,8 @@ fn answered(
                     deciding.plan_unshown();
                     continue;
                 }
-                console.alternate_on()?;
-                let left = hold(console, desk);
-                console.alternate_off()?;
-                match deciding.left(left?) {
+                let left = console.hold_on_alt_screen(desk)?;
+                match deciding.left(left) {
                     Press::Answer(answer) => return Ok(answer),
                     Press::Decline => return Err(NoAnswer::Declined),
                     Press::Interrupt => {

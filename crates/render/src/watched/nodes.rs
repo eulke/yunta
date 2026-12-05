@@ -117,7 +117,7 @@ fn row(
         false => Tone::Plain,
     };
     let row = Line::pointed(on, glyphs)
-        .push(Tone::of(mark), sign)
+        .push(surco::line::tone_of(mark), sign)
         .plain(" ");
     match took {
         Some(took) => row
@@ -197,7 +197,10 @@ fn tasks(state: &RunState, look: &Look) -> Vec<Line> {
                 .plain(" ".repeat(AFTER_THE_MARK))
                 .push(Tone::Muted, look.glyphs.branch(at == last))
                 .plain(" ")
-                .push(Tone::of(mark), look.glyphs.mark(mark).to_string())
+                .push(
+                    surco::line::tone_of(mark),
+                    look.glyphs.mark(mark).to_string(),
+                )
                 .plain(" ")
                 .plain(id.as_str())
         })

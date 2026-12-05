@@ -5,7 +5,6 @@
 use std::path::{Path, PathBuf};
 
 use surco::golden::{assert_golden, ENVIRONMENTS};
-use surco::look::Look;
 use surco::surface::{Markdown, Surface, Terminal};
 use yunta_core::{PackLockEntry, PackRef, PackScope};
 
@@ -52,7 +51,7 @@ fn the_packs_pointed_at_match_their_goldens_in_every_environment() {
         pointed: &pointed,
     };
     for environment in &ENVIRONMENTS {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         let drawn = Terminal::on(look).draw(&page.document(&look));
         assert_golden(&environment.golden(&goldens(), "pointed"), &drawn);
     }
@@ -68,7 +67,7 @@ fn the_users_packs_match_their_goldens_in_every_environment() {
         lock: "~/.yunta/yunta.lock".to_string(),
     };
     for environment in &ENVIRONMENTS {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         let drawn = Terminal::on(look).draw(&listed.document(&look));
         assert_golden(&environment.golden(&goldens(), "user"), &drawn);
     }

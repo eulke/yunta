@@ -16,6 +16,7 @@ use crate::line::{Line, Tone};
 use crate::look::{Look, Width};
 use crate::motion::Motion;
 use crate::paint::Paint;
+use crate::paint::PaintExt;
 use crate::surface::Terminal;
 
 fn goldens() -> PathBuf {

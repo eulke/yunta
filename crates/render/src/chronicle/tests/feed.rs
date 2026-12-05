@@ -9,7 +9,7 @@ use surco::glyphs::Glyphs;
 use surco::line::Tone;
 use surco::look::{Look, Width};
 use surco::motion::Motion;
-use surco::paint::Paint;
+use surco::paint::{Paint, PaintExt};
 use surco::surface::Terminal;
 use yunta_core::events::scope::happening::Step;
 use yunta_core::events::{

@@ -1,6 +1,7 @@
 //! A round of questions held at a terminal until every one is answered, and what stays
 //! on the screen after it: each question with its answer, whole.
 
+use surco::paint::PaintExt;
 use surco::surface::said_whole;
 use yunta_core::diagnostic::Report;
 use yunta_core::events::Channel;
@@ -9,7 +10,6 @@ use yunta_core::{Env, NodeId, QuestionsFile};
 use yunta_render::prompt::FOLDED;
 use yunta_ui::prompt::{Round, SettledAnswers};
 
-use super::held::hold;
 use super::{attributed, Answered, Console};
 
 /// Puts every question `node` asks in `questions` to the person as one round, what the
@@ -25,7 +25,7 @@ pub(crate) fn answer(
         true => SettledAnswers::default(),
         false => {
             let mut round = Round::new(node, questions, console.escape()).refused_as(refused);
-            hold(console, &mut round)?
+            console.hold(&mut round)?
         }
     };
     let look = console.look();

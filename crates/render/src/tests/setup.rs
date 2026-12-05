@@ -341,7 +341,7 @@ fn with_the_pack_out_of_reach_the_workflow_row_says_why_and_the_write_row_instal
 /// `page` drawn whole in every environment, held to its goldens under `name`.
 fn holds_its_goldens(name: &str, page: &Setup<'_>) {
     for environment in &ENVIRONMENTS {
-        let look = Look::of(environment);
+        let look = surco::look::of(environment);
         let drawn = Terminal::on(look).draw(&page.document(&look));
         assert_golden(&environment.golden(&goldens(), name), &drawn);
     }

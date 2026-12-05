@@ -256,7 +256,7 @@ fn a_run_page_matches_its_goldens() {
     for environment in &ENVIRONMENTS {
         assert_golden(
             &environment.golden(&goldens, "run"),
-            &render_run_stats(&run, &nodes, None, &surco::look::Look::of(environment)),
+            &render_run_stats(&run, &nodes, None, &surco::look::of(environment)),
         );
     }
 }

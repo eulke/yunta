@@ -137,8 +137,8 @@ pub(super) fn block(reader: &mut Reader, block: &Block, depth: usize) -> String 
         Block::Code(shown) => code::code(shown),
         Block::Lines(rows) | Block::Rows(rows) => lines(rows),
         Block::Labelled(labelled) => lines(&labelled.laid(usize::MAX, Glyphs::Unicode)),
-        Block::Feed(feed) => lines(&feed.said(GLYPHS)),
-        Block::Meter(meter) => lines(&[meter.said(GLYPHS)]),
+        Block::Feed(feed) => lines(&crate::surface::terminal::feed_lines(feed, GLYPHS)),
+        Block::Meter(meter) => lines(&[crate::surface::terminal::meter_line(meter, GLYPHS)]),
         Block::Wordmark(_) | Block::Horizon(_) => String::new(),
     }
 }
@@ -164,7 +164,7 @@ fn headline(reader: &mut Reader, head: &Headline) -> String {
         r#"<header class="head">{}<{tag}>{}</{tag}><span class="{}">{}</span>{facts}{edge}</header>"#,
         mark(head.mark),
         words(&head.subject),
-        pill(Tone::of(head.mark)),
+        pill(head.mark.tone()),
         words(&head.said),
     )
 }
@@ -196,7 +196,7 @@ pub(super) fn furrow(standings: &[Standing]) -> String {
 /// One stroke of a furrow: a node's mark in its tone's class. A stroke of a
 /// muted node is bare, since its class would paint it like what a reader skims.
 pub(super) fn stroke(sign: Mark) -> String {
-    let class = match Tone::of(sign) {
+    let class = match sign.tone() {
         Tone::Muted => None,
         tone => class_of(tone),
     };
@@ -231,11 +231,11 @@ fn fields(fields: &Fields) -> String {
     let mut above: Option<&str> = None;
     let mut rows = String::new();
     for field in fields.rows() {
-        let goes_on = field.label.is_empty() || above == Some(field.label);
-        above = Some(field.label);
+        let goes_on = field.label.is_empty() || above == Some(field.label.as_str());
+        above = Some(field.label.as_str());
         let label = match goes_on {
             true => String::new(),
-            false => esc(field.label),
+            false => esc(&field.label),
         };
         let value = value(field.reads, field.mark, &field.value);
         rows.push_str(&format!("<dt>{label}</dt><dd>{value}</dd>"));

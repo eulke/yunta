@@ -12,6 +12,7 @@ use crate::doc::Doc;
 use crate::golden::{assert_golden, Environment, ENVIRONMENTS};
 use crate::line::{Fill, Line};
 use crate::look::{Look, Width};
+use crate::paint::PaintExt;
 use crate::surface::Terminal;
 
 fn goldens() -> PathBuf {
@@ -23,7 +24,7 @@ fn goldens() -> PathBuf {
 pub(super) fn over(environment: &Environment, cells: usize) -> Terminal {
     Terminal::on(Look {
         width: Width::exact(cells),
-        ..Look::of(environment)
+        ..crate::look::of(environment)
     })
 }
 

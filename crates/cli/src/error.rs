@@ -9,6 +9,7 @@
 
 use std::fmt::Display;
 
+use surco::paint::PaintExt;
 use yunta_render::command::Reader;
 use yunta_render::refusal::Refused;
 

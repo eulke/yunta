@@ -61,15 +61,58 @@ pub(super) fn line(line: &Line) -> String {
     line.spans().iter().map(span).collect()
 }
 
+/// Validates and normalizes a URL for safe emission in `<a href="...">`.
+///
+/// Allows `https:`, `http:`, `mailto:`, `#` fragments, and relative paths
+/// beginning with `/`, `./`, or `../`. Rejects empty targets, control
+/// characters, embedded whitespace, quotes or markup breakers, `//`
+/// protocol-relative URLs, and unsafe schemes (`javascript:`, `vbscript:`,
+/// `data:`, `file://`, etc.).
+pub(super) fn sanitize_url(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '`' | '\\'))
+        || trimmed.starts_with("//")
+    {
+        return None;
+    }
+    if trimmed.starts_with('#')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+    {
+        return Some(trimmed.to_string());
+    }
+    let delim = trimmed.find([':', '/', '?', '#'])?;
+    let (scheme, after_delim) = trimmed.split_at_checked(delim)?;
+    let rest = after_delim.strip_prefix(':')?;
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+        let after_slashes = rest.strip_prefix("//")?;
+        if after_slashes.is_empty() || after_slashes.starts_with(['/', '?', '#']) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        (!rest.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 /// A span as markup: its text in its tone, as a pill where it is one, then
-/// wrapped in its link when it has one.
+/// wrapped in its link when it has a safe target.
 fn span(span: &Span) -> String {
     let inner = match span.fill {
         Some(Fill::Pill) => pill(span.tone, &span.text),
         _ => toned(span.tone, &span.text),
     };
-    match &span.link {
-        Some(link) => format!(r#"<a href="{}">{inner}</a>"#, esc(link)),
+    match span.link.as_deref().and_then(sanitize_url) {
+        Some(safe_url) => format!(r#"<a href="{}">{inner}</a>"#, esc(&safe_url)),
         None => inner,
     }
 }
@@ -151,7 +194,7 @@ pub(super) fn command(command: &str) -> String {
 /// A mark: its glyph in the class of its tone. Every mark has a tone with a
 /// class, so the class is never left empty.
 pub(super) fn mark(mark: Mark) -> String {
-    let class = class_of(Tone::of(mark)).unwrap_or_default();
+    let class = class_of(mark.tone()).unwrap_or_default();
     format!(r#"<span class="mark {class}">{}</span>"#, GLYPHS.mark(mark))
 }
 
