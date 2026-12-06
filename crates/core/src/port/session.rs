@@ -81,6 +81,10 @@ pub struct SessionOpenRequest {
     /// which the CLI inherits. Empty in a harness with none, where only a
     /// CLI named by its path is found.
     pub search_path: crate::process::SearchPath,
+    /// The user's `$HOME` captured at the shell boundary, used by adapters
+    /// that need to locate user credentials (such as `auth.json`) when
+    /// isolating CLI state without reading process env directly.
+    pub home: Option<PathBuf>,
     /// The scope the session's file-tool writes are judged against; what
     /// it may write beyond that is `confinement`. Always present. An
     /// adapter builds as much of it as its CLI can

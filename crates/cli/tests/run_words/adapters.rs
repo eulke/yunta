@@ -7,7 +7,7 @@ use super::*;
 /// secret the run declares taken out, while the run moves.
 ///
 /// Reached by: `crates/adapters/src/claude_code/parse.rs`,
-/// `crates/adapters/src/codex/parse.rs`, `crates/engine/src/task_cycle/stream.rs`
+/// `crates/adapters/src/driver/codex/parse/mod.rs`, `crates/engine/src/task_cycle/stream.rs`
 #[test]
 fn each_adapter_speaks_through_the_runs_socket() {
     for speaker in [Speaker::ClaudeCode, Speaker::Codex, Speaker::Mock] {

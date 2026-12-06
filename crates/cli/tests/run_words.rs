@@ -170,13 +170,12 @@ fn scripts(repo: &std::path::Path, said: &[&str]) {
         .iter()
         .enumerate()
         .map(|(n, text)| {
-            format!("{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_{n}\",\"type\":\"agent_message\",\"text\":{text}}}}}\n")
+            format!(
+                "{{\"method\":\"item/completed\",\"params\":{{\"threadId\":\"thread-words\",\"turnId\":\"turn-1\",\"completedAtMs\":1000,\"item\":{{\"id\":\"item_{n}\",\"type\":\"agentMessage\",\"text\":{text}}}}}}}\n"
+            )
         })
         .collect();
-    write(
-        &repo.join(".codex-stub-lines.jsonl"),
-        &format!("{{\"type\":\"thread.started\",\"thread_id\":\"thread-words\"}}\n{codex}"),
-    );
+    write(&repo.join(".codex-stub-lines.jsonl"), &codex);
     let notes: String = quoted
         .iter()
         .enumerate()

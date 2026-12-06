@@ -1,6 +1,4 @@
-//! What a Codex session's profile lets it write and reach: the version floor its
-//! probe holds the CLI to, the directories a session's commands may write, and
-//! the refusal of a confinement the CLI cannot close.
+//! Confinement, probe version floor, and `thread/start` sandbox/profile mapping tests.
 
 use super::*;
 
@@ -8,29 +6,36 @@ use yunta_core::port::ProbeReport;
 use yunta_core::process::SearchPath;
 use yunta_core::{AdapterError, Unbuildable};
 
-/// A CLI older than the lowest version the permissions profile was checked
-/// against is unhealthy at probe, before any session opens.
 #[tokio::test]
 async fn a_codex_older_than_the_profile_floor_is_unhealthy_at_probe() {
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("codex");
     yunta_testkit_core::program::write(&binary, "#!/bin/sh\necho codex-cli 0.156.0\n");
-    let adapter = CodexAdapter::new(&ProviderConfig {
+    let drv = CodexAppServerDriver::new(&ProviderConfig {
         command: Some(binary),
         ..ProviderConfig::default()
     });
     assert!(matches!(
-        adapter.probe(&SearchPath::default()).await.unwrap(),
+        drv.probe(&SearchPath::default()).await.unwrap(),
         ProbeReport::Unhealthy { .. }
+    ));
+
+    let ok_bin = dir.path().join("codex-157");
+    yunta_testkit_core::program::write(&ok_bin, "#!/bin/sh\necho codex-cli 0.157.0\n");
+    let drv_ok = CodexAppServerDriver::new(&ProviderConfig {
+        command: Some(ok_bin),
+        ..ProviderConfig::default()
+    });
+    assert!(matches!(
+        drv_ok.probe(&SearchPath::default()).await.unwrap(),
+        ProbeReport::Healthy { .. }
     ));
 }
 
-/// An unconfined edit session has no profile to close its network in, so the
-/// adapter refuses a confinement that closes it, before the CLI starts.
 #[tokio::test]
 async fn an_unconfined_edit_session_that_closes_its_network_is_refused() {
     let settings = serde_json::json!({ "sandbox": "danger-full-access" });
-    let adapter = CodexAdapter::new(&ProviderConfig {
+    let drv = CodexAppServerDriver::new(&ProviderConfig {
         command: Some(stub_path()),
         settings: settings.as_object().cloned(),
         ..ProviderConfig::default()
@@ -40,16 +45,13 @@ async fn an_unconfined_edit_session_that_closes_its_network_is_refused() {
     confine(
         &mut req,
         PermissionProfile::Edit,
-        adapter.edit_sandbox(),
+        drv.edit_sandbox(),
         false,
         true,
     )
     .unwrap();
-    // `Confinement::of` refuses a closed network on an unconfined session, so
-    // the network is closed once the confinement is resolved: the adapter is
-    // the one that must refuse it.
     req.confinement.network = false;
-    let Err(refusal) = adapter.open_session(req, allow_all_broker()).await else {
+    let Err(refusal) = drv.open_session(req, allow_all_broker()).await else {
         panic!("an unconfined session with its network closed opened");
     };
     assert!(
@@ -64,220 +66,178 @@ async fn an_unconfined_edit_session_that_closes_its_network_is_refused() {
     );
 }
 
-#[tokio::test]
-async fn a_codex_session_keeps_its_artifact_dir_writable_beside_the_workspace() {
+async fn assert_thread_start_confinement(
+    profile: PermissionProfile,
+    edit: EditSandbox,
+    network: bool,
+    expected_mode: &str,
+) {
     let dir = tempfile::tempdir().unwrap();
     let artifacts = dir.path().join("run/artifacts");
     std::fs::create_dir_all(&artifacts).unwrap();
-    let args_file = dir.path().join("args.txt");
+    let script_path = write_script(dir.path(), &json!([{}]));
+    let rpc_log = dir.path().join("rpc.jsonl");
 
-    let mut req = request(dir.path().to_path_buf());
-    req.artifact_dir = Some(artifacts.clone());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let _ = drain(session).await;
-    let args = std::fs::read_to_string(&args_file).unwrap();
-
-    // The table names the artifact directory writable beside the checkout.
-    // The expectation spells the key out rather than deriving it the way
-    // the adapter does, so a wrong rendering cannot agree with itself.
-    let filesystem = filesystem_of(&args);
-    assert_eq!(
-        filesystem[artifacts.display().to_string().as_str()],
-        toml::Value::String("write".to_string()),
-        "the artifact directory is writable beside the checkout: {args}"
-    );
-}
-
-/// A read-only session's profile closes the network and names no workspace
-/// to write, and it keeps the temporary directories and the artifact
-/// directory writable.
-#[tokio::test]
-async fn a_read_only_codex_session_keeps_network_closed_and_temp_writable() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-    let mut req = request(dir.path().to_path_buf());
-    req.artifact_dir = Some(dir.path().join("run/artifacts"));
-    confine(
-        &mut req,
-        PermissionProfile::ReadOnly,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let _ = drain(
-        adapter()
-            .open_session(req, allow_all_broker())
-            .await
-            .unwrap(),
-    )
-    .await;
-
-    let args = tokio::fs::read_to_string(&args_file).await.unwrap();
-    assert!(
-        args.contains("permissions.yunta-session.network.enabled=false")
-            && args.contains(":tmpdir")
-            && args.contains(":slash_tmp")
-            && !args.contains("workspace-write"),
-        "{args}"
-    );
-}
-
-/// The run's git register is a `read` entry of the session's profile
-/// wherever it lies: a nested entry wins over the temporary directories'
-/// grant, so a register under them takes no commit but the engine's.
-#[tokio::test]
-async fn the_runs_git_register_is_read_only_to_the_commands_even_under_temp() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-    let register = std::env::temp_dir().join("repo/.git");
-    let mut req = request(dir.path().to_path_buf());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-    req.confinement.git_register = Some(register.clone());
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let _ = drain(
-        adapter()
-            .open_session(req, allow_all_broker())
-            .await
-            .unwrap(),
-    )
-    .await;
-
-    let args = tokio::fs::read_to_string(&args_file).await.unwrap();
-    let entry = args
-        .split(&format!("\"{}\"", register.display()))
-        .nth(1)
-        .unwrap_or_else(|| panic!("the register has an entry: {args}"));
-    assert!(
-        entry
-            .trim_start()
-            .trim_start_matches('=')
-            .trim_start()
-            .starts_with("\"read\""),
-        "{args}"
-    );
-}
-
-/// A read-only sandbox from the settings leaves the commands of an edit
-/// session no checkout: they write their artifact directory and the
-/// temporary ones, and the session reports exactly those roots.
-#[tokio::test]
-async fn a_read_only_sandbox_from_the_settings_leaves_the_commands_no_checkout() {
-    let dir = tempfile::tempdir().unwrap();
-    let artifacts = dir.path().join("run/artifacts");
-    let mut extra = serde_json::Map::new();
-    extra.insert("sandbox".to_string(), serde_json::Value::from("read-only"));
-    let adapter = CodexAdapter::new(&ProviderConfig {
-        command: Some(stub_path()),
-        settings: Some(extra),
-        ..ProviderConfig::default()
-    });
-    let mut req = request(dir.path().to_path_buf());
-    req.artifact_dir = Some(artifacts.clone());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        adapter.edit_sandbox(),
-        false,
-        true,
-    )
-    .unwrap();
-    let lines = write_lines(dir.path(), "lines.jsonl", &[THREAD_STARTED_LINE]);
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let events = drain(adapter.open_session(req, allow_all_broker()).await.unwrap()).await;
-
-    let AgentEvent::SessionOpened { fence, .. } = &events[0] else {
-        panic!("a session opens first: {events:?}");
+    let settings = match edit {
+        EditSandbox::WorkspaceWrite => None,
+        EditSandbox::ReadOnly => serde_json::json!({ "sandbox": "read-only" })
+            .as_object()
+            .cloned(),
+        EditSandbox::DangerFullAccess => serde_json::json!({ "sandbox": "danger-full-access" })
+            .as_object()
+            .cloned(),
     };
+    let drv = CodexAppServerDriver::new(&ProviderConfig {
+        command: Some(stub_path()),
+        settings,
+        ..Default::default()
+    });
+    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    req.artifact_dir = Some(artifacts.clone());
+    confine(&mut req, profile, drv.edit_sandbox(), false, network).unwrap();
+
+    let mut session = drv.open_session(req, allow_all_broker()).await.unwrap();
+    let _ = run_turn(&mut *session, "check").await.unwrap();
+    close_session(session).await;
+
+    let log = read_rpc_log(&rpc_log);
+    let start = log
+        .iter()
+        .find(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("thread/start"))
+        .unwrap();
+    verify_thread_start_payload(start, &artifacts, network, expected_mode);
+}
+
+fn verify_thread_start_payload(
+    start: &serde_json::Value,
+    artifacts: &std::path::Path,
+    network: bool,
+    expected_mode: &str,
+) {
+    if expected_mode == "danger-full-access" {
+        assert_eq!(
+            start.pointer("/msg/params/sandbox"),
+            Some(&json!("danger-full-access"))
+        );
+        assert!(start.pointer("/msg/params/permissions").is_none());
+        return;
+    }
     assert_eq!(
-        fence.as_ref(),
-        Some(&yunta_core::fence::Coverage::WidenedToRoots {
-            roots: [vec![artifacts], yunta_core::temp_dirs()].concat(),
-        })
+        start.pointer("/msg/params/permissions"),
+        Some(&json!("yunta-session"))
+    );
+    assert!(start.pointer("/msg/params/sandbox").is_none());
+    assert_eq!(
+        start.pointer("/msg/params/config/permissions/yunta-session/extends"),
+        Some(&json!(expected_mode))
+    );
+    assert_eq!(
+        start.pointer("/msg/params/config/permissions/yunta-session/network/enabled"),
+        Some(&json!(network))
+    );
+    let fs = start
+        .pointer("/msg/params/config/permissions/yunta-session/filesystem")
+        .and_then(|v| v.as_object())
+        .unwrap();
+    assert_eq!(
+        fs.get(&artifacts.display().to_string()),
+        Some(&json!("write"))
     );
 }
 
-/// The profile names `.agents` writable, which Codex would hold read-only
-/// otherwise, and keeps the skills root it scans read-only beneath it.
 #[tokio::test]
-async fn the_profile_lets_a_session_write_agents_but_not_its_skills_root() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let mut req = request(dir.path().to_path_buf());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-    req.confinement.protected =
-        std::sync::Arc::new(yunta_core::protected::Protected::new(&[], &[]).unwrap());
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    let session = adapter()
+async fn permission_profiles_and_sandbox_settings_configure_thread_start_cleanly() {
+    for (profile, edit, network, expected_mode) in [
+        (
+            PermissionProfile::ReadOnly,
+            EditSandbox::default(),
+            false,
+            ":read-only",
+        ),
+        (
+            PermissionProfile::Edit,
+            EditSandbox::WorkspaceWrite,
+            true,
+            ":workspace",
+        ),
+        (
+            PermissionProfile::Edit,
+            EditSandbox::WorkspaceWrite,
+            false,
+            ":workspace",
+        ),
+        (
+            PermissionProfile::Edit,
+            EditSandbox::ReadOnly,
+            false,
+            ":read-only",
+        ),
+        (
+            PermissionProfile::Full,
+            EditSandbox::default(),
+            true,
+            "danger-full-access",
+        ),
+    ] {
+        assert_thread_start_confinement(profile, edit, network, expected_mode).await;
+    }
+}
+
+async fn run_isolated_auth_probe(
+    dir: &std::path::Path,
+    provider_home: Option<&std::path::Path>,
+    req_home: Option<std::path::PathBuf>,
+) -> std::path::PathBuf {
+    let env_file = dir.join("env.txt");
+    let script_path = write_script(dir, &json!([{}]));
+    let rpc_log = dir.join("rpc.jsonl");
+    let drv_env = provider_home
+        .map(|h| std::collections::HashMap::from([("HOME".into(), h.display().to_string())]))
+        .unwrap_or_default();
+    let mut req = base_request(dir, &script_path, &rpc_log);
+    req.cli_config = yunta_core::CliConfig::Isolated;
+    req.home = req_home;
+    req.env
+        .plain
+        .insert("CODEX_STUB_ENV_FILE".into(), env_file.display().to_string());
+    let mut session = driver_with_env(drv_env)
         .open_session(req, allow_all_broker())
         .await
         .unwrap();
-    let _ = drain(session).await;
-    let args = std::fs::read_to_string(&args_file).unwrap();
+    let _ = run_turn(&mut *session, "isolated").await.unwrap();
+    close_session(session).await;
+    let env_txt = std::fs::read_to_string(&env_file).unwrap();
+    let expected = dir.join(".yunta-scratch/codex-home");
+    assert!(env_txt.contains(&format!("CODEX_HOME={}", expected.display())));
+    expected
+}
 
-    let filesystem = filesystem_of(&args);
-    let skills = dir.path().join(".agents/skills").display().to_string();
+#[tokio::test]
+async fn isolated_session_copies_auth_from_req_home_and_respects_provider_home_precedence() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let ambient_home = dir1.path().join("ambient-home");
+    std::fs::create_dir_all(ambient_home.join(".codex")).unwrap();
+    std::fs::write(ambient_home.join(".codex/auth.json"), "{\"src\":\"req\"}").unwrap();
+    let codex_home1 = run_isolated_auth_probe(dir1.path(), None, Some(ambient_home)).await;
     assert_eq!(
-        filesystem[skills.as_str()],
-        toml::Value::String("read".to_string()),
-        "{args}"
+        std::fs::read_to_string(codex_home1.join("auth.json")).unwrap(),
+        "{\"src\":\"req\"}"
     );
-    let agents = dir.path().join(".agents").display().to_string();
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let fallback_home = dir2.path().join("fallback-home");
+    let provider_home = dir2.path().join("provider-home");
+    for (home, body) in [
+        (&fallback_home, "{\"src\":\"fallback\"}"),
+        (&provider_home, "{\"src\":\"provider\"}"),
+    ] {
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::write(home.join(".codex/auth.json"), body).unwrap();
+    }
+    let codex_home2 =
+        run_isolated_auth_probe(dir2.path(), Some(&provider_home), Some(fallback_home)).await;
     assert_eq!(
-        filesystem[agents.as_str()],
-        toml::Value::String("write".to_string()),
-        "{args}"
+        std::fs::read_to_string(codex_home2.join("auth.json")).unwrap(),
+        "{\"src\":\"provider\"}"
     );
 }

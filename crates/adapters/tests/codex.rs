@@ -1,966 +1,161 @@
-//! Integration tests for the real `codex` adapter against a fake
-//! `codex` binary (`yunta_testkit_core::stubs::codex`) — no network, no
-//! API cost, no real LLM in CI. What this suite cannot cover — whether the
-//! real CLI's actual output matches what the stub scripts — has no
-//! check run by hand to fall back on either: no `codex` binary or
-//! credentials exist in this environment. See `codex/mod.rs`'s own doc
-//! comment for the details.
-
-use std::error::Error as _;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-
-use futures::StreamExt;
-
-use yunta_adapters::CodexAdapter;
-use yunta_core::events::{FailureCause, RefusalCause, SessionEnd};
-use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime, SessionOpenRequest};
-use yunta_core::Pid;
-use yunta_core::{EditSandbox, ProviderConfig, SessionId};
-use yunta_testkit_core::adapter::{
-    allow_all_broker, child_pid_fifo, confine, drain, drain_for_exit, drain_turn, grandchild_pid,
-    request, turn_request, wait_until_gone, write_lines,
-};
-
-#[path = "codex/refusals.rs"]
-mod refusals;
+//! Integration tests for [`yunta_adapters::CodexAppServerDriver`] driving
+//! `crates/testkit-core/stubs/codex_app_server_stub.py`.
 
 #[path = "codex/confinement.rs"]
 mod confinement;
+#[path = "codex/handlers.rs"]
+mod handlers;
+#[path = "codex/lifecycle.rs"]
+mod lifecycle;
+#[path = "codex/refusals.rs"]
+mod refusals;
 
-fn stub_path() -> PathBuf {
-    yunta_testkit_core::stubs::codex()
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::json;
+use yunta_adapters::{build_runtime, CodexAppServerDriver};
+use yunta_core::port::{
+    AgentEvent, AgentSession, CommandDecision, PermissionProfile, PolicyBroker, ProviderRuntime,
+    RunToolsEndpoint, SessionOpenRequest, WriteDecision,
+};
+use yunta_core::process::mark::MARK_VAR;
+use yunta_core::{
+    EditSandbox, ProviderConfig, ProviderId, ProviderProtocol, RunTool, Secret, SessionId,
+};
+use yunta_testkit_core::adapter::{
+    allow_all_broker, child_pid_fifo, confine, drain, drain_for_exit, drain_turn, grandchild_pid,
+    request, run_turn, turn_request, wait_until_gone, write_lines,
+};
+use yunta_testkit_core::stubs;
+
+type CommandCheck = (SessionId, String, Vec<String>, PathBuf);
+
+/// PolicyBroker recording every authorization and write callback.
+pub(super) struct RecordingBroker {
+    pub deny_write_substrings: Vec<String>,
+    pub deny_commands: Vec<String>,
+    pub write_checks: Mutex<Vec<(SessionId, Vec<PathBuf>)>>,
+    pub command_checks: Mutex<Vec<CommandCheck>>,
+    pub written_files: Mutex<Vec<(SessionId, Vec<PathBuf>)>>,
 }
 
-fn adapter() -> CodexAdapter {
-    CodexAdapter::new(&ProviderConfig {
+impl RecordingBroker {
+    pub(super) fn denying(write_substrs: &[&str], cmds: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            deny_write_substrings: write_substrs.iter().map(|s| s.to_string()).collect(),
+            deny_commands: cmds.iter().map(|s| s.to_string()).collect(),
+            write_checks: Mutex::new(Vec::new()),
+            command_checks: Mutex::new(Vec::new()),
+            written_files: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl PolicyBroker for RecordingBroker {
+    async fn authorize_write(&self, session: &SessionId, paths: &[PathBuf]) -> WriteDecision {
+        self.write_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((session.clone(), paths.to_vec()));
+        for path in paths {
+            let s = path.display().to_string();
+            if self.deny_write_substrings.iter().any(|bad| s.contains(bad)) {
+                return WriteDecision::Deny {
+                    reason: "write path denied by test broker".to_string(),
+                };
+            }
+        }
+        WriteDecision::Allow
+    }
+
+    async fn authorize_command(
+        &self,
+        session: &SessionId,
+        command: &str,
+        args: &[String],
+        cwd: &Path,
+    ) -> CommandDecision {
+        self.command_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                session.clone(),
+                command.to_string(),
+                args.to_vec(),
+                cwd.to_path_buf(),
+            ));
+        if self.deny_commands.iter().any(|bad| command.contains(bad)) {
+            return CommandDecision::Deny {
+                reason: "command denied by test broker".to_string(),
+            };
+        }
+        CommandDecision::Allow
+    }
+
+    async fn on_file_written(&self, session: &SessionId, paths: &[PathBuf]) {
+        self.written_files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((session.clone(), paths.to_vec()));
+    }
+}
+
+pub(super) fn stub_path() -> PathBuf {
+    stubs::codex()
+}
+
+pub(super) fn driver() -> CodexAppServerDriver {
+    driver_with_env(HashMap::new())
+}
+
+pub(super) fn driver_with_env(env: HashMap<String, String>) -> CodexAppServerDriver {
+    CodexAppServerDriver::new(&ProviderConfig {
+        protocol: Some(ProviderProtocol::CodexAppServer),
         command: Some(stub_path()),
-        ..ProviderConfig::default()
+        env: env.into_iter().collect(),
+        ..Default::default()
     })
 }
 
-const THREAD_STARTED_LINE: &str = r#"{"type":"thread.started","thread_id":"thread-abc"}"#;
-
-const TURN_COMPLETED_LINE: &str =
-    r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#;
-
-#[tokio::test]
-async fn a_run_tool_is_named_the_way_this_cli_hands_it_to_the_model() {
-    // A session's own tool list names the server's tools with its `-`
-    // written `_`: `mcp__yunta_run__yunta_check_artifact` is what a
-    // session found when it looked `yunta_check_artifact` up.
-    let naming = adapter().capabilities().tool_naming;
-    assert_eq!(
-        yunta_core::RunTool::CheckArtifact.called(naming),
-        "mcp__yunta_run__yunta_check_artifact"
-    );
+pub(super) fn write_script(dir: &Path, script: &serde_json::Value) -> PathBuf {
+    let path = dir.join("codex-script.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(script).unwrap()).unwrap();
+    path
 }
 
-#[tokio::test]
-async fn a_command_execution_item_maps_to_tool_use_showing_its_program_and_subcommand_and_digesting_it(
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(
-        dir.path(),
-        "lines.jsonl",
-        &[
-            THREAD_STARTED_LINE,
-            r#"{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"cargo test","aggregated_output":"ok","exit_code":0,"status":"completed"}}"#,
-            r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#,
-        ],
-    );
-
-    let mut req = request(dir.path().to_path_buf());
+pub(super) fn base_request(dir: &Path, script_path: &Path, rpc_log: &Path) -> SessionOpenRequest {
+    let mut req = request(dir.to_path_buf());
     req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
+        "CODEX_STUB_SCRIPT_FILE".to_string(),
+        script_path.display().to_string(),
     );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let events = drain(session).await;
-
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::ToolUse { name, target, .. }
-            if name == "command_execution"
-                && target.display() == Some("cargo test")
-                && *target.digest() == yunta_core::sha256_hex(b"cargo test")
-    )));
+    req.env.plain.insert(
+        "CODEX_STUB_RPC_LOG_FILE".to_string(),
+        rpc_log.display().to_string(),
+    );
+    req
 }
 
-#[tokio::test]
-async fn a_file_change_item_maps_to_tool_use_digesting_its_first_path() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(
-        dir.path(),
-        "lines.jsonl",
-        &[
-            THREAD_STARTED_LINE,
-            r#"{"type":"item.completed","item":{"id":"item_0","type":"file_change","changes":[{"path":"src/lib.rs","kind":"update"},{"path":"src/main.rs","kind":"update"}],"status":"completed"}}"#,
-        ],
-    );
-
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let events = drain(session).await;
-
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::ToolUse { name, target, .. }
-            if name == "file_change"
-                && target.display() == Some("src/lib.rs")
-    )));
-}
-
-#[tokio::test]
-async fn an_mcp_tool_call_item_maps_to_tool_use_digesting_its_server_and_tool() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(
-        dir.path(),
-        "lines.jsonl",
-        &[
-            THREAD_STARTED_LINE,
-            r#"{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"yunta","tool":"query","status":"completed"}}"#,
-        ],
-    );
-
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let events = drain(session).await;
-
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::ToolUse { name, target, .. }
-            if name == "mcp_tool_call"
-                && target.display() == Some("yunta:query")
-    )));
-}
-
-#[tokio::test]
-async fn rejected_run_tool_calls_report_only_a_known_tool() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(
-        dir.path(),
-        "lines.jsonl",
-        &[
-            THREAD_STARTED_LINE,
-            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","server":"yunta-run","tool":"yunta_submit_questions","status":"failed","error":{"message":"approval policy is Never; secret=top-secret"},"arguments":{"secret":"top-secret"}}}"#,
-            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","server":"yunta-run","tool":"yunta_submit_questions","status":"failed","arguments":{"secret":"top-secret"}}}"#,
-            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","server":"yunta-run","tool":"yunta_submit_questions","status":"approval_denied","arguments":{"secret":"top-secret"}}}"#,
-            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","server":"other","tool":"yunta_submit_questions","status":"failed","error":"approval blocked"}}"#,
-            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","server":"yunta-run","tool":"unknown_tool","status":"failed","error":"approval blocked"}}"#,
-        ],
-    );
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let events = drain(
-        adapter()
-            .open_session(req, allow_all_broker())
-            .await
-            .unwrap(),
-    )
-    .await;
-    let rejected: Vec<_> = events
-        .iter()
-        .filter_map(|event| match event {
-            AgentEvent::RunToolRejected { tool } => Some(*tool),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        rejected,
-        vec![yunta_core::RunTool::Submit(yunta_core::ArtifactKind::Questions); 3]
-    );
-    assert!(!format!("{rejected:?}").contains("top-secret"));
-}
-
-#[tokio::test]
-async fn a_web_search_item_maps_to_tool_use_digesting_its_query() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(
-        dir.path(),
-        "lines.jsonl",
-        &[
-            THREAD_STARTED_LINE,
-            r#"{"type":"item.completed","item":{"id":"item_0","type":"web_search","query":"codex exec json schema","action":"search"}}"#,
-        ],
-    );
-
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let events = drain(session).await;
-
-    assert!(events.iter().any(|e| matches!(
-        e,
-        AgentEvent::ToolUse { name, target, .. }
-            if name == "web_search"
-                && target.display().is_none()
-                && *target.digest() == yunta_core::sha256_hex(b"codex exec json schema")
-    )));
-}
-
-#[tokio::test]
-async fn a_reasoning_item_is_never_surfaced() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(
-        dir.path(),
-        "lines.jsonl",
-        &[
-            THREAD_STARTED_LINE,
-            r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"thinking it through"}}"#,
-        ],
-    );
-
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let events = drain(session).await;
-
-    assert_eq!(
-        events.len(),
-        1,
-        "only SessionOpened, nothing from reasoning: {events:?}"
-    );
-}
-
-/// A CLI that refuses its configuration says so on stderr and exits
-/// before opening anything. That is the whole of what the engine has to
-/// go on, so the session hands it over rather than dropping it into a
-/// trace nobody reads.
-#[tokio::test]
-async fn a_session_that_dies_before_its_first_event_reports_its_exit_and_its_last_stderr_lines() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut req = request(dir.path().to_path_buf());
-    let said = write_lines(
-        dir.path(),
-        "stderr.txt",
-        &["url is not supported for stdio"],
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_STDERR_FILE".to_string(),
-        said.display().to_string(),
-    );
-    req.env
-        .plain
-        .insert("CODEX_STUB_EXIT".to_string(), "2".to_string());
-    let (events, exit) = drain_for_exit(
-        adapter()
-            .open_session(req, allow_all_broker())
-            .await
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-
-    assert!(events.is_empty(), "the CLI said nothing: {events:?}");
-    let exit = exit.expect("a session with a process of its own says how it ended");
-    assert_eq!(exit.end, SessionEnd::Code { code: 2 });
-    assert_eq!(exit.stderr_tail, ["url is not supported for stdio"]);
-}
-
-/// Asking is killing first: nothing of a session outlives the run, and
-/// the wait for its status is bounded by a process already dead.
-#[tokio::test]
-async fn a_dead_sessions_process_group_is_gone_once_its_exit_is_collected() {
-    let dir = tempfile::tempdir().unwrap();
-    let child_pid_file = child_pid_fifo(dir.path());
-    let lines = write_lines(dir.path(), "lines.jsonl", &[THREAD_STARTED_LINE]);
-
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_CHILD_PID_FILE".to_string(),
-        child_pid_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    req.env
-        .plain
-        .insert("CODEX_STUB_HANG".to_string(), "1".to_string());
-    let mut session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let _turn = session
-        .send_turn(turn_request("do the thing"))
-        .await
-        .unwrap();
-    let grandchild: i32 = grandchild_pid(&child_pid_file).await.parse().unwrap();
-
-    assert!(
-        session.exit().await.unwrap().is_some(),
-        "the session had a process"
-    );
-    wait_until_gone(Pid::try_from(grandchild).unwrap()).await;
-}
-
-/// A CLI that keeps running after it has printed its last line leaves its
-/// stream open: the session waits for the CLI, not for the lines.
-#[tokio::test]
-async fn a_lingering_codex_stub_keeps_its_stream_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut req = request(dir.path().to_path_buf());
-    req.env
-        .plain
-        .insert("CODEX_STUB_LINGER".to_string(), "1".to_string());
-    let mut session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let mut turn = session
-        .send_turn(turn_request("do the thing"))
-        .await
-        .unwrap();
-    let next = tokio::time::timeout(Duration::from_millis(500), turn.events().next()).await;
-    assert!(
-        next.is_err(),
-        "the stub is still running, so its stream is open"
-    );
-}
-
-/// A named agent's instructions reach the CLI as the key a profile
-/// carries them in, added to its own.
-#[tokio::test]
-async fn a_named_agent_s_instructions_reach_the_cli_as_developer_instructions() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-    let mut req = request(dir.path().to_path_buf());
-    req.agent = Some(yunta_core::agent::AgentDefinition {
-        name: "benito".into(),
-        instructions: "Review like \"Benito\".".to_string(),
-    });
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let _ = drain(
-        adapter()
-            .open_session(req, allow_all_broker())
-            .await
-            .unwrap(),
-    )
-    .await;
-
-    let args = tokio::fs::read_to_string(&args_file).await.unwrap();
-    let assignment = args
+pub(super) fn read_rpc_log(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
         .lines()
-        .find(|arg| arg.starts_with("developer_instructions="))
-        .expect("the instructions are passed");
-    let table: toml::Table = toml::from_str(assignment).unwrap();
-    assert_eq!(
-        table["developer_instructions"].as_str(),
-        Some("Review like \"Benito\".")
-    );
-}
-
-/// The session's mark reaches every command Codex runs: its arguments set
-/// it in the shell environment policy, after Codex's own filters.
-#[tokio::test]
-async fn the_mark_reaches_codex_commands_through_its_shell_environment_policy() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-    let mut req = request(dir.path().to_path_buf());
-    let mark = req.mark.as_str().to_string();
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let _ = drain(
-        adapter()
-            .open_session(req, allow_all_broker())
-            .await
-            .unwrap(),
-    )
-    .await;
-
-    let args = tokio::fs::read_to_string(&args_file).await.unwrap();
-    let assignment = args
-        .lines()
-        .find(|arg| arg.starts_with("shell_environment_policy.set.YUNTA_SESSION_MARK="))
-        .unwrap_or_else(|| panic!("no mark override in:\n{args}"));
-    let table: toml::Table = toml::from_str(assignment).unwrap();
-    assert_eq!(
-        table["shell_environment_policy"]["set"]["YUNTA_SESSION_MARK"].as_str(),
-        Some(mark.as_str())
-    );
-}
-
-/// A skill source and a worktree, both created under `dir`.
-fn skill_and_cwd(dir: &Path) -> (PathBuf, PathBuf) {
-    let (skill, cwd) = (dir.join("skills-src/grill"), dir.join("worktree"));
-    std::fs::create_dir_all(&skill).unwrap();
-    std::fs::create_dir_all(&cwd).unwrap();
-    (skill, cwd)
-}
-
-/// A skill is mounted where the CLI discovers a project's skills, declared
-/// as staged, and taken back once the session is released.
-#[tokio::test]
-async fn a_skill_is_mounted_where_the_cli_finds_it_and_taken_back_after() {
-    let dir = tempfile::tempdir().unwrap();
-    let (skill, cwd) = skill_and_cwd(dir.path());
-    let mut req = request(cwd.clone());
-    req.skills = vec![skill.clone()];
-    let staged = [std::path::PathBuf::from(".agents/skills/grill")];
-    assert_eq!(adapter().staged_paths(&req), staged);
-
-    let lines = write_lines(dir.path(), "lines.jsonl", &[THREAD_STARTED_LINE]);
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    // The session holds its mount until it is released, so the link is read
-    // while the session is still alive.
-    let mut session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let turn = session
-        .send_turn(turn_request("do the thing"))
-        .await
-        .unwrap();
-    let events = drain_turn(turn).await;
-    assert!(!events.is_empty());
-    let link = tokio::fs::read_link(cwd.join(&staged[0])).await.unwrap();
-    assert_eq!(link, skill);
-
-    session.release().await.unwrap();
-    assert!(!tokio::fs::try_exists(cwd.join(".agents")).await.unwrap());
-}
-
-/// A mount leaves the project's own files under `.agents/` as they were: what
-/// it takes back is its link and the directories it made.
-#[tokio::test]
-async fn a_mount_taken_back_keeps_the_project_s_own_agents_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let (skill, cwd) = skill_and_cwd(dir.path());
-    std::fs::create_dir_all(cwd.join(".agents")).unwrap();
-    std::fs::write(cwd.join(".agents/notes.md"), "the project's\n").unwrap();
-    let mut req = request(cwd.clone());
-    req.skills = vec![skill];
-    let lines = write_lines(dir.path(), "lines.jsonl", &[THREAD_STARTED_LINE]);
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let mut session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let turn = session
-        .send_turn(turn_request("do the thing"))
-        .await
-        .unwrap();
-    let _ = drain_turn(turn).await;
-    session.release().await.unwrap();
-
-    assert_eq!(
-        std::fs::read_to_string(cwd.join(".agents/notes.md")).unwrap(),
-        "the project's\n"
-    );
-    assert!(!cwd.join(".agents/skills").exists());
-}
-
-/// A launch refused for unreadable settings mounts nothing: the refusal comes
-/// before any skill is linked.
-#[tokio::test]
-async fn a_codex_launch_refused_for_unreadable_settings_stages_no_skill() {
-    let dir = tempfile::tempdir().unwrap();
-    let (skill, cwd) = skill_and_cwd(dir.path());
-    let mut bad = serde_json::Map::new();
-    bad.insert(
-        "sandbox".to_string(),
-        serde_json::Value::from("no-such-mode"),
-    );
-    let broken = CodexAdapter::new(&ProviderConfig {
-        command: Some(stub_path()),
-        settings: Some(bad),
-        ..ProviderConfig::default()
-    });
-    let mut req = request(cwd.clone());
-    req.skills = vec![skill];
-    assert!(broken.open_session(req, allow_all_broker()).await.is_err());
-    assert!(
-        !cwd.join(".agents").exists(),
-        "a refused launch leaves no skill link"
-    );
-}
-
-/// A session whose CLI cannot be started takes back the skill it mounted.
-#[tokio::test]
-async fn a_session_that_fails_to_open_leaves_no_skill_link() {
-    let dir = tempfile::tempdir().unwrap();
-    let (skill, cwd) = skill_and_cwd(dir.path());
-    let missing = CodexAdapter::new(&ProviderConfig {
-        command: Some("/nonexistent/codex".into()),
-        ..ProviderConfig::default()
-    });
-    let mut req = request(cwd.clone());
-    req.skills = vec![skill];
-    let mut session = missing.open_session(req, allow_all_broker()).await.unwrap();
-    assert!(session
-        .send_turn(turn_request("do the thing"))
-        .await
-        .is_err());
-    drop(session);
-    assert!(std::fs::symlink_metadata(cwd.join(".agents/skills/grill")).is_err());
-}
-
-/// The CLI's `thread.started` names no model, so the session reports none,
-/// whatever model it was asked to run.
-#[tokio::test]
-async fn a_codex_session_reports_no_model_from_its_stream() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(dir.path(), "lines.jsonl", &[THREAD_STARTED_LINE]);
-
-    let mut req = request(dir.path().to_path_buf());
-    req.model = Some("gpt-5-codex".parse().unwrap());
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let events = drain(session).await;
-
-    assert!(
-        matches!(&events[0], AgentEvent::SessionOpened { model: None, .. }),
-        "{events:?}"
-    );
-}
-
-#[tokio::test]
-async fn capability_permission_profiles_map_to_their_own_sandbox_modes() {
-    for (profile, expected) in [
-        (PermissionProfile::ReadOnly, ":read-only"),
-        (PermissionProfile::Edit, ":workspace"),
-        (PermissionProfile::Full, "danger-full-access"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let args_file = dir.path().join("args.txt");
-        let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-
-        let mut req = request(dir.path().to_path_buf());
-        confine(&mut req, profile, EditSandbox::default(), false, true).unwrap();
-        req.env.plain.insert(
-            "CODEX_STUB_ARGS_FILE".to_string(),
-            args_file.display().to_string(),
-        );
-        req.env.plain.insert(
-            "CODEX_STUB_LINES_FILE".to_string(),
-            lines.display().to_string(),
-        );
-        let session = adapter()
-            .open_session(req, allow_all_broker())
-            .await
-            .unwrap();
-        let _ = drain(session).await;
-
-        let args: Vec<String> = std::fs::read_to_string(&args_file)
-            .unwrap()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert_eq!(mode_of(&args), expected, "{profile:?}: {args:?}");
-    }
-}
-
-#[tokio::test]
-async fn model_is_passed_through_as_its_own_flag() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-
-    let mut req = request(dir.path().to_path_buf());
-    req.model = Some("gpt-5-codex".into());
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let _ = drain(session).await;
-
-    let args: Vec<String> = std::fs::read_to_string(&args_file)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let model_pos = args.iter().position(|a| a == "--model").unwrap();
-    assert_eq!(args[model_pos + 1], "gpt-5-codex");
-}
-
-#[tokio::test]
-async fn capability_resume_session_passes_the_thread_id_to_the_resume_subcommand() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    req.effort = Some(yunta_core::Effort::Xhigh);
-    let session_id = SessionId::from("thread-to-resume");
-    let session = adapter()
-        .resume_session(&session_id, req, allow_all_broker())
-        .await
-        .unwrap();
-    let _ = drain(session).await;
-
-    let args: Vec<String> = std::fs::read_to_string(&args_file)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let resume_pos = args.iter().position(|a| a == "resume").unwrap();
-    assert_eq!(args[resume_pos + 1], "thread-to-resume");
-    let effort = args
-        .iter()
-        .position(|a| a == r#"model_reasoning_effort="xhigh""#)
-        .expect("a resumed session keeps its effort");
-    assert!(
-        effort < resume_pos,
-        "an `exec` option precedes the subcommand"
-    );
-}
-
-/// `codex exec resume` takes the thread id, `--last`, `--all` and
-/// `--image`; `exec`'s own options are declared on the parent command
-/// and are not `global`, so clap reads one that follows the subcommand
-/// as an unexpected argument and the invocation dies before a session
-/// opens.
-#[tokio::test]
-async fn resume_places_every_parent_option_before_the_subcommand() {
-    let dir = tempfile::tempdir().unwrap();
-    let artifacts = dir.path().join("run/artifacts");
-    std::fs::create_dir_all(&artifacts).unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[THREAD_STARTED_LINE]);
-
-    let mut req = request(dir.path().to_path_buf());
-    req.model = Some("gpt-5-codex".into());
-    req.artifact_dir = Some(artifacts);
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter()
-        .resume_session(
-            &SessionId::from("thread-to-resume"),
-            req,
-            allow_all_broker(),
-        )
-        .await
-        .unwrap();
-    let events = drain(session).await;
-    assert_resumed_session_opens(&events);
-
-    let args: Vec<String> = std::fs::read_to_string(&args_file)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    assert_parent_options_precede_the_subcommand(&args);
-}
-
-/// The CLI accepts the resumed invocation, and the session opens.
-fn assert_resumed_session_opens(events: &[AgentEvent]) {
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::Failed { .. })),
-        "the CLI accepts the invocation: {events:?}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::SessionOpened { .. })),
-        "the resumed session opens: {events:?}"
-    );
-}
-
-/// The parent command's options all come before `resume`, and the
-/// subcommand takes the thread id and the stdin prompt and nothing else.
-fn assert_parent_options_precede_the_subcommand(args: &[String]) {
-    let position = |flag: &str| {
-        args.iter()
-            .position(|a| a == flag)
-            .unwrap_or_else(|| panic!("`{flag}` reaches the CLI: {args:?}"))
-    };
-    let resume_pos = position("resume");
-    assert!(
-        resume_pos > position("--model"),
-        "the model is the parent command's option: {args:?}"
-    );
-    assert!(
-        resume_pos > position(r#"default_permissions="yunta-session""#),
-        "the permissions profile is the parent command's option: {args:?}"
-    );
-    for (at, arg) in args.iter().enumerate() {
-        assert!(
-            arg != "-c" || resume_pos > at,
-            "every config override precedes the subcommand: {args:?}"
-        );
-    }
-    assert_eq!(
-        args[resume_pos + 1..].to_vec(),
-        vec!["thread-to-resume".to_string(), "-".to_string()],
-        "the subcommand takes the thread id and the stdin prompt, nothing else: {args:?}"
-    );
-}
-
-/// The stub stands in for the CLI's own parser, so what clap rejects it
-/// rejects too: a stub that accepted any argument order would let an
-/// invocation the real binary refuses pass the suite.
-#[test]
-fn the_stub_refuses_a_parent_option_after_resume_like_clap_does() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = write_lines(dir.path(), "lines.jsonl", &[THREAD_STARTED_LINE]);
-    let run = |args: [&str; 7]| {
-        std::process::Command::new(stub_path())
-            .args(args)
-            .env("CODEX_STUB_LINES_FILE", &lines)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap()
-    };
-
-    let refused = run(["exec", "--json", "resume", "x", "--model", "m", "-"]);
-    assert_eq!(refused.status.code(), Some(2), "the parse fails");
-    assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("unexpected argument"),
-        "the diagnostic names the argument: {}",
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    assert!(
-        refused.stdout.is_empty(),
-        "no session opens: {}",
-        String::from_utf8_lossy(&refused.stdout)
-    );
-
-    let accepted = run(["exec", "--json", "--model", "m", "resume", "x", "-"]);
-    assert_eq!(accepted.status.code(), Some(0), "the parse succeeds");
-    assert!(
-        String::from_utf8_lossy(&accepted.stdout).contains("thread.started"),
-        "the session streams its events: {}",
-        String::from_utf8_lossy(&accepted.stdout)
-    );
-}
-
-/// `settings.sandbox` is the mode the `Edit` profile runs
-/// under; the other two profiles keep their own modes.
-#[tokio::test]
-async fn the_sandbox_setting_governs_the_edit_profile_only() {
-    let mut extra = serde_json::Map::new();
-    extra.insert(
-        "sandbox".to_string(),
-        serde_json::Value::from("danger-full-access"),
-    );
-    let adapter = CodexAdapter::new(&ProviderConfig {
-        command: Some(stub_path()),
-        settings: Some(extra),
-        ..ProviderConfig::default()
-    });
-    for (profile, expected) in [
-        (PermissionProfile::ReadOnly, ":read-only"),
-        (PermissionProfile::Edit, "danger-full-access"),
-        (PermissionProfile::Full, "danger-full-access"),
-    ] {
-        let args = argv_under(&adapter, profile).await;
-        assert_eq!(mode_of(&args), expected, "{profile:?}");
-    }
-}
-
-/// The argv `adapter` launches the CLI with for a session under
-/// `profile`.
-async fn argv_under(adapter: &CodexAdapter, profile: PermissionProfile) -> Vec<String> {
-    argv_with(adapter, profile, yunta_core::CliConfig::Inherit).await
-}
-
-/// The same, for a session that loads `cli_config`.
-async fn argv_with(
-    adapter: &CodexAdapter,
-    profile: PermissionProfile,
-    cli_config: yunta_core::CliConfig,
-) -> Vec<String> {
-    argv_of(adapter, profile, cli_config, true).await
-}
-
-/// The same, for a session whose commands may reach the network or not.
-async fn argv_of(
-    adapter: &CodexAdapter,
-    profile: PermissionProfile,
-    cli_config: yunta_core::CliConfig,
-    network: bool,
-) -> Vec<String> {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let lines = write_lines(dir.path(), "lines.jsonl", &[]);
-    let mut req = request(dir.path().to_path_buf());
-    confine(&mut req, profile, adapter.edit_sandbox(), false, network).unwrap();
-    req.cli_config = cli_config;
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_LINES_FILE".to_string(),
-        lines.display().to_string(),
-    );
-    let session = adapter.open_session(req, allow_all_broker()).await.unwrap();
-    let _ = drain(session).await;
-    std::fs::read_to_string(&args_file)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
         .collect()
 }
 
-/// The mode a session runs under, as its argv names it: the `--sandbox` the
-/// CLI is handed, or else the base its own permissions profile extends.
-fn mode_of(args: &[String]) -> String {
-    if let Some(pos) = args.iter().position(|arg| arg == "--sandbox") {
-        return args[pos + 1].clone();
-    }
-    args.iter()
-        .find_map(|arg| arg.strip_prefix("permissions.yunta-session.extends="))
-        .map(|base| base.trim_matches('"').to_string())
-        .unwrap_or_default()
+pub(super) async fn close_session(mut session: Box<dyn AgentSession>) {
+    session.kill().await.unwrap();
+    session.release().await.unwrap();
 }
 
-/// An isolated session loads none of the person's own configuration or
-/// rules; an inheriting one loads them as the CLI always does.
-#[tokio::test]
-async fn an_isolated_session_ignores_the_person_s_own_config_and_rules() {
-    let adapter = CodexAdapter::new(&ProviderConfig {
-        command: Some(stub_path()),
-        ..ProviderConfig::default()
-    });
-    let isolated = argv_with(
-        &adapter,
-        PermissionProfile::Edit,
-        yunta_core::CliConfig::Isolated,
-    )
-    .await;
-    assert!(
-        isolated.contains(&"--ignore-user-config".to_string()),
-        "{isolated:?}"
-    );
-    assert!(
-        isolated.contains(&"--ignore-rules".to_string()),
-        "{isolated:?}"
-    );
-
-    let inherited = argv_under(&adapter, PermissionProfile::Edit).await;
-    assert!(
-        !inherited.iter().any(|arg| arg.starts_with("--ignore-")),
-        "{inherited:?}"
-    );
-}
-
-/// A session's confinement says whether its commands reach the network. A
-/// confined session carries that answer in its permissions profile: the
-/// network opens only for a session that may write and whose request asks
-/// for it. An unconfined session has no profile to say it in.
-#[tokio::test]
-async fn the_request_opens_the_network_only_where_workspace_write_closed_it() {
-    const OPENS: &str = "permissions.yunta-session.network.enabled=true";
-    for (network, profile, opened) in [
-        (true, PermissionProfile::Edit, true),
-        (false, PermissionProfile::Edit, false),
-        (true, PermissionProfile::ReadOnly, false),
-        (true, PermissionProfile::Full, false),
-    ] {
-        let args = argv_of(&adapter(), profile, yunta_core::CliConfig::Inherit, network).await;
-        assert_eq!(
-            args.iter().any(|arg| arg == OPENS),
-            opened,
-            "network {network} under {profile:?}: {args:?}"
-        );
-    }
-}
-
-// --- a strict reading of the CLI's protocol ---------------------------
-
-/// Runs a session over `lines` scripted for the stub and returns every
-/// event it produced.
-async fn events_of(lines: &[&str]) -> Vec<AgentEvent> {
-    let dir = tempfile::tempdir().unwrap();
-    let req = request(dir.path().to_path_buf());
-    events_with(&dir, req, lines).await
-}
-
-/// The same, for a request a test shaped itself.
-async fn events_with(
+pub(super) async fn events_with(
     dir: &tempfile::TempDir,
     mut req: SessionOpenRequest,
     lines: &[&str],
@@ -970,288 +165,443 @@ async fn events_with(
         "CODEX_STUB_LINES_FILE".to_string(),
         lines.display().to_string(),
     );
-    let session = adapter()
+    let session = driver()
         .open_session(req, allow_all_broker())
         .await
         .unwrap();
     drain(session).await
 }
 
-/// The filesystem table of the session's permissions profile, read back
-/// from the assignment that carries it.
-fn filesystem_of(args: &str) -> toml::Value {
-    let assignment = args
-        .lines()
-        .find(|arg| arg.starts_with("permissions.yunta-session.filesystem="))
-        .unwrap_or_else(|| panic!("the profile carries its filesystem: {args}"));
-    let table: toml::Table = toml::from_str(assignment)
-        .unwrap_or_else(|e| panic!("`{assignment}` is not readable TOML: {e}"));
-    table["permissions"]["yunta-session"]["filesystem"].clone()
+pub(super) async fn events_of(lines: &[&str]) -> Vec<AgentEvent> {
+    let dir = tempfile::tempdir().unwrap();
+    let req = request(dir.path().to_path_buf());
+    events_with(&dir, req, lines).await
 }
 
-/// A path is arbitrary bytes; a TOML string is not. A directory whose
-/// name carries the characters that end one reaches the CLI as a single
-/// value that reads back whole, not as three broken tokens. Which
-/// quoting carries it — basic or literal — is the renderer's call, so
-/// the claim here is what the CLI parses, never how it was spelled.
-#[tokio::test]
-async fn a_writable_root_with_toml_metacharacters_reaches_the_cli_whole() {
-    let dir = tempfile::tempdir().unwrap();
-    let artifacts = dir.path().join(r#"quote"and\slash"#);
-    std::fs::create_dir_all(&artifacts).unwrap();
-    let args_file = dir.path().join("args.txt");
-
-    let expected_dir = artifacts.clone();
-    let mut req = request(dir.path().to_path_buf());
-    req.artifact_dir = Some(artifacts);
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let _ = drain(session).await;
-    let args = std::fs::read_to_string(&args_file).unwrap();
-
-    let filesystem = filesystem_of(&args);
-    let key = expected_dir.display().to_string();
-    assert_eq!(
-        filesystem[key.as_str()],
-        toml::Value::String("write".to_string()),
-        "the path the CLI reads is the path it was given: {args}"
-    );
+fn handshake_script() -> serde_json::Value {
+    json!([{
+        "notifications": [{
+            "method": "item/completed",
+            "params": {
+                "threadId": "{THREAD_ID}",
+                "turnId": "{TURN_ID}",
+                "completedAtMs": 1000,
+                "item": { "id": "m1", "type": "agentMessage", "text": "hello codex" }
+            }
+        }],
+        "outcome": { "type": "completed" }
+    }])
 }
 
-#[tokio::test]
-async fn the_per_run_tools_reach_the_session_with_the_token_only_in_the_environment() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let env_file = dir.path().join("env.txt");
-
-    let mut req = request(dir.path().to_path_buf());
-    req.run_tools_endpoint = Some(yunta_core::port::RunToolsEndpoint {
-        url: "http://127.0.0.1:54321/mcp".to_string(),
-        token: "s3cr3t-token-value".to_string().into(),
-    });
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    req.env.plain.insert(
-        "CODEX_STUB_ENV_FILE".to_string(),
-        env_file.display().to_string(),
-    );
-    let broker = allow_all_broker();
-    let session = adapter().open_session(req, broker).await.unwrap();
-    let _ = drain(session).await;
-    let args = std::fs::read_to_string(&args_file).unwrap();
-    let env = std::fs::read_to_string(&env_file).unwrap();
-
-    assert!(
-        args.contains("mcp_servers.yunta-run.url=\"http://127.0.0.1:54321/mcp\""),
-        "the per-run server is configured: {args}"
-    );
-    // The CLI reads the credential from a named variable rather than
-    // from its own config, which is what keeps it out of argv.
-    assert!(
-        args.contains("mcp_servers.yunta-run.bearer_token_env_var=\"YUNTA_RUN_TOOLS_TOKEN\""),
-        "the credential is named, not inlined: {args}"
-    );
-    assert!(
-        args.contains("mcp_servers.yunta-run.default_tools_approval_mode=\"approve\""),
-        "calls on the ephemeral server are approved without prompting: {args}"
-    );
-    assert!(
-        args.contains("mcp_servers.yunta-run.tool_timeout_sec=3600.0"),
-        "a call that runs criteria is waited for as long as a session with no wall clock \
-         may run: {args}"
-    );
-    assert!(
-        env.contains("YUNTA_RUN_TOOLS_TOKEN=s3cr3t-token-value"),
-        "the token reaches the child by environment"
-    );
-    assert!(
-        !args.contains("s3cr3t-token-value"),
-        "the token must never reach the process list: {args}"
-    );
-}
-
-#[tokio::test]
-async fn no_per_run_endpoint_configures_no_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-    let mut req = request(dir.path().to_path_buf());
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let _ = drain(session).await;
-    assert!(
-        !std::fs::read_to_string(&args_file)
-            .unwrap()
-            .contains("mcp_servers"),
-        "nothing to configure, nothing configured"
-    );
-}
-
-/// A person registers the control plane under whatever name they like,
-/// and the name they reach for is this system's own. The per-run server
-/// carries a name of its own so a CLI that merges both by key never
-/// reads one entry as the other.
-#[tokio::test]
-async fn the_per_run_server_never_shares_the_control_planes_name() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-
-    let mut req = request(dir.path().to_path_buf());
-    req.run_tools_endpoint = Some(yunta_core::port::RunToolsEndpoint {
-        url: "http://127.0.0.1:54321/mcp".to_string(),
-        token: "s3cr3t-token-value".to_string().into(),
-    });
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let _ = drain(session).await;
-    let args = std::fs::read_to_string(&args_file).unwrap();
-
-    assert!(
-        args.contains("mcp_servers.yunta-run.url="),
-        "the per-run server has a name of its own: {args}"
-    );
-    assert!(
-        !args.contains("mcp_servers.yunta."),
-        "and never the one a person's own entry takes: {args}"
-    );
-}
-
-/// The CLI reads a server as streamable HTTP from the `url` key alone.
-/// Every override this adapter sends is one the CLI's configuration
-/// reference defines, so a key the CLI does not know cannot ride along
-/// and silently do nothing.
-#[tokio::test]
-async fn no_dead_config_override_reaches_the_cli() {
-    let dir = tempfile::tempdir().unwrap();
-    let args_file = dir.path().join("args.txt");
-
-    let mut req = request(dir.path().to_path_buf());
-    req.run_tools_endpoint = Some(yunta_core::port::RunToolsEndpoint {
-        url: "http://127.0.0.1:54321/mcp".to_string(),
-        token: "s3cr3t-token-value".to_string().into(),
-    });
-    req.env.plain.insert(
-        "CODEX_STUB_ARGS_FILE".to_string(),
-        args_file.display().to_string(),
-    );
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let _ = drain(session).await;
-
-    let args: Vec<String> = std::fs::read_to_string(&args_file)
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect();
-    assert!(
-        !args
-            .iter()
-            .any(|a| a.contains("experimental_use_rmcp_client")),
-        "no key outside the CLI's configuration reference: {args:?}"
-    );
-    let server: Vec<&String> = args
-        .iter()
-        .filter(|a| a.starts_with("mcp_servers.yunta-run."))
-        .collect();
-    assert_eq!(server.len(), 4, "per-run server overrides: {args:?}");
-    assert!(server
-        .iter()
-        .any(|a| a.starts_with("mcp_servers.yunta-run.url=")));
-    assert!(server
-        .iter()
-        .any(|a| a.starts_with("mcp_servers.yunta-run.bearer_token_env_var=")));
-}
-
-/// Edits are judged exactly; commands are confined by the sandbox's
-/// directories, so the coverage a session reports is the widened one,
-/// naming the checkout, the artifact directory and the temporary ones.
-#[tokio::test]
-async fn a_codex_session_reports_widened_coverage_with_its_roots() {
-    let dir = tempfile::tempdir().unwrap();
-    let artifacts = dir.path().join("run/artifacts");
-    let mut req = request(dir.path().to_path_buf());
-    req.artifact_dir = Some(artifacts.clone());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-
-    let events = events_with(&dir, req, &[THREAD_STARTED_LINE, TURN_COMPLETED_LINE]).await;
-
-    let AgentEvent::SessionOpened { fence, .. } = &events[0] else {
-        panic!("a session opens first: {events:?}");
+fn assert_handshake_log(log: &[serde_json::Value], skill_dir: &Path) {
+    let find_method = |m: &str| {
+        log.iter()
+            .find(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some(m))
     };
     assert_eq!(
-        fence.as_ref(),
-        Some(&yunta_core::fence::Coverage::WidenedToRoots {
-            roots: [
-                vec![dir.path().to_path_buf(), artifacts],
-                yunta_core::temp_dirs()
-            ]
-            .concat(),
+        find_method("initialize")
+            .unwrap()
+            .pointer("/msg/params/capabilities/experimentalApi"),
+        Some(&json!(true))
+    );
+    assert!(find_method("initialized").is_some());
+    assert_eq!(
+        find_method("skills/extraRoots/set")
+            .unwrap()
+            .pointer("/msg/params/extraRoots/0")
+            .and_then(|v| v.as_str()),
+        Some(skill_dir.to_string_lossy().as_ref())
+    );
+    assert_thread_start_and_turn_inputs(
+        find_method("thread/start").unwrap(),
+        find_method("turn/start").unwrap(),
+        skill_dir,
+    );
+}
+
+fn assert_thread_start_and_turn_inputs(
+    start: &serde_json::Value,
+    turn_start: &serde_json::Value,
+    skill_dir: &Path,
+) {
+    assert_eq!(
+        start.pointer("/msg/params/approvalPolicy"),
+        Some(&json!("untrusted"))
+    );
+    assert_eq!(start.pointer("/msg/params/ephemeral"), Some(&json!(false)));
+    assert_eq!(
+        start.pointer("/msg/params/permissions"),
+        Some(&json!("yunta-session"))
+    );
+    assert!(start.pointer("/msg/params/sandbox").is_none());
+    assert_eq!(
+        start.pointer("/msg/params/developerInstructions"),
+        Some(&json!("Review like \"Benito\"."))
+    );
+    assert_eq!(
+        start.pointer("/msg/params/config/model_reasoning_effort"),
+        Some(&json!("high"))
+    );
+    assert_eq!(
+        start.pointer("/msg/params/config/mcp_servers/yunta-run/bearer_token_env_var"),
+        Some(&json!("YUNTA_RUN_TOOLS_TOKEN"))
+    );
+    assert_eq!(
+        start.pointer("/msg/params/config/mcp_servers/yunta-run/default_tools_approval_mode"),
+        Some(&json!("approve"))
+    );
+    assert!(!serde_json::to_string(start)
+        .unwrap()
+        .contains("codex-secret-bearer-999"));
+    let inputs = turn_start
+        .pointer("/msg/params/input")
+        .and_then(|v| v.as_array())
+        .unwrap();
+    assert_eq!(inputs[0]["type"], "text");
+    assert_eq!(inputs[1]["type"], "skill");
+    assert_eq!(inputs[1]["name"], "grill");
+    assert_eq!(
+        inputs[1]["path"],
+        json!(skill_dir.join("SKILL.md").display().to_string())
+    );
+}
+
+#[tokio::test]
+async fn handshake_passes_experimental_api_skills_mcp_and_developer_instructions_without_token_leak(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join("skills-src/grill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), "# Grill skill\n").unwrap();
+    let script_path = write_script(dir.path(), &handshake_script());
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let token_file = dir.path().join("tok.txt");
+    let drv = driver_with_env(HashMap::from([(
+        "CODEX_STUB_TOKEN_FILE".into(),
+        token_file.display().to_string(),
+    )]));
+    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    req.skills = vec![skill_dir.clone()];
+    req.effort = Some(yunta_core::Effort::High);
+    req.agent = Some(yunta_core::agent::AgentDefinition {
+        name: "benito".into(),
+        instructions: "Review like \"Benito\".".into(),
+    });
+    req.run_tools_endpoint = Some(RunToolsEndpoint {
+        url: "http://127.0.0.1:43211/mcp".to_string(),
+        token: Secret::new("codex-secret-bearer-999".to_string()),
+    });
+    assert!(drv.staged_paths(&req).is_empty());
+
+    let mut session = drv.open_session(req, allow_all_broker()).await.unwrap();
+    let events = run_turn(&mut *session, "do work").await.unwrap();
+    close_session(session).await;
+
+    assert!(!dir.path().join(".agents").exists());
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Note { text } if text == "hello codex")));
+    assert_eq!(
+        std::fs::read_to_string(&token_file).unwrap(),
+        "codex-secret-bearer-999"
+    );
+    assert_handshake_log(&read_rpc_log(&rpc_log), &skill_dir);
+}
+
+fn token_note(total: (u64, u64, u64), last: (u64, u64, u64)) -> serde_json::Value {
+    json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": "{THREAD_ID}",
+            "turnId": "{TURN_ID}",
+            "tokenUsage": {
+                "total": { "inputTokens": total.0, "cachedInputTokens": total.1, "outputTokens": total.2 },
+                "last": { "inputTokens": last.0, "cachedInputTokens": last.1, "outputTokens": last.2 }
+            }
+        }
+    })
+}
+
+fn agent_note(id: &str, text: &str) -> serde_json::Value {
+    json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": "{THREAD_ID}",
+            "turnId": "{TURN_ID}",
+            "completedAtMs": 1000,
+            "item": { "id": id, "type": "agentMessage", "text": text }
+        }
+    })
+}
+
+fn multi_turn_resume_script() -> serde_json::Value {
+    let t1 = token_note((1000, 400, 100), (150, 50, 20));
+    let t2 = token_note((1220, 480, 145), (220, 80, 45));
+    json!([
+        {
+            "notifications": [t1.clone(), t1, agent_note("m1", "turn one")],
+            "outcome": { "type": "completed" }
+        },
+        {
+            "notifications": [t2, agent_note("m2", "turn two")],
+            "outcome": { "type": "completed" }
+        }
+    ])
+}
+
+fn collect_usages(events: &[AgentEvent]) -> Vec<(Option<u64>, Option<u64>, Option<u64>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Usage {
+                input_tokens,
+                output_tokens,
+                cached_input_tokens,
+            } => Some((*input_tokens, *output_tokens, *cached_input_tokens)),
+            _ => None,
         })
+        .collect()
+}
+
+#[tokio::test]
+async fn multi_turn_resume_and_incremental_token_usage_deltas() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_script(dir.path(), &multi_turn_resume_script());
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let tid = SessionId::from("thread-resumed-77");
+
+    let mut session = driver()
+        .resume_session(
+            &tid,
+            base_request(dir.path(), &script_path, &rpc_log),
+            allow_all_broker(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.session_id(), Some(&tid));
+
+    let ev1 = run_turn(&mut *session, "first").await.unwrap();
+    let ev2 = run_turn(&mut *session, "second").await.unwrap();
+    close_session(session).await;
+
+    assert_eq!(collect_usages(&ev1), vec![(Some(150), Some(20), Some(50))]);
+    assert_eq!(collect_usages(&ev2), vec![(Some(220), Some(45), Some(80))]);
+    assert!(!ev2
+        .iter()
+        .any(|e| matches!(e, AgentEvent::SessionOpened { .. })));
+
+    let log = read_rpc_log(&rpc_log);
+    let resume_req = log
+        .iter()
+        .find(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("thread/resume"))
+        .expect("thread/resume logged");
+    assert_eq!(
+        resume_req.pointer("/msg/params/threadId"),
+        Some(&json!("thread-resumed-77"))
     );
 }
 
-/// Codex sessions do not emit legacy `hooks.PreToolUse` / `before-write` overrides.
 #[tokio::test]
-async fn a_codex_session_installs_no_legacy_write_hook() {
-    let args = argv_under(&adapter(), PermissionProfile::Edit).await;
-    assert!(
-        !args
-            .iter()
-            .any(|arg| arg.contains("hooks.PreToolUse") || arg.contains("before-write")),
-        "{args:?}"
-    );
-    assert!(
-        !args.iter().any(|arg| arg.contains("bypass-hook-trust")),
-        "{args:?}"
-    );
+async fn turn_cancel_sends_turn_interrupt_and_hang_falls_back_to_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let script_path = write_script(dir.path(), &json!([{ "wait_for_cancel": true }]));
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let drv = driver();
+    let req = base_request(dir.path(), &script_path, &rpc_log);
+
+    let mut session = drv.open_session(req, allow_all_broker()).await.unwrap();
+    let mut turn = session.send_turn(turn_request("cancel me")).await.unwrap();
+    turn.cancel().await.unwrap();
+    let events = drain_turn(turn).await;
+    close_session(session).await;
+
+    assert!(matches!(events.last(), Some(AgentEvent::Failed { .. })));
+    let log = read_rpc_log(&rpc_log);
+    assert!(log
+        .iter()
+        .any(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("turn/interrupt")));
+
+    // Hung stub ignoring SIGINT falls back to SIGKILL and terminates process tree.
+    let dir2 = tempfile::tempdir().unwrap();
+    let pid_fifo = child_pid_fifo(dir2.path());
+    let script2 = write_script(dir2.path(), &json!([{}]));
+    let rpc_log2 = dir2.path().join("rpc2.jsonl");
+    let drv2 = driver_with_env(HashMap::from([
+        ("CODEX_STUB_HANG".into(), "1".into()),
+        (
+            "CODEX_STUB_CHILD_PID_FILE".into(),
+            pid_fifo.display().to_string(),
+        ),
+    ]));
+    let mut s2 = drv2
+        .open_session(
+            base_request(dir2.path(), &script2, &rpc_log2),
+            allow_all_broker(),
+        )
+        .await
+        .unwrap();
+    let _turn = s2.send_turn(turn_request("hang")).await.unwrap();
+    let child_pid: i32 = grandchild_pid(&pid_fifo).await.parse().unwrap();
+    s2.interrupt().await.unwrap();
+    s2.allow_exit(Duration::from_millis(50)).await;
+    s2.kill().await.unwrap();
+    wait_until_gone(yunta_core::Pid::try_from(child_pid).unwrap()).await;
+    assert!(s2.pgid().is_none());
+    s2.release().await.unwrap();
 }
 
-/// A sandbox refusal is an ordinary command to the adapter: it comes out as
-/// the tool use it is.
 #[tokio::test]
-async fn a_sandbox_denial_is_not_a_refused_write() {
-    let denied = r#"{"type":"item.completed","item":{"type":"command_execution","command":"tee /etc/hosts","status":"sandbox_denied"}}"#;
-    let events = events_of(&[THREAD_STARTED_LINE, denied, TURN_COMPLETED_LINE]).await;
-    assert!(
-        events.iter().any(|event| {
-            matches!(event, AgentEvent::ToolUse { name, .. } if name == "command_execution")
-        }),
-        "the denied command comes out as a tool use: {events:?}"
+async fn isolated_session_uses_scratch_codex_home_and_copies_auth_without_unsupported_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("user-home");
+    std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    std::fs::write(fake_home.join(".codex/auth.json"), "{\"token\":\"ok\"}").unwrap();
+    let env_file = dir.path().join("env.txt");
+    let args_file = dir.path().join("args.txt");
+    let script_path = write_script(dir.path(), &json!([{}]));
+    let rpc_log = dir.path().join("rpc.jsonl");
+
+    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    req.cli_config = yunta_core::CliConfig::Isolated;
+    req.env
+        .plain
+        .insert("HOME".into(), fake_home.display().to_string());
+    req.env
+        .plain
+        .insert("CODEX_STUB_ENV_FILE".into(), env_file.display().to_string());
+    req.env.plain.insert(
+        "CODEX_STUB_ARGS_FILE".into(),
+        args_file.display().to_string(),
     );
+
+    let mut session = driver()
+        .open_session(req, allow_all_broker())
+        .await
+        .unwrap();
+    let _ = run_turn(&mut *session, "isolated").await.unwrap();
+    close_session(session).await;
+
+    let env_txt = std::fs::read_to_string(&env_file).unwrap();
+    let expected_home = dir.path().join(".yunta-scratch/codex-home");
+    assert!(
+        env_txt.contains(&format!("CODEX_HOME={}", expected_home.display())),
+        "{env_txt}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_home.join("auth.json")).unwrap(),
+        "{\"token\":\"ok\"}"
+    );
+    let args_txt = std::fs::read_to_string(&args_file).unwrap();
+    assert!(!args_txt.contains("--ignore-user-config"));
+    assert!(!args_txt.contains("--ignore-rules"));
+}
+
+#[tokio::test]
+async fn build_runtime_configures_protected_paths() {
+    let cfg = ProviderConfig {
+        protocol: Some(ProviderProtocol::CodexAppServer),
+        command: Some(stub_path()),
+        protected_paths: vec![".custom-codex/**".parse().unwrap()],
+        ..Default::default()
+    };
+    let runtime = build_runtime(ProviderId::from("codex"), &cfg).unwrap();
+    assert_eq!(runtime.id().as_str(), "codex");
+    assert!(runtime
+        .own_config()
+        .iter()
+        .any(|g| g.as_str() == ".custom-codex/**"));
+}
+
+#[tokio::test]
+async fn redacted_stderr_and_unsupported_extra_roots_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join("skills-src/s");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let stderr_file = dir.path().join("stderr.txt");
+    std::fs::write(&stderr_file, "fatal: bearer secret-token-abc\n").unwrap();
+    let script_path = write_script(
+        dir.path(),
+        &json!([{ "outcome": { "type": "crash", "code": 3 } }]),
+    );
+    let rpc_log = dir.path().join("rpc.jsonl");
+    let drv = driver_with_env(HashMap::from([
+        ("CODEX_STUB_UNSUPPORTED_EXTRA_ROOTS".into(), "1".into()),
+        (
+            "CODEX_STUB_STDERR_FILE".into(),
+            stderr_file.display().to_string(),
+        ),
+    ]));
+    let mut req = base_request(dir.path(), &script_path, &rpc_log);
+    req.skills = vec![skill_dir];
+    req.run_tools_endpoint = Some(RunToolsEndpoint {
+        url: "http://127.0.0.1:43212/mcp".to_string(),
+        token: Secret::new("secret-token-abc".to_string()),
+    });
+    let session = drv.open_session(req, allow_all_broker()).await.unwrap();
+    let (_events, exit) = drain_for_exit(session).await.unwrap();
+    assert_eq!(
+        exit.expect("SessionExit").stderr_tail,
+        vec!["fatal: bearer [redacted]"]
+    );
+    let log = read_rpc_log(&rpc_log);
+    let start = log
+        .iter()
+        .find(|e| e.pointer("/msg/method").and_then(|v| v.as_str()) == Some("thread/start"))
+        .unwrap();
+    assert!(start
+        .pointer(&format!(
+            "/msg/params/config/shell_environment_policy/set/{MARK_VAR}"
+        ))
+        .is_some());
+}
+
+fn sample_item_notifications() -> Vec<String> {
+    [
+        json!({ "id": "i1", "type": "commandExecution", "command": "cargo test", "commandActions": [], "cwd": "/", "status": "completed" }),
+        json!({ "id": "i2", "type": "fileChange", "changes": [{ "path": "src/lib.rs", "kind": { "type": "update" }, "diff": "" }], "status": "completed" }),
+        json!({ "id": "i3", "type": "mcpToolCall", "server": "yunta-run", "tool": "yunta_submit_questions", "arguments": {}, "status": "failed" }),
+        json!({ "id": "i4", "type": "webSearch", "query": "codex app server schema" }),
+        json!({ "id": "i5", "type": "reasoning", "summary": ["hidden"] }),
+    ]
+    .into_iter()
+    .map(|item| {
+        json!({
+            "method": "item/completed",
+            "params": { "threadId": "t", "turnId": "1", "completedAtMs": 1, "item": item }
+        })
+        .to_string()
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn item_mapping_for_command_file_mcp_web_search_and_reasoning() {
+    let lines = sample_item_notifications();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let events = events_of(&refs).await;
+
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolUse { name, target, .. }
+            if name == "command_execution" && target.display() == Some("cargo test")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolUse { name, target, .. }
+            if name == "file_change" && target.display() == Some("src/lib.rs")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::RunToolRejected {
+            tool: RunTool::Submit(_)
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolUse { name, target, .. }
+            if name == "web_search"
+                && target.display().is_none()
+                && *target.digest() == yunta_core::sha256_hex(b"codex app server schema")
+    )));
+    assert!(!format!("{events:?}").contains("hidden"));
 }

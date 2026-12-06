@@ -15,10 +15,6 @@ const CLAUDE_SESSION: &str = "contract-session";
 /// The thread id a Codex stream opens with.
 const CODEX_THREAD: &str = "contract-thread";
 
-/// The usage one Codex turn reports, summed over the script's usage steps as
-/// `(input, output, cached)`.
-type Spent = (u64, u64, Option<u64>);
-
 /// The stream-json lines a Claude CLI prints for `script`: the lines it
 /// prints before its session opens, its init line, one line per step, and the
 /// terminal result.
@@ -157,132 +153,203 @@ fn claude_outcome(outcome: &Outcome) -> Option<Value> {
     }
 }
 
-/// The JSON lines a Codex CLI prints for `script`: the lines it prints before
-/// its thread starts, the thread start, one item per step, the final message,
-/// and the turn's completion with its usage.
+/// The JSON-RPC notification lines a Codex App Server prints for `script`.
 pub fn codex_lines(script: &Script) -> Vec<String> {
-    let (before_open, steps) = split_open(&script.steps);
-    let mut lines: Vec<Value> = before_open.into_iter().flat_map(codex_step).collect();
-    lines.push(json!({ "type": "thread.started", "thread_id": CODEX_THREAD }));
-    lines.extend(steps.into_iter().flat_map(codex_step));
-    match &script.outcome {
-        Outcome::Completed(summary) => {
-            lines.push(agent_message(summary));
-            let mut turn = json!({ "type": "turn.completed" });
-            if let Some(usage) = codex_usage(&spent(&script.steps)) {
-                turn["usage"] = usage;
-            }
-            lines.push(turn);
-        }
-        Outcome::Failed(message) => {
-            lines.push(json!({ "type": "turn.failed", "error": { "message": message } }));
-        }
-        Outcome::Crash => {}
+    let (_before_open, steps) = split_open(&script.steps);
+    let mut lines: Vec<Value> = Vec::new();
+    if let Some(model) = &script.model {
+        lines.push(json!({ "kind": "meta", "model": model }));
     }
+    let mut total_in = 0u64;
+    let mut total_out = 0u64;
+    let mut total_cached: Option<u64> = None;
+    for (idx, step) in steps.into_iter().enumerate() {
+        lines.extend(codex_step(
+            step,
+            idx + 1,
+            &mut total_in,
+            &mut total_out,
+            &mut total_cached,
+        ));
+    }
+    codex_outcome_lines(&script.outcome, &mut lines);
     lines.iter().map(Value::to_string).collect()
 }
 
-/// The lines a Codex CLI prints for one step. Usage is reported at the turn's
-/// end, so a usage step prints none of its own.
-fn codex_step(step: &Step) -> Vec<Value> {
+fn codex_outcome_lines(outcome: &Outcome, lines: &mut Vec<Value>) {
+    match outcome {
+        Outcome::Completed(summary) => {
+            if !summary.is_empty() {
+                lines.push(agent_message("item_summary", summary));
+            }
+            lines.push(json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": CODEX_THREAD,
+                    "turn": { "id": "turn-1", "items": [], "status": "completed" }
+                }
+            }));
+        }
+        Outcome::Failed(message) => {
+            lines.push(json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": CODEX_THREAD,
+                    "turn": {
+                        "id": "turn-1",
+                        "items": [],
+                        "status": "failed",
+                        "error": { "message": message }
+                    }
+                }
+            }));
+        }
+        Outcome::Crash => {
+            lines.push(json!({ "kind": "outcome", "type": "crash", "code": 1 }));
+        }
+    }
+}
+
+fn codex_step(
+    step: &Step,
+    n: usize,
+    total_in: &mut u64,
+    total_out: &mut u64,
+    total_cached: &mut Option<u64>,
+) -> Vec<Value> {
+    let item_id = format!("item_{n}");
     match step {
-        Step::Note(text) | Step::BeforeOpen(text) => vec![agent_message(text)],
-        Step::Reasoning(text) => vec![completed_item(json!({ "type": "reasoning", "text": text }))],
+        Step::Note(text) | Step::BeforeOpen(text) => vec![agent_message(&item_id, text)],
+        Step::Reasoning(text) => vec![completed_item(
+            json!({ "id": item_id, "type": "reasoning", "summary": [text], "content": [text] }),
+        )],
         Step::RetryNotice => vec![json!({
-            "type": "error",
-            "message": "Reconnecting... 2/5 (stream disconnected before completion)",
+            "method": "error",
+            "params": {
+                "threadId": CODEX_THREAD,
+                "turnId": "turn-1",
+                "willRetry": true,
+                "error": { "message": "Reconnecting... 2/5 (stream disconnected before completion)" }
+            }
         })],
-        Step::UnknownLine => codex_unread(),
+        Step::UnknownLine => vec![
+            json!({ "method": "thread/name/updated", "params": { "threadId": CODEX_THREAD, "threadName": "something new" } }),
+            json!({ "method": "skills/changed", "params": {} }),
+        ],
+        Step::Usage {
+            input,
+            output,
+            cached,
+        } => codex_usage_lines(*input, *output, *cached, total_in, total_out, total_cached),
+        _ => codex_tool_step(step, &item_id),
+    }
+}
+
+fn codex_tool_step(step: &Step, item_id: &str) -> Vec<Value> {
+    match step {
         Step::ToolUse { target, .. } => vec![completed_item(json!({
-            "type": "command_execution",
+            "id": item_id,
+            "type": "commandExecution",
             "command": target,
+            "commandActions": [],
+            "cwd": "/",
             "status": "completed",
         }))],
         Step::ReadFile(path) => vec![completed_item(json!({
-            "type": "command_execution",
+            "id": item_id,
+            "type": "commandExecution",
             "command": format!("/bin/zsh -lc 'cat {path}'"),
+            "commandActions": [],
+            "cwd": "/",
             "status": "completed",
         }))],
         Step::EditFile(path) => vec![completed_item(json!({
-            "type": "file_change",
-            "changes": [{ "path": path, "kind": "update" }],
+            "id": item_id,
+            "type": "fileChange",
+            "changes": [{ "path": path, "kind": { "type": "update" }, "diff": "" }],
             "status": "completed",
         }))],
         Step::WriteFile(path) => vec![completed_item(json!({
-            "type": "file_change",
-            "changes": [{ "path": path, "kind": "add" }],
+            "id": item_id,
+            "type": "fileChange",
+            "changes": [{ "path": path, "kind": { "type": "add" }, "diff": "" }],
             "status": "completed",
         }))],
         Step::OtherMcp { server, tool } => vec![completed_item(json!({
-            "type": "mcp_tool_call",
+            "id": item_id,
+            "type": "mcpToolCall",
             "server": server,
             "tool": tool,
+            "arguments": {},
             "status": "completed",
         }))],
         Step::RunToolCalled(tool) => vec![completed_item(json!({
-            "type": "mcp_tool_call",
+            "id": item_id,
+            "type": "mcpToolCall",
             "server": RunToolsEndpoint::SERVER_NAME,
             "tool": tool.name(),
+            "arguments": {},
             "status": "completed",
         }))],
-        Step::Usage { .. } => Vec::new(),
+        _ => Vec::new(),
     }
 }
 
-/// The lines of the kinds a Codex CLI prints that its stream reader does not
-/// read: a thread rename and a turn start, each as the CLI writes it.
-fn codex_unread() -> Vec<Value> {
-    vec![
-        json!({ "type": "thread.renamed", "name": "something new" }),
-        json!({ "type": "turn.started" }),
-    ]
-}
-
-/// The usage steps of a script, as the turn's totals are summed from them.
-fn spent(steps: &[Step]) -> Vec<Spent> {
-    steps
-        .iter()
-        .filter_map(|step| match step {
-            Step::Usage {
-                input,
-                output,
-                cached,
-            } => Some((*input, *output, *cached)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The usage a turn reports: the sums of the usage it spent, with the cached
-/// part present only when some step reported one. A turn that spent nothing
-/// reports no usage.
-fn codex_usage(spent: &[Spent]) -> Option<Value> {
-    if spent.is_empty() {
-        return None;
+fn codex_usage_lines(
+    input: u64,
+    output: u64,
+    cached: Option<u64>,
+    total_in: &mut u64,
+    total_out: &mut u64,
+    total_cached: &mut Option<u64>,
+) -> Vec<Value> {
+    *total_in += input;
+    *total_out += output;
+    if let Some(c) = cached {
+        *total_cached = Some(total_cached.unwrap_or(0) + c);
     }
-    let input: u64 = spent.iter().map(|(input, _, _)| input).sum();
-    let output: u64 = spent.iter().map(|(_, output, _)| output).sum();
-    let cached = spent
-        .iter()
-        .filter_map(|(_, _, cached)| *cached)
-        .fold(None, |sum: Option<u64>, cached| {
-            Some(sum.unwrap_or(0) + cached)
-        });
-    let mut usage = json!({ "input_tokens": input, "output_tokens": output });
-    if let Some(cached) = cached {
-        usage["cached_input_tokens"] = json!(cached);
+    let mut total = json!({
+        "inputTokens": *total_in,
+        "outputTokens": *total_out,
+        "reasoningOutputTokens": 0,
+        "totalTokens": *total_in + *total_out,
+    });
+    let mut last = json!({
+        "inputTokens": input,
+        "outputTokens": output,
+        "reasoningOutputTokens": 0,
+        "totalTokens": input + output,
+    });
+    if let Some(c) = total_cached {
+        total["cachedInputTokens"] = json!(*c);
     }
-    Some(usage)
+    if let Some(c) = cached {
+        last["cachedInputTokens"] = json!(c);
+    }
+    vec![json!({
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": CODEX_THREAD,
+            "turnId": "turn-1",
+            "tokenUsage": { "total": total, "last": last }
+        }
+    })]
 }
 
-/// A completed item event, as a Codex CLI prints it.
 fn completed_item(item: Value) -> Value {
-    json!({ "type": "item.completed", "item": item })
+    json!({
+        "method": "item/completed",
+        "params": {
+            "threadId": CODEX_THREAD,
+            "turnId": "turn-1",
+            "completedAtMs": 1000,
+            "item": item,
+        }
+    })
 }
 
-/// An agent message item, as a Codex CLI prints the text it says.
-fn agent_message(text: &str) -> Value {
-    completed_item(json!({ "type": "agent_message", "text": text }))
+fn agent_message(id: &str, text: &str) -> Value {
+    completed_item(json!({ "id": id, "type": "agentMessage", "text": text }))
 }
 
 /// One step of a script as the mock's fixture spells it: a run tool named the
