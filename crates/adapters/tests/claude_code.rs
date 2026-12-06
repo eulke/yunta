@@ -15,12 +15,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use yunta_core::fence::{Advice, Fence};
 
-use yunta_adapters::ClaudeCodeAdapter;
+use yunta_adapters::ClaudeControlDriver;
 use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime, SessionOpenRequest};
 use yunta_core::{EditSandbox, ProviderConfig, SessionId};
 use yunta_testkit_core::adapter::{
-    allow_all_broker, child_pid_fifo, confine, drain, drain_turn, grandchild_pid, request,
-    turn_request, write_lines,
+    allow_all_broker, child_pid_fifo, confine, drain, grandchild_pid, request, turn_request,
+    write_lines,
 };
 
 #[path = "claude_code/refusals.rs"]
@@ -29,12 +29,18 @@ mod refusals;
 #[path = "claude_code/confinement.rs"]
 mod confinement;
 
+#[path = "claude_code/handlers.rs"]
+mod handlers;
+
+#[path = "claude_code/lifecycle.rs"]
+mod lifecycle;
+
 fn stub_path() -> PathBuf {
     yunta_testkit_core::stubs::claude_code()
 }
 
-fn adapter() -> ClaudeCodeAdapter {
-    ClaudeCodeAdapter::new(&ProviderConfig {
+fn adapter() -> ClaudeControlDriver {
+    ClaudeControlDriver::new(&ProviderConfig {
         command: Some(stub_path()),
         ..ProviderConfig::default()
     })
@@ -91,6 +97,19 @@ async fn a_tool_use_block_maps_to_tool_use_digesting_its_target() {
     )));
 }
 
+fn assert_default_control_flags(args: &[String]) {
+    let mode_pos = args
+        .iter()
+        .position(|a| a == "--permission-mode")
+        .expect("every profile sets an unattended permission mode");
+    assert_eq!(args[mode_pos + 1], "default");
+    let prompt_tool_pos = args
+        .iter()
+        .position(|a| a == "--permission-prompt-tool")
+        .expect("permission prompts route over stdio");
+    assert_eq!(args[prompt_tool_pos + 1], "stdio");
+}
+
 #[tokio::test]
 async fn capability_permission_profiles_give_read_only_the_non_mutating_tools() {
     let dir = tempfile::tempdir().unwrap();
@@ -133,11 +152,7 @@ async fn capability_permission_profiles_give_read_only_the_non_mutating_tools() 
         args[tools_pos + 1],
         "Read,Grep,Glob,WebFetch,WebSearch,Bash"
     );
-    let mode_pos = args
-        .iter()
-        .position(|a| a == "--permission-mode")
-        .expect("every profile sets an unattended permission mode");
-    assert_eq!(args[mode_pos + 1], "acceptEdits");
+    assert_default_control_flags(&args);
 }
 
 #[tokio::test]
@@ -169,26 +184,20 @@ async fn capability_permission_profiles_leave_full_the_whole_tool_set_unattended
         .unwrap();
     let _ = drain(session).await;
 
-    let args = std::fs::read_to_string(&args_file).unwrap();
-    let argv: Vec<&str> = args.lines().collect();
-    // Full leaves the whole tool set available: no --tools restriction.
+    let raw = std::fs::read_to_string(&args_file).unwrap();
+    let args: Vec<String> = raw.lines().map(str::to_string).collect();
     assert!(
-        !argv.contains(&"--tools"),
-        "Full must not restrict the tools: {argv:?}"
+        !args.iter().any(|a| a == "--tools"),
+        "Full must not restrict the tools: {args:?}"
     );
-    // acceptEdits is the one mode that runs unattended as root (permissions.rs).
-    let mode_pos = argv
-        .iter()
-        .position(|a| *a == "--permission-mode")
-        .expect("every profile sets an unattended permission mode");
-    assert_eq!(argv[mode_pos + 1], "acceptEdits");
-    // Both are refused when the CLI runs as root — confirmed empirically
-    // (see permissions.rs) — so neither may appear in the built args.
+    assert_default_control_flags(&args);
+    assert!(!raw.contains("acceptEdits"), "got: {raw}");
+    assert!(!raw.contains("--bare"), "got: {raw}");
     assert!(
-        !args.contains("--dangerously-skip-permissions"),
-        "got: {args}"
+        !raw.contains("--dangerously-skip-permissions"),
+        "got: {raw}"
     );
-    assert!(!args.contains("bypassPermissions"), "got: {args}");
+    assert!(!raw.contains("bypassPermissions"), "got: {raw}");
 }
 
 /// A named agent's instructions join the CLI's own system prompt, read
@@ -442,77 +451,58 @@ async fn capability_permission_profiles_give_edit_a_bounded_tool_set() {
     );
 }
 
-/// `skills` is backed by staging every resolved skill directory into
-/// the CLI's own discovery location under the session's cwd.
+/// `skills` are delivered via an isolated skill bundle inside `scratch_dir`
+/// and `--append-system-prompt-file` without staging `.claude/skills` symlinks in `cwd`.
 #[tokio::test]
-async fn capability_skills_are_staged_into_the_clis_discovery_directory() {
+async fn capability_skills_are_delivered_via_skill_bundle_without_worktree_symlinks() {
     let dir = tempfile::tempdir().unwrap();
     let skill = dir.path().join("skills-src/grill");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "# grill\n").unwrap();
     let cwd = dir.path().join("worktree");
     std::fs::create_dir_all(&cwd).unwrap();
-    write_lines(&cwd, ".claude-stub-lines.jsonl", &[]);
 
     let mut req = request(cwd.clone());
     req.skills = vec![skill.clone()];
-    let session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    // The link belongs to the session: it is there while the session lives,
-    // and the session takes it away when it is dropped.
-    let staged = cwd.join(".claude/skills/grill");
+    let scratch = req.scratch_dir.clone();
     assert!(
-        std::fs::symlink_metadata(&staged).is_ok_and(|m| m.file_type().is_symlink()),
-        "the skill is staged as a link under .claude/skills"
+        adapter().staged_paths(&req).is_empty(),
+        "no worktree skill paths are staged"
     );
-    assert_eq!(std::fs::read_link(&staged).unwrap(), skill);
-    let _ = drain(session).await;
-}
+    let args = argv_for(&cwd, req).await;
 
-/// What the adapter staged is its own mechanics, never the agent's work,
-/// so it leaves the session's checkout once the session ends — and with
-/// it the discovery directories it created, when nothing else is there.
-#[tokio::test]
-async fn a_skill_mount_is_gone_once_its_session_ends() {
-    let dir = tempfile::tempdir().unwrap();
-    let skill = dir.path().join("skills-src/grill");
-    tokio::fs::create_dir_all(&skill).await.unwrap();
-    tokio::fs::write(skill.join("SKILL.md"), "# grill\n")
-        .await
-        .unwrap();
-    let cwd = dir.path().join("worktree");
-    tokio::fs::create_dir_all(&cwd).await.unwrap();
-    write_lines(&cwd, ".claude-stub-lines.jsonl", &[]);
-
-    let mut req = request(cwd.clone());
-    req.skills = vec![skill.clone()];
-    let mut session = adapter()
-        .open_session(req, allow_all_broker())
-        .await
-        .unwrap();
-    let turn = session
-        .send_turn(turn_request("do the thing"))
-        .await
-        .unwrap();
-    let _events = drain_turn(turn).await;
-    session.release().await.unwrap();
-
-    assert!(
-        tokio::fs::symlink_metadata(cwd.join(".claude/skills/grill"))
-            .await
-            .is_err(),
-        "the link is gone"
-    );
     assert!(
         !cwd.join(".claude").exists(),
-        "and so are the empty directories"
+        "no .claude directory or symlink is created in worktree"
     );
-    assert!(
-        skill.join("SKILL.md").exists(),
-        "the skill itself is untouched"
+    let bundle_pos = args
+        .iter()
+        .position(|a| a == concat!("--plug", "in-dir"))
+        .expect("skill bundle directory flag must be passed when skills are present");
+    let bundle_dir = PathBuf::from(&args[bundle_pos + 1]);
+    assert_eq!(bundle_dir, scratch.join("skill_bundle"));
+    assert!(bundle_dir
+        .join(concat!(".claude-plug", "in"))
+        .join(concat!("plug", "in.json"))
+        .is_file());
+    let staged_skill_md = bundle_dir.join("skills/grill/SKILL.md");
+    assert!(staged_skill_md.is_file());
+    assert!(!std::fs::symlink_metadata(&staged_skill_md)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(&staged_skill_md).unwrap(),
+        "# grill\n"
     );
+
+    let prompt_pos = args
+        .iter()
+        .position(|a| a == "--append-system-prompt-file")
+        .expect("skill instructions are appended");
+    let appended = std::fs::read_to_string(&args[prompt_pos + 1]).unwrap();
+    assert!(appended.contains("grill"), "{appended}");
+    assert!(appended.contains("skill://grill/SKILL.md"), "{appended}");
 }
 
 /// A skill source and a worktree, both created under `dir`.
@@ -523,24 +513,19 @@ fn skill_and_cwd(dir: &Path) -> (PathBuf, PathBuf) {
     (skill, cwd)
 }
 
-/// A launch whose CLI cannot be started takes back the skill links it mounted.
+/// A launch whose CLI cannot be started leaves no skill link in the worktree.
 #[tokio::test]
 async fn a_session_that_fails_to_open_leaves_no_skill_link() {
     let dir = tempfile::tempdir().unwrap();
     let (skill, cwd) = skill_and_cwd(dir.path());
-    let missing = ClaudeCodeAdapter::new(&ProviderConfig {
+    let missing = ClaudeControlDriver::new(&ProviderConfig {
         command: Some("/nonexistent/claude".into()),
         ..ProviderConfig::default()
     });
     let mut req = request(cwd.clone());
     req.skills = vec![skill];
-    let mut session = missing.open_session(req, allow_all_broker()).await.unwrap();
-    assert!(session
-        .send_turn(turn_request("do the thing"))
-        .await
-        .is_err());
-    drop(session);
-    assert!(std::fs::symlink_metadata(cwd.join(".claude/skills/grill")).is_err());
+    assert!(missing.open_session(req, allow_all_broker()).await.is_err());
+    assert!(!cwd.join(".claude").exists());
 }
 
 /// A launch that fails while it writes the agent's instructions mounts no skill.
@@ -564,7 +549,7 @@ async fn a_claude_launch_that_fails_while_writing_its_agent_leaves_no_skill_link
         .open_session(req, allow_all_broker())
         .await
         .is_err());
-    assert!(std::fs::symlink_metadata(cwd.join(".claude/skills/grill")).is_err());
+    assert!(!cwd.join(".claude").exists());
 }
 
 // --- a strict reading of the CLI's protocol ---------------------------

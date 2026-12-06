@@ -246,26 +246,24 @@ async fn a_dropped_session_stops_its_player() {
 }
 
 #[tokio::test]
-async fn a_mock_session_stages_the_skill_its_cli_would() {
+async fn a_mock_session_records_skills_without_staging_worktree_symlinks() {
     let dir = tempfile::tempdir().unwrap();
     let (skill, cwd) = skill_and_cwd(dir.path());
     let mock =
         MockDriver::from_yaml("sessions:\n  - outcome: {type: completed, summary: ok}").unwrap();
-    let mut req = request(cwd);
-    req.skills = vec![skill];
-    let staged = mock.staged_paths(&req);
+    let mut req = request(cwd.clone());
+    req.skills = vec![skill.clone()];
     assert!(
-        !staged.is_empty(),
-        "the mock declares the mount its CLI would"
+        mock.staged_paths(&req).is_empty(),
+        "the mock stages no worktree symlinks"
     );
-    let link = req.cwd.join(&staged[0]);
     let session = mock.open_session(req, allow_all_broker()).await.unwrap();
     assert!(
-        link.symlink_metadata().is_ok(),
-        "linked while the session lives"
+        !cwd.join(".claude/skills").exists(),
+        "no worktree skill symlink is created"
     );
+    assert_eq!(mock.skills_seen(), vec![vec![skill]]);
     drop(session);
-    assert!(link.symlink_metadata().is_err(), "taken back when it ends");
 }
 
 /// A skill source and a worktree, both created under `dir`.
