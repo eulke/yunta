@@ -19,9 +19,12 @@
 //! macOS, one running a platform binary (`/bin/sleep`, `sh`, `zsh`, `perl`,
 //! `ruby`) where macOS hides its environment from every other process: a Mac
 //! with System Integrity Protection on was measured hiding it, and GitHub's
-//! macOS runner showing it. Such a process reads as unmarked. Linux shows every process of the user through
-//! `/proc`; macOS is read through `sysinfo`, because `KERN_PROCARGS2` needs
-//! `unsafe`.
+//! macOS runner showing it. Such a process reads as unmarked. So does one
+//! read in the instant of its `exec`, between the program it leaves and the
+//! one it becomes: Linux was measured showing it no environment then, and a
+//! pass that reads it there does not find it. Linux shows every other process
+//! of the user through `/proc`; macOS is read through `sysinfo`, because
+//! `KERN_PROCARGS2` needs `unsafe`.
 
 use std::io;
 use std::time::{Duration, SystemTime};

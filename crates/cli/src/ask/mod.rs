@@ -61,7 +61,8 @@ pub(crate) fn restore_terminal() {
 }
 
 /// Host adapter delegating terminal I/O and restoration to [`CrosstermHost`] while
-/// supplying Yunta's settled [`Look`] and discarding buffered input after `Press::Moved`.
+/// supplying Yunta's settled [`Look`] and discarding buffered input after `Press::Moved`,
+/// before the next question is drawn.
 struct YuntaHost {
     inner: CrosstermHost,
     last_columns: Arc<AtomicUsize>,
@@ -79,6 +80,17 @@ impl YuntaHost {
             last_columns,
             just_moved,
         }
+    }
+
+    /// Drops the keys typed before a question was answered, once per move
+    /// to the next one. It runs before that question is drawn, never after:
+    /// dropping at the next read of a key would also drop the key a person
+    /// pressed on seeing the question.
+    fn discard_typed_ahead(&mut self) -> std::io::Result<()> {
+        if self.just_moved.swap(false, Ordering::AcqRel) {
+            self.inner.discard_pending()?;
+        }
+        Ok(())
     }
 }
 
@@ -127,13 +139,14 @@ impl PromptHost for YuntaHost {
     }
 
     fn poll_event(&mut self, timeout: Duration) -> std::io::Result<Option<HostEvent>> {
-        if self.just_moved.swap(false, Ordering::AcqRel) {
-            self.inner.discard_pending()?;
-        }
+        self.discard_typed_ahead()?;
         self.inner.poll_event(timeout)
     }
 
     fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        // Before the next question reaches the screen: a key that comes
+        // after it is an answer to it.
+        self.discard_typed_ahead()?;
         self.inner.write_bytes(bytes)
     }
 

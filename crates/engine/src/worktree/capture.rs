@@ -6,6 +6,7 @@
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use yunta_core::protected::Pathspecs;
 use yunta_core::{InvalidId, TreeId};
@@ -258,14 +259,117 @@ async fn seed_index(
         supervision,
     )
     .await?;
-    match tokio::fs::copy(own.trim(), index).await {
-        Ok(_) => Ok(()),
+    match copy_keeping_time(Path::new(own.trim()), index).await {
+        Ok(()) => Ok(()),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(WorktreeError::Io {
             action: "seed the private index".to_string(),
             path: index.to_path_buf(),
             source,
         }),
+    }
+}
+
+/// Copies the index `from` to `to`, the copy keeping the time `from` was
+/// last written.
+///
+/// Git takes a file as unchanged when its time and size are the ones its
+/// index entry recorded, except an entry no older than the index itself,
+/// whose file it reads again. An index copied later than it was written
+/// loses that exception: a file rewritten to the same size in the second
+/// its index was written would be staged as it was. Not every platform's
+/// copy keeps the time, so it is set here. The time is read before the
+/// copy, so an index a sibling writes meanwhile is copied as older than it
+/// is, and git reads again more files, never fewer.
+async fn copy_keeping_time(from: &Path, to: &Path) -> std::io::Result<()> {
+    let written = tokio::fs::metadata(from).await?.modified()?;
+    tokio::fs::copy(from, to).await?;
+    date(to, written).await
+}
+
+/// Gives the file at `path` the time `written` as the time it was last
+/// written.
+async fn date(path: &Path, written: SystemTime) -> std::io::Result<()> {
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .await?
+        .into_std()
+        .await;
+    tokio::task::spawn_blocking(move || file.set_modified(written))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+/// The time a [`ContentIndex`] is dated: one second past the epoch, which
+/// is before any file a checkout holds and is not zero, the value git takes
+/// for an index with no time.
+const BEFORE_EVERY_FILE: Duration = Duration::from_secs(1);
+
+/// A private copy of a checkout's index through which git compares every
+/// tracked file by content, for the calls that ask whether the checkout
+/// holds what its index says.
+///
+/// Git takes a file as unchanged when its time and size are the ones its
+/// index entry recorded, and reads it again only while the entry is no
+/// older than the index. A file whose content does not survive the way to
+/// the index and back (a line ending its attributes rewrite, a filter) is
+/// recorded with the time git wrote it, so a status through the checkout's
+/// own index reports it only when it was written in the second the index
+/// was: some of the drifted files, on some runs. This copy is dated before
+/// every file, so each entry is read again and the answer is the same on
+/// every run. It costs reading each tracked file once.
+///
+/// Not the private index a capture stages through, which keeps the time of
+/// the index it copies so that git reads again exactly what it would have.
+pub(super) struct ContentIndex {
+    /// Holds the copy; removed with this value.
+    _staging: tempfile::TempDir,
+    env: Vec<(String, String)>,
+}
+
+impl ContentIndex {
+    /// The copy for `cwd`, with the variables `supervision` already carries.
+    /// A checkout with no index of its own has no entry to read again, and
+    /// its calls go through no copy.
+    pub(super) async fn of(
+        cwd: &Path,
+        supervision: Supervision<'_>,
+    ) -> Result<Self, WorktreeError> {
+        let staging = tempfile::tempdir().map_err(|source| WorktreeError::Io {
+            action: "create a temporary index directory".to_string(),
+            path: cwd.to_path_buf(),
+            source,
+        })?;
+        let index = std::path::absolute(staging.path().join("index")).map_err(|source| {
+            WorktreeError::Io {
+                action: "resolve the temporary index path".to_string(),
+                path: staging.path().join("index"),
+                source,
+            }
+        })?;
+        seed_index(cwd, &index, supervision).await?;
+        let mut env: Vec<(String, String)> = supervision.env.to_vec();
+        match date(&index, SystemTime::UNIX_EPOCH + BEFORE_EVERY_FILE).await {
+            Ok(()) => env.push(("GIT_INDEX_FILE".to_string(), index.display().to_string())),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(WorktreeError::Io {
+                    action: "date the private index".to_string(),
+                    path: index,
+                    source,
+                })
+            }
+        }
+        Ok(Self {
+            _staging: staging,
+            env,
+        })
+    }
+
+    /// The variables of a git call that reads through this copy.
+    pub(super) fn env(&self) -> &[(String, String)] {
+        &self.env
     }
 }
 

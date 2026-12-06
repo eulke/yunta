@@ -8,16 +8,21 @@ use std::path::{Path, PathBuf};
 use super::prepared::{classify_drift, filter_failure_files, head_paths_by_lower};
 use crate::git;
 use crate::process::Supervision;
+use crate::worktree::capture::ContentIndex;
 use crate::worktree::WorktreeError;
 
 /// Verifies a repository opened under `Isolation::None` is clean, distinguishing
 /// pure `HEAD` round-trip drift (`CheckoutDrift`) from genuine uncommitted work
-/// (`DirtyTree`). Pays a single `git status` call when the checkout is clean.
+/// (`DirtyTree`). Pays a single `git status` call when the checkout is clean,
+/// one that compares each tracked file by content (see [`ContentIndex`]): a
+/// drifted file older than the index would otherwise read as clean.
 pub(in crate::worktree) async fn verify_none_clean(
     repo: &Path,
     supervision: Supervision<'_>,
 ) -> Result<(), WorktreeError> {
-    let entries = match git::dirty_entries(repo, supervision).await {
+    let by_content = ContentIndex::of(repo, supervision).await?;
+    let read = supervision.with_env(by_content.env());
+    let entries = match git::dirty_entries(repo, read).await {
         Ok(entries) => entries,
         Err(git_err) => {
             if let Some(files) = filter_failure_files(repo, &git_err, supervision).await {

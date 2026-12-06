@@ -470,6 +470,37 @@ async fn isolation_none_detects_nested_crlf_drift_and_broken_clean_filter() {
     assert_none_drift(&filter_repo, "config.secret", "clean filter").await;
 }
 
+/// A file whose line endings its attributes rewrite is drift however old
+/// the file is. Git takes a file older than its index as unchanged by its
+/// time and size, so a check that asked git only that would read this
+/// checkout as clean.
+#[tokio::test]
+async fn isolation_none_detects_drift_in_a_file_older_than_its_index() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let file = repo.join("win.txt");
+    std::fs::write(&file, b"line one\r\nline two\r\n").unwrap();
+    // An hour before any index of this repository is written.
+    let written = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+    git(&repo, &["add", "win.txt"]);
+    git(&repo, &["commit", "-q", "-m", "crlf blob"]);
+    std::fs::write(repo.join(".gitattributes"), "* eol=lf\n").unwrap();
+    git(&repo, &["add", ".gitattributes"]);
+    git(&repo, &["commit", "-q", "-m", "eol=lf"]);
+    let seen = git_output(&repo, &["--no-optional-locks", "status", "--porcelain"]);
+    assert_eq!(seen.trim(), "", "git takes the old file as unchanged");
+
+    assert_none_drift(&repo, "win.txt", "line ending").await;
+}
+
 #[tokio::test]
 async fn isolation_none_still_refuses_genuine_edits_and_untracked_files_as_dirty_tree() {
     let root = tempfile::tempdir().unwrap();

@@ -227,6 +227,55 @@ async fn consecutive_captures_share_no_private_index_state() {
     assert!(!names_in(&repo, second.as_str()).contains(&".claude/settings.local.json".to_string()));
 }
 
+/// Gives `path` the modification time `time`.
+fn set_time(path: &std::path::Path, time: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+/// A file rewritten to the same size, carrying the time its index entry
+/// recorded, is in the tree a capture names.
+///
+/// Git takes such a file as unchanged, except while its entry is no older
+/// than the index that holds it: then it reads the file again. A capture
+/// stages through its own copy of the checkout's index, and a copy that is
+/// newer than the index it copies ends that exception and names the
+/// committed file instead.
+#[tokio::test]
+async fn a_capture_holds_a_rewrite_with_the_time_and_size_its_index_recorded() {
+    let owner = Owner::new();
+    let (_root, repo) = a_repo().await;
+    // The time a file's status last changed cannot be set, so this checkout
+    // compares without it.
+    git(&repo, &["config", "core.trustctime", "false"]);
+    let (file, index) = (repo.join("cov.txt"), repo.join(".git/index"));
+    // Any whole second already past: the copy a capture makes now is newer.
+    let recorded = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::write(&file, "50%").unwrap();
+    set_time(&file, recorded);
+    git(&repo, &["add", "cov.txt"]);
+    git(&repo, &["commit", "-q", "-m", "measured"]);
+    set_time(&index, recorded);
+    std::fs::write(&file, "90%").unwrap();
+    set_time(&file, recorded);
+    // Git, through the checkout's own index and without writing it, sees
+    // the rewrite: the state is the one the capture has to see through.
+    let seen = git_output(&repo, &["--no-optional-locks", "status", "--porcelain"]);
+    assert_eq!(seen.trim(), "M cov.txt", "git sees the rewrite");
+
+    let captured = capture_tree(&repo, &Pathspecs::default(), owner.supervision())
+        .await
+        .unwrap();
+
+    let held = git_output(&repo, &["rev-parse", &format!("{captured}:cov.txt")]);
+    let on_disk = git_output(&repo, &["hash-object", "cov.txt"]);
+    assert_eq!(held.trim(), on_disk.trim(), "the capture holds the rewrite");
+}
+
 #[tokio::test]
 async fn a_capture_propagates_a_broken_index_instead_of_falling_back_to_empty() {
     let owner = Owner::new();

@@ -263,7 +263,7 @@ async fn opening_a_unit_asks_git_as_often_whatever_the_pool_holds() {
     let many = asked_to_open_beside(8).await;
 
     assert_eq!(few, many);
-    assert!(many <= 6, "opening a unit ran git {many} times");
+    assert!(many <= 7, "opening a unit ran git {many} times");
 }
 
 /// How many times opening one unit runs git, in a pool holding `free`
