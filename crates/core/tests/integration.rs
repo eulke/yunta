@@ -43,11 +43,8 @@ fn the_reference_config_parses_and_round_trips() {
         Some("cargo clippy --workspace -- -D warnings")
     );
     assert_eq!(
-        layer.providers.as_ref().unwrap()["codex"]
-            .settings
-            .as_ref()
-            .unwrap()["sandbox"],
-        serde_json::Value::String("workspace-write".to_string())
+        layer.providers.as_ref().unwrap()["codex"].protected_paths,
+        vec![yunta_core::ScopeGlob::from(".codex/**")]
     );
 
     // Round-trip at the serde-tree level: what parses serializes back to

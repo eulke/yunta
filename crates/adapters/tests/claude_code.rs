@@ -17,7 +17,7 @@ use yunta_core::fence::{Advice, Fence};
 
 use yunta_adapters::ClaudeControlDriver;
 use yunta_core::port::{AgentEvent, PermissionProfile, ProviderRuntime, SessionOpenRequest};
-use yunta_core::{EditSandbox, ProviderConfig, SessionId};
+use yunta_core::{ProviderConfig, SessionId};
 use yunta_testkit_core::adapter::{
     allow_all_broker, child_pid_fifo, confine, drain, grandchild_pid, request, turn_request,
     write_lines,
@@ -113,18 +113,13 @@ fn assert_default_control_flags(args: &[String]) {
 #[tokio::test]
 async fn capability_permission_profiles_give_read_only_the_non_mutating_tools() {
     let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
     let args_file = dir.path().join("args.txt");
     let lines = write_lines(dir.path(), "lines.jsonl", &[]);
 
-    let mut req = request(dir.path().to_path_buf());
-    confine(
-        &mut req,
-        PermissionProfile::ReadOnly,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
+    let mut req = request(worktree);
+    confine(&mut req, PermissionProfile::ReadOnly, false, true).unwrap();
     req.env.plain.insert(
         "CLAUDE_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
@@ -162,14 +157,7 @@ async fn capability_permission_profiles_leave_full_the_whole_tool_set_unattended
     let lines = write_lines(dir.path(), "lines.jsonl", &[]);
 
     let mut req = request(dir.path().to_path_buf());
-    confine(
-        &mut req,
-        PermissionProfile::Full,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Full, false, true).unwrap();
     req.env.plain.insert(
         "CLAUDE_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
@@ -411,14 +399,7 @@ async fn capability_permission_profiles_give_edit_a_bounded_tool_set() {
     let lines = write_lines(dir.path(), "lines.jsonl", &[]);
 
     let mut req = request(dir.path().to_path_buf());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Edit, false, true).unwrap();
     req.env.plain.insert(
         "CLAUDE_STUB_ARGS_FILE".to_string(),
         args_file.display().to_string(),
@@ -615,14 +596,7 @@ async fn a_claude_session_adds_writable_dirs_and_no_legacy_hooks_under_cwd() {
 
     let mut req = request(dir.path().to_path_buf());
     req.artifact_dir = Some(artifacts.clone());
-    confine(
-        &mut req,
-        PermissionProfile::Edit,
-        EditSandbox::default(),
-        true,
-        true,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::Edit, true, true).unwrap();
     req.fence = Fence {
         allowed: Some(vec!["src/**".into()]),
         advice: Advice::ReportFinding,
@@ -638,14 +612,15 @@ async fn a_claude_session_adds_writable_dirs_and_no_legacy_hooks_under_cwd() {
         .expect("every root is added to the writable set");
     assert_eq!(args[pos + 1], artifacts.display().to_string());
 
-    let settings = args
-        .iter()
-        .position(|a| a == "--settings")
-        .map(|pos| args[pos + 1].clone())
-        .expect("confined sessions carry sandbox settings");
     assert!(
-        !settings.contains("PreToolUse") && !settings.contains("before-write"),
-        "legacy PreToolUse hook is gone: {settings}"
+        !args.iter().any(|a| a == "--settings"),
+        "OS sandbox supersedes --settings sandbox JSON: {args:?}"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains("PreToolUse") || a.contains("before-write")),
+        "legacy PreToolUse hook is gone: {args:?}"
     );
     assert!(
         !dir.path().join(".claude").exists(),
@@ -699,18 +674,13 @@ async fn a_fence_with_no_roots_widens_nothing() {
 #[tokio::test]
 async fn a_read_only_claude_session_keeps_write_only_for_its_declared_files() {
     let dir = tempfile::tempdir().unwrap();
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir_all(&worktree).unwrap();
     let artifacts = dir.path().join("run/artifacts");
 
-    let mut req = request(dir.path().to_path_buf());
+    let mut req = request(worktree.clone());
     req.artifact_dir = Some(artifacts);
-    confine(
-        &mut req,
-        PermissionProfile::ReadOnly,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
+    confine(&mut req, PermissionProfile::ReadOnly, false, true).unwrap();
     let args = argv_for(dir.path(), req).await;
     let pos = args.iter().position(|a| a == "--tools").unwrap();
     assert!(
@@ -719,15 +689,8 @@ async fn a_read_only_claude_session_keeps_write_only_for_its_declared_files() {
         args[pos + 1]
     );
 
-    let mut req = request(dir.path().to_path_buf());
-    confine(
-        &mut req,
-        PermissionProfile::ReadOnly,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
+    let mut req = request(worktree);
+    confine(&mut req, PermissionProfile::ReadOnly, false, true).unwrap();
     let args = argv_for(dir.path(), req).await;
     let pos = args.iter().position(|a| a == "--tools").unwrap();
     assert!(
@@ -890,67 +853,28 @@ async fn usage_is_reported_per_message_once_and_reconciled_by_the_result() {
     assert!(spent.iter().all(|(input, cached, _)| cached <= input));
 }
 
-/// The settings a session is handed carry the sandbox its commands run in:
-/// one that fails rather than run unconfined, whose network the request
-/// opens or keeps closed, that lets the commands write the temporary
-/// directories and nothing of the checkout under `read_only`, and that a
-/// `full` session runs without.
+/// Every session keeps `--permission-mode default` and
+/// `--permission-prompt-tool stdio` without CLI `--settings` sandbox JSON,
+/// delegating OS confinement to `yunta-sandbox`.
 #[tokio::test]
-async fn a_session_s_commands_run_in_the_sandbox_its_profile_and_request_say() {
-    let sandbox = |profile: PermissionProfile, network: bool| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let mut req = request(dir.path().to_path_buf());
-        confine(&mut req, profile, EditSandbox::default(), false, network).unwrap();
-        let args = argv_for(dir.path(), req).await;
-        let settings = args
-            .iter()
-            .position(|arg| arg == "--settings")
-            .map(|pos| args[pos + 1].clone())
-            .expect("a session is handed its settings");
-        let settings: serde_json::Value = serde_json::from_str(&settings).unwrap();
-        (settings["sandbox"].clone(), dir)
-    };
-
-    let (open, _dir) = sandbox(PermissionProfile::Edit, true).await;
-    assert_eq!(open["enabled"], true);
-    assert_eq!(open["failIfUnavailable"], true);
-    assert_eq!(open["allowUnsandboxedCommands"], false);
-    assert_eq!(open["network"]["allowedDomains"], serde_json::json!(["*"]));
-    assert_eq!(open["network"]["allowLocalBinding"], true);
-    assert!(open["filesystem"]["allowWrite"]
-        .as_array()
-        .unwrap()
-        .contains(&serde_json::json!("/tmp")));
-
-    let (closed, _dir) = sandbox(PermissionProfile::Edit, false).await;
-    assert_eq!(closed["network"], serde_json::json!({}));
-
-    let (read_only, dir) = sandbox(PermissionProfile::ReadOnly, true).await;
-    assert_eq!(read_only["network"], serde_json::json!({}));
-    assert!(read_only["filesystem"]["allowWrite"]
-        .as_array()
-        .unwrap()
-        .contains(&serde_json::json!("/tmp")));
-    assert_eq!(
-        read_only["filesystem"]["denyWrite"],
-        serde_json::json!([dir.path()])
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut full_req = request(dir.path().to_path_buf());
-    confine(
-        &mut full_req,
+async fn a_session_omits_settings_sandbox_and_keeps_control_permission_flags() {
+    for profile in [
+        PermissionProfile::ReadOnly,
+        PermissionProfile::Edit,
         PermissionProfile::Full,
-        EditSandbox::default(),
-        false,
-        true,
-    )
-    .unwrap();
-    let full_args = argv_for(dir.path(), full_req).await;
-    assert!(
-        !full_args.iter().any(|arg| arg == "--settings"),
-        "full permissions with open network need no sandbox settings: {full_args:?}"
-    );
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut req = request(worktree);
+        confine(&mut req, profile, false, true).unwrap();
+        let args = argv_for(dir.path(), req).await;
+        assert!(
+            !args.iter().any(|arg| arg == "--settings"),
+            "profile {profile:?} must not pass --settings sandbox JSON: {args:?}"
+        );
+        assert_default_control_flags(&args);
+    }
 }
 
 /// The hook's refusal comes back through the conversation as an errored

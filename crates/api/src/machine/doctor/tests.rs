@@ -71,3 +71,13 @@ fn an_adapter_serves_the_workflows_whose_runners_name_it() {
     let claude = ProviderId::from_static("claude-code");
     assert_eq!(served(&claude, &config, &catalog), ["plan", "review"]);
 }
+
+#[test]
+fn sandbox_finding_omits_isolated_non_system_path_and_probes_system_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let isolated = yunta_core::process::SearchPath::new(vec![dir.path().to_path_buf()]);
+    assert!(super::sandbox_finding(&isolated).is_none());
+
+    let system = yunta_core::process::SearchPath::new(vec![std::path::PathBuf::from("/usr/bin")]);
+    assert!(super::sandbox_finding(&system).is_some());
+}

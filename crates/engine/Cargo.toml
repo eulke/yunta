@@ -25,6 +25,7 @@ path = "tests/suite.rs"
 
 [dependencies]
 yunta-core.workspace = true
+yunta-sandbox.workspace = true
 # The grammar and figures of the words a run tool answers an agent with:
 # Surco's text and figures, never a document or a surface.
 yunta-surco.workspace = true

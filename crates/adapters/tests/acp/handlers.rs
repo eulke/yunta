@@ -5,7 +5,9 @@ use yunta_core::port::{AgentEvent, ProviderRuntime};
 use yunta_core::Pid;
 use yunta_testkit_core::adapter::{child_pid_fifo, grandchild_pid, run_turn, wait_until_gone};
 
-use super::{acp_driver, base_request, close_session, read_rpc_log, write_script, RecordingBroker};
+use super::{
+    acp_driver, base_request, close_session, reverse_rpc_replies, write_script, RecordingBroker,
+};
 
 fn permission_and_fs_script(
     allowed_file: &std::path::Path,
@@ -58,13 +60,6 @@ fn permission_and_fs_script(
         ],
         "outcome": { "type": "completed", "summary": "rpcs done" }
     }])
-}
-
-fn reverse_rpc_replies(rpc_log: &std::path::Path) -> Vec<serde_json::Value> {
-    read_rpc_log(rpc_log)
-        .into_iter()
-        .filter(|e| e.get("direction").and_then(|v| v.as_str()) == Some("reverse_rpc_reply"))
-        .collect()
 }
 
 #[tokio::test]

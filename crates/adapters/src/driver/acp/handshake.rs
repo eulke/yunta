@@ -12,6 +12,8 @@ use yunta_core::{
     AdapterError, Capabilities, Capability, ModelName, ProviderId, Result, SessionId,
 };
 
+use crate::driver::policy::OsConfinement;
+
 use super::handlers::HandlerCtx;
 use super::router::{RouterState, WriterTx};
 use super::wire::{
@@ -105,16 +107,21 @@ struct SessionContext<'a> {
     mcp: &'a Value,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn establish_session(
     rpc: RpcClient<'_>,
     req: &SessionOpenRequest,
     env: &SessionEnv,
     minimum: Capabilities,
+    os: OsConfinement,
     broker: &Arc<dyn PolicyBroker>,
     mode: &OpenMode<'_>,
     handler_ctx_slot: &Arc<OnceLock<Arc<HandlerCtx>>>,
 ) -> Result<HandshakeResult> {
-    let init = negotiate_initialize(&rpc, minimum).await?;
+    let mut init = negotiate_initialize(&rpc, minimum).await?;
+    if !req.confinement.network && !os.network {
+        init.capabilities.network_isolation = false;
+    }
     let mcp = mcp_servers_value(req.run_tools_endpoint.as_ref(), init.capabilities.run_tools);
     let cwd_str = req.cwd.display().to_string();
     let sctx = SessionContext {
@@ -321,6 +328,7 @@ fn build_handler_ctx(
         env.clone(),
         req.mark.clone(),
         req.confinement.clone(),
+        req.search_path.clone(),
         readable_roots,
         Arc::clone(broker),
     ))

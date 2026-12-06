@@ -105,8 +105,9 @@ enforce, and each session's opening says which:
 
 | Adapter | How it fences | What it covers |
 |---|---|---|
-| `claude-code` | Asks the engine's in-memory `PolicyBroker` before each file write or command execution via `can_use_tool` (`--permission-mode default --permission-prompt-tool stdio`, `FenceLevel::ToolCalls`), while `--settings` confines shell commands on the OS side. | File tools and commands checked against `scope:`, protected paths, symlinks, and command permissions in-process; commands additionally confined by `--settings` `sandbox` (`allowWrite`/`denyWrite`/`network`). |
-| `codex` | Asks the engine's in-memory `PolicyBroker` before each file change and command execution (`FenceLevel::ToolCalls`), while the thread profile/sandbox confines shell commands on the OS side. | File changes and commands checked against `scope:`, protected paths, symlinks, and command permissions in-process; commands additionally confined under `yunta-session` (`:workspace` / `:read-only`) or `danger-full-access`. |
+| `claude-code` | Asks the engine's in-memory `PolicyBroker` before each file write or command execution via `can_use_tool` (`--permission-mode default --permission-prompt-tool stdio`, `FenceLevel::ToolCalls`), while `yunta-sandbox` confines the CLI and its child commands on the OS side. | File tools and commands checked against `scope:`, protected paths, symlinks, and command permissions in-process; OS sandbox enforces writable roots, protected trees/files, and network isolation. |
+| `codex` | Asks the engine's in-memory `PolicyBroker` before each file change and command execution (`FenceLevel::ToolCalls`), while `yunta-sandbox` confines the CLI and its child commands on the OS side (falling back to Codex's `yunta-session` profile when OS sandboxing is unavailable on Linux). | File changes and commands checked against `scope:`, protected paths, symlinks, and command permissions in-process; OS sandbox enforces writable roots, protected trees/files, and network isolation. |
+| `acp` | Asks the engine's in-memory `PolicyBroker` on `session/request_permission`, `fs/*`, and `terminal/*`, while `yunta-sandbox` confines both the ACP process and `terminal/create` child commands on the OS side. | File operations and terminal commands checked in-process; OS sandbox enforces writable roots, protected trees/files, and network isolation. |
 | `mock` | Asks the engine's in-memory `PolicyBroker` before each scripted write when configured with tool-call fencing; narrowed to a filesystem fence, it skips denied writes and reports nothing, as a sandbox does. | Tool calls when fenced per tool; directory sandbox otherwise. |
 
 Every session also loads its person's own configuration of the CLI — settings,
@@ -127,13 +128,9 @@ when a person grants them. A link committed at one of these paths holds what it
 points to inside the checkout to the same rule, since the CLI reads through it.
 The close judges what each session wrote against these trees and files,
 git-ignored files included, so a write the fence let through is still refused. No
-CLI sandbox covers a protected file, a pattern that covers part of a directory, or
-a glob that names no directory of its own, such as `**/AGENTS.md` or
-`**/CLAUDE.md`: the sandbox settings take only whole trees, `dir/**`.
-`claude-code`'s sandbox also refuses a command that creates a missing directory
-above a tree it denies, such as `.agents` above `.agents/skills`; the session's
-file tools create it, and a command writes under it once it exists. The close
-finds them through git: a pattern that names its directory, such as
+OS sandbox covers a pattern that selects part of a directory or a glob that
+names no directory of its own, such as `**/AGENTS.md` or `**/CLAUDE.md`; the
+close finds them through git: a pattern that names its directory, such as
 `config/secrets.yaml`, is looked for inside that directory even when the project
 ignores it; a pattern that names no directory is not looked for inside a directory
 the project ignores whole, such as a build output or a dependency tree, since what
@@ -151,12 +148,11 @@ write that reaches that diff is a violation: the node fails with the list of
 paths. It is also filed as the engine finding `engine-fence-breach`, beside that
 failure and against the adapter, when the session's recorded confinement leaves
 the checkout to the fence alone: its commands are confined and write nothing of
-the checkout, which is a `read-only` profile, or an `edit` profile under the
-`read-only` sandbox. Only the fence could have stopped such a write. Under any
-other confinement a command may write the checkout, so the violation is all that
-is filed. The coverage a session reports does not decide this: a confined
-session names the temporary directories among its roots, so its coverage is
-never `exact`.
+the checkout, which is a `read-only` profile. Only the fence could have stopped
+such a write. Under any other confinement a command may write the checkout, so
+the violation is all that is filed. The coverage a session reports does not
+decide this: a confined session names the temporary directories among its roots,
+so its coverage is never `exact`.
 
 Drivers that mediate file tools through the engine's in-memory `PolicyBroker`
 (`claude-code`, `codex`, and `acp`) record each refusal as `write_refused`
@@ -187,16 +183,12 @@ providers:
     args: ["--no-alt-screen"]
     env: { CODEX_QUIET_MODE: "1" }
     protected_paths: [".codex/**"]
-    settings:
-      sandbox: read-only
   kimi:
     protocol: acp
     command: kimi
     args: ["acp"]
     env: { KIMI_NO_BANNER: "1" }
     protected_paths: [".kimi/**"]
-    settings:
-      sandbox: workspace-write
   opencode:
     protocol: acp
     command: opencode
@@ -210,14 +202,9 @@ the built-in protected agent-config globs, and `settings:` carries what has no
 portable expression — model, agent, permissions and budget are typed fields a
 node or runner sets, never settings. Each provider reads its own settings, and
 `yunta doctor` (and every `run`, before opening a session) refuses a key it does
-not read, naming the keys it does. `claude-code`, `codex`, and `acp` providers
-read `sandbox`: the mode the `edit` profile's commands run under
-(`workspace-write` by default; `read-only` narrows it, and `danger-full-access`
-widens it, which needs the session's network open). An `acp` provider also
-accepts `tool_naming` (`bare`, `mcp_prefixed`, or `mcp_prefixed_underscored`)
-when its agent prefixes `yunta-run` MCP tools differently. The setting is one
-input to the resolution of what a session may write and reach, and the session's
-log entry records its effect.
+not read, naming the keys it does. An `acp` provider accepts `tool_naming`
+(`bare`, `mcp_prefixed`, or `mcp_prefixed_underscored`) when its agent prefixes
+`yunta-run` MCP tools differently.
 
 An `acp` provider speaks JSON-RPC 2.0 over stdio: it negotiates ACP v2 with
 automatic fallback to v1 when the agent returns `-32022` or `-32602`, opens
@@ -227,29 +214,24 @@ MCP server), supports `session/resume` and `session/load`, streams turns via
 `fs/read_text_file`, `fs/write_text_file`, and `terminal/*` requests directly
 through the engine's in-memory `PolicyBroker`.
 
-The three permission profiles map onto the same confinement on both CLIs. A
-session's commands run in its CLI's own sandbox, enforced by the operating
-system: under `read-only` they write nothing of the checkout, under `edit` they
-write the checkout and the run's directories (under the `read-only` sandbox, only
-the run's directories), and under `full` nothing confines them. Under every
-profile the commands may also write the temporary directories, `$TMPDIR` and
-`/tmp`. Codex receives a confined session's permissions through a named profile
-`yunta-session` in `thread/start`/`thread/resume` (`config.permissions.yunta-session`);
-an unconfined session sets `sandbox: "danger-full-access"` without a profile.
-Claude Code takes the same permissions through the `sandbox` setting of its
-session, and an unconfined session has none. The Codex profile's keys require
-Codex 0.157.0 or newer, so `yunta doctor` reports an older Codex, or one whose
-version it cannot read, as unhealthy. Whether a session's commands reach the
-network — loopback included — is the node's `network:`, else the project's
-`permissions.network.default`, else open, and only a session that writes its
-worktree can have one. A session that writes nothing of the checkout — a
-`read-only` one, or an `edit` one under the `read-only` sandbox — never has
-network, and `check` refuses `network: true` on a prompt or loop node that writes
-nothing of the checkout. A closed network keeps a test suite from listening on
-`127.0.0.1`, so leave it open where one does. An unconfined session refuses a
-closed network: `check` refuses one on a prompt or loop node whose session nothing
-confines — a `full` node, or an `edit` node on an adapter whose `sandbox` is
-`danger-full-access` — and the run refuses such a session when it opens. Both
+The three permission profiles map onto the same OS confinement across every
+CLI via `yunta-sandbox` (Seatbelt `sandbox-exec` on macOS and `bwrap` on Linux):
+under `read-only` commands write nothing of the checkout, under `edit` they
+write the checkout and the run's directories, and under `full` nothing confines
+them. Under every profile the commands may also write the temporary directories,
+`$TMPDIR` and `/tmp`, while protected agent-config trees, protected exact files,
+and the run's git register remain read-only. When OS sandboxing is active,
+`codex` receives `sandbox: "danger-full-access"` with `approvalPolicy: "untrusted"`
+so nested OS sandboxes are avoided while `PolicyBroker` approvals remain active,
+falling back to `yunta-session` in `thread/start`/`thread/resume` only if `bwrap`
+is unavailable on Linux. Codex still requires 0.157.0 or newer, so `yunta doctor`
+reports an older Codex, or one whose version it cannot read, as unhealthy.
+Whether a session's commands reach the network is the node's `network:`, else
+the project's `permissions.network.default`, else open, and only a session that
+writes its worktree can have one. A `read-only` session never has network, and
+`check` refuses `network: true` on a prompt or loop node that runs `read-only`.
+An unconfined session refuses a closed network: `check` refuses one on a `full`
+prompt or loop node, and the run refuses such a session when it opens. Both
 refusals judge prompt and loop nodes only: a `bash` node opens no session, so
 `check` judges neither network. The engine's own timeout and token budget bound
 every session, whichever CLI runs it. The timeout counts time the host is awake:

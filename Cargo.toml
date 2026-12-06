@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/surco",
     "crates/core",
+    "crates/sandbox",
     "crates/storage",
     "crates/replay",
     "crates/adapters",
@@ -35,6 +36,7 @@ repository = "https://github.com/eulke/yunta"
 [workspace.dependencies]
 yunta-surco = { path = "crates/surco" }
 yunta-core = { path = "crates/core" }
+yunta-sandbox = { path = "crates/sandbox" }
 yunta-storage = { path = "crates/storage" }
 yunta-replay = { path = "crates/replay" }
 yunta-adapters = { path = "crates/adapters" }

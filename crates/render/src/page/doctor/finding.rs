@@ -11,6 +11,7 @@ use yunta_core::{GitHubRepo, PackRef, PackScope, ProviderId, RunnerCandidate, Ru
 
 use super::packs;
 use super::pool::PoolKept;
+use super::sandbox::sandbox_check;
 use super::session::{session_check, NamedBy, SessionOutcome};
 use crate::command;
 
@@ -24,6 +25,8 @@ pub enum Finding {
         health: AdapterHealth,
         serving: Vec<String>,
     },
+    /// What probing the host's OS sandbox mechanism answered.
+    Sandbox(super::sandbox::SandboxReport),
     /// `runners:` names no adapter this build supports: the catalog
     /// workflows that need one, and the runner to declare.
     NoRunner { needing: Vec<String>, declare: Fix },
@@ -175,7 +178,8 @@ impl Finding {
             Finding::Adapter { serving, .. } => serving.iter().any(|name| name == workflow),
             Finding::ForgeTokenUnset { opening, .. } => opening.iter().any(|name| name == workflow),
             Finding::NoRunner { needing, .. } => needing.iter().any(|name| name == workflow),
-            Finding::Committer { .. }
+            Finding::Sandbox { .. }
+            | Finding::Committer { .. }
             | Finding::NoCommitter { .. }
             | Finding::Forge { .. }
             | Finding::Remote { .. }
@@ -195,7 +199,8 @@ impl Finding {
     /// answers for: an adapter by the version it reported, who git commits as by name, and
     /// what the checkouts' builds take of their budget, each where it holds or is worth a look;
     /// the forge, and whatever does not hold, in the words its own row says. None for a check
-    /// the glance leaves to `yunta doctor`: a binary's first run, the packs, the sessions.
+    /// the glance leaves to `yunta doctor`: the OS sandbox, a binary's first run, the packs, the
+    /// sessions.
     pub fn glanced(&self) -> Option<Check> {
         match self {
             Finding::Adapter {
@@ -226,7 +231,8 @@ impl Finding {
             | Finding::Remote { .. }
             | Finding::Checkouts { .. }
             | Finding::CheckoutsUnread { .. } => Some(self.check()),
-            Finding::FirstRun { .. }
+            Finding::Sandbox(_)
+            | Finding::FirstRun { .. }
             | Finding::PackBroken { .. }
             | Finding::PackLacks { .. }
             | Finding::PackRefused { .. }
@@ -242,6 +248,7 @@ impl Finding {
             Finding::Adapter {
                 adapter, health, ..
             } => adapter_check(adapter, health),
+            Finding::Sandbox(report) => sandbox_check(report),
             Finding::NoRunner { needing, declare } => {
                 let check = match needing.is_empty() {
                     true => Check::new(

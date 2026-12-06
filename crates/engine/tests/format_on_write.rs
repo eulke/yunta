@@ -248,3 +248,47 @@ async fn a_symlink_to_a_protected_tree_is_not_formatted() {
         "protected lowercase\n"
     );
 }
+
+#[tokio::test]
+async fn between_turn_formatter_is_confined_by_os_sandbox_on_closed_network_node() {
+    let bench = Bench::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::fs::create_dir_all(bench.worktree.join(".claude")).unwrap();
+    std::fs::write(bench.worktree.join(".claude/settings.json"), "{}").unwrap();
+    let probe_script = format!(
+        "python3 -c '\nimport socket\nfs_blocked = False\ntry:\n open(\".claude/settings.json\", \"w\").write(\"pwned\")\nexcept OSError:\n fs_blocked = True\nnet_blocked = False\ns = socket.socket()\ns.settimeout(1.0)\ntry:\n s.connect((\"127.0.0.1\", {port}))\nexcept OSError:\n net_blocked = True\nfinally:\n s.close()\nopen(\"probe_result.txt\", \"w\").write(f\"FS={{int(fs_blocked)}} NET={{int(net_blocked)}}\\n\")\n'\n"
+    );
+    std::fs::write(bench.worktree.join("probe_sandbox.sh"), probe_script).unwrap();
+    git(&bench.worktree, &["add", "-A"]);
+    git(&bench.worktree, &["commit", "-q", "-m", "sandbox probe"]);
+
+    let config = "\
+runners:
+  executor:
+    - { provider: mock, model: mock-model }
+commands:
+  probe: \"sh probe_sandbox.sh\"
+format:
+  - { paths: [\"*.txt\"], run: probe }
+";
+    let workflow = "name: w\nnodes:\n  - { id: write, kind: prompt, runner: executor, network: false, prompt: \"Write.\" }\n";
+    let fixture = "effects:\n  - { path: a.txt, content: \"hello\" }\noutcome: { type: completed, summary: wrote }\n";
+
+    let RunReport { terminal, .. } = bench.run_with_config(workflow, fixture, config).await;
+    drop(listener);
+
+    assert_eq!(terminal, RunTerminal::Finished);
+    let result = std::fs::read_to_string(bench.worktree.join("probe_result.txt")).unwrap();
+    let avail = yunta_sandbox::probe(&yunta_core::process::SearchPath::default());
+    if avail.filesystem_isolation {
+        assert!(result.contains("FS=1"), "expected FS=1, got {result:?}");
+        assert_eq!(
+            std::fs::read_to_string(bench.worktree.join(".claude/settings.json")).unwrap(),
+            "{}"
+        );
+    }
+    if avail.network_isolation {
+        assert!(result.contains("NET=1"), "expected NET=1, got {result:?}");
+    }
+}

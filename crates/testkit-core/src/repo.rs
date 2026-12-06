@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 pub fn blob_id(bytes: &[u8]) -> String {
     let mut child = Command::new("git")
         .args(["hash-object", "--stdin"])
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

@@ -49,8 +49,8 @@ use yunta_core::port::{
 };
 use yunta_core::process::SearchPath;
 use yunta_core::{
-    AdapterError, AgentName, Capabilities, EditSandbox, FenceLevel, ModelName, ProviderConfig,
-    ProviderId, ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities,
+    AdapterError, AgentName, Capabilities, FenceLevel, ModelName, ProviderConfig, ProviderId,
+    ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities,
 };
 
 use crate::action::Checkout;
@@ -72,11 +72,9 @@ pub const CLAIMS_FILE: &str = "mock-claims.json";
 /// Typed `settings:` accepted by [`MockDriver`].
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct MockSettings {
-    sandbox: EditSandbox,
-}
+struct MockSettings {}
 
-const KNOWN_SETTINGS: &[&str] = &["sandbox"];
+const KNOWN_SETTINGS: &[&str] = &[];
 
 pub struct MockDriver {
     id: ProviderId,
@@ -229,12 +227,6 @@ impl ProtocolDriver for MockDriver {
         Vec::new()
     }
 
-    fn edit_sandbox(&self) -> EditSandbox {
-        typed_settings::<MockSettings>(&self.id, self.config.settings.as_ref(), KNOWN_SETTINGS)
-            .map(|settings| settings.sandbox)
-            .unwrap_or_default()
-    }
-
     fn staged_paths(&self, _req: &SessionOpenRequest) -> Vec<PathBuf> {
         Vec::new()
     }
@@ -295,10 +287,6 @@ impl ProviderRuntime for MockDriver {
 
     fn own_config(&self) -> Vec<ScopeGlob> {
         ProtocolDriver::own_config(self)
-    }
-
-    fn edit_sandbox(&self) -> EditSandbox {
-        ProtocolDriver::edit_sandbox(self)
     }
 
     async fn probe(&self, search_path: &SearchPath) -> Result<ProbeReport> {

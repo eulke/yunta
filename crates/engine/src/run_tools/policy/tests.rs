@@ -2,7 +2,7 @@ use super::*;
 use yunta_core::fence::Advice;
 use yunta_core::port::PermissionProfile;
 use yunta_core::protected::Protected;
-use yunta_core::{CommandPermissions, ConfinementInput, EditSandbox, RunId};
+use yunta_core::{CommandPermissions, ConfinementInput, RunId};
 
 fn broker_with(
     cwd: &Path,
@@ -17,7 +17,6 @@ fn broker_with(
     };
     let confinement = Confinement::of(ConfinementInput {
         profile: PermissionProfile::Edit,
-        edit: EditSandbox::default(),
         scoped: is_scoped,
         checkout: cwd,
         protected: Arc::new(protected),

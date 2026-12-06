@@ -229,7 +229,7 @@ async fn engine_logs_fence_degradation_when_acp_v2_negotiates_no_client_fence() 
 #[cfg(unix)]
 fn symlink_escape_script(outside: &Path) -> serde_json::Value {
     let setup_cmd = format!(
-        "mkdir -p src .kimi && ln -s '{}' src/escape && ln -s ../.kimi src/to_kimi",
+        "mkdir -p src && ln -s '{}' src/escape && ln -s ../.kimi src/to_kimi",
         outside.join("sub").display()
     );
     json!([{
@@ -254,6 +254,7 @@ async fn engine_denies_symlink_write_escapes_and_logs_write_refused() {
     let outside = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(outside.path().join("sub")).unwrap();
     std::fs::write(outside.path().join("secret.txt"), "HOST_SECRET_123").unwrap();
+    std::fs::create_dir_all(bench.worktree.join(".kimi")).unwrap();
     let script_path = aux.path().join("acp-symlink-script.json");
     let rpc_log = aux.path().join("acp-symlink-rpc.jsonl");
     write_acp_script(&script_path, &symlink_escape_script(outside.path()));

@@ -31,7 +31,7 @@ use yunta_core::port::{
 };
 use yunta_core::process::{subprocess, SearchPath};
 use yunta_core::{
-    AdapterError, Capabilities, CliConfig, EditSandbox, FenceLevel, ProviderConfig, ProviderId,
+    AdapterError, Capabilities, CliConfig, FenceLevel, ProviderConfig, ProviderId,
     ProviderProtocol, Result, ScopeGlob, SessionId, TieredCapabilities, ToolNaming,
 };
 
@@ -44,14 +44,12 @@ use session::{ClaudeControlSession, OpenSpec};
 pub static ID: ProviderId = ProviderId::from_static("claude-code");
 
 /// Known keys accepted in `providers.<id>.settings` for Claude providers.
-pub(crate) const KNOWN_SETTINGS: &[&str] = &["sandbox"];
+pub(crate) const KNOWN_SETTINGS: &[&str] = &[];
 
 /// Typed `settings:` accepted by [`ClaudeControlDriver`].
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct ClaudeSettings {
-    sandbox: Option<EditSandbox>,
-}
+struct ClaudeSettings {}
 
 impl ClaudeSettings {
     fn read(id: &ProviderId, config: &ProviderConfig) -> Result<Self> {
@@ -95,7 +93,7 @@ impl ClaudeControlDriver {
             usage_reporting: true,
             skills: true,
             run_tools: true,
-            network_isolation: true,
+            network_isolation: yunta_sandbox::probe(&SearchPath::default()).network_isolation,
             tool_naming: ToolNaming::McpPrefixed,
             mid_session_token_cap: true,
         }
@@ -149,18 +147,12 @@ impl ClaudeControlDriver {
                 detail: unreadable.to_string(),
             }
         })?;
-        let sandbox = permissions::settings(&req.confinement, &req.cwd).map_err(|source| {
-            AdapterError::FenceUnbuildable {
-                adapter: self.id.clone(),
-                source,
-            }
-        })?;
         launch::stage_scratch(&self.id, &req)?;
         let resume = match &mode {
             OpenMode::New => None,
             OpenMode::Resume(sid) => Some(*sid),
         };
-        let args = launch::launch_args(&self.raw, &req, resume, sandbox);
+        let args = launch::launch_args(&self.raw, &req, resume);
         let env = self.session_env(&req);
         ClaudeControlSession::open(OpenSpec {
             id: self.id.clone(),
@@ -187,7 +179,10 @@ impl ProtocolDriver for ClaudeControlDriver {
     }
 
     fn tiered_capabilities(&self) -> TieredCapabilities {
-        TieredCapabilities::fixed(Self::minimum_capabilities())
+        TieredCapabilities {
+            minimum: Self::minimum_capabilities(),
+            negotiated: None,
+        }
     }
 
     fn own_config(&self) -> Vec<ScopeGlob> {
@@ -201,14 +196,6 @@ impl ProtocolDriver for ClaudeControlDriver {
             }
         }
         paths
-    }
-
-    fn edit_sandbox(&self) -> EditSandbox {
-        self.settings
-            .as_ref()
-            .ok()
-            .and_then(|s| s.sandbox)
-            .unwrap_or_default()
     }
 
     fn staged_paths(&self, _req: &SessionOpenRequest) -> Vec<PathBuf> {
@@ -293,10 +280,6 @@ impl ProviderRuntime for ClaudeControlDriver {
 
     fn own_config(&self) -> Vec<ScopeGlob> {
         ProtocolDriver::own_config(self)
-    }
-
-    fn edit_sandbox(&self) -> EditSandbox {
-        ProtocolDriver::edit_sandbox(self)
     }
 
     fn service_vars(&self) -> &'static [&'static str] {

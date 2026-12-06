@@ -16,6 +16,7 @@
 mod finding;
 mod packs;
 mod pool;
+mod sandbox;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ use crate::command::{self, SaidStep};
 
 pub use finding::{AdapterHealth, CheckoutsKeep, Finding, ForgeAnswer, PackLack, RemoteAnswer};
 pub use pool::PoolKept;
+pub use sandbox::SandboxReport;
 pub use session::{NamedBy, ProbeEnded, SessionOutcome};
 
 /// What `doctor` found, as a person reads it: whether this machine is

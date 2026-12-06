@@ -40,17 +40,13 @@ providers:
     args: ["--no-alt-screen"]
     env: { CODEX_QUIET_MODE: "1" }
     protected_paths: [".codex/**"]
-    settings: { sandbox: workspace-write }
-                                    # what an edit session's commands may write: workspace-write
-                                    # (the default), read-only, or danger-full-access, which
-                                    # needs the node's network open
   kimi:
     protocol: acp
     command: kimi
     args: ["acp"]
     env: { KIMI_NO_BANNER: "1" }
+    settings: {}
     protected_paths: [".kimi/**"]
-    settings: { sandbox: workspace-write }
 
 defaults:
   runner: executor                  # the runner a node without `runner:` uses

@@ -21,8 +21,8 @@ use yunta_core::port::{
 };
 use yunta_core::process::SearchPath;
 use yunta_core::{
-    AdapterError, Capabilities, EditSandbox, Pid, ProviderConfig, ProviderId, ProviderProtocol,
-    Result, ScopeGlob, SessionId, TieredCapabilities,
+    AdapterError, Capabilities, Pid, ProviderConfig, ProviderId, ProviderProtocol, Result,
+    ScopeGlob, SessionId, TieredCapabilities,
 };
 
 use crate::mock::{MockDriver, MockFixture};
@@ -47,11 +47,6 @@ pub trait ProtocolDriver: Send + Sync {
     /// Checkout-relative configuration globs owned by this provider's CLI.
     fn own_config(&self) -> Vec<ScopeGlob> {
         Vec::new()
-    }
-
-    /// Sandbox mode applied to `edit` sessions.
-    fn edit_sandbox(&self) -> EditSandbox {
-        EditSandbox::default()
     }
 
     /// Worktree-relative paths staged by this driver for `req`.
@@ -153,10 +148,6 @@ impl ProviderRuntime for DriverRuntime {
 
     fn own_config(&self) -> Vec<ScopeGlob> {
         self.0.own_config()
-    }
-
-    fn edit_sandbox(&self) -> EditSandbox {
-        self.0.edit_sandbox()
     }
 
     fn service_vars(&self) -> &'static [&'static str] {

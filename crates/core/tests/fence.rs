@@ -7,7 +7,7 @@ use std::sync::Arc;
 use yunta_core::fence::{Advice, Coverage, Fence, Fenced, Verdict, REFUSAL_MARKER};
 use yunta_core::port::PermissionProfile;
 use yunta_core::protected::{Protected, ProtectedError, Protection};
-use yunta_core::{Confinement, ConfinementInput, EditSandbox, ScopeGlob, ToolNaming};
+use yunta_core::{Confinement, ConfinementInput, ScopeGlob, ToolNaming};
 
 fn worktree() -> PathBuf {
     PathBuf::from("/work/run-1/task-1")
@@ -30,7 +30,6 @@ fn confined(
 ) -> Confinement {
     Confinement::of(ConfinementInput {
         profile,
-        edit: EditSandbox::default(),
         scoped: true,
         network: true,
         checkout: &worktree(),

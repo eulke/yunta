@@ -34,7 +34,7 @@ mod launch;
 mod session;
 
 pub use handle::SubprocessHandle;
-pub use launch::{open, spawn_stdio};
+pub use launch::{open, resolve_program, spawn_stdio};
 pub use session::{SubprocessSession, SubprocessTurn};
 
 /// Hands `prompt` to a just-spawned CLI on its stdin and closes the

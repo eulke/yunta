@@ -1,13 +1,13 @@
 use super::*;
 use std::ffi::OsStr;
+use std::path::Path;
 use yunta_core::port::PermissionProfile;
 use yunta_core::protected::Protected;
-use yunta_core::{ConfinementInput, EditSandbox, RunId};
+use yunta_core::{ConfinementInput, RunId};
 
 fn confined_for(cwd: &Path, roots: &[PathBuf]) -> Confinement {
     Confinement::of(ConfinementInput {
         profile: PermissionProfile::Edit,
-        edit: EditSandbox::WorkspaceWrite,
         scoped: false,
         network: false,
         checkout: cwd,
@@ -105,7 +105,6 @@ fn resolve_terminal_cwd_rejects_escapes_and_allows_unconfined_relative() {
 
     let unconfined = Confinement::of(ConfinementInput {
         profile: PermissionProfile::Full,
-        edit: EditSandbox::WorkspaceWrite,
         scoped: false,
         network: true,
         checkout: &worktree,

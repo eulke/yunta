@@ -376,13 +376,11 @@ fn permission_words(error: &CheckError) -> Option<String> {
     Some(match error {
         CheckError::NetworkOpenUnderReadOnly { node } => format!(
             "node `{node}` asks for `network: true`, but its session runs read-only and gets no \
-             network: drop `network: true`, or let it write with `permissions: edit` under a \
-             non-read-only `sandbox`"
+             network: drop `network: true`, or let it write with `permissions: edit`"
         ),
         CheckError::ClosedNetworkUnconfined { node } => format!(
             "node `{node}`: the network is closed, but its session runs unconfined, so nothing keeps \
-             its commands off it; lower `permissions` to `edit` under a confining `sandbox`, or set \
-             `network: true`"
+             its commands off it; lower `permissions` to `edit`, or set `network: true`"
         ),
         CheckError::ScopeExpansionModeOverCeiling {
             node,

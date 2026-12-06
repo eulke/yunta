@@ -175,6 +175,51 @@ pub fn group_runs(pgid: Pid) -> io::Result<bool> {
         .any(|member| member.state != State::Terminated))
 }
 
+/// Sends `SIGINT` to the session's process group, skipping a Linux `bwrap`
+/// supervisor leader so `SIGINT` reaches the sandboxed child without killing
+/// `bwrap` before `allow_exit` can observe the child's grace period.
+#[cfg(target_os = "linux")]
+pub(crate) fn interrupt_group(pgid: Pid) -> Result<(), SignalError> {
+    if is_bwrap_supervisor(pgid) {
+        if let Ok(members) = inspect(pgid) {
+            let children: Vec<Pid> = members
+                .into_iter()
+                .filter(|m| m.state != State::Terminated && m.pid != pgid.as_i32())
+                .filter_map(|m| {
+                    u32::try_from(m.pid)
+                        .ok()
+                        .and_then(|r| Pid::try_from(r).ok())
+                })
+                .collect();
+            if !children.is_empty() {
+                for child in children {
+                    if let Err(err) = crate::process::signal::signal_process(child, Signal::SIGINT)
+                    {
+                        if !err.is_gone() {
+                            return Err(err);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    signal_group(pgid, Signal::SIGINT)
+}
+
+/// Sends `SIGINT` to every process in `pgid`'s group.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn interrupt_group(pgid: Pid) -> Result<(), SignalError> {
+    signal_group(pgid, Signal::SIGINT)
+}
+
+#[cfg(target_os = "linux")]
+fn is_bwrap_supervisor(pgid: Pid) -> bool {
+    procfs::process::Process::new(pgid.as_i32())
+        .and_then(|proc| proc.stat())
+        .is_ok_and(|stat| stat.comm == "bwrap")
+}
+
 fn emergency_kill(pgid: Pid, cause: GroupError) -> GroupError {
     match signal_group(pgid, Signal::SIGKILL) {
         Ok(()) => cause,

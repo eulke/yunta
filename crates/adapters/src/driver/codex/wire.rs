@@ -14,6 +14,7 @@ use yunta_core::process::mark::MARK_VAR;
 use yunta_core::{AdapterError, Commands, ModelName, ProviderId, Result, SessionId, Unbuildable};
 
 use super::{PERMISSION_PROFILE, TOKEN_VAR};
+use crate::driver::policy::OsConfinement;
 
 /// JSON-RPC error code when a server-to-client method is not supported.
 pub(super) const ERR_METHOD_NOT_FOUND: i64 = -32601;
@@ -160,10 +161,20 @@ pub(super) fn skills_extra_roots_params(req: &SessionOpenRequest) -> Value {
 }
 
 /// Builds `thread/start` or `thread/resume` parameters from `req`.
+///
+/// When `os` enforces both filesystem confinement and the session's network
+/// policy (`os.filesystem && (req.confinement.network || os.network)`),
+/// `yunta-sandbox` confines the process at the OS level, so Codex receives
+/// `sandbox: "danger-full-access"` (preventing nested sandboxes) with
+/// `approvalPolicy: "untrusted"` so `PolicyBroker` remains active. Otherwise,
+/// on a confined session (including Linux when `bwrap` omits `--unshare-net`
+/// for loopback MCP or when `bwrap` is unavailable), Codex's own
+/// `yunta-session` profile enforces command and network confinement.
 pub(super) fn thread_params(
     id: &ProviderId,
     req: &SessionOpenRequest,
     resume: Option<&SessionId>,
+    os: OsConfinement,
 ) -> Result<Value> {
     if req.confinement.commands == Commands::Unconfined && !req.confinement.network {
         return Err(AdapterError::FenceUnbuildable {
@@ -190,7 +201,8 @@ pub(super) fn thread_params(
     }
 
     let mut config = build_thread_config(req);
-    if req.confinement.commands == Commands::Confined {
+    let os_handles_confinement = os.filesystem && (req.confinement.network || os.network);
+    if req.confinement.commands == Commands::Confined && !os_handles_confinement {
         params.insert("permissions".into(), json!(PERMISSION_PROFILE));
         let mut perms = Map::new();
         perms.insert(PERMISSION_PROFILE.into(), build_permission_profile(req));
@@ -432,3 +444,6 @@ pub(super) fn parse_file_changes(
     }
     Ok(parsed)
 }
+
+#[cfg(test)]
+mod tests;
