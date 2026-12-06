@@ -136,15 +136,18 @@ fn ps_shows(pid: Pid, mark: &str) -> bool {
 
 /// macOS can hide the environment of its own platform binaries from every
 /// other process: this Mac does, a CI runner did not. Where it does, a marked
-/// `/bin/sleep` reads as unmarked and the sweep goes on; where it does not, as
-/// on Linux, the sweep finds it.
+/// `sh` reads as unmarked and the sweep goes on; where it does not, as on
+/// Linux, the sweep finds it. The shell stops itself once it wrote its pid
+/// and becomes no other program: a host shows no environment for a process
+/// between the program it leaves and the one it becomes, so one that still
+/// had an `exec` ahead could be read as unmarked on any host.
 #[tokio::test]
 async fn a_hidden_environment_reads_as_unmarked() {
     let mut started = Started::default();
     let mark = SessionMark::new(&run("01KSWEEPHIDDENENVIRONMENT1"));
     let since = SystemTime::now();
-    let sleep = format!("sh -c 'echo $$ > \"$0\"; exec /bin/sleep {LONG}'");
-    let hidden = orphan(&mut started, &sleep, Some(mark.as_str())).await;
+    let shell = "sh -c 'echo $$ > \"$0\"; kill -STOP $$'";
+    let hidden = orphan(&mut started, shell, Some(mark.as_str())).await;
     let shown = cfg!(target_os = "linux") || ps_shows(hidden, mark.as_str());
 
     let found = marked(&mark.marks(since)).unwrap();

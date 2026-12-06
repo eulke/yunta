@@ -7,13 +7,25 @@ use std::process::Output;
 
 use yunta_testkit::workflows::PROMOTABLE;
 
-/// The block a drawing ends on, from the last headline that names `named`.
+/// The block a drawing ends on, from the last headline that names `named`,
+/// without how long that headline says the run has been open: a run that
+/// stopped open is measured to the instant each process reads it at, so two
+/// processes can say a second apart.
 fn block_from(drawn: &str, named: &str) -> String {
+    const OPEN_FOR: &str = " · after ";
     let plain = without_sequences(drawn);
     let at = plain
         .rfind(named)
         .unwrap_or_else(|| panic!("no `{named}` in:\n{plain}"));
-    unwrapped(&plain[at..])
+    let block = unwrapped(&plain[at..]);
+    let Some(from) = block.find(OPEN_FOR) else {
+        return block;
+    };
+    let figure = from + OPEN_FOR.len();
+    let to = block[figure..]
+        .find(" · ")
+        .map_or(block.len(), |end| figure + end);
+    format!("{}{}", &block[..from], &block[to..])
 }
 
 /// A run promoted while it is followed is followed onto the run that succeeds

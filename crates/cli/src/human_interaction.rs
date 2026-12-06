@@ -103,6 +103,11 @@ impl ConsoleInteraction {
     /// its read the prompt has taken what it drew off the screen and handed the
     /// terminal back, so what the run says next is not drawn under a question nobody
     /// can answer any more.
+    ///
+    /// A prompt that ended on a typed Ctrl-C sent this process its interrupt, which
+    /// cancels the run a moment later. Its ending is handed on only once the run is
+    /// cancelled: handed on before, the engine reads a prompt with no answer and
+    /// parks a run a person stopped.
     async fn read<T>(
         &self,
         mut reading: JoinHandle<Answered<T>>,
@@ -110,7 +115,11 @@ impl ConsoleInteraction {
     ) -> Option<Answered<T>> {
         tokio::select! {
             read = &mut reading => {
-                Some(read.unwrap_or_else(|failed| Err(NoAnswer::Failed(failed.to_string()))))
+                let read = read.unwrap_or_else(|failed| Err(NoAnswer::Failed(failed.to_string())));
+                if matches!(read, Err(NoAnswer::Interrupted)) {
+                    self.cancel.cancelled().await;
+                }
+                Some(read)
             }
             () = self.cancel.cancelled() => {
                 stop.store(true, Ordering::Release);

@@ -67,7 +67,7 @@ close judges the diff. Declared criteria decide a task; an agent's word is never
 - What a session says while it works reaches another process only through its run's socket, redacted: the
   log keeps each note's digest and no words, and only a terminal draws them; the summary a session ends with is
   its node's outcome. [test engine/run_words] [test cli/run_words]
-- A safety mechanism adds no wall-clock time to a run. [review]
+- A safety mechanism adds no wall-clock time to a run, the drift check apart. [review]
   Paths: `crates/core/src/port/policy_broker.rs`, `crates/engine/src/run_tools/policy.rs`, `crates/engine/src/task_cycle/**`, `crates/engine/src/worktree/**`,
   `crates/adapters/src/**`
 

@@ -12,7 +12,7 @@ use yunta_core::CommitSha;
 use super::Lease;
 use crate::git::{self, Effect};
 use crate::process::Supervision;
-use crate::worktree::capture::clean_covered;
+use crate::worktree::capture::{clean_covered, ContentIndex};
 use crate::worktree::WorktreeError;
 
 /// Maximum number of drifted paths passed on the command line when diagnosing
@@ -179,12 +179,16 @@ pub(super) async fn remove_request_file(checkout: &Path) -> Result<(), WorktreeE
     }
 }
 
-/// Verifies a freshly cleaned checkout round-trips its own `HEAD`.
+/// Verifies a freshly cleaned checkout round-trips its own `HEAD`, each
+/// tracked file compared by content (see [`ContentIndex`]): a file git
+/// wrote is otherwise taken as unchanged by its time, drifted or not.
 pub(crate) async fn verify_round_trip(
     checkout: &Path,
     supervision: Supervision<'_>,
 ) -> Result<(), WorktreeError> {
-    let files = match git::dirty_paths(checkout, supervision).await {
+    let by_content = ContentIndex::of(checkout, supervision).await?;
+    let read = supervision.with_env(by_content.env());
+    let files = match git::dirty_paths(checkout, read).await {
         Ok(files) => files,
         Err(git_err) => {
             if let Some(drift) =
