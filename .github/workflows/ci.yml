@@ -196,7 +196,7 @@ jobs:
           cache-save-if: ${{ github.ref == 'refs/heads/main' && !startsWith(matrix.part, 'walks') }}
       # nextest's own prebuilt binary, checked against the digest the action
       # records for that version.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest@0.9.152
       # Every leg resolves the whole workspace and takes its tests from it
@@ -270,7 +270,7 @@ jobs:
           build-warnings: ""
           rustflags: ""
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: nextest@0.9.152
       # nextest runs each test in a process of its own. Under `cargo test`,
