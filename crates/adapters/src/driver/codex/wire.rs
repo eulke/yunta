@@ -26,7 +26,7 @@ pub(super) const ERR_INVALID_PARAMS: i64 = -32602;
 pub(super) const ERR_INTERNAL: i64 = -32000;
 
 /// Client version string advertised in `initialize`.
-const CLIENT_VERSION: &str = "0.0.7";
+const CLIENT_VERSION: &str = "0.0.8";
 
 /// Directory under a writable checkout that Codex treats as read-only unless named writable.
 const AGENTS_DIR: &str = ".agents";

@@ -27,7 +27,7 @@ use super::wire::{
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Client version sent in ACP `initialize` handshakes.
-const CLIENT_VERSION: &str = "0.0.7";
+const CLIENT_VERSION: &str = "0.0.8";
 
 /// Mode used when opening an [`AcpSession`](super::session::AcpSession).
 pub(super) enum OpenMode<'a> {
