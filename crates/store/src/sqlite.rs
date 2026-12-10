@@ -532,6 +532,244 @@ impl SqliteStore {
         })
     }
 
+    /// Publishes an out-of-band [`yunta_domain::event::PublicEvent`] (such as a merge queue
+    /// transition) onto the global `public_events` cursor without appending to a finished run.
+    pub fn publish_public_event(
+        &self,
+        at_ms: i64,
+        run_id: &str,
+        event: &yunta_domain::event::PublicEvent,
+    ) -> Result<i64, StoreError> {
+        let conn = self.lock()?;
+        let body_json = serde_json::to_string(event)?;
+        conn.prepare(
+            "INSERT INTO public_events (at_ms, kind, run_id, body_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![at_ms, event.kind_name(), run_id, body_json])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Inserts or updates a merge queue item row in `merge_queue_items`.
+    pub fn upsert_merge_queue_item(
+        &self,
+        item: &yunta_domain::merge_queue::MergeQueueItem,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let body_json = serde_json::to_string(item)?;
+        conn.prepare(
+            "INSERT INTO merge_queue_items (item_id, project_id, pr_number, state, updated_at_ms, body_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(item_id) DO UPDATE SET
+               state = excluded.state,
+               updated_at_ms = excluded.updated_at_ms,
+               body_json = excluded.body_json",
+        )?
+        .execute(params![
+            item.item_id,
+            item.project_id,
+            i64::try_from(item.pr_number).unwrap_or(0),
+            item.state.as_str(),
+            item.updated_at_ms,
+            body_json,
+        ])?;
+        Ok(())
+    }
+
+    /// Loads one merge queue item by `item_id`.
+    pub fn get_merge_queue_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, StoreError> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .prepare("SELECT body_json FROM merge_queue_items WHERE item_id = ?1")?
+            .query_row([item_id], |r| r.get(0))
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists merge queue items ordered by `updated_at_ms` ascending (FIFO reconciliation order).
+    pub fn list_merge_queue_items(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<yunta_domain::merge_queue::MergeQueueItem>, StoreError> {
+        let conn = self.lock()?;
+        let mut out = Vec::new();
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare(
+                "SELECT body_json FROM merge_queue_items
+                 WHERE project_id = ?1 ORDER BY updated_at_ms ASC, item_id ASC",
+            )?;
+            let rows = stmt.query_map([pid], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                out.push(serde_json::from_str(&row?)?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT body_json FROM merge_queue_items ORDER BY updated_at_ms ASC, item_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                out.push(serde_json::from_str(&row?)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Appends one audit event row into `merge_queue_events`.
+    pub fn append_merge_queue_event(
+        &self,
+        item_id: &str,
+        at_ms: i64,
+        kind: yunta_domain::merge_queue::MergeQueueEventKind,
+        detail: &str,
+        sha: Option<&str>,
+        receipt_digest: Option<&Digest>,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueEventRecord, StoreError> {
+        let conn = self.lock()?;
+        let rec_body = serde_json::json!({
+            "detail": detail,
+            "sha": sha,
+            "receipt_digest": receipt_digest.map(Digest::as_str),
+        });
+        let body_json = serde_json::to_string(&rec_body)?;
+        conn.prepare(
+            "INSERT INTO merge_queue_events (item_id, at_ms, kind, body_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![item_id, at_ms, kind.as_str(), body_json])?;
+        let id = conn.last_insert_rowid();
+        Ok(yunta_domain::merge_queue::MergeQueueEventRecord {
+            id,
+            item_id: item_id.to_string(),
+            at_ms,
+            kind,
+            detail: detail.to_string(),
+            sha: sha.map(ToString::to_string),
+            receipt_digest: receipt_digest.cloned(),
+        })
+    }
+
+    /// Lists audit events recorded for `item_id` in chronological order.
+    pub fn list_merge_queue_events(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<yunta_domain::merge_queue::MergeQueueEventRecord>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, kind, body_json FROM merge_queue_events
+             WHERE item_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([item_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, at_ms, kind_s, body_s) = row?;
+            let kind: yunta_domain::merge_queue::MergeQueueEventKind =
+                serde_json::from_value(serde_json::Value::String(kind_s))?;
+            let val: serde_json::Value = serde_json::from_str(&body_s)?;
+            let detail = val
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sha = val
+                .get("sha")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let receipt_digest = val
+                .get("receipt_digest")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Digest::parse(s).ok());
+            out.push(yunta_domain::merge_queue::MergeQueueEventRecord {
+                id,
+                item_id: item_id.to_string(),
+                at_ms,
+                kind,
+                detail,
+                sha,
+                receipt_digest,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upserts one tracked pull request row in `tracked_prs`.
+    pub fn upsert_tracked_pr(
+        &self,
+        rec: &yunta_domain::merge_queue::TrackedPrRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO tracked_prs (project_id, pr_number, run_id, merged_at_ms, branch_name, head_sha, merge_sha)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(project_id, pr_number) DO UPDATE SET
+               run_id = excluded.run_id,
+               merged_at_ms = excluded.merged_at_ms,
+               branch_name = excluded.branch_name,
+               head_sha = excluded.head_sha,
+               merge_sha = excluded.merge_sha",
+        )?
+        .execute(params![
+            rec.project_id,
+            i64::try_from(rec.pr_number).unwrap_or(0),
+            rec.run_id,
+            rec.merged_at_ms,
+            rec.branch_name,
+            rec.head_sha,
+            rec.merge_sha,
+        ])?;
+        Ok(())
+    }
+
+    /// Lists all tracked PRs for `project_id` (or all projects when `None`).
+    pub fn list_tracked_prs(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<yunta_domain::merge_queue::TrackedPrRecord>, StoreError> {
+        let conn = self.lock()?;
+        let sql = if project_id.is_some() {
+            "SELECT project_id, pr_number, run_id, branch_name, head_sha, merge_sha, merged_at_ms
+             FROM tracked_prs WHERE project_id = ?1 ORDER BY pr_number ASC"
+        } else {
+            "SELECT project_id, pr_number, run_id, branch_name, head_sha, merge_sha, merged_at_ms
+             FROM tracked_prs ORDER BY project_id ASC, pr_number ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<yunta_domain::merge_queue::TrackedPrRecord> {
+            Ok(yunta_domain::merge_queue::TrackedPrRecord {
+                project_id: r.get(0)?,
+                pr_number: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                run_id: r.get(2)?,
+                branch_name: r.get(3)?,
+                head_sha: r.get(4)?,
+                merge_sha: r.get(5)?,
+                merged_at_ms: r.get(6)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(pid) = project_id {
+            for row in stmt.query_map([pid], map_row)? {
+                out.push(row?);
+            }
+        } else {
+            for row in stmt.query_map([], map_row)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Bulk-inserts synthetic run summary rows inside a single transaction for scale benchmarks.
     pub fn seed_benchmark_runs(&self, count: usize) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
@@ -1350,7 +1588,7 @@ mod tests {
             err,
             StoreError::NewerDatabase {
                 found: 999,
-                supported: 1
+                supported: crate::migrations::SCHEMA_VERSION
             }
         ));
     }

@@ -48,6 +48,9 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::{
     DecisionView, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
 };
+use yunta_sandbox::compose::{
+    ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
+};
 use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
 use yunta_sandbox::env::{
     build_session_env, write_session_git_config, SecretRedactor, SessionEnvSpec,
@@ -86,6 +89,8 @@ pub struct Engine {
     packs: PackManager,
     knowledge: Arc<KnowledgeRegistry>,
     rag: Arc<RagBroker>,
+    compose_envs: ComposeEnvManager,
+    merge_queue_config: Mutex<yunta_domain::merge_queue::MergeQueueConfig>,
     forge: Arc<dyn ForgePort>,
     clock: Clock,
     id_counter: Mutex<u128>,
@@ -120,6 +125,11 @@ impl Engine {
             data_dir.join("knowledge-mirrors"),
         ));
         let rag = Arc::new(RagBroker::new());
+        let compose_envs = ComposeEnvManager::new(
+            ComposeBackend::InMemory,
+            data_dir.clone(),
+            yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS,
+        );
 
         Ok(Self {
             project_root,
@@ -131,6 +141,8 @@ impl Engine {
             packs,
             knowledge,
             rag,
+            compose_envs,
+            merge_queue_config: Mutex::new(yunta_domain::merge_queue::MergeQueueConfig::default()),
             forge,
             clock,
             id_counter: Mutex::new(1),
@@ -2226,6 +2238,263 @@ impl Engine {
             .map_err(|_| lock_err())?
             .rebuild_projections()
             .map_err(store_err)
+    }
+
+    /// Provisions an egress-blocked ephemeral environment stack (`internal: true`),
+    /// enforcing `policy.environments_registries_allow`, `@sha256:` digest pins, and
+    /// `limits.parallel_environments`, and appends `environment_provisioned` to the run log.
+    pub fn provision_environment(
+        &self,
+        run_id: &RunId,
+        spec: &yunta_domain::environment::EnvironmentSpec,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<ProvisionedEnvironment, ProtocolError> {
+        let allowed = policy.map_or(&[][..], |p| p.environments_registries_allow.as_slice());
+        let env_name = yunta_domain::id::EnvName::parse(&spec.name)
+            .map_err(|e| ProtocolError::invalid("env_name", e.to_string()))?;
+        let provisioned = self
+            .compose_envs
+            .provision(run_id.as_str(), spec, allowed)
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("environment_policy"),
+                    e.to_string(),
+                )
+            })?;
+        let mut endpoint_map = BTreeMap::new();
+        for ep in &provisioned.endpoints {
+            endpoint_map.insert(ep.service.clone(), format!("{}:{}", ep.host, ep.port));
+        }
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::EnvironmentProvisioned {
+                env_name,
+                endpoints: endpoint_map,
+            },
+        )?;
+        Ok(provisioned)
+    }
+
+    /// Tears down a provisioned ephemeral environment stack cleanly and appends
+    /// `environment_released` to the run log.
+    pub fn release_environment(
+        &self,
+        run_id: &RunId,
+        env_name: &str,
+        stack_id: &str,
+        reason: &str,
+    ) -> Result<TeardownReport, ProtocolError> {
+        let parsed_name = yunta_domain::id::EnvName::parse(env_name)
+            .map_err(|e| ProtocolError::invalid("env_name", e.to_string()))?;
+        let report = self.compose_envs.release(stack_id).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("environment_release"),
+                e.to_string(),
+            )
+        })?;
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::EnvironmentReleased {
+                env_name: parsed_name,
+                reason: reason.to_string(),
+            },
+        )?;
+        Ok(report)
+    }
+
+    /// Returns the number of currently active ephemeral environment stacks.
+    pub fn active_environment_count(&self) -> usize {
+        self.compose_envs.active_count()
+    }
+
+    /// Parses `$YUNTA_REPORT` JUnit XML, enforces vacuous-subset rejection, records
+    /// `flake_diagnosed` into the run log, and updates `flaky_tests` when a preexisting
+    /// base flake is proven (`F_head != empty && F_head <= F_base`).
+    pub fn diagnose_guard_flakiness(
+        &self,
+        run_id: &RunId,
+        project_id: &str,
+        command: &str,
+        head_exit_ok: bool,
+        head_junit_xml: &str,
+        base_junit_xmls: &[&str],
+    ) -> Result<yunta_domain::flakiness::FlakeDiagnosis, ProtocolError> {
+        let head_parsed = yunta_domain::flakiness::parse_junit_xml(head_junit_xml);
+        let mut base_reports = Vec::new();
+        for xml in base_junit_xmls {
+            if let Ok(r) = yunta_domain::flakiness::parse_junit_xml(xml) {
+                base_reports.push(r);
+            }
+        }
+        let diagnosis = yunta_domain::flakiness::diagnose_preexisting_base_flake(
+            head_exit_ok,
+            head_parsed.as_ref(),
+            &base_reports,
+        );
+        if let yunta_domain::flakiness::FlakeDiagnosis::PreexistingBaseFlake {
+            ref failing_head,
+            ..
+        } = diagnosis
+        {
+            self.append_next(
+                run_id,
+                Actor::engine(),
+                EventBody::FlakeDiagnosed {
+                    command: command.to_string(),
+                    classification: yunta_domain::event::FlakeClass::PreexistingBaseFlake,
+                },
+            )?;
+            let now_ms = (self.clock)().as_millis();
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            for test_id in failing_head {
+                store
+                    .upsert_flaky_test(project_id, test_id, now_ms, false)
+                    .map_err(store_err)?;
+            }
+        }
+        Ok(diagnosis)
+    }
+
+    /// Updates project merge queue configuration (`mode`, `on_stale_approval`, `max_repairs`).
+    pub fn set_merge_queue_config(
+        &self,
+        cfg: yunta_domain::merge_queue::MergeQueueConfig,
+    ) -> Result<(), ProtocolError> {
+        *self.merge_queue_config.lock().map_err(|_| lock_err())? = cfg;
+        Ok(())
+    }
+
+    /// Enqueues a PR into the PR-only merge queue without mutating the finished parent run.
+    pub fn merge_queue_enqueue(
+        &self,
+        params: &yunta_protocol::methods::MergeQueueEnqueueParams,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let parent_receipt = self
+            .get_run(&params.run_id)
+            .ok()
+            .and_then(|r| r.receipt)
+            .unwrap_or_else(|| Digest::of_bytes(params.run_id.as_str().as_bytes()));
+        let now = (self.clock)();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::enqueue_item(&store, params, parent_receipt, now)
+    }
+
+    /// Returns current PR-only merge queue status.
+    pub fn merge_queue_status(
+        &self,
+        params: &yunta_protocol::methods::MergeQueueStatusParams,
+    ) -> Result<yunta_protocol::methods::MergeQueueStatusView, ProtocolError> {
+        let cfg = self
+            .merge_queue_config
+            .lock()
+            .map_err(|_| lock_err())?
+            .clone();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::queue_status(&store, &cfg, params.project_id.as_deref())
+    }
+
+    /// Pauses one merge queue item.
+    pub fn merge_queue_pause(
+        &self,
+        item_id: &str,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let now = (self.clock)();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::pause_item(&store, item_id, now)
+    }
+
+    /// Resumes one paused merge queue item.
+    pub fn merge_queue_resume(
+        &self,
+        item_id: &str,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let now = (self.clock)();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::resume_item(&store, item_id, now)
+    }
+
+    /// Evicts one merge queue item and publishes `PublicEvent::MergeQueueEvicted`.
+    pub fn merge_queue_evict(
+        &self,
+        params: &yunta_protocol::methods::MergeQueueEvictParams,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let now = (self.clock)();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::evict_item(&store, self.forge.as_ref(), params, now)
+    }
+
+    /// Verifies a merge queue item and its persisted `RejudgmentReceipt` (`yunta verify --queue-item <id>`).
+    pub fn merge_queue_verify(
+        &self,
+        item_id: &str,
+    ) -> Result<yunta_protocol::methods::MergeQueueVerifyResult, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::verify_queue_item(&store, self.blobs.as_ref(), item_id)
+    }
+
+    /// Runs one serial reconciliation tick over the PR-only merge queue.
+    pub fn merge_queue_reconcile_tick(
+        &self,
+        project_id: Option<&str>,
+        rejudgment_passed: bool,
+    ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, ProtocolError> {
+        let cfg = self
+            .merge_queue_config
+            .lock()
+            .map_err(|_| lock_err())?
+            .clone();
+        let now = (self.clock)();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::reconcile_next_item(
+            &store,
+            self.blobs.as_ref(),
+            self.forge.as_ref(),
+            &cfg,
+            project_id,
+            rejudgment_passed,
+            now,
+        )
+    }
+
+    /// Records a `yunta/merge-repair` child run attempt on a merge queue item.
+    pub fn merge_queue_record_repair(
+        &self,
+        item_id: &str,
+        spec: &yunta_domain::merge_queue::MergeRepairSpec,
+        repaired_head_sha: &str,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let cfg = self
+            .merge_queue_config
+            .lock()
+            .map_err(|_| lock_err())?
+            .clone();
+        let now = (self.clock)();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::record_merge_repair(
+            &store,
+            self.forge.as_ref(),
+            &cfg,
+            item_id,
+            spec,
+            repaired_head_sha,
+            now,
+        )
+    }
+
+    /// Records fresh human approval on `approved_sha` for a repaired PR.
+    pub fn merge_queue_record_human_approval(
+        &self,
+        item_id: &str,
+        approved_sha: &str,
+        approver: &str,
+    ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
+        let now = (self.clock)();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        crate::merge_queue::record_human_reapproval(&store, item_id, approved_sha, approver, now)
     }
 
     fn count_active_running_runs(&self) -> Result<usize, ProtocolError> {

@@ -6,7 +6,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `yunta-domain` | IDs, documents, YAML edits, expressions, policy/Ed25519, naming, knowledge, metrics, learning, RAG, `check`, `fold`, `next` (`wasm32`) | nothing in the workspace |
+| `yunta-domain` | IDs, docs, YAML edits, expr, policy, naming, knowledge, metrics, learning, RAG, envs, flakiness, merge queue, `check`, `fold`, `next` (`wasm32`) | nothing in the workspace |
 | `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and document schema publisher | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore` traits, SQLite & Postgres logs, S3 presigned blobs, projections, outbox, cursors, metrics, learning, backups | `domain` |
 | `yunta-sandbox` | `Confinement`, macOS Seatbelt and Linux `bwrap`, probe, hardlink audit, egress proxy, env builder, redactor, process cleanup, and `sandbox-helper` | `domain` |
@@ -14,7 +14,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-workspace` | Hermetic git wrapper, worktree lease table, run/task/judgment trees, `--with-changes`, and `gc` | `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase criterion judging, and immutable-to-volatile prompt compilation | `domain`, `contract`, `sandbox`, `providers`, `workspace` |
 | `yunta-forge` | Pure `ForgePort` trait, PR state records, and in-memory double (no subprocess spawning) | `domain` |
-| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 87 methods, RBAC `Role::can_invoke`, views, `methods.json` (`wasm32`) | `domain` |
+| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 93 methods, RBAC `Role::can_invoke`, views, `methods.json` (`wasm32`) | `domain` |
 | `yunta-engine` | Run engine, gate notes, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning loop, receipts | `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/healthz`+`/metrics`+JWKS+gateway, tokens/RBAC, signed policy, audit, schedules, outbox/webhooks, `VoiceRing` | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-client` | Transport-free `ClientCore` (`wasm32`), browser framing (`browser`), Unix socket (`socket`), and cross-platform HTTP (`https`) | `protocol` |

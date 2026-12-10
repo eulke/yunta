@@ -27,6 +27,7 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | Workspace & Knowledge | `workspace.preview`, `knowledge.sources`, `knowledge.resolve`, `knowledge.search`, `knowledge.get`, `knowledge.sync` |
 | Ingestion & Adoption | `ingestion.submit`, `adoption.status`, `adoption.promote` |
 | Metrics & Learning | `metrics.summary`, `metrics.flaky`, `metrics.export`, `learning.signals`, `learning.proposals`, `learning.dismiss`, `learning.trigger`, `learning.purge_run`, `learning.purge_actor` |
+| PR-Only Merge Queue | `merge_queue.enqueue`, `merge_queue.status`, `merge_queue.pause`, `merge_queue.resume`, `merge_queue.evict`, `merge_queue.verify` |
 
 ## Structured errors
 

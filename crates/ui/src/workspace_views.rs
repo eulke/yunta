@@ -281,3 +281,118 @@ pub fn render_settings_doc(
     }
     doc
 }
+
+/// Renders the PR-only Merge Queue destination with target goldens for serialization state,
+/// mode (`pr_api_strict` / `external` / `manual_pr_merge`), re-judgment receipts, and re-approval status.
+#[must_use]
+pub fn render_merge_queue_doc(status: &yunta_protocol::methods::MergeQueueStatusView) -> Doc {
+    let mode_label = match status.mode {
+        yunta_domain::merge_queue::MergeQueueMode::PrApiStrict => "pr_api_strict (PR-only)",
+        yunta_domain::merge_queue::MergeQueueMode::External => "external (forge merge queue)",
+        yunta_domain::merge_queue::MergeQueueMode::ManualPrMerge => "manual_pr_merge",
+    };
+    let mut doc = Doc::new().with(Heading::new("Merge Queue")).with(
+        Fields::new()
+            .push_if("Mode", mode_label)
+            .push_if(
+                "Queue state",
+                if status.paused { "paused" } else { "active" },
+            )
+            .push_if("Items", status.items.len().to_string()),
+    );
+    if status.items.is_empty() {
+        doc = doc.with(Prose::new("No pull requests are currently queued."));
+    } else {
+        let mut fields = Fields::new();
+        for item in &status.items {
+            let receipt_flag = if item.rejudgment_receipt.is_some() {
+                ", rejudged"
+            } else {
+                ""
+            };
+            let reapproval_flag = if item.requires_human_reapproval
+                && item.human_approved_sha.as_deref() != Some(item.pr_head_sha.as_str())
+            {
+                ", awaiting human approval"
+            } else {
+                ""
+            };
+            fields = fields.push_if(
+                format!("PR #{} ({})", item.pr_number, item.item_id),
+                format!(
+                    "{} -> {} [{}]{}{}",
+                    item.branch_name,
+                    item.target_branch,
+                    item.state.as_str(),
+                    receipt_flag,
+                    reapproval_flag
+                ),
+            );
+        }
+        doc = doc.with(fields);
+    }
+    doc
+}
+
+#[cfg(test)]
+mod merge_queue_golden_tests {
+    use super::*;
+    use surco_test::check_plain;
+    use yunta_domain::id::Digest;
+    use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueMode};
+    use yunta_protocol::methods::MergeQueueStatusView;
+
+    #[test]
+    fn merge_queue_view_golden_renders_mode_receipt_and_reapproval_badge() {
+        let view = MergeQueueStatusView {
+            mode: MergeQueueMode::PrApiStrict,
+            paused: false,
+            items: vec![
+                MergeQueueItem {
+                    item_id: "mq-default-pr1".into(),
+                    project_id: "default".into(),
+                    pr_number: 1,
+                    run_id: "RUN1".into(),
+                    branch_name: "yunta/fix-1".into(),
+                    target_branch: "main".into(),
+                    pr_head_sha: "sha-1".into(),
+                    parent_receipt: Digest::example(),
+                    rejudgment_receipt: Some(Digest::example()),
+                    state: MergeQueueItemState::Merged,
+                    repair_count: 0,
+                    requires_human_reapproval: false,
+                    human_approved_sha: None,
+                    merge_sha: Some("merge-1".into()),
+                    eviction_reason: None,
+                    updated_at_ms: 1000,
+                },
+                MergeQueueItem {
+                    item_id: "mq-default-pr2".into(),
+                    project_id: "default".into(),
+                    pr_number: 2,
+                    run_id: "RUN2".into(),
+                    branch_name: "yunta/fix-2".into(),
+                    target_branch: "main".into(),
+                    pr_head_sha: "sha-2-repaired".into(),
+                    parent_receipt: Digest::example(),
+                    rejudgment_receipt: None,
+                    state: MergeQueueItemState::AwaitingReapproval,
+                    repair_count: 1,
+                    requires_human_reapproval: true,
+                    human_approved_sha: None,
+                    merge_sha: None,
+                    eviction_reason: None,
+                    updated_at_ms: 2000,
+                },
+            ],
+        };
+        let doc = render_merge_queue_doc(&view);
+        assert!(check_plain(&doc).is_ok());
+        let debug = format!("{doc:?}");
+        assert!(debug.contains("Merge Queue"));
+        assert!(debug.contains("pr_api_strict (PR-only)"));
+        assert!(debug.contains("PR #1 (mq-default-pr1)"));
+        assert!(debug.contains("rejudged"));
+        assert!(debug.contains("awaiting human approval"));
+    }
+}

@@ -1,0 +1,36 @@
+version: 1
+description: Stabilize flaky tests or expand test coverage strictly inside workspace.test_paths.
+defaults:
+  runner: builder
+  on_failure:
+    "*": ask
+inputs:
+  request:
+    type: text
+    required: true
+nodes:
+  analyze:
+    kind: agent
+    permissions: read
+    network: none
+    prompt: Identify test gaps or flaky test causes for ${inputs.request}.
+    outputs:
+      plan: text
+  approve-tests:
+    kind: gate
+    after: [analyze]
+    ask: always
+    shows: [nodes.analyze.plan]
+    options:
+      - { id: approve, label: Approve test plan }
+      - { id: revise, label: Revise test plan, to: analyze, max: 2 }
+  edit-tests:
+    kind: agent
+    after: [approve-tests]
+    permissions: edit
+    scope: test_paths
+    prompt: Write or stabilize tests strictly inside workspace.test_paths.
+  open-pr:
+    kind: pull_request
+    after: [edit-tests]
+    title: "Test coverage: ${inputs.request}"

@@ -1,0 +1,8 @@
+name: test-coverage
+publisher: yunta
+version: 1.0.0
+description: Adds or stabilizes automated tests strictly confined to declared workspace test paths.
+license: Apache-2.0
+contents:
+  workflows:
+    - workflows/test-coverage.yaml

@@ -99,7 +99,7 @@ pub enum News {
     },
     WorkflowSaved(WorkflowSaveResult),
     ConfigSaved,
-    PolicyStatusLoaded(PolicyStatusView),
+    PolicyStatusLoaded(Box<PolicyStatusView>),
     KnowledgeSourcesLoaded(Vec<KnowledgeSourceSpec>),
     Error(ProtocolError),
 }

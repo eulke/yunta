@@ -1,0 +1,35 @@
+version: 1
+description: Repair merge conflicts or integration guard regressions against guard_baseline_sha and require fresh human approval.
+defaults:
+  runner: builder
+  on_failure:
+    "*": ask
+inputs:
+  guard-baseline-sha:
+    type: text
+    required: true
+  branch-name:
+    type: text
+    required: true
+nodes:
+  diagnose:
+    kind: agent
+    permissions: read
+    network: none
+    prompt: Inspect the conflict or integration guard failure against ${inputs.guard-baseline-sha} on ${inputs.branch-name}.
+    outputs:
+      summary: text
+  repair:
+    kind: agent
+    after: [diagnose]
+    permissions: edit
+    scope: tree
+    prompt: Apply the minimal repair on ${inputs.branch-name} while preserving inherited criteria and keeping all guards green.
+  approve-repair:
+    kind: gate
+    after: [repair]
+    ask: always
+    shows: [nodes.diagnose.summary]
+    options:
+      - { id: approve, label: Approve repaired commit }
+      - { id: revise, label: Request another repair pass, to: repair, max: 2 }

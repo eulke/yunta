@@ -295,7 +295,7 @@ impl YuntaApp {
                 Step::handled()
             }
             News::PolicyStatusLoaded(policy) => {
-                self.policy_status = Some(policy);
+                self.policy_status = Some(*policy);
                 Step::handled()
             }
             News::KnowledgeSourcesLoaded(sources) => {

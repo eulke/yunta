@@ -442,6 +442,58 @@
         "title"
       ],
       "type": "object"
+    },
+    {
+      "properties": {
+        "item_id": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "merge_queue_merged",
+          "type": "string"
+        },
+        "merge_sha": {
+          "type": "string"
+        },
+        "pr_number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "item_id",
+        "pr_number",
+        "merge_sha"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "item_id": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "merge_queue_evicted",
+          "type": "string"
+        },
+        "pr_number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "item_id",
+        "pr_number",
+        "reason"
+      ],
+      "type": "object"
     }
   ],
   "title": "PublicEvent"

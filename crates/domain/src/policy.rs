@@ -144,6 +144,12 @@ pub struct OrgPolicy {
     /// Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.
     #[serde(default)]
     pub rag_allow_untrusted_with_edit: bool,
+    /// Approved container image registries for ephemeral environments (e.g. `["ghcr.io"]`).
+    #[serde(default)]
+    pub environments_registries_allow: Vec<String>,
+    /// Whether direct `git push` to protected target branches is permitted (default `false`).
+    #[serde(default)]
+    pub merge_queue_direct_push_allowed: bool,
 }
 
 const fn default_true() -> bool {
@@ -192,6 +198,8 @@ impl Default for OrgPolicy {
             learning_retention_max_days: DEFAULT_LEARNING_RETENTION_DAYS,
             learning_raw_comments_allowed: false,
             rag_allow_untrusted_with_edit: false,
+            environments_registries_allow: Vec::new(),
+            merge_queue_direct_push_allowed: false,
         }
     }
 }
@@ -265,6 +273,12 @@ impl OrgPolicy {
                 && lower.learning_raw_comments_allowed,
             rag_allow_untrusted_with_edit: self.rag_allow_untrusted_with_edit
                 && lower.rag_allow_untrusted_with_edit,
+            environments_registries_allow: intersect_allowlist(
+                &self.environments_registries_allow,
+                &lower.environments_registries_allow,
+            ),
+            merge_queue_direct_push_allowed: self.merge_queue_direct_push_allowed
+                && lower.merge_queue_direct_push_allowed,
         }
     }
 

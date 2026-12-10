@@ -21937,6 +21937,14 @@
                   "null"
                 ]
               },
+              "environments_registries_allow": {
+                "default": [],
+                "description": "Approved container image registries for ephemeral environments (e.g. `[\"ghcr.io\"]`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "execution": {
                 "$ref": "#/$defs/ExecutionMode",
                 "default": "local",
@@ -21976,6 +21984,11 @@
                   "integer",
                   "null"
                 ]
+              },
+              "merge_queue_direct_push_allowed": {
+                "default": false,
+                "description": "Whether direct `git push` to protected target branches is permitted (default `false`).",
+                "type": "boolean"
               },
               "metrics_allow_project_opt_out": {
                 "default": true,
@@ -22295,6 +22308,14 @@
                   "null"
                 ]
               },
+              "environments_registries_allow": {
+                "default": [],
+                "description": "Approved container image registries for ephemeral environments (e.g. `[\"ghcr.io\"]`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "execution": {
                 "$ref": "#/$defs/ExecutionMode",
                 "default": "local",
@@ -22334,6 +22355,11 @@
                   "integer",
                   "null"
                 ]
+              },
+              "merge_queue_direct_push_allowed": {
+                "default": false,
+                "description": "Whether direct `git push` to protected target branches is permitted (default `false`).",
+                "type": "boolean"
               },
               "metrics_allow_project_opt_out": {
                 "default": true,
@@ -22581,6 +22607,14 @@
                   "null"
                 ]
               },
+              "environments_registries_allow": {
+                "default": [],
+                "description": "Approved container image registries for ephemeral environments (e.g. `[\"ghcr.io\"]`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "execution": {
                 "$ref": "#/$defs/ExecutionMode",
                 "default": "local",
@@ -22620,6 +22654,11 @@
                   "integer",
                   "null"
                 ]
+              },
+              "merge_queue_direct_push_allowed": {
+                "default": false,
+                "description": "Whether direct `git push` to protected target branches is permitted (default `false`).",
+                "type": "boolean"
               },
               "metrics_allow_project_opt_out": {
                 "default": true,
@@ -25609,6 +25648,1078 @@
           "ok"
         ],
         "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "merge_queue.enqueue",
+      "mcp_tool": "merge_queue_enqueue",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `merge_queue.enqueue`.",
+        "properties": {
+          "branch_name": {
+            "type": "string"
+          },
+          "pr_head_sha": {
+            "type": "string"
+          },
+          "pr_number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          },
+          "target_branch": {
+            "default": "main",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pr_number",
+          "run_id",
+          "branch_name",
+          "pr_head_sha"
+        ],
+        "title": "MergeQueueEnqueueParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "MergeQueueItemState": {
+            "description": "Lifecycle state of one PR in the merge queue.",
+            "enum": [
+              "queued",
+              "syncing",
+              "rejudging",
+              "awaiting_reapproval",
+              "repairing",
+              "ready_to_merge",
+              "merged",
+              "evicted",
+              "paused"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable merge queue item stored in `merge_queue_items`.",
+        "properties": {
+          "branch_name": {
+            "type": "string"
+          },
+          "eviction_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "human_approved_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "merge_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_receipt": {
+            "$ref": "#/$defs/Digest"
+          },
+          "pr_head_sha": {
+            "type": "string"
+          },
+          "pr_number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "rejudgment_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "repair_count": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requires_human_reapproval": {
+            "default": false,
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/MergeQueueItemState"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item_id",
+          "project_id",
+          "pr_number",
+          "run_id",
+          "branch_name",
+          "target_branch",
+          "pr_head_sha",
+          "parent_receipt",
+          "state",
+          "updated_at_ms"
+        ],
+        "title": "MergeQueueItem",
+        "type": "object"
+      }
+    },
+    {
+      "method": "merge_queue.status",
+      "mcp_tool": "merge_queue_status",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `merge_queue.status`.",
+        "properties": {
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "MergeQueueStatusParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "MergeQueueItem": {
+            "description": "Durable merge queue item stored in `merge_queue_items`.",
+            "properties": {
+              "branch_name": {
+                "type": "string"
+              },
+              "eviction_reason": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "human_approved_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "parent_receipt": {
+                "$ref": "#/$defs/Digest"
+              },
+              "pr_head_sha": {
+                "type": "string"
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "rejudgment_receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "repair_count": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "requires_human_reapproval": {
+                "default": false,
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/MergeQueueItemState"
+              },
+              "target_branch": {
+                "type": "string"
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "item_id",
+              "project_id",
+              "pr_number",
+              "run_id",
+              "branch_name",
+              "target_branch",
+              "pr_head_sha",
+              "parent_receipt",
+              "state",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          },
+          "MergeQueueItemState": {
+            "description": "Lifecycle state of one PR in the merge queue.",
+            "enum": [
+              "queued",
+              "syncing",
+              "rejudging",
+              "awaiting_reapproval",
+              "repairing",
+              "ready_to_merge",
+              "merged",
+              "evicted",
+              "paused"
+            ],
+            "type": "string"
+          },
+          "MergeQueueMode": {
+            "description": "Merge strategy used by the PR-only merge queue.",
+            "oneOf": [
+              {
+                "const": "pr_api_strict",
+                "description": "Default: sync PR branch, run `delivery_rejudgment` (`RejudgmentReceipt`),\npublish `yunta/verified`, and call forge PR merge API with expected head SHA.",
+                "type": "string"
+              },
+              {
+                "const": "external",
+                "description": "Delegate merge serialization to GitHub Merge Queue / GitLab Merge Trains;\nYunta re-judges `merge_group` and publishes `yunta/verified`.",
+                "type": "string"
+              },
+              {
+                "const": "manual_pr_merge",
+                "description": "Keep PR synced and verified with `yunta/verified`, leaving final Merge click to a human.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Status view returned by `merge_queue.status`.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/MergeQueueItem"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/$defs/MergeQueueMode"
+          },
+          "paused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "mode",
+          "paused",
+          "items"
+        ],
+        "title": "MergeQueueStatusView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "merge_queue.pause",
+      "mcp_tool": "merge_queue_pause",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one merge queue item (`merge_queue.pause`, `resume`, `verify`).",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "title": "MergeQueueItemIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "MergeQueueItemState": {
+            "description": "Lifecycle state of one PR in the merge queue.",
+            "enum": [
+              "queued",
+              "syncing",
+              "rejudging",
+              "awaiting_reapproval",
+              "repairing",
+              "ready_to_merge",
+              "merged",
+              "evicted",
+              "paused"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable merge queue item stored in `merge_queue_items`.",
+        "properties": {
+          "branch_name": {
+            "type": "string"
+          },
+          "eviction_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "human_approved_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "merge_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_receipt": {
+            "$ref": "#/$defs/Digest"
+          },
+          "pr_head_sha": {
+            "type": "string"
+          },
+          "pr_number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "rejudgment_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "repair_count": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requires_human_reapproval": {
+            "default": false,
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/MergeQueueItemState"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item_id",
+          "project_id",
+          "pr_number",
+          "run_id",
+          "branch_name",
+          "target_branch",
+          "pr_head_sha",
+          "parent_receipt",
+          "state",
+          "updated_at_ms"
+        ],
+        "title": "MergeQueueItem",
+        "type": "object"
+      }
+    },
+    {
+      "method": "merge_queue.resume",
+      "mcp_tool": "merge_queue_resume",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one merge queue item (`merge_queue.pause`, `resume`, `verify`).",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "title": "MergeQueueItemIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "MergeQueueItemState": {
+            "description": "Lifecycle state of one PR in the merge queue.",
+            "enum": [
+              "queued",
+              "syncing",
+              "rejudging",
+              "awaiting_reapproval",
+              "repairing",
+              "ready_to_merge",
+              "merged",
+              "evicted",
+              "paused"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable merge queue item stored in `merge_queue_items`.",
+        "properties": {
+          "branch_name": {
+            "type": "string"
+          },
+          "eviction_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "human_approved_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "merge_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_receipt": {
+            "$ref": "#/$defs/Digest"
+          },
+          "pr_head_sha": {
+            "type": "string"
+          },
+          "pr_number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "rejudgment_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "repair_count": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requires_human_reapproval": {
+            "default": false,
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/MergeQueueItemState"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item_id",
+          "project_id",
+          "pr_number",
+          "run_id",
+          "branch_name",
+          "target_branch",
+          "pr_head_sha",
+          "parent_receipt",
+          "state",
+          "updated_at_ms"
+        ],
+        "title": "MergeQueueItem",
+        "type": "object"
+      }
+    },
+    {
+      "method": "merge_queue.evict",
+      "mcp_tool": "merge_queue_evict",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `merge_queue.evict`.",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id",
+          "reason"
+        ],
+        "title": "MergeQueueEvictParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "MergeQueueItemState": {
+            "description": "Lifecycle state of one PR in the merge queue.",
+            "enum": [
+              "queued",
+              "syncing",
+              "rejudging",
+              "awaiting_reapproval",
+              "repairing",
+              "ready_to_merge",
+              "merged",
+              "evicted",
+              "paused"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable merge queue item stored in `merge_queue_items`.",
+        "properties": {
+          "branch_name": {
+            "type": "string"
+          },
+          "eviction_reason": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "human_approved_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "merge_sha": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parent_receipt": {
+            "$ref": "#/$defs/Digest"
+          },
+          "pr_head_sha": {
+            "type": "string"
+          },
+          "pr_number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "rejudgment_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Digest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "repair_count": {
+            "default": 0,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requires_human_reapproval": {
+            "default": false,
+            "type": "boolean"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/$defs/MergeQueueItemState"
+          },
+          "target_branch": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "item_id",
+          "project_id",
+          "pr_number",
+          "run_id",
+          "branch_name",
+          "target_branch",
+          "pr_head_sha",
+          "parent_receipt",
+          "state",
+          "updated_at_ms"
+        ],
+        "title": "MergeQueueItem",
+        "type": "object"
+      }
+    },
+    {
+      "method": "merge_queue.verify",
+      "mcp_tool": "merge_queue_verify",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one merge queue item (`merge_queue.pause`, `resume`, `verify`).",
+        "properties": {
+          "item_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "title": "MergeQueueItemIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "MergeQueueEventKind": {
+            "description": "Audit event kind appended to `merge_queue_events`.",
+            "enum": [
+              "enqueued",
+              "synced",
+              "rejudged",
+              "repair_spawned",
+              "reapproval_requested",
+              "reapproved",
+              "merged",
+              "evicted",
+              "paused",
+              "resumed"
+            ],
+            "type": "string"
+          },
+          "MergeQueueEventRecord": {
+            "description": "One durable row in `merge_queue_events`.",
+            "properties": {
+              "at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "id": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/$defs/MergeQueueEventKind"
+              },
+              "receipt_digest": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "item_id",
+              "at_ms",
+              "kind",
+              "detail"
+            ],
+            "type": "object"
+          },
+          "MergeQueueItem": {
+            "description": "Durable merge queue item stored in `merge_queue_items`.",
+            "properties": {
+              "branch_name": {
+                "type": "string"
+              },
+              "eviction_reason": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "human_approved_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "item_id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "parent_receipt": {
+                "$ref": "#/$defs/Digest"
+              },
+              "pr_head_sha": {
+                "type": "string"
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "rejudgment_receipt": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "repair_count": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "requires_human_reapproval": {
+                "default": false,
+                "type": "boolean"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "state": {
+                "$ref": "#/$defs/MergeQueueItemState"
+              },
+              "target_branch": {
+                "type": "string"
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "item_id",
+              "project_id",
+              "pr_number",
+              "run_id",
+              "branch_name",
+              "target_branch",
+              "pr_head_sha",
+              "parent_receipt",
+              "state",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          },
+          "MergeQueueItemState": {
+            "description": "Lifecycle state of one PR in the merge queue.",
+            "enum": [
+              "queued",
+              "syncing",
+              "rejudging",
+              "awaiting_reapproval",
+              "repairing",
+              "ready_to_merge",
+              "merged",
+              "evicted",
+              "paused"
+            ],
+            "type": "string"
+          },
+          "RejudgmentReceipt": {
+            "additionalProperties": false,
+            "description": "Post-finish delivery re-judgment receipt recorded by the PR merge queue without mutating the finished run.",
+            "properties": {
+              "created_at": {
+                "$ref": "#/$defs/Timestamp"
+              },
+              "head_sha": {
+                "type": "string"
+              },
+              "parent_receipt": {
+                "$ref": "#/$defs/Digest"
+              },
+              "passed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "parent_receipt",
+              "head_sha",
+              "passed",
+              "created_at"
+            ],
+            "type": "object"
+          },
+          "Timestamp": {
+            "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Verification report returned by `merge_queue.verify` (`yunta verify --queue-item <id>`).",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/$defs/MergeQueueEventRecord"
+            },
+            "type": "array"
+          },
+          "item": {
+            "$ref": "#/$defs/MergeQueueItem"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "problems": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rejudgment_receipt": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RejudgmentReceipt"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "ok",
+          "item",
+          "events",
+          "problems"
+        ],
+        "title": "MergeQueueVerifyResult",
         "type": "object"
       }
     }

@@ -183,13 +183,17 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             }
         }
         Effect::GetPolicyStatus => match transport.invoke(method, json!({})).await {
-            Ok(val) => decode_news::<PolicyStatusView>(val, News::PolicyStatusLoaded),
+            Ok(val) => {
+                decode_news::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
+            }
             Err(e) => News::Error(e),
         },
         Effect::SavePolicy(p) => {
             let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
             match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<PolicyStatusView>(val, News::PolicyStatusLoaded),
+                Ok(val) => {
+                    decode_news::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
+                }
                 Err(e) => News::Error(e),
             }
         }
