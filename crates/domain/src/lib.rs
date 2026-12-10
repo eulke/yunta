@@ -9,6 +9,8 @@
 //! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
 //! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
 //! - `yaml`: Span-preserving YAML loader over `saphyr-parser` with strict unknown-key rejection.
+//! - `cluster`: Active-Passive leader lease, Weighted Fair Queuing, worker fencing, checkpoints, K8s environments, and deployment status.
+//! - `initiative`: Multi-repository initiative DAG model, static checking, transitive skip propagation, and abort compensation.
 //! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
 //! - `config`: Layered configuration parser and ceiling-preserving resolver.
 //! - `edit`: Span-preserving structural YAML edit operations (`WorkflowEdit`) keeping comments and formatting intact.
@@ -29,6 +31,7 @@
 //! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
 
 pub mod check;
+pub mod cluster;
 pub mod config;
 pub mod document;
 pub mod edit;
@@ -39,6 +42,7 @@ pub mod flakiness;
 pub mod fold;
 pub mod id;
 pub mod ingestion;
+pub mod initiative;
 pub mod knowledge;
 pub mod learning;
 pub mod merge_queue;

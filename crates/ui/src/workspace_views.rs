@@ -334,6 +334,78 @@ pub fn render_merge_queue_doc(status: &yunta_protocol::methods::MergeQueueStatus
     doc
 }
 
+/// Renders the checkpoint recovery banner displayed consistently across Web, TUI,
+/// and Desktop whenever a run resumed on a surviving worker after `worker_lost`.
+#[must_use]
+pub fn render_checkpoint_recovery_banner(
+    run_id: &str,
+    lost_worker: &str,
+    resumed_worker: &str,
+    checkpoint_digest: &str,
+    interrupted_non_repeatable: bool,
+) -> Doc {
+    let note = if interrupted_non_repeatable {
+        "A non-repeatable step with external effects was interrupted; review and resume explicitly."
+    } else {
+        "Restored clean tree checkpoint on surviving worker and resumed automatically."
+    };
+    Doc::new()
+        .with(Heading::new(format!("Worker Recovery - {run_id}")))
+        .with(
+            Fields::new()
+                .push_if("Lost worker", lost_worker)
+                .push_if("Resumed on", resumed_worker)
+                .push_if("Checkpoint", checkpoint_digest),
+        )
+        .with(Prose::new(note))
+}
+
+/// Renders the multi-repository `Initiatives` destination in `Work` showing stage DAG
+/// state, upstream skips, and compensation badges.
+#[must_use]
+pub fn render_initiatives_doc(initiatives: &[yunta_domain::initiative::InitiativeView]) -> Doc {
+    let mut doc = Doc::new().with(Heading::new("Initiatives"));
+    if initiatives.is_empty() {
+        return doc.with(Prose::new("No multi-repository initiatives defined."));
+    }
+    for init in initiatives {
+        let state_s = match init.state {
+            yunta_domain::initiative::InitiativeState::Defined => "defined",
+            yunta_domain::initiative::InitiativeState::Running => "running",
+            yunta_domain::initiative::InitiativeState::Paused => "paused",
+            yunta_domain::initiative::InitiativeState::Completed => "completed",
+            yunta_domain::initiative::InitiativeState::Aborted => "aborted",
+            yunta_domain::initiative::InitiativeState::Failed => "failed",
+        };
+        doc = doc.with(Heading::new(format!("{} [{}]", init.id, state_s)));
+        let mut fields = Fields::new();
+        for stage in &init.stages {
+            let status_s = match stage.status {
+                yunta_domain::initiative::InitiativeStageStatus::Pending => "pending",
+                yunta_domain::initiative::InitiativeStageStatus::Running => "running",
+                yunta_domain::initiative::InitiativeStageStatus::Succeeded => "succeeded",
+                yunta_domain::initiative::InitiativeStageStatus::NoChanges => "no_changes",
+                yunta_domain::initiative::InitiativeStageStatus::Skipped => "skipped",
+                yunta_domain::initiative::InitiativeStageStatus::Failed => "failed",
+                yunta_domain::initiative::InitiativeStageStatus::MergedNeedsCompensation => {
+                    "merged_needs_compensation"
+                }
+            };
+            let sha_suffix = stage
+                .merge_sha
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            fields = fields.push_if(
+                format!("{} ({})", stage.id, stage.project_id),
+                format!("{} -> {}{}", stage.workflow, status_s, sha_suffix),
+            );
+        }
+        doc = doc.with(fields);
+    }
+    doc
+}
+
 #[cfg(test)]
 mod merge_queue_golden_tests {
     use super::*;
@@ -394,5 +466,56 @@ mod merge_queue_golden_tests {
         assert!(debug.contains("PR #1 (mq-default-pr1)"));
         assert!(debug.contains("rejudged"));
         assert!(debug.contains("awaiting human approval"));
+    }
+
+    #[test]
+    fn initiatives_and_checkpoint_recovery_banner_goldens_render_cleanly() {
+        let banner = render_checkpoint_recovery_banner(
+            "RUN-9",
+            "worker-1",
+            "worker-2",
+            "sha256:abc123",
+            false,
+        );
+        assert!(check_plain(&banner).is_ok());
+        let b_dbg = format!("{banner:?}");
+        assert!(b_dbg.contains("Worker Recovery - RUN-9"));
+        assert!(b_dbg.contains("worker-2"));
+        assert!(b_dbg.contains("sha256:abc123"));
+
+        let init_view = yunta_domain::initiative::InitiativeView {
+            id: "oidc-rollout".into(),
+            description: "Roll out OIDC".into(),
+            state: yunta_domain::initiative::InitiativeState::Running,
+            stages: vec![
+                yunta_domain::initiative::InitiativeStageRuntime {
+                    id: "proto".into(),
+                    project_id: "acme/proto".into(),
+                    workflow: "fragua".into(),
+                    status: yunta_domain::initiative::InitiativeStageStatus::Succeeded,
+                    run_id: Some("R1".into()),
+                    pr_url: Some("https://example.invalid/pull/1".into()),
+                    head_sha: Some("h1".into()),
+                    merge_sha: Some("m1".into()),
+                },
+                yunta_domain::initiative::InitiativeStageRuntime {
+                    id: "api".into(),
+                    project_id: "acme/api".into(),
+                    workflow: "fragua".into(),
+                    status: yunta_domain::initiative::InitiativeStageStatus::Skipped,
+                    run_id: None,
+                    pr_url: None,
+                    head_sha: None,
+                    merge_sha: None,
+                },
+            ],
+            updated_at_ms: 1000,
+        };
+        let doc = render_initiatives_doc(&[init_view]);
+        assert!(check_plain(&doc).is_ok());
+        let i_dbg = format!("{doc:?}");
+        assert!(i_dbg.contains("Initiatives"));
+        assert!(i_dbg.contains("oidc-rollout"));
+        assert!(i_dbg.contains("skipped"));
     }
 }

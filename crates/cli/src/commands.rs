@@ -62,7 +62,13 @@ impl CliOutput {
 #[must_use]
 pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
     match method {
-        Method::Initialize | Method::Subscribe | Method::Unsubscribe => None,
+        Method::Initialize
+        | Method::Subscribe
+        | Method::Unsubscribe
+        | Method::WorkerRegister
+        | Method::WorkerClaim
+        | Method::WorkerAppendEvents
+        | Method::WorkerRelease => None,
         Method::ProjectInit => Some("init"),
         Method::ProjectList => Some("project list"),
         Method::ProjectAdd => Some("project add"),
@@ -152,6 +158,15 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::MergeQueueResume => Some("merge-queue resume"),
         Method::MergeQueueEvict => Some("merge-queue evict"),
         Method::MergeQueueVerify => Some("verify --queue-item"),
+        Method::InitiativeDefine => Some("initiative define"),
+        Method::InitiativeCheck => Some("initiative check"),
+        Method::InitiativeStart => Some("initiative start"),
+        Method::InitiativeGet => Some("initiative get"),
+        Method::InitiativeList => Some("initiative list"),
+        Method::InitiativePause => Some("initiative pause"),
+        Method::InitiativeResume => Some("initiative resume"),
+        Method::InitiativeAbort => Some("initiative abort"),
+        Method::DeploymentStatus => Some("deployment status"),
     }
 }
 
@@ -398,6 +413,8 @@ pub async fn run_cli_with_transport(
         "metrics" => handle_metrics(sub, &flags, transport).await,
         "learning" => handle_learning(sub, &flags, transport).await,
         "merge-queue" => handle_merge_queue(sub, &flags, transport).await,
+        "initiative" => handle_initiative(sub, &flags, transport).await,
+        "deployment" => handle_deployment(sub, &flags, transport).await,
         "open" => handle_open(sub, &flags, transport).await,
         "backup" => {
             let Some(dest) = sub.first() else {
@@ -1908,6 +1925,97 @@ async fn handle_merge_queue(
             2,
         ),
     }
+}
+
+async fn handle_initiative(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("list");
+    let rest = sub.get(1..).unwrap_or(&[]);
+    match action {
+        "list" => exec_and_render(Method::InitiativeList, json!({}), flags, transport, None).await,
+        "define" | "check" => {
+            let Some(path) = rest.first() else {
+                return CliOutput::err(format!("yunta initiative {action}: missing `<spec.json>`\n"), 2);
+            };
+            let raw = match tokio::fs::read_to_string(path).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!("yunta initiative {action}: cannot read `{path}`: {err}\n"),
+                        1,
+                    );
+                }
+            };
+            let spec: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!("yunta initiative {action}: invalid JSON spec: {err}\n"),
+                        2,
+                    );
+                }
+            };
+            let method = if action == "define" {
+                Method::InitiativeDefine
+            } else {
+                Method::InitiativeCheck
+            };
+            exec_and_render(method, json!({ "spec": spec }), flags, transport, None).await
+        }
+        "start" | "get" | "pause" | "resume" | "abort" => {
+            let Some(id) = rest.first() else {
+                return CliOutput::err(format!("yunta initiative {action}: missing `<id>`\n"), 2);
+            };
+            let method = match action {
+                "start" => Method::InitiativeStart,
+                "get" => Method::InitiativeGet,
+                "pause" => Method::InitiativePause,
+                "resume" => Method::InitiativeResume,
+                _ => Method::InitiativeAbort,
+            };
+            exec_and_render(method, json!({ "id": id }), flags, transport, None).await
+        }
+        other => CliOutput::err(
+            format!("yunta initiative: unknown subcommand `{other}` (expected define|check|start|get|list|pause|resume|abort)\n"),
+            2,
+        ),
+    }
+}
+
+async fn handle_deployment(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    if sub.first().map(String::as_str) != Some("status") {
+        return CliOutput::err("yunta deployment: expected `status --env <env> --sha <merge-sha> --outcome <deployed|rolled_back|failed>`\n".into(), 2);
+    }
+    let rest = sub.get(1..).unwrap_or(&[]);
+    let environment = find_flag(rest, "--env").unwrap_or_else(|| "production".to_string());
+    let Some(merge_sha) = find_flag(rest, "--sha") else {
+        return CliOutput::err(
+            "yunta deployment status: missing `--sha <merge-sha>`\n".into(),
+            2,
+        );
+    };
+    let outcome = find_flag(rest, "--outcome").unwrap_or_else(|| "deployed".to_string());
+    let project_id = find_flag(rest, "--project");
+    exec_and_render(
+        Method::DeploymentStatus,
+        json!({
+            "project_id": project_id,
+            "environment": environment,
+            "merge_sha": merge_sha,
+            "outcome": outcome,
+        }),
+        flags,
+        transport,
+        None,
+    )
+    .await
 }
 
 async fn handle_provider(

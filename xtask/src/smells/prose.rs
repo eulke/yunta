@@ -53,6 +53,11 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "apiVersion: v1",
         "Kubernetes external API schema version",
     ),
+    (
+        "crates/domain/src/cluster.rs",
+        "apiVersion:",
+        "Kubernetes external API schema version",
+    ),
     ("crates/forge/", "/api/v1/", "external HTTP API route path"),
     (
         "crates/bridge-jira/",

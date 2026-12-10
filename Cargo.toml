@@ -12,6 +12,7 @@ members = [
     "crates/protocol",
     "crates/engine",
     "crates/server",
+    "crates/worker",
     "crates/client",
     "crates/render",
     "crates/ui",
@@ -39,6 +40,7 @@ default-members = [
     "crates/protocol",
     "crates/engine",
     "crates/server",
+    "crates/worker",
     "crates/client",
     "crates/render",
     "crates/ui",
@@ -74,6 +76,7 @@ yunta-forge = { path = "crates/forge" }
 yunta-protocol = { path = "crates/protocol" }
 yunta-engine = { path = "crates/engine" }
 yunta-server = { path = "crates/server" }
+yunta-worker = { path = "crates/worker" }
 yunta-client = { path = "crates/client" }
 yunta-render = { path = "crates/render" }
 yunta-ui = { path = "crates/ui" }

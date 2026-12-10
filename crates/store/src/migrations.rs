@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::traits::StoreError;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -245,6 +245,24 @@ ALTER TABLE tracked_prs ADD COLUMN head_sha TEXT NOT NULL DEFAULT '';
 ALTER TABLE tracked_prs ADD COLUMN merge_sha TEXT;
 "#;
 
+const MIGRATION_3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS deployment_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    merge_sha TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    recorded_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS adoption_clean_streak (
+    project_id TEXT NOT NULL,
+    pack_ref TEXT NOT NULL,
+    consecutive_clean_prs INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, pack_ref)
+);
+"#;
+
 /// Applies pending forward migrations inside a transaction, taking a `VACUUM INTO`
 /// backup before upgrading an existing on-disk database.
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), StoreError> {
@@ -280,6 +298,9 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), Stor
     }
     if current < 2 {
         tx.execute_batch(MIGRATION_2_SQL)?;
+    }
+    if current < 3 {
+        tx.execute_batch(MIGRATION_3_SQL)?;
     }
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)

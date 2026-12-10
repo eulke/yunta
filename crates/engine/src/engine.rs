@@ -72,6 +72,9 @@ use crate::workflows::{sha256_hex, WorkflowStore};
 /// Injected clock closure so tests run deterministically with zero wall-clock sleeps.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
+pub type StageInputMap = BTreeMap<String, BTreeMap<String, String>>;
+
 /// Maximum blob size accepted for engine-stored documents and notes (4 MiB).
 const DEFAULT_MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -90,6 +93,7 @@ pub struct Engine {
     knowledge: Arc<KnowledgeRegistry>,
     rag: Arc<RagBroker>,
     compose_envs: ComposeEnvManager,
+    k8s_envs: crate::cluster::K8sEnvManager,
     merge_queue_config: Mutex<yunta_domain::merge_queue::MergeQueueConfig>,
     forge: Arc<dyn ForgePort>,
     clock: Clock,
@@ -130,6 +134,8 @@ impl Engine {
             data_dir.clone(),
             yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS,
         );
+        let k8s_envs =
+            crate::cluster::K8sEnvManager::new(yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS);
 
         Ok(Self {
             project_root,
@@ -142,6 +148,7 @@ impl Engine {
             knowledge,
             rag,
             compose_envs,
+            k8s_envs,
             merge_queue_config: Mutex::new(yunta_domain::merge_queue::MergeQueueConfig::default()),
             forge,
             clock,
@@ -806,6 +813,31 @@ impl Engine {
                     params.target_level, policy_max_u8
                 ),
             ));
+        }
+        if params.target_level >= 3 {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            let has_deploy = store
+                .has_active_deployment_telemetry(&project_id)
+                .map_err(store_err)?;
+            let streak = store
+                .get_clean_pr_streak(&project_id, &params.pack_ref)
+                .map_err(store_err)?;
+            if !has_deploy {
+                return Err(ProtocolError::refused(
+                    "adoption_level3_requires_deployment_status",
+                    "Adoption Level 3 requires active `deployment.status` telemetry for the project",
+                ));
+            }
+            if streak < yunta_domain::cluster::LEVEL_3_MIN_CLEAN_PRS {
+                return Err(ProtocolError::refused(
+                    "adoption_level3_requires_30_clean_prs",
+                    format!(
+                        "Adoption Level 3 requires at least {} consecutive clean PRs (currently {})",
+                        yunta_domain::cluster::LEVEL_3_MIN_CLEAN_PRS,
+                        streak
+                    ),
+                ));
+            }
         }
         let now_ms = (self.clock)().as_millis();
         {
@@ -2495,6 +2527,528 @@ impl Engine {
         let now = (self.clock)();
         let store = self.store.lock().map_err(|_| lock_err())?;
         crate::merge_queue::record_human_reapproval(&store, item_id, approved_sha, approver, now)
+    }
+
+    /// Provisions a Kubernetes ephemeral environment (`PodSecurity: restricted` + default-deny egress
+    /// `NetworkPolicy`) and appends `environment_provisioned` to the run log.
+    pub fn provision_k8s_environment(
+        &self,
+        run_id: &RunId,
+        spec: &yunta_domain::environment::EnvironmentSpec,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<crate::cluster::ProvisionedK8sEnv, ProtocolError> {
+        let allowed = policy.map_or(&[][..], |p| p.environments_registries_allow.as_slice());
+        let env_name = yunta_domain::id::EnvName::parse(&spec.name)
+            .map_err(|e| ProtocolError::invalid("env_name", e.to_string()))?;
+        let prov = self
+            .k8s_envs
+            .provision(run_id.as_str(), spec, allowed)
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("environment_policy"),
+                    e.to_string(),
+                )
+            })?;
+        let mut endpoints = BTreeMap::new();
+        for (svc_name, svc) in &spec.services {
+            endpoints.insert(
+                svc_name.clone(),
+                format!(
+                    "{svc_name}.{}.svc.cluster.local:{}",
+                    prov.manifests.namespace, svc.port
+                ),
+            );
+        }
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::EnvironmentProvisioned {
+                env_name,
+                endpoints,
+            },
+        )?;
+        Ok(prov)
+    }
+
+    /// Releases a Kubernetes ephemeral environment namespace and appends `environment_released`.
+    pub fn release_k8s_environment(
+        &self,
+        run_id: &RunId,
+        env_name: &str,
+        stack_id: &str,
+        reason: &str,
+    ) -> Result<(u64, usize), ProtocolError> {
+        let parsed = yunta_domain::id::EnvName::parse(env_name)
+            .map_err(|e| ProtocolError::invalid("env_name", e.to_string()))?;
+        let res = self
+            .k8s_envs
+            .release(stack_id)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("k8s_release"), e))?;
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::EnvironmentReleased {
+                env_name: parsed,
+                reason: reason.to_string(),
+            },
+        )?;
+        Ok(res)
+    }
+
+    /// Registers or refreshes a standalone `yunta-worker` node heartbeat and capability pool.
+    pub fn worker_register(
+        &self,
+        params: &yunta_protocol::methods::WorkerRegisterParams,
+    ) -> Result<yunta_domain::cluster::WorkerNodeRecord, ProtocolError> {
+        let rec = yunta_domain::cluster::WorkerNodeRecord {
+            worker_id: params.worker_id.clone(),
+            capabilities: params.capabilities.clone(),
+            last_heartbeat_ms: (self.clock)().as_millis(),
+        };
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store.upsert_worker_node(&rec).map_err(store_err)?;
+        Ok(rec)
+    }
+
+    /// Claims a run lease for a standalone `yunta-worker`, atomically incrementing `lease_epoch`
+    /// and appending `worker_leased` to the event log.
+    pub fn worker_claim(
+        &self,
+        params: &yunta_protocol::methods::WorkerClaimParams,
+    ) -> Result<yunta_domain::cluster::WorkerLeaseRecord, ProtocolError> {
+        let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
+            .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
+        let lease = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store
+                .claim_worker_lease(params.run_id.as_str(), &params.worker_id)
+                .map_err(store_err)?
+        };
+        let epoch = yunta_domain::id::LeaseEpoch(lease.lease_epoch);
+        self.append_next(
+            &params.run_id,
+            Actor::engine(),
+            EventBody::WorkerLeased {
+                worker_id: wid,
+                lease_epoch: epoch,
+            },
+        )?;
+        Ok(lease)
+    }
+
+    /// Appends worker-produced events strictly fenced by `(run_id, lease_epoch)`.
+    /// Rejects stale or mismatched epochs with `conflict/stale_lease`.
+    pub fn worker_append_events(
+        &self,
+        params: &yunta_protocol::methods::WorkerAppendEventsParams,
+    ) -> Result<usize, ProtocolError> {
+        {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            let current = store
+                .get_worker_lease(params.run_id.as_str())
+                .map_err(store_err)?;
+            match current {
+                Some(ref lease)
+                    if lease.lease_epoch == params.lease_epoch
+                        && lease.worker_id == params.worker_id => {}
+                Some(ref lease) => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("stale_lease"),
+                        format!(
+                            "worker `{}` presented stale lease_epoch {} (active owner `{}` holds epoch {})",
+                            params.worker_id, params.lease_epoch, lease.worker_id, lease.lease_epoch
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("stale_lease"),
+                        format!("no active worker lease for run `{}`", params.run_id),
+                    ));
+                }
+            }
+        }
+        let mut appended = 0usize;
+        for body in &params.bodies {
+            self.append_next(&params.run_id, Actor::engine(), body.clone())?;
+            appended += 1;
+        }
+        Ok(appended)
+    }
+
+    /// Gracefully releases a worker lease fenced by `lease_epoch` and appends `worker_released`.
+    pub fn worker_release(
+        &self,
+        params: &yunta_protocol::methods::WorkerReleaseParams,
+    ) -> Result<(), ProtocolError> {
+        let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
+            .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
+        let released = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store
+                .release_worker_lease(params.run_id.as_str(), params.lease_epoch)
+                .map_err(store_err)?
+        };
+        if !released {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("stale_lease"),
+                format!(
+                    "worker `{}` cannot release stale lease_epoch {}",
+                    params.worker_id, params.lease_epoch
+                ),
+            ));
+        }
+        let reason = match params.reason.as_str() {
+            "parked" => yunta_domain::event::WorkerReleaseReason::Parked,
+            "preempted" => yunta_domain::event::WorkerReleaseReason::Preempted,
+            _ => yunta_domain::event::WorkerReleaseReason::Completed,
+        };
+        self.append_next(
+            &params.run_id,
+            Actor::engine(),
+            EventBody::WorkerReleased {
+                worker_id: wid,
+                lease_epoch: yunta_domain::id::LeaseEpoch(params.lease_epoch),
+                reason,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Records a hard worker loss (`worker_lost`) and re-leases the run to `replacement_worker_id`
+    /// with an incremented `lease_epoch`, returning the new lease and latest checkpoint digest.
+    pub fn worker_mark_lost_and_redispatch(
+        &self,
+        run_id: &RunId,
+        lost_worker_id: &str,
+        lost_epoch: u64,
+        cause: &str,
+        replacement_worker_id: &str,
+    ) -> Result<(yunta_domain::cluster::WorkerLeaseRecord, Option<Digest>), ProtocolError> {
+        let wid = yunta_domain::id::WorkerId::parse(lost_worker_id)
+            .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::WorkerLost {
+                worker_id: wid,
+                lease_epoch: yunta_domain::id::LeaseEpoch(lost_epoch),
+                cause: cause.to_string(),
+            },
+        )?;
+        let latest_ckpt = self.latest_checkpoint_digest(run_id)?;
+        let new_lease = self.worker_claim(&yunta_protocol::methods::WorkerClaimParams {
+            run_id: run_id.clone(),
+            worker_id: replacement_worker_id.to_string(),
+        })?;
+        Ok((new_lease, latest_ckpt))
+    }
+
+    /// Validates a filtered [`yunta_domain::cluster::CheckpointArtifact`] (`<= 32 MiB`, excluding
+    /// `workspace.warm`), persists it in `BlobStore`, and appends `checkpoint_saved` to the run log.
+    pub fn save_checkpoint(
+        &self,
+        run_id: &RunId,
+        artifact: &yunta_domain::cluster::CheckpointArtifact,
+        warm_paths: &[String],
+    ) -> Result<Digest, ProtocolError> {
+        yunta_domain::cluster::validate_checkpoint_artifact(
+            artifact,
+            warm_paths,
+            yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+        )
+        .map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Refused,
+                Some("checkpoint_invalid"),
+                e.to_string(),
+            )
+        })?;
+        let raw = serde_json::to_vec(artifact)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let digest = self
+            .blobs
+            .put(&raw, yunta_domain::cluster::MAX_CHECKPOINT_BYTES)
+            .map_err(store_err)?;
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::CheckpointSaved {
+                digest: digest.clone(),
+            },
+        )?;
+        Ok(digest)
+    }
+
+    /// Returns the most recent `checkpoint_saved` digest recorded on `run_id`, if any.
+    pub fn latest_checkpoint_digest(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<Digest>, ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        Ok(events.into_iter().rev().find_map(|ev| match ev.body {
+            EventBody::CheckpointSaved { digest } => Some(digest),
+            _ => None,
+        }))
+    }
+
+    /// Validates a multi-repository [`yunta_domain::initiative::InitiativeSpec`].
+    pub fn initiative_check(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+    ) -> yunta_protocol::methods::InitiativeCheckResult {
+        match yunta_domain::initiative::check_initiative_spec(spec) {
+            Ok(()) => yunta_protocol::methods::InitiativeCheckResult {
+                ok: true,
+                errors: Vec::new(),
+            },
+            Err(errors) => yunta_protocol::methods::InitiativeCheckResult { ok: false, errors },
+        }
+    }
+
+    /// Registers a validated multi-repository initiative in `initiatives`.
+    pub fn initiative_define(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        if let Err(errors) = yunta_domain::initiative::check_initiative_spec(spec) {
+            return Err(ProtocolError::invalid(
+                "initiative_invalid",
+                errors.join("; "),
+            ));
+        }
+        let now_ms = (self.clock)().as_millis();
+        let view = yunta_domain::initiative::initial_initiative_view(spec, now_ms);
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store.upsert_initiative(spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(&spec.id, now_ms, "initiative defined")
+            .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Starts an initiative, transitioning ready root stages to `Running`.
+    pub fn initiative_start(
+        &self,
+        id: &str,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        view.state = yunta_domain::initiative::InitiativeState::Running;
+        let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+        for stage_id in ready {
+            if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+                rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+            }
+        }
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(id, now_ms, "initiative started")
+            .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Loads one initiative view.
+    pub fn initiative_get(
+        &self,
+        id: &str,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let (_, view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        Ok(view)
+    }
+
+    /// Lists all defined initiatives.
+    pub fn initiative_list(
+        &self,
+    ) -> Result<yunta_protocol::methods::InitiativeListResult, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let initiatives = store.list_initiatives().map_err(store_err)?;
+        Ok(yunta_protocol::methods::InitiativeListResult { initiatives })
+    }
+
+    /// Pauses an initiative.
+    pub fn initiative_pause(
+        &self,
+        id: &str,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        view.state = yunta_domain::initiative::InitiativeState::Paused;
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(id, now_ms, "initiative paused")
+            .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Resumes a paused initiative.
+    pub fn initiative_resume(
+        &self,
+        id: &str,
+    ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        view.state = yunta_domain::initiative::InitiativeState::Running;
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(id, now_ms, "initiative resumed")
+            .map_err(store_err)?;
+        Ok(view)
+    }
+
+    /// Aborts an initiative and marks already-merged stages as `merged_needs_compensation`.
+    pub fn initiative_abort(
+        &self,
+        id: &str,
+    ) -> Result<yunta_protocol::methods::InitiativeAbortResult, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        let compensation_reverts =
+            yunta_domain::initiative::abort_with_compensation(&mut view, now_ms);
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(
+                id,
+                now_ms,
+                &format!(
+                    "initiative aborted ({} stages require revert compensation)",
+                    compensation_reverts.len()
+                ),
+            )
+            .map_err(store_err)?;
+        Ok(yunta_protocol::methods::InitiativeAbortResult {
+            initiative: view,
+            compensation_reverts,
+        })
+    }
+
+    /// Records completion of one initiative stage, propagates skips/readiness to downstream stages,
+    /// and resolves `${stages.<id>.* }` inputs for newly ready stages.
+    pub fn initiative_complete_stage(
+        &self,
+        id: &str,
+        stage_id: &str,
+        status: yunta_domain::initiative::InitiativeStageStatus,
+        pr_url: Option<String>,
+        head_sha: Option<String>,
+        merge_sha: Option<String>,
+    ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let (spec, mut view) = store
+            .get_initiative(id)
+            .map_err(store_err)?
+            .ok_or_else(|| ProtocolError::not_found("initiative", id))?;
+        if let Some(rt) = view.stages.iter_mut().find(|s| s.id == stage_id) {
+            rt.status = status;
+            rt.pr_url = pr_url;
+            rt.head_sha = head_sha;
+            rt.merge_sha = merge_sha;
+        }
+        yunta_domain::initiative::propagate_no_changes_and_skips(&spec, &mut view);
+        let ready = yunta_domain::initiative::ready_stage_ids(&spec, &view);
+        let mut rendered_inputs = BTreeMap::new();
+        for next_id in &ready {
+            if let Some(stage_spec) = spec.stages.iter().find(|s| s.id == *next_id) {
+                let inputs = yunta_domain::initiative::render_stage_inputs(stage_spec, &view)
+                    .map_err(|e| ProtocolError::invalid("initiative_inputs", e))?;
+                rendered_inputs.insert(next_id.clone(), inputs);
+            }
+            if let Some(rt) = view.stages.iter_mut().find(|s| s.id == *next_id) {
+                rt.status = yunta_domain::initiative::InitiativeStageStatus::Running;
+            }
+        }
+        let all_terminal = view.stages.iter().all(|s| {
+            matches!(
+                s.status,
+                yunta_domain::initiative::InitiativeStageStatus::Succeeded
+                    | yunta_domain::initiative::InitiativeStageStatus::NoChanges
+                    | yunta_domain::initiative::InitiativeStageStatus::Skipped
+            )
+        });
+        if all_terminal {
+            view.state = yunta_domain::initiative::InitiativeState::Completed;
+        }
+        view.updated_at_ms = now_ms;
+        store.upsert_initiative(&spec, &view).map_err(store_err)?;
+        store
+            .append_initiative_event(id, now_ms, &format!("stage `{stage_id}` finished"))
+            .map_err(store_err)?;
+        Ok((view, rendered_inputs))
+    }
+
+    /// Records `deployment.status` (`deployer` token), correlates with `tracked_prs`,
+    /// and immediately demotes Level 3 packs to Level 2 on `RolledBack`.
+    pub fn record_deployment_status(
+        &self,
+        params: &yunta_protocol::methods::DeploymentStatusParams,
+    ) -> Result<yunta_protocol::methods::DeploymentStatusResult, ProtocolError> {
+        let project_id = params
+            .project_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let now_ms = (self.clock)().as_millis();
+        let record = yunta_domain::cluster::DeploymentStatusRecord {
+            project_id: project_id.clone(),
+            environment: params.environment.clone(),
+            merge_sha: params.merge_sha.clone(),
+            outcome: params.outcome,
+            recorded_at_ms: now_ms,
+        };
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store.record_deployment_event(&record).map_err(store_err)?;
+        let demoted_packs =
+            if params.outcome == yunta_domain::cluster::DeploymentOutcome::RolledBack {
+                store
+                    .demote_level_3_to_2(&project_id, now_ms)
+                    .map_err(store_err)?
+            } else {
+                0
+            };
+        Ok(yunta_protocol::methods::DeploymentStatusResult {
+            record,
+            demoted_packs,
+        })
+    }
+
+    /// Records the consecutive clean merged PR streak for `(project_id, pack_ref)` (Adoption Level 3 gate).
+    pub fn set_clean_pr_streak(
+        &self,
+        project_id: &str,
+        pack_ref: &str,
+        streak: u32,
+    ) -> Result<(), ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store
+            .set_clean_pr_streak(project_id, pack_ref, streak)
+            .map_err(store_err)
     }
 
     fn count_active_running_runs(&self) -> Result<usize, ProtocolError> {

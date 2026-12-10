@@ -770,6 +770,294 @@ impl SqliteStore {
         Ok(out)
     }
 
+    /// Upserts a standalone worker node heartbeat and capability advertisement in `worker_nodes`.
+    pub fn upsert_worker_node(
+        &self,
+        node: &yunta_domain::cluster::WorkerNodeRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let caps_json = serde_json::to_string(&node.capabilities)?;
+        conn.prepare(
+            "INSERT INTO worker_nodes (worker_id, capabilities_json, last_heartbeat_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(worker_id) DO UPDATE SET
+               capabilities_json = excluded.capabilities_json,
+               last_heartbeat_ms = excluded.last_heartbeat_ms",
+        )?
+        .execute(params![node.worker_id, caps_json, node.last_heartbeat_ms])?;
+        Ok(())
+    }
+
+    /// Lists registered standalone worker nodes ordered by `worker_id`.
+    pub fn list_worker_nodes(
+        &self,
+    ) -> Result<Vec<yunta_domain::cluster::WorkerNodeRecord>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT worker_id, capabilities_json, last_heartbeat_ms
+             FROM worker_nodes ORDER BY worker_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (worker_id, caps_json, last_heartbeat_ms) = row?;
+            let capabilities = serde_json::from_str(&caps_json)?;
+            out.push(yunta_domain::cluster::WorkerNodeRecord {
+                worker_id,
+                capabilities,
+                last_heartbeat_ms,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Atomically claims or re-claims a run lease in `worker_leases`, incrementing `lease_epoch`.
+    pub fn claim_worker_lease(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+    ) -> Result<yunta_domain::cluster::WorkerLeaseRecord, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_epoch: Option<i64> = tx
+            .prepare("SELECT lease_epoch FROM worker_leases WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?;
+        let next_epoch = u64::try_from(current_epoch.unwrap_or(0))
+            .unwrap_or(0)
+            .saturating_add(1);
+        tx.prepare(
+            "INSERT INTO worker_leases (run_id, worker_id, lease_epoch)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               worker_id = excluded.worker_id,
+               lease_epoch = excluded.lease_epoch",
+        )?
+        .execute(params![
+            run_id,
+            worker_id,
+            i64::try_from(next_epoch).unwrap_or(i64::MAX)
+        ])?;
+        tx.commit()?;
+        Ok(yunta_domain::cluster::WorkerLeaseRecord {
+            run_id: run_id.to_string(),
+            worker_id: worker_id.to_string(),
+            lease_epoch: next_epoch,
+        })
+    }
+
+    /// Returns the active [`yunta_domain::cluster::WorkerLeaseRecord`] for `run_id`, if any.
+    pub fn get_worker_lease(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, StoreError> {
+        let conn = self.lock()?;
+        let row: Option<(String, i64)> = conn
+            .prepare("SELECT worker_id, lease_epoch FROM worker_leases WHERE run_id = ?1")?
+            .query_row([run_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(row.map(
+            |(worker_id, epoch)| yunta_domain::cluster::WorkerLeaseRecord {
+                run_id: run_id.to_string(),
+                worker_id,
+                lease_epoch: u64::try_from(epoch).unwrap_or(0),
+            },
+        ))
+    }
+
+    /// Releases a worker lease if `expected_epoch` matches; returns `false` on stale epoch.
+    pub fn release_worker_lease(
+        &self,
+        run_id: &str,
+        expected_epoch: u64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let affected = conn
+            .prepare("DELETE FROM worker_leases WHERE run_id = ?1 AND lease_epoch = ?2")?
+            .execute(params![
+                run_id,
+                i64::try_from(expected_epoch).unwrap_or(i64::MAX)
+            ])?;
+        Ok(affected > 0)
+    }
+
+    /// Persists an initiative specification and runtime view in `initiatives`.
+    pub fn upsert_initiative(
+        &self,
+        spec: &yunta_domain::initiative::InitiativeSpec,
+        view: &yunta_domain::initiative::InitiativeView,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let payload = serde_json::json!({ "spec": spec, "view": view });
+        let json_str = serde_json::to_string(&payload)?;
+        conn.prepare(
+            "INSERT INTO initiatives (initiative_id, spec_json)
+             VALUES (?1, ?2)
+             ON CONFLICT(initiative_id) DO UPDATE SET spec_json = excluded.spec_json",
+        )?
+        .execute(params![spec.id, json_str])?;
+        Ok(())
+    }
+
+    /// Loads one `(InitiativeSpec, InitiativeView)` pair from `initiatives`.
+    pub fn get_initiative(
+        &self,
+        initiative_id: &str,
+    ) -> Result<
+        Option<(
+            yunta_domain::initiative::InitiativeSpec,
+            yunta_domain::initiative::InitiativeView,
+        )>,
+        StoreError,
+    > {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .prepare("SELECT spec_json FROM initiatives WHERE initiative_id = ?1")?
+            .query_row([initiative_id], |r| r.get(0))
+            .optional()?;
+        let Some(s) = raw else { return Ok(None) };
+        let val: serde_json::Value = serde_json::from_str(&s)?;
+        let spec = serde_json::from_value(val.get("spec").cloned().unwrap_or_default())?;
+        let view = serde_json::from_value(val.get("view").cloned().unwrap_or_default())?;
+        Ok(Some((spec, view)))
+    }
+
+    /// Lists all initiative runtime views ordered by `initiative_id`.
+    pub fn list_initiatives(
+        &self,
+    ) -> Result<Vec<yunta_domain::initiative::InitiativeView>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT spec_json FROM initiatives ORDER BY initiative_id ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let val: serde_json::Value = serde_json::from_str(&row?)?;
+            let view = serde_json::from_value(val.get("view").cloned().unwrap_or_default())?;
+            out.push(view);
+        }
+        Ok(out)
+    }
+
+    /// Appends an initiative audit event into `initiative_events`.
+    pub fn append_initiative_event(
+        &self,
+        initiative_id: &str,
+        at_ms: i64,
+        detail: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let body = serde_json::to_string(&serde_json::json!({ "detail": detail }))?;
+        conn.prepare(
+            "INSERT INTO initiative_events (initiative_id, at_ms, body_json)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![initiative_id, at_ms, body])?;
+        Ok(())
+    }
+
+    /// Records a `deployment.status` event in `deployment_events`.
+    pub fn record_deployment_event(
+        &self,
+        rec: &yunta_domain::cluster::DeploymentStatusRecord,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let outcome_s = serde_json::to_string(&rec.outcome)?
+            .trim_matches('"')
+            .to_string();
+        conn.prepare(
+            "INSERT INTO deployment_events (project_id, environment, merge_sha, outcome, recorded_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![
+            rec.project_id,
+            rec.environment,
+            rec.merge_sha,
+            outcome_s,
+            rec.recorded_at_ms,
+        ])?;
+        Ok(())
+    }
+
+    /// Returns whether at least one `deployed` event exists for `project_id`.
+    pub fn has_active_deployment_telemetry(&self, project_id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM deployment_events WHERE project_id = ?1 AND outcome = 'deployed'",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Reads the consecutive clean PR streak for `(project_id, pack_ref)`.
+    pub fn get_clean_pr_streak(&self, project_id: &str, pack_ref: &str) -> Result<u32, StoreError> {
+        let conn = self.lock()?;
+        let val: Option<i64> = conn
+            .prepare(
+                "SELECT consecutive_clean_prs FROM adoption_clean_streak
+                 WHERE project_id = ?1 AND pack_ref = ?2",
+            )?
+            .query_row(params![project_id, pack_ref], |r| r.get(0))
+            .optional()?;
+        Ok(val.and_then(|v| u32::try_from(v).ok()).unwrap_or(0))
+    }
+
+    /// Updates the consecutive clean PR streak for `(project_id, pack_ref)`.
+    pub fn set_clean_pr_streak(
+        &self,
+        project_id: &str,
+        pack_ref: &str,
+        streak: u32,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO adoption_clean_streak (project_id, pack_ref, consecutive_clean_prs)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id, pack_ref) DO UPDATE SET
+               consecutive_clean_prs = excluded.consecutive_clean_prs",
+        )?
+        .execute(params![project_id, pack_ref, i64::from(streak)])?;
+        Ok(())
+    }
+
+    /// Demotes any pack in `project_id` currently at Adoption Level 3 back down to Level 2
+    /// and resets clean PR streaks (called immediately on `rolled_back` or `pr_reverted`).
+    pub fn demote_level_3_to_2(&self, project_id: &str, now_ms: i64) -> Result<usize, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let packs: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT pack_ref FROM adoption_state WHERE project_id = ?1 AND level >= 3",
+            )?;
+            let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for pack_ref in &packs {
+            tx.prepare(
+                "UPDATE adoption_state SET level = 2 WHERE project_id = ?1 AND pack_ref = ?2",
+            )?
+            .execute(params![project_id, pack_ref])?;
+            tx.prepare(
+                "INSERT INTO adoption_events (project_id, pack_ref, at_ms, level)
+                 VALUES (?1, ?2, ?3, 2)",
+            )?
+            .execute(params![project_id, pack_ref, now_ms])?;
+        }
+        tx.prepare(
+            "UPDATE adoption_clean_streak SET consecutive_clean_prs = 0 WHERE project_id = ?1",
+        )?
+        .execute([project_id])?;
+        tx.commit()?;
+        Ok(packs.len())
+    }
+
     /// Bulk-inserts synthetic run summary rows inside a single transaction for scale benchmarks.
     pub fn seed_benchmark_runs(&self, count: usize) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
