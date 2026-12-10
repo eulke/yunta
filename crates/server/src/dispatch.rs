@@ -12,21 +12,23 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
-use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
+use yunta_domain::check::CheckProfile;
+use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, AuditExportParams, BackupParams, BoxRunParams, Capability, ConfigSaveParams,
-    DecisionGetParams, DecisionListParams, DecisionNoteParams, DecisionResolveParams,
-    DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams,
-    GcParams, InitializeParams, InitializeResult, KnowledgeGetParams, KnowledgeResolveParams,
-    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, PackParams,
-    PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams, RunRequest,
-    RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams,
-    ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
-    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
-    WorkspacePreviewParams, PROTOCOL_VERSION,
+    AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
+    BoxRunParams, Capability, ConfigSaveParams, DecisionGetParams, DecisionListParams,
+    DecisionNoteParams, DecisionResolveParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams,
+    EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
+    InitializeResult, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
+    KnowledgeSourcesResult, KnowledgeSyncParams, PackParams, PolicySaveParams, ProjectParams,
+    RunGrantParams, RunIdParams, RunListParams, RunRequest, RunResumeParams, RunStatsParams,
+    ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
+    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{DaemonStatusView, Page, RunChange, WorkflowPlace};
@@ -431,7 +433,14 @@ impl Dispatcher {
                         "pass either `name` or `source` to `workflow.check`",
                     ));
                 };
-                let report = self.engine.workflows().check_source(&source, &cfg);
+                let profile = match p.profile.as_deref() {
+                    Some("untrusted-safe") => CheckProfile::UntrustedSafe,
+                    _ => CheckProfile::Standard,
+                };
+                let report = self
+                    .engine
+                    .workflows()
+                    .check_source_with_profile(&source, &cfg, profile);
                 to_val(report)
             }
             "workflow.graph" => {
@@ -653,14 +662,61 @@ impl Dispatcher {
             }
             "decision.resolve" => {
                 let p: DecisionResolveParams = parse_params(params)?;
+                let (effective_actor, approver_id) = if let Some(ref da) = p.delegated_actor {
+                    let active_policy = self.policy.active_policy();
+                    if !active_policy
+                        .as_ref()
+                        .is_some_and(|pol| pol.trusted_identity_mapping)
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("trusted_identity_mapping"),
+                            "delegated bridge approvals require `policy.trusted_identity_mapping: true`",
+                        ));
+                    }
+                    let first_seen = self
+                        .engine
+                        .record_delegated_approval_once(&da.webhook_event_id, now_epoch_ms())?;
+                    if !first_seen {
+                        return Err(ProtocolError::conflict(
+                            "delegated_approval_replay",
+                            json!({ "webhook_event_id": da.webhook_event_id }),
+                            "delegated approval webhook event was already processed",
+                        ));
+                    }
+                    let Some(oidc_subject) = self
+                        .engine
+                        .resolve_identity_mapping(&da.provider, &da.external_account_id)?
+                    else {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("unmapped_bridge_actor"),
+                            format!(
+                                "external account `{}` on `{}` is not mapped in `identity_mappings`",
+                                da.external_account_id, da.provider
+                            ),
+                        ));
+                    };
+                    (
+                        Actor {
+                            kind: ActorKind::Person,
+                            id: oidc_subject.clone(),
+                            via: Surface::Bridge,
+                            relayed_by: Some(auth.actor_id.clone()),
+                        },
+                        oidc_subject,
+                    )
+                } else {
+                    (actor, auth.actor_id.clone())
+                };
                 let starter = self
                     .run_starters
                     .lock()
                     .ok()
                     .and_then(|g| g.get(p.run_id.as_str()).cloned());
                 self.policy
-                    .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
-                let run = self.engine.resolve_decision(&p, actor).await?;
+                    .check_decision_approver(starter.as_deref(), &approver_id)?;
+                let run = self.engine.resolve_decision(&p, effective_actor).await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
                 }
@@ -727,7 +783,11 @@ impl Dispatcher {
             }
             "pack.audit" => {
                 let p: PackParams = parse_params(params)?;
-                let findings = self.engine.packs().audit(p.global)?;
+                let active_policy = self.policy.active_policy();
+                let findings = self
+                    .engine
+                    .packs()
+                    .audit_with_policy(p.global, active_policy.as_ref())?;
                 to_val(AckResult {
                     ok: findings.is_empty(),
                     detail: if findings.is_empty() {
@@ -1045,6 +1105,36 @@ impl Dispatcher {
             "knowledge.sync" => {
                 let p: KnowledgeSyncParams = parse_params(params)?;
                 to_val(self.engine.sync_knowledge(&p)?)
+            }
+            "ingestion.submit" => {
+                let p: IngestionSubmitParams = parse_params(params)?;
+                let active_policy = self.policy.active_policy();
+                let res = self
+                    .engine
+                    .ingest_work_item(&p, active_policy.as_ref(), actor)
+                    .await?;
+                if res.accepted {
+                    if let Some(ref rid) = res.run_id {
+                        if let Ok(mut starters) = self.run_starters.lock() {
+                            starters.insert(rid.as_str().to_string(), auth.actor_id.clone());
+                        }
+                        if let Ok(run) = self.engine.get_run(rid) {
+                            self.record_run_public_events("run_started", &run);
+                            self.publish_run_change(&run);
+                        }
+                    }
+                }
+                to_val(res)
+            }
+            "adoption.status" => {
+                let p: AdoptionStatusParams = parse_params(params)?;
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.adoption_status(&p, active_policy.as_ref())?)
+            }
+            "adoption.promote" => {
+                let p: AdoptionPromoteParams = parse_params(params)?;
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.adoption_promote(&p, active_policy.as_ref())?)
             }
             other => Err(ProtocolError::invalid(
                 "unknown_method",

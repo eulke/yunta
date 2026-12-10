@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt};
 use yunta_domain::event::{Event, Surface};
 use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
 use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
 use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
@@ -103,6 +104,7 @@ impl Role {
                     | Method::SessionSteer
                     | Method::SessionInterrupt
                     | Method::TokenCreate
+                    | Method::IngestionSubmit
             ),
             Self::Worker | Self::Deployer => matches!(method, Method::DaemonStatus),
         }
@@ -287,6 +289,14 @@ pub enum Method {
     KnowledgeGet,
     #[serde(rename = "knowledge.sync")]
     KnowledgeSync,
+
+    // Bidirectional ingestion and gradual adoption
+    #[serde(rename = "ingestion.submit")]
+    IngestionSubmit,
+    #[serde(rename = "adoption.status")]
+    AdoptionStatus,
+    #[serde(rename = "adoption.promote")]
+    AdoptionPromote,
 }
 
 impl Method {
@@ -366,6 +376,9 @@ impl Method {
         Self::KnowledgeSearch,
         Self::KnowledgeGet,
         Self::KnowledgeSync,
+        Self::IngestionSubmit,
+        Self::AdoptionStatus,
+        Self::AdoptionPromote,
     ];
 
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
@@ -451,6 +464,9 @@ impl Method {
             Self::KnowledgeSearch => "knowledge.search",
             Self::KnowledgeGet => "knowledge.get",
             Self::KnowledgeSync => "knowledge.sync",
+            Self::IngestionSubmit => "ingestion.submit",
+            Self::AdoptionStatus => "adoption.status",
+            Self::AdoptionPromote => "adoption.promote",
         }
     }
 
@@ -501,7 +517,8 @@ impl Method {
             | Self::KnowledgeSources
             | Self::KnowledgeResolve
             | Self::KnowledgeSearch
-            | Self::KnowledgeGet => Role::Viewer,
+            | Self::KnowledgeGet
+            | Self::AdoptionStatus => Role::Viewer,
 
             Self::WorkflowSave
             | Self::RunPreflight
@@ -514,7 +531,8 @@ impl Method {
             | Self::SessionInterrupt
             | Self::ConfigSave
             | Self::ScheduleFire
-            | Self::EventsAck => Role::Runner,
+            | Self::EventsAck
+            | Self::IngestionSubmit => Role::Runner,
 
             Self::RunGrant | Self::DecisionNote | Self::DecisionResolve => Role::Approver,
 
@@ -541,7 +559,8 @@ impl Method {
             | Self::WebhookRemove
             | Self::PolicySave
             | Self::AuditExport
-            | Self::KnowledgeSync => Role::Admin,
+            | Self::KnowledgeSync
+            | Self::AdoptionPromote => Role::Admin,
         }
     }
 }
@@ -673,6 +692,15 @@ pub struct DecisionNoteParams {
     pub text: String,
 }
 
+/// Bridge-relayed external actor verified server-side via `identity_mappings`
+/// and `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DelegatedActor {
+    pub provider: String,
+    pub external_account_id: String,
+    pub webhook_event_id: String,
+}
+
 /// Parameters for `decision.resolve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionResolveParams {
@@ -683,6 +711,8 @@ pub struct DecisionResolveParams {
     pub text: Option<String>,
     #[serde(default)]
     pub answers: BTreeMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Parameters for `session.steer` and `session.interrupt`.
@@ -710,6 +740,8 @@ pub struct WorkflowCheckParams {
     pub name: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 /// Parameters for `workflow.graph`.
@@ -1040,6 +1072,18 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::KnowledgeSync => (
             schema_val::<KnowledgeSyncParams>(),
             schema_val::<KnowledgeSyncResult>(),
+        ),
+        Method::IngestionSubmit => (
+            schema_val::<IngestionSubmitParams>(),
+            schema_val::<IngestionSubmitResult>(),
+        ),
+        Method::AdoptionStatus => (
+            schema_val::<AdoptionStatusParams>(),
+            schema_val::<AdoptionStatusView>(),
+        ),
+        Method::AdoptionPromote => (
+            schema_val::<AdoptionPromoteParams>(),
+            schema_val::<AdoptionStatusView>(),
         ),
     }
 }
@@ -1410,6 +1454,54 @@ pub struct KnowledgeSyncParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct KnowledgeSyncResult {
     pub synced: Vec<KnowledgePin>,
+}
+
+/// Parameters for `ingestion.submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IngestionSubmitParams {
+    pub envelope: WorkItemEnvelope,
+    #[serde(default)]
+    pub cooldown_ms: Option<i64>,
+}
+
+/// Result of `ingestion.submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IngestionSubmitResult {
+    pub accepted: bool,
+    pub deduplicated: bool,
+    pub occurrence_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    pub gated_untrusted: bool,
+    pub effective_level: AdoptionLevel,
+}
+
+/// Parameters for `adoption.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdoptionStatusParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub pack_ref: Option<String>,
+}
+
+/// Current and effective gradual adoption level for a project/pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdoptionStatusView {
+    pub project_id: String,
+    pub pack_ref: String,
+    pub current_level: AdoptionLevel,
+    pub policy_max_level: AdoptionLevel,
+    pub effective_level: AdoptionLevel,
+}
+
+/// Parameters for `adoption.promote`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AdoptionPromoteParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub pack_ref: String,
+    pub target_level: u8,
 }
 
 #[cfg(test)]

@@ -25,6 +25,7 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | Public Events & Webhooks | `events.since`, `events.ack`, `webhook.list`, `webhook.set`, `webhook.remove` |
 | Organization Policy & Audit | `policy.status`, `policy.save`, `audit.export` |
 | Workspace & Knowledge | `workspace.preview`, `knowledge.sources`, `knowledge.resolve`, `knowledge.search`, `knowledge.get`, `knowledge.sync` |
+| Ingestion & Adoption | `ingestion.submit`, `adoption.status`, `adoption.promote` |
 
 ## Structured errors
 

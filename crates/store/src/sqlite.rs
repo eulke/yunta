@@ -25,6 +25,18 @@ use crate::traits::{
     StoreError,
 };
 
+/// Result of checking and recording an inbound work-item fingerprint in `incidents`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncidentCheck {
+    /// New or cooldown-expired incident accepted and bound to `run_id`.
+    Accepted,
+    /// Duplicate delivery suppressed while an active run exists or cooldown is active.
+    Deduplicated {
+        active_run_id: Option<RunId>,
+        occurrence_count: u64,
+    },
+}
+
 /// SQLite-backed [`EventStore`] running in WAL mode with cached prepared statements.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -107,6 +119,153 @@ impl SqliteStore {
             i64::from(source_precedence),
             content,
         ])?;
+        Ok(())
+    }
+
+    /// Atomically checks `incidents` for deduplication and either suppresses the duplicate
+    /// (incrementing `occurrence_count`) or reserves `fingerprint` for `candidate_run_id`.
+    pub fn check_or_record_incident(
+        &self,
+        fingerprint: &str,
+        candidate_run_id: &RunId,
+        now_ms: i64,
+        cooldown_ms: i64,
+    ) -> Result<IncidentCheck, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: Option<(Option<String>, i64, Option<i64>)> = tx
+            .prepare(
+                "SELECT active_run_id, occurrence_count, cooldown_until_ms
+                 FROM incidents WHERE fingerprint = ?1",
+            )?
+            .query_row([fingerprint], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+
+        if let Some((active_run, count, cooldown_until)) = existing {
+            let run_still_active = if let Some(ref rid) = active_run {
+                let status: Option<String> = tx
+                    .prepare("SELECT status FROM runs WHERE run_id = ?1")?
+                    .query_row([rid.as_str()], |r| r.get(0))
+                    .optional()?;
+                matches!(
+                    status.as_deref(),
+                    Some("running" | "waiting" | "stopped") | None
+                )
+            } else {
+                false
+            };
+            let within_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
+            if run_still_active || within_cooldown {
+                let next_count = count.saturating_add(1);
+                tx.prepare("UPDATE incidents SET occurrence_count = ?2 WHERE fingerprint = ?1")?
+                    .execute(params![fingerprint, next_count])?;
+                tx.commit()?;
+                let active_id = active_run.and_then(|s| RunId::parse(s).ok());
+                return Ok(IncidentCheck::Deduplicated {
+                    active_run_id: active_id,
+                    occurrence_count: u64::try_from(next_count).unwrap_or(1),
+                });
+            }
+            let next_until = now_ms.saturating_add(cooldown_ms);
+            tx.prepare(
+                "UPDATE incidents
+                 SET active_run_id = ?2, occurrence_count = occurrence_count + 1, cooldown_until_ms = ?3
+                 WHERE fingerprint = ?1",
+            )?
+            .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
+        } else {
+            let next_until = now_ms.saturating_add(cooldown_ms);
+            tx.prepare(
+                "INSERT INTO incidents (fingerprint, active_run_id, active_pr_number, occurrence_count, cooldown_until_ms)
+                 VALUES (?1, ?2, NULL, 1, ?3)",
+            )?
+            .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
+        }
+        tx.commit()?;
+        Ok(IncidentCheck::Accepted)
+    }
+
+    /// Registers an immutable external-account -> OIDC subject mapping in `identity_mappings`.
+    pub fn set_identity_mapping(
+        &self,
+        provider: &str,
+        external_account_id: &str,
+        oidc_subject: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT OR REPLACE INTO identity_mappings (provider, external_account_id, oidc_subject)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![provider, external_account_id, oidc_subject])?;
+        Ok(())
+    }
+
+    /// Resolves `(provider, external_account_id)` to its mapped `oidc_subject`.
+    pub fn resolve_identity_mapping(
+        &self,
+        provider: &str,
+        external_account_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let row: Option<String> = conn
+            .prepare(
+                "SELECT oidc_subject FROM identity_mappings
+                 WHERE provider = ?1 AND external_account_id = ?2",
+            )?
+            .query_row(params![provider, external_account_id], |r| r.get(0))
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Records `webhook_event_id` in `delegated_approvals` once, returning `false` on replay.
+    pub fn record_delegated_approval_once(
+        &self,
+        webhook_event_id: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare(
+                "INSERT OR IGNORE INTO delegated_approvals (webhook_event_id, at_ms)
+                 VALUES (?1, ?2)",
+            )?
+            .execute(params![webhook_event_id, at_ms])?;
+        Ok(changed > 0)
+    }
+
+    /// Reads the current persisted adoption level (`0` by default) for `(project_id, pack_ref)`.
+    pub fn get_adoption_level(&self, project_id: &str, pack_ref: &str) -> Result<u8, StoreError> {
+        let conn = self.lock()?;
+        let val: Option<i64> = conn
+            .prepare("SELECT level FROM adoption_state WHERE project_id = ?1 AND pack_ref = ?2")?
+            .query_row(params![project_id, pack_ref], |r| r.get(0))
+            .optional()?;
+        Ok(val.and_then(|v| u8::try_from(v).ok()).unwrap_or(0))
+    }
+
+    /// Persists a new adoption level in `adoption_state` and appends a row to `adoption_events`.
+    pub fn set_adoption_level(
+        &self,
+        project_id: &str,
+        pack_ref: &str,
+        level: u8,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare(
+            "INSERT OR REPLACE INTO adoption_state (project_id, pack_ref, level)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![project_id, pack_ref, i64::from(level)])?;
+        tx.prepare(
+            "INSERT INTO adoption_events (project_id, pack_ref, at_ms, level)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![project_id, pack_ref, at_ms, i64::from(level)])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -770,6 +929,8 @@ mod tests {
                     base_sha: "abc".to_string(),
                     inputs: BTreeMap::new(),
                     given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
                 },
             },
             Event {

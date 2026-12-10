@@ -660,6 +660,8 @@ pub fn run_pure_driver(
             base_sha: "0000000000000000000000000000000000000000".to_string(),
             inputs: BTreeMap::new(),
             given_gates,
+            work_item_fingerprint: None,
+            effective_level: None,
         },
         &mut state,
         &mut events,

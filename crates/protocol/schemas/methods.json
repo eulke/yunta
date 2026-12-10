@@ -825,6 +825,13 @@
               "null"
             ]
           },
+          "profile": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "source": {
             "default": null,
             "type": [
@@ -11169,6 +11176,16 @@
                   "config": {
                     "$ref": "#/$defs/Config"
                   },
+                  "effective_level": {
+                    "default": null,
+                    "format": "uint8",
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "given_gates": {
                     "additionalProperties": {
                       "$ref": "#/$defs/OptionId"
@@ -11189,6 +11206,13 @@
                   },
                   "project": {
                     "$ref": "#/$defs/ProjectId"
+                  },
+                  "work_item_fingerprint": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "workflow": {
                     "$ref": "#/$defs/WorkflowName"
@@ -18290,6 +18314,26 @@
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
             "type": "string"
           },
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "OptionId": {
             "description": "Identifier of a gate option.",
             "type": "string"
@@ -18309,6 +18353,16 @@
           },
           "decision_id": {
             "$ref": "#/$defs/DecisionId"
+          },
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "option": {
             "$ref": "#/$defs/OptionId"
@@ -21843,6 +21897,14 @@
           "OrgPolicy": {
             "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
             "properties": {
+              "adoption_max_level": {
+                "default": 3,
+                "description": "Upper ceiling for gradual adoption level (`0..=3`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
               "ask_floor": {
                 "default": [],
                 "description": "Gate ids whose `ask` floor is raised to `always`.",
@@ -21930,6 +21992,14 @@
                 "description": "When `true`, whoever started a run cannot resolve its approval gates.",
                 "type": "boolean"
               },
+              "packs_publisher_keys": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Map of trusted publisher name to hex-encoded Ed25519 public key.",
+                "type": "object"
+              },
               "packs_publishers_allow": {
                 "default": [],
                 "description": "Allowed pack publishers (empty means any publisher permitted).",
@@ -21937,6 +22007,11 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "packs_require_signature": {
+                "default": false,
+                "description": "When `true`, every pack in `packs.lock` must carry a valid Ed25519 signature.",
+                "type": "boolean"
               },
               "permissions_paths_deny": {
                 "default": [],
@@ -21976,6 +22051,24 @@
                 "default": false,
                 "description": "When `true`, refuses to run on machines declaring `sandbox: external`.",
                 "type": "boolean"
+              },
+              "trusted_identity_mapping": {
+                "default": false,
+                "description": "Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.",
+                "type": "boolean"
+              },
+              "untrusted_allowed_workflows": {
+                "default": [],
+                "description": "Allowlist of workflows permitted under `UntrustedMode::UntrustedSafeWorkflow`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "untrusted_mode": {
+                "$ref": "#/$defs/UntrustedMode",
+                "default": "gate_before_any_agent",
+                "description": "Enforcement mode for `ContentTrust::ExternalUntrusted` work items."
               }
             },
             "type": "object"
@@ -22009,6 +22102,21 @@
               "signature_hex"
             ],
             "type": "object"
+          },
+          "UntrustedMode": {
+            "description": "Organization policy governing how `ContentTrust::ExternalUntrusted` items execute.",
+            "oneOf": [
+              {
+                "const": "gate_before_any_agent",
+                "description": "Prepends a mandatory `ask: always` gate before any agent opens (default).",
+                "type": "string"
+              },
+              {
+                "const": "untrusted_safe_workflow",
+                "description": "Allows only allowlisted workflows passing `yunta check --profile untrusted-safe`.",
+                "type": "string"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22096,6 +22204,14 @@
           "OrgPolicy": {
             "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
             "properties": {
+              "adoption_max_level": {
+                "default": 3,
+                "description": "Upper ceiling for gradual adoption level (`0..=3`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
               "ask_floor": {
                 "default": [],
                 "description": "Gate ids whose `ask` floor is raised to `always`.",
@@ -22183,6 +22299,14 @@
                 "description": "When `true`, whoever started a run cannot resolve its approval gates.",
                 "type": "boolean"
               },
+              "packs_publisher_keys": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Map of trusted publisher name to hex-encoded Ed25519 public key.",
+                "type": "object"
+              },
               "packs_publishers_allow": {
                 "default": [],
                 "description": "Allowed pack publishers (empty means any publisher permitted).",
@@ -22190,6 +22314,11 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "packs_require_signature": {
+                "default": false,
+                "description": "When `true`, every pack in `packs.lock` must carry a valid Ed25519 signature.",
+                "type": "boolean"
               },
               "permissions_paths_deny": {
                 "default": [],
@@ -22229,9 +22358,42 @@
                 "default": false,
                 "description": "When `true`, refuses to run on machines declaring `sandbox: external`.",
                 "type": "boolean"
+              },
+              "trusted_identity_mapping": {
+                "default": false,
+                "description": "Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.",
+                "type": "boolean"
+              },
+              "untrusted_allowed_workflows": {
+                "default": [],
+                "description": "Allowlist of workflows permitted under `UntrustedMode::UntrustedSafeWorkflow`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "untrusted_mode": {
+                "$ref": "#/$defs/UntrustedMode",
+                "default": "gate_before_any_agent",
+                "description": "Enforcement mode for `ContentTrust::ExternalUntrusted` work items."
               }
             },
             "type": "object"
+          },
+          "UntrustedMode": {
+            "description": "Organization policy governing how `ContentTrust::ExternalUntrusted` items execute.",
+            "oneOf": [
+              {
+                "const": "gate_before_any_agent",
+                "description": "Prepends a mandatory `ask: always` gate before any agent opens (default).",
+                "type": "string"
+              },
+              {
+                "const": "untrusted_safe_workflow",
+                "description": "Allows only allowlisted workflows passing `yunta check --profile untrusted-safe`.",
+                "type": "string"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -22277,6 +22439,14 @@
           "OrgPolicy": {
             "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
             "properties": {
+              "adoption_max_level": {
+                "default": 3,
+                "description": "Upper ceiling for gradual adoption level (`0..=3`).",
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
               "ask_floor": {
                 "default": [],
                 "description": "Gate ids whose `ask` floor is raised to `always`.",
@@ -22364,6 +22534,14 @@
                 "description": "When `true`, whoever started a run cannot resolve its approval gates.",
                 "type": "boolean"
               },
+              "packs_publisher_keys": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "description": "Map of trusted publisher name to hex-encoded Ed25519 public key.",
+                "type": "object"
+              },
               "packs_publishers_allow": {
                 "default": [],
                 "description": "Allowed pack publishers (empty means any publisher permitted).",
@@ -22371,6 +22549,11 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "packs_require_signature": {
+                "default": false,
+                "description": "When `true`, every pack in `packs.lock` must carry a valid Ed25519 signature.",
+                "type": "boolean"
               },
               "permissions_paths_deny": {
                 "default": [],
@@ -22410,6 +22593,24 @@
                 "default": false,
                 "description": "When `true`, refuses to run on machines declaring `sandbox: external`.",
                 "type": "boolean"
+              },
+              "trusted_identity_mapping": {
+                "default": false,
+                "description": "Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.",
+                "type": "boolean"
+              },
+              "untrusted_allowed_workflows": {
+                "default": [],
+                "description": "Allowlist of workflows permitted under `UntrustedMode::UntrustedSafeWorkflow`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "untrusted_mode": {
+                "$ref": "#/$defs/UntrustedMode",
+                "default": "gate_before_any_agent",
+                "description": "Enforcement mode for `ContentTrust::ExternalUntrusted` work items."
               }
             },
             "type": "object"
@@ -22443,6 +22644,21 @@
               "signature_hex"
             ],
             "type": "object"
+          },
+          "UntrustedMode": {
+            "description": "Organization policy governing how `ContentTrust::ExternalUntrusted` items execute.",
+            "oneOf": [
+              {
+                "const": "gate_before_any_agent",
+                "description": "Prepends a mandatory `ask: always` gate before any agent opens (default).",
+                "type": "string"
+              },
+              {
+                "const": "untrusted_safe_workflow",
+                "description": "Allows only allowlisted workflows passing `yunta check --profile untrusted-safe`.",
+                "type": "string"
+              }
+            ]
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -23544,6 +23760,502 @@
           "synced"
         ],
         "title": "KnowledgeSyncResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "ingestion.submit",
+      "mcp_tool": "ingestion_submit",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ContentTrust": {
+            "description": "Trust classification of inbound work-item content.",
+            "enum": [
+              "internal",
+              "external_untrusted"
+            ],
+            "type": "string"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "WorkItemArtifact": {
+            "description": "Content-addressed attachment reference attached to an ingested work item.",
+            "properties": {
+              "blob_digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "kind": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "blob_digest"
+            ],
+            "type": "object"
+          },
+          "WorkItemCallback": {
+            "description": "Outbound bridge callback metadata for status comments and transitions.",
+            "properties": {
+              "bridge": {
+                "type": "string"
+              },
+              "thread_ref": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "bridge",
+              "thread_ref"
+            ],
+            "type": "object"
+          },
+          "WorkItemEnvelope": {
+            "description": "Canonical inbound work-item envelope submitted via `ingestion.submit`.",
+            "properties": {
+              "callback": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkItemCallback"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "content_trust": {
+                "$ref": "#/$defs/ContentTrust",
+                "default": "external_untrusted"
+              },
+              "external_id": {
+                "type": "string"
+              },
+              "fingerprint": {
+                "type": "string"
+              },
+              "idempotency_key": {
+                "type": "string"
+              },
+              "payload": {
+                "$ref": "#/$defs/WorkItemPayload"
+              },
+              "source": {
+                "$ref": "#/$defs/WorkItemSource"
+              },
+              "target": {
+                "$ref": "#/$defs/WorkItemTarget"
+              },
+              "trigger_actor": {
+                "$ref": "#/$defs/WorkItemTriggerActor",
+                "default": {
+                  "external_account_id": ""
+                }
+              }
+            },
+            "required": [
+              "source",
+              "external_id",
+              "fingerprint",
+              "idempotency_key",
+              "target",
+              "payload"
+            ],
+            "type": "object"
+          },
+          "WorkItemPayload": {
+            "description": "Normalized work-item body fields mapped into workflow `inputs`.",
+            "properties": {
+              "acceptance_criteria": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "artifacts": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/WorkItemArtifact"
+                },
+                "type": "array"
+              },
+              "body_markdown": {
+                "default": "",
+                "type": "string"
+              },
+              "issue_type": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "labels": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "title"
+            ],
+            "type": "object"
+          },
+          "WorkItemPriority": {
+            "description": "Scheduling priority for an ingested work item (`urgent > high > normal > low`).",
+            "enum": [
+              "urgent",
+              "high",
+              "normal",
+              "low"
+            ],
+            "type": "string"
+          },
+          "WorkItemSource": {
+            "description": "Origin system of an ingested work item.",
+            "enum": [
+              "github",
+              "jira",
+              "sentry",
+              "datadog",
+              "snyk",
+              "zendesk",
+              "schedule"
+            ],
+            "type": "string"
+          },
+          "WorkItemTarget": {
+            "description": "Target project, workflow, and scheduling priority for an ingested work item.",
+            "properties": {
+              "priority": {
+                "$ref": "#/$defs/WorkItemPriority",
+                "default": "normal"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_id",
+              "workflow"
+            ],
+            "type": "object"
+          },
+          "WorkItemTriggerActor": {
+            "description": "Untrusted external actor identifier resolved server-side against `identity_mappings`.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "external_account_id"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `ingestion.submit`.",
+        "properties": {
+          "cooldown_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "envelope": {
+            "$ref": "#/$defs/WorkItemEnvelope"
+          }
+        },
+        "required": [
+          "envelope"
+        ],
+        "title": "IngestionSubmitParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "AdoptionLevel": {
+            "description": "Gradual factory adoption level (`0 = repro_only` through `3 = selective_auto_merge`).",
+            "oneOf": [
+              {
+                "const": "repro_only",
+                "description": "Level 0: writes restricted strictly to `workspace.test_paths`.",
+                "type": "string"
+              },
+              {
+                "const": "guarded_unproven",
+                "description": "Level 1: production edits allowed with `unproven` + guards + double human gate.",
+                "type": "string"
+              },
+              {
+                "const": "full_evidence",
+                "description": "Level 2: full red-before-green criteria required for non-doc scopes.",
+                "type": "string"
+              },
+              {
+                "const": "selective_auto_merge",
+                "description": "Level 3: selective auto-merge gated by `deployment.status` and clean PR streak.",
+                "type": "string"
+              }
+            ]
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `ingestion.submit`.",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "deduplicated": {
+            "type": "boolean"
+          },
+          "effective_level": {
+            "$ref": "#/$defs/AdoptionLevel"
+          },
+          "gated_untrusted": {
+            "type": "boolean"
+          },
+          "occurrence_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accepted",
+          "deduplicated",
+          "occurrence_count",
+          "gated_untrusted",
+          "effective_level"
+        ],
+        "title": "IngestionSubmitResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "adoption.status",
+      "mcp_tool": "adoption_status",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `adoption.status`.",
+        "properties": {
+          "pack_ref": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "AdoptionStatusParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "AdoptionLevel": {
+            "description": "Gradual factory adoption level (`0 = repro_only` through `3 = selective_auto_merge`).",
+            "oneOf": [
+              {
+                "const": "repro_only",
+                "description": "Level 0: writes restricted strictly to `workspace.test_paths`.",
+                "type": "string"
+              },
+              {
+                "const": "guarded_unproven",
+                "description": "Level 1: production edits allowed with `unproven` + guards + double human gate.",
+                "type": "string"
+              },
+              {
+                "const": "full_evidence",
+                "description": "Level 2: full red-before-green criteria required for non-doc scopes.",
+                "type": "string"
+              },
+              {
+                "const": "selective_auto_merge",
+                "description": "Level 3: selective auto-merge gated by `deployment.status` and clean PR streak.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Current and effective gradual adoption level for a project/pack.",
+        "properties": {
+          "current_level": {
+            "$ref": "#/$defs/AdoptionLevel"
+          },
+          "effective_level": {
+            "$ref": "#/$defs/AdoptionLevel"
+          },
+          "pack_ref": {
+            "type": "string"
+          },
+          "policy_max_level": {
+            "$ref": "#/$defs/AdoptionLevel"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "pack_ref",
+          "current_level",
+          "policy_max_level",
+          "effective_level"
+        ],
+        "title": "AdoptionStatusView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "adoption.promote",
+      "mcp_tool": "adoption_promote",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `adoption.promote`.",
+        "properties": {
+          "pack_ref": {
+            "type": "string"
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_level": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pack_ref",
+          "target_level"
+        ],
+        "title": "AdoptionPromoteParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "AdoptionLevel": {
+            "description": "Gradual factory adoption level (`0 = repro_only` through `3 = selective_auto_merge`).",
+            "oneOf": [
+              {
+                "const": "repro_only",
+                "description": "Level 0: writes restricted strictly to `workspace.test_paths`.",
+                "type": "string"
+              },
+              {
+                "const": "guarded_unproven",
+                "description": "Level 1: production edits allowed with `unproven` + guards + double human gate.",
+                "type": "string"
+              },
+              {
+                "const": "full_evidence",
+                "description": "Level 2: full red-before-green criteria required for non-doc scopes.",
+                "type": "string"
+              },
+              {
+                "const": "selective_auto_merge",
+                "description": "Level 3: selective auto-merge gated by `deployment.status` and clean PR streak.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Current and effective gradual adoption level for a project/pack.",
+        "properties": {
+          "current_level": {
+            "$ref": "#/$defs/AdoptionLevel"
+          },
+          "effective_level": {
+            "$ref": "#/$defs/AdoptionLevel"
+          },
+          "pack_ref": {
+            "type": "string"
+          },
+          "policy_max_level": {
+            "$ref": "#/$defs/AdoptionLevel"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id",
+          "pack_ref",
+          "current_level",
+          "policy_max_level",
+          "effective_level"
+        ],
+        "title": "AdoptionStatusView",
         "type": "object"
       }
     }

@@ -129,6 +129,11 @@ impl WorkspaceManager {
 
     /// Resolves the base commit SHA for a run (`base_ref` or `"HEAD"`).
     pub fn resolve_base(&self, base_ref: Option<&str>) -> Result<String, WorkspaceError> {
+        if base_ref.is_none() || base_ref == Some("HEAD") {
+            if let Some(sha) = read_fast_git_head(&self.repo_root) {
+                return Ok(sha);
+            }
+        }
         self.git
             .rev_parse(&self.repo_root, base_ref.unwrap_or("HEAD"))
     }
@@ -322,6 +327,26 @@ impl WorkspaceManager {
             }
         }
         Ok(report)
+    }
+}
+
+fn read_fast_git_head(repo_root: &Path) -> Option<String> {
+    let git_dir = repo_root.join(".git");
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head_raw.trim();
+    let candidate = if let Some(ref_rel) = trimmed.strip_prefix("ref:") {
+        let ref_path = git_dir.join(ref_rel.trim());
+        std::fs::read_to_string(ref_path).ok()?.trim().to_string()
+    } else {
+        trimmed.to_string()
+    };
+    if candidate.len() == 40 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(candidate)
+    } else {
+        None
     }
 }
 

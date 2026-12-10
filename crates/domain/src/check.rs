@@ -1692,8 +1692,10 @@ fn check_walks(
         max_walk_visits = max_walk_visits.max(visits);
 
         // 4. `untrusted-safe` profile check before the first `ask: always` human gate.
+        // A node is strictly guarded iff every active forward path to it passes through
+        // at least one non-external `ask: always` gate (preventing parallel-branch bypasses).
         if ctx.profile == CheckProfile::UntrustedSafe {
-            let mut passed_human_gate = false;
+            let mut guarded: BTreeSet<NodeId> = BTreeSet::new();
             for id in &checked.topo_order {
                 if !walk.contains(id) {
                     continue;
@@ -1701,17 +1703,29 @@ fn check_walks(
                 let Some(node) = workflow.nodes.get(id) else {
                     continue;
                 };
+                let active_deps: Vec<&NodeId> = checked
+                    .forward_deps
+                    .get(id)
+                    .into_iter()
+                    .flat_map(|s| s.iter())
+                    .filter(|d| walk.contains(*d))
+                    .collect();
+                let deps_guarded =
+                    !active_deps.is_empty() && active_deps.iter().all(|d| guarded.contains(*d));
+
                 if let NodeKind::Gate(g) = &node.kind {
                     let effective_ask = g
                         .ask
                         .or(workflow.defaults.ask)
                         .unwrap_or(config.default_ask);
-                    if effective_ask == AskPolicy::Always && g.external.is_none() {
-                        passed_human_gate = true;
+                    if (effective_ask == AskPolicy::Always && g.external.is_none()) || deps_guarded
+                    {
+                        guarded.insert(id.clone());
                     }
                     continue;
                 }
-                if passed_human_gate {
+                if deps_guarded {
+                    guarded.insert(id.clone());
                     continue;
                 }
                 if let Some(reason) = untrusted_violation(node, config) {
@@ -1812,7 +1826,8 @@ fn untrusted_violation(node: &Node, config: &Config) -> Option<&'static str> {
             }
             None
         }
-        NodeKind::Gate(_) | NodeKind::Call(_) => None,
+        NodeKind::Call(_) => Some("`call` nodes cannot run before a human gate"),
+        NodeKind::Gate(_) => None,
     }
 }
 

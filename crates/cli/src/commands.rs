@@ -134,6 +134,9 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::KnowledgeSearch => Some("knowledge search"),
         Method::KnowledgeGet => Some("knowledge get"),
         Method::KnowledgeSync => Some("knowledge sync"),
+        Method::IngestionSubmit => Some("ingest submit"),
+        Method::AdoptionStatus => Some("adoption status"),
+        Method::AdoptionPromote => Some("adoption promote"),
     }
 }
 
@@ -375,6 +378,8 @@ pub async fn run_cli_with_transport(
         "audit" => handle_audit(sub, &flags, transport).await,
         "workspace" => handle_workspace(sub, &flags, transport).await,
         "knowledge" => handle_knowledge(sub, &flags, transport).await,
+        "ingest" => handle_ingest(sub, &flags, transport).await,
+        "adoption" => handle_adoption(sub, &flags, transport).await,
         "open" => handle_open(sub, &flags, transport).await,
         "backup" => {
             let Some(dest) = sub.first() else {
@@ -948,6 +953,123 @@ async fn handle_knowledge(
     }
 }
 
+async fn handle_ingest(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("submit");
+    if action != "submit" {
+        return CliOutput::err(
+            format!("yunta ingest: unknown subcommand `{action}` (expected `submit`)\n"),
+            2,
+        );
+    }
+    let Some(path) = sub.get(1) else {
+        return CliOutput::err("yunta ingest submit: missing `<envelope.json>`\n".into(), 2);
+    };
+    let raw = match tokio::fs::read_to_string(path).await {
+        Ok(s) => s,
+        Err(err) => {
+            return CliOutput::err(
+                format!("yunta ingest submit: cannot read `{path}`: {err}\n"),
+                1,
+            );
+        }
+    };
+    let envelope: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            return CliOutput::err(format!("yunta ingest submit: invalid JSON: {err}\n"), 2);
+        }
+    };
+    exec_and_render(
+        Method::IngestionSubmit,
+        json!({ "envelope": envelope }),
+        flags,
+        transport,
+        None,
+    )
+    .await
+}
+
+async fn handle_adoption(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("status");
+    match action {
+        "status" => {
+            let mut project_id: Option<String> = None;
+            let mut pack_ref: Option<String> = None;
+            let mut i = 1;
+            while i < sub.len() {
+                match sub.get(i).map(String::as_str) {
+                    Some("--project") => {
+                        project_id = sub.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    Some("--pack") => {
+                        pack_ref = sub.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            exec_and_render(
+                Method::AdoptionStatus,
+                json!({ "project_id": project_id, "pack_ref": pack_ref }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "promote" => {
+            let (Some(pack_ref), Some(level_s)) = (sub.get(1), sub.get(2)) else {
+                return CliOutput::err(
+                    "yunta adoption promote: usage: yunta adoption promote <pack_ref> <level> [--project <id>]\n"
+                        .into(),
+                    2,
+                );
+            };
+            let Ok(target_level) = level_s.parse::<u8>() else {
+                return CliOutput::err(
+                    format!("yunta adoption promote: invalid level `{level_s}`\n"),
+                    2,
+                );
+            };
+            let mut project_id: Option<String> = None;
+            let mut i = 3;
+            while i < sub.len() {
+                if sub.get(i).map(String::as_str) == Some("--project") {
+                    project_id = sub.get(i + 1).cloned();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            exec_and_render(
+                Method::AdoptionPromote,
+                json!({
+                    "project_id": project_id,
+                    "pack_ref": pack_ref,
+                    "target_level": target_level,
+                }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(
+            format!("yunta adoption: unknown subcommand `{other}` (expected status|promote)\n"),
+            2,
+        ),
+    }
+}
+
 async fn handle_open(
     sub: &[String],
     flags: &GlobalFlags,
@@ -1084,7 +1206,21 @@ async fn handle_check(
         )
         .await;
     }
-    let Some(target) = sub.first() else {
+    let mut profile: Option<String> = None;
+    let mut target: Option<&String> = None;
+    let mut i = 0;
+    while i < sub.len() {
+        if sub.get(i).map(String::as_str) == Some("--profile") {
+            profile = sub.get(i + 1).cloned();
+            i += 2;
+        } else {
+            if target.is_none() {
+                target = sub.get(i);
+            }
+            i += 1;
+        }
+    }
+    let Some(target) = target else {
         return CliOutput::err(
             "yunta check: missing `<workflow>` or `--config <path>`\n".into(),
             2,
@@ -1092,13 +1228,13 @@ async fn handle_check(
     };
     let params = if std::path::Path::new(target).is_file() {
         match tokio::fs::read_to_string(target).await {
-            Ok(source) => json!({ "source": source }),
+            Ok(source) => json!({ "source": source, "profile": profile }),
             Err(err) => {
                 return CliOutput::err(format!("yunta check: cannot read `{target}`: {err}\n"), 1);
             }
         }
     } else {
-        json!({ "name": target })
+        json!({ "name": target, "profile": profile })
     };
     exec_and_render(Method::WorkflowCheck, params, flags, transport, None).await
 }

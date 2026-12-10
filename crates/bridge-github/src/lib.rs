@@ -14,11 +14,16 @@ use yunta_client::http::HttpClient;
 use yunta_domain::document::{Part, Passage, Receipt};
 use yunta_domain::event::Surface;
 use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::ingestion::{
+    WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
+    WorkItemTarget, WorkItemTriggerActor,
+};
 use yunta_forge::port::ForgePort;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, DecisionGetParams, DecisionNoteParams, DecisionResolveParams, EventsAckParams,
-    EventsSincePage, EventsSinceParams, RunIdParams, SessionMessageParams,
+    EventsSincePage, EventsSinceParams, IngestionSubmitParams, IngestionSubmitResult, RunIdParams,
+    SessionMessageParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 
@@ -365,6 +370,7 @@ impl GitHubBridge {
                                     option,
                                     text,
                                     answers: BTreeMap::new(),
+                                    delegated_actor: None,
                                 },
                             )
                             .await?;
@@ -387,6 +393,74 @@ impl GitHubBridge {
                 }
             }
         }
+    }
+
+    /// Ingests a GitHub Issue or PR label/command webhook through `ingestion.submit`,
+    /// ignoring bot-authored events and bridge markers and classifying `ContentTrust`
+    /// from `author_association`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_issue_webhook(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        issue_number: u64,
+        delivery_id: &str,
+        sender_id: &str,
+        bot_account_id: &str,
+        author_association: &str,
+        title: &str,
+        body_markdown: &str,
+        labels: &[String],
+        workflow: &str,
+    ) -> Result<Option<IngestionSubmitResult>, ProtocolError> {
+        if sender_id == bot_account_id || body_markdown.contains("<!-- yunta:bridge-github -->") {
+            return Ok(None);
+        }
+        let triggered = labels.iter().any(|l| l.eq_ignore_ascii_case("ai-ready"))
+            || body_markdown
+                .lines()
+                .any(|l| l.trim().starts_with("/yunta run"));
+        if !triggered {
+            return Ok(None);
+        }
+        let envelope = WorkItemEnvelope {
+            source: WorkItemSource::Github,
+            external_id: format!("{owner}/{repo}#{issue_number}"),
+            fingerprint: WorkItemEnvelope::github_fingerprint(owner, repo, issue_number),
+            idempotency_key: format!("github:{owner}/{repo}#{issue_number}:{delivery_id}"),
+            target: WorkItemTarget {
+                project_id: "default".to_string(),
+                workflow: workflow.to_string(),
+                priority: WorkItemPriority::Normal,
+            },
+            trigger_actor: WorkItemTriggerActor {
+                external_account_id: sender_id.to_string(),
+            },
+            content_trust: WorkItemEnvelope::trust_from_github_association(author_association),
+            payload: WorkItemPayload {
+                title: title.to_string(),
+                body_markdown: body_markdown.to_string(),
+                issue_type: Some("Issue".to_string()),
+                labels: labels.to_vec(),
+                acceptance_criteria: Vec::new(),
+                artifacts: Vec::new(),
+            },
+            callback: Some(WorkItemCallback {
+                bridge: "bridge-github".to_string(),
+                thread_ref: format!("{owner}/{repo}#{issue_number}"),
+            }),
+        };
+        let res: IngestionSubmitResult = self
+            .client
+            .call(
+                "ingestion.submit",
+                &IngestionSubmitParams {
+                    envelope,
+                    cooldown_ms: None,
+                },
+            )
+            .await?;
+        Ok(Some(res))
     }
 
     async fn resolve_decision_id(

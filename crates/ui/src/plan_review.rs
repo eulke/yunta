@@ -450,6 +450,7 @@ impl PlanReviewState {
                         option: entry.option.clone(),
                         text,
                         answers: BTreeMap::new(),
+                        delegated_actor: None,
                     });
                 }
                 PlanAction::Handled

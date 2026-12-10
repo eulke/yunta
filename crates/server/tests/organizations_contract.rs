@@ -268,6 +268,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                delegated_actor: None,
             },
         )
         .await
@@ -285,6 +286,7 @@ async fn policy_model_refusal_remote_only_no_self_approval_verified_check_and_au
                 option: OptionId::parse("approve").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                delegated_actor: None,
             },
         )
         .await

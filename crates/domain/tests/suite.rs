@@ -539,6 +539,8 @@ nodes:
                 base_sha: "base".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
             },
         ),
         (
@@ -624,6 +626,8 @@ nodes:
                 base_sha: "base".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
             },
         ),
         (
@@ -839,6 +843,8 @@ proptest! {
                 base_sha: "base".to_string(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
             },
         }];
 
