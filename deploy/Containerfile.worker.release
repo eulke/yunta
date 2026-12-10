@@ -1,0 +1,11 @@
+# Rootless standalone Yunta worker release image assembling prebuilt musl binaries.
+FROM debian:bookworm-slim
+ARG TARGETPLATFORM
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bubblewrap ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 yunta
+COPY ctx/${TARGETPLATFORM}/yunta-worker /usr/local/bin/yunta-worker
+USER yunta
+WORKDIR /home/yunta
+ENTRYPOINT ["yunta-worker"]

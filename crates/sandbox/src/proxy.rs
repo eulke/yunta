@@ -236,6 +236,18 @@ impl EgressProxy {
                     }
                 }
             }
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                // Tear down TCP_LISTEN in the kernel immediately so concurrent
+                // forked children between fork() and execve() cannot keep the
+                // closed proxy socket accepting connections.
+                // best-effort: listener may already be shut down by the OS.
+                let _ = nix::sys::socket::shutdown(
+                    listener.as_raw_fd(),
+                    nix::sys::socket::Shutdown::Both,
+                );
+            }
             drop(listener);
         });
 
@@ -284,6 +296,18 @@ impl EgressProxy {
                         }
                     }
                 }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                // Tear down TCP_LISTEN in the kernel immediately so concurrent
+                // forked children between fork() and execve() cannot keep the
+                // closed proxy socket accepting connections.
+                // best-effort: listener may already be shut down by the OS.
+                let _ = nix::sys::socket::shutdown(
+                    listener.as_raw_fd(),
+                    nix::sys::socket::Shutdown::Both,
+                );
             }
             drop(listener);
         });

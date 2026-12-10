@@ -144,7 +144,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
@@ -311,6 +311,26 @@ pub(crate) const JOBS: &[Job] = &[
                 run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
                 env: &[],
                 portable: false,
+            },
+        ],
+    },
+    Job {
+        id: "package",
+        os: Os::Linux,
+        timeout_minutes: 20,
+        extra_targets: "",
+        steps: &[
+            Step::Shell {
+                name: "build release yunta and yunta-worker and enforce binary size ceilings",
+                run: "cargo build --release --locked --bin yunta --bin yunta-worker && yunta_bytes=$(wc -c < target/release/yunta) && worker_bytes=$(wc -c < target/release/yunta-worker) && echo \"yunta=$yunta_bytes bytes (ceiling 47185920)\" && echo \"yunta-worker=$worker_bytes bytes (ceiling 10485760)\" && test \"$yunta_bytes\" -le 47185920 && test \"$worker_bytes\" -le 10485760 && ./target/release/yunta --version && ./target/release/yunta-worker --version",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "verify bundled packs, CLI surface, and Replay compatibility corpus",
+                run: "cargo xtask packs && cargo test -p yunta-engine --test replay_corpus --locked && cargo test -p yunta --test help_contract --locked",
+                env: &[],
+                portable: true,
             },
         ],
     },

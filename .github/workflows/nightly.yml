@@ -1,0 +1,69 @@
+name: Nightly
+
+# Runs daily verification beyond PR gates: security advisories, full event-log
+# replay corpus, property and load suites, and live provider canaries when API
+# secrets are configured in the repository.
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  advisories:
+    uses: ./.github/workflows/audit.yml # zizmor: ignore[self-repository]
+
+  replay-and-load:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: "false"
+      - name: install bubblewrap for Linux confinement suites
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap
+      - name: run replay corpus, schema, pack, and workspace test suites
+        run: |
+          cargo build --bin yunta --bin yunta-worker --locked
+          cargo xtask schema --check
+          cargo xtask packs
+          cargo test -p yunta-engine --test replay_corpus --locked
+          cargo test --workspace --locked
+
+  canary:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: "false"
+      - name: run provider canary when API keys are configured
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$OPENAI_API_KEY" ]; then
+            echo "No provider API key secrets configured; skipping live canary." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cargo xtask canary
