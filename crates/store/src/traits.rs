@@ -1,0 +1,172 @@
+//! Core storage traits (`EventStore`, `BlobStore`), projection rows, and typed errors.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use yunta_domain::event::{DecisionKind, Event, PublicEvent, RunOutcome, RunStatus};
+use yunta_domain::id::{DecisionId, Digest, NodePath, ProjectId, RunId, Timestamp, WorkflowName};
+
+/// Error returned by storage and blob operations.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("database schema version {found} is newer than this binary (supports up to {supported}); upgrade yunta")]
+    NewerDatabase { found: u32, supported: u32 },
+    #[error("cannot append event to finalized run `{run}`")]
+    RunFinalized { run: RunId },
+    #[error("sequence mismatch for run `{run}`: expected {expected}, got {got}")]
+    SequenceMismatch { run: RunId, expected: u64, got: u64 },
+    #[error("object exceeds size limit ({size} bytes > {limit} bytes)")]
+    ObjectTooLarge { size: u64, limit: u64 },
+    #[error("object `{digest}` not found")]
+    ObjectNotFound { digest: Digest },
+    #[error("object `{digest}` failed integrity check (computed `{actual}`)")]
+    DigestMismatch { digest: Digest, actual: Digest },
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("domain id error: {0}")]
+    Id(#[from] yunta_domain::id::IdError),
+}
+
+/// Owner category for content-addressed GC roots in `object_refs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectRefOwner {
+    /// Derived from run events (`rebuild_projections` clears and re-derives these).
+    Run,
+    /// Pre-run work-item ingestion artifacts (preserved across `rebuild_projections`).
+    Ingestion,
+    /// Post-finish merge queue receipts (preserved across `rebuild_projections`).
+    MergeQueue,
+}
+
+impl ObjectRefOwner {
+    /// Canonical database string for `object_refs.owner_kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Ingestion => "ingestion",
+            Self::MergeQueue => "merge_queue",
+        }
+    }
+}
+
+/// Summary row maintained in the derived `runs` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub run: RunId,
+    pub project: ProjectId,
+    pub workflow: WorkflowName,
+    pub status: RunStatus,
+    pub outcome: Option<RunOutcome>,
+    pub last_seq: u64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// Open decision row maintained in the derived `decisions` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDecisionRow {
+    pub decision: DecisionId,
+    pub run: RunId,
+    pub kind: DecisionKind,
+    pub node: NodePath,
+    pub opened_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Coarse public event row served by `events.since` in strictly ordered `position` sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicEventRow {
+    pub position: u64,
+    pub at: Timestamp,
+    pub run: RunId,
+    pub event: PublicEvent,
+}
+
+/// Pending webhook delivery row in `outbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    pub id: i64,
+    pub topic: String,
+    pub payload: String,
+    pub created_at: Timestamp,
+    pub attempts: u32,
+}
+
+/// Trait abstracting append-only event storage and projections (SQLite in Profile 1, Postgres in Profiles 2–3).
+pub trait EventStore {
+    /// Appends one event to `events` and updates derived tables atomically in one transaction.
+    fn append(&self, event: &Event) -> Result<(), StoreError>;
+
+    /// Reads all events for `run` strictly ordered by `seq`.
+    fn events_for_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError>;
+
+    /// Reads public events strictly after `since_position`, ordered by `position`.
+    fn public_events_since(
+        &self,
+        since_position: u64,
+        limit: u32,
+    ) -> Result<Vec<PublicEventRow>, StoreError>;
+
+    /// Lists all run summaries from the derived `runs` table.
+    fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError>;
+
+    /// Lists all currently open decisions from the derived `decisions` table.
+    fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError>;
+
+    /// Records a content-addressed object GC root in `object_refs`.
+    fn record_object_ref(
+        &self,
+        owner: ObjectRefOwner,
+        owner_id: &str,
+        digest: &Digest,
+    ) -> Result<(), StoreError>;
+
+    /// Returns all currently referenced object digests across all owners.
+    fn referenced_objects(&self) -> Result<Vec<Digest>, StoreError>;
+
+    /// Reads a named reader cursor (`stream`, `reader`).
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError>;
+
+    /// Advances a named reader cursor (`stream`, `reader`).
+    fn set_cursor(&self, stream: &str, reader: &str, cursor: u64) -> Result<(), StoreError>;
+
+    /// Enqueues a pending delivery into `outbox`.
+    fn enqueue_outbox(&self, topic: &str, payload: &str, at: Timestamp) -> Result<i64, StoreError>;
+
+    /// Lists pending outbox rows ordered by id.
+    fn pending_outbox(&self, limit: u32) -> Result<Vec<OutboxEntry>, StoreError>;
+
+    /// Marks an outbox delivery complete and removes it.
+    fn complete_outbox(&self, id: i64) -> Result<(), StoreError>;
+
+    /// Empties run-derived tables (`runs`, `run_snapshots`, `decisions`, and `run` `object_refs`)
+    /// and rebuilds them from `events` while preserving `ingestion` and `merge_queue` `object_refs`.
+    fn rebuild_projections(&self) -> Result<(), StoreError>;
+
+    /// Writes a consistent point-in-time backup to `destination`.
+    fn backup(&self, destination: &Path) -> Result<(), StoreError>;
+}
+
+/// Trait abstracting content-addressed object storage (local filesystem in Profiles 1–2, S3/MinIO in Profile 3).
+pub trait BlobStore {
+    /// Stores `bytes` under its SHA-256 [`Digest`], enforcing `max_size`.
+    fn put(&self, bytes: &[u8], max_size: u64) -> Result<Digest, StoreError>;
+
+    /// Reads and verifies the bytes for `digest`.
+    fn get(&self, digest: &Digest) -> Result<Vec<u8>, StoreError>;
+
+    /// Returns whether `digest` exists in storage.
+    fn exists(&self, digest: &Digest) -> bool;
+
+    /// Deletes an unreferenced object if present.
+    fn delete(&self, digest: &Digest) -> Result<bool, StoreError>;
+
+    /// Lists all stored object digests.
+    fn list(&self) -> Result<Vec<Digest>, StoreError>;
+}

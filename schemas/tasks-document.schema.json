@@ -1,0 +1,343 @@
+{
+  "$defs": {
+    "CommandName": {
+      "description": "Identifier of a configured project command.",
+      "type": "string"
+    },
+    "EnvName": {
+      "description": "Identifier of an ephemeral environment stack.",
+      "type": "string"
+    },
+    "PlanChoice": {
+      "additionalProperties": false,
+      "description": "A design choice documented by the planner. Not an engine `Decision`.",
+      "properties": {
+        "alternatives": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "answers": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "choice": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "question": {
+          "type": "string"
+        },
+        "why": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "question",
+        "choice",
+        "why"
+      ],
+      "type": "object"
+    },
+    "PlanShape": {
+      "additionalProperties": false,
+      "description": "Shared type or interface signature owned by one task and consumed by others via `uses`.",
+      "properties": {
+        "code": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "name",
+        "owner",
+        "file"
+      ],
+      "type": "object"
+    },
+    "TaskChange": {
+      "additionalProperties": false,
+      "description": "Planned edit within a [`TaskItem`].",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "code": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "what": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "what"
+      ],
+      "type": "object"
+    },
+    "TaskCriterion": {
+      "anyOf": [
+        {
+          "description": "Shell command criterion.",
+          "properties": {
+            "cmd": {
+              "type": "string"
+            },
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnvName"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "guard": {
+              "default": false,
+              "type": "boolean"
+            },
+            "proof": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "proves": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "proves"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Named project command criterion (`commands.<name>`).",
+          "properties": {
+            "environment": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnvName"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "guard": {
+              "default": false,
+              "type": "boolean"
+            },
+            "proof": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "proves": {
+              "type": "string"
+            },
+            "run": {
+              "$ref": "#/$defs/CommandName"
+            }
+          },
+          "required": [
+            "run",
+            "proves"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Deletion proof: text exists in base and is absent in head.",
+          "properties": {
+            "gone": {
+              "type": "string"
+            },
+            "in": {
+              "type": "string"
+            },
+            "proves": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "gone",
+            "in",
+            "proves"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "Closed set of criterion forms accepted inside a [`TaskItem`] or review finding."
+    },
+    "TaskId": {
+      "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+      "type": "string"
+    },
+    "TaskItem": {
+      "additionalProperties": false,
+      "description": "Single task inside a [`TasksDocument`].",
+      "properties": {
+        "changes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TaskChange"
+          },
+          "type": "array"
+        },
+        "criteria": {
+          "items": {
+            "$ref": "#/$defs/TaskCriterion"
+          },
+          "type": "array"
+        },
+        "depends_on": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "invariants": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "unproven": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uses": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "scope",
+        "criteria"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Plan document submitted by a planning node or a `plan: self` session.",
+  "properties": {
+    "choices": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PlanChoice"
+      },
+      "type": "array"
+    },
+    "description": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "design": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "out_of_scope": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "risks": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "shapes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PlanShape"
+      },
+      "type": "array"
+    },
+    "summary": {
+      "type": "string"
+    },
+    "tasks": {
+      "items": {
+        "$ref": "#/$defs/TaskItem"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "summary",
+    "tasks"
+  ],
+  "title": "TasksDocument",
+  "type": "object"
+}

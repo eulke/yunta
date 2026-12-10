@@ -1,0 +1,20 @@
+version: 1
+description: Reviews changes and reports findings for a person to settle.
+inputs:
+  request: { type: text, description: What should be reviewed }
+defaults:
+  runner: reviewer
+  on_failure: { "*": ask }
+nodes:
+  review:
+    kind: agent
+    prompt: { file: prompts/review.md }
+    context: [changes]
+  settle:
+    kind: gate
+    after: [review]
+    message: Review and settle the reported findings.
+    shows: [findings]
+    options:
+      - { id: accept, label: Accept findings }
+      - { id: rerun, label: Run review again, to: review }

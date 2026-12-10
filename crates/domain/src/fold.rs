@@ -1,0 +1,502 @@
+//! Pure event-log fold (`fold(RunState, &Event) -> RunState`).
+//!
+//! Every [`EventBody`] variant is handled explicitly with zero wildcard arms so
+//! adding a new event kind forces its state transition to be defined here.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::document::{FindingSeverity, TokenTotals};
+use crate::event::{
+    CapKind, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody, Failure, NoteKey,
+    RunOutcome, RunStatus, StopReason,
+};
+use crate::id::{
+    DecisionId, Digest, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName, ProjectId,
+    RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
+};
+
+/// Folded per-node visit state derived strictly from the event log.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NodeVisitState {
+    pub visits: u32,
+    pub in_flight: bool,
+    pub last_started_seq: Option<u64>,
+    pub last_finished_seq: Option<u64>,
+    pub last_finished_visit: Option<u32>,
+    pub last_failed: Option<Failure>,
+    pub owed_by_route: bool,
+    pub route_rounds: u32,
+    pub outputs: BTreeMap<OutputName, serde_json::Value>,
+    pub documents: BTreeMap<OutputName, Digest>,
+}
+
+/// Open decision tracked in folded state until `decision_resolved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDecision {
+    pub decision: DecisionId,
+    pub kind: DecisionKind,
+    pub node: NodePath,
+    pub opened_at_seq: Seq,
+    pub menu: Vec<DecisionOption>,
+    pub commit: Option<String>,
+    pub expires_at: Option<Timestamp>,
+    pub expiry_spent: bool,
+    pub parked_session: Option<SessionId>,
+    pub notes: BTreeMap<NoteKey, Digest>,
+}
+
+/// Complete deterministic run state derived purely by folding recorded events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunState {
+    pub run_id: Option<RunId>,
+    pub project: Option<ProjectId>,
+    pub workflow: Option<WorkflowName>,
+    pub workflow_digest: Option<Digest>,
+    pub config: Config,
+    pub status: RunStatus,
+    pub stop_reason: Option<StopReason>,
+    pub outcome: Option<RunOutcome>,
+    pub receipt: Option<Digest>,
+    pub base_sha: String,
+    pub head_commit: String,
+    pub last_seq: u64,
+    pub has_unknown_event: bool,
+    pub inputs: BTreeMap<String, String>,
+    pub given_gates: BTreeMap<GateId, OptionId>,
+    pub gates: BTreeMap<GateId, OptionId>,
+    pub nodes: BTreeMap<NodePath, NodeVisitState>,
+    pub open_decisions: BTreeMap<DecisionId, OpenDecision>,
+    pub parked_sessions: BTreeMap<SessionId, DecisionId>,
+    pub active_sessions: BTreeMap<SessionId, NodePath>,
+    pub active_leases: BTreeSet<LeaseId>,
+    pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
+    pub tokens: TokenTotals,
+    pub grants: BTreeMap<String, u64>,
+    pub open_findings: BTreeMap<FindingId, FindingSeverity>,
+    pub delivered_judged_commits: BTreeSet<String>,
+    pub expired_decisions: BTreeSet<DecisionId>,
+    pub total_node_visits: u32,
+    pub writer_lease_held_by: Option<NodePath>,
+}
+
+impl Default for RunState {
+    fn default() -> Self {
+        Self {
+            run_id: None,
+            project: None,
+            workflow: None,
+            workflow_digest: None,
+            config: Config::default(),
+            status: RunStatus::Running,
+            stop_reason: None,
+            outcome: None,
+            receipt: None,
+            base_sha: String::new(),
+            head_commit: String::new(),
+            last_seq: 0,
+            has_unknown_event: false,
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            open_decisions: BTreeMap::new(),
+            parked_sessions: BTreeMap::new(),
+            active_sessions: BTreeMap::new(),
+            active_leases: BTreeSet::new(),
+            deadlines: BTreeMap::new(),
+            tokens: TokenTotals::default(),
+            grants: BTreeMap::new(),
+            open_findings: BTreeMap::new(),
+            delivered_judged_commits: BTreeSet::new(),
+            expired_decisions: BTreeSet::new(),
+            total_node_visits: 0,
+            writer_lease_held_by: None,
+        }
+    }
+}
+
+impl RunState {
+    /// Whether any commit has advanced `head_commit` beyond `base_sha`.
+    pub fn has_changes(&self) -> bool {
+        !self.head_commit.is_empty() && self.head_commit != self.base_sha
+    }
+
+    /// Whether a decision currently has an open parked session holding the tree lock.
+    pub fn has_parked_session(&self) -> bool {
+        !self.parked_sessions.is_empty()
+    }
+
+    /// Computes total token cap including any person-granted extensions.
+    pub fn effective_token_cap(&self) -> u64 {
+        let extra = self.grants.get("tokens").copied().unwrap_or(0);
+        self.config
+            .limits
+            .weighted_tokens_per_run
+            .saturating_add(extra)
+    }
+
+    /// Computes total visit cap including any person-granted extensions.
+    pub fn effective_visits_cap(&self) -> u32 {
+        let extra = self
+            .grants
+            .get("visits")
+            .copied()
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        self.config.limits.visits.saturating_add(extra)
+    }
+}
+
+/// Pure left fold of one [`Event`] onto [`RunState`].
+pub fn fold(mut state: RunState, event: &Event) -> RunState {
+    if state.status.is_final() {
+        return state;
+    }
+    state.run_id = Some(event.run.clone());
+    state.last_seq = event.seq.get();
+
+    match &event.body {
+        EventBody::RunCreated {
+            project,
+            workflow,
+            workflow_digest,
+            config,
+            base_sha,
+            inputs,
+            given_gates,
+        } => {
+            state.project = Some(project.clone());
+            state.workflow = Some(workflow.clone());
+            state.workflow_digest = Some(workflow_digest.clone());
+            state.config = (**config).clone();
+            state.base_sha = base_sha.clone();
+            state.head_commit = base_sha.clone();
+            state.inputs = inputs.clone();
+            state.given_gates = given_gates.clone();
+            state.status = RunStatus::Running;
+        }
+        EventBody::RunStopped { reason } => {
+            if let StopReason::ProviderLimit { come_back_at } = reason {
+                state
+                    .deadlines
+                    .insert(event.seq, (DeadlineKind::ComeBack, *come_back_at));
+            }
+            state.status = RunStatus::Stopped;
+            state.stop_reason = Some(reason.clone());
+        }
+        EventBody::RunResumed { .. } => {
+            state.stop_reason = None;
+            state.status = if state.open_decisions.is_empty() {
+                RunStatus::Running
+            } else {
+                RunStatus::Waiting
+            };
+        }
+        EventBody::RunFinished { outcome, receipt } => {
+            state.status = RunStatus::Finished;
+            state.outcome = Some(*outcome);
+            state.receipt = Some(receipt.clone());
+            state.open_decisions.clear();
+            state.deadlines.clear();
+            state.writer_lease_held_by = None;
+        }
+        EventBody::RunClosed => {
+            state.status = RunStatus::Closed;
+            state.open_decisions.clear();
+            state.deadlines.clear();
+            state.active_leases.clear();
+            state.writer_lease_held_by = None;
+        }
+        EventBody::GrantRecorded { cap, amount } => {
+            let key = cap_key(*cap);
+            let entry = state.grants.entry(key.to_string()).or_insert(0);
+            *entry = entry.saturating_add(*amount);
+        }
+        EventBody::NodeStarted { node, visit, .. } => {
+            let entry = state.nodes.entry(node.clone()).or_default();
+            entry.visits = (*visit).max(entry.visits);
+            entry.in_flight = true;
+            entry.last_started_seq = Some(event.seq.get());
+            entry.last_failed = None;
+            entry.owed_by_route = false;
+            state.total_node_visits = state.total_node_visits.saturating_add(1);
+        }
+        EventBody::NodeFinished {
+            node,
+            visit,
+            outputs,
+        } => {
+            let entry = state.nodes.entry(node.clone()).or_default();
+            entry.in_flight = false;
+            entry.last_finished_visit = Some(*visit);
+            entry.last_finished_seq = Some(event.seq.get());
+            entry.last_failed = None;
+            for (k, v) in outputs {
+                entry.outputs.insert(k.clone(), v.clone());
+            }
+            if state.writer_lease_held_by.as_ref() == Some(node) {
+                state.writer_lease_held_by = None;
+            }
+        }
+        EventBody::NodeFailed {
+            node,
+            failure,
+            retry_at,
+            ..
+        } => {
+            let entry = state.nodes.entry(node.clone()).or_default();
+            entry.in_flight = false;
+            entry.last_failed = Some(failure.clone());
+            if let Some(at) = retry_at {
+                state
+                    .deadlines
+                    .insert(event.seq, (DeadlineKind::RetryWait, *at));
+            }
+            if state.writer_lease_held_by.as_ref() == Some(node) {
+                state.writer_lease_held_by = None;
+            }
+        }
+        EventBody::NodeRouted {
+            from, to, round, ..
+        } => {
+            let target = state.nodes.entry(to.clone()).or_default();
+            target.owed_by_route = true;
+            target.route_rounds = (*round).max(target.route_rounds);
+            let sender = state.nodes.entry(from.clone()).or_default();
+            sender.owed_by_route = true;
+        }
+        EventBody::SessionOpened { session, node, .. } => {
+            state.active_sessions.insert(session.clone(), node.clone());
+        }
+        EventBody::TurnStarted { .. } => {}
+        EventBody::MessageAccepted { .. } => {}
+        EventBody::TurnFinished { usage, .. } => {
+            state.tokens.add_assign(*usage);
+        }
+        EventBody::SessionClosed { session, .. } => {
+            state.active_sessions.remove(session);
+        }
+        EventBody::SessionLost { session, .. } => {
+            state.active_sessions.remove(session);
+        }
+        EventBody::CapabilityDegraded { .. } => {}
+        EventBody::ToolRefused { .. } => {}
+        EventBody::DocumentAccepted {
+            node,
+            output,
+            digest,
+            ..
+        } => {
+            let entry = state.nodes.entry(node.clone()).or_default();
+            entry.documents.insert(output.clone(), digest.clone());
+        }
+        EventBody::TaskStarted { .. } => {}
+        EventBody::JudgmentStarted { .. } => {}
+        EventBody::CriteriaJudged { .. } => {}
+        EventBody::DeliveryJudged { commit, .. } => {
+            state.delivered_judged_commits.insert(commit.clone());
+        }
+        EventBody::TaskClosed { commit, .. } => {
+            if let Some(sha) = commit {
+                state.head_commit = sha.clone();
+            }
+        }
+        EventBody::CriterionContested { .. } => {}
+        EventBody::ContestResolved { .. } => {}
+        EventBody::ScopeRequested { .. } => {}
+        EventBody::ScopeDecided { .. } => {}
+        EventBody::TreeAudited { .. } => {}
+        EventBody::FindingPosted { id, severity, .. } => {
+            state.open_findings.insert(id.clone(), *severity);
+        }
+        EventBody::FindingUpdated { .. } => {}
+        EventBody::FindingAnswered { .. } => {}
+        EventBody::FindingWithdrawn { id, .. } => {
+            state.open_findings.remove(id);
+        }
+        EventBody::FindingSettled { id, .. } => {
+            state.open_findings.remove(id);
+        }
+        EventBody::DecisionOpened {
+            decision,
+            decision_kind,
+            node,
+            menu,
+            commit,
+            expires_at,
+            parked_session,
+            ..
+        } => {
+            if let Some(sess) = parked_session {
+                state.parked_sessions.insert(sess.clone(), decision.clone());
+            }
+            if let Some(exp) = expires_at {
+                state
+                    .deadlines
+                    .insert(event.seq, (DeadlineKind::DecisionExpiry, *exp));
+            }
+            state.open_decisions.insert(
+                decision.clone(),
+                OpenDecision {
+                    decision: decision.clone(),
+                    kind: *decision_kind,
+                    node: node.clone(),
+                    opened_at_seq: event.seq,
+                    menu: menu.clone(),
+                    commit: commit.clone(),
+                    expires_at: *expires_at,
+                    expiry_spent: false,
+                    parked_session: parked_session.clone(),
+                    notes: BTreeMap::new(),
+                },
+            );
+            if state.status == RunStatus::Running {
+                state.status = RunStatus::Waiting;
+            }
+        }
+        EventBody::DecisionNoted {
+            decision,
+            part,
+            passage,
+            text,
+        } => {
+            if let Some(open) = state.open_decisions.get_mut(decision) {
+                let key = NoteKey {
+                    decision: decision.clone(),
+                    part: part.clone(),
+                    passage: *passage,
+                    author: event.actor.id.clone(),
+                };
+                match text {
+                    Some(digest) => {
+                        open.notes.insert(key, digest.clone());
+                    }
+                    None => {
+                        open.notes.remove(&key);
+                    }
+                }
+            }
+        }
+        EventBody::NoteAnswered { .. } => {}
+        EventBody::DecisionResolved {
+            decision, option, ..
+        } => {
+            if let Some(closed) = state.open_decisions.remove(decision) {
+                state.deadlines.remove(&closed.opened_at_seq);
+                if let Some(sess) = closed.parked_session {
+                    state.parked_sessions.remove(&sess);
+                }
+                if matches!(closed.kind, DecisionKind::Gate | DecisionKind::Reopen) {
+                    if let Ok(gid) = GateId::parse(closed.node.as_str()) {
+                        let chosen_is_route = closed
+                            .menu
+                            .iter()
+                            .any(|m| m.id == *option && m.to.is_some());
+                        if !chosen_is_route {
+                            state.gates.insert(gid, option.clone());
+                        }
+                    }
+                    let node_state = state.nodes.entry(closed.node.clone()).or_default();
+                    node_state.in_flight = false;
+                    node_state.last_finished_seq = Some(event.seq.get());
+                    node_state.last_finished_visit = Some(node_state.visits.max(1));
+                }
+            }
+            if state.status == RunStatus::Waiting && state.open_decisions.is_empty() {
+                state.status = RunStatus::Running;
+            }
+        }
+        EventBody::TreeLeased {
+            lease_id, writable, ..
+        } => {
+            state.active_leases.insert(lease_id.clone());
+            if *writable {
+                // Track active writer node if one is in flight.
+                if let Some((path, _)) = state.nodes.iter().find(|(_, ns)| ns.in_flight) {
+                    state.writer_lease_held_by = Some(path.clone());
+                }
+            }
+        }
+        EventBody::TreeReleased { lease_id, .. } => {
+            state.active_leases.remove(lease_id);
+            state.writer_lease_held_by = None;
+        }
+        EventBody::BranchBound { .. } => {}
+        EventBody::BranchRebound { .. } => {}
+        EventBody::CommitRecorded { sha, .. } => {
+            state.head_commit = sha.clone();
+        }
+        EventBody::WorkerLeased { .. } => {}
+        EventBody::WorkerReleased { .. } => {}
+        EventBody::WorkerLost { .. } => {}
+        EventBody::CheckpointSaved { .. } => {}
+        EventBody::EnvironmentProvisioned { .. } => {}
+        EventBody::EnvironmentReleased { .. } => {}
+        EventBody::FlakeDiagnosed { .. } => {}
+        EventBody::KnowledgeConsulted { .. } => {}
+        EventBody::PullRequestOpened { .. } => {}
+        EventBody::PullRequestChanged { .. } => {}
+        EventBody::HookStarted { .. } => {}
+        EventBody::HookRan { .. } => {}
+        EventBody::HostSuspended { .. } => {}
+        EventBody::DeadlineReached {
+            source_seq,
+            deadline_kind,
+        } => {
+            if state.deadlines.remove(source_seq).is_some() {
+                match deadline_kind {
+                    DeadlineKind::DecisionExpiry => {
+                        for open in state.open_decisions.values_mut() {
+                            if open.opened_at_seq == *source_seq {
+                                open.expiry_spent = true;
+                                if open.notes.is_empty() {
+                                    state.expired_decisions.insert(open.decision.clone());
+                                }
+                            }
+                        }
+                    }
+                    DeadlineKind::ComeBack => {
+                        if matches!(state.stop_reason, Some(StopReason::ProviderLimit { .. })) {
+                            state.stop_reason = None;
+                            state.status = RunStatus::Running;
+                        }
+                    }
+                    DeadlineKind::RetryWait
+                    | DeadlineKind::ParkAffinity
+                    | DeadlineKind::PreemptGrace => {}
+                }
+            }
+        }
+        EventBody::EngineFault { fault_id, .. } => {
+            state.status = RunStatus::Stopped;
+            state.stop_reason = Some(StopReason::EngineFault {
+                fault_id: fault_id.clone(),
+            });
+        }
+        EventBody::Unknown { .. } => {
+            state.has_unknown_event = true;
+        }
+    }
+
+    state
+}
+
+fn cap_key(cap: CapKind) -> &'static str {
+    match cap {
+        CapKind::Tokens => "tokens",
+        CapKind::WallTime => "wall_time",
+        CapKind::Visits => "visits",
+        CapKind::Depth => "depth",
+        CapKind::Memory => "memory",
+        CapKind::Processes => "processes",
+        CapKind::Disk => "disk",
+    }
+}
+
+/// Pure helper computing a deterministic [`StepId`] for a node visit step.
+pub fn step_id_for(node: &NodePath, visit: u32, kind: crate::id::StepKind, ordinal: u32) -> StepId {
+    StepId::derive(node, visit, None, kind, ordinal)
+}

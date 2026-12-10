@@ -1,0 +1,72 @@
+{
+  "$defs": {
+    "PackContents": {
+      "additionalProperties": false,
+      "description": "Listed files and directories belonging to a pack.",
+      "properties": {
+        "docs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "prompts": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "workflows": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Pack manifest (`pack.yaml`).",
+  "properties": {
+    "contents": {
+      "$ref": "#/$defs/PackContents"
+    },
+    "description": {
+      "type": "string"
+    },
+    "license": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "publisher": {
+      "type": "string"
+    },
+    "version": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "name",
+    "publisher",
+    "version",
+    "description",
+    "license",
+    "contents"
+  ],
+  "title": "PackManifest",
+  "type": "object"
+}

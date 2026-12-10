@@ -1,0 +1,1043 @@
+//! Typed workflow documents, parts, passages, pack manifests, lock files, and receipts.
+//!
+//! Every document type carries a deterministic `example()` constructor and
+//! derives `JsonSchema` so `cargo xtask schema` emits its public contract.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::id::{
+    CommandName, Digest, EnvName, FindingId, GateId, IdError, NodePath, OptionId, PackRef,
+    ProviderId, RunId, Seq, TaskId, Timestamp,
+};
+
+/// Closed set of typed document kinds understood by the engine.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DocumentKind {
+    Tasks,
+    Spec,
+    Findings,
+    Questions,
+    Recommendation,
+    Text,
+}
+
+/// Plan document submitted by a planning node or a `plan: self` session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TasksDocument {
+    pub summary: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub design: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<PlanChoice>,
+    #[serde(default)]
+    pub shapes: Vec<PlanShape>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+    #[serde(default)]
+    pub out_of_scope: Vec<String>,
+    pub tasks: Vec<TaskItem>,
+}
+
+impl TasksDocument {
+    /// Deterministic example `tasks` document for schemas and tests.
+    pub fn example() -> Self {
+        Self {
+            summary: "Fix off-by-one bug in parser".to_string(),
+            description: Some("Corrects slice bounds on empty input.".to_string()),
+            design: Some("Guard empty slices before indexing.".to_string()),
+            choices: vec![PlanChoice {
+                id: TaskId::example(),
+                question: "How should empty input behave?".to_string(),
+                choice: "Return typed ParseError::Empty".to_string(),
+                alternatives: vec!["Return default value".to_string()],
+                why: "Callers distinguish missing from empty input.".to_string(),
+                answers: Vec::new(),
+            }],
+            shapes: vec![PlanShape {
+                name: "ParseError".to_string(),
+                owner: TaskId::example(),
+                file: "src/parse.rs".to_string(),
+                code: Some("pub enum ParseError { Empty }".to_string()),
+            }],
+            risks: vec!["Existing callers expecting default may need updating.".to_string()],
+            out_of_scope: vec!["Streaming parser support.".to_string()],
+            tasks: vec![TaskItem {
+                id: TaskId::example(),
+                title: "Handle empty slice cleanly".to_string(),
+                scope: vec!["src/parse.rs".to_string(), "tests/parse.rs".to_string()],
+                criteria: vec![TaskCriterion::Cmd {
+                    cmd: "cargo test empty_slice".to_string(),
+                    proves: "Empty input returns ParseError::Empty".to_string(),
+                    proof: vec!["tests/parse.rs".to_string()],
+                    guard: false,
+                    environment: None,
+                }],
+                changes: vec![TaskChange {
+                    at: "src/parse.rs".to_string(),
+                    what: "Return Err(ParseError::Empty) when input is empty".to_string(),
+                    code: None,
+                }],
+                uses: Vec::new(),
+                depends_on: Vec::new(),
+                invariants: Vec::new(),
+                notes: None,
+                unproven: None,
+            }],
+        }
+    }
+}
+
+/// A design choice documented by the planner. Not an engine `Decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanChoice {
+    pub id: TaskId,
+    pub question: String,
+    pub choice: String,
+    #[serde(default)]
+    pub alternatives: Vec<String>,
+    pub why: String,
+    #[serde(default)]
+    pub answers: Vec<String>,
+}
+
+/// Shared type or interface signature owned by one task and consumed by others via `uses`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanShape {
+    pub name: String,
+    pub owner: TaskId,
+    pub file: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// Single task inside a [`TasksDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskItem {
+    pub id: TaskId,
+    pub title: String,
+    pub scope: Vec<String>,
+    pub criteria: Vec<TaskCriterion>,
+    #[serde(default)]
+    pub changes: Vec<TaskChange>,
+    #[serde(default)]
+    pub uses: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<TaskId>,
+    #[serde(default)]
+    pub invariants: Vec<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub unproven: Option<String>,
+}
+
+impl TaskItem {
+    /// Paths named by `changes[].at`, exposed to expressions as `task.files`.
+    pub fn files(&self) -> Vec<String> {
+        self.changes.iter().map(|c| c.at.clone()).collect()
+    }
+}
+
+/// Planned edit within a [`TaskItem`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskChange {
+    pub at: String,
+    pub what: String,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// Closed set of criterion forms accepted inside a [`TaskItem`] or review finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum TaskCriterion {
+    /// Shell command criterion.
+    Cmd {
+        cmd: String,
+        proves: String,
+        #[serde(default)]
+        proof: Vec<String>,
+        #[serde(default)]
+        guard: bool,
+        #[serde(default)]
+        environment: Option<EnvName>,
+    },
+    /// Named project command criterion (`commands.<name>`).
+    Run {
+        run: CommandName,
+        proves: String,
+        #[serde(default)]
+        proof: Vec<String>,
+        #[serde(default)]
+        guard: bool,
+        #[serde(default)]
+        environment: Option<EnvName>,
+    },
+    /// Deletion proof: text exists in base and is absent in head.
+    Gone {
+        gone: String,
+        #[serde(rename = "in")]
+        in_glob: String,
+        proves: String,
+    },
+}
+
+/// Proofs written ahead of implementation by a separate `spec` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecDocument {
+    pub tasks: BTreeMap<TaskId, TaskSpec>,
+}
+
+impl SpecDocument {
+    /// Deterministic example `spec` document.
+    pub fn example() -> Self {
+        let mut tasks = BTreeMap::new();
+        tasks.insert(
+            TaskId::example(),
+            TaskSpec {
+                files: vec![SpecFile {
+                    path: "tests/parse.rs".to_string(),
+                    content: "#[test]\nfn empty_slice() { assert!(parse(\"\").is_err()); }\n"
+                        .to_string(),
+                }],
+                tests: vec![SpecTest {
+                    cmd: "cargo test empty_slice".to_string(),
+                    proves: "Empty input is rejected with ParseError::Empty".to_string(),
+                }],
+            },
+        );
+        Self { tasks }
+    }
+}
+
+/// Pre-written proof files and commands for one task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSpec {
+    pub files: Vec<SpecFile>,
+    pub tests: Vec<SpecTest>,
+}
+
+/// One read-only proof file materialized into a task's tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// One test command bound to a task's [`SpecFile`] list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpecTest {
+    pub cmd: String,
+    pub proves: String,
+}
+
+/// Severity of a review finding, ordered from most severe to least severe.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingSeverity {
+    Note,
+    Minor,
+    Major,
+    Blocking,
+}
+
+impl FindingSeverity {
+    /// Parses a severity keyword (`blocking`, `major`, `minor`, `note`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "blocking" => Some(Self::Blocking),
+            "major" => Some(Self::Major),
+            "minor" => Some(Self::Minor),
+            "note" => Some(Self::Note),
+            _ => None,
+        }
+    }
+}
+
+/// Tagged location of a review finding: either a worktree file or a document [`Part`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FindingLocation {
+    /// A path inside the worktree with an optional 1-based line number.
+    Tree {
+        path: String,
+        #[serde(default)]
+        line: Option<u32>,
+    },
+    /// A part (and optional passage) of a reviewed document.
+    Document {
+        read: String,
+        part: Part,
+        #[serde(default)]
+        passage: Option<Passage>,
+    },
+}
+
+/// One review finding posted by a read-only reviewer session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FindingItem {
+    pub id: FindingId,
+    pub title: String,
+    pub detail: String,
+    pub severity: FindingSeverity,
+    pub location: FindingLocation,
+    #[serde(default)]
+    pub proposed_criterion: Option<TaskCriterion>,
+}
+
+/// Collection of review findings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FindingsDocument {
+    pub findings: Vec<FindingItem>,
+}
+
+impl FindingsDocument {
+    /// Deterministic example `findings` document.
+    pub fn example() -> Self {
+        Self {
+            findings: vec![FindingItem {
+                id: FindingId::example(),
+                title: "Missing empty-slice check".to_string(),
+                detail: "Direct indexing panics on empty input.".to_string(),
+                severity: FindingSeverity::Major,
+                location: FindingLocation::Tree {
+                    path: "src/parse.rs".to_string(),
+                    line: Some(12),
+                },
+                proposed_criterion: None,
+            }],
+        }
+    }
+}
+
+/// Input type of a question presented to a person via `ask`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionType {
+    Text,
+    Choice,
+    Bool,
+}
+
+/// Single structured question inside a [`QuestionsDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionItem {
+    pub id: TaskId,
+    pub text: String,
+    #[serde(rename = "type")]
+    pub kind: QuestionType,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default)]
+    pub assumes: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Questions document asking a person for clarification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionsDocument {
+    pub questions: Vec<QuestionItem>,
+}
+
+impl QuestionsDocument {
+    /// Deterministic example `questions` document.
+    pub fn example() -> Self {
+        Self {
+            questions: vec![QuestionItem {
+                id: TaskId::example(),
+                text: "Should empty input return an error?".to_string(),
+                kind: QuestionType::Bool,
+                values: Vec::new(),
+                required: true,
+                assumes: Some("true".to_string()),
+            }],
+        }
+    }
+}
+
+/// Recommended answer for a single gate inside a [`RecommendationDocument`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateRecommendation {
+    pub option: OptionId,
+    pub why: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// Recommendation document proposing answers for one or more gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecommendationDocument {
+    pub gates: BTreeMap<GateId, GateRecommendation>,
+}
+
+impl RecommendationDocument {
+    /// Deterministic example `recommendation` document.
+    pub fn example() -> Self {
+        let mut gates = BTreeMap::new();
+        gates.insert(
+            GateId::example(),
+            GateRecommendation {
+                option: OptionId::parse("quick").unwrap_or_else(|_| OptionId::example()),
+                why: "Single-file bug fix with one regression test.".to_string(),
+                evidence: vec!["src/parse.rs:12".to_string()],
+            },
+        );
+        Self { gates }
+    }
+}
+
+/// Opaque Markdown document carried and rendered without structural parsing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextDocument {
+    pub body: String,
+}
+
+impl TextDocument {
+    /// Deterministic example `text` document.
+    pub fn example() -> Self {
+        Self {
+            body: "# Notes\n\nSummary text.\n".to_string(),
+        }
+    }
+}
+
+/// Closed set of addressable parts of a document or gate `shows` item.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Part {
+    Plan,
+    Task {
+        task: TaskId,
+    },
+    Change {
+        task: TaskId,
+        path: String,
+    },
+    Shape {
+        name: String,
+    },
+    Proof {
+        task: TaskId,
+    },
+    ProofFile {
+        task: TaskId,
+        path: String,
+    },
+    Choices,
+    Choice {
+        id: TaskId,
+    },
+    OutOfScope,
+    Risks,
+    Findings,
+    Finding {
+        id: FindingId,
+    },
+    ChangedFile {
+        path: String,
+    },
+    Shown {
+        index: u32,
+    },
+    /// Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).
+    QualifiedShown {
+        index: u32,
+        inner: Box<Part>,
+    },
+}
+
+/// Error parsing a [`Part`] or [`Passage`] notation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PartError {
+    #[error("invalid part `{0}`: {1}")]
+    InvalidPart(String, &'static str),
+    #[error("invalid passage `{0}`: {1}")]
+    InvalidPassage(String, &'static str),
+    #[error(transparent)]
+    Id(#[from] IdError),
+}
+
+impl Part {
+    /// Parses the canonical written form (`plan`, `task:<id>`, `task:<id>:<path>`, `shown:2#task:<id>`, etc.).
+    pub fn parse(raw: &str) -> Result<Self, PartError> {
+        if let Some((prefix, rest)) = raw.split_once('#') {
+            let Some(num_str) = prefix.strip_prefix("shown:") else {
+                return Err(PartError::InvalidPart(
+                    raw.to_string(),
+                    "only `shown:<n>#<part>` may contain `#`",
+                ));
+            };
+            let index: u32 = num_str.parse().map_err(|_| {
+                PartError::InvalidPart(raw.to_string(), "`shown` index must be a positive integer")
+            })?;
+            if index == 0 {
+                return Err(PartError::InvalidPart(
+                    raw.to_string(),
+                    "`shown` index is 1-based",
+                ));
+            }
+            let inner = Self::parse(rest)?;
+            return Ok(Self::QualifiedShown {
+                index,
+                inner: Box::new(inner),
+            });
+        }
+        match raw {
+            "plan" => return Ok(Self::Plan),
+            "choices" => return Ok(Self::Choices),
+            "out_of_scope" => return Ok(Self::OutOfScope),
+            "risks" => return Ok(Self::Risks),
+            "findings" => return Ok(Self::Findings),
+            _ => {}
+        }
+        let Some((head, tail)) = raw.split_once(':') else {
+            return Err(PartError::InvalidPart(
+                raw.to_string(),
+                "unknown part identifier",
+            ));
+        };
+        match head {
+            "task" => {
+                if let Some((task_s, path)) = tail.split_once(':') {
+                    if path.is_empty() {
+                        return Err(PartError::InvalidPart(
+                            raw.to_string(),
+                            "change path must not be empty",
+                        ));
+                    }
+                    Ok(Self::Change {
+                        task: TaskId::parse(task_s)?,
+                        path: path.to_string(),
+                    })
+                } else {
+                    Ok(Self::Task {
+                        task: TaskId::parse(tail)?,
+                    })
+                }
+            }
+            "shape" => {
+                if tail.is_empty() {
+                    return Err(PartError::InvalidPart(
+                        raw.to_string(),
+                        "shape name must not be empty",
+                    ));
+                }
+                Ok(Self::Shape {
+                    name: tail.to_string(),
+                })
+            }
+            "proof" => {
+                if let Some((task_s, path)) = tail.split_once(':') {
+                    if path.is_empty() {
+                        return Err(PartError::InvalidPart(
+                            raw.to_string(),
+                            "proof file path must not be empty",
+                        ));
+                    }
+                    Ok(Self::ProofFile {
+                        task: TaskId::parse(task_s)?,
+                        path: path.to_string(),
+                    })
+                } else {
+                    Ok(Self::Proof {
+                        task: TaskId::parse(tail)?,
+                    })
+                }
+            }
+            "choice" => Ok(Self::Choice {
+                id: TaskId::parse(tail)?,
+            }),
+            "finding" => Ok(Self::Finding {
+                id: FindingId::parse(tail)?,
+            }),
+            "changes" => {
+                if tail.is_empty() {
+                    return Err(PartError::InvalidPart(
+                        raw.to_string(),
+                        "changed file path must not be empty",
+                    ));
+                }
+                Ok(Self::ChangedFile {
+                    path: tail.to_string(),
+                })
+            }
+            "shown" => {
+                let index: u32 = tail.parse().map_err(|_| {
+                    PartError::InvalidPart(
+                        raw.to_string(),
+                        "`shown` index must be a positive integer",
+                    )
+                })?;
+                if index == 0 {
+                    return Err(PartError::InvalidPart(
+                        raw.to_string(),
+                        "`shown` index is 1-based",
+                    ));
+                }
+                Ok(Self::Shown { index })
+            }
+            _ => Err(PartError::InvalidPart(raw.to_string(), "unknown part kind")),
+        }
+    }
+
+    /// Whether this part accepts a 1-based [`Passage`] range.
+    pub fn accepts_passage(&self) -> bool {
+        match self {
+            Self::Change { .. }
+            | Self::Shape { .. }
+            | Self::ProofFile { .. }
+            | Self::Proof { .. }
+            | Self::OutOfScope
+            | Self::Risks
+            | Self::ChangedFile { .. }
+            | Self::Shown { .. } => true,
+            Self::QualifiedShown { inner, .. } => inner.accepts_passage(),
+            Self::Plan
+            | Self::Task { .. }
+            | Self::Choices
+            | Self::Choice { .. }
+            | Self::Findings
+            | Self::Finding { .. } => false,
+        }
+    }
+}
+
+impl fmt::Display for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plan => f.write_str("plan"),
+            Self::Task { task } => write!(f, "task:{task}"),
+            Self::Change { task, path } => write!(f, "task:{task}:{path}"),
+            Self::Shape { name } => write!(f, "shape:{name}"),
+            Self::Proof { task } => write!(f, "proof:{task}"),
+            Self::ProofFile { task, path } => write!(f, "proof:{task}:{path}"),
+            Self::Choices => f.write_str("choices"),
+            Self::Choice { id } => write!(f, "choice:{id}"),
+            Self::OutOfScope => f.write_str("out_of_scope"),
+            Self::Risks => f.write_str("risks"),
+            Self::Findings => f.write_str("findings"),
+            Self::Finding { id } => write!(f, "finding:{id}"),
+            Self::ChangedFile { path } => write!(f, "changes:{path}"),
+            Self::Shown { index } => write!(f, "shown:{index}"),
+            Self::QualifiedShown { index, inner } => write!(f, "shown:{index}#{inner}"),
+        }
+    }
+}
+
+/// Inclusive 1-based range of consecutive lines or list items inside a [`Part`].
+///
+/// Not Surco's `Span`, which is a styled text run.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct Passage {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Passage {
+    /// Creates an inclusive 1-based passage (`1 <= start <= end`).
+    pub fn new(start: u32, end: u32) -> Result<Self, PartError> {
+        if start == 0 || end < start {
+            return Err(PartError::InvalidPassage(
+                format!("{start}-{end}"),
+                "passage must satisfy `1 <= start <= end`",
+            ));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Parses `<n>` or `<start>-<end>`.
+    pub fn parse(raw: &str) -> Result<Self, PartError> {
+        if let Some((a, b)) = raw.split_once('-') {
+            let start: u32 = a
+                .parse()
+                .map_err(|_| PartError::InvalidPassage(raw.to_string(), "invalid start number"))?;
+            let end: u32 = b
+                .parse()
+                .map_err(|_| PartError::InvalidPassage(raw.to_string(), "invalid end number"))?;
+            Self::new(start, end)
+        } else {
+            let n: u32 = raw
+                .parse()
+                .map_err(|_| PartError::InvalidPassage(raw.to_string(), "invalid line number"))?;
+            Self::new(n, n)
+        }
+    }
+
+    /// Parses an optional `<passage>@<part>` or bare `<part>` address.
+    pub fn parse_address(raw: &str) -> Result<(Option<Self>, Part), PartError> {
+        if raw.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            let Some((p_str, part_str)) = raw.split_once('@') else {
+                return Err(PartError::InvalidPassage(
+                    raw.to_string(),
+                    "passage address must use `<passage>@<part>`",
+                ));
+            };
+            let passage = Self::parse(p_str)?;
+            let part = Part::parse(part_str)?;
+            if !part.accepts_passage() {
+                return Err(PartError::InvalidPassage(
+                    raw.to_string(),
+                    "this part does not accept a passage",
+                ));
+            }
+            Ok((Some(passage), part))
+        } else {
+            Ok((None, Part::parse(raw)?))
+        }
+    }
+}
+
+impl fmt::Display for Passage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.start == self.end {
+            write!(f, "{}", self.start)
+        } else {
+            write!(f, "{}-{}", self.start, self.end)
+        }
+    }
+}
+
+/// Canonical line splitter shared by the daemon and renderer so line numbers always agree.
+///
+/// A trailing `\n` ends the last line without opening a new empty line after it;
+/// blank lines count (including trailing blank lines such as `\n\n`).
+pub fn split_lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    trimmed
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect()
+}
+
+/// Pack manifest (`pack.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PackManifest {
+    pub name: String,
+    pub publisher: String,
+    pub version: String,
+    pub description: String,
+    pub license: String,
+    pub contents: PackContents,
+}
+
+impl PackManifest {
+    /// Returns the validated [`PackRef`] (`publisher/name`).
+    pub fn pack_ref(&self) -> Result<PackRef, IdError> {
+        PackRef::parse(format!("{}/{}", self.publisher, self.name))
+    }
+
+    /// Deterministic example pack manifest.
+    pub fn example() -> Self {
+        Self {
+            name: "fragua".to_string(),
+            publisher: "yunta".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Fixes a bug or builds a feature, with proof.".to_string(),
+            license: "Apache-2.0".to_string(),
+            contents: PackContents {
+                workflows: vec!["workflows/fragua.yaml".to_string()],
+                prompts: vec!["prompts".to_string()],
+                skills: Vec::new(),
+                docs: vec!["README.md".to_string()],
+            },
+        }
+    }
+}
+
+/// Listed files and directories belonging to a pack.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PackContents {
+    #[serde(default)]
+    pub workflows: Vec<String>,
+    #[serde(default)]
+    pub prompts: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub docs: Vec<String>,
+}
+
+/// Project or personal pack lock file (`packs.lock`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PacksLock {
+    pub packs: BTreeMap<PackRef, LockedPack>,
+}
+
+impl PacksLock {
+    /// Deterministic example lock file.
+    pub fn example() -> Self {
+        let mut packs = BTreeMap::new();
+        packs.insert(
+            PackRef::example(),
+            LockedPack {
+                version: "1.0.0".to_string(),
+                origin: PackOrigin::Git {
+                    url: "https://github.com/eulke/yunta.git".to_string(),
+                    dir: Some("packs/fragua".to_string()),
+                    reference: "main".to_string(),
+                    commit: "0000000000000000000000000000000000000000".to_string(),
+                },
+                content_hash: Digest::example(),
+                accepted: AcceptedCapabilities {
+                    commands: vec!["test".to_string()],
+                    network: Vec::new(),
+                    secrets: Vec::new(),
+                    written_paths: vec!["tree".to_string()],
+                },
+                signature: None,
+            },
+        );
+        Self { packs }
+    }
+}
+
+/// Locked installation record for one pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LockedPack {
+    pub version: String,
+    pub origin: PackOrigin,
+    pub content_hash: Digest,
+    pub accepted: AcceptedCapabilities,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+impl LockedPack {
+    /// Builds the canonical Ed25519 signature payload preventing cross-pack or cross-version replay.
+    pub fn canonical_signature_payload(&self, pack_ref: &PackRef) -> String {
+        let origin_url = match &self.origin {
+            PackOrigin::Git { url, .. } => url.as_str(),
+            PackOrigin::Local { path } => path.as_str(),
+        };
+        format!(
+            "{}\n{}\n{}\n{}",
+            pack_ref.as_str(),
+            self.version,
+            origin_url,
+            self.content_hash.as_str()
+        )
+    }
+}
+
+/// Source origin of an installed pack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackOrigin {
+    Git {
+        url: String,
+        #[serde(default)]
+        dir: Option<String>,
+        #[serde(rename = "ref")]
+        reference: String,
+        commit: String,
+    },
+    Local {
+        path: String,
+    },
+}
+
+/// Derived capabilities accepted by the user when installing or updating a pack.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedCapabilities {
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub network: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub written_paths: Vec<String>,
+}
+
+/// Typed evidence receipt covering a run up to sequence `through`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub run: RunId,
+    pub through: Seq,
+    pub log_digest: Digest,
+    #[serde(default)]
+    pub delivered_commit: Option<String>,
+    #[serde(default)]
+    pub accepted_without_evidence: Vec<AcceptedDeviation>,
+    #[serde(default)]
+    pub sessions: Vec<ReceiptSession>,
+    pub tokens: TokenTotals,
+    #[serde(default)]
+    pub cited_objects: Vec<Digest>,
+    pub created_at: Timestamp,
+}
+
+impl Receipt {
+    /// Deterministic example receipt.
+    pub fn example() -> Self {
+        Self {
+            run: RunId::example(),
+            through: Seq::FIRST,
+            log_digest: Digest::example(),
+            delivered_commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            accepted_without_evidence: Vec::new(),
+            sessions: Vec::new(),
+            tokens: TokenTotals::default(),
+            cited_objects: vec![Digest::example()],
+            created_at: Timestamp::example(),
+        }
+    }
+}
+
+/// Criterion accepted by a person without passing evidence, listed first in every [`Receipt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedDeviation {
+    pub node: NodePath,
+    #[serde(default)]
+    pub task: Option<TaskId>,
+    pub criterion: String,
+    pub reason: String,
+    pub accepted_by: String,
+}
+
+/// Provider and confinement summary recorded per session in a [`Receipt`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptSession {
+    pub provider: ProviderId,
+    pub model: String,
+    pub sandbox: String,
+}
+
+/// Four-counter raw token usage plus cost-weighted normalized total.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokenTotals {
+    pub uncached_input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    pub weighted_tokens: u64,
+}
+
+impl TokenTotals {
+    /// Computes cost-weighted normalized tokens (`1.0*uncached + 1.25*cache_write + 0.1*cache_read + 5.0*output`).
+    pub fn compute_weighted(
+        uncached_input: u64,
+        cache_write: u64,
+        cache_read: u64,
+        output: u64,
+    ) -> u64 {
+        /// Multiplier denominator for quarter-unit integer weights (`x100`).
+        const SCALE: u128 = 100;
+        /// Weight for uncached input tokens (`1.00 * 100`).
+        const W_UNCACHED: u128 = 100;
+        /// Weight for cache write tokens (`1.25 * 100`).
+        const W_CACHE_WRITE: u128 = 125;
+        /// Weight for cache read tokens (`0.10 * 100`).
+        const W_CACHE_READ: u128 = 10;
+        /// Weight for output tokens (`5.00 * 100`).
+        const W_OUTPUT: u128 = 500;
+
+        let num = u128::from(uncached_input) * W_UNCACHED
+            + u128::from(cache_write) * W_CACHE_WRITE
+            + u128::from(cache_read) * W_CACHE_READ
+            + u128::from(output) * W_OUTPUT;
+        let scaled = num / SCALE;
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
+
+    /// Accumulates another [`TokenTotals`] saturating on overflow.
+    pub fn add_assign(&mut self, other: Self) {
+        self.uncached_input = self.uncached_input.saturating_add(other.uncached_input);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.output = self.output.saturating_add(other.output);
+        self.weighted_tokens = self.weighted_tokens.saturating_add(other.weighted_tokens);
+    }
+}
+
+/// Post-finish delivery re-judgment receipt recorded by the PR merge queue without mutating the finished run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RejudgmentReceipt {
+    pub parent_receipt: Digest,
+    pub head_sha: String,
+    pub passed: bool,
+    pub created_at: Timestamp,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_and_passage_roundtrip_and_rules() {
+        let (passage, part) = Passage::parse_address("4-6@task:add-parser:src/parse.rs").unwrap();
+        assert_eq!(passage, Some(Passage { start: 4, end: 6 }));
+        assert_eq!(part.to_string(), "task:add-parser:src/parse.rs");
+
+        assert!(Passage::parse_address("2@risks").is_ok());
+        assert!(Passage::parse_address("1@plan").is_err());
+
+        let qualified = Part::parse("shown:2#task:add-parser").unwrap();
+        assert_eq!(qualified.to_string(), "shown:2#task:add-parser");
+    }
+
+    #[test]
+    fn split_lines_handles_trailing_newlines_and_blank_lines() {
+        assert_eq!(split_lines(""), Vec::<&str>::new());
+        assert_eq!(split_lines("a\nb\n"), vec!["a", "b"]);
+        assert_eq!(split_lines("a\nb\n\n"), vec!["a", "b", ""]);
+        assert_eq!(split_lines("a\r\nb\r\n"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn weighted_token_formula_matches_weights() {
+        let w = TokenTotals::compute_weighted(1000, 400, 1000, 100);
+        // 1000 + 500 + 100 + 500 = 2100
+        assert_eq!(w, 2100);
+    }
+}

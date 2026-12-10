@@ -1,11 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/domain",
+    "crates/contract",
+    "crates/store",
     "xtask",
 ]
-# Optional heavy hosts (desktop and browser targets) stay outside
-# `default-members` once added so routine local builds remain fast.
+# Heavy hosts (desktop and browser targets) stay outside `default-members`
+# once added so routine local builds remain fast.
 default-members = [
+    "crates/domain",
+    "crates/contract",
+    "crates/store",
     "xtask",
 ]
 
@@ -20,13 +26,25 @@ repository = "https://github.com/eulke/yunta"
 # `workspace = true` and enables only the features it uses. Workspace crates
 # are never published to crates.io and are named by path alone.
 [workspace.dependencies]
+yunta-domain = { path = "crates/domain" }
+yunta-contract = { path = "crates/contract" }
+yunta-store = { path = "crates/store" }
+
 # 0.4.22 is the first release whose character class never matches `/` under
 # literal separators.
 globset = "0.4.22"
+indexmap = { version = "2", features = ["serde"] }
+proptest = "1"
 regex = "1"
+rusqlite = { version = "0.43", default-features = false }
+saphyr-parser = "0.4"
+schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 surco-core = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0" }
+tempfile = "3"
+thiserror = "2"
 toml = { version = "1", default-features = false, features = ["display", "serde"] }
 
 [workspace.lints.rust]
@@ -54,8 +72,3 @@ split-debuginfo = "off"
 
 [profile.dev.package."*"]
 debug = false
-
-[profile.debugging]
-inherits = "dev"
-debug = true
-split-debuginfo = "unpacked"

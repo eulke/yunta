@@ -1,0 +1,29 @@
+//! Pure domain logic for Yunta: identifiers, documents, YAML parsing, expressions,
+//! configuration layers, workflows, static checking, events, fold, and scheduling.
+//!
+//! This crate has zero async runtime or I/O dependencies and compiles cleanly
+//! for `wasm32-unknown-unknown`.
+//!
+//! Its map:
+//!
+//! - `id`: Validated domain identifiers, sequence numbers, timestamps, durations, and byte sizes.
+//! - `document`: Typed workflow documents (`tasks`, `spec`, `findings`, `questions`, `recommendation`, `text`), `Part`, `Passage`, `split_lines`, pack manifests, lock files, and receipts.
+//! - `yaml`: Span-preserving YAML loader over `saphyr-parser` with strict unknown-key rejection.
+//! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
+//! - `config`: Layered configuration parser and ceiling-preserving resolver.
+//! - `workflow`: Workflow AST and parser for all six node kinds.
+//! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
+//! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.
+//! - `fold`: Pure event-log reducer (`RunState`, `fold`) with explicit handling of every event variant.
+//! - `scheduler`: Pure deterministic `next` scheduler and in-memory `run_pure_driver`.
+
+pub mod check;
+pub mod config;
+pub mod document;
+pub mod event;
+pub mod expr;
+pub mod fold;
+pub mod id;
+pub mod scheduler;
+pub mod workflow;
+pub mod yaml;

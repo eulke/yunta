@@ -1,0 +1,38 @@
+{
+  "$defs": {
+    "Digest": {
+      "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Post-finish delivery re-judgment receipt recorded by the PR merge queue without mutating the finished run.",
+  "properties": {
+    "created_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "head_sha": {
+      "type": "string"
+    },
+    "parent_receipt": {
+      "$ref": "#/$defs/Digest"
+    },
+    "passed": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "parent_receipt",
+    "head_sha",
+    "passed",
+    "created_at"
+  ],
+  "title": "RejudgmentReceipt",
+  "type": "object"
+}

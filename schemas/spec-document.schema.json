@@ -1,0 +1,77 @@
+{
+  "$defs": {
+    "SpecFile": {
+      "additionalProperties": false,
+      "description": "One read-only proof file materialized into a task's tree.",
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    },
+    "SpecTest": {
+      "additionalProperties": false,
+      "description": "One test command bound to a task's [`SpecFile`] list.",
+      "properties": {
+        "cmd": {
+          "type": "string"
+        },
+        "proves": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "cmd",
+        "proves"
+      ],
+      "type": "object"
+    },
+    "TaskSpec": {
+      "additionalProperties": false,
+      "description": "Pre-written proof files and commands for one task.",
+      "properties": {
+        "files": {
+          "items": {
+            "$ref": "#/$defs/SpecFile"
+          },
+          "type": "array"
+        },
+        "tests": {
+          "items": {
+            "$ref": "#/$defs/SpecTest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "files",
+        "tests"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Proofs written ahead of implementation by a separate `spec` node.",
+  "properties": {
+    "tasks": {
+      "additionalProperties": {
+        "$ref": "#/$defs/TaskSpec"
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "tasks"
+  ],
+  "title": "SpecDocument",
+  "type": "object"
+}

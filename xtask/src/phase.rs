@@ -8,7 +8,7 @@ use std::process::Command;
 use crate::{deps, docs, schema, smells, workspace_root};
 
 /// Available verification stages.
-const STAGES: &[&str] = &["base", "all"];
+const STAGES: &[&str] = &["base", "domain", "all"];
 
 /// Runs the requested verification stage without cleaning `target/`.
 pub fn run(stage: &str) -> Result<(), String> {
@@ -39,6 +39,21 @@ pub fn run(stage: &str) -> Result<(), String> {
         "clippy",
     )?;
     run_tests(&root)?;
+
+    if matches!(stage, "domain" | "all") {
+        run_cargo(
+            &root,
+            &[
+                "check",
+                "-p",
+                "yunta-domain",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--locked",
+            ],
+            "wasm32 check",
+        )?;
+    }
 
     if stage == "all" {
         let mut doc_cmd = Command::new("cargo");
@@ -91,6 +106,7 @@ mod tests {
         let err = run("nonexistent").unwrap_err();
         assert!(err.contains("unknown stage `nonexistent`"));
         assert!(err.contains("base"));
+        assert!(err.contains("domain"));
         assert!(err.contains("all"));
     }
 }

@@ -1,0 +1,145 @@
+//! Content-addressed local [`BlobStore`] writing objects at `objects/<aa>/<sha256>`.
+//!
+//! Writes are atomic (temporary file + rename) and idempotent: writing identical
+//! bytes twice returns the same [`Digest`] without corrupting concurrent readers.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use yunta_domain::id::Digest;
+
+use crate::traits::{BlobStore, StoreError};
+
+/// Prefix shard length (`objects/<aa>/<sha256>`).
+const SHARD_PREFIX_LEN: usize = 2;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Local filesystem implementation of [`BlobStore`].
+#[derive(Debug, Clone)]
+pub struct LocalBlobStore {
+    root: PathBuf,
+}
+
+impl LocalBlobStore {
+    /// Opens or creates a content-addressed object store rooted at `root`.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    fn path_for(&self, digest: &Digest) -> PathBuf {
+        let hex = digest.hex();
+        let shard = hex.get(..SHARD_PREFIX_LEN).unwrap_or("00");
+        self.root.join(shard).join(hex)
+    }
+}
+
+impl BlobStore for LocalBlobStore {
+    fn put(&self, bytes: &[u8], max_size: u64) -> Result<Digest, StoreError> {
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if size > max_size {
+            return Err(StoreError::ObjectTooLarge {
+                size,
+                limit: max_size,
+            });
+        }
+        let digest = Digest::of_bytes(bytes);
+        let target = self.path_for(&digest);
+        if target.is_file() {
+            return Ok(digest);
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        fs::write(&tmp, bytes)?;
+        fs::rename(&tmp, &target)?;
+        Ok(digest)
+    }
+
+    fn get(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+        let target = self.path_for(digest);
+        if !target.is_file() {
+            return Err(StoreError::ObjectNotFound {
+                digest: digest.clone(),
+            });
+        }
+        let bytes = fs::read(&target)?;
+        let actual = Digest::of_bytes(&bytes);
+        if &actual != digest {
+            return Err(StoreError::DigestMismatch {
+                digest: digest.clone(),
+                actual,
+            });
+        }
+        Ok(bytes)
+    }
+
+    fn exists(&self, digest: &Digest) -> bool {
+        self.path_for(digest).is_file()
+    }
+
+    fn delete(&self, digest: &Digest) -> Result<bool, StoreError> {
+        let target = self.path_for(digest);
+        if !target.is_file() {
+            return Ok(false);
+        }
+        fs::remove_file(&target)?;
+        Ok(true)
+    }
+
+    fn list(&self) -> Result<Vec<Digest>, StoreError> {
+        let mut out = Vec::new();
+        if !self.root.is_dir() {
+            return Ok(out);
+        }
+        for shard in fs::read_dir(&self.root)? {
+            let shard_path = shard?.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&shard_path)? {
+                let path = entry?.path();
+                if !path.is_file() {
+                    continue;
+                }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if let Ok(digest) = Digest::parse(format!("sha256:{name}")) {
+                        out.push(digest);
+                    }
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_get_dedup_size_limit_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalBlobStore::open(dir.path().join("objects")).unwrap();
+
+        let d1 = store.put(b"hello world", 1024).unwrap();
+        let d2 = store.put(b"hello world", 1024).unwrap();
+        assert_eq!(d1, d2);
+        assert!(store.exists(&d1));
+        assert_eq!(store.get(&d1).unwrap(), b"hello world");
+        assert_eq!(store.list().unwrap(), vec![d1.clone()]);
+
+        assert!(matches!(
+            store.put(b"too big", 3),
+            Err(StoreError::ObjectTooLarge { .. })
+        ));
+        assert!(store.delete(&d1).unwrap());
+        assert!(!store.exists(&d1));
+    }
+}

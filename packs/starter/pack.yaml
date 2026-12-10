@@ -1,0 +1,9 @@
+name: starter
+publisher: yunta
+version: 1.0.0
+description: Starter workflows for quick single-session fixes and structured code reviews.
+license: Apache-2.0
+contents:
+  workflows: [workflows/fix.yaml, workflows/review.yaml]
+  prompts: [prompts]
+  docs: [README.md]

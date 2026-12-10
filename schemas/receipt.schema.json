@@ -1,0 +1,188 @@
+{
+  "$defs": {
+    "AcceptedDeviation": {
+      "additionalProperties": false,
+      "description": "Criterion accepted by a person without passing evidence, listed first in every [`Receipt`].",
+      "properties": {
+        "accepted_by": {
+          "type": "string"
+        },
+        "criterion": {
+          "type": "string"
+        },
+        "node": {
+          "$ref": "#/$defs/NodePath"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "node",
+        "criterion",
+        "reason",
+        "accepted_by"
+      ],
+      "type": "object"
+    },
+    "Digest": {
+      "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+      "type": "string"
+    },
+    "NodePath": {
+      "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
+      "type": "string"
+    },
+    "ProviderId": {
+      "description": "Identifier of a configured provider.",
+      "type": "string"
+    },
+    "ReceiptSession": {
+      "additionalProperties": false,
+      "description": "Provider and confinement summary recorded per session in a [`Receipt`].",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        },
+        "sandbox": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "model",
+        "sandbox"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "Unique ULID identifier of a workflow run.",
+      "type": "string"
+    },
+    "Seq": {
+      "description": "Per-run gap-free event sequence number starting at 1.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "TaskId": {
+      "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "TokenTotals": {
+      "additionalProperties": false,
+      "description": "Four-counter raw token usage plus cost-weighted normalized total.",
+      "properties": {
+        "cache_read": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uncached_input": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weighted_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "uncached_input",
+        "cache_write",
+        "cache_read",
+        "output",
+        "weighted_tokens"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Typed evidence receipt covering a run up to sequence `through`.",
+  "properties": {
+    "accepted_without_evidence": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AcceptedDeviation"
+      },
+      "type": "array"
+    },
+    "cited_objects": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Digest"
+      },
+      "type": "array"
+    },
+    "created_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "delivered_commit": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "log_digest": {
+      "$ref": "#/$defs/Digest"
+    },
+    "run": {
+      "$ref": "#/$defs/RunId"
+    },
+    "sessions": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ReceiptSession"
+      },
+      "type": "array"
+    },
+    "through": {
+      "$ref": "#/$defs/Seq"
+    },
+    "tokens": {
+      "$ref": "#/$defs/TokenTotals"
+    }
+  },
+  "required": [
+    "run",
+    "through",
+    "log_digest",
+    "tokens",
+    "created_at"
+  ],
+  "title": "Receipt",
+  "type": "object"
+}

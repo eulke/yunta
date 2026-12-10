@@ -1,0 +1,12 @@
+version: 1
+commands:
+  test: cargo test
+providers:
+  claude: { cli: claude }
+  google: { cli: antigravity }
+runners:
+  triage: { provider: claude, model: haiku, effort: low }
+  fixer: { provider: claude, model: sonnet, effort: medium }
+  builder: { provider: claude, model: opus, effort: high }
+  reviewer: { provider: claude, model: sonnet, effort: high }
+  reviewer-alt: { provider: google, model: gemini-pro, effort: high }
