@@ -185,6 +185,13 @@ pub fn check() -> Result<(), String> {
         violations.extend(check_windows_cli_graph(&win_meta));
     }
 
+    // Rule 2 & 8: check the excluded desktop sub-workspace whenever `crates/desktop` exists.
+    let desktop_dir = root.join("crates/desktop");
+    if desktop_dir.join("Cargo.toml").is_file() {
+        let desktop_meta = load_metadata(&desktop_dir, None)?;
+        violations.extend(check_metadata(&desktop_meta));
+    }
+
     if !violations.is_empty() {
         return Err(format!(
             "dependency rules failed:\n{}",

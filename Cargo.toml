@@ -53,6 +53,7 @@ default-members = [
     "crates/cli",
     "xtask",
 ]
+exclude = ["crates/desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -102,13 +103,13 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-surco-tokens = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
-surco-core = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
-surco-cli = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264", default-features = false }
-surco-markdown = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
-surco-tui = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
-surco-web = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
-surco-test = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
+surco-tokens = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+surco-core = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+surco-cli = { git = "https://github.com/eulke/surco", tag = "v0.2.1", default-features = false }
+surco-markdown = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+surco-tui = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+surco-web = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+surco-test = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }

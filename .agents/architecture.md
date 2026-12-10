@@ -9,7 +9,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-domain` | IDs, docs, YAML edits, expr, policy, naming, knowledge, metrics, learning, RAG, envs, flakiness, merge queue, cluster, initiatives (`wasm32`) | nothing in workspace |
 | `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and document schema publisher | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore` traits, SQLite & Postgres logs, S3 presigned blobs, projections, outbox, cursors, metrics, learning, backups | `domain` |
-| `yunta-sandbox` | `Confinement`, macOS Seatbelt and Linux `bwrap`, probe, hardlink audit, egress proxy, env builder, redactor, process cleanup, and `sandbox-helper` | `domain` |
+| `yunta-sandbox` | `Confinement`, macOS Seatbelt & Linux `bwrap`, probe, hardlink audit, egress proxy, env, redactor, process cleanup, Compose envs | `domain` |
 | `yunta-providers` | Provider profiles (`claude`, `codex`, `antigravity`), skills, symlink-safe policy broker, error classifier, and persistent drivers | `domain`, `contract`, `sandbox` |
 | `yunta-workspace` | Hermetic git wrapper, worktree lease table, run/task/judgment trees, `--with-changes`, and `gc` | `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase criterion judging, and immutable-to-volatile prompt compilation | `domain`, `contract`, `sandbox`, `providers`, `workspace` |
@@ -20,9 +20,10 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-worker` | Standalone Unix worker fenced by `lease_epoch`, zero DB/forge/engine links | `domain`, `exec`, `protocol`, `client` |
 | `yunta-client` | Transport-free `ClientCore` (`wasm32`), browser framing (`browser`), Unix socket (`socket`), and cross-platform HTTP (`https`) | `protocol` |
 | `yunta-render` | Single prose glossary, Yunta Surco pieces, proof-file folding, `Stories`, and `Doc` builders (`wasm32`-ready) | `domain`, `protocol` |
-| `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Desk, 3-layer Web workspace, workflow editor, `Stories`, `wasm32`) | `domain`, `protocol`, `client`, `render` |
-| `yunta-tui` | Thin terminal host (`surco_tui::run` + `DaemonPerformer`, no custom loop or drawing) | `protocol`, `client`, `ui` |
-| `yunta-web` | WebAssembly browser host mounting `YuntaApp` over `surco-web` (excluded from `default-members`, `wasm32`) | `domain`, `protocol`, `client`, `render`, `ui` |
+| `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Desk, Web/Desktop workspace, workflow editor, `Stories`, `wasm32`) | `domain`, `protocol`, `client`, `render` |
+| `yunta-tui` | Thin terminal host (`surco_tui::run` + `DaemonPerformer`) | `protocol`, `client`, `ui` |
+| `yunta-web` | WASM browser host over `surco-web` (`wasm32`) | `domain`, `protocol`, `client`, `render`, `ui` |
+| `yunta-desktop` | Native desktop host over `surco-desktop` (separate sub-workspace) | `domain`, `protocol`, `client`, `render`, `ui` |
 | `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `client`, `render` |
 | `yunta-bridge-github` | GitHub issue/PR bridge (`events.since`/`ingestion.submit`, `surco-markdown`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
 | `yunta-bridge-jira` | Jira issue bridge (HMAC/JWT, `ingestion.submit`, ADF+Markdown, transitions, delegated `/yunta`) | `domain`, `protocol`, `client`, `render` |

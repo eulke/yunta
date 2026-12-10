@@ -258,6 +258,60 @@ pub(crate) const JOBS: &[Job] = &[
             },
         ],
     },
+    Job {
+        id: "desktop-macos",
+        os: Os::MacOs,
+        timeout_minutes: 30,
+        extra_targets: "",
+        steps: &[
+            Step::Shell {
+                name: "clippy yunta-desktop on macOS",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "test and build yunta-desktop on macOS",
+                run: "cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                env: &[],
+                portable: false,
+            },
+        ],
+    },
+    Job {
+        id: "desktop-linux",
+        os: Os::Linux,
+        timeout_minutes: 30,
+        extra_targets: "",
+        steps: &[
+            Step::Shell {
+                name: "install Linux desktop libraries",
+                run: "sudo apt-get update && sudo apt-get install -y --no-install-recommends at-spi2-core build-essential dbus-x11 libasound2-dev libclang-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env SURCO_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop",
+                env: &[],
+                portable: false,
+            },
+        ],
+    },
+    Job {
+        id: "desktop-windows",
+        os: Os::Windows,
+        timeout_minutes: 30,
+        extra_targets: "",
+        steps: &[
+            Step::Shell {
+                name: "clippy, test, and build yunta-desktop on Windows",
+                run: "cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked",
+                env: &[],
+                portable: false,
+            },
+        ],
+    },
 ];
 
 /// Entry point for `cargo xtask ci [--job <name>] [--write-workflow] [--clean]`.

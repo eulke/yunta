@@ -22,6 +22,7 @@ const STAGES: &[&str] = &[
     "factory",
     "environments",
     "cluster",
+    "desktop",
     "all",
 ];
 
@@ -79,6 +80,7 @@ pub fn run(stage: &str) -> Result<(), String> {
             | "factory"
             | "environments"
             | "cluster"
+            | "desktop"
             | "all"
     ) {
         packs::run()?;
@@ -98,11 +100,19 @@ pub fn run(stage: &str) -> Result<(), String> {
             | "factory"
             | "environments"
             | "cluster"
+            | "desktop"
             | "all"
     ) {
         let wasm_crates: &[&str] = if matches!(
             stage,
-            "web" | "knowledge" | "ingestion" | "factory" | "environments" | "cluster" | "all"
+            "web"
+                | "knowledge"
+                | "ingestion"
+                | "factory"
+                | "environments"
+                | "cluster"
+                | "desktop"
+                | "all"
         ) {
             &[
                 "yunta-domain",
@@ -144,6 +154,45 @@ pub fn run(stage: &str) -> Result<(), String> {
                 "wasm32 check",
             )?;
         }
+    }
+
+    if matches!(stage, "desktop" | "all") {
+        run_cargo(
+            &root,
+            &[
+                "clippy",
+                "--manifest-path",
+                "crates/desktop/Cargo.toml",
+                "--all-targets",
+                "--locked",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            "desktop clippy",
+        )?;
+        run_cargo(
+            &root,
+            &[
+                "test",
+                "--manifest-path",
+                "crates/desktop/Cargo.toml",
+                "--locked",
+            ],
+            "desktop test",
+        )?;
+        run_cargo(
+            &root,
+            &[
+                "build",
+                "--manifest-path",
+                "crates/desktop/Cargo.toml",
+                "--bin",
+                "yunta-desktop",
+                "--locked",
+            ],
+            "build yunta-desktop",
+        )?;
     }
 
     if stage == "all" {

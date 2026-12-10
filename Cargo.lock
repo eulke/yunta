@@ -1345,8 +1345,8 @@ dependencies = [
 
 [[package]]
 name = "surco-catalog"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -1354,8 +1354,8 @@ dependencies = [
 
 [[package]]
 name = "surco-cli"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -1364,8 +1364,8 @@ dependencies = [
 
 [[package]]
 name = "surco-core"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "strsim",
  "surco-tokens",
@@ -1375,8 +1375,8 @@ dependencies = [
 
 [[package]]
 name = "surco-markdown"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "surco-core",
  "surco-tokens",
@@ -1384,8 +1384,8 @@ dependencies = [
 
 [[package]]
 name = "surco-test"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "surco-catalog",
  "surco-cli",
@@ -1395,19 +1395,18 @@ dependencies = [
  "surco-tty",
  "surco-tui",
  "surco-web",
- "tempfile",
  "vt100",
 ]
 
 [[package]]
 name = "surco-tokens"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 
 [[package]]
 name = "surco-tty"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "crossterm",
  "rustix",
@@ -1418,8 +1417,8 @@ dependencies = [
 
 [[package]]
 name = "surco-tui"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "ratatui",
  "surco-core",
@@ -1429,8 +1428,8 @@ dependencies = [
 
 [[package]]
 name = "surco-web"
-version = "0.2.0"
-source = "git+https://github.com/eulke/surco?rev=4b46c71722c7d3e3502bbc5d217a43036bbb1264#4b46c71722c7d3e3502bbc5d217a43036bbb1264"
+version = "0.2.1"
+source = "git+https://github.com/eulke/surco?tag=v0.2.1#d070de55a94e3fbae07aca9cdc083e9d27eb7cae"
 dependencies = [
  "flate2",
  "js-sys",
