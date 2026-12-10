@@ -1,0 +1,20 @@
+# Public Capability Roadmap
+
+This page tracks Yunta's product capabilities as they ship. Every entry reflects current repository state in plain product terms.
+
+| Capability | Status | Summary |
+|---|---|---|
+| Workspace tooling, dependency boundaries, smell ratchet, and single-source CI | `Available` | Workspace lints, architectural dependency checks (`xtask deps`), prose and boundary checks (`xtask smells`), doc integrity (`xtask docs`), diff-aware `quick` verification, and generated `.github/workflows/ci.yml`. |
+| Workflow language, static checker, event log, fold/scheduler, and SQLite store | `In progress` | Span-preserving YAML parser, typed expression evaluator, static `check`, pure `fold`/`next` state machine, rebuildable store, and core `starter` and `fragua` packs. |
+| OS confinement, egress proxy, and provider CLI drivers | `Planned` | macOS Seatbelt and Linux bubblewrap backends, per-session proxy, session MCP bridge, and Claude Code, Codex, and Antigravity protocol drivers with quota handover. |
+| Execution engine, hermetic workspaces, daemon, CLI, and MCP server | `Planned` | Worktree leases, prompt compilation, tiered closing and delivery judgments, gate notes, JSON-RPC daemon, CLI, and MCP server. |
+| Interactive terminal UI and cross-platform Windows client | `Planned` | Full-screen terminal interface built on Surco and Windows native remote client. |
+| Team server, authentication, organization policies, and container deployment | `Planned` | HTTPS/WebSocket API, RBAC, policy layers and ceilings, key-through-gateway mode, and rootless container images. |
+| Browser web UI and visual workflow canvas | `Planned` | WebAssembly web interface with span-preserving visual workflow editor and live run inspection. |
+| Native desktop application | `Planned` | Hardware-accelerated macOS, Linux, and Windows desktop client sharing the Surco UI layer. |
+| External bridges (GitHub, Jira, Slack) and workspace naming templates | `Planned` | Inbound webhooks, PR/issue sync, Jira and Slack triage, and configurable branch/worktree templates. |
+| Supply-chain hardening and untrusted-input safety profile | `Planned` | Untrusted-input static verification, policy guards, and hardened pack auditing. |
+| Federated knowledge and guarded learning loop | `Planned` | Local, Git, and RAG knowledge sources with deterministic replay snapshots and anti-weakening draft-PR learning proposals. |
+| Ephemeral test environments, flaky test diagnosis, and PR-only merge queue | `Planned` | Isolated Compose/Kubernetes preview services, JUnit flake attribution, and guarded PR-only merge queue. |
+| Multi-node cluster and standalone `yunta-worker` | `Planned` | Distributed execution across isolated worker binaries with Postgres/S3 control plane and failover fencing. |
+| Packaging, notarized releases, and compatibility suite | `Planned` | Multi-platform binaries, Homebrew tap, signed desktop packages, SBOMs, and published protocol schemas. |

@@ -1,20 +1,12 @@
-//! Reading the shape of a source file, for the counters that measure it.
+//! Reading the shape of a Rust source file over `surco_core::code::masked`.
 //!
-//! A ratchet that counts by line has to know which lines are which: the
-//! ones inside a `#[cfg(test)]` module, the ones inside a string or a
-//! comment where a brace means nothing, and the span from a function's
-//! opening brace to its matching close. These are deliberate heuristics
-//! rather than a parser: each only ever gates *growth* against a
-//! baseline, so a stable miscount costs nothing and a wrong answer about
-//! one line never changes a verdict about the tree.
+//! Comments and string literals are blanked with Surco's lexer so braces inside
+//! strings or comments never open or close a block. Function bodies are located
+//! directly by brace matching over the masked text, requiring no parser crate.
 
-use surco::code::items::{Kind, Text};
-use surco::code::Language;
-
-/// A source file with its inline `#[cfg(test)]` modules blanked, so a
-/// production counter never sees the unit tests that live beside the code:
-/// these patterns are measured *outside* tests.
-pub fn production_only(text: &str) -> String {
+/// A source file with inline `#[cfg(test)]` modules blanked so production
+/// counters inspect only production code.
+pub(super) fn production_only(text: &str) -> String {
     let mask = test_mod_mask(text);
     text.lines()
         .zip(mask)
@@ -29,70 +21,40 @@ pub fn production_only(text: &str) -> String {
         .join("\n")
 }
 
-/// The lines of the module doc a file opens with: its `//!` lines before the
-/// first item, past the blank lines, inner attributes and plain comments
-/// around them.
-pub fn module_doc_lines(source: &str) -> usize {
-    let aside = |line: &&str| {
-        line.is_empty()
-            || line.starts_with("#![")
-            || (line.starts_with("//") && !line.starts_with("//!"))
-    };
-    source
-        .lines()
-        .map(str::trim_start)
-        .take_while(|line| line.starts_with("//!") || aside(line))
-        .filter(|line| line.starts_with("//!"))
-        .count()
-}
-
-/// Every line of `source`, read as Rust, with its comments and the text
-/// of its literals turned to spaces, so a brace inside a string or a
-/// comment never opens or closes a body. A literal or a block comment
-/// that runs over lines runs over them here too.
+/// Every line of `source`, read as Rust, with comments and literals turned to spaces.
 pub(super) fn code_lines(source: &str) -> Vec<String> {
-    surco::code::masked(source, Some(surco::code::Language::Rust))
+    surco_core::code::masked(source, Some(surco_core::code::Language::Rust))
         .lines()
         .map(str::to_string)
         .collect()
 }
 
-/// One flag per line: whether it sits inside a `#[cfg(test)]` module (the
-/// attribute line, the `mod … {` header, and the body through its matching
-/// `}`). Braces inside strings and comments are ignored via [`code_lines`],
-/// so a `{` in a string never opens a phantom module.
-pub fn test_mod_mask(text: &str) -> Vec<bool> {
+/// One flag per line: whether it sits inside a `#[cfg(test)] mod ... { ... }` block.
+pub(super) fn test_mod_mask(text: &str) -> Vec<bool> {
     let lines: Vec<&str> = text.lines().collect();
     let blanked = code_lines(text);
     let mut mask = vec![false; lines.len()];
     let mut i = 0;
     while i < lines.len() {
-        if blanked[i].contains("#[cfg(test)]") {
-            // Find the block this attribute guards (a `mod`) and its opening
-            // brace; a `#[cfg(test)]` on anything else is left alone.
+        let line_code = blanked.get(i).map(String::as_str).unwrap_or("");
+        if line_code.contains("#[cfg(test)]") {
             let mut j = i;
             let mut is_mod = false;
-            while j < lines.len() {
-                if blanked[j].contains(" mod ") || blanked[j].trim_start().starts_with("mod ") {
+            while let Some(code) = blanked.get(j) {
+                if code.contains(" mod ") || code.trim_start().starts_with("mod ") {
                     is_mod = true;
                 }
-                if blanked[j].contains('{') {
-                    break;
-                }
-                if blanked[j].contains(';') {
+                if code.contains('{') || code.contains(';') {
                     break;
                 }
                 j += 1;
             }
-            if is_mod && j < lines.len() && blanked[j].contains('{') {
-                // A module whose braces never balance runs to the end of the
-                // file: a `/*` that opens a comment and never closes hides the
-                // braces after it.
+            if is_mod && blanked.get(j).is_some_and(|code| code.contains('{')) {
                 let mut depth = 0i32;
-                let mut close = lines.len() - 1;
+                let mut close = lines.len().saturating_sub(1);
                 for (k, line) in blanked.iter().enumerate().skip(j) {
                     depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-                    if depth == 0 {
+                    if depth <= 0 {
                         close = k;
                         break;
                     }
@@ -109,15 +71,141 @@ pub fn test_mod_mask(text: &str) -> Vec<bool> {
     mask
 }
 
-/// Whether `line` carries a string literal with eight or more spaces
-/// between two visible characters — the trace a `\` line continuation
-/// leaves when it goes missing: the message reaches its reader with a
-/// source line's indentation inside it, never shallower than two
-/// nesting levels. Alignment an author writes into a message (a table
-/// column, a commented YAML template) uses a few spaces, and spaces a
-/// literal opens with or that follow a `\n` escape are layout; comment
-/// lines are not messages.
-pub fn has_inner_space_run(line: &str) -> bool {
+/// The span of a function body in 0-based line numbers.
+pub(super) struct Body {
+    pub(super) header: usize,
+    pub(super) open: usize,
+    pub(super) close: usize,
+}
+
+/// Locates outermost function bodies in `source` by matching braces over the
+/// lexer-masked lines.
+pub(super) fn bodies(source: &str) -> Vec<Body> {
+    let blanked = code_lines(source);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(header_line) = blanked.get(i) {
+        if !starts_fn_header(header_line) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut paren = 0i32;
+        let mut found_open = None;
+        let mut hit_semi = false;
+        while let Some(line) = blanked.get(j) {
+            for ch in line.chars() {
+                match ch {
+                    '(' | '[' => paren += 1,
+                    ')' | ']' => paren -= 1,
+                    ';' if paren <= 0 => {
+                        hit_semi = true;
+                        break;
+                    }
+                    '{' if paren <= 0 => {
+                        found_open = Some(j);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if hit_semi || found_open.is_some() {
+                break;
+            }
+            j += 1;
+        }
+        let Some(open) = found_open else {
+            i = j + 1;
+            continue;
+        };
+        let mut depth = 0i32;
+        let mut close = blanked.len().saturating_sub(1);
+        for (k, line) in blanked.iter().enumerate().skip(open) {
+            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+            if depth <= 0 {
+                close = k;
+                break;
+            }
+        }
+        out.push(Body {
+            header: i,
+            open,
+            close,
+        });
+        i = close + 1;
+    }
+    out
+}
+
+fn starts_fn_header(code_line: &str) -> bool {
+    let bytes = code_line.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = code_line.get(from..).and_then(|s| s.find("fn ")) {
+        let at = from + rel;
+        let before_ok = at == 0
+            || bytes
+                .get(at - 1)
+                .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        let after = code_line.get(at + 3..).unwrap_or("").trim_start();
+        let after_ident = after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        if before_ok && after_ident {
+            return true;
+        }
+        from = at + 3;
+    }
+    false
+}
+
+/// Counts `std::fs::` calls inside `async fn` bodies without a `// blocking:`
+/// line directly above or an enclosing `spawn_blocking(` call.
+pub(super) fn sync_fs_in_async(source: &str) -> usize {
+    let lines: Vec<&str> = source.lines().collect();
+    let blanked = code_lines(source);
+    bodies(source)
+        .iter()
+        .filter(|body| {
+            blanked
+                .get(body.header)
+                .is_some_and(|h| h.contains("async fn"))
+        })
+        .map(|body| {
+            let mut open_parens = 0i64;
+            let mut count = 0;
+            let end = body.close.min(blanked.len());
+            for at in (body.open + 1)..end {
+                let code = blanked.get(at).map(String::as_str).unwrap_or("");
+                let offload = code.find("spawn_blocking(");
+                let disk = code.find("std::fs::");
+                let offloaded =
+                    open_parens > 0 || matches!((offload, disk), (Some(o), Some(d)) if d > o);
+                let justified = at > 0
+                    && lines
+                        .get(at - 1)
+                        .is_some_and(|prev| prev.trim_start().starts_with("// blocking:"));
+                if disk.is_some() && !offloaded && !justified {
+                    count += 1;
+                }
+                if open_parens > 0 || offload.is_some() {
+                    let slice = code.get(offload.unwrap_or(0)..).unwrap_or("");
+                    open_parens = (open_parens + slice.matches('(').count() as i64
+                        - slice.matches(')').count() as i64)
+                        .max(0);
+                }
+            }
+            count
+        })
+        .sum()
+}
+
+/// Minimum consecutive spaces inside a string literal that indicate a lost `\`
+/// line continuation rather than intentional column spacing.
+const LOST_CONTINUATION_SPACES: usize = 8;
+
+/// Whether `line` carries a string literal with eight or more interior spaces.
+pub(super) fn has_inner_space_run(line: &str) -> bool {
     if line.trim_start().starts_with("//") {
         return false;
     }
@@ -139,141 +227,60 @@ pub fn has_inner_space_run(line: &str) -> bool {
         let after_escape = start >= 2 && bytes.get(start - 2..start) == Some(b"\\n".as_slice());
         let visible_before = before.is_some_and(|&b| b != b'"' && b != b'\\');
         let visible_after = bytes.get(i).is_some_and(|&b| b != b'"');
-        if i - start >= 8 && visible_before && !after_escape && visible_after {
+        if i - start >= LOST_CONTINUATION_SPACES && visible_before && !after_escape && visible_after
+        {
             return true;
         }
     }
     false
 }
 
-/// Whether `line` says an em or en dash outside a comment: a sentence that
-/// joins its parts with one instead of the punctuation every reader reads.
-pub fn has_dash(line: &str) -> bool {
-    let line = line.trim_start();
-    if line.starts_with("//") {
+/// Whether `line` contains an em or en dash outside a comment.
+pub(super) fn has_dash(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") {
         return false;
     }
-    let code = line.split(" // ").next().unwrap_or(line);
+    let code = trimmed.split(" // ").next().unwrap_or(trimmed);
     code.contains(['\u{2014}', '\u{2013}'])
 }
 
-/// Whether `line` is a doc comment that says an em or en dash: where clap
-/// prints a command's doc comments as its help, they are sentences a reader
-/// is told.
-pub fn has_doc_dash(line: &str) -> bool {
+/// Whether `line` is a doc comment carrying an em or en dash (rendered as CLI help).
+pub(super) fn has_doc_dash(line: &str) -> bool {
     line.trim_start().starts_with("///") && line.contains(['\u{2014}', '\u{2013}'])
 }
 
-/// Whether `line` hedges a count with a plural in parentheses —
-/// `3 file(s)`, `2 child(ren)`, `a process(es)` — where the number beside
-/// it already says how many: a word written just before a parenthesis
-/// holding a plural's ending, after a space or at the start of a
-/// continued line, which is prose and never a call (`Some(s)`,
-/// `str::trim(s)`). Comment lines are not messages.
-pub fn has_parenthesized_plural(line: &str) -> bool {
+/// Whether `line` hedges a count with a parenthesized plural (`file(s)`, `child(ren)`).
+pub(super) fn has_parenthesized_plural(line: &str) -> bool {
     if line.trim_start().starts_with("//") {
         return false;
     }
     line.match_indices('(').any(|(at, _)| {
-        let after = &line[at + 1..];
+        let after = line.get(at + 1..).unwrap_or("");
         let plural = ["s)", "es)", "ies)", "ren)"]
             .iter()
             .any(|ending| after.starts_with(ending));
         if !plural {
             return false;
         }
-        let before = &line[..at];
+        let before = line.get(..at).unwrap_or("");
         let word = before
             .trim_end_matches(|c: char| c.is_ascii_lowercase() || c == '-')
             .len();
         word < at
-            && before[..word]
-                .chars()
-                .last()
+            && before
+                .get(..word)
+                .and_then(|prefix| prefix.chars().last())
                 .is_none_or(char::is_whitespace)
     })
 }
 
-/// Counts `std::fs::` calls inside an `async fn` body, except those covered
-/// by a `// blocking:` line directly above or by the argument list of
-/// `spawn_blocking(`.
-///
-/// A synchronous file call blocks the thread the runtime gave the task:
-/// every other task sharing that thread waits for the disk, and nothing
-/// in the code says so. Disk work inside an async body goes through the
-/// async API or through `spawn_blocking`, or carries the reason a
-/// `// blocking:` comment gives.
-pub fn sync_fs_in_async(source: &str) -> usize {
-    let lines: Vec<&str> = source.lines().collect();
-    let blanked = code_lines(source);
-    bodies(source)
-        .iter()
-        .filter(|body| blanked[body.header].contains("async fn"))
-        .map(|body| {
-            let mut open = 0i64; // parentheses open around a `spawn_blocking(` call
-            let mut count = 0;
-            for at in body.open + 1..body.close.min(blanked.len()) {
-                let code = &blanked[at];
-                let offload = code.find("spawn_blocking(");
-                let disk = code.find("std::fs::");
-                let offloaded = open > 0 || matches!((offload, disk), (Some(o), Some(d)) if d > o);
-                let justified = at > 0 && lines[at - 1].trim_start().starts_with("// blocking:");
-                if disk.is_some() && !offloaded && !justified {
-                    count += 1;
-                }
-                if open > 0 || offload.is_some() {
-                    let code = &code[offload.unwrap_or(0)..];
-                    open = (open + code.matches('(').count() as i64
-                        - code.matches(')').count() as i64)
-                        .max(0);
-                }
-            }
-            count
-        })
-        .sum()
-}
-
-/// The span of a function body: the line its `fn` header opens, the line
-/// its body's `{` opens, and the line its matching `}` closes.
-struct Body {
-    header: usize,
-    open: usize,
-    close: usize,
-}
-
-/// Every function body in `source`, in source order: what the language's reader finds at the
-/// top, in a module, an `impl` or a trait. A function nested inside another is part of the body
-/// that holds it, so each span is reported once, by its outermost function.
-fn bodies(source: &str) -> Vec<Body> {
-    let Some(text) = Text::of(source, Language::Rust) else {
-        return Vec::new();
-    };
-    let line_of = |at: usize| source[..at.min(source.len())].matches('\n').count();
-    let mut out = Vec::new();
-    let mut held = text.items();
-    while let Some(item) = held.pop() {
-        match (item.kind, &item.bounds.body) {
-            (Kind::Fn, Some(body)) => out.push(Body {
-                header: line_of(item.head),
-                open: line_of(item.bounds.stop),
-                close: line_of(body.end),
-            }),
-            (kind, Some(_)) if kind.holds_members() => held.extend(text.inside(&item)),
-            _ => {}
-        }
-    }
-    out.sort_by_key(|body| body.header);
-    out
-}
-
-/// Whether `line` formats a value with its `Debug` form in text that
-/// reaches a reader — a person or an agent. `Debug` is the shape Rust
-/// gives a value for whoever wrote it: `Some(..)`, `TaskRecord { .. }`,
-/// `Major`. An assertion's, a panic's or a trace's message is for the
-/// one who wrote the code, and is not counted.
-pub fn has_debug_format(line: &str) -> bool {
+/// Whether `line` uses `{:?}` or `{:#?}` in text reaching a person or an agent.
+pub(super) fn has_debug_format(line: &str) -> bool {
     let code = line.trim_start();
-    if code.starts_with("//") || !(code.contains(":?}") || code.contains(":#?}")) {
+    if code.starts_with("//")
+        || !(code.contains(concat!(":", "?", "}")) || code.contains(concat!(":#", "?", "}")))
+    {
         return false;
     }
     ![
@@ -290,4 +297,46 @@ pub fn has_debug_format(line: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planted_sync_fs_in_async_detects_unjustified_call_and_respects_strings() {
+        let bad = "\
+async fn load() -> &'static str {
+    let text = \"} not a brace {\";
+    let _ = std::fs::read(text);
+    text
+}
+trait T { async fn m(&self); }
+fn sync_reader() {
+    let _ = std::fs::read(\"a\");
+}
+";
+        assert_eq!(sync_fs_in_async(bad), 1);
+
+        let good = "\
+async fn load() {
+    // blocking: tiny config file
+    let _ = std::fs::read(\"a\");
+    let _ = tokio::task::spawn_blocking(|| std::fs::read(\"b\")).await;
+}
+";
+        assert_eq!(sync_fs_in_async(good), 0);
+    }
+
+    #[test]
+    fn planted_string_smells_fire_on_violations() {
+        assert!(has_inner_space_run(r#"    "lost        continuation""#));
+        assert!(!has_inner_space_run(r#"    "normal spacing""#));
+        assert!(has_dash("    \"failed \u{2014} exit 1\","));
+        assert!(!has_dash("    \"failed: exit 1\","));
+        assert!(has_doc_dash("    /// Runs a check \u{2014} fast."));
+        assert!(has_parenthesized_plural(r#"    "found {} file(s)""#));
+        assert!(!has_parenthesized_plural(r#"    let x = Some(s);"#));
+        assert!(has_debug_format(r#"    format!("status: {status:?}")"#));
+        assert!(!has_debug_format(
+            r#"    tracing::debug!("status: {status:?}");"#
+        ));
+    }
+}

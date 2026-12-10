@@ -1,0 +1,84 @@
+//! `cargo xtask schema [--check]`: JSON Schema generation and drift check.
+//!
+//! Public document, event, and protocol types emit their JSON Schemas under
+//! their owning crates. When no schema-bearing crate is in the workspace yet,
+//! the command verifies cleanly with zero schemas.
+
+use std::path::Path;
+
+use crate::{workspace_root, Mode};
+
+/// Generates or checks committed JSON Schemas.
+pub fn run(mode: Mode) -> Result<(), String> {
+    let root = workspace_root()?;
+    check_schemas_in(&root, mode, &[])
+}
+
+/// Checks or writes `entries` (`(relative_path, json_contents)`) under `root`.
+pub(crate) fn check_schemas_in(
+    root: &Path,
+    mode: Mode,
+    entries: &[(&str, String)],
+) -> Result<(), String> {
+    let mut stale = Vec::new();
+    for (rel, rendered) in entries {
+        let path = root.join(rel);
+        match mode {
+            Mode::Write => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| {
+                        format!("cannot create `{}`: {error}", parent.display())
+                    })?;
+                }
+                std::fs::write(&path, rendered)
+                    .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+                println!("wrote {}", path.display());
+            }
+            Mode::Check => {
+                let current = std::fs::read_to_string(&path).unwrap_or_default();
+                if current != *rendered {
+                    stale.push((*rel).to_string());
+                }
+            }
+        }
+    }
+    if stale.is_empty() {
+        if mode == Mode::Check {
+            let count = entries.len();
+            let noun = if count == 1 { "schema" } else { "schemas" };
+            println!("schema: {count} committed {noun} up to date");
+        }
+        return Ok(());
+    }
+    Err(format!(
+        "stale schema files; run `cargo xtask schema` and commit the result:\n{}",
+        stale
+            .iter()
+            .map(|p| format!("  {p}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planted_stale_schema_fails_check_until_written() {
+        let dir = std::env::temp_dir().join(format!("yunta-xtask-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entries = [(
+            "schemas/example.json",
+            "{\"type\":\"object\"}\n".to_string(),
+        )];
+
+        let err = check_schemas_in(&dir, Mode::Check, &entries).unwrap_err();
+        assert!(err.contains("schemas/example.json"), "{err}");
+
+        check_schemas_in(&dir, Mode::Write, &entries).unwrap();
+        check_schemas_in(&dir, Mode::Check, &entries).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

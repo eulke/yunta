@@ -1,0 +1,415 @@
+//! `cargo xtask ci`: single job table, `.github/workflows/ci.yml` generator, and local CI runner.
+//!
+//! Every CI job lives in [`JOBS`]. The workflow file `.github/workflows/ci.yml` is
+//! generated directly from that table, and a unit test asserts that the committed
+//! workflow matches the generated text byte for byte so local CI and GitHub Actions
+//! stay identical.
+
+use std::path::Path;
+use std::process::Command;
+
+use crate::workspace_root;
+
+/// Target operating system for a CI job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Os {
+    Linux,
+}
+
+impl Os {
+    fn runner(self) -> &'static str {
+        match self {
+            Self::Linux => "ubuntu-26.04",
+        }
+    }
+
+    fn matches_host(self) -> bool {
+        match self {
+            Self::Linux => cfg!(target_os = "linux"),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+        }
+    }
+}
+
+/// One step inside a CI job.
+pub(crate) enum Step {
+    /// A shell command run both locally and in GitHub Actions.
+    Shell {
+        name: &'static str,
+        run: &'static str,
+        env: &'static [(&'static str, &'static str)],
+        /// Whether local runs execute this step even on a different OS than the job's CI runner.
+        portable: bool,
+    },
+    /// A GitHub Actions `uses:` step with an optional local equivalent.
+    Action {
+        uses: &'static str,
+        comment: &'static str,
+        with: &'static [(&'static str, &'static str)],
+        local_cmd: Option<&'static str>,
+    },
+    /// A CI-only containerized tool step (for example `actionlint` or `zizmor`).
+    CiContainer {
+        name: &'static str,
+        run: &'static str,
+    },
+}
+
+/// One job in the CI table.
+pub(crate) struct Job {
+    pub(crate) id: &'static str,
+    pub(crate) os: Os,
+    pub(crate) timeout_minutes: u16,
+    pub(crate) steps: &'static [Step],
+}
+
+/// Single source of truth for all CI jobs (excluding the synthetic `ok` gate).
+pub(crate) const JOBS: &[Job] = &[Job {
+    id: "lint",
+    os: Os::Linux,
+    timeout_minutes: 12,
+    steps: &[
+        Step::Shell {
+            name: "fmt",
+            run: "cargo fmt --all -- --check",
+            env: &[],
+            portable: true,
+        },
+        Step::Shell {
+            name: "clippy",
+            run: "cargo clippy --workspace --all-targets --locked -- -D warnings",
+            env: &[],
+            portable: true,
+        },
+        Step::Action {
+            uses: "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
+            comment: "v2.1.5",
+            with: &[("command", "check bans licenses sources")],
+            local_cmd: Some("cargo deny check bans licenses sources"),
+        },
+        Step::Shell {
+            name: "dependency boundaries hold",
+            run: "cargo xtask deps --check",
+            env: &[],
+            portable: true,
+        },
+        Step::Shell {
+            name: "committed schemas match public types",
+            run: "cargo xtask schema --check",
+            env: &[],
+            portable: true,
+        },
+        Step::Shell {
+            name: "smell counts have not risen",
+            run: "cargo xtask smells --check",
+            env: &[],
+            portable: true,
+        },
+        Step::Shell {
+            name: "agent and living docs hold",
+            run: "cargo xtask docs --check",
+            env: &[],
+            portable: true,
+        },
+        Step::Shell {
+            name: "rustdoc has no warnings",
+            run: "cargo doc --workspace --no-deps --document-private-items --locked",
+            env: &[("RUSTDOCFLAGS", "-D warnings")],
+            portable: true,
+        },
+        Step::Shell {
+            name: "check each crate in isolation",
+            run: "for crate in xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+            env: &[],
+            portable: true,
+        },
+        Step::Shell {
+            name: "workspace unit tests",
+            run: "cargo test --workspace --locked",
+            env: &[],
+            portable: true,
+        },
+        Step::CiContainer {
+            name: "workflows pass actionlint",
+            run: "docker run --rm -v \"$PWD:/repo:ro\" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color",
+        },
+        Step::CiContainer {
+            name: "workflows pass zizmor audits",
+            run: "docker run --rm -v \"$PWD:/repo:ro\" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --offline .github",
+        },
+    ],
+}];
+
+/// Entry point for `cargo xtask ci [--job <name>] [--write-workflow] [--clean]`.
+pub fn run(args: &[&str]) -> Result<(), String> {
+    let root = workspace_root()?;
+    let mut job_filter: Option<&str> = None;
+    let mut write_workflow = false;
+    let mut clean = false;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--write-workflow") => {
+                write_workflow = true;
+                idx += 1;
+            }
+            Some("--clean") => {
+                clean = true;
+                idx += 1;
+            }
+            Some("--job") => {
+                let name = args
+                    .get(idx + 1)
+                    .copied()
+                    .ok_or_else(|| "missing value for `--job`".to_string())?;
+                job_filter = Some(name);
+                idx += 2;
+            }
+            Some(other) => {
+                return Err(format!(
+                    "unknown `ci` flag `{other}`; expected `--job <name>`, `--write-workflow`, or `--clean`"
+                ));
+            }
+            None => break,
+        }
+    }
+
+    if write_workflow {
+        let wf_path = root.join(".github/workflows/ci.yml");
+        if let Some(parent) = wf_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+        }
+        std::fs::write(&wf_path, render_workflow())
+            .map_err(|error| format!("cannot write {}: {error}", wf_path.display()))?;
+        println!("wrote {}", wf_path.display());
+        return Ok(());
+    }
+
+    let mut ran_any = false;
+    for job in JOBS {
+        if let Some(wanted) = job_filter {
+            if job.id != wanted {
+                continue;
+            }
+        }
+        let all_portable = job.steps.iter().all(|step| match step {
+            Step::Shell { portable, .. } => *portable,
+            Step::Action { .. } | Step::CiContainer { .. } => true,
+        });
+        if !job.os.matches_host() && !all_portable {
+            println!(
+                "ci: skipping job `{}` (requires {}, host differs)",
+                job.id,
+                job.os.label()
+            );
+            continue;
+        }
+        ran_any = true;
+        run_job_locally(&root, job)?;
+    }
+
+    if let Some(wanted) = job_filter {
+        if !ran_any {
+            return Err(format!(
+                "unknown or non-host CI job `{wanted}`; available: {}",
+                JOBS.iter().map(|j| j.id).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+
+    if clean {
+        let status = Command::new("cargo")
+            .current_dir(&root)
+            .arg("clean")
+            .status()
+            .map_err(|error| format!("cannot run `cargo clean`: {error}"))?;
+        if !status.success() {
+            return Err(format!("`cargo clean` failed with status {status}"));
+        }
+    }
+
+    println!("ci: all matching local jobs passed");
+    Ok(())
+}
+
+fn run_job_locally(root: &Path, job: &Job) -> Result<(), String> {
+    println!("ci: running job `{}`", job.id);
+    for step in job.steps {
+        match step {
+            Step::Shell { name, run, env, .. } => {
+                println!("  -> {name}");
+                let mut cmd = Command::new("bash");
+                cmd.current_dir(root).args(["-euo", "pipefail", "-c", run]);
+                for (k, v) in *env {
+                    cmd.env(k, v);
+                }
+                let status = cmd
+                    .status()
+                    .map_err(|error| format!("cannot run step `{name}`: {error}"))?;
+                if !status.success() {
+                    return Err(format!("CI step `{name}` failed with status {status}"));
+                }
+            }
+            Step::Action {
+                local_cmd: Some(cmd_str),
+                uses,
+                ..
+            } => {
+                if !tool_available_for(cmd_str) {
+                    println!("  -> skipping local equivalent of `{uses}` (tool not installed)");
+                    continue;
+                }
+                println!("  -> {cmd_str}");
+                let status = Command::new("bash")
+                    .current_dir(root)
+                    .args(["-euo", "pipefail", "-c", cmd_str])
+                    .status()
+                    .map_err(|error| format!("cannot run `{cmd_str}`: {error}"))?;
+                if !status.success() {
+                    return Err(format!("CI step `{cmd_str}` failed with status {status}"));
+                }
+            }
+            Step::Action {
+                local_cmd: None, ..
+            } => {}
+            Step::CiContainer { name, .. } => {
+                println!("  -> skipping CI container step `{name}` locally");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tool_available_for(cmd_str: &str) -> bool {
+    if cmd_str.starts_with("cargo deny ") {
+        return Command::new("cargo")
+            .args(["deny", "--version"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+    }
+    true
+}
+
+/// Renders `.github/workflows/ci.yml` deterministically from [`JOBS`].
+pub(crate) fn render_workflow() -> String {
+    let mut out = String::new();
+    out.push_str("# Generated by `cargo xtask ci --write-workflow`. Do not edit by hand.\n");
+    out.push_str("name: CI\n\n");
+    out.push_str("on:\n");
+    out.push_str("  pull_request:\n");
+    out.push_str("  push:\n");
+    out.push_str("    branches:\n");
+    out.push_str("      - main\n\n");
+    out.push_str("permissions:\n");
+    out.push_str("  contents: read\n\n");
+    out.push_str("concurrency:\n");
+    out.push_str("  group: ci-${{ github.event.pull_request.number || github.ref }}\n");
+    out.push_str("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n\n");
+    out.push_str("env:\n");
+    out.push_str("  CARGO_TERM_COLOR: always\n\n");
+    out.push_str("defaults:\n");
+    out.push_str("  run:\n");
+    out.push_str("    shell: bash\n\n");
+    out.push_str("jobs:\n");
+
+    for job in JOBS {
+        out.push_str(&format!("  {}:\n", job.id));
+        out.push_str(&format!("    runs-on: {}\n", job.os.runner()));
+        out.push_str(&format!("    timeout-minutes: {}\n", job.timeout_minutes));
+        out.push_str("    steps:\n");
+        out.push_str(
+            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n",
+        );
+        out.push_str("        with:\n");
+        out.push_str("          persist-credentials: false\n");
+        out.push_str("          fetch-depth: 0\n");
+        out.push_str(
+            "      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1\n",
+        );
+        out.push_str("        with:\n");
+        out.push_str("          build-warnings: \"\"\n");
+        out.push_str("          rustflags: \"\"\n");
+        out.push_str("          cache-save-if: ${{ github.ref == 'refs/heads/main' }}\n");
+
+        for step in job.steps {
+            out.push('\n');
+            match step {
+                Step::Shell { name, run, env, .. } => {
+                    out.push_str(&format!("      - name: {name}\n"));
+                    if !env.is_empty() {
+                        out.push_str("        env:\n");
+                        for (k, v) in *env {
+                            out.push_str(&format!("          {k}: \"{v}\"\n"));
+                        }
+                    }
+                    out.push_str(&format!("        run: {run}\n"));
+                }
+                Step::Action {
+                    uses,
+                    comment,
+                    with,
+                    ..
+                } => {
+                    out.push_str(&format!("      - uses: {uses} # {comment}\n"));
+                    if !with.is_empty() {
+                        out.push_str("        with:\n");
+                        for (k, v) in *with {
+                            out.push_str(&format!("          {k}: {v}\n"));
+                        }
+                    }
+                }
+                Step::CiContainer { name, run } => {
+                    out.push_str(&format!("      - name: {name}\n"));
+                    out.push_str(&format!("        run: {run}\n"));
+                }
+            }
+        }
+        out.push('\n');
+    }
+
+    let needed: Vec<&str> = JOBS.iter().map(|j| j.id).collect();
+    out.push_str("  ok:\n");
+    out.push_str("    if: always()\n");
+    out.push_str(&format!("    needs: [{}]\n", needed.join(", ")));
+    out.push_str("    runs-on: ubuntu-26.04\n");
+    out.push_str("    timeout-minutes: 5\n");
+    out.push_str("    steps:\n");
+    out.push_str("      - name: every job passed\n");
+    out.push_str("        env:\n");
+    out.push_str("          NEEDS: ${{ toJSON(needs) }}\n");
+    out.push_str("        run: |\n");
+    out.push_str(
+        "          jq -r 'to_entries[] | \"\\(.key): \\(.value.result)\"' <<< \"$NEEDS\"\n",
+    );
+    out.push_str("          jq -e 'all(to_entries[]; .value.result == \"success\")' <<< \"$NEEDS\" > /dev/null\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn committed_ci_workflow_matches_generated_table() {
+        let root = workspace_root().unwrap();
+        let path = root.join(".github/workflows/ci.yml");
+        let committed = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+            panic!(
+                "missing {}: {err}; run `cargo xtask ci --write-workflow`",
+                path.display()
+            )
+        });
+        assert_eq!(
+            committed,
+            render_workflow(),
+            "`.github/workflows/ci.yml` drifted from `xtask/src/ci.rs`; run `cargo xtask ci --write-workflow`"
+        );
+    }
+}

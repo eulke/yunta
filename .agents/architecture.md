@@ -1,84 +1,31 @@
 # Architecture
 
-How Yunta's crates fit and what every run guarantees.
+Yunta separates pure workflow semantics, operating-system confinement, provider protocol drivers, daemon state and replay, and Surco-rendered interfaces across distinct crates with checked dependency boundaries.
 
-## A run
+## Workspace crates
 
-`check` refuses what cannot run. The run loop schedules nodes; a task's cycle opens sessions on a provider runtime, each in a pooled checkout. Fence and broker judge writes; close judges the diff. Criteria decide a task; an agent's word is never evidence. Every fact is in the log.
-
-## Crates
-
-| Crate | Owns | Depends on (`[dependencies]`) |
+| Crate | Owns | Depends on |
 |---|---|---|
-| `yunta-surco` | Surco: words, marks, figures, `Doc`, `Surface`, code lexer | nothing in the workspace |
-| `yunta-core` | domain types, the port, shapes, protection | surco |
-| `yunta-sandbox` | OS process confinement from `Confinement` | core |
-| `yunta-storage` | append-only SQLite event log | core |
-| `yunta-replay` | replay, every reading of a run, no IO | core, surco |
-| `yunta-render` | facts and documents in Surco | core, replay, surco |
-| `yunta-adapters` | protocol drivers behind the port | core, render, sandbox, surco |
-| `yunta-mcp-protocol` | MCP as Yunta speaks it | nothing in the workspace |
-| `yunta-engine` | scheduling, the task cycle | core, sandbox, storage, replay, mcp-protocol, surco |
-| `yunta-api` | what interfaces ask of Yunta | core, sandbox, storage, replay, engine, adapters, render, surco |
-| `yunta-mcp` | the control plane an agent asks Yunta through | core, render, api, mcp-protocol, surco |
-| `yunta-ui` | the interface apart from its medium | core, replay, render, api, surco |
-| `yunta-tui` | the application at a terminal | core, ui, surco |
-| `yunta` | the commands | core, replay, render, api, mcp, ui, tui, surco |
-| `yunta-testkit-core` | test scaffolding | core |
-| `yunta-testkit` | whole-run harness | core, testkit-core, storage, adapters, engine, surco |
-| `yunta-testkit-ui` | app test world and walk | core, api, ui, render, surco, testkit-core, testkit |
-| `xtask` | smells, docs checker, schemas | core, surco |
+| `xtask` | Dependency boundary checks, smell ratchet, agent and living doc checks, schema sync, diff-aware `quick` runner, stage checks, and `.github/workflows/ci.yml` generation | nothing in the workspace |
+
+## Architectural boundaries
+
+- Pure domain logic (`yunta-domain`) holds workflow parsing, static checking, expression evaluation, event log types, `fold`, and the `next` scheduler with zero async runtime or I/O dependencies, compiling cleanly for `wasm32-unknown-unknown`.
+- Execution primitives (`yunta-exec`, `yunta-sandbox`, `yunta-providers`, `yunta-workspace`) isolate OS confinement, egress proxy, provider CLI drivers, and hermetic git worktrees behind typed contracts.
+- Presentation crates (`yunta-render`, `yunta-ui`, `yunta-tui`, `yunta-web`, `yunta-desktop`, `yunta-mcp`, and bridges) read protocol views through `yunta-client` and `yunta-protocol` rather than internal engine or domain run state.
+- Surco owns terminal, web, and desktop drawing; Yunta presentation crates build Surco views and never shadow Surco primitive types or depend directly on terminal/window/browser runtimes.
+- Heavy UI hosts (`yunta-desktop`, `yunta-web`) stay out of `[workspace].default-members` so routine builds and `cargo xtask quick` stay fast.
 
 ## Product rules
 
-- The engine derives data and never draws.
-  [test engine/no_adapter_crate_in_engine::the_engine_library_never_links_the_crate_that_draws]
-- What a person reads is a `Doc` a `Surface` draws; new output grows Surco as a principle, a token or a
-  component in `crates/surco`, and what Yunta says with it stands in `crates/render`. [smell escape_outside_paint]
-  [smell glyph_literal_outside_glyphs] [smell state_phrase_outside_words] [smell look_inside_a_block] [review]
-  Paths: `crates/cli/src/**`, `crates/ui/src/**`, `crates/tui/src/**`, `crates/adapters/src/**`,
-  `crates/render/src/**`, `crates/surco/src/**`
-- A richer layer adds no fact: every layer of a stream writes the same text, so a person without color reads
-  all of it. [review]
-  Paths: `crates/surco/src/paint.rs`, `crates/surco/src/surface/**`
-- A command a reader is told to type is spelled once. [smell command_outside_command_rs]
-- A printed sentence carries no dash: a colon explains, a semicolon comes before the hint it ends with.
-  [smell dash_in_prod_strings]
-- Every adapter offers the same features; a gap is a defect.
-  [test adapters/contract]
-- A task session's brief names its task; its contract is read through the run's tools, never copied into the
-  prompt, and what else a node reads its workflow declares.
-  [test engine/run_sessions::a_task_session_reads_its_task_through_its_tools_and_its_check_is_the_close_s]
-- Nothing retries unless an input the failure depends on changed. [test engine/check_retry]
-- A run stops for a person only for intent, an approval they chose or a fix only they can make; mechanical
-  failures go back to the agent, the planner or a wake. [review]
-  Paths: `crates/core/src/events/run/**`, `crates/core/src/expansion.rs`, `crates/engine/src/run/escalation.rs`,
-  `crates/engine/src/run/escalation/**`, `crates/engine/src/run/*gate*.rs`, `crates/engine/src/run/asking.rs`
-- The spec decides what proves a task: a plan or spec that cannot prove the work is refused at handover, never
-  in `check()`, and its gate withholds going on. [test engine/spec_governs_gate]
-- Modes belong to workflows: the engine's code never names one. [smell mode_name_in_prod]
-- A run has one engine: `RunEnv` borrows a hold only `hold_run` makes; a second resume is refused and a dead
-  holder replaced. [test engine/run_guard]
-- One answer pays for one engine: `continue` lifts the token cap only in the engine that took it.
-  [test engine/parked_answers]
-- A follower only reads: past a first open, which sets a log up as every open does, it takes no lock, writes nothing
-  and signals no engine; every reader folds a log by replay's one fold. [test cli/status_follow] [test api/following]
-- What a session says while it works reaches another process only through its run's socket, redacted: the
-  log keeps each note's digest and no words, and only a terminal draws them; the summary a session ends with is
-  its node's outcome. [test engine/run_words] [test cli/run_words]
-- A safety mechanism adds no wall-clock time to a run, the drift check apart. [review]
-  Paths: `crates/core/src/port/policy_broker.rs`, `crates/engine/src/run_tools/policy.rs`, `crates/engine/src/task_cycle/**`, `crates/engine/src/worktree/**`,
-  `crates/adapters/src/**`
+- Every run is confined by an operating-system sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) or explicit machine-level `sandbox: external`; Yunta never silently falls back to an unconfined session. [deps]
+- Every workspace boundary rule between core, worker, presentation, browser, Windows client, and Surco crates holds under `cargo xtask deps --check`. [deps]
+- User-facing documentation stays free of internal agent doc links and maintains the required living manual files. [test xtask/docs]
+- The committed `.github/workflows/ci.yml` matches the single job table in `xtask/src/ci.rs` byte for byte. [test xtask/ci::committed_ci_workflow_matches_generated_table]
 
 ## Cross-cutting
 
-- Engine decisions are deterministic and each effect has one owner: the clock, the environment, the filesystem
-  and git are reached through their boundaries. [smell system_clock_outside_boundary]
-  [smell env_read_outside_boundary] [smell engine_fs_outside_runtime] [smell git_command_outside_git_rs]
-- Two logs with the same facts derive the same state. [test replay/properties]
-- A log an earlier binary wrote still replays. [test replay/logs_from_runs] [test render/older_words]
-- No session writes what an agent CLI loads as configuration, at its own path or through a link the base commit
-  holds; a person may grant the instruction files. [test engine/paths_deny] [test adapters/own_config]
-- Nothing a session's CLI started outlives its session, linked to it or carrying its mark, nor a dead engine's
-  `yunta cancel` or `yunta close`.
-  [test core/process_tree] [test core/process_mark] [test adapters/contract] [test cli/session_ends]
+- Production code forbids `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `exit`, and `dbg_macro`; unit tests exempt the five assertion helpers via `clippy.toml`. [smell let_underscore_in_prod]
+- `yunta-ui` never references internal domain `RunState`, `RunEvent`, `fold`, or `next`, and presentation crates never shadow Surco primitive names (`Doc`, `Screen`, `Piece`, `Element`, `Line`, `Span`, `Cells`). [smell ui_names_run_state] [smell surco_shadow_type]
+- Fold reducers handle every event variant explicitly with zero wildcard `_ =>` arms. [smell wildcard_in_fold]
+- Smell counters never rise above `xtask/smells.baseline` or the `origin/main` merge base. [smell version_words]
