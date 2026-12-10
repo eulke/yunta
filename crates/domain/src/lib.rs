@@ -14,8 +14,11 @@
 //! - `edit`: Span-preserving structural YAML edit operations (`WorkflowEdit`) keeping comments and formatting intact.
 //! - `ingestion`: Normalized work-item envelopes, server routing rules, Ed25519 pack signature verification, untrusted-input policy modes, and gradual adoption levels.
 //! - `knowledge`: Federated knowledge source merging, anti-hijack rules, frontmatter parsing, RBAC filtering, and deterministic byte-budget compilation.
+//! - `learning`: Continuous learning signals, deterministic pre-clustering, Draft PR proposals, and anti-weakening guards.
+//! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
+//! - `rag`: Federated `kind: rag` source configuration, anti-SSRF validation, deterministic replay keys, and chunk capping.
 //! - `workflow`: Workflow AST and parser for all six node kinds.
 //! - `event`: Append-only event log envelope, closed event/public-event enums, typed failures, and JSON Schema registry.
 //! - `check`: Static workflow checker (`CheckRule`), pack contents validator, and walk simulator.
@@ -32,8 +35,11 @@ pub mod fold;
 pub mod id;
 pub mod ingestion;
 pub mod knowledge;
+pub mod learning;
+pub mod metrics;
 pub mod naming;
 pub mod policy;
+pub mod rag;
 pub mod scheduler;
 pub mod workflow;
 pub mod yaml;

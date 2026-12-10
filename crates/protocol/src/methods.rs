@@ -10,6 +10,10 @@ use yunta_domain::event::{Event, Surface};
 use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
 use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
 use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
+use yunta_domain::learning::{
+    LearningCluster, LearningProposal, LearningSignal, ProposedFileChange,
+};
+use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 
@@ -297,6 +301,28 @@ pub enum Method {
     AdoptionStatus,
     #[serde(rename = "adoption.promote")]
     AdoptionPromote,
+
+    // Toggleable organization metrics
+    #[serde(rename = "metrics.summary")]
+    MetricsSummary,
+    #[serde(rename = "metrics.flaky")]
+    MetricsFlaky,
+    #[serde(rename = "metrics.export")]
+    MetricsExport,
+
+    // Continuous learning loop
+    #[serde(rename = "learning.signals")]
+    LearningSignals,
+    #[serde(rename = "learning.proposals")]
+    LearningProposals,
+    #[serde(rename = "learning.dismiss")]
+    LearningDismiss,
+    #[serde(rename = "learning.trigger")]
+    LearningTrigger,
+    #[serde(rename = "learning.purge_run")]
+    LearningPurgeRun,
+    #[serde(rename = "learning.purge_actor")]
+    LearningPurgeActor,
 }
 
 impl Method {
@@ -379,6 +405,15 @@ impl Method {
         Self::IngestionSubmit,
         Self::AdoptionStatus,
         Self::AdoptionPromote,
+        Self::MetricsSummary,
+        Self::MetricsFlaky,
+        Self::MetricsExport,
+        Self::LearningSignals,
+        Self::LearningProposals,
+        Self::LearningDismiss,
+        Self::LearningTrigger,
+        Self::LearningPurgeRun,
+        Self::LearningPurgeActor,
     ];
 
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
@@ -467,6 +502,15 @@ impl Method {
             Self::IngestionSubmit => "ingestion.submit",
             Self::AdoptionStatus => "adoption.status",
             Self::AdoptionPromote => "adoption.promote",
+            Self::MetricsSummary => "metrics.summary",
+            Self::MetricsFlaky => "metrics.flaky",
+            Self::MetricsExport => "metrics.export",
+            Self::LearningSignals => "learning.signals",
+            Self::LearningProposals => "learning.proposals",
+            Self::LearningDismiss => "learning.dismiss",
+            Self::LearningTrigger => "learning.trigger",
+            Self::LearningPurgeRun => "learning.purge_run",
+            Self::LearningPurgeActor => "learning.purge_actor",
         }
     }
 
@@ -518,7 +562,12 @@ impl Method {
             | Self::KnowledgeResolve
             | Self::KnowledgeSearch
             | Self::KnowledgeGet
-            | Self::AdoptionStatus => Role::Viewer,
+            | Self::AdoptionStatus
+            | Self::MetricsSummary
+            | Self::MetricsFlaky
+            | Self::MetricsExport
+            | Self::LearningSignals
+            | Self::LearningProposals => Role::Viewer,
 
             Self::WorkflowSave
             | Self::RunPreflight
@@ -534,7 +583,9 @@ impl Method {
             | Self::EventsAck
             | Self::IngestionSubmit => Role::Runner,
 
-            Self::RunGrant | Self::DecisionNote | Self::DecisionResolve => Role::Approver,
+            Self::RunGrant | Self::DecisionNote | Self::DecisionResolve | Self::LearningDismiss => {
+                Role::Approver
+            }
 
             Self::ProjectInit
             | Self::ProjectAdd
@@ -560,7 +611,10 @@ impl Method {
             | Self::PolicySave
             | Self::AuditExport
             | Self::KnowledgeSync
-            | Self::AdoptionPromote => Role::Admin,
+            | Self::AdoptionPromote
+            | Self::LearningTrigger
+            | Self::LearningPurgeRun
+            | Self::LearningPurgeActor => Role::Admin,
         }
     }
 }
@@ -1085,6 +1139,42 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<AdoptionPromoteParams>(),
             schema_val::<AdoptionStatusView>(),
         ),
+        Method::MetricsSummary => (
+            schema_val::<EmptyParams>(),
+            schema_val::<MetricsSummaryView>(),
+        ),
+        Method::MetricsFlaky => (
+            schema_val::<EmptyParams>(),
+            schema_val::<MetricsFlakyResult>(),
+        ),
+        Method::MetricsExport => (
+            schema_val::<EmptyParams>(),
+            schema_val::<MetricsExportResult>(),
+        ),
+        Method::LearningSignals => (
+            schema_val::<LearningSignalsParams>(),
+            schema_val::<LearningSignalsResult>(),
+        ),
+        Method::LearningProposals => (
+            schema_val::<EmptyParams>(),
+            schema_val::<LearningProposalsResult>(),
+        ),
+        Method::LearningDismiss => (
+            schema_val::<LearningDismissParams>(),
+            schema_val::<LearningProposal>(),
+        ),
+        Method::LearningTrigger => (
+            schema_val::<LearningTriggerParams>(),
+            schema_val::<LearningTriggerResult>(),
+        ),
+        Method::LearningPurgeRun => (
+            schema_val::<LearningPurgeRunParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::LearningPurgeActor => (
+            schema_val::<LearningPurgeActorParams>(),
+            schema_val::<AckResult>(),
+        ),
     }
 }
 
@@ -1502,6 +1592,78 @@ pub struct AdoptionPromoteParams {
     pub project_id: Option<String>,
     pub pack_ref: String,
     pub target_level: u8,
+}
+
+/// Result of `metrics.flaky`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MetricsFlakyResult {
+    pub tests: Vec<FlakyTestRecord>,
+}
+
+/// Result of `metrics.export` (Prometheus exposition text + JSON summary).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MetricsExportResult {
+    pub prometheus: String,
+    pub summary: MetricsSummaryView,
+}
+
+/// Parameters for `learning.signals`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningSignalsParams {
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Result of `learning.signals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningSignalsResult {
+    pub signals: Vec<LearningSignal>,
+    pub clusters: Vec<LearningCluster>,
+}
+
+/// Result of `learning.proposals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningProposalsResult {
+    pub proposals: Vec<LearningProposal>,
+}
+
+/// Parameters for `learning.dismiss`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningDismissParams {
+    pub proposal_id: String,
+    #[serde(default)]
+    pub cooldown_ms: Option<i64>,
+}
+
+/// Parameters for `learning.trigger` (with optional explicit proposed changes for guard evaluation).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningTriggerParams {
+    #[serde(default)]
+    pub target_source_id: Option<String>,
+    #[serde(default)]
+    pub changes: Vec<ProposedFileChange>,
+}
+
+/// Result of `learning.trigger`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningTriggerResult {
+    pub clusters_considered: usize,
+    pub proposals_opened: Vec<LearningProposal>,
+    pub skipped_cooldown: usize,
+}
+
+/// Parameters for `learning.purge_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningPurgeRunParams {
+    pub run_id: RunId,
+}
+
+/// Parameters for `learning.purge_actor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LearningPurgeActorParams {
+    pub actor_id: String,
 }
 
 #[cfg(test)]

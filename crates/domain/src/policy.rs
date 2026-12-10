@@ -16,6 +16,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ingestion::{UntrustedMode, MAX_ADOPTION_LEVEL};
+use crate::metrics::ActorAttributionCeiling;
+
+/// Default maximum retention window in days for organization metrics (`90` days).
+pub const DEFAULT_METRICS_RETENTION_DAYS: u32 = 90;
+
+/// Default maximum retention window in days for learning signals (`90` days).
+pub const DEFAULT_LEARNING_RETENTION_DAYS: u32 = 90;
 
 /// Execution placement policy for a project.
 #[derive(
@@ -116,6 +123,27 @@ pub struct OrgPolicy {
     /// Upper ceiling for gradual adoption level (`0..=3`).
     #[serde(default = "default_max_adoption")]
     pub adoption_max_level: u8,
+    /// Whether individual projects may set `metrics.enabled: false`.
+    #[serde(default = "default_true")]
+    pub metrics_allow_project_opt_out: bool,
+    /// Metric quadrant names hidden from non-authorized viewers (e.g. `["economics"]`).
+    #[serde(default)]
+    pub metrics_groups_deny: Vec<String>,
+    /// Maximum retention days for organization metrics.
+    #[serde(default = "default_retention_days")]
+    pub metrics_retention_max_days: u32,
+    /// Privacy ceiling for actor attribution in metrics and learning signals.
+    #[serde(default)]
+    pub actor_attribution_ceiling: ActorAttributionCeiling,
+    /// Maximum retention days for learning signals.
+    #[serde(default = "default_retention_days")]
+    pub learning_retention_max_days: u32,
+    /// Whether raw PR/review comments may enter learning signals (default `false`).
+    #[serde(default)]
+    pub learning_raw_comments_allowed: bool,
+    /// Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.
+    #[serde(default)]
+    pub rag_allow_untrusted_with_edit: bool,
 }
 
 const fn default_true() -> bool {
@@ -124,6 +152,10 @@ const fn default_true() -> bool {
 
 const fn default_max_adoption() -> u8 {
     MAX_ADOPTION_LEVEL
+}
+
+const fn default_retention_days() -> u32 {
+    DEFAULT_METRICS_RETENTION_DAYS
 }
 
 impl Default for OrgPolicy {
@@ -153,6 +185,13 @@ impl Default for OrgPolicy {
             packs_require_signature: false,
             packs_publisher_keys: BTreeMap::new(),
             adoption_max_level: MAX_ADOPTION_LEVEL,
+            metrics_allow_project_opt_out: true,
+            metrics_groups_deny: Vec::new(),
+            metrics_retention_max_days: DEFAULT_METRICS_RETENTION_DAYS,
+            actor_attribution_ceiling: ActorAttributionCeiling::None,
+            learning_retention_max_days: DEFAULT_LEARNING_RETENTION_DAYS,
+            learning_raw_comments_allowed: false,
+            rag_allow_untrusted_with_edit: false,
         }
     }
 }
@@ -210,6 +249,22 @@ impl OrgPolicy {
                 self.packs_publisher_keys.clone()
             },
             adoption_max_level: self.adoption_max_level.min(lower.adoption_max_level),
+            metrics_allow_project_opt_out: self.metrics_allow_project_opt_out
+                && lower.metrics_allow_project_opt_out,
+            metrics_groups_deny: union_lists(&self.metrics_groups_deny, &lower.metrics_groups_deny),
+            metrics_retention_max_days: self
+                .metrics_retention_max_days
+                .min(lower.metrics_retention_max_days),
+            actor_attribution_ceiling: self
+                .actor_attribution_ceiling
+                .min(lower.actor_attribution_ceiling),
+            learning_retention_max_days: self
+                .learning_retention_max_days
+                .min(lower.learning_retention_max_days),
+            learning_raw_comments_allowed: self.learning_raw_comments_allowed
+                && lower.learning_raw_comments_allowed,
+            rag_allow_untrusted_with_edit: self.rag_allow_untrusted_with_edit
+                && lower.rag_allow_untrusted_with_edit,
         }
     }
 

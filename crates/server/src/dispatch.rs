@@ -22,13 +22,14 @@ use yunta_protocol::methods::{
     DecisionNoteParams, DecisionResolveParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams,
     EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
     InitializeResult, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
-    KnowledgeSourcesResult, KnowledgeSyncParams, PackParams, PolicySaveParams, ProjectParams,
-    RunGrantParams, RunIdParams, RunListParams, RunRequest, RunResumeParams, RunStatsParams,
-    ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
-    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
-    WebhookNameParams, WebhookSetParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
-    PROTOCOL_VERSION,
+    KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
+    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, PackParams,
+    PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams, RunRequest,
+    RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams,
+    ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
+    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{DaemonStatusView, Page, RunChange, WorkflowPlace};
@@ -318,6 +319,9 @@ impl Dispatcher {
                 ];
                 if active_policy.as_ref().is_none_or(|p| p.metrics_allowed) {
                     capabilities.push(Capability::Metrics);
+                }
+                if active_policy.as_ref().is_none_or(|p| p.learning_allowed) {
+                    capabilities.push(Capability::Learning);
                 }
                 if active_policy.is_some() {
                     capabilities.push(Capability::Policy);
@@ -1135,6 +1139,53 @@ impl Dispatcher {
                 let p: AdoptionPromoteParams = parse_params(params)?;
                 let active_policy = self.policy.active_policy();
                 to_val(self.engine.adoption_promote(&p, active_policy.as_ref())?)
+            }
+            "metrics.summary" => {
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.metrics_summary(active_policy.as_ref())?)
+            }
+            "metrics.flaky" => {
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.metrics_flaky(active_policy.as_ref())?)
+            }
+            "metrics.export" => {
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.metrics_export(active_policy.as_ref())?)
+            }
+            "learning.signals" => {
+                let p: LearningSignalsParams = parse_params(params)?;
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.learning_signals(&p, active_policy.as_ref())?)
+            }
+            "learning.proposals" => {
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.learning_proposals(active_policy.as_ref())?)
+            }
+            "learning.dismiss" => {
+                let p: LearningDismissParams = parse_params(params)?;
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.learning_dismiss(&p, active_policy.as_ref())?)
+            }
+            "learning.trigger" => {
+                let p: LearningTriggerParams = parse_params(params)?;
+                let active_policy = self.policy.active_policy();
+                to_val(self.engine.learning_trigger(&p, active_policy.as_ref())?)
+            }
+            "learning.purge_run" => {
+                let p: LearningPurgeRunParams = parse_params(params)?;
+                let purged = self.engine.learning_purge_run(&p.run_id)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(format!("purged {purged} learning signals")),
+                })
+            }
+            "learning.purge_actor" => {
+                let p: LearningPurgeActorParams = parse_params(params)?;
+                let purged = self.engine.learning_purge_actor(&p.actor_id)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(format!("purged {purged} learning signals")),
+                })
             }
             other => Err(ProtocolError::invalid(
                 "unknown_method",
