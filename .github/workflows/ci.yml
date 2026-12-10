@@ -71,7 +71,7 @@ jobs:
         run: for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-slack yunta-testkit yunta xtask; do echo "::group::cargo check -p $crate"; cargo check -p "$crate" --locked; echo "::endgroup::"; done
 
       - name: browser-capable crates compile for wasm32
-        run: for crate in yunta-domain yunta-protocol yunta-client yunta-render yunta-ui; do cargo check -p "$crate" --target wasm32-unknown-unknown --locked; done
+        run: for crate in yunta-domain yunta-protocol yunta-client yunta-render yunta-ui yunta-web; do cargo check -p "$crate" --target wasm32-unknown-unknown --locked; done
 
       - name: workflows pass actionlint
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
@@ -139,6 +139,27 @@ jobs:
       - name: workspace unit, integration, and property tests
         run: cargo test --workspace --locked
 
+  web:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: wasm32-unknown-unknown
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: test yunta-web static pages and fragua drawing parity
+        run: cargo test -p yunta-web --locked
+
+      - name: build release wasm32 web bundle and verify 2 MiB gzip ceiling
+        run: cargo xtask web
+
   windows-client:
     runs-on: windows-latest
     timeout-minutes: 15
@@ -161,7 +182,7 @@ jobs:
 
   ok:
     if: always()
-    needs: [lint, test-linux, test-linux-container, test-macos, windows-client]
+    needs: [lint, test-linux, test-linux-container, test-macos, web, windows-client]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

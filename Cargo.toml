@@ -16,6 +16,7 @@ members = [
     "crates/render",
     "crates/ui",
     "crates/tui",
+    "crates/web",
     "crates/mcp",
     "crates/bridge-github",
     "crates/bridge-slack",
@@ -75,12 +76,13 @@ yunta-client = { path = "crates/client" }
 yunta-render = { path = "crates/render" }
 yunta-ui = { path = "crates/ui" }
 yunta-tui = { path = "crates/tui" }
+yunta-web = { path = "crates/web" }
 yunta-mcp = { path = "crates/mcp" }
 yunta-bridge-github = { path = "crates/bridge-github" }
 yunta-bridge-slack = { path = "crates/bridge-slack" }
 yunta-testkit = { path = "crates/testkit" }
 
-base64 = "0.23"
+base64 = "0.22"
 ed25519-compact = { version = "2", default-features = false }
 # 0.4.22 is the first release whose character class never matches `/` under
 # literal separators.
@@ -95,12 +97,13 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-surco-tokens = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
-surco-core = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
-surco-cli = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129", default-features = false }
-surco-markdown = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
-surco-tui = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
-surco-test = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
+surco-tokens = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
+surco-core = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
+surco-cli = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264", default-features = false }
+surco-markdown = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
+surco-tui = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
+surco-web = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
+surco-test = { git = "https://github.com/eulke/surco", rev = "4b46c71722c7d3e3502bbc5d217a43036bbb1264" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }

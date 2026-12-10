@@ -148,7 +148,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "browser-capable crates compile for wasm32",
-                run: "for crate in yunta-domain yunta-protocol yunta-client yunta-render yunta-ui; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
+                run: "for crate in yunta-domain yunta-protocol yunta-client yunta-render yunta-ui yunta-web; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
                 env: &[],
                 portable: true,
             },
@@ -215,6 +215,26 @@ pub(crate) const JOBS: &[Job] = &[
                 run: "cargo test --workspace --locked",
                 env: &[],
                 portable: false,
+            },
+        ],
+    },
+    Job {
+        id: "web",
+        os: Os::Linux,
+        timeout_minutes: 15,
+        extra_targets: "wasm32-unknown-unknown",
+        steps: &[
+            Step::Shell {
+                name: "test yunta-web static pages and fragua drawing parity",
+                run: "cargo test -p yunta-web --locked",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "build release wasm32 web bundle and verify 2 MiB gzip ceiling",
+                run: "cargo xtask web",
+                env: &[],
+                portable: true,
             },
         ],
     },

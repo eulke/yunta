@@ -11,6 +11,7 @@
 //! - `quick`: diff-aware verification over the affected crate subgraph.
 //! - `schema`: JSON Schema emission and freshness verification for public types.
 //! - `smells`: source and prose smell ratchet over the repository tree.
+//! - `web`: release `wasm32` browser bundle build and compressed weight verification.
 
 mod canary;
 mod ci;
@@ -21,6 +22,7 @@ mod phase;
 mod quick;
 mod schema;
 mod smells;
+mod web;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -44,6 +46,7 @@ fn main() -> ExitCode {
                 .collect::<Vec<_>>(),
         ),
         ["quick"] => quick::run(),
+        ["web"] => web::run(),
         ["phase", id] => phase::run(id),
         ["ci", rest @ ..] => ci::run(rest),
         _ => Err(

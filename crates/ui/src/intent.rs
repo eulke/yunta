@@ -7,8 +7,9 @@
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
-    DecisionGetParams, DecisionNoteParams, DecisionResolveParams, Method, RunGrantParams,
-    RunRequest, RunResumeParams, SessionMessageParams,
+    ConfigSaveParams, DecisionGetParams, DecisionNoteParams, DecisionResolveParams, Method,
+    PolicySaveParams, PolicyStatusView, RunGrantParams, RunRequest, RunResumeParams,
+    SessionMessageParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::views::{
     DaemonStatusView, DecisionView, ProviderStatusView, RunView, VoiceMessage, WorkflowSourceView,
@@ -35,6 +36,10 @@ pub enum Effect {
     SyncRun { run_id: RunId },
     GetDaemonStatus,
     GetProviderStatus,
+    SaveWorkflow(WorkflowSaveParams),
+    SaveConfig(ConfigSaveParams),
+    GetPolicyStatus,
+    SavePolicy(PolicySaveParams),
 }
 
 impl Effect {
@@ -59,6 +64,10 @@ impl Effect {
             Self::SyncRun { .. } => Method::RunSync,
             Self::GetDaemonStatus => Method::DaemonStatus,
             Self::GetProviderStatus => Method::ProviderStatus,
+            Self::SaveWorkflow(_) => Method::WorkflowSave,
+            Self::SaveConfig(_) => Method::ConfigSave,
+            Self::GetPolicyStatus => Method::PolicyStatus,
+            Self::SavePolicy(_) => Method::PolicySave,
         }
     }
 }
@@ -85,5 +94,8 @@ pub enum News {
         run_id: RunId,
         decision_id: DecisionId,
     },
+    WorkflowSaved(WorkflowSaveResult),
+    ConfigSaved,
+    PolicyStatusLoaded(PolicyStatusView),
     Error(ProtocolError),
 }

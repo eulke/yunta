@@ -100,6 +100,8 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
     let mut content_length: usize = 0;
     let mut auth_header: Option<String> = None;
     let mut surface_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
 
     loop {
         let mut header_line = String::new();
@@ -117,6 +119,8 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
                 "content-length" => content_length = val.parse().unwrap_or(0),
                 "authorization" => auth_header = Some(val),
                 "x-yunta-surface" => surface_header = Some(val),
+                "host" => host_header = Some(val),
+                "origin" => origin_header = Some(val),
                 _ => {}
             }
         }
@@ -139,7 +143,43 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
         return;
     }
 
-    match (http_method, path) {
+    let (clean_path, query) = path.split_once('?').unwrap_or((path, ""));
+
+    match (http_method, clean_path) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            if !is_loopback_host_and_origin(host_header.as_deref(), origin_header.as_deref()) {
+                // best-effort: refuse foreign Host or Origin on loopback web UI.
+                let _ = write_http_response(
+                    &mut write_half,
+                    "403 Forbidden",
+                    "application/json",
+                    b"{\"error\":\"foreign host or origin refused\"}",
+                )
+                .await;
+                return;
+            }
+            if let Some(tok) = query_param(query, "token") {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+                    .unwrap_or(0);
+                if let Err(err) = disp.tokens().authenticate(tok, now_ms) {
+                    let payload = serde_json::to_vec(&err).unwrap_or_default();
+                    // best-effort: reject spent/invalid single-use web token.
+                    let _ = write_http_response(
+                        &mut write_half,
+                        "401 Unauthorized",
+                        "application/json",
+                        &payload,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let html = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Yunta</title></head>\n<body><div id=\"surco-root\">Yunta web workspace ready. Run <code>cargo xtask web</code> to build the WebAssembly bundle.</div></body>\n</html>\n";
+            // best-effort: serve web entry page with strict CSP.
+            let _ = write_web_html_response(&mut write_half, "200 OK", html.as_bytes()).await;
+        }
         ("GET", "/healthz") => {
             let health = json!({
                 "ok": true,
@@ -239,6 +279,17 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
             }
         }
         ("POST", "/rpc") => {
+            if !is_loopback_host_and_origin(host_header.as_deref(), origin_header.as_deref()) {
+                // best-effort: refuse cross-origin browser requests to /rpc.
+                let _ = write_http_response(
+                    &mut write_half,
+                    "403 Forbidden",
+                    "application/json",
+                    b"{\"error\":\"foreign host or origin refused\"}",
+                )
+                .await;
+                return;
+            }
             let surface = match surface_header.as_deref() {
                 Some("mcp") => Surface::Mcp,
                 Some("tui") => Surface::Tui,
@@ -340,6 +391,57 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
             .await;
         }
     }
+}
+
+async fn write_web_html_response(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(body).await?;
+    writer.flush().await
+}
+
+fn is_loopback_host_and_origin(host: Option<&str>, origin: Option<&str>) -> bool {
+    if let Some(h) = host {
+        let lower = h.trim().to_ascii_lowercase();
+        let allowed = lower == "127.0.0.1"
+            || lower.starts_with("127.0.0.1:")
+            || lower == "localhost"
+            || lower.starts_with("localhost:")
+            || lower == "[::1]"
+            || lower.starts_with("[::1]:");
+        if !allowed {
+            return false;
+        }
+    }
+    if let Some(o) = origin {
+        let lower = o.trim().to_ascii_lowercase();
+        let allowed = lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://localhost")
+            || lower.starts_with("https://127.0.0.1")
+            || lower.starts_with("https://localhost");
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
+fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 async fn write_http_response(

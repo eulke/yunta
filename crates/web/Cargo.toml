@@ -1,0 +1,23 @@
+[package]
+name = "yunta-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "WebAssembly browser host mounting YuntaApp over surco-web with zero direct JS or DOM bindings."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+surco-core.workspace = true
+surco-web.workspace = true
+yunta-client = { workspace = true, features = ["browser"] }
+yunta-domain.workspace = true
+yunta-protocol.workspace = true
+yunta-render.workspace = true
+yunta-ui.workspace = true
+
+[lints]
+workspace = true

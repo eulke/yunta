@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use surco_cli::{ColorWhen, EnvNames, TerminalEnv};
 use surco_core::{Leaving, Mailbox, Performs};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{Method, PolicyStatusView, WorkflowSaveResult};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionView, Page, ProviderStatusView, RunView, WorkflowSourceView,
     WorkflowSummaryView,
@@ -168,6 +168,31 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             Ok(val) => decode_news::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded),
             Err(e) => News::Error(e),
         },
+        Effect::SaveWorkflow(p) => {
+            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
+            match transport.invoke(method, params).await {
+                Ok(val) => decode_news::<WorkflowSaveResult>(val, News::WorkflowSaved),
+                Err(e) => News::Error(e),
+            }
+        }
+        Effect::SaveConfig(p) => {
+            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
+            match transport.invoke(method, params).await {
+                Ok(_) => News::ConfigSaved,
+                Err(e) => News::Error(e),
+            }
+        }
+        Effect::GetPolicyStatus => match transport.invoke(method, json!({})).await {
+            Ok(val) => decode_news::<PolicyStatusView>(val, News::PolicyStatusLoaded),
+            Err(e) => News::Error(e),
+        },
+        Effect::SavePolicy(p) => {
+            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
+            match transport.invoke(method, params).await {
+                Ok(val) => decode_news::<PolicyStatusView>(val, News::PolicyStatusLoaded),
+                Err(e) => News::Error(e),
+            }
+        }
     }
 }
 
