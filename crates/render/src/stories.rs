@@ -245,6 +245,7 @@ pub fn all_stories() -> Vec<Story> {
         request: Some("Add global flag for packs".into()),
         base_sha: "abc1234".into(),
         head_commit: "def5678".into(),
+        branch: Some("feature/packs-global-flag".into()),
         route: RouteView {
             nodes: vec![
                 NodeRouteView {

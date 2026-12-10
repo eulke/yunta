@@ -111,6 +111,10 @@ pub struct RunState {
     pub expired_decisions: BTreeSet<DecisionId>,
     pub total_node_visits: u32,
     pub writer_lease_held_by: Option<NodePath>,
+    #[serde(default)]
+    pub bound_branch: Option<String>,
+    #[serde(default)]
+    pub knowledge_pins: BTreeMap<String, String>,
 }
 
 impl Default for RunState {
@@ -145,6 +149,8 @@ impl Default for RunState {
             expired_decisions: BTreeSet::new(),
             total_node_visits: 0,
             writer_lease_held_by: None,
+            bound_branch: None,
+            knowledge_pins: BTreeMap::new(),
         }
     }
 }
@@ -455,8 +461,12 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.active_leases.remove(lease_id);
             state.writer_lease_held_by = None;
         }
-        EventBody::BranchBound { .. } => {}
-        EventBody::BranchRebound { .. } => {}
+        EventBody::BranchBound { branch_name, .. } => {
+            state.bound_branch = Some(branch_name.clone());
+        }
+        EventBody::BranchRebound { new_branch, .. } => {
+            state.bound_branch = Some(new_branch.clone());
+        }
         EventBody::CommitRecorded { sha, .. } => {
             state.head_commit = sha.clone();
         }
@@ -467,7 +477,15 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::EnvironmentProvisioned { .. } => {}
         EventBody::EnvironmentReleased { .. } => {}
         EventBody::FlakeDiagnosed { .. } => {}
-        EventBody::KnowledgeConsulted { .. } => {}
+        EventBody::KnowledgeConsulted {
+            source_id,
+            result_digest,
+            ..
+        } => {
+            state
+                .knowledge_pins
+                .insert(source_id.to_string(), result_digest.to_string());
+        }
         EventBody::PullRequestOpened { .. } => {}
         EventBody::PullRequestChanged { .. } => {}
         EventBody::HookStarted { .. } => {}

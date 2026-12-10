@@ -13,6 +13,7 @@ use surco_core::{
 };
 use yunta_domain::edit::WorkflowEdit;
 use yunta_domain::id::{GateId, OptionId};
+use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     ConfigSaveParams, DecisionGetParams, PolicyStatusView, RunRequest, SessionMessageParams,
@@ -84,6 +85,7 @@ pub struct YuntaApp {
     pub daemon_status: Option<DaemonStatusView>,
     pub providers: Vec<ProviderStatusView>,
     pub policy_status: Option<PolicyStatusView>,
+    pub knowledge_sources: Vec<KnowledgeSourceSpec>,
     pub project_config_source: String,
     pub work_filter: String,
     pub settings_scope: SettingsScope,
@@ -120,6 +122,7 @@ impl YuntaApp {
             daemon_status: None,
             providers: Vec::new(),
             policy_status: None,
+            knowledge_sources: Vec::new(),
             project_config_source: String::new(),
             work_filter: String::new(),
             settings_scope: SettingsScope::Person,
@@ -293,6 +296,10 @@ impl YuntaApp {
             }
             News::PolicyStatusLoaded(policy) => {
                 self.policy_status = Some(policy);
+                Step::handled()
+            }
+            News::KnowledgeSourcesLoaded(sources) => {
+                self.knowledge_sources = sources;
                 Step::handled()
             }
             News::Error(err) => {
@@ -1034,7 +1041,7 @@ impl YuntaApp {
     }
 
     fn build_knowledge_screen(&self) -> Screen {
-        let doc = render_knowledge_doc(self.policy_status.as_ref());
+        let doc = render_knowledge_doc(self.policy_status.as_ref(), &self.knowledge_sources);
         let screen = Screen::new(Region::new(doc))
             .title("Yunta")
             .trail(["Knowledge"])

@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
-use yunta_domain::document::{Part, Passage, Receipt};
+use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt};
 use yunta_domain::event::{Event, Surface};
 use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
+use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 
 use crate::error::ErrorCode;
@@ -271,6 +273,20 @@ pub enum Method {
     PolicySave,
     #[serde(rename = "audit.export")]
     AuditExport,
+
+    // Workspace naming and federated knowledge
+    #[serde(rename = "workspace.preview")]
+    WorkspacePreview,
+    #[serde(rename = "knowledge.sources")]
+    KnowledgeSources,
+    #[serde(rename = "knowledge.resolve")]
+    KnowledgeResolve,
+    #[serde(rename = "knowledge.search")]
+    KnowledgeSearch,
+    #[serde(rename = "knowledge.get")]
+    KnowledgeGet,
+    #[serde(rename = "knowledge.sync")]
+    KnowledgeSync,
 }
 
 impl Method {
@@ -344,6 +360,12 @@ impl Method {
         Self::PolicyStatus,
         Self::PolicySave,
         Self::AuditExport,
+        Self::WorkspacePreview,
+        Self::KnowledgeSources,
+        Self::KnowledgeResolve,
+        Self::KnowledgeSearch,
+        Self::KnowledgeGet,
+        Self::KnowledgeSync,
     ];
 
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
@@ -423,6 +445,12 @@ impl Method {
             Self::PolicyStatus => "policy.status",
             Self::PolicySave => "policy.save",
             Self::AuditExport => "audit.export",
+            Self::WorkspacePreview => "workspace.preview",
+            Self::KnowledgeSources => "knowledge.sources",
+            Self::KnowledgeResolve => "knowledge.resolve",
+            Self::KnowledgeSearch => "knowledge.search",
+            Self::KnowledgeGet => "knowledge.get",
+            Self::KnowledgeSync => "knowledge.sync",
         }
     }
 
@@ -468,7 +496,12 @@ impl Method {
             | Self::ScheduleList
             | Self::EventsSince
             | Self::WebhookList
-            | Self::PolicyStatus => Role::Viewer,
+            | Self::PolicyStatus
+            | Self::WorkspacePreview
+            | Self::KnowledgeSources
+            | Self::KnowledgeResolve
+            | Self::KnowledgeSearch
+            | Self::KnowledgeGet => Role::Viewer,
 
             Self::WorkflowSave
             | Self::RunPreflight
@@ -507,7 +540,8 @@ impl Method {
             | Self::WebhookSet
             | Self::WebhookRemove
             | Self::PolicySave
-            | Self::AuditExport => Role::Admin,
+            | Self::AuditExport
+            | Self::KnowledgeSync => Role::Admin,
         }
     }
 }
@@ -983,6 +1017,30 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<AuditExportParams>(),
             schema_val::<AuditExportPage>(),
         ),
+        Method::WorkspacePreview => (
+            schema_val::<WorkspacePreviewParams>(),
+            schema_val::<ResolvedWorkspaceNames>(),
+        ),
+        Method::KnowledgeSources => (
+            schema_val::<EmptyParams>(),
+            schema_val::<KnowledgeSourcesResult>(),
+        ),
+        Method::KnowledgeResolve => (
+            schema_val::<KnowledgeResolveParams>(),
+            schema_val::<KnowledgeResolveResult>(),
+        ),
+        Method::KnowledgeSearch => (
+            schema_val::<KnowledgeSearchParams>(),
+            schema_val::<KnowledgeSearchResult>(),
+        ),
+        Method::KnowledgeGet => (
+            schema_val::<KnowledgeGetParams>(),
+            schema_val::<KnowledgeGetResult>(),
+        ),
+        Method::KnowledgeSync => (
+            schema_val::<KnowledgeSyncParams>(),
+            schema_val::<KnowledgeSyncResult>(),
+        ),
     }
 }
 
@@ -1240,6 +1298,118 @@ pub struct AuditExportPage {
     pub records: Vec<AuditRecord>,
     pub jsonl: String,
     pub next_seq: u64,
+}
+
+/// Parameters for `workspace.preview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspacePreviewParams {
+    #[serde(default)]
+    pub config: WorkspaceNamingConfig,
+    #[serde(default)]
+    pub context: NamingContext,
+    #[serde(default)]
+    pub existing_branches: Vec<String>,
+    #[serde(default)]
+    pub existing_worktrees: Vec<String>,
+}
+
+/// Result of `knowledge.sources`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeSourcesResult {
+    pub sources: Vec<KnowledgeSourceSpec>,
+}
+
+/// Parameters for `knowledge.resolve`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeResolveParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub actor_groups: Vec<String>,
+    #[serde(default)]
+    pub attributes: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub budget_bytes: Option<usize>,
+}
+
+/// Result of `knowledge.resolve` with compiled markdown and pinned source provenance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeResolveResult {
+    pub compiled: CompiledKnowledge,
+    pub pins: Vec<KnowledgePin>,
+}
+
+/// Parameters for `knowledge.search`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeSearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub actor_groups: Vec<String>,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// One RBAC-authorized search hit returned by `knowledge.search` and `search_knowledge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeSearchHit {
+    pub source_id: String,
+    pub path: String,
+    pub precedence: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_sha: Option<String>,
+    pub snippet: String,
+    pub score: u32,
+}
+
+/// Result of `knowledge.search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeSearchResult {
+    pub hits: Vec<KnowledgeSearchHit>,
+}
+
+/// Parameters for `knowledge.get` and `read_knowledge` (1-based line-range slicing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeGetParams {
+    pub source_id: String,
+    pub path: String,
+    #[serde(default)]
+    pub start_line: Option<usize>,
+    #[serde(default)]
+    pub max_lines: Option<usize>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub actor_groups: Vec<String>,
+}
+
+/// Result of `knowledge.get` and `read_knowledge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeGetResult {
+    pub source_id: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_sha: Option<String>,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub total_lines: usize,
+    pub content: String,
+}
+
+/// Parameters for `knowledge.sync`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeSyncParams {
+    #[serde(default)]
+    pub source_id: Option<String>,
+}
+
+/// Result of `knowledge.sync`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KnowledgeSyncResult {
+    pub synced: Vec<KnowledgePin>,
 }
 
 #[cfg(test)]

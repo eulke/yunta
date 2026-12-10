@@ -910,7 +910,21 @@ pub struct Receipt {
     pub tokens: TokenTotals,
     #[serde(default)]
     pub cited_objects: Vec<Digest>,
+    #[serde(default)]
+    pub knowledge_pins: Vec<KnowledgePin>,
     pub created_at: Timestamp,
+}
+
+/// Pinned provenance record for one knowledge source consulted during a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KnowledgePin {
+    pub source_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub pinned_sha: Option<String>,
+    #[serde(default)]
+    pub doc_count: usize,
 }
 
 impl Receipt {
@@ -925,6 +939,7 @@ impl Receipt {
             sessions: Vec::new(),
             tokens: TokenTotals::default(),
             cited_objects: vec![Digest::example()],
+            knowledge_pins: Vec::new(),
             created_at: Timestamp::example(),
         }
     }

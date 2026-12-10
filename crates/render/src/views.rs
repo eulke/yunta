@@ -53,6 +53,9 @@ pub fn render_run_status(run: &RunView) -> Doc {
                 run.usage.cache_hit_rate * 100.0
             ),
         );
+    if let Some(branch) = &run.branch {
+        facts = facts.push_if("branch", branch);
+    }
     if let Some(reason) = &run.stop_reason {
         facts = facts.push_if("stopped", stop_reason_label(reason));
     }
@@ -338,6 +341,13 @@ pub fn render_receipt(receipt: &Receipt) -> Doc {
         fields = fields.push_if(
             "accepted without evidence",
             receipt.accepted_without_evidence.len().to_string(),
+        );
+    }
+    for pin in &receipt.knowledge_pins {
+        let sha = pin.pinned_sha.as_deref().unwrap_or("local");
+        fields = fields.push_if(
+            format!("knowledge {}", pin.source_id),
+            format!("{} ({}, {} docs)", sha, pin.kind, pin.doc_count),
         );
     }
     Doc::new().with(Heading::new("Run receipt")).with(fields)

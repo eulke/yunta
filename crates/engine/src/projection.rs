@@ -319,6 +319,7 @@ pub fn project_run_view(
         request: request_text,
         base_sha: state.base_sha,
         head_commit: state.head_commit,
+        branch: state.bound_branch,
         route: RouteView { nodes: route_nodes },
         tasks: tasks_map.into_values().collect(),
         decisions: decision_summaries.into_values().collect(),

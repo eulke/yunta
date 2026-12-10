@@ -7,6 +7,7 @@ use surco_core::{App, Glyphs, Motion, Posture, Screen, Stroke, View};
 use yunta_domain::document::TokenTotals;
 use yunta_domain::event::RunStatus;
 use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId};
+use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_protocol::views::{
     DaemonStatusView, NodeRouteView, ProviderStatusView, RouteView, RunView, UsageView,
     VoiceMessage, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
@@ -39,6 +40,7 @@ pub fn seeded_app() -> YuntaApp {
         request: Some("Support global flag for workflow packs".into()),
         base_sha: "abc1234".into(),
         head_commit: "def5678".into(),
+        branch: Some("feature/packs-global-flag".into()),
         route: RouteView {
             nodes: vec![
                 NodeRouteView {
@@ -85,6 +87,18 @@ pub fn seeded_app() -> YuntaApp {
 
     app.runs = vec![run.clone()];
     app.active_run = Some(run.clone());
+    app.knowledge_sources = vec![KnowledgeSourceSpec {
+        source_id: "org-standards".into(),
+        kind: KnowledgeSourceKind::Git,
+        location: "https://git.example.com/platform/standards.git".into(),
+        git_ref: Some("main".into()),
+        precedence: 950,
+        mode: KnowledgeMode::Both,
+        required: true,
+        allowed_projects: Vec::new(),
+        allowed_groups: Vec::new(),
+        pinned_sha: Some("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b".into()),
+    }];
     app.workflows = vec![WorkflowSummaryView {
         name: "fragua".into(),
         place: WorkflowPlace::Project,

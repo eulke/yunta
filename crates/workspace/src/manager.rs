@@ -74,6 +74,59 @@ impl WorkspaceManager {
         &self.repo_root
     }
 
+    /// Returns the root directory storing managed worktrees.
+    pub fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
+    }
+
+    /// Lists all local branches in `repo_root`.
+    pub fn local_branches(&self) -> Result<Vec<String>, WorkspaceError> {
+        self.git.list_local_branches(&self.repo_root)
+    }
+
+    /// Prepares a run worktree at a validated relative path (such as `r/<short_run_id>`),
+    /// optionally binding `branch_name` inside the worktree.
+    pub fn prepare_named_run_tree(
+        &self,
+        rel_path: &str,
+        base_sha: &str,
+        branch_name: Option<&str>,
+    ) -> Result<PathBuf, WorkspaceError> {
+        yunta_domain::naming::validate_worktree_rel_path(rel_path).map_err(|e| {
+            WorkspaceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                e.to_string(),
+            ))
+        })?;
+        let tree_path = self.worktrees_root.join(rel_path);
+        if tree_path.exists() {
+            self.git.remove_worktree(&self.repo_root, &tree_path)?;
+        }
+        self.git
+            .add_worktree(&self.repo_root, &tree_path, base_sha)?;
+        if let Some(branch) = branch_name {
+            self.git.checkout_branch(&tree_path, branch, base_sha)?;
+        }
+        Ok(tree_path)
+    }
+
+    /// Inspects the current branch checked out in `tree_path` (returns `Some(new_branch)`
+    /// if the branch was manually renamed away from `expected_branch`).
+    pub fn detect_branch_rebind(
+        &self,
+        tree_path: &Path,
+        expected_branch: &str,
+    ) -> Result<Option<String>, WorkspaceError> {
+        let Some(current) = self.git.current_branch(tree_path)? else {
+            return Ok(None);
+        };
+        if current != expected_branch {
+            Ok(Some(current))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Resolves the base commit SHA for a run (`base_ref` or `"HEAD"`).
     pub fn resolve_base(&self, base_ref: Option<&str>) -> Result<String, WorkspaceError> {
         self.git

@@ -6,11 +6,13 @@
 //! - `notes`: Passage validation, line extraction, four-row note routing, round diffs, and answer checks.
 //! - `workflows`: Project/person workflow discovery, SHA-256 revisions, CAS saving, checking, and graph building.
 //! - `packs`: Pack installation, `packs.lock` management, auditing, removal, and scaffolding.
+//! - `knowledge`: Local and Git federated knowledge registry, symlink/binary-safe scanner, mirror pinning, search, and line-range reads.
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
 pub mod engine;
+pub mod knowledge;
 pub mod notes;
 pub mod packs;
 pub mod projection;

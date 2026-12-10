@@ -17,6 +17,7 @@ const STAGES: &[&str] = &[
     "server",
     "organizations",
     "web",
+    "knowledge",
     "all",
 ];
 
@@ -57,16 +58,24 @@ pub fn run(stage: &str) -> Result<(), String> {
 
     if matches!(
         stage,
-        "engine" | "tui" | "server" | "organizations" | "web" | "all"
+        "engine" | "tui" | "server" | "organizations" | "web" | "knowledge" | "all"
     ) {
         packs::run()?;
     }
 
     if matches!(
         stage,
-        "domain" | "sandbox" | "engine" | "tui" | "server" | "organizations" | "web" | "all"
+        "domain"
+            | "sandbox"
+            | "engine"
+            | "tui"
+            | "server"
+            | "organizations"
+            | "web"
+            | "knowledge"
+            | "all"
     ) {
-        let wasm_crates: &[&str] = if matches!(stage, "web" | "all") {
+        let wasm_crates: &[&str] = if matches!(stage, "web" | "knowledge" | "all") {
             &[
                 "yunta-domain",
                 "yunta-protocol",

@@ -96,6 +96,7 @@ mod tests {
             },
             Effect::GetDaemonStatus,
             Effect::GetProviderStatus,
+            Effect::ListKnowledgeSources,
         ];
         for eff in sample_effects {
             let method = eff.method();

@@ -4,6 +4,7 @@
 use surco_core::components::{Fields, Heading, Prose};
 use surco_core::Doc;
 use yunta_domain::event::RunStatus;
+use yunta_domain::knowledge::{KnowledgeSourceKind, KnowledgeSourceSpec};
 use yunta_protocol::methods::PolicyStatusView;
 use yunta_protocol::views::RunView;
 
@@ -157,17 +158,43 @@ pub fn render_health_doc(policy: Option<&PolicyStatusView>, runs: &[RunView]) ->
 
 /// Renders the `Knowledge` destination (federated sources & learning proposals overview).
 #[must_use]
-pub fn render_knowledge_doc(policy: Option<&PolicyStatusView>) -> Doc {
-    let doc = Doc::new().with(Heading::new("Knowledge"));
+pub fn render_knowledge_doc(
+    policy: Option<&PolicyStatusView>,
+    sources: &[KnowledgeSourceSpec],
+) -> Doc {
+    let mut doc = Doc::new().with(Heading::new("Knowledge"));
     let learning_state = if policy.is_some_and(|p| p.active && !p.policy.learning_allowed) {
         "disabled by organization policy"
     } else {
         "ready (0 pending draft proposals)"
     };
-    let fields = Fields::new()
-        .push_if("Local & Git sources", "configured per project")
-        .push_if("Learning loop", learning_state);
-    doc.with(fields)
+    let mut fields = Fields::new().push_if("Learning loop", learning_state);
+    if sources.is_empty() {
+        fields = fields.push_if("Mounted sources", "none configured yet");
+    } else {
+        for src in sources {
+            let kind = match src.kind {
+                KnowledgeSourceKind::Local => "local",
+                KnowledgeSourceKind::Git => "git",
+                KnowledgeSourceKind::Rag => "rag",
+            };
+            let pin = src
+                .pinned_sha
+                .as_deref()
+                .map(|s| {
+                    let short = s.get(..8).unwrap_or(s);
+                    format!(" @ {short}")
+                })
+                .unwrap_or_default();
+            let req = if src.required { ", required" } else { "" };
+            fields = fields.push_if(
+                src.source_id.clone(),
+                format!("{kind} (precedence {}{req}){pin}", src.precedence),
+            );
+        }
+    }
+    doc = doc.with(fields);
+    doc
 }
 
 /// Renders the 3-scope `Settings` destination (`Person · Project · Organization`).
