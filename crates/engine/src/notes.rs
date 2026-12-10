@@ -1,0 +1,463 @@
+//! Person notes on gate decisions: passage validation, line extraction,
+//! routing to owed visits or tasks, round-over-round diffing, and answer enforcement.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use yunta_domain::document::{split_lines, Part, Passage, TasksDocument};
+use yunta_domain::event::NoteKey;
+use yunta_domain::id::{NodePath, SessionId, TaskId};
+use yunta_domain::workflow::{NodeKind, Workflow};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::views::{NoteAnswerView, NoteDestination, NoteState, PartDiffState};
+
+/// Resolves the numbered lines or items of `part` from `plan`, `proof_files`, and `diff_files`.
+pub fn part_lines(
+    part: &Part,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+) -> Result<Vec<(usize, String)>, ProtocolError> {
+    match part {
+        Part::Change { task, path } => {
+            let p = plan.ok_or_else(|| {
+                ProtocolError::invalid("missing_plan", "this decision does not show a plan")
+            })?;
+            let item = p
+                .tasks
+                .iter()
+                .find(|t| &t.id == task)
+                .ok_or_else(|| ProtocolError::not_found("task", task.as_str()))?;
+            let ch = item
+                .changes
+                .iter()
+                .find(|c| &c.at == path)
+                .ok_or_else(|| ProtocolError::not_found("change", path))?;
+            let code = ch.code.as_deref().unwrap_or(&ch.what);
+            Ok(split_lines(code)
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (i + 1, s.to_string()))
+                .collect())
+        }
+        Part::Shape { name } => {
+            let p = plan.ok_or_else(|| {
+                ProtocolError::invalid("missing_plan", "this decision does not show a plan")
+            })?;
+            let sh = p
+                .shapes
+                .iter()
+                .find(|s| &s.name == name)
+                .ok_or_else(|| ProtocolError::not_found("shape", name))?;
+            let code = sh.code.as_deref().unwrap_or("");
+            Ok(split_lines(code)
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (i + 1, s.to_string()))
+                .collect())
+        }
+        Part::Proof { task } => {
+            let p = plan.ok_or_else(|| {
+                ProtocolError::invalid("missing_plan", "this decision does not show a plan")
+            })?;
+            let item = p
+                .tasks
+                .iter()
+                .find(|t| &t.id == task)
+                .ok_or_else(|| ProtocolError::not_found("task", task.as_str()))?;
+            Ok(item
+                .criteria
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (i + 1, serde_json::to_string(c).unwrap_or_default()))
+                .collect())
+        }
+        Part::ProofFile { path, .. } => {
+            let content = proof_files
+                .get(path)
+                .ok_or_else(|| ProtocolError::not_found("proof_file", path))?;
+            Ok(split_lines(content)
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (i + 1, s.to_string()))
+                .collect())
+        }
+        Part::OutOfScope => {
+            let p = plan.ok_or_else(|| {
+                ProtocolError::invalid("missing_plan", "this decision does not show a plan")
+            })?;
+            Ok(p.out_of_scope
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i + 1, s.clone()))
+                .collect())
+        }
+        Part::Risks => {
+            let p = plan.ok_or_else(|| {
+                ProtocolError::invalid("missing_plan", "this decision does not show a plan")
+            })?;
+            Ok(p.risks
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i + 1, s.clone()))
+                .collect())
+        }
+        Part::ChangedFile { path } => diff_files
+            .get(path)
+            .cloned()
+            .ok_or_else(|| ProtocolError::not_found("changed_file", path)),
+        Part::QualifiedShown { inner, .. } => part_lines(inner, plan, proof_files, diff_files),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Extracts the exact lines addressed by `passage` within `part`, refusing passages on
+/// non-passage parts, passages beyond the end of the part (reporting line count), or
+/// lines absent from a diff view.
+pub fn extract_passage(
+    part: &Part,
+    passage: Option<Passage>,
+    plan: Option<&TasksDocument>,
+    proof_files: &BTreeMap<String, String>,
+    diff_files: &BTreeMap<String, Vec<(usize, String)>>,
+) -> Result<Vec<(usize, String)>, ProtocolError> {
+    let Some(pass) = passage else {
+        return Ok(Vec::new());
+    };
+    if !part.accepts_passage() {
+        return Err(ProtocolError::invalid(
+            "passage_not_accepted",
+            format!("part `{part}` does not take a line or item passage"),
+        ));
+    }
+
+    let lines = part_lines(part, plan, proof_files, diff_files)?;
+    let start = usize::try_from(pass.start).unwrap_or(1);
+    let end = usize::try_from(pass.end).unwrap_or(start);
+
+    if matches!(part, Part::ChangedFile { .. }) {
+        // Diff hunks carry non-contiguous original line numbers; every line in [start..=end] must exist.
+        let mut selected = Vec::new();
+        for target_no in start..=end {
+            let Some(found) = lines.iter().find(|(n, _)| *n == target_no) else {
+                return Err(ProtocolError::invalid(
+                    "passage_outside_diff",
+                    format!(
+                        "line {target_no} is not shown in the diff for `{part}`; choose lines inside a displayed hunk"
+                    ),
+                ));
+            };
+            selected.push(found.clone());
+        }
+        return Ok(selected);
+    }
+
+    let total = lines.len();
+    if end > total {
+        return Err(ProtocolError::invalid(
+            "passage_out_of_bounds",
+            format!("passage `{pass}` exceeds `{part}`, which holds {total} lines"),
+        )
+        .with_data(serde_json::json!({ "total_lines": total, "requested_end": end })));
+    }
+    Ok(lines
+        .into_iter()
+        .filter(|(n, _)| *n >= start && *n <= end)
+        .collect())
+}
+
+/// Compares a previously quoted passage against the new round's text for the same part.
+///
+/// If the exact contiguous lines still appear anywhere in the new part (even shifted down
+/// by N rows), returns [`PartDiffState::Stands`]. If modified, returns [`PartDiffState::Changed`].
+/// If the part no longer exists, returns [`PartDiffState::Gone`].
+pub fn compare_passage_across_rounds(
+    old_lines: &[(usize, String)],
+    new_part_lines: Option<&[(usize, String)]>,
+) -> PartDiffState {
+    let Some(new_lines) = new_part_lines else {
+        return PartDiffState::Gone;
+    };
+    if old_lines.is_empty() {
+        return PartDiffState::Stands;
+    }
+    let needle: Vec<&str> = old_lines.iter().map(|(_, s)| s.as_str()).collect();
+    let haystack: Vec<&str> = new_lines.iter().map(|(_, s)| s.as_str()).collect();
+    if haystack
+        .windows(needle.len())
+        .any(|win| win == needle.as_slice())
+    {
+        PartDiffState::Stands
+    } else {
+        PartDiffState::Changed
+    }
+}
+
+/// Returns the task id that `part` is about, if any (task, change, owned shape, proof, proof file).
+pub fn task_of_part(part: &Part, plan: Option<&TasksDocument>) -> Option<TaskId> {
+    match part {
+        Part::Task { task }
+        | Part::Change { task, .. }
+        | Part::Proof { task }
+        | Part::ProofFile { task, .. } => Some(task.clone()),
+        Part::Shape { name } => plan.and_then(|p| {
+            p.shapes
+                .iter()
+                .find(|s| &s.name == name)
+                .map(|s| s.owner.clone())
+        }),
+        Part::QualifiedShown { inner, .. } => task_of_part(inner, plan),
+        _ => None,
+    }
+}
+
+/// Computes where one note goes under a decision option (`option_to` = `Some(X)` for `to: X`,
+/// `None` for a continuing option without `to`), matching the four-row routing table.
+pub fn route_note_for_option(
+    part: &Part,
+    passage: Option<Passage>,
+    option_to: Option<&NodePath>,
+    workflow: &Workflow,
+    plan: Option<&TasksDocument>,
+    spec_writer_node: Option<&NodePath>,
+    unstarted_tasks: &BTreeSet<TaskId>,
+) -> NoteDestination {
+    let is_proof_file = matches!(part, Part::ProofFile { .. });
+
+    if let Some(target_path) = option_to {
+        // Row 1: ProofFile routes to the node that re-writes the spec when that node runs again.
+        if is_proof_file {
+            if let Some(spec_node) = spec_writer_node {
+                let is_cmd = yunta_domain::id::NodeId::parse(spec_node.as_str())
+                    .ok()
+                    .and_then(|nid| workflow.nodes.get(&nid))
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
+                return NoteDestination {
+                    part: part.clone(),
+                    passage,
+                    target_kind: if is_cmd {
+                        "no_session".to_string()
+                    } else {
+                        "node".to_string()
+                    },
+                    target_name: if is_cmd {
+                        None
+                    } else {
+                        Some(spec_node.to_string())
+                    },
+                    builder_cannot_edit_proof: false,
+                };
+            }
+        }
+
+        // Row 2: Anything else routes to X (unless X is a `command` node, which opens no session).
+        let is_cmd = yunta_domain::id::NodeId::parse(target_path.as_str())
+            .ok()
+            .and_then(|nid| workflow.nodes.get(&nid))
+            .is_some_and(|n| matches!(n.kind, NodeKind::Command(_)));
+        return NoteDestination {
+            part: part.clone(),
+            passage,
+            target_kind: if is_cmd {
+                "no_session".to_string()
+            } else {
+                "node".to_string()
+            },
+            target_name: if is_cmd {
+                None
+            } else {
+                Some(target_path.to_string())
+            },
+            builder_cannot_edit_proof: false,
+        };
+    }
+
+    // Rows 3 & 4: Option without `to`.
+    if let Some(task_id) = task_of_part(part, plan) {
+        if unstarted_tasks.contains(&task_id) {
+            return NoteDestination {
+                part: part.clone(),
+                passage,
+                target_kind: "task".to_string(),
+                target_name: Some(task_id.to_string()),
+                builder_cannot_edit_proof: is_proof_file,
+            };
+        }
+    }
+
+    NoteDestination {
+        part: part.clone(),
+        passage,
+        target_kind: "no_session".to_string(),
+        target_name: None,
+        builder_cannot_edit_proof: false,
+    }
+}
+
+/// Checks whether every note carried by `session_id` has an answer recorded in `answers`.
+/// Returns the unanswered [`NoteKey`]s (empty when closing judgment may proceed).
+pub fn unanswered_notes_for_session(
+    carried: &[NoteKey],
+    answers: &BTreeMap<NoteKey, Vec<NoteAnswerView>>,
+    session_id: &SessionId,
+) -> Vec<NoteKey> {
+    carried
+        .iter()
+        .filter(|key| {
+            !answers.get(*key).is_some_and(|list| {
+                list.iter()
+                    .any(|ans| &ans.session_id == session_id && !ans.work_not_kept)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Computes derived [`NoteState`] for a note given its destination, answers, and run completion.
+pub fn derive_note_state(
+    destination: Option<&NoteDestination>,
+    answers: &[NoteAnswerView],
+    run_finished: bool,
+) -> NoteState {
+    if !answers.is_empty() {
+        return NoteState::Carried;
+    }
+    let Some(dest) = destination else {
+        return NoteState::Pending;
+    };
+    match dest.target_kind.as_str() {
+        "no_session" => NoteState::ReachedNoSession,
+        "task" => {
+            if run_finished {
+                NoteState::ReachedNoSession
+            } else {
+                NoteState::WaitingForTask
+            }
+        }
+        "node" => {
+            if run_finished {
+                NoteState::ReachedNoSession
+            } else {
+                NoteState::Carried
+            }
+        }
+        _ => NoteState::Pending,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::document::{TaskChange, TaskItem};
+
+    #[test]
+    fn extracts_lines_rejects_out_of_bounds_and_tracks_shifted_lines_across_rounds() {
+        let mut plan = TasksDocument::example();
+        plan.tasks[0].changes = vec![TaskChange {
+            at: "src/parse.rs".into(),
+            what: "fix".into(),
+            code: Some("line1\nline2\nline3\nline4\nline5\nline6\nline7\n".into()),
+        }];
+
+        let part = Part::Change {
+            task: plan.tasks[0].id.clone(),
+            path: "src/parse.rs".into(),
+        };
+        let p46 = Passage::new(4, 6).unwrap();
+        let extracted = extract_passage(
+            &part,
+            Some(p46),
+            Some(&plan),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            extracted,
+            vec![
+                (4, "line4".to_string()),
+                (5, "line5".to_string()),
+                (6, "line6".to_string()),
+            ]
+        );
+
+        // Out of bounds names how many lines the part holds (7).
+        let err = extract_passage(
+            &part,
+            Some(Passage::new(5, 9).unwrap()),
+            Some(&plan),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.fix.contains("7 lines"), "got {}", err.fix);
+
+        // Non-passage part refuses passage.
+        assert!(extract_passage(
+            &Part::Plan,
+            Some(Passage::new(1, 1).unwrap()),
+            Some(&plan),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .is_err());
+
+        // Shifted down by 1 row stands; modified text is changed.
+        let shifted: Vec<(usize, String)> =
+            split_lines("inserted\nline1\nline2\nline3\nline4\nline5\nline6\nline7\n")
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (i + 1, s.to_string()))
+                .collect();
+        assert_eq!(
+            compare_passage_across_rounds(&extracted, Some(&shifted)),
+            PartDiffState::Stands
+        );
+
+        let edited: Vec<(usize, String)> =
+            split_lines("line1\nline2\nline3\nline4\nMODIFIED\nline6\n")
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| (i + 1, s.to_string()))
+                .collect();
+        assert_eq!(
+            compare_passage_across_rounds(&extracted, Some(&edited)),
+            PartDiffState::Changed
+        );
+        assert_eq!(
+            compare_passage_across_rounds(&extracted, None),
+            PartDiffState::Gone
+        );
+
+        // Diff line outside displayed hunk is refused.
+        let mut diffs = BTreeMap::new();
+        diffs.insert(
+            "src/a.rs".to_string(),
+            vec![(10, "ctx".into()), (11, "add".into())],
+        );
+        let diff_part = Part::ChangedFile {
+            path: "src/a.rs".into(),
+        };
+        assert!(extract_passage(
+            &diff_part,
+            Some(Passage::new(1, 2).unwrap()),
+            None,
+            &BTreeMap::new(),
+            &diffs,
+        )
+        .is_err());
+        assert_eq!(
+            extract_passage(
+                &diff_part,
+                Some(Passage::new(10, 11).unwrap()),
+                None,
+                &BTreeMap::new(),
+                &diffs,
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+
+        let _ = TaskItem::files;
+    }
+}

@@ -1,0 +1,282 @@
+//! Four-phase criterion and guard judge (`base`, `proof`, `work`, `delivery`).
+//!
+//! Runs criteria and guards strictly inside OS confinement, supporting tiered
+//! closing judgment (fast compile check before heavier test suites) and
+//! reporting separate tree-clone vs. command durations for delivery judgment.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use yunta_sandbox::confinement::Confinement;
+use yunta_sandbox::env::SecretRedactor;
+
+use crate::command::{run_confined_command, CommandOutcome, ExecError};
+
+/// Phase of evidence judgment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgmentPhase {
+    /// Criterion evaluated on the unmodified base SHA (new criteria must be red; guards must be green).
+    Base,
+    /// Proof files applied alone over base SHA (must be red when proof files exist; skipped when none).
+    Proof,
+    /// Closing judgment on the working tree (all criteria and guards must be green).
+    Work,
+    /// Independent judgment on the delivered commit in a clean judgment tree.
+    Delivery,
+}
+
+/// One declared check (criterion, guard, or invariant) evaluated by the judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckSpec {
+    pub id: String,
+    pub proves: String,
+    pub command: String,
+    pub is_guard: bool,
+    pub is_compile_fast_fail: bool,
+    pub has_proof_files: bool,
+}
+
+/// Verdict for a single criterion or guard in one judgment phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Green,
+    Red,
+    Skipped,
+}
+
+/// Detailed result of evaluating one [`CheckSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckVerdict {
+    pub id: String,
+    pub proves: String,
+    pub is_guard: bool,
+    pub status: CheckStatus,
+    pub duration_ms: u64,
+    pub distilled_output: String,
+    pub full_output: String,
+}
+
+/// Complete report emitted by [`judge_phase`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgmentReport {
+    pub phase: JudgmentPhase,
+    pub passed: bool,
+    pub verdicts: Vec<CheckVerdict>,
+    pub total_command_ms: u64,
+    pub clone_ms: u64,
+}
+
+/// Runtime options for [`judge_phase`].
+pub struct JudgeOptions<'a> {
+    pub session_mark: &'a str,
+    pub timeout: Duration,
+    pub inline_limit: usize,
+    pub redactor: &'a SecretRedactor,
+    pub clone_ms: u64,
+}
+
+/// Evaluates `specs` for `phase` inside `confinement`.
+///
+/// In `Work` and `Delivery` phases, any `is_compile_fast_fail` check runs first;
+/// if it fails, remaining heavier checks are short-circuited and marked `Skipped`
+/// so agents get fast feedback without wasting minutes running broken test binaries.
+pub async fn judge_phase(
+    phase: JudgmentPhase,
+    specs: &[CheckSpec],
+    confinement: &Confinement,
+    opts: &JudgeOptions<'_>,
+) -> Result<JudgmentReport, ExecError> {
+    let mut ordered: Vec<&CheckSpec> = specs.iter().collect();
+    if matches!(phase, JudgmentPhase::Work | JudgmentPhase::Delivery) {
+        ordered.sort_by_key(|s| !s.is_compile_fast_fail);
+    }
+
+    let mut verdicts = Vec::with_capacity(ordered.len());
+    let mut total_command_ms = 0u64;
+    let mut all_ok = true;
+    let mut fast_failed = false;
+
+    for spec in ordered {
+        if phase == JudgmentPhase::Proof && !spec.has_proof_files {
+            verdicts.push(CheckVerdict {
+                id: spec.id.clone(),
+                proves: spec.proves.clone(),
+                is_guard: spec.is_guard,
+                status: CheckStatus::Skipped,
+                duration_ms: 0,
+                distilled_output: "skipped: no proof files declared".to_string(),
+                full_output: String::new(),
+            });
+            continue;
+        }
+
+        if fast_failed {
+            verdicts.push(CheckVerdict {
+                id: spec.id.clone(),
+                proves: spec.proves.clone(),
+                is_guard: spec.is_guard,
+                status: CheckStatus::Skipped,
+                duration_ms: 0,
+                distilled_output: "skipped: earlier compile check failed".to_string(),
+                full_output: String::new(),
+            });
+            continue;
+        }
+
+        let outcome: CommandOutcome = run_confined_command(
+            confinement,
+            &spec.command,
+            opts.session_mark,
+            opts.timeout,
+            opts.inline_limit,
+            opts.redactor,
+        )
+        .await?;
+
+        total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
+        let status = if outcome.passed {
+            CheckStatus::Green
+        } else {
+            CheckStatus::Red
+        };
+
+        let check_ok = match phase {
+            JudgmentPhase::Base => {
+                if spec.is_guard {
+                    status == CheckStatus::Green
+                } else {
+                    status == CheckStatus::Red
+                }
+            }
+            JudgmentPhase::Proof => status == CheckStatus::Red,
+            JudgmentPhase::Work | JudgmentPhase::Delivery => status == CheckStatus::Green,
+        };
+
+        if !check_ok {
+            all_ok = false;
+            if spec.is_compile_fast_fail
+                && matches!(phase, JudgmentPhase::Work | JudgmentPhase::Delivery)
+            {
+                fast_failed = true;
+            }
+        }
+
+        let full_output = if outcome.stderr.is_empty() {
+            outcome.stdout
+        } else if outcome.stdout.is_empty() {
+            outcome.stderr
+        } else {
+            format!("{}\n{}", outcome.stdout, outcome.stderr)
+        };
+
+        verdicts.push(CheckVerdict {
+            id: spec.id.clone(),
+            proves: spec.proves.clone(),
+            is_guard: spec.is_guard,
+            status,
+            duration_ms: outcome.duration_ms,
+            distilled_output: outcome.distilled,
+            full_output,
+        });
+    }
+
+    Ok(JudgmentReport {
+        phase,
+        passed: all_ok,
+        verdicts,
+        total_command_ms,
+        clone_ms: opts.clone_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use tempfile::TempDir;
+    use yunta_sandbox::confinement::{Network, ResourceLimits};
+    use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn work_phase_fast_fails_after_compile_red() {
+        let dir = TempDir::new().unwrap();
+        let tree = dir.path().join("tree");
+        let sess = dir.path().join("sess");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+        let gitconfig = write_session_git_config(&sess).unwrap();
+        let env = build_session_env(&SessionEnvSpec {
+            home: &sess,
+            tmpdir: &sess,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin",
+            user: "yunta",
+            shell: "/bin/sh",
+            session_mark: "judge-test",
+            step_id: Some("judge"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree, sess],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+
+        let specs = vec![
+            CheckSpec {
+                id: "slow-test".into(),
+                proves: "full suite".into(),
+                command: "echo should-not-run && exit 0".into(),
+                is_guard: false,
+                is_compile_fast_fail: false,
+                has_proof_files: false,
+            },
+            CheckSpec {
+                id: "compile".into(),
+                proves: "compiles".into(),
+                command: "echo compile error >&2 && exit 1".into(),
+                is_guard: true,
+                is_compile_fast_fail: true,
+                has_proof_files: false,
+            },
+        ];
+
+        let redactor = SecretRedactor::default();
+        let report = judge_phase(
+            JudgmentPhase::Work,
+            &specs,
+            &conf,
+            &JudgeOptions {
+                session_mark: "judge-test",
+                timeout: Duration::from_secs(10),
+                inline_limit: 4096,
+                redactor: &redactor,
+                clone_ms: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(!report.passed);
+        assert_eq!(report.verdicts[0].id, "compile");
+        assert_eq!(report.verdicts[0].status, CheckStatus::Red);
+        assert_eq!(report.verdicts[1].id, "slow-test");
+        assert_eq!(report.verdicts[1].status, CheckStatus::Skipped);
+    }
+}

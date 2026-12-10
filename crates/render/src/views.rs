@@ -1,0 +1,505 @@
+//! Single human-facing prose glossary and [`Doc`] builders for every protocol view.
+//!
+//! All CLI commands, MCP Markdown summaries, receipts, and interactive screens
+//! obtain their prose from this module so wording never drifts across interfaces.
+
+use surco_core::components::{
+    Fields, Fix, Heading, Note as SurcoNote, Problem, Prose, Section, Severity,
+};
+use surco_core::diagram::Diagram;
+use surco_core::{Doc, Line, Mark, Tone};
+use yunta_domain::document::Receipt;
+use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::views::{
+    DaemonStatusView, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
+    VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
+};
+
+use crate::pieces::{plowed_step, NodeRow, NodeRows, Ribbon, RunEntry, Runs};
+
+/// Renders a single [`RunView`] as a status page with ribbon, node map, open
+/// decisions, delivery verdicts, pull request, and usage facts.
+#[must_use]
+pub fn render_run_status(run: &RunView) -> Doc {
+    let status_tone = status_tone(run.status);
+    let done_nodes = run
+        .route
+        .nodes
+        .iter()
+        .filter(|n| n.status == "done")
+        .count();
+    let total_nodes = run.route.nodes.len();
+    let mut doc = Doc::new().with(Ribbon {
+        title: format!("run {} ({})", run.id.as_str(), run.workflow),
+        state: run_status_label(run.status).to_string(),
+        tone: status_tone,
+        edge: format!("{done_nodes}/{total_nodes}"),
+    });
+
+    if let Some(req) = &run.request {
+        doc = doc.with(Prose::new(req));
+    }
+
+    let mut facts = Fields::new()
+        .push_if("base", &run.base_sha)
+        .push_if("head", &run.head_commit)
+        .push_if("revision", run.revision.to_string())
+        .push_if(
+            "tokens",
+            format!(
+                "{} weighted ({:.0}% cache hit)",
+                run.usage.weighted_tokens,
+                run.usage.cache_hit_rate * 100.0
+            ),
+        );
+    if let Some(reason) = &run.stop_reason {
+        facts = facts.push_if("stopped", stop_reason_label(reason));
+    }
+    if let Some(outcome) = &run.outcome {
+        facts = facts.push_if("outcome", run_outcome_label(*outcome));
+    }
+    if let Some(pr) = &run.pull_request {
+        facts = facts.push_if(
+            "pull request",
+            format!("#{} ({}) {}", pr.number, pr.state, pr.url),
+        );
+    }
+    if let Some(receipt) = &run.receipt {
+        facts = facts.push_if("receipt", receipt.as_str());
+    }
+    doc = doc.with(facts);
+
+    if !run.route.nodes.is_empty() {
+        let rows = run
+            .route
+            .nodes
+            .iter()
+            .map(|n| {
+                let state = if !n.in_walk {
+                    n.excluded_reason
+                        .clone()
+                        .unwrap_or_else(|| "outside walk".to_string())
+                } else {
+                    n.status.clone()
+                };
+                let tone = match n.status.as_str() {
+                    "done" => Tone::Done,
+                    "running" => Tone::Running,
+                    "failed" => Tone::Failed,
+                    "waiting" | "parked" => Tone::Caution,
+                    _ => Tone::Muted,
+                };
+                NodeRow {
+                    id: n.path.as_str().to_string(),
+                    status: state,
+                    tone,
+                    elapsed: format!("visit {}", n.visits),
+                }
+            })
+            .collect();
+        doc = doc.with(Heading::new("Route")).with(NodeRows { rows });
+    }
+
+    let open_decisions: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
+    if !open_decisions.is_empty() {
+        let mut sec = Section::new(Line::new().push(Tone::Caution, "Waiting decisions"));
+        for d in open_decisions {
+            sec = sec.with(SurcoNote::new(format!(
+                "{} ({} on {}, {} notes)",
+                d.id.as_str(),
+                decision_kind_label(d.kind),
+                d.node.as_str(),
+                d.note_count
+            )));
+        }
+        doc = doc.with(sec);
+    }
+
+    if !run.delivery.is_empty() {
+        let mut sec = Section::new(Line::new().push(Tone::Strong, "Delivery judgment"));
+        for d in &run.delivery {
+            let verdict = if d.passed { "passed" } else { "failed" };
+            sec = sec.with(SurcoNote::new(format!(
+                "{}: {verdict} ({} passed, {} failed; clone {}ms, commands {}ms)",
+                d.commit, d.passed_checks, d.failed_checks, d.clone_ms, d.command_ms
+            )));
+        }
+        doc = doc.with(sec);
+    }
+
+    doc
+}
+
+/// Renders a list of runs grouped by attention state using [`Runs`].
+#[must_use]
+pub fn render_run_list(runs: &[RunView]) -> Doc {
+    if runs.is_empty() {
+        return Doc::new().with(Prose::new("No runs recorded."));
+    }
+    let mut needs_you = Vec::new();
+    let mut active = Vec::new();
+    let mut closed = Vec::new();
+
+    for (idx, run) in runs.iter().enumerate() {
+        let entry = RunEntry {
+            handle: run.id.as_str().to_string(),
+            mode: run.workflow.clone(),
+            furrow: run
+                .route
+                .nodes
+                .iter()
+                .map(|n| {
+                    let mark = match n.status.as_str() {
+                        "done" => Mark::Done,
+                        "running" => Mark::Running,
+                        "waiting" => Mark::NeedsYou,
+                        "failed" => Mark::Failed,
+                        _ => Mark::Absent,
+                    };
+                    plowed_step(mark)
+                })
+                .collect(),
+            summary: run
+                .request
+                .clone()
+                .unwrap_or_else(|| run_status_label(run.status).to_string()),
+            age: format!("rev {}", run.revision),
+            pointed: idx == 0,
+        };
+        match run.status {
+            RunStatus::Waiting => needs_you.push(entry),
+            RunStatus::Running => active.push(entry),
+            _ => closed.push(entry),
+        }
+    }
+
+    let mut groups = Vec::new();
+    if !needs_you.is_empty() {
+        groups.push(("needs you".to_string(), needs_you));
+    }
+    if !active.is_empty() {
+        groups.push(("running".to_string(), active));
+    }
+    if !closed.is_empty() {
+        groups.push(("finished".to_string(), closed));
+    }
+    Doc::new().with(Runs { groups })
+}
+
+/// Renders the discoverable workflows list.
+#[must_use]
+pub fn render_workflow_list(items: &[WorkflowSummaryView]) -> Doc {
+    if items.is_empty() {
+        return Doc::new().with(Prose::new("No workflows found."));
+    }
+    let mut sec = Section::new(Line::new().push(Tone::Strong, "Workflows"));
+    for wf in items {
+        sec = sec.with(Fields::new().push_if(
+            &wf.name,
+            format!("{} ({} nodes)", wf.description, wf.node_count),
+        ));
+    }
+    Doc::new().with(sec)
+}
+
+/// Renders a workflow's inputs, gates, and revision metadata for `yunta show`.
+#[must_use]
+pub fn render_workflow_show(wf: &WorkflowSourceView) -> Doc {
+    let mut fields = Fields::new()
+        .push_if("workflow", &wf.name)
+        .push_if("revision", &wf.revision)
+        .push_if(
+            "inputs",
+            if wf.inputs.is_empty() {
+                "none".to_string()
+            } else {
+                wf.inputs.join(", ")
+            },
+        );
+    for (gate, opts) in &wf.gates {
+        fields = fields.push_if(format!("gate {gate}"), opts.join(" | "));
+    }
+    Doc::new()
+        .with(Heading::new(format!("Workflow {}", wf.name)))
+        .with(fields)
+}
+
+/// Renders static workflow check diagnostics for `yunta check`.
+#[must_use]
+pub fn render_workflow_check(report: &WorkflowCheckView) -> Doc {
+    if report.ok {
+        return Doc::new().with(Prose::new("Workflow check passed with zero diagnostics."));
+    }
+    let mut doc = Doc::new().with(Heading::new("Workflow check failed"));
+    for d in &report.diagnostics {
+        doc = doc.with(
+            Problem::new(Severity::Error, format!("[{}] {}", d.rule, d.message))
+                .fix(Fix::said(&d.fix)),
+        );
+    }
+    doc
+}
+
+/// Formats [`WorkflowGraphView`] as Mermaid flowchart syntax.
+#[must_use]
+pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
+    let mut out = vec!["flowchart TD".to_string()];
+    for n in &graph.nodes {
+        let status = n
+            .status
+            .as_deref()
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        out.push(format!("  {}[\"{} [{}]{}\"]", n.id, n.id, n.kind, status));
+    }
+    for e in &graph.edges {
+        if e.label.is_empty() {
+            out.push(format!("  {} --> {}", e.from, e.to));
+        } else {
+            out.push(format!("  {} -->|{}| {}", e.from, e.label, e.to));
+        }
+    }
+    out.join("\n")
+}
+
+/// Formats [`WorkflowGraphView`] as Graphviz DOT syntax.
+#[must_use]
+pub fn format_graph_dot(graph: &WorkflowGraphView) -> String {
+    let mut out = vec![format!("digraph \"{}\" {{", graph.workflow)];
+    for n in &graph.nodes {
+        let label = match &n.status {
+            Some(s) => format!("{}\\n[{}] ({s})", n.id, n.kind),
+            None => format!("{}\\n[{}]", n.id, n.kind),
+        };
+        out.push(format!("  \"{}\" [label=\"{label}\"];", n.id));
+    }
+    for e in &graph.edges {
+        out.push(format!(
+            "  \"{}\" -> \"{}\" [label=\"{}\"];",
+            e.from, e.to, e.label
+        ));
+    }
+    out.push("}".to_string());
+    out.join("\n")
+}
+
+/// Renders [`WorkflowGraphView`] as a Surco [`Doc`] holding a Mermaid [`Diagram`].
+#[must_use]
+pub fn render_workflow_graph(graph: &WorkflowGraphView) -> Doc {
+    let mermaid = format_graph_mermaid(graph);
+    Doc::new()
+        .with(Heading::new(format!("Workflow graph: {}", graph.workflow)))
+        .with(Diagram::of(&mermaid))
+}
+
+/// Renders a preflight report.
+#[must_use]
+pub fn render_preflight(report: &PreflightReport) -> Doc {
+    let mut doc = Doc::new()
+        .with(Heading::new(format!("Preflight: {}", report.workflow)))
+        .with(
+            Fields::new()
+                .push_if("status", if report.ok { "ready" } else { "blocked" })
+                .push_if("base", &report.base_sha),
+        );
+    for err in &report.errors {
+        doc = doc.with(Problem::new(Severity::Error, err));
+    }
+    for warn in &report.warnings {
+        doc = doc.with(SurcoNote::new(format!("warning: {warn}")));
+    }
+    doc
+}
+
+/// Renders a run receipt for CLI display or PR descriptions.
+#[must_use]
+pub fn render_receipt(receipt: &Receipt) -> Doc {
+    let mut fields = Fields::new()
+        .push_if("run", receipt.run.as_str())
+        .push_if("through seq", receipt.through.get().to_string())
+        .push_if("log digest", receipt.log_digest.as_str())
+        .push_if(
+            "delivered",
+            receipt.delivered_commit.as_deref().unwrap_or("none"),
+        )
+        .push_if("sessions", receipt.sessions.len().to_string())
+        .push_if(
+            "tokens",
+            format!(
+                "{} in / {} out ({} cached, {} weighted)",
+                receipt.tokens.uncached_input,
+                receipt.tokens.output,
+                receipt.tokens.cache_read,
+                receipt.tokens.weighted_tokens
+            ),
+        );
+    if !receipt.accepted_without_evidence.is_empty() {
+        fields = fields.push_if(
+            "accepted without evidence",
+            receipt.accepted_without_evidence.len().to_string(),
+        );
+    }
+    Doc::new().with(Heading::new("Run receipt")).with(fields)
+}
+
+/// Renders a receipt verification report (`yunta verify`).
+#[must_use]
+pub fn render_verify(report: &VerifyReport) -> Doc {
+    let mut fields = Fields::new()
+        .push_if("run", report.run_id.as_str())
+        .push_if("verdict", if report.ok { "verified" } else { "invalid" });
+    if let Some(digest) = &report.receipt_digest {
+        fields = fields.push_if("digest", digest.as_str());
+    }
+    let mut doc = Doc::new()
+        .with(Heading::new("Receipt verification"))
+        .with(fields);
+    for reason in &report.reasons {
+        doc = doc.with(Problem::new(Severity::Error, reason));
+    }
+    doc
+}
+
+/// Renders aggregated token and wall-clock statistics (`yunta stats`).
+#[must_use]
+pub fn render_stats(stats: &StatsView) -> Doc {
+    Doc::new().with(Heading::new("Run statistics")).with(
+        Fields::new()
+            .push_if("runs", stats.runs.to_string())
+            .push_if("sessions", stats.sessions.to_string())
+            .push_if("uncached input", stats.tokens.uncached_input.to_string())
+            .push_if("cache write", stats.tokens.cache_write.to_string())
+            .push_if("cache read", stats.tokens.cache_read.to_string())
+            .push_if("output", stats.tokens.output.to_string())
+            .push_if("weighted tokens", stats.weighted_tokens.to_string())
+            .push_if(
+                "cache hit rate",
+                format!("{:.1}%", stats.cache_hit_rate * 100.0),
+            )
+            .push_if("wall clock", format!("{} ms", stats.wall_ms)),
+    )
+}
+
+/// Renders local daemon health and confinement probe status (`yunta daemon status`).
+#[must_use]
+pub fn render_daemon_status(status: &DaemonStatusView) -> Doc {
+    Doc::new().with(Heading::new("Daemon status")).with(
+        Fields::new()
+            .push_if("version", &status.version)
+            .push_if("uptime", format!("{}s", status.uptime_secs))
+            .push_if("sandbox", &status.sandbox_backend)
+            .push_if("live runs", status.live_runs.to_string())
+            .push_if("waiting runs", status.waiting_runs.to_string())
+            .push_if("socket", &status.socket_path),
+    )
+}
+
+/// Renders installed packs (`yunta pack list`).
+#[must_use]
+pub fn render_pack_list(packs: &[PackSummary]) -> Doc {
+    if packs.is_empty() {
+        return Doc::new().with(Prose::new("No packs installed."));
+    }
+    let mut sec = Section::new(Line::new().push(Tone::Strong, "Installed packs"));
+    for p in packs {
+        sec = sec.with(Fields::new().push_if(
+            &p.name,
+            format!("v{} by {} ({})", p.version, p.publisher, p.source),
+        ));
+    }
+    Doc::new().with(sec)
+}
+
+/// Renders provider CLI availability and host policies (`yunta provider status`).
+#[must_use]
+pub fn render_provider_list(providers: &[ProviderStatusView]) -> Doc {
+    let mut sec = Section::new(Line::new().push(Tone::Strong, "Providers"));
+    for p in providers {
+        let state = if p.available { "available" } else { "missing" };
+        sec = sec.with(Fields::new().push_if(
+            &p.id,
+            format!(
+                "{state} (binary: {}, hosts: {})",
+                p.binary,
+                p.hosts.join(", ")
+            ),
+        ));
+    }
+    Doc::new().with(sec)
+}
+
+/// Renders a structured [`ProtocolError`] with its rule and actionable fix.
+#[must_use]
+pub fn render_error(err: &ProtocolError) -> Doc {
+    let code_text = error_code_label(err.code);
+    let title = match &err.rule {
+        Some(rule) => format!("{code_text} [{rule}]"),
+        None => code_text.to_string(),
+    };
+    Doc::new().with(Problem::new(Severity::Error, title).fix(Fix::said(&err.fix)))
+}
+
+fn status_tone(status: RunStatus) -> Tone {
+    match status {
+        RunStatus::Finished => Tone::Done,
+        RunStatus::Running => Tone::Running,
+        RunStatus::Waiting => Tone::Caution,
+        RunStatus::Stopped | RunStatus::Closed => Tone::Failed,
+    }
+}
+
+pub(crate) fn run_status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Running => "running",
+        RunStatus::Waiting => "waiting",
+        RunStatus::Stopped => "stopped",
+        RunStatus::Finished => "finished",
+        RunStatus::Closed => "closed",
+    }
+}
+
+pub(crate) fn decision_kind_label(kind: DecisionKind) -> &'static str {
+    match kind {
+        DecisionKind::Gate => "gate",
+        DecisionKind::Questions => "questions",
+        DecisionKind::Scope => "scope",
+        DecisionKind::Contest => "contest",
+        DecisionKind::JudgeChange => "judge change",
+        DecisionKind::Failure => "failure",
+        DecisionKind::Cap => "cap",
+        DecisionKind::Reopen => "reopen",
+    }
+}
+
+fn stop_reason_label(reason: &StopReason) -> &'static str {
+    match reason {
+        StopReason::Person => "person",
+        StopReason::Cap { .. } => "cap",
+        StopReason::ProviderLimit { .. } => "provider limit",
+        StopReason::QuotaExhausted => "quota exhausted",
+        StopReason::Authentication => "authentication",
+        StopReason::EngineFault { .. } => "engine fault",
+    }
+}
+
+fn run_outcome_label(outcome: RunOutcome) -> &'static str {
+    match outcome {
+        RunOutcome::Delivered => "delivered",
+        RunOutcome::NoChanges => "no changes",
+    }
+}
+
+fn error_code_label(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::Invalid => "invalid",
+        ErrorCode::NotFound => "not found",
+        ErrorCode::Conflict => "conflict",
+        ErrorCode::Refused => "refused",
+        ErrorCode::Unauthenticated => "unauthenticated",
+        ErrorCode::Forbidden => "forbidden",
+        ErrorCode::Unavailable => "unavailable",
+        ErrorCode::Incompatible => "incompatible",
+        ErrorCode::Internal => "internal",
+    }
+}

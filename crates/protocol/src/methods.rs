@@ -1,0 +1,805 @@
+//! Closed protocol method catalog, parameter/result structs, roles, capabilities,
+//! and schema registry emitted into `crates/protocol/schemas/methods.json`.
+
+use std::collections::BTreeMap;
+
+use schemars::{schema_for, JsonSchema};
+use serde::{Deserialize, Serialize};
+use yunta_domain::document::{Part, Passage, Receipt};
+use yunta_domain::event::{Event, Surface};
+use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
+
+use crate::error::ErrorCode;
+use crate::views::{
+    DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision, PackSummary, Page,
+    PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView,
+    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+};
+
+/// Current wire protocol version negotiated during `initialize`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Closed set of daemon capabilities advertised during `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    Remote,
+    Web,
+    Schedules,
+    Webhooks,
+    Policy,
+    Gateway,
+    Cluster,
+    MergeQueue,
+    Environments,
+    Initiatives,
+    Metrics,
+    Learning,
+    Knowledge,
+}
+
+/// Closed set of actor roles enforced by the method authorization table.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Viewer,
+    Runner,
+    Approver,
+    Admin,
+    Worker,
+    BridgeRelay,
+    Deployer,
+}
+
+/// Closed set of protocol methods supported by the local daemon and clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum Method {
+    // Transport (internal)
+    #[serde(rename = "initialize")]
+    Initialize,
+    #[serde(rename = "subscribe")]
+    Subscribe,
+    #[serde(rename = "unsubscribe")]
+    Unsubscribe,
+
+    // Project
+    #[serde(rename = "project.init")]
+    ProjectInit,
+    #[serde(rename = "project.list")]
+    ProjectList,
+    #[serde(rename = "project.add")]
+    ProjectAdd,
+    #[serde(rename = "project.remove")]
+    ProjectRemove,
+    #[serde(rename = "project.get")]
+    ProjectGet,
+
+    // Workflows
+    #[serde(rename = "workflow.list")]
+    WorkflowList,
+    #[serde(rename = "workflow.get")]
+    WorkflowGet,
+    #[serde(rename = "workflow.check")]
+    WorkflowCheck,
+    #[serde(rename = "workflow.graph")]
+    WorkflowGraph,
+    #[serde(rename = "workflow.save")]
+    WorkflowSave,
+    #[serde(rename = "document.shape")]
+    DocumentShape,
+
+    // Runs
+    #[serde(rename = "run.preflight")]
+    RunPreflight,
+    #[serde(rename = "run.start")]
+    RunStart,
+    #[serde(rename = "run.get")]
+    RunGet,
+    #[serde(rename = "run.list")]
+    RunList,
+    #[serde(rename = "run.stop")]
+    RunStop,
+    #[serde(rename = "run.resume")]
+    RunResume,
+    #[serde(rename = "run.close")]
+    RunClose,
+    #[serde(rename = "run.grant")]
+    RunGrant,
+    #[serde(rename = "run.sync")]
+    RunSync,
+    #[serde(rename = "run.events")]
+    RunEvents,
+    #[serde(rename = "run.receipt")]
+    RunReceipt,
+    #[serde(rename = "run.stats")]
+    RunStats,
+    #[serde(rename = "run.verify")]
+    RunVerify,
+
+    // Decisions
+    #[serde(rename = "decision.list")]
+    DecisionList,
+    #[serde(rename = "decision.get")]
+    DecisionGet,
+    #[serde(rename = "decision.note")]
+    DecisionNote,
+    #[serde(rename = "decision.resolve")]
+    DecisionResolve,
+
+    // Sessions
+    #[serde(rename = "session.steer")]
+    SessionSteer,
+    #[serde(rename = "session.interrupt")]
+    SessionInterrupt,
+
+    // Packs
+    #[serde(rename = "pack.add")]
+    PackAdd,
+    #[serde(rename = "pack.update")]
+    PackUpdate,
+    #[serde(rename = "pack.remove")]
+    PackRemove,
+    #[serde(rename = "pack.list")]
+    PackList,
+    #[serde(rename = "pack.audit")]
+    PackAudit,
+    #[serde(rename = "pack.new")]
+    PackNew,
+
+    // Providers and config
+    #[serde(rename = "provider.list")]
+    ProviderList,
+    #[serde(rename = "provider.models")]
+    ProviderModels,
+    #[serde(rename = "provider.status")]
+    ProviderStatus,
+    #[serde(rename = "config.get")]
+    ConfigGet,
+    #[serde(rename = "config.check")]
+    ConfigCheck,
+    #[serde(rename = "config.save")]
+    ConfigSave,
+
+    // Daemon
+    #[serde(rename = "daemon.status")]
+    DaemonStatus,
+    #[serde(rename = "daemon.restart")]
+    DaemonRestart,
+    #[serde(rename = "daemon.stop")]
+    DaemonStop,
+    #[serde(rename = "daemon.gc")]
+    DaemonGc,
+    #[serde(rename = "daemon.rebuild")]
+    DaemonRebuild,
+    #[serde(rename = "box.run")]
+    BoxRun,
+}
+
+impl Method {
+    /// Complete ordered list of every method in [`Method`].
+    pub const ALL: &'static [Method] = &[
+        Self::Initialize,
+        Self::Subscribe,
+        Self::Unsubscribe,
+        Self::ProjectInit,
+        Self::ProjectList,
+        Self::ProjectAdd,
+        Self::ProjectRemove,
+        Self::ProjectGet,
+        Self::WorkflowList,
+        Self::WorkflowGet,
+        Self::WorkflowCheck,
+        Self::WorkflowGraph,
+        Self::WorkflowSave,
+        Self::DocumentShape,
+        Self::RunPreflight,
+        Self::RunStart,
+        Self::RunGet,
+        Self::RunList,
+        Self::RunStop,
+        Self::RunResume,
+        Self::RunClose,
+        Self::RunGrant,
+        Self::RunSync,
+        Self::RunEvents,
+        Self::RunReceipt,
+        Self::RunStats,
+        Self::RunVerify,
+        Self::DecisionList,
+        Self::DecisionGet,
+        Self::DecisionNote,
+        Self::DecisionResolve,
+        Self::SessionSteer,
+        Self::SessionInterrupt,
+        Self::PackAdd,
+        Self::PackUpdate,
+        Self::PackRemove,
+        Self::PackList,
+        Self::PackAudit,
+        Self::PackNew,
+        Self::ProviderList,
+        Self::ProviderModels,
+        Self::ProviderStatus,
+        Self::ConfigGet,
+        Self::ConfigCheck,
+        Self::ConfigSave,
+        Self::DaemonStatus,
+        Self::DaemonRestart,
+        Self::DaemonStop,
+        Self::DaemonGc,
+        Self::DaemonRebuild,
+        Self::BoxRun,
+    ];
+
+    /// Wire method name (`"run.start"`, `"decision.note"`, etc.).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::Subscribe => "subscribe",
+            Self::Unsubscribe => "unsubscribe",
+            Self::ProjectInit => "project.init",
+            Self::ProjectList => "project.list",
+            Self::ProjectAdd => "project.add",
+            Self::ProjectRemove => "project.remove",
+            Self::ProjectGet => "project.get",
+            Self::WorkflowList => "workflow.list",
+            Self::WorkflowGet => "workflow.get",
+            Self::WorkflowCheck => "workflow.check",
+            Self::WorkflowGraph => "workflow.graph",
+            Self::WorkflowSave => "workflow.save",
+            Self::DocumentShape => "document.shape",
+            Self::RunPreflight => "run.preflight",
+            Self::RunStart => "run.start",
+            Self::RunGet => "run.get",
+            Self::RunList => "run.list",
+            Self::RunStop => "run.stop",
+            Self::RunResume => "run.resume",
+            Self::RunClose => "run.close",
+            Self::RunGrant => "run.grant",
+            Self::RunSync => "run.sync",
+            Self::RunEvents => "run.events",
+            Self::RunReceipt => "run.receipt",
+            Self::RunStats => "run.stats",
+            Self::RunVerify => "run.verify",
+            Self::DecisionList => "decision.list",
+            Self::DecisionGet => "decision.get",
+            Self::DecisionNote => "decision.note",
+            Self::DecisionResolve => "decision.resolve",
+            Self::SessionSteer => "session.steer",
+            Self::SessionInterrupt => "session.interrupt",
+            Self::PackAdd => "pack.add",
+            Self::PackUpdate => "pack.update",
+            Self::PackRemove => "pack.remove",
+            Self::PackList => "pack.list",
+            Self::PackAudit => "pack.audit",
+            Self::PackNew => "pack.new",
+            Self::ProviderList => "provider.list",
+            Self::ProviderModels => "provider.models",
+            Self::ProviderStatus => "provider.status",
+            Self::ConfigGet => "config.get",
+            Self::ConfigCheck => "config.check",
+            Self::ConfigSave => "config.save",
+            Self::DaemonStatus => "daemon.status",
+            Self::DaemonRestart => "daemon.restart",
+            Self::DaemonStop => "daemon.stop",
+            Self::DaemonGc => "daemon.gc",
+            Self::DaemonRebuild => "daemon.rebuild",
+            Self::BoxRun => "box.run",
+        }
+    }
+
+    /// MCP tool name (`"."` replaced by `"_"`).
+    pub fn mcp_tool_name(self) -> String {
+        self.name().replace('.', "_")
+    }
+
+    /// Whether this method is transport-internal and exempt from CLI/MCP parity.
+    pub fn is_internal(self) -> bool {
+        matches!(self, Self::Initialize | Self::Subscribe | Self::Unsubscribe)
+    }
+
+    /// Minimum role authorized to call this method.
+    pub fn min_role(self) -> Role {
+        match self {
+            Self::Initialize
+            | Self::Subscribe
+            | Self::Unsubscribe
+            | Self::ProjectList
+            | Self::ProjectGet
+            | Self::WorkflowList
+            | Self::WorkflowGet
+            | Self::WorkflowCheck
+            | Self::WorkflowGraph
+            | Self::DocumentShape
+            | Self::RunGet
+            | Self::RunList
+            | Self::RunEvents
+            | Self::RunReceipt
+            | Self::RunStats
+            | Self::RunVerify
+            | Self::DecisionList
+            | Self::DecisionGet
+            | Self::PackList
+            | Self::PackAudit
+            | Self::ProviderList
+            | Self::ProviderModels
+            | Self::ProviderStatus
+            | Self::ConfigGet
+            | Self::ConfigCheck
+            | Self::DaemonStatus => Role::Viewer,
+
+            Self::WorkflowSave
+            | Self::RunPreflight
+            | Self::RunStart
+            | Self::RunStop
+            | Self::RunResume
+            | Self::RunClose
+            | Self::RunSync
+            | Self::SessionSteer
+            | Self::SessionInterrupt
+            | Self::ConfigSave => Role::Runner,
+
+            Self::RunGrant | Self::DecisionNote | Self::DecisionResolve => Role::Approver,
+
+            Self::ProjectInit
+            | Self::ProjectAdd
+            | Self::ProjectRemove
+            | Self::PackAdd
+            | Self::PackUpdate
+            | Self::PackRemove
+            | Self::PackNew
+            | Self::DaemonRestart
+            | Self::DaemonStop
+            | Self::DaemonGc
+            | Self::DaemonRebuild
+            | Self::BoxRun => Role::Admin,
+        }
+    }
+}
+
+/// Parameters for `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitializeParams {
+    pub protocol_version: u32,
+    pub client_name: String,
+    pub client_version: String,
+    pub surface: Surface,
+}
+
+/// Result of `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitializeResult {
+    pub protocol_version: u32,
+    pub server_version: String,
+    pub capabilities: Vec<Capability>,
+    pub actor_id: String,
+    pub role: Role,
+}
+
+/// Parameters for `subscribe` and `unsubscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscribeParams {
+    pub topic: String,
+    #[serde(default)]
+    pub since_revision: Option<u64>,
+}
+
+/// Result of `subscribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SubscribeResult {
+    pub subscription_id: String,
+    pub topic: String,
+}
+
+/// Shared parameter struct for `run.preflight` and `run.start`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunRequest {
+    pub workflow: String,
+    #[serde(default)]
+    pub request: Option<String>,
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub gates: BTreeMap<GateId, OptionId>,
+    #[serde(default)]
+    pub ask_always: bool,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub with_changes: bool,
+    #[serde(default)]
+    pub runners: BTreeMap<String, RunnerName>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunIdParams {
+    pub run_id: RunId,
+}
+
+/// Parameters for `run.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunListParams {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// Parameters for `run.resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunResumeParams {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub grant_tokens: Option<u64>,
+    #[serde(default)]
+    pub runner_override: Option<RunnerName>,
+}
+
+/// Parameters for `run.grant`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunGrantParams {
+    pub run_id: RunId,
+    pub cap: String,
+    pub amount: u64,
+}
+
+/// Parameters for `run.stats`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunStatsParams {
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+    #[serde(default)]
+    pub workflow: Option<String>,
+}
+
+/// Parameters for `decision.list`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionListParams {
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+    #[serde(default)]
+    pub open_only: bool,
+}
+
+/// Parameters for `decision.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionGetParams {
+    pub run_id: RunId,
+    pub decision_id: DecisionId,
+}
+
+/// Parameters for `decision.note`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionNoteParams {
+    pub run_id: RunId,
+    pub decision_id: DecisionId,
+    pub part: Part,
+    #[serde(default)]
+    pub passage: Option<Passage>,
+    pub text: String,
+}
+
+/// Parameters for `decision.resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionResolveParams {
+    pub run_id: RunId,
+    pub decision_id: DecisionId,
+    pub option: OptionId,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub answers: BTreeMap<String, serde_json::Value>,
+}
+
+/// Parameters for `session.steer` and `session.interrupt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionMessageParams {
+    pub run_id: RunId,
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Parameters for `workflow.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowGetParams {
+    pub name: String,
+    #[serde(default)]
+    pub place: Option<WorkflowPlace>,
+}
+
+/// Parameters for `workflow.check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowCheckParams {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// Parameters for `workflow.graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowGraphParams {
+    pub workflow: String,
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+}
+
+/// Parameters for `workflow.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowSaveParams {
+    pub name: String,
+    pub place: WorkflowPlace,
+    pub source: String,
+    pub expected: ExpectedRevision,
+}
+
+/// Result of `workflow.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowSaveResult {
+    pub name: String,
+    pub place: WorkflowPlace,
+    pub revision: String,
+}
+
+/// Parameters for `document.shape`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentShapeParams {
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+/// Parameters for `project.init`, `project.add`, `project.remove`, `project.get`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectParams {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Parameters for `pack.*` commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PackParams {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub global: bool,
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+}
+
+/// Parameters for `config.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigSaveParams {
+    pub scope: String,
+    pub source: String,
+    pub expected: ExpectedRevision,
+}
+
+/// Parameters for `daemon.gc`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GcParams {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for `box.run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BoxRunParams {
+    pub command: Vec<String>,
+}
+
+/// Result of `box.run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BoxRunResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub backend: String,
+}
+
+/// Empty parameter object for parameterless methods.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EmptyParams {}
+
+/// Simple acknowledgment object returned by mutation methods.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AckResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Schema entry emitted for one method in `crates/protocol/schemas/methods.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MethodSpec {
+    pub method: String,
+    pub mcp_tool: Option<String>,
+    pub internal: bool,
+    pub min_role: Role,
+    pub errors: Vec<ErrorCode>,
+    pub params_schema: serde_json::Value,
+    pub result_schema: serde_json::Value,
+}
+
+/// Complete protocol schema bundle written to `crates/protocol/schemas/methods.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MethodsDocument {
+    pub protocol_version: u32,
+    pub methods: Vec<MethodSpec>,
+}
+
+/// Generates the authoritative [`MethodsDocument`] directly from [`Method::ALL`].
+pub fn methods_document() -> MethodsDocument {
+    let methods = Method::ALL
+        .iter()
+        .map(|&m| {
+            let (params_schema, result_schema) = method_schemas(m);
+            MethodSpec {
+                method: m.name().to_string(),
+                mcp_tool: (!m.is_internal()).then(|| m.mcp_tool_name()),
+                internal: m.is_internal(),
+                min_role: m.min_role(),
+                errors: vec![
+                    ErrorCode::Invalid,
+                    ErrorCode::NotFound,
+                    ErrorCode::Conflict,
+                    ErrorCode::Refused,
+                    ErrorCode::Forbidden,
+                ],
+                params_schema,
+                result_schema,
+            }
+        })
+        .collect();
+
+    MethodsDocument {
+        protocol_version: PROTOCOL_VERSION,
+        methods,
+    }
+}
+
+fn schema_val<T: JsonSchema>() -> serde_json::Value {
+    serde_json::to_value(schema_for!(T)).unwrap_or(serde_json::Value::Null)
+}
+
+fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
+    match m {
+        Method::Initialize => (
+            schema_val::<InitializeParams>(),
+            schema_val::<InitializeResult>(),
+        ),
+        Method::Subscribe | Method::Unsubscribe => (
+            schema_val::<SubscribeParams>(),
+            schema_val::<SubscribeResult>(),
+        ),
+        Method::ProjectInit | Method::ProjectAdd | Method::ProjectRemove | Method::ProjectGet => {
+            (schema_val::<ProjectParams>(), schema_val::<AckResult>())
+        }
+        Method::ProjectList => (schema_val::<EmptyParams>(), schema_val::<Page<String>>()),
+        Method::WorkflowList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<Page<WorkflowSummaryView>>(),
+        ),
+        Method::WorkflowGet => (
+            schema_val::<WorkflowGetParams>(),
+            schema_val::<WorkflowSourceView>(),
+        ),
+        Method::WorkflowCheck => (
+            schema_val::<WorkflowCheckParams>(),
+            schema_val::<WorkflowCheckView>(),
+        ),
+        Method::WorkflowGraph => (
+            schema_val::<WorkflowGraphParams>(),
+            schema_val::<WorkflowGraphView>(),
+        ),
+        Method::WorkflowSave => (
+            schema_val::<WorkflowSaveParams>(),
+            schema_val::<WorkflowSaveResult>(),
+        ),
+        Method::DocumentShape => (
+            schema_val::<DocumentShapeParams>(),
+            schema_val::<serde_json::Value>(),
+        ),
+        Method::RunPreflight => (schema_val::<RunRequest>(), schema_val::<PreflightReport>()),
+        Method::RunStart => (schema_val::<RunRequest>(), schema_val::<RunView>()),
+        Method::RunGet | Method::RunStop | Method::RunClose | Method::RunSync => {
+            (schema_val::<RunIdParams>(), schema_val::<RunView>())
+        }
+        Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
+        Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),
+        Method::RunGrant => (schema_val::<RunGrantParams>(), schema_val::<RunView>()),
+        Method::RunEvents => (schema_val::<RunIdParams>(), schema_val::<Page<Event>>()),
+        Method::RunReceipt => (schema_val::<RunIdParams>(), schema_val::<Receipt>()),
+        Method::RunStats => (schema_val::<RunStatsParams>(), schema_val::<StatsView>()),
+        Method::RunVerify => (schema_val::<RunIdParams>(), schema_val::<VerifyReport>()),
+        Method::DecisionList => (
+            schema_val::<DecisionListParams>(),
+            schema_val::<Page<DecisionSummaryView>>(),
+        ),
+        Method::DecisionGet => (
+            schema_val::<DecisionGetParams>(),
+            schema_val::<DecisionView>(),
+        ),
+        Method::DecisionNote => (
+            schema_val::<DecisionNoteParams>(),
+            schema_val::<DecisionView>(),
+        ),
+        Method::DecisionResolve => (
+            schema_val::<DecisionResolveParams>(),
+            schema_val::<RunView>(),
+        ),
+        Method::SessionSteer | Method::SessionInterrupt => (
+            schema_val::<SessionMessageParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::PackAdd
+        | Method::PackUpdate
+        | Method::PackRemove
+        | Method::PackAudit
+        | Method::PackNew => (schema_val::<PackParams>(), schema_val::<AckResult>()),
+        Method::PackList => (
+            schema_val::<PackParams>(),
+            schema_val::<Page<PackSummary>>(),
+        ),
+        Method::ProviderList | Method::ProviderStatus => (
+            schema_val::<EmptyParams>(),
+            schema_val::<Vec<ProviderStatusView>>(),
+        ),
+        Method::ProviderModels => (
+            schema_val::<EmptyParams>(),
+            schema_val::<BTreeMap<String, Vec<String>>>(),
+        ),
+        Method::ConfigGet | Method::ConfigCheck => (
+            schema_val::<EmptyParams>(),
+            schema_val::<serde_json::Value>(),
+        ),
+        Method::ConfigSave => (schema_val::<ConfigSaveParams>(), schema_val::<AckResult>()),
+        Method::DaemonStatus => (
+            schema_val::<EmptyParams>(),
+            schema_val::<DaemonStatusView>(),
+        ),
+        Method::DaemonRestart | Method::DaemonStop | Method::DaemonRebuild => {
+            (schema_val::<EmptyParams>(), schema_val::<AckResult>())
+        }
+        Method::DaemonGc => (schema_val::<GcParams>(), schema_val::<AckResult>()),
+        Method::BoxRun => (schema_val::<BoxRunParams>(), schema_val::<BoxRunResult>()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_method_has_unique_name_and_non_internal_has_mcp_tool() {
+        let doc = methods_document();
+        assert_eq!(doc.methods.len(), Method::ALL.len());
+        let mut names = std::collections::BTreeSet::new();
+        for m in &doc.methods {
+            assert!(
+                names.insert(m.method.clone()),
+                "duplicate method {}",
+                m.method
+            );
+            if m.internal {
+                assert!(m.mcp_tool.is_none());
+            } else {
+                assert!(m.mcp_tool.is_some());
+            }
+        }
+    }
+}

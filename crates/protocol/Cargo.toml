@@ -1,0 +1,21 @@
+[package]
+name = "yunta-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Daemon-to-client JSON-RPC 2.0 protocol, closed method and role tables, snapshot views, errors, and schema registry."
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+yunta-domain.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

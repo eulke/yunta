@@ -1,0 +1,30 @@
+[package]
+name = "yunta-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Core workflow execution engine: event-sourced run lifecycle, notes routing and round diffs, tasks integration, run-tool socket server, packs, workflow CAS save, and RunView/DecisionView projections."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+yunta-contract.workspace = true
+yunta-domain.workspace = true
+yunta-exec.workspace = true
+yunta-forge.workspace = true
+yunta-providers.workspace = true
+yunta-protocol.workspace = true
+yunta-sandbox.workspace = true
+yunta-store.workspace = true
+yunta-workspace.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+[package]
+name = "yunta-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Yunta control MCP server over stdio exposing every non-internal protocol method."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+surco-core.workspace = true
+surco-markdown.workspace = true
+tokio.workspace = true
+yunta-client.workspace = true
+yunta-domain.workspace = true
+yunta-protocol.workspace = true
+yunta-render.workspace = true
+
+[lints]
+workspace = true

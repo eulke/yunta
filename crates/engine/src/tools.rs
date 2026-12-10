@@ -1,0 +1,279 @@
+//! Per-session Unix-domain-socket MCP run-tool server (`session-bridge` endpoint).
+//!
+//! Exposes only the [`yunta_contract::tools::RunTool`] subset authorized for the
+//! active node visit, stores every tool output in [`BlobStore`] before returning,
+//! returns structured [`ToolRefusal`] results (never transport errors) on rule
+//! violations, and supports `read` with bounded line slicing.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use yunta_contract::rules::{RuleId, ToolRefusal};
+use yunta_contract::tools::RunTool;
+use yunta_domain::id::Digest;
+use yunta_exec::distill::{slice_text, DEFAULT_TOOL_OUTPUT_INLINE_BYTES};
+use yunta_store::traits::BlobStore;
+
+/// Callback trait handled by the engine for stateful run-tool invocations.
+pub trait RunToolHandler: Send + Sync {
+    fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal>;
+}
+
+/// Running per-session Unix-socket MCP server for one live agent session.
+pub struct RunToolServer {
+    socket_path: PathBuf,
+    task: Option<tokio::task::JoinHandle<()>>,
+    calls_handled: Arc<Mutex<usize>>,
+}
+
+impl RunToolServer {
+    /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools`.
+    #[cfg(unix)]
+    pub async fn bind<B: BlobStore + Send + Sync + 'static>(
+        socket_path: &Path,
+        allowed_tools: Vec<RunTool>,
+        handler: Arc<dyn RunToolHandler>,
+        blobs: Arc<B>,
+        max_object_bytes: u64,
+    ) -> Result<Self, std::io::Error> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        if let Some(parent) = socket_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if tokio::fs::try_exists(socket_path).await.unwrap_or(false) {
+            tokio::fs::remove_file(socket_path).await?;
+        }
+
+        let listener = UnixListener::bind(socket_path)?;
+        let calls_handled = Arc::new(Mutex::new(0usize));
+        let calls_bg = Arc::clone(&calls_handled);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let tools_c = allowed_tools.clone();
+                let handler_c = Arc::clone(&handler);
+                let blobs_c = Arc::clone(&blobs);
+                let calls_c = Arc::clone(&calls_bg);
+                tokio::spawn(async move {
+                    let (read_half, mut write_half) = stream.into_split();
+                    let mut lines = BufReader::new(read_half).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+                            continue;
+                        };
+                        let Some(id) = req.get("id").cloned() else {
+                            continue;
+                        };
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                        let resp = match method {
+                            "initialize" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2024-11-05",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "yunta", "version": env!("CARGO_PKG_VERSION") }
+                                }
+                            }),
+                            "tools/list" => {
+                                let tool_defs: Vec<Value> = tools_c
+                                    .iter()
+                                    .map(|t| {
+                                        json!({
+                                            "name": t.as_str(),
+                                            "description": format!("Yunta run tool `{}`", t.as_str()),
+                                            "inputSchema": { "type": "object" }
+                                        })
+                                    })
+                                    .collect();
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "tools": tool_defs }
+                                })
+                            }
+                            "tools/call" => {
+                                if let Ok(mut c) = calls_c.lock() {
+                                    *c = c.saturating_add(1);
+                                }
+                                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                                let arguments = params
+                                    .get("arguments")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                let payload = dispatch_tool_call(
+                                    name,
+                                    arguments,
+                                    &tools_c,
+                                    &handler_c,
+                                    blobs_c.as_ref(),
+                                    max_object_bytes,
+                                );
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": payload }]
+                                    }
+                                })
+                            }
+                            _ => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": format!("unknown method `{method}`") }
+                            }),
+                        };
+
+                        let mut raw = serde_json::to_string(&resp).unwrap_or_default();
+                        raw.push('\n');
+                        if write_half.write_all(raw.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if write_half.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            socket_path: socket_path.to_path_buf(),
+            task: Some(task),
+            calls_handled,
+        })
+    }
+
+    /// Returns the Unix domain socket path where this server listens.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Returns total `tools/call` requests handled by this server.
+    pub fn calls_handled(&self) -> usize {
+        self.calls_handled.lock().map(|g| *g).unwrap_or(0)
+    }
+}
+
+impl Drop for RunToolServer {
+    fn drop(&mut self) {
+        if let Some(h) = self.task.take() {
+            h.abort();
+        }
+        // best-effort: clean up session socket on drop.
+        // best-effort: remove temporary tool socket file on drop.
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+fn dispatch_tool_call<B: BlobStore>(
+    name: &str,
+    arguments: Value,
+    allowed: &[RunTool],
+    handler: &Arc<dyn RunToolHandler>,
+    blobs: &B,
+    max_object_bytes: u64,
+) -> String {
+    let Some(tool) = allowed.iter().copied().find(|t| t.as_str() == name) else {
+        let refusal = ToolRefusal {
+            rule: RuleId::Shape,
+            why: format!("tool `{name}` is not offered for this node visit"),
+            remedy: "call only tools listed in your session contract".to_string(),
+        };
+        return serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default();
+    };
+
+    if tool == RunTool::Read {
+        return handle_read_tool(&arguments, blobs);
+    }
+
+    match handler.handle(tool, arguments) {
+        Ok(val) => {
+            let serialized = serde_json::to_string(&val).unwrap_or_default();
+            // Store every tool result before answering so `read` can re-read it by digest.
+            let digest = blobs
+                .put(serialized.as_bytes(), max_object_bytes)
+                .ok()
+                .map(|d| d.to_string());
+            if serialized.len() <= DEFAULT_TOOL_OUTPUT_INLINE_BYTES {
+                serde_json::to_string(&json!({
+                    "ok": true,
+                    "digest": digest,
+                    "result": val,
+                }))
+                .unwrap_or_default()
+            } else {
+                let preview =
+                    slice_text(&serialized, 1, 80, None, DEFAULT_TOOL_OUTPUT_INLINE_BYTES);
+                serde_json::to_string(&json!({
+                    "ok": true,
+                    "digest": digest,
+                    "truncated": true,
+                    "preview": preview,
+                }))
+                .unwrap_or_default()
+            }
+        }
+        Err(refusal) => serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default(),
+    }
+}
+
+fn handle_read_tool<B: BlobStore>(arguments: &Value, blobs: &B) -> String {
+    let digest_str = arguments
+        .get("digest")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Ok(digest) = Digest::parse(digest_str) else {
+        let refusal = ToolRefusal {
+            rule: RuleId::Shape,
+            why: format!("`{digest_str}` is not a valid sha256 digest"),
+            remedy: "pass a `sha256:...` digest returned by an earlier tool call".to_string(),
+        };
+        return serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default();
+    };
+    let Ok(bytes) = blobs.get(&digest) else {
+        let refusal = ToolRefusal {
+            rule: RuleId::Shape,
+            why: format!("object `{digest}` was not found"),
+            remedy: "verify the digest came from this run".to_string(),
+        };
+        return serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let start = arguments
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(1);
+    let max_lines = arguments
+        .get("max_lines")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(120);
+    let grep = arguments.get("grep").and_then(Value::as_str);
+    let sliced = slice_text(
+        &text,
+        start,
+        max_lines,
+        grep,
+        DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
+    );
+    serde_json::to_string(&json!({
+        "ok": true,
+        "digest": digest.as_str(),
+        "content": sliced,
+    }))
+    .unwrap_or_default()
+}

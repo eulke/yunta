@@ -59,16 +59,19 @@ jobs:
       - name: agent and living docs hold
         run: cargo xtask docs --check
 
+      - name: bundled packs validate cleanly
+        run: cargo xtask packs
+
       - name: rustdoc has no warnings
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --workspace --no-deps --document-private-items --locked
 
       - name: check each crate in isolation
-        run: for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-testkit yunta xtask; do echo "::group::cargo check -p $crate"; cargo check -p "$crate" --locked; echo "::endgroup::"; done
+        run: for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-client yunta-render yunta-mcp yunta-testkit yunta xtask; do echo "::group::cargo check -p $crate"; cargo check -p "$crate" --locked; echo "::endgroup::"; done
 
-      - name: browser-capable domain crate compiles for wasm32
-        run: cargo check -p yunta-domain --target wasm32-unknown-unknown --locked
+      - name: browser-capable crates compile for wasm32
+        run: for crate in yunta-domain yunta-protocol yunta-client yunta-render; do cargo check -p "$crate" --target wasm32-unknown-unknown --locked; done
 
       - name: workflows pass actionlint
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color

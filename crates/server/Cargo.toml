@@ -1,0 +1,28 @@
+[package]
+name = "yunta-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Local Unix-socket JSON-RPC 2.0 daemon, method dispatcher, in-memory voice ring, subscription fan-out, and graceful restart."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+yunta-domain.workspace = true
+yunta-engine.workspace = true
+yunta-forge.workspace = true
+yunta-providers.workspace = true
+yunta-protocol.workspace = true
+yunta-sandbox.workspace = true
+yunta-store.workspace = true
+yunta-workspace.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

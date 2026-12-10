@@ -1,0 +1,25 @@
+[package]
+name = "yunta-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Pure confined execution primitives: sandboxed command runner, deterministic output distillation, four-phase judge, KV-cache prompt compiler, and handover digest."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+yunta-contract.workspace = true
+yunta-domain.workspace = true
+yunta-providers.workspace = true
+yunta-sandbox.workspace = true
+yunta-workspace.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

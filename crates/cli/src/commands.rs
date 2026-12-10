@@ -1,0 +1,1277 @@
+//! Command parser, method routing, and Surco terminal rendering for the `yunta` CLI.
+//!
+//! Every non-internal protocol [`Method`] maps to a CLI command here so CLI
+//! and MCP share the exact same daemon protocol and event semantics.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+
+use serde_json::{json, Value};
+use surco_cli::{ColorWhen, EnvNames, Paint, Terminal, TerminalEnv};
+use surco_core::{Cells, Doc, Glyphs, Letters, Motion, Width};
+use yunta_domain::document::{Part, Passage, Receipt};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::Method;
+use yunta_protocol::views::{
+    DaemonStatusView, DecisionSummaryView, DecisionView, ExpectedRevision, PackSummary, Page,
+    PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView,
+    WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
+};
+
+/// Default terminal width in columns when stdout is not a TTY and `COLUMNS` is unset.
+const DEFAULT_TERMINAL_COLUMNS: usize = 100;
+
+/// Async transport used by CLI commands to invoke daemon RPC methods.
+pub trait CliTransport: Send + Sync {
+    fn invoke<'a>(
+        &'a self,
+        method: Method,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>>;
+}
+
+/// Captured CLI invocation result for both `main()` and in-process parity tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: u8,
+}
+
+impl CliOutput {
+    fn ok(stdout: String) -> Self {
+        Self {
+            stdout,
+            stderr: String::new(),
+            exit_code: 0,
+        }
+    }
+
+    fn err(stderr: String, exit_code: u8) -> Self {
+        Self {
+            stdout: String::new(),
+            stderr,
+            exit_code,
+        }
+    }
+}
+
+/// Returns the CLI command name that owns `method`, or `None` for internal
+/// transport methods (`initialize`, `subscribe`, `unsubscribe`).
+#[must_use]
+pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
+    match method {
+        Method::Initialize | Method::Subscribe | Method::Unsubscribe => None,
+        Method::ProjectInit => Some("init"),
+        Method::ProjectList => Some("project list"),
+        Method::ProjectAdd => Some("project add"),
+        Method::ProjectRemove => Some("project remove"),
+        Method::ProjectGet => Some("project show"),
+        Method::WorkflowList => Some("list"),
+        Method::WorkflowGet => Some("show"),
+        Method::WorkflowCheck => Some("check"),
+        Method::WorkflowGraph => Some("graph"),
+        Method::WorkflowSave => Some("new"),
+        Method::DocumentShape => Some("schema"),
+        Method::RunPreflight => Some("run"),
+        Method::RunStart => Some("run"),
+        Method::RunGet => Some("status"),
+        Method::RunList => Some("list --runs"),
+        Method::RunStop => Some("stop"),
+        Method::RunResume => Some("resume"),
+        Method::RunClose => Some("close"),
+        Method::RunGrant => Some("grant"),
+        Method::RunSync => Some("sync"),
+        Method::RunEvents => Some("events"),
+        Method::RunReceipt => Some("receipt"),
+        Method::RunStats => Some("stats"),
+        Method::RunVerify => Some("verify"),
+        Method::DecisionList => Some("decide"),
+        Method::DecisionGet => Some("decide"),
+        Method::DecisionNote => Some("decide --note"),
+        Method::DecisionResolve => Some("decide"),
+        Method::SessionSteer => Some("say"),
+        Method::SessionInterrupt => Some("say --interrupt"),
+        Method::PackAdd => Some("pack add"),
+        Method::PackUpdate => Some("pack update"),
+        Method::PackRemove => Some("pack remove"),
+        Method::PackList => Some("pack list"),
+        Method::PackAudit => Some("pack audit"),
+        Method::PackNew => Some("pack new"),
+        Method::ProviderList => Some("provider list"),
+        Method::ProviderModels => Some("provider models"),
+        Method::ProviderStatus => Some("provider status"),
+        Method::ConfigGet => Some("config"),
+        Method::ConfigCheck => Some("check --config"),
+        Method::ConfigSave => Some("config save"),
+        Method::DaemonStatus => Some("daemon status"),
+        Method::DaemonRestart => Some("daemon restart"),
+        Method::DaemonStop => Some("daemon stop"),
+        Method::DaemonGc => Some("gc"),
+        Method::DaemonRebuild => Some("doctor --rebuild"),
+        Method::BoxRun => Some("doctor --box"),
+    }
+}
+
+/// Global client flags parsed from anywhere in the CLI invocation.
+#[derive(Debug, Clone)]
+pub struct GlobalFlags {
+    pub json: bool,
+    pub color: ColorWhen,
+    pub socket: Option<String>,
+    pub server: Option<String>,
+}
+
+/// Strips global client flags (`--json`, `--color`, `--socket`, `--server`) from
+/// `args` and returns `(flags, remaining_args)`.
+#[must_use]
+pub fn strip_global_flags(args: &[String]) -> (GlobalFlags, Vec<String>) {
+    let mut flags = GlobalFlags {
+        json: false,
+        color: ColorWhen::Auto,
+        socket: None,
+        server: None,
+    };
+    let mut rest = Vec::new();
+    let mut i = 0;
+    let mut passthrough = false;
+    while i < args.len() {
+        let Some(arg) = args.get(i) else { break };
+        if passthrough {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => {
+                passthrough = true;
+                rest.push(arg.clone());
+                i += 1;
+            }
+            "--json" => {
+                flags.json = true;
+                i += 1;
+            }
+            "--color" => {
+                if let Some(val) = args.get(i + 1) {
+                    flags.color = match val.as_str() {
+                        "always" => ColorWhen::Always,
+                        "never" => ColorWhen::Never,
+                        _ => ColorWhen::Auto,
+                    };
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--socket" => {
+                if let Some(val) = args.get(i + 1) {
+                    flags.socket = Some(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--server" => {
+                if let Some(val) = args.get(i + 1) {
+                    flags.server = Some(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                rest.push(arg.clone());
+                i += 1;
+            }
+        }
+    }
+    (flags, rest)
+}
+
+/// Parses a `--note` address such as `task:global-flag` or
+/// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
+pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
+    let (passage, part_str) = if let Some((range_str, rest)) = raw.split_once('@') {
+        let passage = parse_passage(range_str)?;
+        (Some(passage), rest)
+    } else {
+        (None, raw)
+    };
+    let part = Part::parse(part_str).map_err(|e| {
+        ProtocolError::invalid(
+            "invalid_part",
+            format!("invalid note part `{part_str}`: {e}"),
+        )
+    })?;
+    Ok((part, passage))
+}
+
+fn parse_passage(raw: &str) -> Result<Passage, ProtocolError> {
+    let (start_s, end_s) = match raw.split_once('-') {
+        Some((a, b)) => (a, b),
+        None => (raw, raw),
+    };
+    let start: u32 = start_s.parse().map_err(|_| {
+        ProtocolError::invalid(
+            "invalid_passage",
+            format!("invalid line number `{start_s}`"),
+        )
+    })?;
+    let end: u32 = end_s.parse().map_err(|_| {
+        ProtocolError::invalid("invalid_passage", format!("invalid line number `{end_s}`"))
+    })?;
+    Passage::new(start, end).map_err(|e| {
+        ProtocolError::invalid("invalid_passage", format!("invalid passage `{raw}`: {e}"))
+    })
+}
+
+/// Executes a parsed CLI command against `transport` and formats the output via
+/// `yunta-render` + `surco-cli` (or raw JSON when `--json` is supplied).
+pub async fn run_cli_with_transport(
+    raw_args: &[String],
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let (flags, args) = strip_global_flags(raw_args);
+    let Some(cmd) = args.first().map(String::as_str) else {
+        // Default `yunta` lists runs in the repository.
+        return exec_and_render(
+            Method::RunList,
+            json!({ "all": false }),
+            &flags,
+            transport,
+            None,
+        )
+        .await;
+    };
+
+    let sub = args.get(1..).unwrap_or(&[]);
+    match cmd {
+        "--help" | "-h" | "help" => CliOutput::ok(usage_text()),
+        "init" => {
+            let force = sub.iter().any(|a| a == "--force");
+            exec_and_render(
+                Method::ProjectInit,
+                json!({ "force": force }),
+                &flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "project" => {
+            let action = sub.first().map(String::as_str).unwrap_or("list");
+            let method = match action {
+                "list" => Method::ProjectList,
+                "add" => Method::ProjectAdd,
+                "remove" => Method::ProjectRemove,
+                "show" | "get" => Method::ProjectGet,
+                other => {
+                    return CliOutput::err(
+                        format!("yunta project: unknown subcommand `{other}`\n"),
+                        2,
+                    );
+                }
+            };
+            exec_and_render(method, json!({}), &flags, transport, None).await
+        }
+        "new" => handle_new(sub, &flags, transport).await,
+        "show" => {
+            let Some(name) = sub.first() else {
+                return CliOutput::err("yunta show: missing `<workflow>`\n".into(), 2);
+            };
+            let place = if sub.iter().any(|a| a == "--global") {
+                Some(WorkflowPlace::Person)
+            } else {
+                None
+            };
+            exec_and_render(
+                Method::WorkflowGet,
+                json!({ "name": name, "place": place }),
+                &flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "check" => handle_check(sub, &flags, transport).await,
+        "graph" => handle_graph(sub, &flags, transport).await,
+        "list" => {
+            let runs_only = sub.iter().any(|a| a == "--runs");
+            let all = sub.iter().any(|a| a == "--all");
+            if runs_only {
+                exec_and_render(
+                    Method::RunList,
+                    json!({ "all": all }),
+                    &flags,
+                    transport,
+                    None,
+                )
+                .await
+            } else {
+                exec_and_render(Method::WorkflowList, json!({}), &flags, transport, None).await
+            }
+        }
+        "run" => handle_run(sub, &flags, transport).await,
+        "status" => {
+            let Some(run_id) = sub.first() else {
+                return CliOutput::err("yunta status: missing `<run>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::RunGet,
+                json!({ "run_id": run_id }),
+                &flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "decide" => handle_decide(sub, &flags, transport).await,
+        "say" => handle_say(sub, &flags, transport).await,
+        "stop" => run_id_method(Method::RunStop, "stop", sub, &flags, transport).await,
+        "close" => run_id_method(Method::RunClose, "close", sub, &flags, transport).await,
+        "sync" => run_id_method(Method::RunSync, "sync", sub, &flags, transport).await,
+        "receipt" => run_id_method(Method::RunReceipt, "receipt", sub, &flags, transport).await,
+        "verify" => run_id_method(Method::RunVerify, "verify", sub, &flags, transport).await,
+        "events" => run_id_method(Method::RunEvents, "events", sub, &flags, transport).await,
+        "grant" => handle_grant(sub, &flags, transport).await,
+        "resume" => handle_resume(sub, &flags, transport).await,
+        "stats" => handle_stats(sub, &flags, transport).await,
+        "pack" => handle_pack(sub, &flags, transport).await,
+        "provider" => handle_provider(sub, &flags, transport).await,
+        "config" => handle_config(sub, &flags, transport).await,
+        "doctor" => handle_doctor(sub, &flags, transport).await,
+        "gc" => {
+            let dry_run = sub.iter().any(|a| a == "--dry-run");
+            exec_and_render(
+                Method::DaemonGc,
+                json!({ "dry_run": dry_run }),
+                &flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "daemon" => handle_daemon(sub, &flags, transport).await,
+        "schema" => {
+            let kind = sub.first().cloned();
+            exec_and_render(
+                Method::DocumentShape,
+                json!({ "kind": kind }),
+                &flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "completions" => {
+            let shell = sub.first().map(String::as_str).unwrap_or("zsh");
+            match completions_script(shell) {
+                Ok(script) => CliOutput::ok(script),
+                Err(msg) => CliOutput::err(format!("{msg}\n"), 2),
+            }
+        }
+        other => CliOutput::err(format!("yunta: unknown command `{other}`\n"), 2),
+    }
+}
+
+async fn run_id_method(
+    method: Method,
+    name: &str,
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let Some(run_id) = sub.first() else {
+        return CliOutput::err(format!("yunta {name}: missing `<run>`\n"), 2);
+    };
+    exec_and_render(method, json!({ "run_id": run_id }), flags, transport, None).await
+}
+
+async fn handle_new(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let Some(name) = sub.first() else {
+        return CliOutput::err("yunta new: missing `<workflow>`\n".into(), 2);
+    };
+    let mut shape = "one-node";
+    let mut force = false;
+    let mut global = false;
+    let mut i = 1;
+    while i < sub.len() {
+        match sub.get(i).map(String::as_str) {
+            Some("--shape") => {
+                if let Some(s) = sub.get(i + 1) {
+                    shape = s.as_str();
+                    i += 2;
+                    continue;
+                }
+            }
+            Some("--force") => force = true,
+            Some("--global") => global = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    let place = if global {
+        WorkflowPlace::Person
+    } else {
+        WorkflowPlace::Project
+    };
+    let source = skeleton_yaml(shape);
+    let expected = if force {
+        match transport
+            .invoke(Method::WorkflowGet, json!({ "name": name, "place": place }))
+            .await
+        {
+            Ok(val) => {
+                if let Ok(view) = serde_json::from_value::<WorkflowSourceView>(val) {
+                    ExpectedRevision::Revision {
+                        sha256: view.revision,
+                    }
+                } else {
+                    ExpectedRevision::Absent
+                }
+            }
+            Err(_) => ExpectedRevision::Absent,
+        }
+    } else {
+        ExpectedRevision::Absent
+    };
+    exec_and_render(
+        Method::WorkflowSave,
+        json!({
+            "name": name,
+            "place": place,
+            "source": source,
+            "expected": expected,
+        }),
+        flags,
+        transport,
+        None,
+    )
+    .await
+}
+
+async fn handle_check(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    if let Some(pos) = sub.iter().position(|a| a == "--config") {
+        let path = sub.get(pos + 1).cloned();
+        return exec_and_render(
+            Method::ConfigCheck,
+            json!({ "path": path }),
+            flags,
+            transport,
+            None,
+        )
+        .await;
+    }
+    let Some(target) = sub.first() else {
+        return CliOutput::err(
+            "yunta check: missing `<workflow>` or `--config <path>`\n".into(),
+            2,
+        );
+    };
+    let params = if std::path::Path::new(target).is_file() {
+        match tokio::fs::read_to_string(target).await {
+            Ok(source) => json!({ "source": source }),
+            Err(err) => {
+                return CliOutput::err(format!("yunta check: cannot read `{target}`: {err}\n"), 1);
+            }
+        }
+    } else {
+        json!({ "name": target })
+    };
+    exec_and_render(Method::WorkflowCheck, params, flags, transport, None).await
+}
+
+async fn handle_graph(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let Some(workflow) = sub.first() else {
+        return CliOutput::err("yunta graph: missing `<workflow>`\n".into(), 2);
+    };
+    let mut run_id: Option<String> = None;
+    let mut format: Option<String> = None;
+    let mut i = 1;
+    while i < sub.len() {
+        match sub.get(i).map(String::as_str) {
+            Some("--run") => {
+                run_id = sub.get(i + 1).cloned();
+                i += 2;
+                continue;
+            }
+            Some("--format") => {
+                format = sub.get(i + 1).cloned();
+                i += 2;
+                continue;
+            }
+            _ => i += 1,
+        }
+    }
+    exec_and_render(
+        Method::WorkflowGraph,
+        json!({ "workflow": workflow, "run_id": run_id }),
+        flags,
+        transport,
+        format.as_deref(),
+    )
+    .await
+}
+
+async fn handle_run(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let Some(workflow) = sub.first() else {
+        return CliOutput::err("yunta run: missing `<workflow>`\n".into(), 2);
+    };
+    let mut request: Option<String> = None;
+    let mut inputs: BTreeMap<String, String> = BTreeMap::new();
+    let mut gates: BTreeMap<String, String> = BTreeMap::new();
+    let mut runners: BTreeMap<String, String> = BTreeMap::new();
+    let mut ask_always = false;
+    let mut base: Option<String> = None;
+    let mut with_changes = false;
+    let mut idempotency_key: Option<String> = None;
+
+    let mut i = 1;
+    while i < sub.len() {
+        match sub.get(i).map(String::as_str) {
+            Some("--input") => {
+                if let Some((k, v)) = sub.get(i + 1).and_then(|s| s.split_once('=')) {
+                    inputs.insert(k.to_string(), v.to_string());
+                }
+                i += 2;
+            }
+            Some("--gate") => {
+                if let Some((k, v)) = sub.get(i + 1).and_then(|s| s.split_once('=')) {
+                    gates.insert(k.to_string(), v.to_string());
+                }
+                i += 2;
+            }
+            Some("--runner") => {
+                if let Some((k, v)) = sub.get(i + 1).and_then(|s| s.split_once('=')) {
+                    runners.insert(k.to_string(), v.to_string());
+                }
+                i += 2;
+            }
+            Some("--ask") => {
+                if sub.get(i + 1).map(String::as_str) == Some("always") {
+                    ask_always = true;
+                }
+                i += 2;
+            }
+            Some("--base") => {
+                base = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--idempotency-key") => {
+                idempotency_key = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--with-changes") => {
+                with_changes = true;
+                i += 1;
+            }
+            Some("--detach") => i += 1,
+            Some(other) if !other.starts_with('-') && request.is_none() => {
+                request = Some(other.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let req = json!({
+        "workflow": workflow,
+        "request": request,
+        "inputs": inputs,
+        "gates": gates,
+        "ask_always": ask_always,
+        "base": base,
+        "with_changes": with_changes,
+        "runners": runners,
+        "idempotency_key": idempotency_key,
+    });
+
+    match transport.invoke(Method::RunPreflight, req.clone()).await {
+        Ok(val) => {
+            if let Ok(preflight) = serde_json::from_value::<PreflightReport>(val) {
+                if !preflight.ok {
+                    let rendered = if flags.json {
+                        serde_json::to_string_pretty(&preflight).unwrap_or_default()
+                    } else {
+                        draw_doc(&yunta_render::views::render_preflight(&preflight), flags)
+                    };
+                    return CliOutput::err(format!("{rendered}\n"), 1);
+                }
+            }
+        }
+        Err(err) => return render_error_output(&err, flags),
+    }
+
+    exec_and_render(Method::RunStart, req, flags, transport, None).await
+}
+
+async fn handle_decide(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let Some(run_id) = sub.first() else {
+        return CliOutput::err("yunta decide: missing `<run>`\n".into(), 2);
+    };
+    let mut option: Option<String> = None;
+    let mut decision_id: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut notes: Vec<(String, String)> = Vec::new();
+
+    let mut i = 1;
+    while i < sub.len() {
+        match sub.get(i).map(String::as_str) {
+            Some("--decision") => {
+                decision_id = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--text") => {
+                text = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--note") => {
+                let Some(addr) = sub.get(i + 1) else {
+                    return CliOutput::err(
+                        "yunta decide: `--note` requires `<part> <text>`\n".into(),
+                        2,
+                    );
+                };
+                let Some(body) = sub.get(i + 2) else {
+                    return CliOutput::err(
+                        "yunta decide: `--note` requires `<part> <text>`\n".into(),
+                        2,
+                    );
+                };
+                notes.push((addr.clone(), body.clone()));
+                i += 3;
+            }
+            Some(other) if !other.starts_with('-') && option.is_none() => {
+                option = Some(other.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    // Resolve the active decision id when omitted.
+    let target_decision = match decision_id {
+        Some(id) => id,
+        None => {
+            let list_val = match transport
+                .invoke(
+                    Method::DecisionList,
+                    json!({ "run_id": run_id, "open_only": true }),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return render_error_output(&err, flags),
+            };
+            let page: Page<DecisionSummaryView> = match serde_json::from_value(list_val) {
+                Ok(p) => p,
+                Err(e) => {
+                    return CliOutput::err(
+                        format!("yunta decide: invalid decision list: {e}\n"),
+                        1,
+                    );
+                }
+            };
+            match page.items.first() {
+                Some(d) => d.id.as_str().to_string(),
+                None => {
+                    return CliOutput::err(
+                        format!("yunta decide: no open decision on run `{run_id}`\n"),
+                        1,
+                    );
+                }
+            }
+        }
+    };
+
+    // Record every `--note` first.
+    let mut last_decision_val: Option<Value> = None;
+    for (addr, body) in notes {
+        let (part, passage) = match parse_note_address(&addr) {
+            Ok(parsed) => parsed,
+            Err(err) => return render_error_output(&err, flags),
+        };
+        match transport
+            .invoke(
+                Method::DecisionNote,
+                json!({
+                    "run_id": run_id,
+                    "decision_id": target_decision,
+                    "part": part,
+                    "passage": passage,
+                    "text": body,
+                }),
+            )
+            .await
+        {
+            Ok(val) => last_decision_val = Some(val),
+            Err(err) => return render_error_output(&err, flags),
+        }
+    }
+
+    if let Some(opt) = option {
+        exec_and_render(
+            Method::DecisionResolve,
+            json!({
+                "run_id": run_id,
+                "decision_id": target_decision,
+                "option": opt,
+                "text": text,
+            }),
+            flags,
+            transport,
+            None,
+        )
+        .await
+    } else if let Some(val) = last_decision_val {
+        format_method_output(Method::DecisionNote, &val, flags, None)
+    } else {
+        exec_and_render(
+            Method::DecisionGet,
+            json!({
+                "run_id": run_id,
+                "decision_id": target_decision,
+            }),
+            flags,
+            transport,
+            None,
+        )
+        .await
+    }
+}
+
+async fn handle_say(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let Some(run_id) = sub.first() else {
+        return CliOutput::err("yunta say: missing `<run> <message>`\n".into(), 2);
+    };
+    let interrupt = sub.iter().any(|a| a == "--interrupt");
+    let message_parts: Vec<&str> = sub
+        .iter()
+        .skip(1)
+        .filter(|a| a.as_str() != "--interrupt")
+        .map(String::as_str)
+        .collect();
+    if message_parts.is_empty() {
+        return CliOutput::err("yunta say: missing `<message>`\n".into(), 2);
+    }
+    let method = if interrupt {
+        Method::SessionInterrupt
+    } else {
+        Method::SessionSteer
+    };
+    exec_and_render(
+        method,
+        json!({ "run_id": run_id, "message": message_parts.join(" ") }),
+        flags,
+        transport,
+        None,
+    )
+    .await
+}
+
+async fn handle_grant(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let (Some(run_id), Some(amount_s)) = (sub.first(), sub.get(1)) else {
+        return CliOutput::err("yunta grant: usage: yunta grant <run> <amount>\n".into(), 2);
+    };
+    let Ok(amount) = amount_s.parse::<u64>() else {
+        return CliOutput::err(format!("yunta grant: invalid amount `{amount_s}`\n"), 2);
+    };
+    exec_and_render(
+        Method::RunGrant,
+        json!({ "run_id": run_id, "additional_weighted_tokens": amount }),
+        flags,
+        transport,
+        None,
+    )
+    .await
+}
+
+async fn handle_resume(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let Some(run_id) = sub.first() else {
+        return CliOutput::err("yunta resume: missing `<run>`\n".into(), 2);
+    };
+    let mut grant: Option<u64> = None;
+    let mut runner: Option<String> = None;
+    let mut i = 1;
+    while i < sub.len() {
+        match sub.get(i).map(String::as_str) {
+            Some("--grant") => {
+                if let Some(val) = sub.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                    grant = Some(val);
+                }
+                i += 2;
+            }
+            Some("--runner") => {
+                runner = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    if let Some(amount) = grant {
+        if let Err(err) = transport
+            .invoke(
+                Method::RunGrant,
+                json!({ "run_id": run_id, "additional_weighted_tokens": amount }),
+            )
+            .await
+        {
+            return render_error_output(&err, flags);
+        }
+    }
+    exec_and_render(
+        Method::RunResume,
+        json!({ "run_id": run_id, "runner_override": runner }),
+        flags,
+        transport,
+        None,
+    )
+    .await
+}
+
+async fn handle_stats(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let mut run_id: Option<String> = None;
+    let mut workflow: Option<String> = None;
+    let mut i = 0;
+    while i < sub.len() {
+        match sub.get(i).map(String::as_str) {
+            Some("--workflow") => {
+                workflow = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some(other) if !other.starts_with('-') && run_id.is_none() => {
+                run_id = Some(other.to_string());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    exec_and_render(
+        Method::RunStats,
+        json!({ "run_id": run_id, "workflow": workflow }),
+        flags,
+        transport,
+        None,
+    )
+    .await
+}
+
+async fn handle_pack(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("list");
+    let global = sub.iter().any(|a| a == "--global");
+    let yes = sub.iter().any(|a| a == "--yes");
+    let positional: Vec<&String> = sub.iter().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let method = match action {
+        "list" => Method::PackList,
+        "add" => Method::PackAdd,
+        "update" => Method::PackUpdate,
+        "remove" => Method::PackRemove,
+        "audit" => Method::PackAudit,
+        "new" => Method::PackNew,
+        other => return CliOutput::err(format!("yunta pack: unknown subcommand `{other}`\n"), 2),
+    };
+    let params = match method {
+        Method::PackAdd | Method::PackUpdate => json!({
+            "source": positional.first().copied(),
+            "global": global,
+            "yes": yes,
+        }),
+        Method::PackRemove | Method::PackNew => json!({
+            "name": positional.first().copied(),
+            "global": global,
+        }),
+        _ => json!({ "global": global }),
+    };
+    exec_and_render(method, params, flags, transport, None).await
+}
+
+async fn handle_provider(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("status");
+    let method = match action {
+        "list" => Method::ProviderList,
+        "models" => Method::ProviderModels,
+        "status" => Method::ProviderStatus,
+        other => {
+            return CliOutput::err(format!("yunta provider: unknown subcommand `{other}`\n"), 2);
+        }
+    };
+    exec_and_render(method, json!({}), flags, transport, None).await
+}
+
+async fn handle_config(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    if sub.first().map(String::as_str) == Some("save") {
+        let Some(path) = sub.get(1) else {
+            return CliOutput::err("yunta config save: missing `<file>`\n".into(), 2);
+        };
+        let source = match tokio::fs::read_to_string(path).await {
+            Ok(s) => s,
+            Err(err) => {
+                return CliOutput::err(
+                    format!("yunta config save: cannot read `{path}`: {err}\n"),
+                    1,
+                );
+            }
+        };
+        return exec_and_render(
+            Method::ConfigSave,
+            json!({ "source": source }),
+            flags,
+            transport,
+            None,
+        )
+        .await;
+    }
+    exec_and_render(Method::ConfigGet, json!({}), flags, transport, None).await
+}
+
+async fn handle_doctor(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    if sub.iter().any(|a| a == "--rebuild") {
+        return exec_and_render(Method::DaemonRebuild, json!({}), flags, transport, None).await;
+    }
+    if let Some(pos) = sub.iter().position(|a| a == "--box") {
+        let mut cmd_slice = sub.get(pos + 1..).unwrap_or(&[]);
+        if cmd_slice.first().map(String::as_str) == Some("--") {
+            cmd_slice = cmd_slice.get(1..).unwrap_or(&[]);
+        }
+        if cmd_slice.is_empty() {
+            return CliOutput::err("yunta doctor --box: missing command after `--`\n".into(), 2);
+        }
+        return exec_and_render(
+            Method::BoxRun,
+            json!({ "command": cmd_slice }),
+            flags,
+            transport,
+            None,
+        )
+        .await;
+    }
+    exec_and_render(Method::DaemonStatus, json!({}), flags, transport, None).await
+}
+
+async fn handle_daemon(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("status");
+    let method = match action {
+        "status" => Method::DaemonStatus,
+        "stop" => Method::DaemonStop,
+        "restart" => Method::DaemonRestart,
+        other => {
+            return CliOutput::err(format!("yunta daemon: unknown subcommand `{other}`\n"), 2);
+        }
+    };
+    exec_and_render(method, json!({}), flags, transport, None).await
+}
+
+async fn exec_and_render(
+    method: Method,
+    params: Value,
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+    graph_format: Option<&str>,
+) -> CliOutput {
+    match transport.invoke(method, params).await {
+        Ok(val) => format_method_output(method, &val, flags, graph_format),
+        Err(err) => render_error_output(&err, flags),
+    }
+}
+
+fn format_method_output(
+    method: Method,
+    val: &Value,
+    flags: &GlobalFlags,
+    graph_format: Option<&str>,
+) -> CliOutput {
+    if flags.json {
+        let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+        return CliOutput::ok(format!("{pretty}\n"));
+    }
+    if method == Method::WorkflowGraph {
+        if let Ok(graph) = serde_json::from_value::<WorkflowGraphView>(val.clone()) {
+            match graph_format {
+                Some("mermaid") => {
+                    return CliOutput::ok(format!(
+                        "{}\n",
+                        yunta_render::views::format_graph_mermaid(&graph)
+                    ));
+                }
+                Some("dot") => {
+                    return CliOutput::ok(format!(
+                        "{}\n",
+                        yunta_render::views::format_graph_dot(&graph)
+                    ));
+                }
+                _ => {
+                    return CliOutput::ok(format!(
+                        "{}\n",
+                        draw_doc(&yunta_render::views::render_workflow_graph(&graph), flags)
+                    ));
+                }
+            }
+        }
+    }
+
+    let doc: Option<Doc> = match method {
+        Method::RunGet
+        | Method::RunStart
+        | Method::RunStop
+        | Method::RunResume
+        | Method::RunGrant
+        | Method::RunClose
+        | Method::RunSync => serde_json::from_value::<RunView>(val.clone())
+            .ok()
+            .map(|r| yunta_render::views::render_run_status(&r)),
+        Method::RunList => serde_json::from_value::<Page<RunView>>(val.clone())
+            .ok()
+            .map(|p| yunta_render::views::render_run_list(&p.items)),
+        Method::RunPreflight => serde_json::from_value::<PreflightReport>(val.clone())
+            .ok()
+            .map(|r| yunta_render::views::render_preflight(&r)),
+        Method::RunReceipt => serde_json::from_value::<Receipt>(val.clone())
+            .ok()
+            .map(|r| yunta_render::views::render_receipt(&r)),
+        Method::RunVerify => serde_json::from_value::<VerifyReport>(val.clone())
+            .ok()
+            .map(|r| yunta_render::views::render_verify(&r)),
+        Method::RunStats => serde_json::from_value::<StatsView>(val.clone())
+            .ok()
+            .map(|s| yunta_render::views::render_stats(&s)),
+        Method::DecisionGet | Method::DecisionNote => {
+            serde_json::from_value::<DecisionView>(val.clone())
+                .ok()
+                .map(|d| yunta_render::plan::render_decision(&d))
+        }
+        Method::DecisionResolve => serde_json::from_value::<RunView>(val.clone())
+            .ok()
+            .map(|r| yunta_render::views::render_run_status(&r)),
+        Method::WorkflowList => serde_json::from_value::<Page<WorkflowSummaryView>>(val.clone())
+            .ok()
+            .map(|p| yunta_render::views::render_workflow_list(&p.items)),
+        Method::WorkflowGet => serde_json::from_value::<WorkflowSourceView>(val.clone())
+            .ok()
+            .map(|w| yunta_render::views::render_workflow_show(&w)),
+        Method::WorkflowCheck => serde_json::from_value::<WorkflowCheckView>(val.clone())
+            .ok()
+            .map(|w| yunta_render::views::render_workflow_check(&w)),
+        Method::DaemonStatus => serde_json::from_value::<DaemonStatusView>(val.clone())
+            .ok()
+            .map(|s| yunta_render::views::render_daemon_status(&s)),
+        Method::PackList => serde_json::from_value::<Page<PackSummary>>(val.clone())
+            .ok()
+            .map(|p| yunta_render::views::render_pack_list(&p.items)),
+        Method::ProviderList | Method::ProviderStatus => {
+            serde_json::from_value::<Vec<ProviderStatusView>>(val.clone())
+                .ok()
+                .map(|p| yunta_render::views::render_provider_list(&p))
+        }
+        _ => None,
+    };
+
+    if let Some(d) = doc {
+        CliOutput::ok(format!("{}\n", draw_doc(&d, flags)))
+    } else {
+        let pretty = serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+        CliOutput::ok(format!("{pretty}\n"))
+    }
+}
+
+fn render_error_output(err: &ProtocolError, flags: &GlobalFlags) -> CliOutput {
+    let code = match err.code {
+        ErrorCode::Invalid | ErrorCode::Conflict => 2,
+        _ => 1,
+    };
+    if flags.json {
+        let pretty = serde_json::to_string_pretty(err).unwrap_or_else(|_| err.to_string());
+        CliOutput::err(format!("{pretty}\n"), code)
+    } else {
+        let rendered = draw_doc(&yunta_render::views::render_error(err), flags);
+        CliOutput::err(format!("{rendered}\n"), code)
+    }
+}
+
+fn draw_doc(doc: &Doc, flags: &GlobalFlags) -> String {
+    let names = EnvNames::new(
+        "YUNTA_LOOK",
+        "YUNTA_HYPERLINKS",
+        "YUNTA_GLYPHS",
+        "YUNTA_MOTION",
+    );
+    let env = TerminalEnv::from_lookup(|k| std::env::var(k).ok(), &names, false, false);
+    let cols = env.columns().unwrap_or(DEFAULT_TERMINAL_COLUMNS);
+    let glyphs = env.glyphs();
+    let paint = match flags.color {
+        ColorWhen::Never => Paint::Plain,
+        when => env.paint(false, when),
+    };
+    let cells = Cells {
+        width: Width::exact(cols),
+        glyphs,
+        motion: Motion::Still,
+        letters: match glyphs {
+            Glyphs::Ascii => Letters::Ascii,
+            Glyphs::Unicode => Letters::AsWritten,
+        },
+    };
+    Terminal::new(cells, paint).draw(doc)
+}
+
+fn skeleton_yaml(shape: &str) -> &'static str {
+    match shape {
+        "lint-fix" => {
+            "version: 1\ndescription: Run check and fix failures.\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  check:\n    kind: command\n    run: test\n  fix:\n    kind: agent\n    standby: true\n    prompt: Fix the failing test.\n"
+        }
+        "tasks" => {
+            "version: 1\ndescription: Plan, approve, and execute tasks.\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  plan:\n    kind: agent\n    prompt: Write a verified task plan.\n    outputs:\n      tasks: tasks\n  approve:\n    kind: gate\n    shows: [nodes.plan.tasks]\n    options:\n      - { id: approve, label: Approve plan }\n      - { id: adjust, label: Adjust plan, to: plan, max: 3 }\n  implement:\n    kind: tasks\n    plan: nodes.plan.tasks\n    after: [approve]\n    prompt: Implement the assigned task.\n"
+        }
+        _ => {
+            "version: 1\ndescription: Single agent workflow.\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n  work:\n    kind: agent\n    permissions: edit\n    scope: tree\n    prompt: Complete the requested change.\n"
+        }
+    }
+}
+
+/// Generates a completion script for `bash`, `zsh`, or `fish`.
+pub fn completions_script(shell: &str) -> Result<String, String> {
+    let cmds = "init project new show check graph list run status decide say stop resume grant close sync receipt verify stats events pack provider config doctor gc daemon schema mcp completions";
+    match shell {
+        "bash" => Ok(format!(
+            "_yunta_completions() {{\n  COMPREPLY=( $(compgen -W \"{cmds}\" -- \"${{COMP_WORDS[COMP_CWORD]}}\") )\n}}\ncomplete -F _yunta_completions yunta\n"
+        )),
+        "zsh" => Ok(format!(
+            "#compdef yunta\n_yunta() {{\n  local -a commands\n  commands=({cmds})\n  _describe 'command' commands\n}}\ncompdef _yunta yunta\n"
+        )),
+        "fish" => Ok(format!(
+            "complete -c yunta -f -a \"{cmds}\"\n"
+        )),
+        other => Err(format!(
+            "yunta completions: unsupported shell `{other}` (expected bash, zsh, or fish)"
+        )),
+    }
+}
+
+/// Renders a local service unit manifest for `yunta daemon install` (launchd on
+/// macOS, systemd user unit on Linux).
+#[must_use]
+pub fn daemon_install_manifest(bin: &std::path::Path, socket: &std::path::Path) -> String {
+    if cfg!(target_os = "macos") {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>dev.yunta.daemon</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n    <string>daemon</string>\n    <string>start</string>\n    <string>--socket</string>\n    <string>{}</string>\n  </array>\n  <key>KeepAlive</key><true/>\n</dict>\n</plist>\n",
+            bin.display(),
+            socket.display()
+        )
+    } else {
+        format!(
+            "[Unit]\nDescription=Yunta local daemon\n\n[Service]\nExecStart={} daemon start --socket {}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
+            bin.display(),
+            socket.display()
+        )
+    }
+}
+
+fn usage_text() -> String {
+    format!(
+        "yunta {}\n\
+         Usage: yunta [global-flags] <command> [args]\n\n\
+         Global flags: --json, --color <auto|always|never>, --socket <path>, --server <name>\n\
+         Commands: init, project, new, show, check, graph, list, run, status, decide, say,\n\
+                   stop, resume, grant, close, sync, receipt, verify, stats, events,\n\
+                   pack, provider, config, doctor, gc, daemon, schema, mcp, completions\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_non_internal_protocol_method_has_cli_and_mcp_mapping() {
+        for &method in Method::ALL {
+            if method.is_internal() {
+                assert!(cli_command_for_method(method).is_none());
+            } else {
+                assert!(
+                    cli_command_for_method(method).is_some(),
+                    "protocol method `{}` is missing a CLI command mapping",
+                    method.name()
+                );
+                let tool = yunta_mcp::tool_name(method);
+                assert_eq!(
+                    yunta_mcp::method_for_tool(&tool),
+                    Some(method),
+                    "protocol method `{}` is missing an MCP tool mapping",
+                    method.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parses_note_address_with_and_without_passage() {
+        let (part, passage) =
+            parse_note_address("4-6@task:global-flag:crates/cli/src/pack.rs").unwrap();
+        assert_eq!(part.to_string(), "task:global-flag:crates/cli/src/pack.rs");
+        let p = passage.unwrap();
+        assert_eq!(p.start, 4);
+        assert_eq!(p.end, 6);
+
+        let (plain_part, no_passage) = parse_note_address("task:global-flag").unwrap();
+        assert_eq!(plain_part.to_string(), "task:global-flag");
+        assert!(no_passage.is_none());
+    }
+}

@@ -15,8 +15,10 @@ Yunta is a workflow engine for software teams working with coding agents. You de
 Start from product concepts and move into hands-on usage and technical reference:
 
 - [Manual Home](docs/index.md) — navigation across overview, guides, and technical reference.
+- [Tutorial](docs/tutorial.md) — hands-on walkthrough from `yunta init` through plan review notes, forge sync, receipt verification, and `yunta mcp`.
 - [Core Concepts](docs/concepts.md) — plain-language guide to workflows, runs, gates, evidence, confinement, workspaces, and deployment profiles.
 - [Workflow Language & Store Reference](docs/reference/language.md) — YAML workflow syntax, typed expressions, static check rules, bundled packs (`starter`, `fragua`), and SQLite event store.
+- [Protocol Reference](docs/reference/protocol.md) — JSON-RPC 2.0 handshake, method catalog, structured errors, and CLI/MCP parity.
 - [Confinement & Provider Sessions](docs/explanation/security-and-sessions.md) — OS sandbox backends, egress proxy, session MCP bridge, and persistent Claude Code, Codex, and Antigravity drivers.
 - [Public Roadmap](docs/roadmap.md) — live capability tracker showing what is `Available`, `In progress`, and `Planned`.
 - [Security Model](SECURITY.md) — threat model, operating-system confinement guarantees, measured credential reachability, and vulnerability reporting.

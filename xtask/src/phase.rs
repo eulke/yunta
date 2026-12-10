@@ -5,10 +5,10 @@
 
 use std::process::Command;
 
-use crate::{deps, docs, schema, smells, workspace_root};
+use crate::{deps, docs, packs, schema, smells, workspace_root};
 
 /// Available verification stages.
-const STAGES: &[&str] = &["base", "domain", "sandbox", "all"];
+const STAGES: &[&str] = &["base", "domain", "sandbox", "engine", "all"];
 
 /// Runs the requested verification stage without cleaning `target/`.
 pub fn run(stage: &str) -> Result<(), String> {
@@ -45,19 +45,35 @@ pub fn run(stage: &str) -> Result<(), String> {
     )?;
     run_tests(&root)?;
 
-    if matches!(stage, "domain" | "sandbox" | "all") {
-        run_cargo(
-            &root,
+    if matches!(stage, "engine" | "all") {
+        packs::run()?;
+    }
+
+    if matches!(stage, "domain" | "sandbox" | "engine" | "all") {
+        let wasm_crates: &[&str] = if matches!(stage, "engine" | "all") {
             &[
-                "check",
-                "-p",
                 "yunta-domain",
-                "--target",
-                "wasm32-unknown-unknown",
-                "--locked",
-            ],
-            "wasm32 check",
-        )?;
+                "yunta-protocol",
+                "yunta-client",
+                "yunta-render",
+            ]
+        } else {
+            &["yunta-domain"]
+        };
+        for crate_name in wasm_crates {
+            run_cargo(
+                &root,
+                &[
+                    "check",
+                    "-p",
+                    crate_name,
+                    "--target",
+                    "wasm32-unknown-unknown",
+                    "--locked",
+                ],
+                "wasm32 check",
+            )?;
+        }
     }
 
     if stage == "all" {

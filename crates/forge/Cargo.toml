@@ -1,0 +1,17 @@
+[package]
+name = "yunta-forge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Forge port abstraction for pull requests, external gate polling, comments, and in-memory test doubles."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+yunta-domain.workspace = true
+
+[lints]
+workspace = true
