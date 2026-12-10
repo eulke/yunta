@@ -23,6 +23,7 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | Daemon & Sandbox | `daemon.status`, `daemon.restart`, `daemon.stop`, `daemon.gc`, `daemon.rebuild`, `daemon.backup`, `daemon.diagnose`, `box.run` |
 | Auth & Schedules | `token.create`, `token.list`, `token.revoke`, `schedule.list`, `schedule.set`, `schedule.remove`, `schedule.fire` |
 | Public Events & Webhooks | `events.since`, `events.ack`, `webhook.list`, `webhook.set`, `webhook.remove` |
+| Organization Policy & Audit | `policy.status`, `policy.save`, `audit.export` |
 
 ## Structured errors
 

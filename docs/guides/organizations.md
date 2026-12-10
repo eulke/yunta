@@ -1,0 +1,53 @@
+# Configuring Organizations, Policy Bundles, and Key-Through-Gateway
+
+Organization governance in Yunta is completely inactive when no policy bundle exists. Individual developers use Yunta with their own configuration and provider CLIs with zero extra setup.
+
+## Policy ceilings and monotonic clamping
+
+An organization policy sits above project and person configuration layers and expresses ceilings only:
+
+- `providers_allow` and `models_allow` restrict which providers and models any project can invoke.
+- `network_ceiling` (`none` < `allowlist` < `open`) and `network_hosts_deny` limit egress reach.
+- `permissions_paths_deny` and `guards_required` enforce repository write denials and mandatory guard commands.
+- `execution` (`local` or `remote_only`) forces sensitive repositories to execute exclusively on the team server.
+- `no_self_approval` prevents the actor who started a run from resolving its approval gates.
+- `max_tokens_per_run`, `daily_spend_ceiling_cents`, `monthly_spend_ceiling_cents`, and `rate_limit_per_minute` cap run cost and request bursts.
+- `redaction_patterns` adds regular expressions to the secret filter across daemon logs, `daemon.diagnose`, and command outputs.
+- `metrics_allowed` and `learning_allowed` toggle aggregate metrics (`GET /metrics`) and learning independently.
+
+Lower configuration layers can tighten ceilings further but can never widen them.
+
+## Signed policy bundles (zero per-step network calls)
+
+Inspect or update organization policy through CLI or MCP:
+
+```bash
+yunta policy status
+yunta policy save org-policy.json
+```
+
+The team server signs each policy bundle with Ed25519 and a short expiration window (`expires_at_ms`). Daemons verify the signature and expiry and keep the bundle strictly in memory (never written to disk), evaluating every rule locally without per-step network calls. Tampered or expired bundles are refused before starting new runs.
+
+## Key-through-gateway and JWKS
+
+When the optional included model gateway is enabled (`server.gateway`), sessions receive a short-lived Ed25519-signed run token rather than raw provider API keys:
+
+- `GET /.well-known/jwks.json` publishes the server's RFC 8037 Ed25519 (`OKP`) public key so external corporate gateways can verify the exact same run tokens.
+- `POST /gateway/messages` verifies the bearer run token, enforces allowed models, injects the server-side provider API key, and forwards to the upstream provider endpoint so the session never holds provider credentials in environment variables or files.
+
+## Signed `yunta/verified` pull request check
+
+When a run completes on a team server with a linked pull request and verified receipt, the server publishes a `yunta/verified` commit status check tied to the exact commit SHA, workflow digest, and receipt digest for branch protection.
+
+## Separate protocol audit trail
+
+Every RPC invocation—including RBAC denials and policy rejections—is recorded in a separate protocol audit log that never mixes into per-run event logs:
+
+```bash
+yunta audit export
+yunta audit export --jsonl
+```
+
+## Rootless container deployment
+
+[Containerfile](../../deploy/Containerfile) packages the `yunta` server binary as a non-root user (`uid 10001`) with `bubblewrap` (`bwrap`) installed so each session runs inside the same Linux confinement box as on bare metal. Grant unprivileged user namespaces in your container runtime profile (`seccomp` and `apparmor` settings matching the Linux confinement guide) so `bwrap` can mount session sandboxes cleanly.

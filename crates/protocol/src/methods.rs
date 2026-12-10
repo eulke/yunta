@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use yunta_domain::document::{Part, Passage, Receipt};
 use yunta_domain::event::{Event, Surface};
 use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
 
 use crate::error::ErrorCode;
 use crate::views::{
@@ -262,6 +263,14 @@ pub enum Method {
     WebhookSet,
     #[serde(rename = "webhook.remove")]
     WebhookRemove,
+
+    // Organization policy and audit
+    #[serde(rename = "policy.status")]
+    PolicyStatus,
+    #[serde(rename = "policy.save")]
+    PolicySave,
+    #[serde(rename = "audit.export")]
+    AuditExport,
 }
 
 impl Method {
@@ -332,6 +341,9 @@ impl Method {
         Self::WebhookList,
         Self::WebhookSet,
         Self::WebhookRemove,
+        Self::PolicyStatus,
+        Self::PolicySave,
+        Self::AuditExport,
     ];
 
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
@@ -408,6 +420,9 @@ impl Method {
             Self::WebhookList => "webhook.list",
             Self::WebhookSet => "webhook.set",
             Self::WebhookRemove => "webhook.remove",
+            Self::PolicyStatus => "policy.status",
+            Self::PolicySave => "policy.save",
+            Self::AuditExport => "audit.export",
         }
     }
 
@@ -452,7 +467,8 @@ impl Method {
             | Self::DaemonStatus
             | Self::ScheduleList
             | Self::EventsSince
-            | Self::WebhookList => Role::Viewer,
+            | Self::WebhookList
+            | Self::PolicyStatus => Role::Viewer,
 
             Self::WorkflowSave
             | Self::RunPreflight
@@ -489,7 +505,9 @@ impl Method {
             | Self::ScheduleSet
             | Self::ScheduleRemove
             | Self::WebhookSet
-            | Self::WebhookRemove => Role::Admin,
+            | Self::WebhookRemove
+            | Self::PolicySave
+            | Self::AuditExport => Role::Admin,
         }
     }
 }
@@ -953,6 +971,18 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<WebhookEntry>(),
         ),
         Method::WebhookRemove => (schema_val::<WebhookNameParams>(), schema_val::<AckResult>()),
+        Method::PolicyStatus => (
+            schema_val::<EmptyParams>(),
+            schema_val::<PolicyStatusView>(),
+        ),
+        Method::PolicySave => (
+            schema_val::<PolicySaveParams>(),
+            schema_val::<PolicyStatusView>(),
+        ),
+        Method::AuditExport => (
+            schema_val::<AuditExportParams>(),
+            schema_val::<AuditExportPage>(),
+        ),
     }
 }
 
@@ -1153,6 +1183,63 @@ pub struct DiagnoseBundle {
     pub config_redacted: String,
     pub daemon_log_tail: Vec<String>,
     pub run_event_kinds: Vec<String>,
+}
+
+/// Active organization policy status returned by `policy.status` and `policy.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PolicyStatusView {
+    pub active: bool,
+    pub policy: OrgPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<SignedPolicyBundle>,
+    pub gateway_enabled: bool,
+}
+
+/// Parameters for `policy.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PolicySaveParams {
+    pub policy: OrgPolicy,
+    #[serde(default)]
+    pub ttl_ms: Option<i64>,
+}
+
+/// One protocol command audit record stored separately from per-run event logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditRecord {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub actor_id: String,
+    pub role: Role,
+    pub surface: Surface,
+    pub method: String,
+    pub allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
+}
+
+/// Parameters for `audit.export`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditExportParams {
+    #[serde(default)]
+    pub since_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Paged audit export response including ready-to-stream JSON Lines representation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AuditExportPage {
+    pub records: Vec<AuditRecord>,
+    pub jsonl: String,
+    pub next_seq: u64,
 }
 
 #[cfg(test)]

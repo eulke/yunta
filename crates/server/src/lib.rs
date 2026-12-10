@@ -1,21 +1,28 @@
 //! Yunta local and remote daemon: Unix domain socket and HTTP JSON-RPC 2.0
-//! servers, role-based access control, method dispatcher, persistent schedules,
+//! servers, role-based access control, signed organization policy enforcement,
+//! key-through-gateway proxy, separate audit trail, persistent schedules,
 //! public event outbox with signed webhooks, and bounded voice ring.
 //!
 //! Its map:
 //!
+//! - `audit`: Separate protocol command [`audit::AuditLog`] with JSON Lines export.
 //! - `auth`: SHA-256 hashed [`auth::TokenStore`] and [`auth::AuthContext`] RBAC enforcement.
 //! - `dispatch`: [`dispatch::Dispatcher`] mapping every protocol method to `yunta-engine`.
-//! - `http`: Remote HTTP/1.1 [`http::RemoteServer`] serving `/rpc`, `/healthz`, and `/metrics`.
+//! - `gateway`: Included key-through-gateway proxy, signed run tokens, and JWKS ([`gateway::GatewayState`]).
+//! - `http`: Remote HTTP/1.1 [`http::RemoteServer`] serving `/rpc`, `/healthz`, `/metrics`, `/.well-known/jwks.json`, and `/gateway/messages`.
 //! - `outbox`: Outward public event stream and HMAC-SHA256 webhook delivery ([`outbox::OutboxHub`]).
+//! - `policy`: In-memory verified [`policy::PolicyManager`], spend ceilings, and rate limits.
 //! - `schedules`: Restart-idempotent cron schedule registry ([`schedules::ScheduleStore`]).
 //! - `socket`: `0600` Unix-domain-socket [`socket::LocalDaemon`] listener.
 //! - `voice`: Bounded in-memory [`voice::VoiceRing`] for ephemeral `run:<id>/voice` streams.
 
+pub mod audit;
 pub mod auth;
 pub mod dispatch;
+pub mod gateway;
 pub mod http;
 pub mod outbox;
+pub mod policy;
 pub mod schedules;
 pub mod socket;
 pub mod voice;

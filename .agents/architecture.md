@@ -6,7 +6,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `yunta-domain` | Identifiers, documents, YAML loader, expressions, config layers, workflow AST, static `check`, walk simulator, events, failures, pure `fold`, and `next` scheduler (`wasm32`-ready) | nothing in the workspace |
+| `yunta-domain` | Identifiers, documents, YAML loader, expressions, config layers, org policy & Ed25519 bundles, AST, `check`, events, `fold`, and `next` (`wasm32`-ready) | nothing in the workspace |
 | `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and document schema publisher | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore` traits, WAL SQLite log, transactional projections, local blobs, outbox, cursors, and backups | `domain` |
 | `yunta-sandbox` | `Confinement`, macOS Seatbelt and Linux `bwrap`, probe, hardlink audit, egress proxy, env builder, redactor, process cleanup, and `sandbox-helper` | `domain` |
@@ -14,9 +14,9 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-workspace` | Hermetic git wrapper, worktree lease table, run/task/judgment trees, `--with-changes`, and `gc` | `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase criterion judging, and immutable-to-volatile prompt compilation | `domain`, `contract`, `sandbox`, `providers`, `workspace` |
 | `yunta-forge` | Pure `ForgePort` trait, PR state records, and in-memory double (no subprocess spawning) | `domain` |
-| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 66 methods, RBAC `Role::can_invoke`, views, and `methods.json` (`wasm32`-ready) | `domain` |
+| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 69 methods, RBAC `Role::can_invoke`, views, and `methods.json` (`wasm32`-ready) | `domain` |
 | `yunta-engine` | Run engine over SQLite/blobs, gate notes routing/diffing, CAS `WorkflowStore`, `PackManager`, `RunToolServer`, backups, and receipts | `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
-| `yunta-server` | Local `0600` Unix daemon, remote HTTP `/rpc`+`/healthz`+`/metrics`, SHA-256 tokens/RBAC, schedules, outbox/HMAC webhooks, and `VoiceRing` | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
+| `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/healthz`+`/metrics`+JWKS+gateway, tokens/RBAC, signed policy, audit, schedules, outbox/webhooks, `VoiceRing` | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-client` | Transport-free `ClientCore` (`wasm32`-ready), Unix-socket client (`socket`), and cross-platform HTTP client (`https`) | `protocol` |
 | `yunta-render` | Single prose glossary, Yunta Surco pieces, proof-file folding, `Stories`, and `Doc` builders (`wasm32`-ready) | `domain`, `protocol` |
 | `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Review Desk, 6 screens, `Stories`, `wasm32`-ready) | `domain`, `protocol`, `client`, `render` |

@@ -1,0 +1,492 @@
+//! Organization policy ceilings, monotonic layer clamping, and Ed25519 signed
+//! policy bundle verification.
+//!
+//! Policy is completely inactive when no policy bundle is configured. When active,
+//! ceilings can only tighten (never widen) when descending from organization to
+//! project layers, and signed bundles are verified in memory without per-step
+//! network calls.
+
+use std::collections::BTreeSet;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ed25519_compact::{KeyPair, PublicKey, Seed, Signature};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Execution placement policy for a project.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    #[default]
+    Local,
+    RemoteOnly,
+}
+
+/// Maximum network reach permitted by policy (ordered from strictest to broadest).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkCeiling {
+    None,
+    Allowlist,
+    #[default]
+    Open,
+}
+
+/// Organization policy ceilings enforced across config resolution, preflight,
+/// run start, gate resolution, redaction, and gateway routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OrgPolicy {
+    /// Allowed provider ids (empty means all providers permitted).
+    #[serde(default)]
+    pub providers_allow: Vec<String>,
+    /// Allowed model ids (empty means all models permitted).
+    #[serde(default)]
+    pub models_allow: Vec<String>,
+    /// Allowed pack publishers (empty means any publisher permitted).
+    #[serde(default)]
+    pub packs_publishers_allow: Vec<String>,
+    /// Broadest network mode permitted (`none < allowlist < open`).
+    #[serde(default)]
+    pub network_ceiling: NetworkCeiling,
+    /// Hostnames denied across every run.
+    #[serde(default)]
+    pub network_hosts_deny: Vec<String>,
+    /// Repository paths denied for writes.
+    #[serde(default)]
+    pub permissions_paths_deny: Vec<String>,
+    /// Commands every project must keep as a guard.
+    #[serde(default)]
+    pub guards_required: Vec<String>,
+    /// Local vs `remote_only` execution requirement.
+    #[serde(default)]
+    pub execution: ExecutionMode,
+    /// When `true`, whoever started a run cannot resolve its approval gates.
+    #[serde(default)]
+    pub no_self_approval: bool,
+    /// Gate ids whose `ask` floor is raised to `always`.
+    #[serde(default)]
+    pub ask_floor: Vec<String>,
+    /// Maximum cost-weighted tokens permitted per run.
+    #[serde(default)]
+    pub max_tokens_per_run: Option<u64>,
+    /// Daily currency spend ceiling in USD cents per project.
+    #[serde(default)]
+    pub daily_spend_ceiling_cents: Option<u64>,
+    /// Monthly currency spend ceiling in USD cents per project.
+    #[serde(default)]
+    pub monthly_spend_ceiling_cents: Option<u64>,
+    /// Maximum RPC requests per actor per minute.
+    #[serde(default)]
+    pub rate_limit_per_minute: Option<u32>,
+    /// Additional regex patterns masked by the secret filter on every output.
+    #[serde(default)]
+    pub redaction_patterns: Vec<String>,
+    /// When `true`, refuses to run on machines declaring `sandbox: external`.
+    #[serde(default)]
+    pub sandbox_external_forbid: bool,
+    /// Governs aggregate organization metrics (`false` disables collection and `/metrics`).
+    #[serde(default = "default_true")]
+    pub metrics_allowed: bool,
+    /// Governs the learning loop independently from metrics.
+    #[serde(default = "default_true")]
+    pub learning_allowed: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for OrgPolicy {
+    fn default() -> Self {
+        Self {
+            providers_allow: Vec::new(),
+            models_allow: Vec::new(),
+            packs_publishers_allow: Vec::new(),
+            network_ceiling: NetworkCeiling::Open,
+            network_hosts_deny: Vec::new(),
+            permissions_paths_deny: Vec::new(),
+            guards_required: Vec::new(),
+            execution: ExecutionMode::Local,
+            no_self_approval: false,
+            ask_floor: Vec::new(),
+            max_tokens_per_run: None,
+            daily_spend_ceiling_cents: None,
+            monthly_spend_ceiling_cents: None,
+            rate_limit_per_minute: None,
+            redaction_patterns: Vec::new(),
+            sandbox_external_forbid: false,
+            metrics_allowed: true,
+            learning_allowed: true,
+        }
+    }
+}
+
+impl OrgPolicy {
+    /// Clamps a lower layer (`lower`) against this upper ceiling (`self`) so
+    /// no ceiling can ever widen when moving down from organization to project.
+    #[must_use]
+    pub fn clamp_lower(&self, lower: &Self) -> Self {
+        Self {
+            providers_allow: intersect_allowlist(&self.providers_allow, &lower.providers_allow),
+            models_allow: intersect_allowlist(&self.models_allow, &lower.models_allow),
+            packs_publishers_allow: intersect_allowlist(
+                &self.packs_publishers_allow,
+                &lower.packs_publishers_allow,
+            ),
+            network_ceiling: self.network_ceiling.min(lower.network_ceiling),
+            network_hosts_deny: union_lists(&self.network_hosts_deny, &lower.network_hosts_deny),
+            permissions_paths_deny: union_lists(
+                &self.permissions_paths_deny,
+                &lower.permissions_paths_deny,
+            ),
+            guards_required: union_lists(&self.guards_required, &lower.guards_required),
+            execution: self.execution.max(lower.execution),
+            no_self_approval: self.no_self_approval || lower.no_self_approval,
+            ask_floor: union_lists(&self.ask_floor, &lower.ask_floor),
+            max_tokens_per_run: min_opt_u64(self.max_tokens_per_run, lower.max_tokens_per_run),
+            daily_spend_ceiling_cents: min_opt_u64(
+                self.daily_spend_ceiling_cents,
+                lower.daily_spend_ceiling_cents,
+            ),
+            monthly_spend_ceiling_cents: min_opt_u64(
+                self.monthly_spend_ceiling_cents,
+                lower.monthly_spend_ceiling_cents,
+            ),
+            rate_limit_per_minute: min_opt_u32(
+                self.rate_limit_per_minute,
+                lower.rate_limit_per_minute,
+            ),
+            redaction_patterns: union_lists(&self.redaction_patterns, &lower.redaction_patterns),
+            sandbox_external_forbid: self.sandbox_external_forbid || lower.sandbox_external_forbid,
+            metrics_allowed: self.metrics_allowed && lower.metrics_allowed,
+            learning_allowed: self.learning_allowed && lower.learning_allowed,
+        }
+    }
+
+    /// Checks whether `provider` and `model` are permitted by `providers_allow` and `models_allow`.
+    pub fn check_provider_and_model(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<(), (&'static str, String)> {
+        if !self.providers_allow.is_empty() && !self.providers_allow.iter().any(|p| p == provider) {
+            return Err((
+                "policy_provider_denied",
+                format!(
+                    "provider `{provider}` is not allowed by organization policy (allowed: {})",
+                    self.providers_allow.join(", ")
+                ),
+            ));
+        }
+        if !self.models_allow.is_empty() && !self.models_allow.iter().any(|m| m == model) {
+            return Err((
+                "policy_model_denied",
+                format!(
+                    "model `{model}` is not allowed by organization policy (allowed: {})",
+                    self.models_allow.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Ed25519-signed short-lived policy bundle held strictly in memory by daemons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SignedPolicyBundle {
+    pub policy: OrgPolicy,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub key_id: String,
+    pub signature_hex: String,
+}
+
+/// Failure when verifying a [`SignedPolicyBundle`].
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PolicyVerifyError {
+    #[error("policy bundle expired at {expires_at_ms} (now {now_ms})")]
+    Expired { expires_at_ms: i64, now_ms: i64 },
+    #[error("invalid policy bundle signature encoding")]
+    InvalidEncoding,
+    #[error("policy bundle Ed25519 signature verification failed")]
+    InvalidSignature,
+}
+
+/// Ed25519 key pair used by policy servers to sign policy bundles and run tokens.
+#[derive(Clone)]
+pub struct PolicyKeyPair {
+    key_id: String,
+    pair: KeyPair,
+}
+
+impl PolicyKeyPair {
+    /// Creates a deterministic Ed25519 signing key from a 32-byte `seed`.
+    #[must_use]
+    pub fn from_seed(key_id: impl Into<String>, seed: [u8; 32]) -> Self {
+        let pair = KeyPair::from_seed(Seed::new(seed));
+        Self {
+            key_id: key_id.into(),
+            pair,
+        }
+    }
+
+    /// Returns the JWK key identifier (`kid`).
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Returns the raw 32-byte Ed25519 public key.
+    #[must_use]
+    pub fn public_key_bytes(&self) -> [u8; 32] {
+        *self.pair.pk
+    }
+
+    /// Returns lowercase hex encoding of the Ed25519 public key.
+    #[must_use]
+    pub fn public_key_hex(&self) -> String {
+        encode_hex(&self.public_key_bytes())
+    }
+
+    /// Returns base64url (no padding) encoding of the Ed25519 public key for JWKS `x`.
+    #[must_use]
+    pub fn public_key_jwk_x(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.public_key_bytes())
+    }
+
+    /// Signs arbitrary bytes with Ed25519 and returns lowercase hex signature.
+    #[must_use]
+    pub fn sign_hex(&self, msg: &[u8]) -> String {
+        let sig = self.pair.sk.sign(msg, None);
+        encode_hex(sig.as_ref())
+    }
+
+    /// Signs `policy` with validity window `[issued_at_ms, expires_at_ms)`.
+    #[must_use]
+    pub fn sign_bundle(
+        &self,
+        policy: OrgPolicy,
+        issued_at_ms: i64,
+        expires_at_ms: i64,
+    ) -> SignedPolicyBundle {
+        let payload = canonical_bundle_payload(&policy, issued_at_ms, expires_at_ms, &self.key_id);
+        let signature_hex = self.sign_hex(&payload);
+        SignedPolicyBundle {
+            policy,
+            issued_at_ms,
+            expires_at_ms,
+            key_id: self.key_id.clone(),
+            signature_hex,
+        }
+    }
+}
+
+/// Verifies the Ed25519 signature and expiration timestamp of `bundle`.
+pub fn verify_policy_bundle(
+    bundle: &SignedPolicyBundle,
+    public_key_bytes: &[u8; 32],
+    now_ms: i64,
+) -> Result<(), PolicyVerifyError> {
+    if now_ms >= bundle.expires_at_ms {
+        return Err(PolicyVerifyError::Expired {
+            expires_at_ms: bundle.expires_at_ms,
+            now_ms,
+        });
+    }
+    let payload = canonical_bundle_payload(
+        &bundle.policy,
+        bundle.issued_at_ms,
+        bundle.expires_at_ms,
+        &bundle.key_id,
+    );
+    if !verify_ed25519_hex(&payload, &bundle.signature_hex, public_key_bytes)? {
+        return Err(PolicyVerifyError::InvalidSignature);
+    }
+    Ok(())
+}
+
+/// Verifies a hex-encoded Ed25519 signature over `message` against `public_key_bytes`.
+pub fn verify_ed25519_hex(
+    message: &[u8],
+    signature_hex: &str,
+    public_key_bytes: &[u8; 32],
+) -> Result<bool, PolicyVerifyError> {
+    let sig_bytes = decode_hex(signature_hex).ok_or(PolicyVerifyError::InvalidEncoding)?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|_| PolicyVerifyError::InvalidEncoding)?;
+    let pk = PublicKey::new(*public_key_bytes);
+    Ok(pk.verify(message, &sig).is_ok())
+}
+
+fn canonical_bundle_payload(
+    policy: &OrgPolicy,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+    key_id: &str,
+) -> Vec<u8> {
+    let policy_json = serde_json::to_string(policy).unwrap_or_default();
+    format!("yunta-policy-bundle\n{key_id}\n{issued_at_ms}\n{expires_at_ms}\n{policy_json}")
+        .into_bytes()
+}
+
+fn intersect_allowlist(upper: &[String], lower: &[String]) -> Vec<String> {
+    if upper.is_empty() {
+        return lower.to_vec();
+    }
+    if lower.is_empty() {
+        return upper.to_vec();
+    }
+    let lower_set: BTreeSet<&str> = lower.iter().map(String::as_str).collect();
+    upper
+        .iter()
+        .filter(|item| lower_set.contains(item.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn union_lists(a: &[String], b: &[String]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for item in a.iter().chain(b.iter()) {
+        set.insert(item.clone());
+    }
+    set.into_iter().collect()
+}
+
+fn min_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = from_hex_nibble(*bytes.get(i)?)?;
+        let lo = from_hex_nibble(*bytes.get(i + 1)?)?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn from_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ceilings_never_grow_when_clamping_lower_layer() {
+        let org = OrgPolicy {
+            providers_allow: vec!["claude".into(), "codex".into()],
+            models_allow: vec!["claude-sonnet-4-6".into(), "gpt-5.3-codex".into()],
+            network_ceiling: NetworkCeiling::Allowlist,
+            network_hosts_deny: vec!["evil.invalid".into()],
+            execution: ExecutionMode::RemoteOnly,
+            no_self_approval: true,
+            max_tokens_per_run: Some(100_000),
+            daily_spend_ceiling_cents: Some(5_000),
+            rate_limit_per_minute: Some(60),
+            sandbox_external_forbid: true,
+            metrics_allowed: false,
+            learning_allowed: false,
+            ..OrgPolicy::default()
+        };
+
+        // Attempt to widen every ceiling in the project layer.
+        let project_try_widen = OrgPolicy {
+            providers_allow: vec!["claude".into(), "antigravity".into()],
+            models_allow: vec!["claude-sonnet-4-6".into(), "gemini-2.5-pro".into()],
+            network_ceiling: NetworkCeiling::Open,
+            network_hosts_deny: vec!["other.invalid".into()],
+            execution: ExecutionMode::Local,
+            no_self_approval: false,
+            max_tokens_per_run: Some(999_999),
+            daily_spend_ceiling_cents: Some(50_000),
+            rate_limit_per_minute: Some(600),
+            sandbox_external_forbid: false,
+            metrics_allowed: true,
+            learning_allowed: true,
+            ..OrgPolicy::default()
+        };
+
+        let clamped = org.clamp_lower(&project_try_widen);
+        assert_eq!(clamped.providers_allow, vec!["claude"]);
+        assert_eq!(clamped.models_allow, vec!["claude-sonnet-4-6"]);
+        assert_eq!(clamped.network_ceiling, NetworkCeiling::Allowlist);
+        assert_eq!(clamped.network_hosts_deny.len(), 2);
+        assert_eq!(clamped.execution, ExecutionMode::RemoteOnly);
+        assert!(clamped.no_self_approval);
+        assert_eq!(clamped.max_tokens_per_run, Some(100_000));
+        assert_eq!(clamped.daily_spend_ceiling_cents, Some(5_000));
+        assert_eq!(clamped.rate_limit_per_minute, Some(60));
+        assert!(clamped.sandbox_external_forbid);
+        assert!(!clamped.metrics_allowed);
+        assert!(!clamped.learning_allowed);
+    }
+
+    #[test]
+    fn signed_policy_bundle_rejects_tampering_and_expiry() {
+        let kp = PolicyKeyPair::from_seed("org-k1", [7u8; 32]);
+        let policy = OrgPolicy {
+            models_allow: vec!["claude-sonnet-4-6".into()],
+            ..OrgPolicy::default()
+        };
+        let bundle = kp.sign_bundle(policy, 1_000, 2_000);
+        let pk = kp.public_key_bytes();
+
+        assert!(verify_policy_bundle(&bundle, &pk, 1_500).is_ok());
+
+        // Expired bundle must fail.
+        assert_eq!(
+            verify_policy_bundle(&bundle, &pk, 2_000),
+            Err(PolicyVerifyError::Expired {
+                expires_at_ms: 2_000,
+                now_ms: 2_000,
+            })
+        );
+
+        // Tampered policy must fail verification.
+        let mut tampered = bundle.clone();
+        tampered.policy.models_allow.push("gpt-5.3-codex".into());
+        assert_eq!(
+            verify_policy_bundle(&tampered, &pk, 1_500),
+            Err(PolicyVerifyError::InvalidSignature)
+        );
+    }
+}
