@@ -14,7 +14,9 @@ use yunta_protocol::views::{
 use yunta_render::stories::sample_plan_review_decision;
 
 use crate::app::{ScreenId, YuntaApp};
+use crate::editor::WorkflowEditorState;
 use crate::plan_review::PlanReviewState;
+use crate::workspace_views::SettingsScope;
 
 /// One named interactive UI screen story with its seeded [`YuntaApp`].
 pub struct ScreenStory {
@@ -163,8 +165,36 @@ pub fn all_screen_stories() -> Vec<ScreenStory> {
     let mut live_session = base.clone();
     live_session.screen = ScreenId::LiveSession;
 
-    let mut daemon_status = base;
+    let mut daemon_status = base.clone();
     daemon_status.screen = ScreenId::DaemonStatus;
+
+    let mut today = base.clone();
+    today.screen = ScreenId::Today;
+    today.posture = Posture::Web;
+
+    let mut work = base.clone();
+    work.screen = ScreenId::Work;
+    work.posture = Posture::Web;
+
+    let mut health = base.clone();
+    health.screen = ScreenId::Health;
+    health.posture = Posture::Web;
+
+    let mut knowledge = base.clone();
+    knowledge.screen = ScreenId::Knowledge;
+    knowledge.posture = Posture::Web;
+
+    let mut settings = base.clone();
+    settings.screen = ScreenId::Settings;
+    settings.settings_scope = SettingsScope::Project;
+    settings.posture = Posture::Web;
+
+    let mut editor = base;
+    editor.screen = ScreenId::WorkflowEditor;
+    editor.workflow_editor = Some(WorkflowEditorState::from_source(
+        "fragua",
+        include_str!("../../../packs/fragua/workflows/fragua.yaml"),
+    ));
 
     vec![
         ScreenStory {
@@ -198,6 +228,30 @@ pub fn all_screen_stories() -> Vec<ScreenStory> {
         ScreenStory {
             name: "screen/daemon-status",
             app: daemon_status,
+        },
+        ScreenStory {
+            name: "screen/today",
+            app: today,
+        },
+        ScreenStory {
+            name: "screen/work",
+            app: work,
+        },
+        ScreenStory {
+            name: "screen/health",
+            app: health,
+        },
+        ScreenStory {
+            name: "screen/knowledge",
+            app: knowledge,
+        },
+        ScreenStory {
+            name: "screen/settings",
+            app: settings,
+        },
+        ScreenStory {
+            name: "screen/workflow-editor",
+            app: editor,
         },
     ]
 }

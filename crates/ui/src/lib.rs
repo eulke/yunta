@@ -3,13 +3,17 @@
 //! Its map:
 //! - `intent`: Protocol-backed [`intent::Effect`] requests and incoming [`intent::News`] updates.
 //! - `plan_review`: Interactive Plan Review Desk state machine, note passage selection, and 2-step confirmation.
-//! - `app`: [`app::YuntaApp`] implementing [`surco_core::App`] across all six interactive screens.
+//! - `editor`: Visual and keyboard workflow editor ([`editor::WorkflowEditorState`]) over span-preserving YAML edits.
+//! - `workspace_views`: 3-layer calm workspace destinations (`Today`, `Work`, `Health`, `Knowledge`, 3-scope `Settings`) and evidence drawer state.
+//! - `app`: [`app::YuntaApp`] implementing [`surco_core::App`] across Terminal, Web, and Desktop postures.
 //! - `stories`: Seeded [`stories::ScreenStory`] catalog for guards, golden matrix checks, and frame benchmarks.
 
 pub mod app;
+pub mod editor;
 pub mod intent;
 pub mod plan_review;
 pub mod stories;
+pub mod workspace_views;
 
 #[cfg(test)]
 mod tests {
@@ -144,7 +148,16 @@ mod tests {
             check_plain(&screen_wide.main.doc)
                 .unwrap_or_else(|e| panic!("plain guard failed on {}: {e}", story.name));
             check_screen_boxes(&screen_wide, Posture::Terminal)
-                .unwrap_or_else(|e| panic!("boxes guard failed on {}: {e}", story.name));
+                .unwrap_or_else(|e| panic!("boxes guard failed on {} (Terminal): {e}", story.name));
+            let view_web = View {
+                glyphs: Glyphs::Unicode,
+                motion: Motion::Still,
+                posture: Posture::Web,
+                beside: true,
+            };
+            let screen_web = story.app.view(&view_web);
+            check_screen_boxes(&screen_web, Posture::Web)
+                .unwrap_or_else(|e| panic!("boxes guard failed on {} (Web): {e}", story.name));
 
             // Matrix render across 120 (wide rail), 80 (narrow strip), 60 (compact strip), and ASCII 120.
             for (cols, rows, beside, glyphs) in [
@@ -258,5 +271,45 @@ mod tests {
         }
         assert!(app.voice.len() <= 200, "voice buffer must stay bounded");
         let _ = YuntaApp::initial_effects();
+    }
+
+    #[test]
+    fn workflow_editor_edit_to_redraw_on_fragua_stays_under_100ms_and_drawer_restores_focus() {
+        let fragua = include_str!("../../../packs/fragua/workflows/fragua.yaml");
+        let mut app = YuntaApp::new_web();
+        app.workflow_editor = Some(crate::editor::WorkflowEditorState::from_source(
+            "fragua", fragua,
+        ));
+        app.screen = ScreenId::WorkflowEditor;
+
+        let view = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Web,
+            beside: true,
+        };
+        let t0 = Instant::now();
+        assert!(app.update(Input::Key(Stroke::Char('a'))).handled);
+        assert!(app.update(Input::Key(Stroke::Char('c'))).handled);
+        let screen = app.view(&view);
+        let _boxes = screen.boxes(&surco_core::Boxes::default());
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            elapsed_ms < 100.0,
+            "workflow editor edit-to-redraw on fragua took {elapsed_ms:.2} ms (budget < 100 ms)"
+        );
+
+        // Verify drawer opens and restores focus to exact triggering PartId on Escape.
+        app.open_drawer("Diff evidence", "part:change:task-1", "diff --git");
+        assert!(app.drawer.is_some());
+        assert!(app.update(Input::Key(Stroke::Decline)).handled);
+        assert!(app.drawer.is_none());
+        assert_eq!(app.focused_part_id.as_deref(), Some("part:change:task-1"));
+
+        // Verify History route navigation without loops.
+        app.navigate_to_route("/health");
+        assert_eq!(app.screen, ScreenId::Health);
+        app.navigate_to_route("/health");
+        assert_eq!(app.screen, ScreenId::Health);
     }
 }

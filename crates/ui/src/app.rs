@@ -11,17 +11,25 @@ use surco_core::components::{Fields, Heading, Legend, Note as SurcoNote, Noted, 
 use surco_core::{
     App, Doc, Input, Leaving, Line, Mark, Posture, Region, Screen, Side, Step, Stroke, Tone, View,
 };
+use yunta_domain::edit::WorkflowEdit;
 use yunta_domain::id::{GateId, OptionId};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{DecisionGetParams, RunRequest, SessionMessageParams};
+use yunta_protocol::methods::{
+    ConfigSaveParams, DecisionGetParams, PolicyStatusView, RunRequest, SessionMessageParams,
+};
 use yunta_protocol::views::{
-    DaemonStatusView, ProviderStatusView, RunView, VoiceMessage, WorkflowSourceView,
-    WorkflowSummaryView,
+    DaemonStatusView, ExpectedRevision, ProviderStatusView, RunView, VoiceMessage,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_render::pieces::AtAGlance;
 
+use crate::editor::WorkflowEditorState;
 use crate::intent::{Effect, News};
 use crate::plan_review::{PlanAction, PlanReviewState};
+use crate::workspace_views::{
+    render_health_doc, render_knowledge_doc, render_settings_doc, render_today_doc,
+    render_work_doc, EvidenceDrawerState, SettingsScope,
+};
 
 /// Maximum ephemeral voice lines retained in memory for the live session view.
 const MAX_VOICE_LINES: usize = 200;
@@ -35,6 +43,12 @@ pub enum ScreenId {
     PlanReview,
     LiveSession,
     DaemonStatus,
+    Today,
+    Work,
+    Health,
+    Knowledge,
+    Settings,
+    WorkflowEditor,
 }
 
 /// Interactive state for the Start Form screen (`s`).
@@ -69,6 +83,14 @@ pub struct YuntaApp {
     pub voice: VecDeque<VoiceMessage>,
     pub daemon_status: Option<DaemonStatusView>,
     pub providers: Vec<ProviderStatusView>,
+    pub policy_status: Option<PolicyStatusView>,
+    pub project_config_source: String,
+    pub work_filter: String,
+    pub settings_scope: SettingsScope,
+    pub workflow_editor: Option<WorkflowEditorState>,
+    pub drawer: Option<EvidenceDrawerState>,
+    pub focused_part_id: Option<String>,
+    pub current_route: String,
     pub last_error: Option<ProtocolError>,
     pub notice: Option<String>,
 }
@@ -80,7 +102,7 @@ impl Default for YuntaApp {
 }
 
 impl YuntaApp {
-    /// Creates a new application starting on the Runs screen.
+    /// Creates a new application starting on the Runs screen (Terminal default).
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -97,8 +119,68 @@ impl YuntaApp {
             voice: VecDeque::new(),
             daemon_status: None,
             providers: Vec::new(),
+            policy_status: None,
+            project_config_source: String::new(),
+            work_filter: String::new(),
+            settings_scope: SettingsScope::Person,
+            workflow_editor: None,
+            drawer: None,
+            focused_part_id: None,
+            current_route: "/runs".to_string(),
             last_error: None,
             notice: None,
+        }
+    }
+
+    /// Creates a new application configured for browser [`Posture::Web`] starting on `Today`.
+    #[must_use]
+    pub fn new_web() -> Self {
+        let mut app = Self::new();
+        app.posture = Posture::Web;
+        app.screen = ScreenId::Today;
+        app.current_route = "/today".to_string();
+        app
+    }
+
+    /// Navigates by browser/desktop URL route without loops.
+    pub fn navigate_to_route(&mut self, route: &str) {
+        let normalized = route.trim();
+        if self.current_route == normalized {
+            return;
+        }
+        self.current_route = normalized.to_string();
+        match normalized {
+            "" | "/" | "/today" => self.screen = ScreenId::Today,
+            "/work" => self.screen = ScreenId::Work,
+            "/health" => self.screen = ScreenId::Health,
+            "/knowledge" => self.screen = ScreenId::Knowledge,
+            "/settings" => self.screen = ScreenId::Settings,
+            "/editor" => self.screen = ScreenId::WorkflowEditor,
+            "/daemon" => self.screen = ScreenId::DaemonStatus,
+            _ => self.screen = ScreenId::Runs,
+        }
+    }
+
+    /// Opens an on-demand Layer 3 evidence drawer remembering `origin_part_id`.
+    pub fn open_drawer(
+        &mut self,
+        title: impl Into<String>,
+        origin_part_id: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        let origin = origin_part_id.into();
+        self.focused_part_id = Some(origin.clone());
+        self.drawer = Some(EvidenceDrawerState {
+            title: title.into(),
+            origin_part_id: origin,
+            body: body.into(),
+        });
+    }
+
+    /// Closes the active evidence drawer and restores focus to its exact triggering `PartId`.
+    pub fn close_drawer(&mut self) {
+        if let Some(d) = self.drawer.take() {
+            self.focused_part_id = Some(d.origin_part_id);
         }
     }
 
@@ -198,7 +280,27 @@ impl YuntaApp {
                 run_id,
                 decision_id,
             })),
+            News::WorkflowSaved(res) => {
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    ed.record_saved(&res);
+                }
+                self.notice = Some(format!("Saved workflow `{}` ({}).", res.name, res.revision));
+                Step::handled()
+            }
+            News::ConfigSaved => {
+                self.notice = Some("Saved project configuration.".into());
+                Step::handled()
+            }
+            News::PolicyStatusLoaded(policy) => {
+                self.policy_status = Some(policy);
+                Step::handled()
+            }
             News::Error(err) => {
+                if err.code == yunta_protocol::error::ErrorCode::Conflict {
+                    if let Some(ed) = self.workflow_editor.as_mut() {
+                        ed.record_conflict(err.fix.clone());
+                    }
+                }
                 self.last_error = Some(err);
                 Step::handled()
             }
@@ -216,6 +318,10 @@ impl YuntaApp {
     }
 
     fn handle_key(&mut self, stroke: Stroke) -> Step<Effect> {
+        if self.drawer.is_some() && stroke == Stroke::Decline {
+            self.close_drawer();
+            return Step::handled();
+        }
         match self.screen {
             ScreenId::PlanReview => self.handle_plan_review_key(stroke),
             ScreenId::StartForm => self.handle_start_form_key(stroke),
@@ -223,6 +329,176 @@ impl YuntaApp {
             ScreenId::Runs => self.handle_runs_key(stroke),
             ScreenId::RunMap => self.handle_run_map_key(stroke),
             ScreenId::DaemonStatus => self.handle_daemon_status_key(stroke),
+            ScreenId::Today | ScreenId::Work | ScreenId::Health | ScreenId::Knowledge => {
+                self.handle_workspace_nav_key(stroke)
+            }
+            ScreenId::Settings => self.handle_settings_key(stroke),
+            ScreenId::WorkflowEditor => self.handle_editor_key(stroke),
+        }
+    }
+
+    fn handle_workspace_nav_key(&mut self, stroke: Stroke) -> Step<Effect> {
+        match stroke {
+            Stroke::Char('q') => Step::leave(Leaving::Done),
+            Stroke::Decline => {
+                self.screen = ScreenId::Runs;
+                Step::handled()
+            }
+            Stroke::Char('1') => {
+                self.navigate_to_route("/today");
+                Step::handled()
+            }
+            Stroke::Char('2') => {
+                self.navigate_to_route("/work");
+                Step::handled()
+            }
+            Stroke::Char('3') => {
+                self.navigate_to_route("/health");
+                Step::handled().with_effect(Effect::GetPolicyStatus)
+            }
+            Stroke::Char('4') => {
+                self.navigate_to_route("/knowledge");
+                Step::handled()
+            }
+            Stroke::Char(',') => {
+                self.navigate_to_route("/settings");
+                Step::handled().with_effect(Effect::GetPolicyStatus)
+            }
+            Stroke::Char('e') => self.open_workflow_editor(),
+            Stroke::Enter => {
+                if self.plan_review.is_some() {
+                    self.screen = ScreenId::PlanReview;
+                } else {
+                    self.screen = ScreenId::Runs;
+                }
+                Step::handled()
+            }
+            _ => Step::ignored(),
+        }
+    }
+
+    fn handle_settings_key(&mut self, stroke: Stroke) -> Step<Effect> {
+        match stroke {
+            Stroke::Char('q') => Step::leave(Leaving::Done),
+            Stroke::Decline => {
+                self.navigate_to_route("/today");
+                Step::handled()
+            }
+            Stroke::Tab => {
+                self.settings_scope = self.settings_scope.next();
+                Step::handled()
+            }
+            Stroke::Char('w') => {
+                if self.settings_scope == SettingsScope::Project {
+                    let source = if self.project_config_source.trim().is_empty() {
+                        "version: 1\n".to_string()
+                    } else {
+                        self.project_config_source.clone()
+                    };
+                    return Step::handled().with_effect(Effect::SaveConfig(ConfigSaveParams {
+                        scope: "project".into(),
+                        source,
+                        expected: ExpectedRevision::Absent,
+                    }));
+                }
+                Step::handled()
+            }
+            Stroke::Char('r') => Step::handled().with_effect(Effect::GetPolicyStatus),
+            _ => Step::ignored(),
+        }
+    }
+
+    fn open_workflow_editor(&mut self) -> Step<Effect> {
+        if self.workflow_editor.is_none() {
+            if let Some(detail) = self.workflow_details.values().next().cloned() {
+                self.workflow_editor = Some(WorkflowEditorState::open(detail));
+            } else {
+                self.workflow_editor = Some(WorkflowEditorState::from_source(
+                    "draft",
+                    "version: 1\ndescription: Draft workflow\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step-1:\n    kind: command\n    run: test\n",
+                ));
+            }
+        }
+        self.screen = ScreenId::WorkflowEditor;
+        self.current_route = "/editor".to_string();
+        Step::handled()
+    }
+
+    fn handle_editor_key(&mut self, stroke: Stroke) -> Step<Effect> {
+        match stroke {
+            Stroke::Char('q') => Step::leave(Leaving::Done),
+            Stroke::Decline => {
+                self.screen = ScreenId::Runs;
+                Step::handled()
+            }
+            Stroke::Tab | Stroke::Down => {
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    ed.select_next_node();
+                }
+                Step::handled()
+            }
+            Stroke::Up => {
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    ed.select_prev_node();
+                }
+                Step::handled()
+            }
+            Stroke::Char('a') => {
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    let next_num = ed.node_ids.len() + 1;
+                    let edit = WorkflowEdit::AddNode {
+                        id: format!("step-{next_num}"),
+                        kind: "command".into(),
+                        detail: "test".into(),
+                    };
+                    if let Err(err) = ed.apply(&edit) {
+                        self.notice = Some(err.to_string());
+                    }
+                }
+                Step::handled()
+            }
+            Stroke::Char('c') => {
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    if ed.node_ids.len() >= 2 {
+                        let from = ed
+                            .node_ids
+                            .get(ed.selected_node)
+                            .cloned()
+                            .unwrap_or_default();
+                        let to = ed
+                            .node_ids
+                            .get((ed.selected_node + 1) % ed.node_ids.len())
+                            .cloned()
+                            .unwrap_or_default();
+                        if from != to {
+                            if let Err(err) = ed.apply(&WorkflowEdit::Connect { from, to }) {
+                                self.notice = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                Step::handled()
+            }
+            Stroke::Char('p') => {
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    ed.cycle_save_place();
+                }
+                Step::handled()
+            }
+            Stroke::Char('w') => {
+                if let Some(ed) = self.workflow_editor.as_ref() {
+                    return Step::handled()
+                        .with_effect(Effect::SaveWorkflow(ed.save_params(false)));
+                }
+                Step::handled()
+            }
+            Stroke::Char('W') => {
+                if let Some(ed) = self.workflow_editor.as_ref() {
+                    return Step::handled().with_effect(Effect::SaveWorkflow(ed.save_params(true)));
+                }
+                Step::handled()
+            }
+            _ => Step::ignored(),
         }
     }
 
@@ -263,6 +539,11 @@ impl YuntaApp {
                 Step::handled()
                     .with_effect(Effect::GetDaemonStatus)
                     .with_effect(Effect::GetProviderStatus)
+            }
+            Stroke::Char('e') => self.open_workflow_editor(),
+            Stroke::Char('t') => {
+                self.navigate_to_route("/today");
+                Step::handled()
             }
             Stroke::Char('r') => Step::handled().with_effect(Effect::ListRuns { all: true }),
             _ => Step::ignored(),
@@ -701,6 +982,114 @@ impl YuntaApp {
         self.decorate_screen(screen)
     }
 
+    fn build_today_screen(&self) -> Screen {
+        let doc = render_today_doc(&self.runs);
+        let screen = Screen::new(Region::new(doc))
+            .title("Yunta")
+            .trail(["Today"])
+            .legend(
+                Legend::new()
+                    .key(Stroke::Enter, "open")
+                    .key(Stroke::Char('2'), "work")
+                    .key(Stroke::Char('3'), "health")
+                    .key(Stroke::Char('4'), "knowledge")
+                    .key(Stroke::Char(','), "settings")
+                    .key(Stroke::Char('e'), "editor")
+                    .key(Stroke::Char('q'), "quit"),
+            );
+        self.decorate_screen(screen)
+    }
+
+    fn build_work_screen(&self) -> Screen {
+        let doc = render_work_doc(&self.runs, &self.work_filter);
+        let screen = Screen::new(Region::new(doc))
+            .title("Yunta")
+            .trail(["Work"])
+            .legend(
+                Legend::new()
+                    .key(Stroke::Char('1'), "today")
+                    .key(Stroke::Char('3'), "health")
+                    .key(Stroke::Char('4'), "knowledge")
+                    .key(Stroke::Char(','), "settings")
+                    .key(Stroke::Char('e'), "editor")
+                    .key(Stroke::Char('q'), "quit"),
+            );
+        self.decorate_screen(screen)
+    }
+
+    fn build_health_screen(&self) -> Screen {
+        let doc = render_health_doc(self.policy_status.as_ref(), &self.runs);
+        let screen = Screen::new(Region::new(doc))
+            .title("Yunta")
+            .trail(["Health"])
+            .legend(
+                Legend::new()
+                    .key(Stroke::Char('1'), "today")
+                    .key(Stroke::Char('2'), "work")
+                    .key(Stroke::Char('4'), "knowledge")
+                    .key(Stroke::Char(','), "settings")
+                    .key(Stroke::Char('q'), "quit"),
+            );
+        self.decorate_screen(screen)
+    }
+
+    fn build_knowledge_screen(&self) -> Screen {
+        let doc = render_knowledge_doc(self.policy_status.as_ref());
+        let screen = Screen::new(Region::new(doc))
+            .title("Yunta")
+            .trail(["Knowledge"])
+            .legend(
+                Legend::new()
+                    .key(Stroke::Char('1'), "today")
+                    .key(Stroke::Char('2'), "work")
+                    .key(Stroke::Char('3'), "health")
+                    .key(Stroke::Char(','), "settings")
+                    .key(Stroke::Char('q'), "quit"),
+            );
+        self.decorate_screen(screen)
+    }
+
+    fn build_settings_screen(&self) -> Screen {
+        let doc = render_settings_doc(
+            self.settings_scope,
+            &self.project_config_source,
+            self.policy_status.as_ref(),
+        );
+        let screen = Screen::new(Region::new(doc))
+            .title("Yunta")
+            .trail(["Settings", self.settings_scope.label()])
+            .legend(
+                Legend::new()
+                    .key(Stroke::Tab, "scope")
+                    .key(Stroke::Char('w'), "save")
+                    .key(Stroke::Char('r'), "refresh")
+                    .key(Stroke::Decline, "back")
+                    .key(Stroke::Char('q'), "quit"),
+            );
+        self.decorate_screen(screen)
+    }
+
+    fn build_workflow_editor_screen(&self) -> Screen {
+        let doc = match &self.workflow_editor {
+            Some(ed) => ed.render_doc(),
+            None => Doc::new().with(Prose::new("No workflow loaded in editor.")),
+        };
+        let screen = Screen::new(Region::new(doc))
+            .title("Yunta")
+            .trail(["Workflows", "Editor"])
+            .legend(
+                Legend::new()
+                    .key(Stroke::Tab, "node")
+                    .key(Stroke::Char('a'), "add")
+                    .key(Stroke::Char('c'), "connect")
+                    .key(Stroke::Char('p'), "place")
+                    .key(Stroke::Char('w'), "save")
+                    .key(Stroke::Decline, "back")
+                    .key(Stroke::Char('q'), "quit"),
+            );
+        self.decorate_screen(screen)
+    }
+
     fn decorate_screen(&self, mut screen: Screen) -> Screen {
         if let Some(err) = &self.last_error {
             screen = screen.noted(Noted::new(Mark::Failed, err.fix.clone()));
@@ -737,6 +1126,12 @@ impl App for YuntaApp {
             ScreenId::PlanReview => self.build_plan_review_screen(on),
             ScreenId::LiveSession => self.build_live_session_screen(),
             ScreenId::DaemonStatus => self.build_daemon_status_screen(),
+            ScreenId::Today => self.build_today_screen(),
+            ScreenId::Work => self.build_work_screen(),
+            ScreenId::Health => self.build_health_screen(),
+            ScreenId::Knowledge => self.build_knowledge_screen(),
+            ScreenId::Settings => self.build_settings_screen(),
+            ScreenId::WorkflowEditor => self.build_workflow_editor_screen(),
         }
     }
 }

@@ -367,6 +367,7 @@ pub async fn run_cli_with_transport(
         "webhook" => handle_webhook(sub, &flags, transport).await,
         "policy" => handle_policy(sub, &flags, transport).await,
         "audit" => handle_audit(sub, &flags, transport).await,
+        "open" => handle_open(sub, &flags, transport).await,
         "backup" => {
             let Some(dest) = sub.first() else {
                 return CliOutput::err("yunta backup: missing `<destination>`\n".into(), 2);
@@ -724,6 +725,46 @@ async fn handle_audit(
             .await
         }
         other => CliOutput::err(format!("yunta audit: unknown subcommand `{other}`\n"), 2),
+    }
+}
+
+async fn handle_open(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let run_suffix = sub
+        .first()
+        .map(|run_id| format!("#/runs/{run_id}"))
+        .unwrap_or_default();
+    let res = transport
+        .invoke(
+            Method::TokenCreate,
+            json!({
+                "name": "web-open",
+                "role": "approver",
+                "purpose": "web",
+            }),
+        )
+        .await;
+    match res {
+        Ok(val) => {
+            if flags.json {
+                return CliOutput::ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&val).unwrap_or_default()
+                ));
+            }
+            let tok = val.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let host = flags.server.as_deref().unwrap_or("127.0.0.1:8443");
+            let base = if host.starts_with("http://") || host.starts_with("https://") {
+                host.trim_end_matches('/').to_string()
+            } else {
+                format!("http://{host}")
+            };
+            CliOutput::ok(format!("{base}/?token={tok}{run_suffix}\n"))
+        }
+        Err(err) => CliOutput::err(format!("{err}\n"), 1),
     }
 }
 
@@ -1538,7 +1579,7 @@ fn skeleton_yaml(shape: &str) -> &'static str {
 
 /// Generates a completion script for `bash`, `zsh`, or `fish`.
 pub fn completions_script(shell: &str) -> Result<String, String> {
-    let cmds = "init project new show check graph list run status decide say stop resume grant close sync receipt verify stats events token schedule webhook policy audit backup restore diagnose pack provider config doctor gc daemon schema mcp tui completions";
+    let cmds = "init project new show check graph list run status decide say stop resume grant close sync receipt verify stats events token schedule webhook policy audit open backup restore diagnose pack provider config doctor gc daemon schema mcp tui completions";
     match shell {
         "bash" => Ok(format!(
             "_yunta_completions() {{\n  COMPREPLY=( $(compgen -W \"{cmds}\" -- \"${{COMP_WORDS[COMP_CWORD]}}\") )\n}}\ncomplete -F _yunta_completions yunta\n"
@@ -1581,7 +1622,7 @@ fn usage_text() -> String {
          Global flags: --json, --color <auto|always|never>, --socket <path>, --server <host:port>, --token <tok>\n\
          Commands: init, project, new, show, check, graph, list, run, status, decide, say,\n\
                    stop, resume, grant, close, sync, receipt, verify, stats, events,\n\
-                   token, schedule, webhook, policy, audit, backup, restore, diagnose,\n\
+                   token, schedule, webhook, policy, audit, open, backup, restore, diagnose,\n\
                    pack, provider, config, doctor, gc, daemon, schema, mcp, tui, completions\n",
         env!("CARGO_PKG_VERSION")
     )

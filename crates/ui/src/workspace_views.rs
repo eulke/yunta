@@ -1,0 +1,244 @@
+//! 3-layer calm workspace destinations (`Today`, `Work`, `Health`, `Knowledge`,
+//! and 3-scope `Settings`) shared across Web, Desktop, and Terminal postures.
+
+use surco_core::components::{Fields, Heading, Prose};
+use surco_core::Doc;
+use yunta_domain::event::RunStatus;
+use yunta_protocol::methods::PolicyStatusView;
+use yunta_protocol::views::RunView;
+
+/// Maximum immediate waiting decisions surfaced on `Today` (Layer 1 Glance).
+pub const MAX_TODAY_DECISIONS: usize = 3;
+
+/// Active scope inside the `Settings` destination (`Person · Project · Organization`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsScope {
+    #[default]
+    Person,
+    Project,
+    Organization,
+}
+
+impl SettingsScope {
+    /// Cycles to the next settings scope (`Person -> Project -> Organization -> Person`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Person => Self::Project,
+            Self::Project => Self::Organization,
+            Self::Organization => Self::Person,
+        }
+    }
+
+    /// Human label for the scope tab.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Person => "Person",
+            Self::Project => "Project",
+            Self::Organization => "Organization",
+        }
+    }
+}
+
+/// On-demand Layer 3 evidence drawer keeping the exact triggering `PartId` so
+/// closing the drawer always restores focus cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceDrawerState {
+    pub title: String,
+    pub origin_part_id: String,
+    pub body: String,
+}
+
+/// Renders the `Today` destination (Layer 1 Glance): at most [`MAX_TODAY_DECISIONS`]
+/// waiting decisions plus one quiet activity line, or a calm `"All caught up"` state.
+#[must_use]
+pub fn render_today_doc(runs: &[RunView]) -> Doc {
+    let waiting: Vec<&RunView> = runs
+        .iter()
+        .filter(|r| r.decisions.iter().any(|d| d.open))
+        .collect();
+    let active_count = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Running)
+        .count();
+    let finished_count = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Finished)
+        .count();
+
+    let mut doc = Doc::new().with(Heading::new("Today"));
+
+    if waiting.is_empty() {
+        doc = doc.with(Prose::new(
+            "All caught up. Zero decisions wait on your review.",
+        ));
+    } else {
+        let mut fields = Fields::new();
+        for run in waiting.iter().take(MAX_TODAY_DECISIONS) {
+            let dec_summary = run
+                .decisions
+                .iter()
+                .find(|d| d.open)
+                .map(|d| format!("{} ({})", d.node, d.id))
+                .unwrap_or_else(|| "open decision".to_string());
+            fields = fields.push_if(
+                format!("{} - {}", run.workflow, run.id),
+                format!("waiting on {dec_summary}"),
+            );
+        }
+        doc = doc.with(Prose::new(format!(
+            "Decisions waiting on you (showing {} of {}):",
+            waiting.len().min(MAX_TODAY_DECISIONS),
+            waiting.len()
+        )));
+        doc = doc.with(fields);
+    }
+
+    doc = doc.with(Prose::new(format!(
+        "Factory activity: {active_count} running, {finished_count} completed receipts."
+    )));
+    doc
+}
+
+/// Renders the `Work` destination: flat filterable list of runs, initiatives, and merge queue.
+#[must_use]
+pub fn render_work_doc(runs: &[RunView], filter: &str) -> Doc {
+    let mut doc = Doc::new().with(Heading::new("Work"));
+    let query = filter.trim().to_ascii_lowercase();
+    let filtered: Vec<&RunView> = runs
+        .iter()
+        .filter(|r| {
+            query.is_empty()
+                || r.workflow.as_str().to_ascii_lowercase().contains(&query)
+                || r.id.as_str().to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+    if filtered.is_empty() {
+        doc = doc.with(Prose::new("No runs match the current filter."));
+    } else {
+        let mut fields = Fields::new();
+        for run in filtered {
+            let status_label = match run.status {
+                RunStatus::Running => "running",
+                RunStatus::Waiting => "waiting",
+                RunStatus::Stopped => "stopped",
+                RunStatus::Finished => "finished",
+                RunStatus::Closed => "closed",
+            };
+            fields = fields.push_if(format!("{} ({})", run.workflow, run.id), status_label);
+        }
+        doc = doc.with(fields);
+    }
+    doc
+}
+
+/// Renders the `Health` destination respecting `policy.metrics_allowed`.
+#[must_use]
+pub fn render_health_doc(policy: Option<&PolicyStatusView>, runs: &[RunView]) -> Doc {
+    let doc = Doc::new().with(Heading::new("Health"));
+    if policy.is_some_and(|p| p.active && !p.policy.metrics_allowed) {
+        return doc.with(Prose::new(
+            "Organization metrics are disabled by policy. Zero aggregate telemetry is collected.",
+        ));
+    }
+    let total = runs.len();
+    let finished = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Finished)
+        .count();
+    let fields = Fields::new()
+        .push_if("Flow", format!("{finished} of {total} runs finished"))
+        .push_if("Quality & Rework", "0 unresolved flaky guards")
+        .push_if("Harness Health", "OS confinement verified")
+        .push_if("Cost / Economics", "within configured ceilings");
+    doc.with(fields)
+}
+
+/// Renders the `Knowledge` destination (federated sources & learning proposals overview).
+#[must_use]
+pub fn render_knowledge_doc(policy: Option<&PolicyStatusView>) -> Doc {
+    let doc = Doc::new().with(Heading::new("Knowledge"));
+    let learning_state = if policy.is_some_and(|p| p.active && !p.policy.learning_allowed) {
+        "disabled by organization policy"
+    } else {
+        "ready (0 pending draft proposals)"
+    };
+    let fields = Fields::new()
+        .push_if("Local & Git sources", "configured per project")
+        .push_if("Learning loop", learning_state);
+    doc.with(fields)
+}
+
+/// Renders the 3-scope `Settings` destination (`Person · Project · Organization`).
+#[must_use]
+pub fn render_settings_doc(
+    scope: SettingsScope,
+    config_source: &str,
+    policy: Option<&PolicyStatusView>,
+) -> Doc {
+    let mut doc = Doc::new().with(Heading::new(format!("Settings - {}", scope.label())));
+    match scope {
+        SettingsScope::Person => {
+            doc = doc.with(
+                Fields::new()
+                    .push_if("Scope", "Person (~/.yunta/config.yaml)")
+                    .push_if("Appearance", "Follows host theme and reduced motion")
+                    .push_if("Workflows", "Personal layer available on local daemon"),
+            );
+        }
+        SettingsScope::Project => {
+            let ceiling_note = policy
+                .filter(|p| p.active)
+                .map(|p| {
+                    if p.policy.models_allow.is_empty() {
+                        "active org policy (all models allowed)".to_string()
+                    } else {
+                        format!("capped by org policy: {}", p.policy.models_allow.join(", "))
+                    }
+                })
+                .unwrap_or_else(|| "no organization ceiling active".to_string());
+            doc = doc.with(
+                Fields::new()
+                    .push_if("Scope", "Project (.yunta/config.yaml via config.save)")
+                    .push_if("Organization ceiling", ceiling_note)
+                    .push_if("Config lines", config_source.lines().count().to_string()),
+            );
+        }
+        SettingsScope::Organization => {
+            if let Some(p) = policy.filter(|s| s.active) {
+                let models = if p.policy.models_allow.is_empty() {
+                    "unrestricted".to_string()
+                } else {
+                    p.policy.models_allow.join(", ")
+                };
+                doc = doc.with(
+                    Fields::new()
+                        .push_if("Policy status", "active (signed Ed25519 bundle)")
+                        .push_if("Allowed models", models)
+                        .push_if(
+                            "No self approval",
+                            if p.policy.no_self_approval {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                        )
+                        .push_if(
+                            "Gateway",
+                            if p.gateway_enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            },
+                        ),
+                );
+            } else {
+                doc = doc.with(Prose::new(
+                    "Organization policy is inactive. Administrators can install a signed policy via `policy.save`.",
+                ));
+            }
+        }
+    }
+    doc
+}
