@@ -1556,6 +1556,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunta-bridge-github"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "surco-markdown",
+ "tempfile",
+ "tokio",
+ "yunta-client",
+ "yunta-domain",
+ "yunta-engine",
+ "yunta-forge",
+ "yunta-protocol",
+ "yunta-render",
+ "yunta-server",
+]
+
+[[package]]
+name = "yunta-bridge-slack"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "surco-markdown",
+ "tempfile",
+ "tokio",
+ "yunta-client",
+ "yunta-domain",
+ "yunta-engine",
+ "yunta-forge",
+ "yunta-protocol",
+ "yunta-render",
+ "yunta-server",
+]
+
+[[package]]
 name = "yunta-client"
 version = "0.1.0"
 dependencies = [
@@ -1715,9 +1751,11 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
+ "yunta-client",
  "yunta-domain",
  "yunta-engine",
  "yunta-forge",

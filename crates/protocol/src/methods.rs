@@ -53,6 +53,59 @@ pub enum Role {
     Deployer,
 }
 
+impl Role {
+    /// Complete ordered list of every [`Role`].
+    pub const ALL: &'static [Role] = &[
+        Self::Viewer,
+        Self::Runner,
+        Self::Approver,
+        Self::Admin,
+        Self::Worker,
+        Self::BridgeRelay,
+        Self::Deployer,
+    ];
+
+    /// Authoritative method-by-role access control matrix enforced by remote servers.
+    #[must_use]
+    pub fn can_invoke(self, method: Method) -> bool {
+        if matches!(
+            method,
+            Method::Initialize | Method::Subscribe | Method::Unsubscribe
+        ) {
+            return true;
+        }
+        match self {
+            Self::Admin => true,
+            Self::Approver => matches!(
+                method.min_role(),
+                Self::Viewer | Self::Runner | Self::Approver
+            ),
+            Self::Runner => matches!(method.min_role(), Self::Viewer | Self::Runner),
+            Self::Viewer => matches!(method.min_role(), Self::Viewer),
+            Self::BridgeRelay => matches!(
+                method,
+                Method::EventsSince
+                    | Method::EventsAck
+                    | Method::RunSync
+                    | Method::RunGet
+                    | Method::RunList
+                    | Method::DecisionList
+                    | Method::DecisionGet
+                    | Method::DecisionNote
+                    | Method::DecisionResolve
+                    | Method::RunStop
+                    | Method::RunResume
+                    | Method::RunClose
+                    | Method::RunGrant
+                    | Method::SessionSteer
+                    | Method::SessionInterrupt
+                    | Method::TokenCreate
+            ),
+            Self::Worker | Self::Deployer => matches!(method, Method::DaemonStatus),
+        }
+    }
+}
+
 /// Closed set of protocol methods supported by the local daemon and clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum Method {
@@ -173,8 +226,42 @@ pub enum Method {
     DaemonGc,
     #[serde(rename = "daemon.rebuild")]
     DaemonRebuild,
+    #[serde(rename = "daemon.backup")]
+    DaemonBackup,
+    #[serde(rename = "daemon.diagnose")]
+    DaemonDiagnose,
     #[serde(rename = "box.run")]
     BoxRun,
+
+    // Tokens
+    #[serde(rename = "token.create")]
+    TokenCreate,
+    #[serde(rename = "token.list")]
+    TokenList,
+    #[serde(rename = "token.revoke")]
+    TokenRevoke,
+
+    // Schedules
+    #[serde(rename = "schedule.list")]
+    ScheduleList,
+    #[serde(rename = "schedule.set")]
+    ScheduleSet,
+    #[serde(rename = "schedule.remove")]
+    ScheduleRemove,
+    #[serde(rename = "schedule.fire")]
+    ScheduleFire,
+
+    // Public events and webhooks
+    #[serde(rename = "events.since")]
+    EventsSince,
+    #[serde(rename = "events.ack")]
+    EventsAck,
+    #[serde(rename = "webhook.list")]
+    WebhookList,
+    #[serde(rename = "webhook.set")]
+    WebhookSet,
+    #[serde(rename = "webhook.remove")]
+    WebhookRemove,
 }
 
 impl Method {
@@ -230,8 +317,28 @@ impl Method {
         Self::DaemonStop,
         Self::DaemonGc,
         Self::DaemonRebuild,
+        Self::DaemonBackup,
+        Self::DaemonDiagnose,
         Self::BoxRun,
+        Self::TokenCreate,
+        Self::TokenList,
+        Self::TokenRevoke,
+        Self::ScheduleList,
+        Self::ScheduleSet,
+        Self::ScheduleRemove,
+        Self::ScheduleFire,
+        Self::EventsSince,
+        Self::EventsAck,
+        Self::WebhookList,
+        Self::WebhookSet,
+        Self::WebhookRemove,
     ];
+
+    /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.name() == name)
+    }
 
     /// Wire method name (`"run.start"`, `"decision.note"`, etc.).
     pub fn name(self) -> &'static str {
@@ -286,7 +393,21 @@ impl Method {
             Self::DaemonStop => "daemon.stop",
             Self::DaemonGc => "daemon.gc",
             Self::DaemonRebuild => "daemon.rebuild",
+            Self::DaemonBackup => "daemon.backup",
+            Self::DaemonDiagnose => "daemon.diagnose",
             Self::BoxRun => "box.run",
+            Self::TokenCreate => "token.create",
+            Self::TokenList => "token.list",
+            Self::TokenRevoke => "token.revoke",
+            Self::ScheduleList => "schedule.list",
+            Self::ScheduleSet => "schedule.set",
+            Self::ScheduleRemove => "schedule.remove",
+            Self::ScheduleFire => "schedule.fire",
+            Self::EventsSince => "events.since",
+            Self::EventsAck => "events.ack",
+            Self::WebhookList => "webhook.list",
+            Self::WebhookSet => "webhook.set",
+            Self::WebhookRemove => "webhook.remove",
         }
     }
 
@@ -328,7 +449,10 @@ impl Method {
             | Self::ProviderStatus
             | Self::ConfigGet
             | Self::ConfigCheck
-            | Self::DaemonStatus => Role::Viewer,
+            | Self::DaemonStatus
+            | Self::ScheduleList
+            | Self::EventsSince
+            | Self::WebhookList => Role::Viewer,
 
             Self::WorkflowSave
             | Self::RunPreflight
@@ -339,7 +463,9 @@ impl Method {
             | Self::RunSync
             | Self::SessionSteer
             | Self::SessionInterrupt
-            | Self::ConfigSave => Role::Runner,
+            | Self::ConfigSave
+            | Self::ScheduleFire
+            | Self::EventsAck => Role::Runner,
 
             Self::RunGrant | Self::DecisionNote | Self::DecisionResolve => Role::Approver,
 
@@ -354,7 +480,16 @@ impl Method {
             | Self::DaemonStop
             | Self::DaemonGc
             | Self::DaemonRebuild
-            | Self::BoxRun => Role::Admin,
+            | Self::DaemonBackup
+            | Self::DaemonDiagnose
+            | Self::BoxRun
+            | Self::TokenCreate
+            | Self::TokenList
+            | Self::TokenRevoke
+            | Self::ScheduleSet
+            | Self::ScheduleRemove
+            | Self::WebhookSet
+            | Self::WebhookRemove => Role::Admin,
         }
     }
 }
@@ -776,8 +911,248 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             (schema_val::<EmptyParams>(), schema_val::<AckResult>())
         }
         Method::DaemonGc => (schema_val::<GcParams>(), schema_val::<AckResult>()),
+        Method::DaemonBackup => (schema_val::<BackupParams>(), schema_val::<AckResult>()),
+        Method::DaemonDiagnose => (
+            schema_val::<DiagnoseParams>(),
+            schema_val::<DiagnoseBundle>(),
+        ),
         Method::BoxRun => (schema_val::<BoxRunParams>(), schema_val::<BoxRunResult>()),
+        Method::TokenCreate => (
+            schema_val::<TokenCreateParams>(),
+            schema_val::<TokenCreatedView>(),
+        ),
+        Method::TokenList => (schema_val::<EmptyParams>(), schema_val::<Page<TokenView>>()),
+        Method::TokenRevoke => (schema_val::<TokenRevokeParams>(), schema_val::<AckResult>()),
+        Method::ScheduleList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<Page<ScheduleEntry>>(),
+        ),
+        Method::ScheduleSet => (
+            schema_val::<ScheduleSetParams>(),
+            schema_val::<ScheduleEntry>(),
+        ),
+        Method::ScheduleRemove => (
+            schema_val::<ScheduleNameParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::ScheduleFire => (
+            schema_val::<ScheduleFireParams>(),
+            schema_val::<ScheduleFireResult>(),
+        ),
+        Method::EventsSince => (
+            schema_val::<EventsSinceParams>(),
+            schema_val::<EventsSincePage>(),
+        ),
+        Method::EventsAck => (schema_val::<EventsAckParams>(), schema_val::<AckResult>()),
+        Method::WebhookList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<Page<WebhookEntry>>(),
+        ),
+        Method::WebhookSet => (
+            schema_val::<WebhookSetParams>(),
+            schema_val::<WebhookEntry>(),
+        ),
+        Method::WebhookRemove => (schema_val::<WebhookNameParams>(), schema_val::<AckResult>()),
     }
+}
+
+/// Purpose of a server-issued bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenPurpose {
+    Service,
+    GateLink,
+    Web,
+}
+
+/// Parameters for `token.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenCreateParams {
+    pub name: String,
+    pub role: Role,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default = "default_token_purpose")]
+    pub purpose: TokenPurpose,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+}
+
+fn default_token_purpose() -> TokenPurpose {
+    TokenPurpose::Service
+}
+
+/// Public token metadata returned by `token.list` (never includes raw secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenView {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub purpose: TokenPurpose,
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// One-time response returned by `token.create` carrying the plaintext bearer token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenCreatedView {
+    pub token: String,
+    pub meta: TokenView,
+}
+
+/// Parameters for `token.revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenRevokeParams {
+    pub id: String,
+}
+
+/// Overlap behavior when a schedule fires while its previous run is still alive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleOverlap {
+    #[default]
+    Skip,
+    Queue,
+    Allow,
+}
+
+/// Missed-firing policy while a daemon was stopped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleCatchup {
+    #[default]
+    Skip,
+    Once,
+}
+
+/// Configured workflow schedule entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleEntry {
+    pub name: String,
+    pub workflow: String,
+    pub cron: String,
+    #[serde(default)]
+    pub overlap: ScheduleOverlap,
+    #[serde(default)]
+    pub catchup: ScheduleCatchup,
+    #[serde(default)]
+    pub last_fired_ms: Option<i64>,
+}
+
+/// Parameters for `schedule.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleSetParams {
+    pub name: String,
+    pub workflow: String,
+    pub cron: String,
+    #[serde(default)]
+    pub overlap: ScheduleOverlap,
+    #[serde(default)]
+    pub catchup: ScheduleCatchup,
+}
+
+/// Parameters for `schedule.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleNameParams {
+    pub name: String,
+}
+
+/// Parameters for `schedule.fire` (idempotent on `(name, fire_at_ms)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleFireParams {
+    pub name: String,
+    #[serde(default)]
+    pub fire_at_ms: Option<i64>,
+}
+
+/// Result of `schedule.fire`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleFireResult {
+    pub fired: bool,
+    pub skipped_reason: Option<String>,
+    pub run_id: Option<RunId>,
+}
+
+/// Parameters for `events.since`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsSinceParams {
+    #[serde(default)]
+    pub since: Option<u64>,
+    #[serde(default)]
+    pub reader: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// One public outward event returned by `events.since` and signed webhook payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PublicEventRecord {
+    pub position: u64,
+    pub kind: String,
+    pub run_id: RunId,
+    pub payload: serde_json::Value,
+}
+
+/// Paged public events response from `events.since`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsSincePage {
+    pub events: Vec<PublicEventRecord>,
+    pub next_cursor: u64,
+}
+
+/// Parameters for `events.ack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsAckParams {
+    pub reader: String,
+    pub cursor: u64,
+}
+
+/// Registered outbound webhook receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookEntry {
+    pub name: String,
+    pub url: String,
+    pub failed_deliveries: u64,
+}
+
+/// Parameters for `webhook.set`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookSetParams {
+    pub name: String,
+    pub url: String,
+    pub secret: String,
+}
+
+/// Parameters for `webhook.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WebhookNameParams {
+    pub name: String,
+}
+
+/// Parameters for `daemon.backup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupParams {
+    pub destination: String,
+}
+
+/// Parameters for `daemon.diagnose`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnoseParams {
+    #[serde(default)]
+    pub run_id: Option<RunId>,
+}
+
+/// Redacted diagnostic bundle returned by `daemon.diagnose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiagnoseBundle {
+    pub version: String,
+    pub sandbox_backend: String,
+    pub config_redacted: String,
+    pub daemon_log_tail: Vec<String>,
+    pub run_event_kinds: Vec<String>,
 }
 
 #[cfg(test)]

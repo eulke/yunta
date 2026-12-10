@@ -1,0 +1,272 @@
+//! Remote HTTP/1.1 JSON-RPC 2.0 server serving `/rpc`, `/healthz`, and `/metrics`
+//! with bearer token authentication and role-based access control.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+use yunta_domain::event::Surface;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::Method;
+use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
+
+use crate::dispatch::Dispatcher;
+
+/// Maximum allowed HTTP request body size for remote RPC frames (4 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Running remote TCP/HTTP JSON-RPC server handle.
+pub struct RemoteServer {
+    addr: SocketAddr,
+    dispatcher: Arc<Dispatcher>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RemoteServer {
+    /// Binds a remote HTTP JSON-RPC server on `bind_addr` (pass `127.0.0.1:0` for ephemeral port).
+    pub async fn bind(
+        bind_addr: SocketAddr,
+        dispatcher: Arc<Dispatcher>,
+    ) -> Result<Self, std::io::Error> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
+        let disp = Arc::clone(&dispatcher);
+        let mut shutdown_rx = disp.subscribe_shutdown();
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break; };
+                        let d = Arc::clone(&disp);
+                        tokio::spawn(async move {
+                            handle_http_connection(stream, d).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            dispatcher,
+            task: Some(task),
+        })
+    }
+
+    /// Returns the bound listening address.
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the underlying dispatcher.
+    #[must_use]
+    pub fn dispatcher(&self) -> &Arc<Dispatcher> {
+        &self.dispatcher
+    }
+
+    /// Stops the remote HTTP accept loop cleanly.
+    pub async fn stop(mut self) {
+        if let Some(h) = self.task.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for RemoteServer {
+    fn drop(&mut self) {
+        if let Some(h) = self.task.take() {
+            h.abort();
+        }
+    }
+}
+
+async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatcher>) {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let http_method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let mut content_length: usize = 0;
+    let mut auth_header: Option<String> = None;
+    let mut surface_header: Option<String> = None;
+
+    loop {
+        let mut header_line = String::new();
+        if reader.read_line(&mut header_line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let trimmed = header_line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            match key.as_str() {
+                "content-length" => content_length = val.parse().unwrap_or(0),
+                "authorization" => auth_header = Some(val),
+                "x-yunta-surface" => surface_header = Some(val),
+                _ => {}
+            }
+        }
+    }
+
+    if content_length > MAX_HTTP_BODY_BYTES {
+        // best-effort: inform client that request payload exceeds limit.
+        let _ = write_http_response(
+            &mut write_half,
+            "413 Payload Too Large",
+            "application/json",
+            b"{\"error\":\"body too large\"}",
+        )
+        .await;
+        return;
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 && reader.read_exact(&mut body).await.is_err() {
+        return;
+    }
+
+    match (http_method, path) {
+        ("GET", "/healthz") => {
+            let health = json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "failed_webhooks": disp.outbox().total_failed_deliveries(),
+            });
+            let payload = serde_json::to_vec(&health).unwrap_or_default();
+            // best-effort: write health response before closing socket.
+            let _ =
+                write_http_response(&mut write_half, "200 OK", "application/json", &payload).await;
+        }
+        ("GET", "/metrics") => {
+            let text = disp.render_openmetrics();
+            // best-effort: write OpenMetrics payload before closing socket.
+            let _ = write_http_response(
+                &mut write_half,
+                "200 OK",
+                "text/plain; version=0.0.4",
+                text.as_bytes(),
+            )
+            .await;
+        }
+        ("POST", "/rpc") => {
+            let surface = match surface_header.as_deref() {
+                Some("mcp") => Surface::Mcp,
+                Some("tui") => Surface::Tui,
+                Some("web") => Surface::Web,
+                Some("desktop") => Surface::Desktop,
+                Some("bridge") => Surface::Bridge,
+                _ => Surface::Cli,
+            };
+            let bearer = auth_header.as_deref().and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            });
+            let Some(raw_token) = bearer else {
+                let err_resp = RpcResponse::err(
+                    RpcId::Number(0),
+                    ProtocolError::new(
+                        ErrorCode::Unauthenticated,
+                        Some("missing_token"),
+                        "provide `Authorization: Bearer <token>`",
+                    ),
+                );
+                let payload = serde_json::to_vec(&err_resp).unwrap_or_default();
+                // best-effort: write 401 response before closing.
+                let _ = write_http_response(
+                    &mut write_half,
+                    "401 Unauthorized",
+                    "application/json",
+                    &payload,
+                )
+                .await;
+                return;
+            };
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+                .unwrap_or(0);
+            let auth = match disp.tokens().authenticate(raw_token, now_ms) {
+                Ok(ctx) => ctx,
+                Err(err) => {
+                    let err_resp = RpcResponse::err(RpcId::Number(0), err);
+                    let payload = serde_json::to_vec(&err_resp).unwrap_or_default();
+                    // best-effort: write 401 error response before closing.
+                    let _ = write_http_response(
+                        &mut write_half,
+                        "401 Unauthorized",
+                        "application/json",
+                        &payload,
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let resp = match parse_frame(&body) {
+                Ok(RpcFrame::Request(req)) => {
+                    if let Some(m) = Method::parse(&req.method) {
+                        if let Err(err) = auth.authorize(m) {
+                            RpcResponse::err(req.id, err)
+                        } else {
+                            disp.handle_with_auth(req, surface, &auth).await
+                        }
+                    } else {
+                        disp.handle_with_auth(req, surface, &auth).await
+                    }
+                }
+                Ok(_) => RpcResponse::err(
+                    RpcId::Number(0),
+                    ProtocolError::invalid(
+                        "expected_request",
+                        "POST /rpc expects a JSON-RPC request",
+                    ),
+                ),
+                Err(err) => RpcResponse::err(RpcId::Number(0), err),
+            };
+            let payload = serde_json::to_vec(&resp).unwrap_or_default();
+            // best-effort: write RPC response before closing connection.
+            let _ =
+                write_http_response(&mut write_half, "200 OK", "application/json", &payload).await;
+        }
+        _ => {
+            // best-effort: write 404 for unknown HTTP path.
+            let _ = write_http_response(
+                &mut write_half,
+                "404 Not Found",
+                "application/json",
+                b"{\"error\":\"not found\"}",
+            )
+            .await;
+        }
+    }
+}
+
+async fn write_http_response(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    writer.write_all(head.as_bytes()).await?;
+    writer.write_all(body).await?;
+    writer.flush().await
+}

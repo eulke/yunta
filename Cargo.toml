@@ -17,6 +17,8 @@ members = [
     "crates/ui",
     "crates/tui",
     "crates/mcp",
+    "crates/bridge-github",
+    "crates/bridge-slack",
     "crates/testkit",
     "crates/cli",
     "xtask",
@@ -40,6 +42,8 @@ default-members = [
     "crates/ui",
     "crates/tui",
     "crates/mcp",
+    "crates/bridge-github",
+    "crates/bridge-slack",
     "crates/testkit",
     "crates/cli",
     "xtask",
@@ -72,6 +76,8 @@ yunta-render = { path = "crates/render" }
 yunta-ui = { path = "crates/ui" }
 yunta-tui = { path = "crates/tui" }
 yunta-mcp = { path = "crates/mcp" }
+yunta-bridge-github = { path = "crates/bridge-github" }
+yunta-bridge-slack = { path = "crates/bridge-slack" }
 yunta-testkit = { path = "crates/testkit" }
 
 base64 = "0.23"

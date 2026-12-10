@@ -10,6 +10,7 @@ description = "Local Unix-socket JSON-RPC 2.0 daemon, method dispatcher, in-memo
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 yunta-domain.workspace = true
@@ -23,6 +24,7 @@ yunta-workspace.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yunta-client = { workspace = true, features = ["socket", "https"] }
 
 [lints]
 workspace = true

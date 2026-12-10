@@ -68,7 +68,7 @@ jobs:
         run: cargo doc --workspace --no-deps --document-private-items --locked
 
       - name: check each crate in isolation
-        run: for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-testkit yunta xtask; do echo "::group::cargo check -p $crate"; cargo check -p "$crate" --locked; echo "::endgroup::"; done
+        run: for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-slack yunta-testkit yunta xtask; do echo "::group::cargo check -p $crate"; cargo check -p "$crate" --locked; echo "::endgroup::"; done
 
       - name: browser-capable crates compile for wasm32
         run: for crate in yunta-domain yunta-protocol yunta-client yunta-render yunta-ui; do cargo check -p "$crate" --target wasm32-unknown-unknown --locked; done
@@ -139,9 +139,29 @@ jobs:
       - name: workspace unit, integration, and property tests
         run: cargo test --workspace --locked
 
+  windows-client:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: build Windows yunta client binary (CLI, MCP, TUI)
+        run: cargo build --bin yunta --locked
+
+      - name: test Windows client crates and HTTP transport
+        run: cargo test -p yunta-client --features https --locked && cargo test -p yunta-ui --locked && cargo test -p yunta --lib --locked
+
   ok:
     if: always()
-    needs: [lint, test-linux, test-linux-container, test-macos]
+    needs: [lint, test-linux, test-linux-container, test-macos, windows-client]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

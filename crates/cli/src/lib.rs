@@ -1,24 +1,19 @@
-//! Library entry points for the `yunta` binary: local Unix daemon transport,
-//! control MCP adapter, and internal session helpers.
+//! Library entry points for the `yunta` binary: cross-platform HTTP remote
+//! transport, local Unix daemon transport, control MCP adapter, and internal
+//! session helpers.
 //!
 //! Its map:
 //! - `commands`: CLI argument parsing, protocol method routing, and Surco terminal rendering.
 
 pub mod commands;
 
-use std::path::PathBuf;
-
-#[cfg(unix)]
-use serde_json::Value;
-#[cfg(unix)]
 use std::future::Future;
-#[cfg(unix)]
+use std::path::PathBuf;
 use std::pin::Pin;
-#[cfg(unix)]
+
+use serde_json::Value;
 use yunta_domain::event::Surface;
-#[cfg(unix)]
 use yunta_protocol::error::ProtocolError;
-#[cfg(unix)]
 use yunta_protocol::methods::Method;
 
 /// Maximum poll iterations waiting for a freshly auto-started local daemon socket.
@@ -49,6 +44,9 @@ pub fn default_person_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home).join(".yunta");
     }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        return PathBuf::from(profile).join(".yunta");
+    }
     std::env::temp_dir().join("yunta-person")
 }
 
@@ -58,7 +56,69 @@ pub fn default_data_dir() -> PathBuf {
     default_person_dir().join("data")
 }
 
-/// Unix-socket transport connecting CLI or MCP commands to a running `LocalDaemon`,
+/// Cross-platform HTTP JSON-RPC 2.0 transport connecting CLI, MCP, or TUI
+/// to a remote Yunta server on macOS, Linux, and Windows.
+pub struct HttpRpcTransport {
+    endpoint: String,
+    token: String,
+    surface: Surface,
+}
+
+impl HttpRpcTransport {
+    /// Creates a new remote HTTP transport targeting `endpoint` with bearer `token`.
+    #[must_use]
+    pub fn new(endpoint: String, token: String, surface: Surface) -> Self {
+        Self {
+            endpoint,
+            token,
+            surface,
+        }
+    }
+
+    async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
+        let mut client = yunta_client::http::HttpClient::connect(
+            &self.endpoint,
+            &self.token,
+            "yunta",
+            env!("CARGO_PKG_VERSION"),
+            self.surface,
+        )
+        .await?;
+        client.call_raw(method.name(), params).await
+    }
+}
+
+impl commands::CliTransport for HttpRpcTransport {
+    fn invoke<'a>(
+        &'a self,
+        method: Method,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        Box::pin(async move { self.call_inner(method, params).await })
+    }
+}
+
+impl yunta_mcp::McpTransport for HttpRpcTransport {
+    fn invoke<'a>(
+        &'a self,
+        method: Method,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        Box::pin(async move { self.call_inner(method, params).await })
+    }
+}
+
+impl yunta_tui::TuiTransport for HttpRpcTransport {
+    fn invoke<'a>(
+        &'a self,
+        method: Method,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        Box::pin(async move { self.call_inner(method, params).await })
+    }
+}
+
+/// Unix-socket transport connecting CLI, MCP, or TUI commands to a running `LocalDaemon`,
 /// optionally auto-starting the daemon on demand when the socket is absent.
 #[cfg(unix)]
 pub struct SocketRpcTransport {

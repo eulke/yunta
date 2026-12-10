@@ -5,11 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Transport-free Yunta protocol client core with optional Unix-socket transport."
+description = "Transport-free Yunta protocol client core with optional Unix-socket and HTTP transports."
 
 [features]
 default = []
 socket = ["dep:serde", "dep:serde_json", "dep:tokio"]
+https = ["dep:serde", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
 yunta-protocol.workspace = true
