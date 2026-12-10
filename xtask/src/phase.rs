@@ -19,6 +19,7 @@ const STAGES: &[&str] = &[
     "web",
     "knowledge",
     "ingestion",
+    "factory",
     "all",
 ];
 
@@ -59,7 +60,15 @@ pub fn run(stage: &str) -> Result<(), String> {
 
     if matches!(
         stage,
-        "engine" | "tui" | "server" | "organizations" | "web" | "knowledge" | "ingestion" | "all"
+        "engine"
+            | "tui"
+            | "server"
+            | "organizations"
+            | "web"
+            | "knowledge"
+            | "ingestion"
+            | "factory"
+            | "all"
     ) {
         packs::run()?;
     }
@@ -75,35 +84,37 @@ pub fn run(stage: &str) -> Result<(), String> {
             | "web"
             | "knowledge"
             | "ingestion"
+            | "factory"
             | "all"
     ) {
-        let wasm_crates: &[&str] = if matches!(stage, "web" | "knowledge" | "ingestion" | "all") {
-            &[
-                "yunta-domain",
-                "yunta-protocol",
-                "yunta-client",
-                "yunta-render",
-                "yunta-ui",
-                "yunta-web",
-            ]
-        } else if matches!(stage, "tui" | "server" | "organizations") {
-            &[
-                "yunta-domain",
-                "yunta-protocol",
-                "yunta-client",
-                "yunta-render",
-                "yunta-ui",
-            ]
-        } else if stage == "engine" {
-            &[
-                "yunta-domain",
-                "yunta-protocol",
-                "yunta-client",
-                "yunta-render",
-            ]
-        } else {
-            &["yunta-domain"]
-        };
+        let wasm_crates: &[&str] =
+            if matches!(stage, "web" | "knowledge" | "ingestion" | "factory" | "all") {
+                &[
+                    "yunta-domain",
+                    "yunta-protocol",
+                    "yunta-client",
+                    "yunta-render",
+                    "yunta-ui",
+                    "yunta-web",
+                ]
+            } else if matches!(stage, "tui" | "server" | "organizations") {
+                &[
+                    "yunta-domain",
+                    "yunta-protocol",
+                    "yunta-client",
+                    "yunta-render",
+                    "yunta-ui",
+                ]
+            } else if stage == "engine" {
+                &[
+                    "yunta-domain",
+                    "yunta-protocol",
+                    "yunta-client",
+                    "yunta-render",
+                ]
+            } else {
+                &["yunta-domain"]
+            };
         for crate_name in wasm_crates {
             run_cargo(
                 &root,

@@ -8,6 +8,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::{Capability, InitializeResult};
 use yunta_protocol::rpc::{parse_frame, RpcFrame};
 use yunta_protocol::views::RunViewSurface;
 
@@ -19,6 +20,7 @@ pub struct HttpClient {
     endpoint: String,
     bearer_token: String,
     surface_header: &'static str,
+    capabilities: Vec<Capability>,
 }
 
 impl HttpClient {
@@ -38,10 +40,19 @@ impl HttpClient {
             endpoint: host_port,
             bearer_token: bearer_token.to_string(),
             surface_header,
+            capabilities: Vec::new(),
         };
         let init_req = client.core.build_initialize()?;
-        let _init_resp = client.send_raw(init_req).await?;
+        let init_resp = client.send_raw(init_req).await?;
+        let parsed: InitializeResult = serde_json::from_value(init_resp)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))?;
+        client.capabilities = parsed.capabilities;
         Ok(client)
+    }
+
+    /// Server capabilities negotiated during `initialize`.
+    pub fn capabilities(&self) -> &[Capability] {
+        &self.capabilities
     }
 
     /// Calls `method` with typed `params` and deserializes the typed response `R`.

@@ -134,7 +134,7 @@ pub fn render_work_doc(runs: &[RunView], filter: &str) -> Doc {
     doc
 }
 
-/// Renders the `Health` destination respecting `policy.metrics_allowed`.
+/// Renders the `Health` destination respecting `policy.metrics_allowed` and `policy.metrics_groups_deny`.
 #[must_use]
 pub fn render_health_doc(policy: Option<&PolicyStatusView>, runs: &[RunView]) -> Doc {
     let doc = Doc::new().with(Heading::new("Health"));
@@ -143,16 +143,28 @@ pub fn render_health_doc(policy: Option<&PolicyStatusView>, runs: &[RunView]) ->
             "Organization metrics are disabled by policy. Zero aggregate telemetry is collected.",
         ));
     }
+    let denied: &[String] = policy
+        .filter(|p| p.active)
+        .map(|p| p.policy.metrics_groups_deny.as_slice())
+        .unwrap_or(&[]);
     let total = runs.len();
     let finished = runs
         .iter()
         .filter(|r| r.status == RunStatus::Finished)
         .count();
-    let fields = Fields::new()
-        .push_if("Flow", format!("{finished} of {total} runs finished"))
-        .push_if("Quality & Rework", "0 unresolved flaky guards")
-        .push_if("Harness Health", "OS confinement verified")
-        .push_if("Cost / Economics", "within configured ceilings");
+    let mut fields = Fields::new();
+    if !denied.iter().any(|g| g == "flow") {
+        fields = fields.push_if("Flow", format!("{finished} of {total} runs finished"));
+    }
+    if !denied.iter().any(|g| g == "quality_rework") {
+        fields = fields.push_if("Quality & Rework", "0 unresolved flaky guards");
+    }
+    if !denied.iter().any(|g| g == "harness_health") {
+        fields = fields.push_if("Harness Health", "OS confinement verified");
+    }
+    if !denied.iter().any(|g| g == "economics") {
+        fields = fields.push_if("Cost / Economics", "within configured ceilings");
+    }
     doc.with(fields)
 }
 

@@ -22,8 +22,15 @@ use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
     DEFAULT_INCIDENT_COOLDOWN_MS,
 };
+use yunta_domain::learning::{
+    check_learning_proposal_guard, cluster_learning_signals, LearningProposal,
+    LearningProposalStatus, LearningSignal, DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
+    DEFAULT_LEARNING_MIN_INCIDENCE_PCT, DEFAULT_LEARNING_REJECT_COOLDOWN_MS,
+};
+use yunta_domain::metrics::{ActorAttributionCeiling, MetricsSummaryView};
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
+use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, Step};
 use yunta_domain::workflow::{parse_workflow, NodeKind, OutputType, Workflow};
 use yunta_exec::command::run_confined_command;
@@ -34,6 +41,8 @@ use yunta_protocol::methods::{
     DecisionNoteParams, DecisionResolveParams, IngestionSubmitParams, IngestionSubmitResult,
     KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult,
     KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult,
+    LearningDismissParams, LearningProposalsResult, LearningSignalsParams, LearningSignalsResult,
+    LearningTriggerParams, LearningTriggerResult, MetricsExportResult, MetricsFlakyResult,
     RunGrantParams, RunRequest, RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
@@ -54,6 +63,7 @@ use crate::packs::PackManager;
 use crate::projection::{
     compute_stats, project_decision_view, project_run_view, verify_run_receipt,
 };
+use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::workflows::{sha256_hex, WorkflowStore};
 
 /// Injected clock closure so tests run deterministically with zero wall-clock sleeps.
@@ -75,6 +85,7 @@ pub struct Engine {
     workflows: WorkflowStore,
     packs: PackManager,
     knowledge: Arc<KnowledgeRegistry>,
+    rag: Arc<RagBroker>,
     forge: Arc<dyn ForgePort>,
     clock: Clock,
     id_counter: Mutex<u128>,
@@ -108,6 +119,7 @@ impl Engine {
             project_root.clone(),
             data_dir.join("knowledge-mirrors"),
         ));
+        let rag = Arc::new(RagBroker::new());
 
         Ok(Self {
             project_root,
@@ -118,6 +130,7 @@ impl Engine {
             workflows,
             packs,
             knowledge,
+            rag,
             forge,
             clock,
             id_counter: Mutex::new(1),
@@ -189,6 +202,395 @@ impl Engine {
     /// Returns the federated Local and Git knowledge registry.
     pub fn knowledge(&self) -> &Arc<KnowledgeRegistry> {
         &self.knowledge
+    }
+
+    /// Returns the Control-Plane federated `kind: rag` broker.
+    pub fn rag(&self) -> &Arc<RagBroker> {
+        &self.rag
+    }
+
+    /// Queries or replays a federated RAG source and records `EventBody::KnowledgeConsulted`
+    /// in the run's append-only event log (preserving `result_digest` in `object_refs`).
+    pub async fn query_rag_for_run(
+        &self,
+        source_id: &str,
+        query: &str,
+        ctx: &RagQueryContext,
+        redactor: &SecretRedactor,
+    ) -> Result<RagQueryResult, ProtocolError> {
+        let (res, op, typed_source) = self
+            .rag
+            .query(source_id, query, ctx, redactor, &self.blobs)
+            .await?;
+        let item_count = u32::try_from(res.chunks.len()).unwrap_or(u32::MAX);
+        // best-effort: append KnowledgeConsulted when the run is open and accepting events.
+        let _ = self.append_next(
+            &ctx.run_id,
+            Actor::engine(),
+            EventBody::KnowledgeConsulted {
+                node: ctx.node_path.clone(),
+                visit: ctx.visit_index,
+                step: ctx.step_id.clone(),
+                source_id: typed_source,
+                op,
+                query_digest: res.query_digest.clone(),
+                result_digest: res.result_digest.clone(),
+                item_count,
+                status: res.status,
+            },
+        );
+        Ok(res)
+    }
+
+    /// Rehydrates the deterministic RAG replay cache from recorded `KnowledgeConsulted` events
+    /// for `run_id`, allowing crash/resume replay with the live RAG server stopped.
+    pub fn rehydrate_rag_replay(&self, run_id: &RunId) -> Result<usize, ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        let mut seeded = 0usize;
+        for ev in events {
+            if let EventBody::KnowledgeConsulted {
+                node,
+                visit,
+                source_id,
+                query_digest,
+                result_digest,
+                status,
+                ..
+            } = ev.body
+            {
+                let key = RagReplayKey {
+                    run_id: run_id.as_str().to_string(),
+                    node_path: node.as_str().to_string(),
+                    visit_index: visit,
+                    source_id: source_id.as_str().to_string(),
+                    query_digest: query_digest.as_str().to_string(),
+                };
+                self.rag.seed_replay_hit(key, result_digest, status)?;
+                if status == yunta_domain::event::KnowledgeStatus::Ok {
+                    seeded += 1;
+                }
+            }
+        }
+        Ok(seeded)
+    }
+
+    /// Computes four-quadrant organization metrics respecting `policy.metrics_allowed`
+    /// and `policy.metrics_groups_deny`.
+    pub fn metrics_summary(
+        &self,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<MetricsSummaryView, ProtocolError> {
+        if policy.is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "organization metrics are disabled by policy",
+            ));
+        }
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let raw = store.compute_metrics_summary().map_err(store_err)?;
+        let denied = policy
+            .map(|p| p.metrics_groups_deny.as_slice())
+            .unwrap_or(&[]);
+        Ok(raw.apply_group_denies(denied))
+    }
+
+    /// Lists flaky test observations respecting `policy.metrics_allowed`.
+    pub fn metrics_flaky(
+        &self,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<MetricsFlakyResult, ProtocolError> {
+        if policy.is_some_and(|p| !p.metrics_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "organization metrics are disabled by policy",
+            ));
+        }
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let tests = store.list_flaky_tests().map_err(store_err)?;
+        Ok(MetricsFlakyResult { tests })
+    }
+
+    /// Exports Prometheus exposition metrics + four-quadrant JSON summary respecting policy.
+    pub fn metrics_export(
+        &self,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<MetricsExportResult, ProtocolError> {
+        let summary = self.metrics_summary(policy)?;
+        let mut prom = String::new();
+        if let Some(ref f) = summary.flow {
+            prom.push_str(&format!(
+                "# TYPE yunta_factory_runs_total counter\nyunta_factory_runs_total {}\nyunta_factory_runs_delivered {}\n",
+                f.total_runs, f.delivered_runs
+            ));
+        }
+        if let Some(ref q) = summary.quality_rework {
+            prom.push_str(&format!(
+                "# TYPE yunta_factory_flaky_quarantined gauge\nyunta_factory_flaky_quarantined {}\n",
+                q.quarantined_flaky_tests
+            ));
+        }
+        if let Some(ref e) = summary.economics {
+            prom.push_str(&format!(
+                "# TYPE yunta_factory_weighted_tokens_total counter\nyunta_factory_weighted_tokens_total {}\n",
+                e.total_weighted_tokens
+            ));
+        }
+        Ok(MetricsExportResult {
+            prometheus: prom,
+            summary,
+        })
+    }
+
+    /// Seeds synthetic run summary rows for 10,000-run metrics query benchmarking.
+    pub fn seed_benchmark_runs(&self, count: usize) -> Result<(), ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store.seed_benchmark_runs(count).map_err(store_err)
+    }
+
+    /// Records a flaky test observation in `flaky_tests`.
+    pub fn record_flaky_test(
+        &self,
+        project_id: &str,
+        test_id: &str,
+        quarantined: bool,
+    ) -> Result<(), ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store
+            .upsert_flaky_test(project_id, test_id, (self.clock)().as_millis(), quarantined)
+            .map_err(store_err)
+    }
+
+    /// Appends one learning signal respecting `policy.learning_allowed` and `actor_attribution_ceiling`.
+    pub fn record_learning_signal(
+        &self,
+        mut signal: LearningSignal,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<u64, ProtocolError> {
+        if policy.is_some_and(|p| !p.learning_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "learning loop is disabled by organization policy",
+            ));
+        }
+        let ceiling = policy.map_or(ActorAttributionCeiling::None, |p| {
+            p.actor_attribution_ceiling
+        });
+        if ceiling == ActorAttributionCeiling::None {
+            signal.actor_id = None;
+        }
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store.record_learning_signal(&signal).map_err(store_err)
+    }
+
+    /// Lists persisted learning signals and deterministic statistical clusters.
+    pub fn learning_signals(
+        &self,
+        params: &LearningSignalsParams,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<LearningSignalsResult, ProtocolError> {
+        if policy.is_some_and(|p| !p.learning_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "learning loop is disabled by organization policy",
+            ));
+        }
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let signals = store
+            .list_learning_signals(params.since_seq.unwrap_or(0), params.limit.unwrap_or(200))
+            .map_err(store_err)?;
+        let clusters = cluster_learning_signals(
+            &signals,
+            DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
+            DEFAULT_LEARNING_MIN_INCIDENCE_PCT,
+        );
+        Ok(LearningSignalsResult { signals, clusters })
+    }
+
+    /// Lists persisted learning proposals.
+    pub fn learning_proposals(
+        &self,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<LearningProposalsResult, ProtocolError> {
+        if policy.is_some_and(|p| !p.learning_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "learning loop is disabled by organization policy",
+            ));
+        }
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let proposals = store.list_learning_proposals().map_err(store_err)?;
+        Ok(LearningProposalsResult { proposals })
+    }
+
+    /// Dismisses a learning proposal and applies `reject_cooldown` so the same cluster
+    /// is not re-proposed before cooldown expires.
+    pub fn learning_dismiss(
+        &self,
+        params: &LearningDismissParams,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<LearningProposal, ProtocolError> {
+        if policy.is_some_and(|p| !p.learning_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "learning loop is disabled by organization policy",
+            ));
+        }
+        let now_ms = (self.clock)().as_millis();
+        let cooldown = params
+            .cooldown_ms
+            .unwrap_or(DEFAULT_LEARNING_REJECT_COOLDOWN_MS);
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let proposals = store.list_learning_proposals().map_err(store_err)?;
+        let Some(mut target) = proposals
+            .into_iter()
+            .find(|p| p.proposal_id == params.proposal_id)
+        else {
+            return Err(ProtocolError::not_found(
+                "learning_proposal",
+                &params.proposal_id,
+            ));
+        };
+        target.status = LearningProposalStatus::Dismissed;
+        target.cooldown_until_ms = Some(now_ms.saturating_add(cooldown));
+        store.upsert_learning_proposal(&target).map_err(store_err)?;
+        Ok(target)
+    }
+
+    /// Runs deterministic pre-clustering, validates proposed changes through the strict
+    /// anti-weakening guard (`check_learning_proposal_guard`), honors `reject_cooldown`,
+    /// and opens Draft-PR-only learning proposals via `ForgePort`.
+    pub fn learning_trigger(
+        &self,
+        params: &LearningTriggerParams,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<LearningTriggerResult, ProtocolError> {
+        if policy.is_some_and(|p| !p.learning_allowed) {
+            return Err(ProtocolError::refused(
+                "feature_disabled",
+                "learning loop is disabled by organization policy",
+            ));
+        }
+
+        // Enforce strict anti-weakening guard BEFORE creating any Draft PR!
+        let verdict = check_learning_proposal_guard(&params.changes).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("learning_guard_violation"),
+                e.to_string(),
+            )
+        })?;
+
+        let now_ms = (self.clock)().as_millis();
+        let (signals, existing_proposals) = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            let sigs = store.list_learning_signals(0, 500).map_err(store_err)?;
+            let props = store.list_learning_proposals().map_err(store_err)?;
+            (sigs, props)
+        };
+        let clusters = cluster_learning_signals(
+            &signals,
+            DEFAULT_LEARNING_MIN_CLUSTER_RUNS,
+            DEFAULT_LEARNING_MIN_INCIDENCE_PCT,
+        );
+
+        let target_source = params
+            .target_source_id
+            .clone()
+            .unwrap_or_else(|| "project-knowledge".to_string());
+        let mut opened = Vec::new();
+        let mut skipped_cooldown = 0usize;
+
+        for cluster in &clusters {
+            let blocked = existing_proposals.iter().any(|p| {
+                p.cluster_key == cluster.cluster_key
+                    && (p.status == LearningProposalStatus::DraftPrOpen
+                        || p.cooldown_until_ms.is_some_and(|until| now_ms < until))
+            });
+            if blocked {
+                skipped_cooldown += 1;
+                continue;
+            }
+            let slug: String = cluster
+                .cluster_key
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let target_path = format!("rules/{slug}.md");
+            let title = format!(
+                "Learning proposal: address {} ({})",
+                cluster.failure_kind, cluster.area
+            );
+            let body = format!(
+                "Draft proposal generated from {} recurring signals ({}% incidence).\n\nTarget: `{}`\nRequires human judge review: {}",
+                cluster.signal_count, cluster.incidence_pct, target_path, verdict.requires_human_judge_review
+            );
+            let head_sha = sha256_hex(body.as_bytes());
+            let pr = self
+                .forge
+                .open_pull_request(
+                    &PullRequestSpec {
+                        head_branch: format!("learning/{slug}"),
+                        base_branch: "main".to_string(),
+                        title: title.clone(),
+                        body: body.clone(),
+                        draft: true,
+                    },
+                    &head_sha,
+                )
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
+                })?;
+
+            let proposal = LearningProposal {
+                proposal_id: format!("LP-{}", pr.number),
+                cluster_key: cluster.cluster_key.clone(),
+                target_source_id: target_source.clone(),
+                target_path,
+                title,
+                summary: body,
+                status: LearningProposalStatus::DraftPrOpen,
+                pr_number: Some(pr.number),
+                pr_url: Some(pr.url),
+                cooldown_until_ms: None,
+                requires_human_judge_review: verdict.requires_human_judge_review,
+                created_at_ms: now_ms,
+            };
+            {
+                let store = self.store.lock().map_err(|_| lock_err())?;
+                store
+                    .upsert_learning_proposal(&proposal)
+                    .map_err(store_err)?;
+            }
+            opened.push(proposal);
+            // At most 1 open Draft PR per trigger batch for the target source.
+            break;
+        }
+
+        Ok(LearningTriggerResult {
+            clusters_considered: clusters.len(),
+            proposals_opened: opened,
+            skipped_cooldown,
+        })
+    }
+
+    /// Purges all learning signals tied to `run_id`.
+    pub fn learning_purge_run(&self, run_id: &RunId) -> Result<usize, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store
+            .purge_learning_by_run(run_id.as_str())
+            .map_err(store_err)
+    }
+
+    /// Purges all learning signals attributed to `actor_id`.
+    pub fn learning_purge_actor(&self, actor_id: &str) -> Result<usize, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store.purge_learning_by_actor(actor_id).map_err(store_err)
     }
 
     /// Resolves a workspace branch and worktree naming preview against live local branches

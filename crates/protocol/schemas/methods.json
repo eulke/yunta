@@ -21877,6 +21877,15 @@
       },
       "result_schema": {
         "$defs": {
+          "ActorAttributionCeiling": {
+            "description": "Privacy ceiling governing actor attribution in metrics and learning signals.",
+            "enum": [
+              "none",
+              "team",
+              "individual"
+            ],
+            "type": "string"
+          },
           "ExecutionMode": {
             "description": "Execution placement policy for a project.",
             "enum": [
@@ -21897,6 +21906,11 @@
           "OrgPolicy": {
             "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
             "properties": {
+              "actor_attribution_ceiling": {
+                "$ref": "#/$defs/ActorAttributionCeiling",
+                "default": "none",
+                "description": "Privacy ceiling for actor attribution in metrics and learning signals."
+              },
               "adoption_max_level": {
                 "default": 3,
                 "description": "Upper ceiling for gradual adoption level (`0..=3`).",
@@ -21941,6 +21955,18 @@
                 "description": "Governs the learning loop independently from metrics.",
                 "type": "boolean"
               },
+              "learning_raw_comments_allowed": {
+                "default": false,
+                "description": "Whether raw PR/review comments may enter learning signals (default `false`).",
+                "type": "boolean"
+              },
+              "learning_retention_max_days": {
+                "default": 90,
+                "description": "Maximum retention days for learning signals.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "max_tokens_per_run": {
                 "default": null,
                 "description": "Maximum cost-weighted tokens permitted per run.",
@@ -21951,10 +21977,30 @@
                   "null"
                 ]
               },
+              "metrics_allow_project_opt_out": {
+                "default": true,
+                "description": "Whether individual projects may set `metrics.enabled: false`.",
+                "type": "boolean"
+              },
               "metrics_allowed": {
                 "default": true,
                 "description": "Governs aggregate organization metrics (`false` disables collection and `/metrics`).",
                 "type": "boolean"
+              },
+              "metrics_groups_deny": {
+                "default": [],
+                "description": "Metric quadrant names hidden from non-authorized viewers (e.g. `[\"economics\"]`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "metrics_retention_max_days": {
+                "default": 90,
+                "description": "Maximum retention days for organization metrics.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "models_allow": {
                 "default": [],
@@ -22028,6 +22074,11 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "rag_allow_untrusted_with_edit": {
+                "default": false,
+                "description": "Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.",
+                "type": "boolean"
               },
               "rate_limit_per_minute": {
                 "default": null,
@@ -22184,6 +22235,15 @@
       ],
       "params_schema": {
         "$defs": {
+          "ActorAttributionCeiling": {
+            "description": "Privacy ceiling governing actor attribution in metrics and learning signals.",
+            "enum": [
+              "none",
+              "team",
+              "individual"
+            ],
+            "type": "string"
+          },
           "ExecutionMode": {
             "description": "Execution placement policy for a project.",
             "enum": [
@@ -22204,6 +22264,11 @@
           "OrgPolicy": {
             "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
             "properties": {
+              "actor_attribution_ceiling": {
+                "$ref": "#/$defs/ActorAttributionCeiling",
+                "default": "none",
+                "description": "Privacy ceiling for actor attribution in metrics and learning signals."
+              },
               "adoption_max_level": {
                 "default": 3,
                 "description": "Upper ceiling for gradual adoption level (`0..=3`).",
@@ -22248,6 +22313,18 @@
                 "description": "Governs the learning loop independently from metrics.",
                 "type": "boolean"
               },
+              "learning_raw_comments_allowed": {
+                "default": false,
+                "description": "Whether raw PR/review comments may enter learning signals (default `false`).",
+                "type": "boolean"
+              },
+              "learning_retention_max_days": {
+                "default": 90,
+                "description": "Maximum retention days for learning signals.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "max_tokens_per_run": {
                 "default": null,
                 "description": "Maximum cost-weighted tokens permitted per run.",
@@ -22258,10 +22335,30 @@
                   "null"
                 ]
               },
+              "metrics_allow_project_opt_out": {
+                "default": true,
+                "description": "Whether individual projects may set `metrics.enabled: false`.",
+                "type": "boolean"
+              },
               "metrics_allowed": {
                 "default": true,
                 "description": "Governs aggregate organization metrics (`false` disables collection and `/metrics`).",
                 "type": "boolean"
+              },
+              "metrics_groups_deny": {
+                "default": [],
+                "description": "Metric quadrant names hidden from non-authorized viewers (e.g. `[\"economics\"]`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "metrics_retention_max_days": {
+                "default": 90,
+                "description": "Maximum retention days for organization metrics.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "models_allow": {
                 "default": [],
@@ -22335,6 +22432,11 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "rag_allow_untrusted_with_edit": {
+                "default": false,
+                "description": "Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.",
+                "type": "boolean"
               },
               "rate_limit_per_minute": {
                 "default": null,
@@ -22419,6 +22521,15 @@
       },
       "result_schema": {
         "$defs": {
+          "ActorAttributionCeiling": {
+            "description": "Privacy ceiling governing actor attribution in metrics and learning signals.",
+            "enum": [
+              "none",
+              "team",
+              "individual"
+            ],
+            "type": "string"
+          },
           "ExecutionMode": {
             "description": "Execution placement policy for a project.",
             "enum": [
@@ -22439,6 +22550,11 @@
           "OrgPolicy": {
             "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
             "properties": {
+              "actor_attribution_ceiling": {
+                "$ref": "#/$defs/ActorAttributionCeiling",
+                "default": "none",
+                "description": "Privacy ceiling for actor attribution in metrics and learning signals."
+              },
               "adoption_max_level": {
                 "default": 3,
                 "description": "Upper ceiling for gradual adoption level (`0..=3`).",
@@ -22483,6 +22599,18 @@
                 "description": "Governs the learning loop independently from metrics.",
                 "type": "boolean"
               },
+              "learning_raw_comments_allowed": {
+                "default": false,
+                "description": "Whether raw PR/review comments may enter learning signals (default `false`).",
+                "type": "boolean"
+              },
+              "learning_retention_max_days": {
+                "default": 90,
+                "description": "Maximum retention days for learning signals.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
               "max_tokens_per_run": {
                 "default": null,
                 "description": "Maximum cost-weighted tokens permitted per run.",
@@ -22493,10 +22621,30 @@
                   "null"
                 ]
               },
+              "metrics_allow_project_opt_out": {
+                "default": true,
+                "description": "Whether individual projects may set `metrics.enabled: false`.",
+                "type": "boolean"
+              },
               "metrics_allowed": {
                 "default": true,
                 "description": "Governs aggregate organization metrics (`false` disables collection and `/metrics`).",
                 "type": "boolean"
+              },
+              "metrics_groups_deny": {
+                "default": [],
+                "description": "Metric quadrant names hidden from non-authorized viewers (e.g. `[\"economics\"]`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "metrics_retention_max_days": {
+                "default": 90,
+                "description": "Maximum retention days for organization metrics.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               },
               "models_allow": {
                 "default": [],
@@ -22570,6 +22718,11 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "rag_allow_untrusted_with_edit": {
+                "default": false,
+                "description": "Whether `trust_level: external_untrusted` RAG sources are allowed on edit nodes.",
+                "type": "boolean"
               },
               "rate_limit_per_minute": {
                 "default": null,
@@ -24256,6 +24409,1206 @@
           "effective_level"
         ],
         "title": "AdoptionStatusView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "metrics.summary",
+      "mcp_tool": "metrics_summary",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "EconomicsMetrics": {
+            "description": "Economics and token usage quadrant summary metrics.",
+            "properties": {
+              "avg_weighted_tokens_per_run": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "estimated_cost_cents": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_cache_read_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_weighted_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_weighted_tokens",
+              "total_cache_read_tokens",
+              "avg_weighted_tokens_per_run",
+              "estimated_cost_cents"
+            ],
+            "type": "object"
+          },
+          "FlowMetrics": {
+            "description": "Flow quadrant summary metrics.",
+            "properties": {
+              "delivered_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "finished_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "median_duration_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_runs",
+              "running_runs",
+              "waiting_runs",
+              "finished_runs",
+              "delivered_runs",
+              "median_duration_ms"
+            ],
+            "type": "object"
+          },
+          "HarnessHealthMetrics": {
+            "description": "Harness health and safety quadrant summary metrics.",
+            "properties": {
+              "confined_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "engine_faults": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "policy_refusals": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "untrusted_gated_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "confined_runs",
+              "untrusted_gated_runs",
+              "policy_refusals",
+              "engine_faults"
+            ],
+            "type": "object"
+          },
+          "QualityReworkMetrics": {
+            "description": "Quality and rework quadrant summary metrics.",
+            "properties": {
+              "clean_delivery_rate_bps": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "open_findings": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quarantined_flaky_tests": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_reroutes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_reroutes",
+              "open_findings",
+              "quarantined_flaky_tests",
+              "clean_delivery_rate_bps"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Four-quadrant organization metrics snapshot honoring `policy.metrics.groups.deny`.",
+        "properties": {
+          "economics": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/EconomicsMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "flow": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/FlowMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "harness_health": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HarnessHealthMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "quality_rework": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QualityReworkMetrics"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "MetricsSummaryView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "metrics.flaky",
+      "mcp_tool": "metrics_flaky",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "FlakyTestRecord": {
+            "description": "One flaky test history record shared by the Flake Registry and learning loop.",
+            "properties": {
+              "failure_rate_bps": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failures": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "last_seen_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "quarantined": {
+                "type": "boolean"
+              },
+              "test_id": {
+                "type": "string"
+              },
+              "total_runs": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "project_id",
+              "test_id",
+              "failures",
+              "total_runs",
+              "failure_rate_bps",
+              "quarantined",
+              "last_seen_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `metrics.flaky`.",
+        "properties": {
+          "tests": {
+            "items": {
+              "$ref": "#/$defs/FlakyTestRecord"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tests"
+        ],
+        "title": "MetricsFlakyResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "metrics.export",
+      "mcp_tool": "metrics_export",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "EconomicsMetrics": {
+            "description": "Economics and token usage quadrant summary metrics.",
+            "properties": {
+              "avg_weighted_tokens_per_run": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "estimated_cost_cents": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_cache_read_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_weighted_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_weighted_tokens",
+              "total_cache_read_tokens",
+              "avg_weighted_tokens_per_run",
+              "estimated_cost_cents"
+            ],
+            "type": "object"
+          },
+          "FlowMetrics": {
+            "description": "Flow quadrant summary metrics.",
+            "properties": {
+              "delivered_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "finished_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "median_duration_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_runs",
+              "running_runs",
+              "waiting_runs",
+              "finished_runs",
+              "delivered_runs",
+              "median_duration_ms"
+            ],
+            "type": "object"
+          },
+          "HarnessHealthMetrics": {
+            "description": "Harness health and safety quadrant summary metrics.",
+            "properties": {
+              "confined_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "engine_faults": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "policy_refusals": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "untrusted_gated_runs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "confined_runs",
+              "untrusted_gated_runs",
+              "policy_refusals",
+              "engine_faults"
+            ],
+            "type": "object"
+          },
+          "MetricsSummaryView": {
+            "description": "Four-quadrant organization metrics snapshot honoring `policy.metrics.groups.deny`.",
+            "properties": {
+              "economics": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EconomicsMetrics"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "flow": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/FlowMetrics"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "harness_health": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/HarnessHealthMetrics"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "quality_rework": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/QualityReworkMetrics"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "QualityReworkMetrics": {
+            "description": "Quality and rework quadrant summary metrics.",
+            "properties": {
+              "clean_delivery_rate_bps": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "open_findings": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "quarantined_flaky_tests": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total_reroutes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total_reroutes",
+              "open_findings",
+              "quarantined_flaky_tests",
+              "clean_delivery_rate_bps"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `metrics.export` (Prometheus exposition text + JSON summary).",
+        "properties": {
+          "prometheus": {
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/$defs/MetricsSummaryView"
+          }
+        },
+        "required": [
+          "prometheus",
+          "summary"
+        ],
+        "title": "MetricsExportResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "learning.signals",
+      "mcp_tool": "learning_signals",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `learning.signals`.",
+        "properties": {
+          "limit": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "since_seq": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "LearningSignalsParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "LearningCluster": {
+            "description": "Deterministic statistical cluster aggregated over `learning_events` before any LLM synthesis.",
+            "properties": {
+              "area": {
+                "type": "string"
+              },
+              "cluster_key": {
+                "type": "string"
+              },
+              "failure_kind": {
+                "type": "string"
+              },
+              "file_pattern": {
+                "type": "string"
+              },
+              "incidence_pct": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sample_runs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "signal_count": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "stack": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "cluster_key",
+              "area",
+              "failure_kind",
+              "stack",
+              "file_pattern",
+              "signal_count",
+              "incidence_pct",
+              "sample_runs"
+            ],
+            "type": "object"
+          },
+          "LearningSignal": {
+            "description": "One structured learning signal persisted in `learning_events` (actor ID omitted when privacy ceiling is `none`).",
+            "properties": {
+              "actor_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "area": {
+                "type": "string"
+              },
+              "at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "failure_kind": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "file_pattern": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/LearningSignalKind"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "signal_seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "stack": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "signal_seq",
+              "at_ms",
+              "kind",
+              "run_id",
+              "project_id",
+              "area"
+            ],
+            "type": "object"
+          },
+          "LearningSignalKind": {
+            "description": "Kind of structured signal recorded in `learning_events`.",
+            "enum": [
+              "run_completed",
+              "pr_merged_clean",
+              "pr_merge_repaired",
+              "pr_human_rework",
+              "pr_reverted"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `learning.signals`.",
+        "properties": {
+          "clusters": {
+            "items": {
+              "$ref": "#/$defs/LearningCluster"
+            },
+            "type": "array"
+          },
+          "signals": {
+            "items": {
+              "$ref": "#/$defs/LearningSignal"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "signals",
+          "clusters"
+        ],
+        "title": "LearningSignalsResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "learning.proposals",
+      "mcp_tool": "learning_proposals",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "LearningProposal": {
+            "description": "Persisted Draft PR learning proposal record.",
+            "properties": {
+              "cluster_key": {
+                "type": "string"
+              },
+              "cooldown_until_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "created_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "proposal_id": {
+                "type": "string"
+              },
+              "requires_human_judge_review": {
+                "type": "boolean"
+              },
+              "status": {
+                "$ref": "#/$defs/LearningProposalStatus"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "target_path": {
+                "type": "string"
+              },
+              "target_source_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "proposal_id",
+              "cluster_key",
+              "target_source_id",
+              "target_path",
+              "title",
+              "summary",
+              "status",
+              "requires_human_judge_review",
+              "created_at_ms"
+            ],
+            "type": "object"
+          },
+          "LearningProposalStatus": {
+            "description": "Lifecycle state of one learning proposal Draft PR.",
+            "enum": [
+              "draft_pr_open",
+              "merged",
+              "dismissed",
+              "evaluated_effective",
+              "evaluated_confounded",
+              "reverted"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `learning.proposals`.",
+        "properties": {
+          "proposals": {
+            "items": {
+              "$ref": "#/$defs/LearningProposal"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "proposals"
+        ],
+        "title": "LearningProposalsResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "learning.dismiss",
+      "mcp_tool": "learning_dismiss",
+      "internal": false,
+      "min_role": "approver",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `learning.dismiss`.",
+        "properties": {
+          "cooldown_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proposal_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id"
+        ],
+        "title": "LearningDismissParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "LearningProposalStatus": {
+            "description": "Lifecycle state of one learning proposal Draft PR.",
+            "enum": [
+              "draft_pr_open",
+              "merged",
+              "dismissed",
+              "evaluated_effective",
+              "evaluated_confounded",
+              "reverted"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Persisted Draft PR learning proposal record.",
+        "properties": {
+          "cluster_key": {
+            "type": "string"
+          },
+          "cooldown_until_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "pr_number": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pr_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proposal_id": {
+            "type": "string"
+          },
+          "requires_human_judge_review": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/$defs/LearningProposalStatus"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "target_path": {
+            "type": "string"
+          },
+          "target_source_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "cluster_key",
+          "target_source_id",
+          "target_path",
+          "title",
+          "summary",
+          "status",
+          "requires_human_judge_review",
+          "created_at_ms"
+        ],
+        "title": "LearningProposal",
+        "type": "object"
+      }
+    },
+    {
+      "method": "learning.trigger",
+      "mcp_tool": "learning_trigger",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ProposedFileChange": {
+            "description": "Proposed file edit evaluated by the anti-weakening guard before any Draft PR opens.",
+            "properties": {
+              "after": {
+                "type": "string"
+              },
+              "before": {
+                "type": "string"
+              },
+              "is_required_source_doc": {
+                "default": false,
+                "type": "boolean"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "before",
+              "after"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `learning.trigger` (with optional explicit proposed changes for guard evaluation).",
+        "properties": {
+          "changes": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/ProposedFileChange"
+            },
+            "type": "array"
+          },
+          "target_source_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "LearningTriggerParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "LearningProposal": {
+            "description": "Persisted Draft PR learning proposal record.",
+            "properties": {
+              "cluster_key": {
+                "type": "string"
+              },
+              "cooldown_until_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "created_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "pr_number": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "proposal_id": {
+                "type": "string"
+              },
+              "requires_human_judge_review": {
+                "type": "boolean"
+              },
+              "status": {
+                "$ref": "#/$defs/LearningProposalStatus"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "target_path": {
+                "type": "string"
+              },
+              "target_source_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "proposal_id",
+              "cluster_key",
+              "target_source_id",
+              "target_path",
+              "title",
+              "summary",
+              "status",
+              "requires_human_judge_review",
+              "created_at_ms"
+            ],
+            "type": "object"
+          },
+          "LearningProposalStatus": {
+            "description": "Lifecycle state of one learning proposal Draft PR.",
+            "enum": [
+              "draft_pr_open",
+              "merged",
+              "dismissed",
+              "evaluated_effective",
+              "evaluated_confounded",
+              "reverted"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `learning.trigger`.",
+        "properties": {
+          "clusters_considered": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proposals_opened": {
+            "items": {
+              "$ref": "#/$defs/LearningProposal"
+            },
+            "type": "array"
+          },
+          "skipped_cooldown": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "clusters_considered",
+          "proposals_opened",
+          "skipped_cooldown"
+        ],
+        "title": "LearningTriggerResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "learning.purge_run",
+      "mcp_tool": "learning_purge_run",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `learning.purge_run`.",
+        "properties": {
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          }
+        },
+        "required": [
+          "run_id"
+        ],
+        "title": "LearningPurgeRunParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "learning.purge_actor",
+      "mcp_tool": "learning_purge_actor",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `learning.purge_actor`.",
+        "properties": {
+          "actor_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actor_id"
+        ],
+        "title": "LearningPurgeActorParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
         "type": "object"
       }
     }

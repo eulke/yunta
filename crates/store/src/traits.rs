@@ -33,7 +33,7 @@ pub enum StoreError {
 }
 
 /// Owner category for content-addressed GC roots in `object_refs`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObjectRefOwner {
     /// Derived from run events (`rebuild_projections` clears and re-derives these).

@@ -1,0 +1,66 @@
+# Postgres/S3 Storage, Toggleable Metrics, Federated RAG, and Guarded Learning
+
+Yunta scales from a single workstation SQLite daemon to a shared control-plane deployment with PostgreSQL and S3-compatible object storage, opt-in factory metrics, authenticated external RAG sources with deterministic replay, and a guarded continuous learning loop.
+
+## PostgreSQL and S3-compatible storage
+
+In team and cluster deployments, `PostgresStore` replaces the local SQLite database while preserving the exact `EventStore` and `BlobStore` invariants:
+
+- Per-run serializable append locking prevents conflicting sequence numbers on the same run.
+- Global `public_events.position` and `learning_events.signal_seq` cursors advance monotonically under leader serialization.
+- `run_snapshots` and `object_refs` (preserving `run`, `ingestion`, and `merge_queue` GC roots separately) keep replay fast and garbage collection safe across crash/restart boundaries.
+- `S3BlobStore` stores content-addressed blobs by SHA-256 digest and mints time-bounded HMAC-SHA256 presigned PUT/GET URLs so remote workers transfer evidence blobs without direct database credentials.
+
+## Toggleable factory metrics
+
+Factory metrics are organized into four quadrants:
+
+- **Flow**: total runs, completed runs, median cycle time, and active runs.
+- **Quality & rework**: failed runs, average judgment rounds, and quarantined flaky tests.
+- **Human load**: open human gates and human-assisted decisions.
+- **Economics**: total recorded token cost in millicents.
+
+Organization policy governs metrics monotonically:
+
+- Setting `metrics_allowed: false` disables collection and hides `Capability::Metrics` from `initialize`. Every `metrics.*` RPC returns `refused` with rule `feature_disabled`, and `GET /metrics` returns HTTP `403 Forbidden`.
+- `metrics_groups_deny` suppresses individual quadrants (for example `economics`) across both `metrics.summary` and the Health view.
+- `actor_attribution_ceiling` caps actor identity visibility (`none`, `role_only`, `team_only`, `actor_opt_in`) so metrics never leak individual attribution beyond organization policy.
+
+CLI commands:
+
+```bash
+yunta metrics summary
+yunta metrics flaky
+yunta metrics export
+```
+
+## Federated HTTP RAG with deterministic replay
+
+External knowledge bases (`kind: rag`) run strictly inside the Control Plane broker (`RagBroker`) rather than inside confined agent sandboxes:
+
+- **Anti-SSRF**: endpoints targeting cloud metadata (`169.254.169.254` / `fd00:ec2::254`) are unconditionally rejected, and private/loopback ranges require explicit CIDR allowlists.
+- **Policy and network gates**: `network: none` runs refuse external RAG calls; `actor_oidc` sources require a human actor; `external_untrusted` sources cannot run inside edit nodes unless `rag_allow_untrusted_with_edit: true`.
+- **Redaction and delimiting**: outgoing queries pass through `SecretRedactor` before leaving the host, responses are capped (`top_k <= 20`, score threshold, deduplication, byte caps), and untrusted snippets are wrapped in `<untrusted_rag_chunk>` delimiters.
+- **Crash-safe deterministic replay**: successful results (`status: ok`) are persisted in `BlobStore` and keyed by `(run_id, node_path, visit_index, source_id, query_digest)` — never by an ephemeral `StepId`. Resumed runs serve identical chunks from the blob store even when the upstream RAG server is offline, while `timeout` and `error` results are never cached.
+
+## Guarded continuous learning loop
+
+Yunta collects structured learning signals (`gate_note`, `review_comment`, `flake_quarantine`, `repeated_failure`) and groups them deterministically into clusters before generating any improvement proposal.
+
+Before a proposal can open a **Draft PR**, `check_learning_proposal_guard` verifies every proposed file change:
+
+- Refuses writes under `.git/**` or `spec/**`.
+- Refuses any diff that weakens `guards`, `commands`, `silencers`, or `required_sources`, or widens `network`, `permissions`, or `adoption` ceilings.
+- Refuses any edit to `applies_when` or `visibility` on a required-source knowledge document.
+- Flags edits touching `judges/` with `requires_human_judge_review: true`.
+
+Dismissed proposals enter a `reject_cooldown` so the same cluster is not re-proposed immediately. Operators can also purge learning signals by run (`yunta learning purge-run`) or by actor (`yunta learning purge-actor`).
+
+```bash
+yunta learning signals
+yunta learning proposals
+yunta learning trigger --cluster <id>
+yunta learning dismiss --proposal <id> --reason "already covered"
+yunta learning purge-run --run <run-id>
+yunta learning purge-actor --actor <actor-id>
+```

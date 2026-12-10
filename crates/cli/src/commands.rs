@@ -137,6 +137,15 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::IngestionSubmit => Some("ingest submit"),
         Method::AdoptionStatus => Some("adoption status"),
         Method::AdoptionPromote => Some("adoption promote"),
+        Method::MetricsSummary => Some("metrics summary"),
+        Method::MetricsFlaky => Some("metrics flaky"),
+        Method::MetricsExport => Some("metrics export"),
+        Method::LearningSignals => Some("learning signals"),
+        Method::LearningProposals => Some("learning proposals"),
+        Method::LearningDismiss => Some("learning dismiss"),
+        Method::LearningTrigger => Some("learning trigger"),
+        Method::LearningPurgeRun => Some("learning purge-run"),
+        Method::LearningPurgeActor => Some("learning purge-actor"),
     }
 }
 
@@ -380,6 +389,8 @@ pub async fn run_cli_with_transport(
         "knowledge" => handle_knowledge(sub, &flags, transport).await,
         "ingest" => handle_ingest(sub, &flags, transport).await,
         "adoption" => handle_adoption(sub, &flags, transport).await,
+        "metrics" => handle_metrics(sub, &flags, transport).await,
+        "learning" => handle_learning(sub, &flags, transport).await,
         "open" => handle_open(sub, &flags, transport).await,
         "backup" => {
             let Some(dest) = sub.first() else {
@@ -1065,6 +1076,98 @@ async fn handle_adoption(
         }
         other => CliOutput::err(
             format!("yunta adoption: unknown subcommand `{other}` (expected status|promote)\n"),
+            2,
+        ),
+    }
+}
+
+async fn handle_metrics(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("summary");
+    let method = match action {
+        "summary" => Method::MetricsSummary,
+        "flaky" => Method::MetricsFlaky,
+        "export" => Method::MetricsExport,
+        other => {
+            return CliOutput::err(
+                format!(
+                    "yunta metrics: unknown subcommand `{other}` (expected summary|flaky|export)\n"
+                ),
+                2,
+            );
+        }
+    };
+    exec_and_render(method, json!({}), flags, transport, None).await
+}
+
+async fn handle_learning(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("proposals");
+    match action {
+        "signals" => {
+            exec_and_render(Method::LearningSignals, json!({}), flags, transport, None).await
+        }
+        "proposals" => {
+            exec_and_render(Method::LearningProposals, json!({}), flags, transport, None).await
+        }
+        "dismiss" => {
+            let Some(proposal_id) = sub.get(1) else {
+                return CliOutput::err("yunta learning dismiss: missing `<proposal_id>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::LearningDismiss,
+                json!({ "proposal_id": proposal_id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "trigger" => {
+            let target_source_id = sub.get(1).cloned();
+            exec_and_render(
+                Method::LearningTrigger,
+                json!({ "target_source_id": target_source_id, "changes": [] }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "purge-run" => {
+            let Some(run_id) = sub.get(1) else {
+                return CliOutput::err("yunta learning purge-run: missing `<run_id>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::LearningPurgeRun,
+                json!({ "run_id": run_id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "purge-actor" => {
+            let Some(actor_id) = sub.get(1) else {
+                return CliOutput::err("yunta learning purge-actor: missing `<actor_id>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::LearningPurgeActor,
+                json!({ "actor_id": actor_id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(
+            format!("yunta learning: unknown subcommand `{other}` (expected signals|proposals|dismiss|trigger|purge-run|purge-actor)\n"),
             2,
         ),
     }
