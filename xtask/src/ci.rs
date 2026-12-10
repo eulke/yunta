@@ -322,7 +322,7 @@ pub(crate) const JOBS: &[Job] = &[
         steps: &[
             Step::Shell {
                 name: "build release yunta and yunta-worker and enforce binary size ceilings",
-                run: "cargo build --release --locked --bin yunta --bin yunta-worker && yunta_bytes=$(wc -c < target/release/yunta) && worker_bytes=$(wc -c < target/release/yunta-worker) && echo \"yunta: $yunta_bytes bytes (ceiling 47185920)\" && echo \"yunta-worker: $worker_bytes bytes (ceiling 10485760)\" && test \"$yunta_bytes\" -le 47185920 && test \"$worker_bytes\" -le 10485760 && ./target/release/yunta --version && ./target/release/yunta-worker --version",
+                run: "cargo build --release --locked --bin yunta --bin yunta-worker && yunta_bytes=$(wc -c < target/release/yunta) && worker_bytes=$(wc -c < target/release/yunta-worker) && echo \"yunta=$yunta_bytes bytes (ceiling 47185920)\" && echo \"yunta-worker=$worker_bytes bytes (ceiling 10485760)\" && test \"$yunta_bytes\" -le 47185920 && test \"$worker_bytes\" -le 10485760 && ./target/release/yunta --version && ./target/release/yunta-worker --version",
                 env: &[],
                 portable: true,
             },
