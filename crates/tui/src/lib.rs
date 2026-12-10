@@ -193,6 +193,12 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
                 Err(e) => News::Error(e),
             }
         }
+        Effect::ListKnowledgeSources => match transport.invoke(method, json!({})).await {
+            Ok(val) => decode_news::<yunta_protocol::methods::KnowledgeSourcesResult>(val, |r| {
+                News::KnowledgeSourcesLoaded(r.sources)
+            }),
+            Err(e) => News::Error(e),
+        },
     }
 }
 

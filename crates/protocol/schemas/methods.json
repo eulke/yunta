@@ -2409,6 +2409,12 @@
           "base_sha": {
             "type": "string"
           },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -3543,6 +3549,12 @@
           "base_sha": {
             "type": "string"
           },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -4414,6 +4426,12 @@
             "properties": {
               "base_sha": {
                 "type": "string"
+              },
+              "branch": {
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "decisions": {
                 "items": {
@@ -5840,6 +5858,12 @@
           "base_sha": {
             "type": "string"
           },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -6998,6 +7022,12 @@
           "base_sha": {
             "type": "string"
           },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -8131,6 +8161,12 @@
         "properties": {
           "base_sha": {
             "type": "string"
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "decisions": {
             "items": {
@@ -9276,6 +9312,12 @@
           "base_sha": {
             "type": "string"
           },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -10409,6 +10451,12 @@
         "properties": {
           "base_sha": {
             "type": "string"
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "decisions": {
             "items": {
@@ -14695,6 +14743,36 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "KnowledgePin": {
+            "additionalProperties": false,
+            "description": "Pinned provenance record for one knowledge source consulted during a run.",
+            "properties": {
+              "doc_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "pinned_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "kind"
+            ],
+            "type": "object"
+          },
           "NodePath": {
             "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
             "type": "string"
@@ -14810,6 +14888,13 @@
               "string",
               "null"
             ]
+          },
+          "knowledge_pins": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/KnowledgePin"
+            },
+            "type": "array"
           },
           "log_digest": {
             "$ref": "#/$defs/Digest"
@@ -15045,6 +15130,36 @@
             "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
             "type": "string"
           },
+          "KnowledgePin": {
+            "additionalProperties": false,
+            "description": "Pinned provenance record for one knowledge source consulted during a run.",
+            "properties": {
+              "doc_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "pinned_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "kind"
+            ],
+            "type": "object"
+          },
           "NodePath": {
             "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
             "type": "string"
@@ -15080,6 +15195,13 @@
                   "string",
                   "null"
                 ]
+              },
+              "knowledge_pins": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/KnowledgePin"
+                },
+                "type": "array"
               },
               "log_digest": {
                 "$ref": "#/$defs/Digest"
@@ -19186,6 +19308,12 @@
           "base_sha": {
             "type": "string"
           },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "decisions": {
             "items": {
               "$ref": "#/$defs/DecisionSummaryView"
@@ -22529,6 +22657,893 @@
           "next_seq"
         ],
         "title": "AuditExportPage",
+        "type": "object"
+      }
+    },
+    {
+      "method": "workspace.preview",
+      "mcp_tool": "workspace_preview",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "BranchNamingConfig": {
+            "description": "Branch naming configuration under `workspace.branch`.",
+            "properties": {
+              "collapse_empty_segments": {
+                "default": true,
+                "type": "boolean"
+              },
+              "edit_template": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback_template": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "final_tiebreaker": {
+                "$ref": "#/$defs/FinalTiebreaker",
+                "default": "ulid"
+              },
+              "max_length": {
+                "default": 120,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "protected_patterns": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "sanitize": {
+                "default": true,
+                "type": "boolean"
+              },
+              "strategy": {
+                "$ref": "#/$defs/CollisionStrategy",
+                "default": "fallback_template"
+              },
+              "template": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "template"
+            ],
+            "type": "object"
+          },
+          "CollisionStrategy": {
+            "description": "Collision strategy for branch or worktree naming.",
+            "enum": [
+              "fallback_template",
+              "fail"
+            ],
+            "type": "string"
+          },
+          "FinalTiebreaker": {
+            "description": "Final tiebreaker applied when the fallback template still collides.",
+            "enum": [
+              "ulid",
+              "fail"
+            ],
+            "type": "string"
+          },
+          "NamingContext": {
+            "description": "Inputs provided when rendering workspace naming templates.",
+            "properties": {
+              "edit_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_slug": {
+                "type": "string"
+              },
+              "run_id": {
+                "type": "string"
+              },
+              "work_item_issue_type": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "work_item_key": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "work_item_title": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workflow_name": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project_slug",
+              "workflow_name",
+              "run_id"
+            ],
+            "type": "object"
+          },
+          "WorkspaceNamingConfig": {
+            "description": "Complete workspace naming configuration (`workspace.{vars,branch,worktree}`).",
+            "properties": {
+              "branch": {
+                "$ref": "#/$defs/BranchNamingConfig",
+                "default": {
+                  "collapse_empty_segments": true,
+                  "edit_template": "edit/${workflow.name}-${edit.short_id}",
+                  "fallback_template": "${run.short_id}-${slug(workflow.name, 24)}",
+                  "final_tiebreaker": "ulid",
+                  "max_length": 120,
+                  "protected_patterns": [
+                    "main",
+                    "master"
+                  ],
+                  "sanitize": true,
+                  "strategy": "fallback_template",
+                  "template": "${run.short_id}"
+                }
+              },
+              "vars": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/WorkspaceVarSpec"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "worktree": {
+                "$ref": "#/$defs/WorktreeNamingConfig",
+                "default": {
+                  "fallback_rel_path": "${project.slug}/${run.short_id}-wt",
+                  "rel_path": "${project.slug}/${run.short_id}",
+                  "strategy": "fallback_template"
+                }
+              }
+            },
+            "type": "object"
+          },
+          "WorkspaceVarSpec": {
+            "description": "Variable definition under `workspace.vars`.",
+            "properties": {
+              "default": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "expr": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "from": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "map": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "WorktreeNamingConfig": {
+            "description": "Worktree relative path configuration under `workspace.worktree`.",
+            "properties": {
+              "fallback_rel_path": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rel_path": {
+                "type": "string"
+              },
+              "strategy": {
+                "$ref": "#/$defs/CollisionStrategy",
+                "default": "fallback_template"
+              }
+            },
+            "required": [
+              "rel_path"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `workspace.preview`.",
+        "properties": {
+          "config": {
+            "$ref": "#/$defs/WorkspaceNamingConfig",
+            "default": {
+              "branch": {
+                "collapse_empty_segments": true,
+                "edit_template": "edit/${workflow.name}-${edit.short_id}",
+                "fallback_template": "${run.short_id}-${slug(workflow.name, 24)}",
+                "final_tiebreaker": "ulid",
+                "max_length": 120,
+                "protected_patterns": [
+                  "main",
+                  "master"
+                ],
+                "sanitize": true,
+                "strategy": "fallback_template",
+                "template": "${run.short_id}"
+              },
+              "vars": {},
+              "worktree": {
+                "fallback_rel_path": "${project.slug}/${run.short_id}-wt",
+                "rel_path": "${project.slug}/${run.short_id}",
+                "strategy": "fallback_template"
+              }
+            }
+          },
+          "context": {
+            "$ref": "#/$defs/NamingContext",
+            "default": {
+              "edit_id": null,
+              "project_slug": "",
+              "run_id": "",
+              "work_item_issue_type": null,
+              "work_item_key": null,
+              "work_item_title": null,
+              "workflow_name": ""
+            }
+          },
+          "existing_branches": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "existing_worktrees": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "title": "WorkspacePreviewParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of resolving workspace branch and worktree relative path templates.",
+        "properties": {
+          "branch_name": {
+            "type": "string"
+          },
+          "resolved_vars": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "used_fallback": {
+            "type": "boolean"
+          },
+          "used_tiebreaker": {
+            "type": "boolean"
+          },
+          "worktree_rel_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "branch_name",
+          "worktree_rel_path",
+          "used_fallback",
+          "used_tiebreaker",
+          "resolved_vars"
+        ],
+        "title": "ResolvedWorkspaceNames",
+        "type": "object"
+      }
+    },
+    {
+      "method": "knowledge.sources",
+      "mcp_tool": "knowledge_sources",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "KnowledgeMode": {
+            "description": "How documents from a knowledge source enter a session.",
+            "enum": [
+              "inject",
+              "on_demand",
+              "both"
+            ],
+            "type": "string"
+          },
+          "KnowledgeSourceKind": {
+            "description": "Kind of federated knowledge source.",
+            "enum": [
+              "local",
+              "git",
+              "rag"
+            ],
+            "type": "string"
+          },
+          "KnowledgeSourceSpec": {
+            "description": "Declarative configuration for one mounted knowledge source.",
+            "properties": {
+              "allowed_groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "allowed_projects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "git_ref": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/KnowledgeSourceKind"
+              },
+              "location": {
+                "type": "string"
+              },
+              "mode": {
+                "$ref": "#/$defs/KnowledgeMode",
+                "default": "both"
+              },
+              "pinned_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "precedence": {
+                "default": 0,
+                "description": "Precedence `0..899` for project/person sources; `900..=1000` reserved for org required sources.",
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "required": {
+                "default": false,
+                "type": "boolean"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "kind",
+              "location"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `knowledge.sources`.",
+        "properties": {
+          "sources": {
+            "items": {
+              "$ref": "#/$defs/KnowledgeSourceSpec"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sources"
+        ],
+        "title": "KnowledgeSourcesResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "knowledge.resolve",
+      "mcp_tool": "knowledge_resolve",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `knowledge.resolve`.",
+        "properties": {
+          "actor_groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "attributes": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "default": {},
+            "type": "object"
+          },
+          "budget_bytes": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "KnowledgeResolveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "CompiledKnowledge": {
+            "description": "Deterministically compiled knowledge output ready for `runs/<run>/ro/knowledge.md`.",
+            "properties": {
+              "injected_bytes": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "injected_docs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "markdown": {
+                "type": "string"
+              },
+              "on_demand_docs": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skipped_unauthorized": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "markdown",
+              "injected_bytes",
+              "injected_docs",
+              "on_demand_docs",
+              "skipped_unauthorized"
+            ],
+            "type": "object"
+          },
+          "KnowledgePin": {
+            "additionalProperties": false,
+            "description": "Pinned provenance record for one knowledge source consulted during a run.",
+            "properties": {
+              "doc_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "pinned_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "kind"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `knowledge.resolve` with compiled markdown and pinned source provenance.",
+        "properties": {
+          "compiled": {
+            "$ref": "#/$defs/CompiledKnowledge"
+          },
+          "pins": {
+            "items": {
+              "$ref": "#/$defs/KnowledgePin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "compiled",
+          "pins"
+        ],
+        "title": "KnowledgeResolveResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "knowledge.search",
+      "mcp_tool": "knowledge_search",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `knowledge.search`.",
+        "properties": {
+          "actor_groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query": {
+            "type": "string"
+          },
+          "source_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "KnowledgeSearchParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "KnowledgeSearchHit": {
+            "description": "One RBAC-authorized search hit returned by `knowledge.search` and `search_knowledge`.",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "pinned_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "precedence": {
+                "format": "uint16",
+                "maximum": 65535,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "score": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "path",
+              "precedence",
+              "snippet",
+              "score"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `knowledge.search`.",
+        "properties": {
+          "hits": {
+            "items": {
+              "$ref": "#/$defs/KnowledgeSearchHit"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "hits"
+        ],
+        "title": "KnowledgeSearchResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "knowledge.get",
+      "mcp_tool": "knowledge_get",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `knowledge.get` and `read_knowledge` (1-based line-range slicing).",
+        "properties": {
+          "actor_groups": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_lines": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "start_line": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "source_id",
+          "path"
+        ],
+        "title": "KnowledgeGetParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `knowledge.get` and `read_knowledge`.",
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "end_line": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "pinned_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "start_line": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_lines": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source_id",
+          "path",
+          "start_line",
+          "end_line",
+          "total_lines",
+          "content"
+        ],
+        "title": "KnowledgeGetResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "knowledge.sync",
+      "mcp_tool": "knowledge_sync",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `knowledge.sync`.",
+        "properties": {
+          "source_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "KnowledgeSyncParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "KnowledgePin": {
+            "additionalProperties": false,
+            "description": "Pinned provenance record for one knowledge source consulted during a run.",
+            "properties": {
+              "doc_count": {
+                "default": 0,
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "pinned_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source_id",
+              "kind"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `knowledge.sync`.",
+        "properties": {
+          "synced": {
+            "items": {
+              "$ref": "#/$defs/KnowledgePin"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "synced"
+        ],
+        "title": "KnowledgeSyncResult",
         "type": "object"
       }
     }

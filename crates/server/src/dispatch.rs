@@ -19,12 +19,14 @@ use yunta_protocol::methods::{
     AckResult, AuditExportParams, BackupParams, BoxRunParams, Capability, ConfigSaveParams,
     DecisionGetParams, DecisionListParams, DecisionNoteParams, DecisionResolveParams,
     DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams,
-    GcParams, InitializeParams, InitializeResult, PackParams, PolicySaveParams, ProjectParams,
-    RunGrantParams, RunIdParams, RunListParams, RunRequest, RunResumeParams, RunStatsParams,
-    ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
-    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
-    WebhookNameParams, WebhookSetParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, PROTOCOL_VERSION,
+    GcParams, InitializeParams, InitializeResult, KnowledgeGetParams, KnowledgeResolveParams,
+    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, PackParams,
+    PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams, RunRequest,
+    RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams,
+    ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
+    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{DaemonStatusView, Page, RunChange, WorkflowPlace};
@@ -310,6 +312,7 @@ impl Dispatcher {
                     Capability::Remote,
                     Capability::Schedules,
                     Capability::Webhooks,
+                    Capability::Knowledge,
                 ];
                 if active_policy.as_ref().is_none_or(|p| p.metrics_allowed) {
                     capabilities.push(Capability::Metrics);
@@ -1018,6 +1021,30 @@ impl Dispatcher {
             "audit.export" => {
                 let p: AuditExportParams = parse_params(params)?;
                 to_val(self.audit.export(&p)?)
+            }
+            "workspace.preview" => {
+                let p: WorkspacePreviewParams = parse_params(params)?;
+                to_val(self.engine.preview_workspace(&p)?)
+            }
+            "knowledge.sources" => {
+                let sources = self.engine.knowledge().sources()?;
+                to_val(KnowledgeSourcesResult { sources })
+            }
+            "knowledge.resolve" => {
+                let p: KnowledgeResolveParams = parse_params(params)?;
+                to_val(self.engine.resolve_knowledge(&p)?)
+            }
+            "knowledge.search" => {
+                let p: KnowledgeSearchParams = parse_params(params)?;
+                to_val(self.engine.search_knowledge(&p)?)
+            }
+            "knowledge.get" => {
+                let p: KnowledgeGetParams = parse_params(params)?;
+                to_val(self.engine.get_knowledge(&p)?)
+            }
+            "knowledge.sync" => {
+                let p: KnowledgeSyncParams = parse_params(params)?;
+                to_val(self.engine.sync_knowledge(&p)?)
             }
             other => Err(ProtocolError::invalid(
                 "unknown_method",

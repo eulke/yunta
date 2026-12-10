@@ -253,4 +253,99 @@ impl HermeticGit {
             Err(other) => Err(other),
         }
     }
+
+    /// Lists all local branch names (`refs/heads/*`) sorted lexicographically.
+    pub fn list_local_branches(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
+        let out = self.run(
+            repo,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+        )?;
+        let mut branches: Vec<String> = out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        branches.sort();
+        branches.dedup();
+        Ok(branches)
+    }
+
+    /// Creates or resets a local branch pointing at `start_point` inside `repo`.
+    pub fn create_branch(
+        &self,
+        repo: &Path,
+        branch: &str,
+        start_point: &str,
+    ) -> Result<(), WorkspaceError> {
+        self.run(repo, &["branch", branch, start_point])?;
+        Ok(())
+    }
+
+    /// Checks out `branch` inside `worktree` (creating it from `start_point` if missing).
+    pub fn checkout_branch(
+        &self,
+        worktree: &Path,
+        branch: &str,
+        start_point: &str,
+    ) -> Result<(), WorkspaceError> {
+        match self.run(worktree, &["checkout", "-B", branch, start_point]) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Renames an existing local branch `old_branch` to `new_branch`.
+    pub fn rename_branch(
+        &self,
+        repo: &Path,
+        old_branch: &str,
+        new_branch: &str,
+    ) -> Result<(), WorkspaceError> {
+        self.run(repo, &["branch", "-m", old_branch, new_branch])?;
+        Ok(())
+    }
+
+    /// Clones or updates a local Git mirror for a federated knowledge source and returns
+    /// the resolved 40-character commit SHA pinned at `git_ref` (or remote HEAD).
+    pub fn sync_knowledge_mirror(
+        &self,
+        origin: &str,
+        git_ref: Option<&str>,
+        mirror_dir: &Path,
+    ) -> Result<String, WorkspaceError> {
+        if !mirror_dir.join(".git").exists() {
+            if let Some(parent) = mirror_dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let parent = mirror_dir.parent().unwrap_or(mirror_dir);
+            let target_s = mirror_dir.to_string_lossy().into_owned();
+            self.run(parent, &["clone", "--no-tags", origin, &target_s])?;
+        } else {
+            self.run(mirror_dir, &["fetch", "--prune", "origin"])?;
+        }
+
+        if let Some(reference) = git_ref.filter(|r| !r.trim().is_empty()) {
+            // Try checking out origin/<ref>, then bare <ref>.
+            let remote_ref = format!("origin/{reference}");
+            if self
+                .run(mirror_dir, &["checkout", "--detach", &remote_ref])
+                .is_err()
+            {
+                self.run(mirror_dir, &["checkout", "--detach", reference])?;
+            }
+        } else {
+            // Reset detached HEAD to origin/HEAD when available, otherwise current HEAD.
+            if self
+                .run(mirror_dir, &["checkout", "--detach", "origin/HEAD"])
+                .is_err()
+            {
+                // best-effort: fall back to FETCH_HEAD when origin/HEAD symbolic ref is absent.
+                let _ = self.run(mirror_dir, &["checkout", "--detach", "FETCH_HEAD"]);
+            }
+        }
+
+        self.rev_parse(mirror_dir, "HEAD")
+    }
 }

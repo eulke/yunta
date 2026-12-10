@@ -55,6 +55,61 @@ impl SqliteStore {
         })
     }
 
+    /// Lists all active `(branch_name, run_id)` bindings recorded in `active_branches`.
+    pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT branch_name, run_id FROM active_branches ORDER BY branch_name ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (branch, run_s) = row?;
+            out.push((branch, RunId::parse(run_s)?));
+        }
+        Ok(out)
+    }
+
+    /// Records an active worktree relative path bound to `run_id`.
+    pub fn record_active_worktree(
+        &self,
+        worktree_rel_path: &str,
+        run: &RunId,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT OR REPLACE INTO active_worktrees (worktree_rel_path, run_id) VALUES (?1, ?2)",
+        )?
+        .execute(params![worktree_rel_path, run.as_str()])?;
+        Ok(())
+    }
+
+    /// Upserts one indexed document row into `knowledge_index`.
+    pub fn upsert_knowledge_doc(
+        &self,
+        canonical_source_key: &str,
+        commit_sha: &str,
+        doc_path: &str,
+        source_precedence: u16,
+        content: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT OR REPLACE INTO knowledge_index
+             (canonical_source_key, commit_sha, doc_path, source_precedence, content)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![
+            canonical_source_key,
+            commit_sha,
+            doc_path,
+            i64::from(source_precedence),
+            content,
+        ])?;
+        Ok(())
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.conn.lock().map_err(|_| {
             StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
@@ -379,6 +434,8 @@ impl EventStore for SqliteStore {
         tx.execute("DELETE FROM runs", [])?;
         tx.execute("DELETE FROM run_snapshots", [])?;
         tx.execute("DELETE FROM decisions", [])?;
+        tx.execute("DELETE FROM active_branches", [])?;
+        tx.execute("DELETE FROM active_worktrees", [])?;
         tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
 
         let mut all_events: Vec<Event> = Vec::new();
@@ -507,6 +564,10 @@ fn apply_event_to_projections(
             .execute(params![run_id, outcome_s, seq, at_ms])?;
             tx.prepare("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
+            tx.prepare("DELETE FROM active_branches WHERE run_id = ?1")?
+                .execute([run_id])?;
+            tx.prepare("DELETE FROM active_worktrees WHERE run_id = ?1")?
+                .execute([run_id])?;
             insert_run_object_ref(tx, run_id, receipt)?;
         }
         EventBody::RunClosed => {
@@ -516,6 +577,43 @@ fn apply_event_to_projections(
             .execute(params![run_id, seq, at_ms])?;
             tx.prepare("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
+            tx.prepare("DELETE FROM active_branches WHERE run_id = ?1")?
+                .execute([run_id])?;
+            tx.prepare("DELETE FROM active_worktrees WHERE run_id = ?1")?
+                .execute([run_id])?;
+        }
+        EventBody::BranchBound { branch_name, .. } => {
+            let project_id: String = tx
+                .prepare("SELECT project_id FROM runs WHERE run_id = ?1")?
+                .query_row([run_id], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| "default".to_string());
+            tx.prepare(
+                "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
+                 VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![project_id, branch_name, run_id])?;
+            tx.prepare("UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1")?
+                .execute(params![run_id, seq, at_ms])?;
+        }
+        EventBody::BranchRebound {
+            old_branch,
+            new_branch,
+        } => {
+            let project_id: String = tx
+                .prepare("SELECT project_id FROM runs WHERE run_id = ?1")?
+                .query_row([run_id], |r| r.get(0))
+                .optional()?
+                .unwrap_or_else(|| "default".to_string());
+            tx.prepare("DELETE FROM active_branches WHERE project_id = ?1 AND branch_name = ?2")?
+                .execute(params![project_id, old_branch])?;
+            tx.prepare(
+                "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
+                 VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![project_id, new_branch, run_id])?;
+            tx.prepare("UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1")?
+                .execute(params![run_id, seq, at_ms])?;
         }
         EventBody::DecisionOpened {
             decision,

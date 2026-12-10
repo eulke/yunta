@@ -10,14 +10,135 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use yunta_contract::rules::{RuleId, ToolRefusal};
-use yunta_contract::tools::RunTool;
+pub use yunta_contract::tools::RunTool;
 use yunta_domain::id::Digest;
 use yunta_exec::distill::{slice_text, DEFAULT_TOOL_OUTPUT_INLINE_BYTES};
 use yunta_store::traits::BlobStore;
 
+use crate::knowledge::KnowledgeRegistry;
+
 /// Callback trait handled by the engine for stateful run-tool invocations.
 pub trait RunToolHandler: Send + Sync {
     fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal>;
+}
+
+/// Built-in [`RunToolHandler`] serving RBAC-enforced `search_knowledge` and
+/// 1-based line-range `read_knowledge` calls directly against [`KnowledgeRegistry`].
+pub struct KnowledgeRunToolHandler {
+    registry: Arc<KnowledgeRegistry>,
+    project_id: String,
+    actor_groups: Vec<String>,
+}
+
+impl KnowledgeRunToolHandler {
+    /// Creates a knowledge run-tool handler scoped to `project_id` and `actor_groups`.
+    pub fn new(
+        registry: Arc<KnowledgeRegistry>,
+        project_id: impl Into<String>,
+        actor_groups: Vec<String>,
+    ) -> Self {
+        Self {
+            registry,
+            project_id: project_id.into(),
+            actor_groups,
+        }
+    }
+}
+
+impl RunToolHandler for KnowledgeRunToolHandler {
+    fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal> {
+        match tool {
+            RunTool::SearchKnowledge => {
+                let query = arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let source_id = arguments
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let limit = arguments
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok());
+                let res = self
+                    .registry
+                    .search(
+                        &yunta_protocol::methods::KnowledgeSearchParams {
+                            query,
+                            project_id: Some(self.project_id.clone()),
+                            actor_groups: self.actor_groups.clone(),
+                            source_id,
+                            limit,
+                        },
+                        None,
+                    )
+                    .map_err(|e| ToolRefusal {
+                        rule: RuleId::Shape,
+                        why: e.fix,
+                        remedy: "check source_id and query arguments".to_string(),
+                    })?;
+                serde_json::to_value(res).map_err(|e| ToolRefusal {
+                    rule: RuleId::Shape,
+                    why: e.to_string(),
+                    remedy: "retry with valid UTF-8 query".to_string(),
+                })
+            }
+            RunTool::ReadKnowledge => {
+                let source_id = arguments
+                    .get("source_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let path = arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let start_line = arguments
+                    .get("start_line")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok());
+                let max_lines = arguments
+                    .get("max_lines")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok());
+                let res = self
+                    .registry
+                    .get(
+                        &yunta_protocol::methods::KnowledgeGetParams {
+                            source_id,
+                            path,
+                            start_line,
+                            max_lines,
+                            project_id: Some(self.project_id.clone()),
+                            actor_groups: self.actor_groups.clone(),
+                        },
+                        None,
+                    )
+                    .map_err(|e| ToolRefusal {
+                        rule: RuleId::Shape,
+                        why: e.fix,
+                        remedy: "pass a valid authorized source_id and relative document path"
+                            .to_string(),
+                    })?;
+                serde_json::to_value(res).map_err(|e| ToolRefusal {
+                    rule: RuleId::Shape,
+                    why: e.to_string(),
+                    remedy: "retry with valid line range".to_string(),
+                })
+            }
+            other => Err(ToolRefusal {
+                rule: RuleId::Shape,
+                why: format!(
+                    "tool `{}` is not handled by KnowledgeRunToolHandler",
+                    other.as_str()
+                ),
+                remedy: "use search_knowledge or read_knowledge".to_string(),
+            }),
+        }
+    }
 }
 
 /// Running per-session Unix-socket MCP server for one live agent session.

@@ -40,6 +40,36 @@
       "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
       "type": "string"
     },
+    "KnowledgePin": {
+      "additionalProperties": false,
+      "description": "Pinned provenance record for one knowledge source consulted during a run.",
+      "properties": {
+        "doc_count": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "pinned_sha": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_id",
+        "kind"
+      ],
+      "type": "object"
+    },
     "NodePath": {
       "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
       "type": "string"
@@ -155,6 +185,13 @@
         "string",
         "null"
       ]
+    },
+    "knowledge_pins": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/KnowledgePin"
+      },
+      "type": "array"
     },
     "log_digest": {
       "$ref": "#/$defs/Digest"

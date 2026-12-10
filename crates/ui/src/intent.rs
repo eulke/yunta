@@ -5,6 +5,7 @@
 //! automated unit test verifies that no UI intent bypasses the protocol.
 
 use yunta_domain::id::{DecisionId, RunId};
+use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{
     ConfigSaveParams, DecisionGetParams, DecisionNoteParams, DecisionResolveParams, Method,
@@ -40,6 +41,7 @@ pub enum Effect {
     SaveConfig(ConfigSaveParams),
     GetPolicyStatus,
     SavePolicy(PolicySaveParams),
+    ListKnowledgeSources,
 }
 
 impl Effect {
@@ -68,6 +70,7 @@ impl Effect {
             Self::SaveConfig(_) => Method::ConfigSave,
             Self::GetPolicyStatus => Method::PolicyStatus,
             Self::SavePolicy(_) => Method::PolicySave,
+            Self::ListKnowledgeSources => Method::KnowledgeSources,
         }
     }
 }
@@ -97,5 +100,6 @@ pub enum News {
     WorkflowSaved(WorkflowSaveResult),
     ConfigSaved,
     PolicyStatusLoaded(PolicyStatusView),
+    KnowledgeSourcesLoaded(Vec<KnowledgeSourceSpec>),
     Error(ProtocolError),
 }

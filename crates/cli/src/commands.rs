@@ -128,6 +128,12 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::PolicyStatus => Some("policy status"),
         Method::PolicySave => Some("policy save"),
         Method::AuditExport => Some("audit export"),
+        Method::WorkspacePreview => Some("workspace preview"),
+        Method::KnowledgeSources => Some("knowledge sources"),
+        Method::KnowledgeResolve => Some("knowledge resolve"),
+        Method::KnowledgeSearch => Some("knowledge search"),
+        Method::KnowledgeGet => Some("knowledge get"),
+        Method::KnowledgeSync => Some("knowledge sync"),
     }
 }
 
@@ -367,6 +373,8 @@ pub async fn run_cli_with_transport(
         "webhook" => handle_webhook(sub, &flags, transport).await,
         "policy" => handle_policy(sub, &flags, transport).await,
         "audit" => handle_audit(sub, &flags, transport).await,
+        "workspace" => handle_workspace(sub, &flags, transport).await,
+        "knowledge" => handle_knowledge(sub, &flags, transport).await,
         "open" => handle_open(sub, &flags, transport).await,
         "backup" => {
             let Some(dest) = sub.first() else {
@@ -725,6 +733,218 @@ async fn handle_audit(
             .await
         }
         other => CliOutput::err(format!("yunta audit: unknown subcommand `{other}`\n"), 2),
+    }
+}
+
+async fn handle_workspace(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("preview");
+    if action != "preview" {
+        return CliOutput::err(
+            format!("yunta workspace: unknown subcommand `{action}` (expected `preview`)\n"),
+            2,
+        );
+    }
+    let mut template: Option<String> = None;
+    let mut fallback: Option<String> = None;
+    let mut worktree_template: Option<String> = None;
+    let mut work_key: Option<String> = None;
+    let mut work_title: Option<String> = None;
+    let mut workflow = "fragua".to_string();
+    let mut run_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string();
+    let mut existing_branches: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < sub.len() {
+        match sub.get(i).map(String::as_str) {
+            Some("--template") => {
+                template = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--fallback") => {
+                fallback = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--worktree") => {
+                worktree_template = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--key") => {
+                work_key = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--title") => {
+                work_title = sub.get(i + 1).cloned();
+                i += 2;
+            }
+            Some("--workflow") => {
+                if let Some(v) = sub.get(i + 1) {
+                    workflow = v.clone();
+                }
+                i += 2;
+            }
+            Some("--run") => {
+                if let Some(v) = sub.get(i + 1) {
+                    run_id = v.clone();
+                }
+                i += 2;
+            }
+            Some("--existing") => {
+                if let Some(v) = sub.get(i + 1) {
+                    existing_branches.push(v.clone());
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut cfg = yunta_domain::naming::WorkspaceNamingConfig::default();
+    if let Some(t) = template {
+        cfg.branch.template = t;
+    }
+    if let Some(f) = fallback {
+        cfg.branch.fallback_template = Some(f);
+    }
+    if let Some(wt) = worktree_template {
+        cfg.worktree.rel_path = wt;
+    }
+    let ctx = yunta_domain::naming::NamingContext {
+        run_id,
+        workflow_name: workflow,
+        work_item_key: work_key,
+        work_item_title: work_title,
+        ..Default::default()
+    };
+    let params = json!({
+        "config": cfg,
+        "context": ctx,
+        "existing_branches": existing_branches,
+        "existing_worktrees": [],
+    });
+    exec_and_render(Method::WorkspacePreview, params, flags, transport, None).await
+}
+
+async fn handle_knowledge(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("sources");
+    match action {
+        "sources" => {
+            exec_and_render(Method::KnowledgeSources, json!({}), flags, transport, None).await
+        }
+        "resolve" => {
+            let mut project_id: Option<String> = None;
+            let mut budget_bytes: Option<usize> = None;
+            let mut i = 1;
+            while i < sub.len() {
+                match sub.get(i).map(String::as_str) {
+                    Some("--project") => {
+                        project_id = sub.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    Some("--budget") => {
+                        budget_bytes = sub.get(i + 1).and_then(|s| s.parse().ok());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            exec_and_render(
+                Method::KnowledgeResolve,
+                json!({ "project_id": project_id, "budget_bytes": budget_bytes }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "search" => {
+            let Some(query) = sub.get(1) else {
+                return CliOutput::err("yunta knowledge search: missing `<query>`\n".into(), 2);
+            };
+            let mut source_id: Option<String> = None;
+            let mut limit: Option<usize> = None;
+            let mut i = 2;
+            while i < sub.len() {
+                match sub.get(i).map(String::as_str) {
+                    Some("--source") => {
+                        source_id = sub.get(i + 1).cloned();
+                        i += 2;
+                    }
+                    Some("--limit") => {
+                        limit = sub.get(i + 1).and_then(|s| s.parse().ok());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            exec_and_render(
+                Method::KnowledgeSearch,
+                json!({ "query": query, "source_id": source_id, "limit": limit }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "get" => {
+            let (Some(source_id), Some(path)) = (sub.get(1), sub.get(2)) else {
+                return CliOutput::err(
+                    "yunta knowledge get: usage: yunta knowledge get <source> <path> [--start <n>] [--max-lines <n>]\n"
+                        .into(),
+                    2,
+                );
+            };
+            let mut start_line: Option<usize> = None;
+            let mut max_lines: Option<usize> = None;
+            let mut i = 3;
+            while i < sub.len() {
+                match sub.get(i).map(String::as_str) {
+                    Some("--start") => {
+                        start_line = sub.get(i + 1).and_then(|s| s.parse().ok());
+                        i += 2;
+                    }
+                    Some("--max-lines") => {
+                        max_lines = sub.get(i + 1).and_then(|s| s.parse().ok());
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            exec_and_render(
+                Method::KnowledgeGet,
+                json!({
+                    "source_id": source_id,
+                    "path": path,
+                    "start_line": start_line,
+                    "max_lines": max_lines,
+                }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "sync" => {
+            let source_id = sub.get(1).cloned();
+            exec_and_render(
+                Method::KnowledgeSync,
+                json!({ "source_id": source_id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(
+            format!("yunta knowledge: unknown subcommand `{other}` (expected sources|resolve|search|get|sync)\n"),
+            2,
+        ),
     }
 }
 

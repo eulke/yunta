@@ -17,14 +17,17 @@ use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
     DecisionId, Digest, LeaseId, NodeId, OptionId, ProjectId, RunId, Seq, Timestamp, WorkflowName,
 };
+use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::scheduler::{next, Step};
 use yunta_domain::workflow::{parse_workflow, NodeKind, OutputType, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgePort, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    BoxRunResult, DecisionNoteParams, DecisionResolveParams, RunGrantParams, RunRequest,
-    RunResumeParams, SessionMessageParams,
+    BoxRunResult, DecisionNoteParams, DecisionResolveParams, KnowledgeGetParams,
+    KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult, KnowledgeSearchParams,
+    KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult, RunGrantParams, RunRequest,
+    RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
     DecisionView, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
@@ -38,6 +41,7 @@ use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner};
 use yunta_workspace::manager::WorkspaceManager;
 
+use crate::knowledge::KnowledgeRegistry;
 use crate::notes::extract_passage;
 use crate::packs::PackManager;
 use crate::projection::{
@@ -63,6 +67,7 @@ pub struct Engine {
     workspace: WorkspaceManager,
     workflows: WorkflowStore,
     packs: PackManager,
+    knowledge: Arc<KnowledgeRegistry>,
     forge: Arc<dyn ForgePort>,
     clock: Clock,
     id_counter: Mutex<u128>,
@@ -92,6 +97,10 @@ impl Engine {
             .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), person_root.clone());
         let packs = PackManager::new(project_root.clone(), person_root);
+        let knowledge = Arc::new(KnowledgeRegistry::new(
+            project_root.clone(),
+            data_dir.join("knowledge-mirrors"),
+        ));
 
         Ok(Self {
             project_root,
@@ -101,6 +110,7 @@ impl Engine {
             workspace,
             workflows,
             packs,
+            knowledge,
             forge,
             clock,
             id_counter: Mutex::new(1),
@@ -162,6 +172,129 @@ impl Engine {
     /// Returns the content-addressed blob store.
     pub fn blobs(&self) -> &Arc<LocalBlobStore> {
         &self.blobs
+    }
+
+    /// Returns the workspace manager owning hermetic Git operations and worktrees.
+    pub fn workspace(&self) -> &WorkspaceManager {
+        &self.workspace
+    }
+
+    /// Returns the federated Local and Git knowledge registry.
+    pub fn knowledge(&self) -> &Arc<KnowledgeRegistry> {
+        &self.knowledge
+    }
+
+    /// Resolves a workspace branch and worktree naming preview against live local branches
+    /// plus any caller-supplied existing names.
+    pub fn preview_workspace(
+        &self,
+        params: &WorkspacePreviewParams,
+    ) -> Result<ResolvedWorkspaceNames, ProtocolError> {
+        let mut existing_branches: BTreeSet<String> = self
+            .workspace
+            .local_branches()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        existing_branches.extend(params.existing_branches.iter().cloned());
+        if let Ok(store) = self.store.lock() {
+            if let Ok(active) = store.active_branches() {
+                existing_branches.extend(active.into_iter().map(|(b, _)| b));
+            }
+        }
+        let existing_worktrees: BTreeSet<String> =
+            params.existing_worktrees.iter().cloned().collect();
+        let mut ctx = params.context.clone();
+        if ctx.project_slug.trim().is_empty() {
+            let repo_name = self
+                .project_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("project");
+            ctx.project_slug = yunta_domain::naming::build_project_slug(
+                None,
+                repo_name,
+                &self.project_root.to_string_lossy(),
+            );
+        }
+        resolve_workspace_names(
+            &params.config,
+            &ctx,
+            &existing_branches,
+            &existing_worktrees,
+        )
+        .map_err(|e| {
+            ProtocolError::new(ErrorCode::Invalid, Some("workspace_naming"), e.to_string())
+        })
+    }
+
+    /// Binds a resolved branch name to `run_id` by recording `EventBody::BranchBound`.
+    pub fn bind_run_branch(
+        &self,
+        run_id: &RunId,
+        branch_name: impl Into<String>,
+        remote: impl Into<String>,
+    ) -> Result<RunView, ProtocolError> {
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::BranchBound {
+                branch_name: branch_name.into(),
+                remote: remote.into(),
+            },
+        )?;
+        self.get_run(run_id)
+    }
+
+    /// Records a `EventBody::BranchRebound` event when a run's branch is renamed externally.
+    pub fn rebind_run_branch(
+        &self,
+        run_id: &RunId,
+        old_branch: impl Into<String>,
+        new_branch: impl Into<String>,
+    ) -> Result<RunView, ProtocolError> {
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::BranchRebound {
+                old_branch: old_branch.into(),
+                new_branch: new_branch.into(),
+            },
+        )?;
+        self.get_run(run_id)
+    }
+
+    /// Syncs mounted Local/Git knowledge mirrors through `yunta-workspace`'s hermetic Git wrapper.
+    pub fn sync_knowledge(
+        &self,
+        params: &KnowledgeSyncParams,
+    ) -> Result<KnowledgeSyncResult, ProtocolError> {
+        self.knowledge
+            .sync(self.workspace.git(), params.source_id.as_deref())
+    }
+
+    /// Resolves and compiles federated knowledge sources under RBAC and byte-budget rules.
+    pub fn resolve_knowledge(
+        &self,
+        params: &KnowledgeResolveParams,
+    ) -> Result<KnowledgeResolveResult, ProtocolError> {
+        self.knowledge.resolve(params, Some(self.workspace.git()))
+    }
+
+    /// Searches mounted federated knowledge sources with RBAC enforcement.
+    pub fn search_knowledge(
+        &self,
+        params: &KnowledgeSearchParams,
+    ) -> Result<KnowledgeSearchResult, ProtocolError> {
+        self.knowledge.search(params, Some(self.workspace.git()))
+    }
+
+    /// Reads an RBAC-authorized knowledge document slice with 1-based line ranges.
+    pub fn get_knowledge(
+        &self,
+        params: &KnowledgeGetParams,
+    ) -> Result<KnowledgeGetResult, ProtocolError> {
+        self.knowledge.get(params, Some(self.workspace.git()))
     }
 
     /// Returns the loaded project config (or default config if `.yunta/config.yaml` is absent).
@@ -707,6 +840,7 @@ impl Engine {
                         let log_json = serde_json::to_vec(&events).unwrap_or_default();
                         let log_digest = Digest::parse(format!("sha256:{}", sha256_hex(&log_json)))
                             .unwrap_or_else(|_| Digest::example());
+                        let knowledge_pins = self.knowledge.current_pins().unwrap_or_default();
                         let receipt = Receipt {
                             run: run_id.clone(),
                             through: Seq::new(state.last_seq.max(1)).unwrap_or(Seq::FIRST),
@@ -716,6 +850,7 @@ impl Engine {
                             sessions: Vec::new(),
                             tokens: state.tokens,
                             cited_objects: Vec::new(),
+                            knowledge_pins,
                             created_at: (self.clock)(),
                         };
                         let raw = serde_json::to_vec_pretty(&receipt).unwrap_or_default();

@@ -38,6 +38,8 @@ pub struct RunView {
     pub request: Option<String>,
     pub base_sha: String,
     pub head_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub route: RouteView,
     pub tasks: Vec<TaskView>,
     pub decisions: Vec<DecisionSummaryView>,
