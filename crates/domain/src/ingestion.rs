@@ -358,15 +358,9 @@ pub fn resolve_ingestion_route<'a>(
                 return false;
             }
         }
-        if !m.labels.is_empty()
-            && !m
-                .labels
-                .iter()
-                .all(|req| envelope.payload.labels.iter().any(|l| l == req))
-        {
-            return false;
-        }
-        true
+        m.labels
+            .iter()
+            .all(|req| envelope.payload.labels.iter().any(|l| l == req))
     })
 }
 

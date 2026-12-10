@@ -195,7 +195,7 @@ pub(crate) const JOBS: &[Job] = &[
         extra_targets: "",
         steps: &[Step::CiContainer {
             name: "run SandboxContract and DriverContract inside unprivileged Linux container with bubblewrap",
-            run: "docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined -v \"$PWD:/repo:ro\" -e CARGO_TARGET_DIR=/tmp/yunta-target -w /repo rust:1.98 bash -euo pipefail -c 'apt-get update -qq && apt-get install -y -qq bubblewrap python3 >/dev/null && useradd -m tester && mkdir -p /tmp/yunta-target /home/tester/.cargo && chown -R tester:tester /tmp/yunta-target /home/tester && su -s /bin/bash tester -c \"export PATH=/usr/local/cargo/bin:\\$PATH CARGO_TARGET_DIR=/tmp/yunta-target; cargo build --bin yunta --locked && cargo test -p yunta-sandbox --test sandbox_contract --locked && cargo test -p yunta-testkit --test driver_contract --locked\"'",
+            run: "docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined -v \"$PWD:/repo:ro\" -e CARGO_TARGET_DIR=/tmp/yunta-target -w /repo rust:1.100 bash -euo pipefail -c 'apt-get update -qq && apt-get install -y -qq bubblewrap python3 >/dev/null && useradd -m tester && mkdir -p /tmp/yunta-target /home/tester/.cargo && chown -R tester:tester /tmp/yunta-target /home/tester && su -s /bin/bash tester -c \"export PATH=/usr/local/cargo/bin:\\$PATH CARGO_TARGET_DIR=/tmp/yunta-target; cargo build --bin yunta --locked && cargo test -p yunta-sandbox --test sandbox_contract --locked && cargo test -p yunta-testkit --test driver_contract --locked\"'",
         }],
     },
     Job {
