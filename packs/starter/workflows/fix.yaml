@@ -1,0 +1,28 @@
+version: 1
+description: Fixes a bug or makes a small change with red-to-green proof and a pull request.
+inputs:
+  request: { type: text, description: What needs to be fixed }
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  fix:
+    kind: tasks
+    plan: self
+    prompt: { file: prompts/fix.md }
+    on_failure: { criteria: { retry: 1 }, "*": ask }
+  tests:
+    kind: command
+    run: test
+    invariant: true
+  ship:
+    kind: gate
+    after: [fix]
+    message: Ship the verified fix as a pull request?
+    shows: [changes]
+    options:
+      - { id: ship, label: Ship pull request }
+      - { id: revise, label: Revise fix, to: fix }
+  pr:
+    kind: pull_request
+    after: [ship]

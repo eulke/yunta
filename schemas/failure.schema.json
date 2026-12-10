@@ -1,0 +1,866 @@
+{
+  "$defs": {
+    "CapKind": {
+      "description": "Resource cap discriminant.",
+      "enum": [
+        "tokens",
+        "wall_time",
+        "visits",
+        "depth",
+        "memory",
+        "processes",
+        "disk"
+      ],
+      "type": "string"
+    },
+    "DecisionId": {
+      "description": "Unique ULID identifier of a decision waiting on a person or rule.",
+      "type": "string"
+    },
+    "Digest": {
+      "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+      "type": "string"
+    },
+    "FindingId": {
+      "description": "Unique ULID identifier of a review finding.",
+      "type": "string"
+    },
+    "FindingSeverity": {
+      "description": "Severity of a review finding, ordered from most severe to least severe.",
+      "enum": [
+        "note",
+        "minor",
+        "major",
+        "blocking"
+      ],
+      "type": "string"
+    },
+    "NoteKey": {
+      "additionalProperties": false,
+      "description": "Structured note identity referenced by `notes` failures and `note_answered`.",
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "decision": {
+          "$ref": "#/$defs/DecisionId"
+        },
+        "part": {
+          "$ref": "#/$defs/Part"
+        },
+        "passage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Passage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "decision",
+        "part",
+        "author"
+      ],
+      "type": "object"
+    },
+    "OutputName": {
+      "description": "Identifier of a typed node output.",
+      "type": "string"
+    },
+    "Part": {
+      "description": "Closed set of addressable parts of a document or gate `shows` item.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "task",
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "kind",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "change",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "kind",
+            "task",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "shape",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "proof",
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "kind",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "proof_file",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "kind",
+            "task",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "choices",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "out_of_scope",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "risks",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "findings",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/FindingId"
+            },
+            "kind": {
+              "const": "finding",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "changed_file",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "index": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "shown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "index"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
+          "properties": {
+            "index": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "inner": {
+              "$ref": "#/$defs/Part"
+            },
+            "kind": {
+              "const": "qualified_shown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "index",
+            "inner"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Passage": {
+      "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
+      "properties": {
+        "end": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "type": "object"
+    },
+    "SessionFailureCause": {
+      "description": "Specific cause of a `session` failure.",
+      "oneOf": [
+        {
+          "properties": {
+            "cause": {
+              "const": "died",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "silent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "refused_authentication",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "refused_model",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "refused_final",
+              "type": "string"
+            },
+            "detail": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause",
+            "detail"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "unreachable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "quota_exhausted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "context_exhausted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cause": {
+              "const": "limit",
+              "type": "string"
+            },
+            "come_back_at": {
+              "$ref": "#/$defs/Timestamp"
+            }
+          },
+          "required": [
+            "cause",
+            "come_back_at"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "StepId": {
+      "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",
+      "type": "string"
+    },
+    "TaskId": {
+      "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Closed typed failure enum carried by `node_failed`. Never text-only.",
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {
+          "const": "criteria",
+          "type": "string"
+        },
+        "red": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "red"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "guards",
+          "type": "string"
+        },
+        "red": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "red"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "scope",
+          "type": "string"
+        },
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "paths"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "protected",
+          "type": "string"
+        },
+        "paths": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "paths"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "silenced",
+          "type": "string"
+        },
+        "lines": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "lines"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "document",
+          "type": "string"
+        },
+        "output": {
+          "$ref": "#/$defs/OutputName"
+        },
+        "problems": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "output",
+        "problems"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "findings",
+          "type": "string"
+        },
+        "open_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "severity": {
+          "$ref": "#/$defs/FindingSeverity"
+        }
+      },
+      "required": [
+        "kind",
+        "severity",
+        "open_count"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "notes",
+          "type": "string"
+        },
+        "unanswered": {
+          "items": {
+            "$ref": "#/$defs/NoteKey"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "unanswered"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "exit_code": {
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "const": "command",
+          "type": "string"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Digest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rule": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "broken_criteria": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "conflicts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "const": "merge",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "conflicts",
+        "broken_criteria"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "forge",
+          "type": "string"
+        },
+        "no_changes": {
+          "type": "boolean"
+        },
+        "response": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "action",
+        "response",
+        "no_changes"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cause": {
+          "$ref": "#/$defs/SessionFailureCause"
+        },
+        "kind": {
+          "const": "session",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "cause"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "criterion": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "contested",
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "criterion",
+        "reason"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "allowed": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cap": {
+          "$ref": "#/$defs/CapKind"
+        },
+        "kind": {
+          "const": "cap",
+          "type": "string"
+        },
+        "used": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "cap",
+        "used",
+        "allowed"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "expected": {
+          "type": "string"
+        },
+        "found": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "checkout",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "expected",
+        "found"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "interrupted",
+          "type": "string"
+        },
+        "network": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secrets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "step": {
+          "$ref": "#/$defs/StepId"
+        }
+      },
+      "required": [
+        "kind",
+        "step",
+        "network",
+        "secrets"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "detail": {
+          "type": "string"
+        },
+        "kind": {
+          "const": "infra",
+          "type": "string"
+        },
+        "retries": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "detail",
+        "retries"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "Failure"
+}

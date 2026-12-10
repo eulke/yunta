@@ -1,0 +1,107 @@
+version: 1
+description: Fixes a bug or builds a feature across quick, direct, and thorough depths, with proof.
+inputs:
+  request: { type: text, description: What do you want to build }
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  sort:
+    kind: agent
+    runner: triage
+    max_weighted_tokens: 80000
+    prompt: { file: prompts/sort.md }
+    outputs: { recommendation: recommendation, files: int }
+  kind:
+    kind: gate
+    recommended_by: sort
+    message: What kind of change is this?
+    options:
+      - { id: bug, label: Bug fix }
+      - { id: feature, label: Feature }
+      - { id: cleanup, label: Cleanup or refactor }
+  depth:
+    kind: gate
+    recommended_by: sort
+    message: Choose workflow depth.
+    options:
+      - { id: quick, label: Quick, fits: "!present(nodes.sort.files?) || nodes.sort.files <= 2" }
+      - { id: direct, label: Direct, fits: "count(nodes.plan.tasks) <= 3" }
+      - { id: thorough, label: Thorough }
+  change:
+    kind: tasks
+    plan: self
+    when: 'gates.depth == "quick"'
+    prompt: { file: prompts/change.md }
+    on_failure: { criteria: { retry: 1 }, "*": ask }
+  plan:
+    kind: agent
+    when: 'gates.depth != "quick"'
+    prompt: { file: prompts/plan.md }
+    outputs: { tasks: tasks }
+  spec:
+    kind: agent
+    when: 'gates.depth == "thorough"'
+    prompt: { file: prompts/spec.md }
+    context: [nodes.plan.tasks]
+    outputs: { spec: spec }
+  approve-plan:
+    kind: gate
+    when: 'gates.depth == "thorough"'
+    message: Approve the plan and pre-written proofs before implementation.
+    shows: [nodes.plan.tasks, nodes.spec.spec]
+    options:
+      - { id: approve, label: Approve plan }
+      - { id: adjust, label: Adjust plan, to: plan }
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    spec: nodes.spec.spec?
+    after: [approve-plan]
+    prompt: { file: prompts/implement.md }
+    concurrency: auto
+    on_failure: { criteria: ask, merge: { retry: 1 }, "*": ask }
+  review-direct:
+    kind: agent
+    runner: reviewer
+    when: 'gates.depth == "direct"'
+    after: [implement]
+    prompt: { file: prompts/review.md }
+    context: [changes]
+    criteria:
+      - { expect: 'open("major") == 0', proves: No major finding remains open }
+    on_failure: { findings: { to: fix-findings, max: 2 }, "*": ask }
+  review-thorough:
+    kind: agent
+    runners: [reviewer, reviewer-alt]
+    when: 'gates.depth == "thorough"'
+    after: [implement]
+    prompt: { file: prompts/review.md }
+    context: [changes]
+    criteria:
+      - { expect: 'open("major") == 0', proves: No major finding remains open }
+    on_failure: { findings: { to: fix-findings, max: 2 }, "*": ask }
+  fix-findings:
+    kind: agent
+    runner: fixer
+    standby: true
+    permissions: edit
+    scope: tree
+    prompt: { file: prompts/fix-findings.md }
+    context: [findings, failure]
+  tests:
+    kind: command
+    run: test
+    invariant: true
+  ship:
+    kind: gate
+    after: [change, review-direct, review-thorough]
+    message: Ship the verified changes as a pull request?
+    shows: [changes, findings]
+    options:
+      - { id: ship, label: Ship pull request }
+      - { id: adjust, label: Revise plan, to: plan }
+      - { id: adjust-change, label: Revise quick change, to: change }
+  pr:
+    kind: pull_request
+    after: [ship]

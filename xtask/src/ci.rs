@@ -14,24 +14,28 @@ use crate::workspace_root;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Os {
     Linux,
+    MacOs,
 }
 
 impl Os {
     fn runner(self) -> &'static str {
         match self {
             Self::Linux => "ubuntu-26.04",
+            Self::MacOs => "macos-latest",
         }
     }
 
     fn matches_host(self) -> bool {
         match self {
             Self::Linux => cfg!(target_os = "linux"),
+            Self::MacOs => cfg!(target_os = "macos"),
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Linux => "linux",
+            Self::MacOs => "macos",
         }
     }
 }
@@ -65,85 +69,113 @@ pub(crate) struct Job {
     pub(crate) id: &'static str,
     pub(crate) os: Os,
     pub(crate) timeout_minutes: u16,
+    pub(crate) extra_targets: &'static str,
     pub(crate) steps: &'static [Step],
 }
 
 /// Single source of truth for all CI jobs (excluding the synthetic `ok` gate).
-pub(crate) const JOBS: &[Job] = &[Job {
-    id: "lint",
-    os: Os::Linux,
-    timeout_minutes: 12,
-    steps: &[
-        Step::Shell {
-            name: "fmt",
-            run: "cargo fmt --all -- --check",
-            env: &[],
-            portable: true,
-        },
-        Step::Shell {
-            name: "clippy",
-            run: "cargo clippy --workspace --all-targets --locked -- -D warnings",
-            env: &[],
-            portable: true,
-        },
-        Step::Action {
-            uses: "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
-            comment: "v2.1.5",
-            with: &[("command", "check bans licenses sources")],
-            local_cmd: Some("cargo deny check bans licenses sources"),
-        },
-        Step::Shell {
-            name: "dependency boundaries hold",
-            run: "cargo xtask deps --check",
-            env: &[],
-            portable: true,
-        },
-        Step::Shell {
-            name: "committed schemas match public types",
-            run: "cargo xtask schema --check",
-            env: &[],
-            portable: true,
-        },
-        Step::Shell {
-            name: "smell counts have not risen",
-            run: "cargo xtask smells --check",
-            env: &[],
-            portable: true,
-        },
-        Step::Shell {
-            name: "agent and living docs hold",
-            run: "cargo xtask docs --check",
-            env: &[],
-            portable: true,
-        },
-        Step::Shell {
-            name: "rustdoc has no warnings",
-            run: "cargo doc --workspace --no-deps --document-private-items --locked",
-            env: &[("RUSTDOCFLAGS", "-D warnings")],
-            portable: true,
-        },
-        Step::Shell {
-            name: "check each crate in isolation",
-            run: "for crate in xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
-            env: &[],
-            portable: true,
-        },
-        Step::Shell {
-            name: "workspace unit tests",
+pub(crate) const JOBS: &[Job] = &[
+    Job {
+        id: "lint",
+        os: Os::Linux,
+        timeout_minutes: 12,
+        extra_targets: "wasm32-unknown-unknown",
+        steps: &[
+            Step::Shell {
+                name: "fmt",
+                run: "cargo fmt --all -- --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "clippy",
+                run: "cargo clippy --workspace --all-targets --locked -- -D warnings",
+                env: &[],
+                portable: true,
+            },
+            Step::Action {
+                uses: "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
+                comment: "v2.1.5",
+                with: &[("command", "check bans licenses sources")],
+                local_cmd: Some("cargo deny check bans licenses sources"),
+            },
+            Step::Shell {
+                name: "dependency boundaries hold",
+                run: "cargo xtask deps --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "committed schemas match public types",
+                run: "cargo xtask schema --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "smell counts have not risen",
+                run: "cargo xtask smells --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "agent and living docs hold",
+                run: "cargo xtask docs --check",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "rustdoc has no warnings",
+                run: "cargo doc --workspace --no-deps --document-private-items --locked",
+                env: &[("RUSTDOCFLAGS", "-D warnings")],
+                portable: true,
+            },
+            Step::Shell {
+                name: "check each crate in isolation",
+                run: "for crate in yunta-domain yunta-contract yunta-store xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                env: &[],
+                portable: true,
+            },
+            Step::Shell {
+                name: "browser-capable domain crate compiles for wasm32",
+                run: "cargo check -p yunta-domain --target wasm32-unknown-unknown --locked",
+                env: &[],
+                portable: true,
+            },
+            Step::CiContainer {
+                name: "workflows pass actionlint",
+                run: "docker run --rm -v \"$PWD:/repo:ro\" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color",
+            },
+            Step::CiContainer {
+                name: "workflows pass zizmor audits",
+                run: "docker run --rm -v \"$PWD:/repo:ro\" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --offline .github",
+            },
+        ],
+    },
+    Job {
+        id: "test-linux",
+        os: Os::Linux,
+        timeout_minutes: 12,
+        extra_targets: "",
+        steps: &[Step::Shell {
+            name: "workspace unit, integration, and property tests",
             run: "cargo test --workspace --locked",
             env: &[],
-            portable: true,
-        },
-        Step::CiContainer {
-            name: "workflows pass actionlint",
-            run: "docker run --rm -v \"$PWD:/repo:ro\" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color",
-        },
-        Step::CiContainer {
-            name: "workflows pass zizmor audits",
-            run: "docker run --rm -v \"$PWD:/repo:ro\" -w /repo ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 --offline .github",
-        },
-    ],
-}];
+            portable: false,
+        }],
+    },
+    Job {
+        id: "test-macos",
+        os: Os::MacOs,
+        timeout_minutes: 15,
+        extra_targets: "",
+        steps: &[Step::Shell {
+            name: "workspace unit, integration, and property tests",
+            run: "cargo test --workspace --locked",
+            env: &[],
+            portable: false,
+        }],
+    },
+];
 
 /// Entry point for `cargo xtask ci [--job <name>] [--write-workflow] [--clean]`.
 pub fn run(args: &[&str]) -> Result<(), String> {
@@ -334,6 +366,9 @@ pub(crate) fn render_workflow() -> String {
             "      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1\n",
         );
         out.push_str("        with:\n");
+        if !job.extra_targets.is_empty() {
+            out.push_str(&format!("          target: {}\n", job.extra_targets));
+        }
         out.push_str("          build-warnings: \"\"\n");
         out.push_str("          rustflags: \"\"\n");
         out.push_str("          cache-save-if: ${{ github.ref == 'refs/heads/main' }}\n");
@@ -388,7 +423,9 @@ pub(crate) fn render_workflow() -> String {
     out.push_str(
         "          jq -r 'to_entries[] | \"\\(.key): \\(.value.result)\"' <<< \"$NEEDS\"\n",
     );
-    out.push_str("          jq -e 'all(to_entries[]; .value.result == \"success\")' <<< \"$NEEDS\" > /dev/null\n");
+    out.push_str(
+        "          jq -e 'all(to_entries[]; .value.result == \"success\")' <<< \"$NEEDS\" > /dev/null\n",
+    );
     out
 }
 

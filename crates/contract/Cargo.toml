@@ -1,0 +1,17 @@
+[package]
+name = "yunta-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Session rule table, per-node run tool catalog, immutable-to-volatile contract builder, and document schemas."
+
+[dependencies]
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+yunta-domain.workspace = true
+
+[lints]
+workspace = true

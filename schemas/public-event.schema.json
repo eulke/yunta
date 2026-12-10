@@ -1,0 +1,448 @@
+{
+  "$defs": {
+    "CapKind": {
+      "description": "Resource cap discriminant.",
+      "enum": [
+        "tokens",
+        "wall_time",
+        "visits",
+        "depth",
+        "memory",
+        "processes",
+        "disk"
+      ],
+      "type": "string"
+    },
+    "DecisionId": {
+      "description": "Unique ULID identifier of a decision waiting on a person or rule.",
+      "type": "string"
+    },
+    "DecisionKind": {
+      "description": "Closed set of decision kinds.",
+      "enum": [
+        "gate",
+        "questions",
+        "scope",
+        "contest",
+        "judge_change",
+        "failure",
+        "cap",
+        "reopen"
+      ],
+      "type": "string"
+    },
+    "DecisionResolutionHow": {
+      "description": "How a decision was resolved.",
+      "enum": [
+        "person",
+        "recommendation",
+        "fit",
+        "start",
+        "forge",
+        "rule",
+        "expiry"
+      ],
+      "type": "string"
+    },
+    "Digest": {
+      "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+      "type": "string"
+    },
+    "FailureKind": {
+      "description": "Closed set of failure discriminants matching `on_failure` keys.",
+      "enum": [
+        "criteria",
+        "guards",
+        "scope",
+        "protected",
+        "silenced",
+        "document",
+        "findings",
+        "notes",
+        "command",
+        "merge",
+        "forge",
+        "session",
+        "contested",
+        "cap",
+        "checkout",
+        "interrupted",
+        "infra"
+      ],
+      "type": "string"
+    },
+    "FindingId": {
+      "description": "Unique ULID identifier of a review finding.",
+      "type": "string"
+    },
+    "FindingSeverity": {
+      "description": "Severity of a review finding, ordered from most severe to least severe.",
+      "enum": [
+        "note",
+        "minor",
+        "major",
+        "blocking"
+      ],
+      "type": "string"
+    },
+    "NodePath": {
+      "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
+      "type": "string"
+    },
+    "OptionId": {
+      "description": "Identifier of a gate option.",
+      "type": "string"
+    },
+    "RunOutcome": {
+      "description": "Terminal outcome of a finished run.",
+      "enum": [
+        "delivered",
+        "no_changes"
+      ],
+      "type": "string"
+    },
+    "StopReason": {
+      "description": "Typed reason a run entered [`RunStatus::Stopped`].",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "person",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cap": {
+              "$ref": "#/$defs/CapKind"
+            },
+            "kind": {
+              "const": "cap",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "cap"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "come_back_at": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "kind": {
+              "const": "provider_limit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "come_back_at"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "quota_exhausted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "authentication",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "fault_id": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "engine_fault",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "fault_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+      "format": "int64",
+      "type": "integer"
+    },
+    "WorkflowName": {
+      "description": "Bare project workflow name or pack-qualified `publisher/workflow` name.",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The 12 coarse externalizable public events served on the global `public_events` cursor.",
+  "oneOf": [
+    {
+      "properties": {
+        "kind": {
+          "const": "run_started",
+          "type": "string"
+        },
+        "workflow": {
+          "$ref": "#/$defs/WorkflowName"
+        }
+      },
+      "required": [
+        "kind",
+        "workflow"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "run_stopped",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/StopReason"
+        }
+      },
+      "required": [
+        "kind",
+        "reason"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "run_resumed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "run_finished",
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/RunOutcome"
+        },
+        "receipt": {
+          "$ref": "#/$defs/Digest"
+        }
+      },
+      "required": [
+        "kind",
+        "outcome",
+        "receipt"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "run_closed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "node_started",
+          "type": "string"
+        },
+        "node": {
+          "$ref": "#/$defs/NodePath"
+        },
+        "visit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "node",
+        "visit"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "node_finished",
+          "type": "string"
+        },
+        "node": {
+          "$ref": "#/$defs/NodePath"
+        },
+        "visit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "node",
+        "visit"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "failure_kind": {
+          "$ref": "#/$defs/FailureKind"
+        },
+        "kind": {
+          "const": "node_failed",
+          "type": "string"
+        },
+        "node": {
+          "$ref": "#/$defs/NodePath"
+        },
+        "visit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "node",
+        "visit",
+        "failure_kind"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/DecisionId"
+        },
+        "decision_kind": {
+          "$ref": "#/$defs/DecisionKind"
+        },
+        "kind": {
+          "const": "decision_opened",
+          "type": "string"
+        },
+        "node": {
+          "$ref": "#/$defs/NodePath"
+        }
+      },
+      "required": [
+        "kind",
+        "decision",
+        "decision_kind",
+        "node"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "decision": {
+          "$ref": "#/$defs/DecisionId"
+        },
+        "how": {
+          "$ref": "#/$defs/DecisionResolutionHow"
+        },
+        "kind": {
+          "const": "decision_resolved",
+          "type": "string"
+        },
+        "option": {
+          "$ref": "#/$defs/OptionId"
+        }
+      },
+      "required": [
+        "kind",
+        "decision",
+        "option",
+        "how"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "kind": {
+          "const": "pull_request_opened",
+          "type": "string"
+        },
+        "number": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "number",
+        "url"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/FindingId"
+        },
+        "kind": {
+          "const": "finding_posted",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/FindingSeverity"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "severity",
+        "title"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "PublicEvent"
+}

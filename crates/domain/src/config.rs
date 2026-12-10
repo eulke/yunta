@@ -1,0 +1,1745 @@
+//! Layered Yunta configuration model, parsing, and ceiling-preserving resolution.
+//!
+//! Layers merge from most general to nearest: machine -> organization -> person ->
+//! project -> run flags. Ceilings (`limits`, `network`, `permissions`, allowed
+//! providers/models) only shrink on the way down, and `ask` only rises.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::id::{
+    ByteSize, CommandName, DurationSpec, EnvName, McpServerName, ProviderId, RunnerName,
+    SecretName, SkillName, SourceId,
+};
+use crate::yaml::{parse_yaml, reject_unknown_keys, SourceSpan, YamlError, YamlNode, YamlValue};
+
+/// Default cost-weighted token ceiling per run.
+pub const DEFAULT_WEIGHTED_TOKENS_PER_RUN: u64 = 2_000_000;
+/// Default cost-weighted token ceiling per session.
+pub const DEFAULT_WEIGHTED_TOKENS_PER_SESSION: u64 = 600_000;
+/// Default inline tool/judgment output cap (8 KiB).
+pub const DEFAULT_TOOL_OUTPUT_INLINE_BYTES: u64 = 8 * 1024;
+/// Default session idle timeout in seconds (10 minutes).
+pub const DEFAULT_SESSION_IDLE_SECS: u64 = 600;
+/// Default parallel sessions ceiling.
+pub const DEFAULT_PARALLEL_SESSIONS: u32 = 3;
+/// Default active running runs ceiling (`waiting` runs are exempt).
+pub const DEFAULT_PARALLEL_RUNS: u32 = 4;
+/// Default concurrent ephemeral environments ceiling.
+pub const DEFAULT_PARALLEL_ENVIRONMENTS: u32 = 2;
+/// Default concurrent runs per repository ceiling.
+pub const DEFAULT_MAX_CONCURRENT_RUNS_PER_REPO: u32 = 2;
+/// Default automatic contest return rounds before opening a person decision.
+pub const DEFAULT_CONTEST_ROUNDS: u32 = 2;
+/// Default total node visit cap per run.
+pub const DEFAULT_VISITS_CAP: u32 = 100;
+/// Default nested `call` workflow depth ceiling.
+pub const DEFAULT_CALL_DEPTH: u32 = 4;
+/// Default inline context threshold in bytes.
+pub const DEFAULT_INLINE_CONTEXT_BYTES: u64 = 32_000;
+/// Default maximum stored object size (4 MiB).
+pub const DEFAULT_OBJECT_SIZE_BYTES: u64 = 4 * 1024 * 1024;
+/// Default maximum ingestion artifact size (16 MiB).
+pub const DEFAULT_ARTIFACT_SIZE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default maximum portable checkpoint size (32 MiB).
+pub const DEFAULT_CHECKPOINT_SIZE_BYTES: u64 = 32 * 1024 * 1024;
+/// Default maximum knowledge tool calls per session.
+pub const DEFAULT_KNOWLEDGE_CALLS_PER_SESSION: u32 = 20;
+/// Default scope request file ceiling under `rules` mode.
+pub const DEFAULT_SCOPE_REQUEST_MAX_FILES: u32 = 5;
+/// Default forge polling interval in seconds for `external` gates.
+pub const DEFAULT_FORGE_POLL_SECS: u64 = 60;
+/// Default hook step timeout in seconds.
+pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 60;
+
+/// Configuration layer precedence from most general to nearest.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigScope {
+    Machine,
+    Organization,
+    Person,
+    Project,
+    RunFlags,
+}
+
+/// Gate asking dial (`when_needed` < `always`). Only rises across layers.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AskPolicy {
+    #[default]
+    WhenNeeded,
+    Always,
+}
+
+/// Session configuration loading policy (`run` keeps personal CLI config out).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadsPolicy {
+    #[default]
+    Run,
+    Person,
+}
+
+/// Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadMode {
+    Open,
+    #[default]
+    PrivateHome,
+    Allowlist,
+}
+
+/// Scope request handling mode ordered from loosest (`Rules`) to strictest (`Deny`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeRequestMode {
+    Rules,
+    #[default]
+    Ask,
+    Deny,
+}
+
+/// Configured project command specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CommandSpec {
+    pub cmd: String,
+    #[serde(default)]
+    pub network: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<SecretName>,
+    #[serde(default)]
+    pub repeatable: bool,
+    #[serde(default)]
+    pub flake_sensitive: bool,
+    #[serde(default)]
+    pub report: CommandReportFormat,
+    #[serde(default)]
+    pub environment: Option<EnvName>,
+}
+
+/// Optional structured test report format written to `$YUNTA_REPORT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandReportFormat {
+    #[default]
+    None,
+    JunitXml,
+}
+
+/// Known built-in provider CLI identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnownCli {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+/// Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    #[serde(default)]
+    pub cli: Option<KnownCli>,
+    #[serde(default)]
+    pub acp: Vec<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secrets: Vec<SecretName>,
+}
+
+/// Named runner mapping to a provider, model, effort, and fallback chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunnerConfig {
+    pub provider: ProviderId,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fallback: Vec<RunnerName>,
+}
+
+/// MCP server definition in `mcp:`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<SecretName>,
+}
+
+/// Secret value source resolved only outside the box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretSource {
+    Env(String),
+    File(String),
+    Exec(Vec<String>),
+}
+
+/// Hook failure behavior for `before` and `after` hooks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HookFailPolicy {
+    #[default]
+    Stop,
+    Continue,
+}
+
+/// One hook command step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HookStep {
+    pub run: CommandName,
+    #[serde(default)]
+    pub if_fails: HookFailPolicy,
+    #[serde(default = "default_hook_timeout")]
+    pub timeout: DurationSpec,
+}
+
+fn default_hook_timeout() -> DurationSpec {
+    DurationSpec(DEFAULT_HOOK_TIMEOUT_SECS)
+}
+
+/// Configured hooks across the five lifecycle moments.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub before: Vec<HookStep>,
+    #[serde(default)]
+    pub after: Vec<HookStep>,
+    #[serde(default)]
+    pub failed: Vec<HookStep>,
+    #[serde(default)]
+    pub finished: Vec<HookStep>,
+    #[serde(default)]
+    pub attention: Vec<HookStep>,
+}
+
+/// Resource and execution ceilings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    pub weighted_tokens_per_run: u64,
+    pub weighted_tokens_per_session: u64,
+    pub tool_output_inline: ByteSize,
+    pub session_idle: DurationSpec,
+    #[serde(default)]
+    pub session_wall: Option<DurationSpec>,
+    #[serde(default)]
+    pub session_memory: Option<ByteSize>,
+    #[serde(default)]
+    pub session_processes: Option<u32>,
+    pub parallel_sessions: u32,
+    pub parallel_runs: u32,
+    pub parallel_environments: u32,
+    pub max_concurrent_runs_per_repo: u32,
+    pub contest_rounds: u32,
+    pub visits: u32,
+    pub call_depth: u32,
+    pub inline_context: ByteSize,
+    pub object_size: ByteSize,
+    pub artifact_size: ByteSize,
+    pub checkpoint_size: ByteSize,
+    pub knowledge_calls_per_session: u32,
+    #[serde(default)]
+    pub disk: Option<ByteSize>,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            weighted_tokens_per_run: DEFAULT_WEIGHTED_TOKENS_PER_RUN,
+            weighted_tokens_per_session: DEFAULT_WEIGHTED_TOKENS_PER_SESSION,
+            tool_output_inline: ByteSize(DEFAULT_TOOL_OUTPUT_INLINE_BYTES),
+            session_idle: DurationSpec(DEFAULT_SESSION_IDLE_SECS),
+            session_wall: None,
+            session_memory: None,
+            session_processes: None,
+            parallel_sessions: DEFAULT_PARALLEL_SESSIONS,
+            parallel_runs: DEFAULT_PARALLEL_RUNS,
+            parallel_environments: DEFAULT_PARALLEL_ENVIRONMENTS,
+            max_concurrent_runs_per_repo: DEFAULT_MAX_CONCURRENT_RUNS_PER_REPO,
+            contest_rounds: DEFAULT_CONTEST_ROUNDS,
+            visits: DEFAULT_VISITS_CAP,
+            call_depth: DEFAULT_CALL_DEPTH,
+            inline_context: ByteSize(DEFAULT_INLINE_CONTEXT_BYTES),
+            object_size: ByteSize(DEFAULT_OBJECT_SIZE_BYTES),
+            artifact_size: ByteSize(DEFAULT_ARTIFACT_SIZE_BYTES),
+            checkpoint_size: ByteSize(DEFAULT_CHECKPOINT_SIZE_BYTES),
+            knowledge_calls_per_session: DEFAULT_KNOWLEDGE_CALLS_PER_SESSION,
+            disk: None,
+        }
+    }
+}
+
+/// Permissions and read-mode policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionsConfig {
+    pub read_mode: ReadMode,
+    #[serde(default)]
+    pub read_allow: Vec<String>,
+    #[serde(default)]
+    pub read_deny: Vec<String>,
+    #[serde(default)]
+    pub paths_deny: Vec<String>,
+    #[serde(default)]
+    pub commands_allow: Vec<String>,
+    #[serde(default)]
+    pub commands_deny: Vec<String>,
+    pub scope_requests_mode: ScopeRequestMode,
+    #[serde(default)]
+    pub scope_requests_allow: Vec<String>,
+    pub scope_requests_max_files: u32,
+}
+
+impl Default for PermissionsConfig {
+    fn default() -> Self {
+        Self {
+            read_mode: ReadMode::PrivateHome,
+            read_allow: Vec::new(),
+            read_deny: Vec::new(),
+            paths_deny: Vec::new(),
+            commands_allow: Vec::new(),
+            commands_deny: Vec::new(),
+            scope_requests_mode: ScopeRequestMode::Ask,
+            scope_requests_allow: Vec::new(),
+            scope_requests_max_files: DEFAULT_SCOPE_REQUEST_MAX_FILES,
+        }
+    }
+}
+
+/// Workspace naming, warm paths, test paths, and ephemeral environment declarations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    #[serde(default)]
+    pub warm: Vec<String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    pub branch_template: String,
+    pub edit_branch_template: String,
+    pub worktree_template: String,
+    #[serde(default)]
+    pub test_paths: Vec<String>,
+    #[serde(default)]
+    pub environments: BTreeSet<EnvName>,
+}
+
+impl Default for WorkspaceConfig {
+    fn default() -> Self {
+        Self {
+            warm: Vec::new(),
+            vars: BTreeMap::new(),
+            branch_template: "${run.short_id}".to_string(),
+            edit_branch_template: "edit/${workflow.name}-${edit.short_id}".to_string(),
+            worktree_template: "${project.slug}/${run.short_id}".to_string(),
+            test_paths: Vec::new(),
+            environments: BTreeSet::new(),
+        }
+    }
+}
+
+/// Forge connection settings (token never enters session `secrets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForgeConfig {
+    pub kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub remote: String,
+    #[serde(default)]
+    pub repo: Option<String>,
+    pub poll: DurationSpec,
+    #[serde(default)]
+    pub token: Option<SecretSource>,
+}
+
+impl Default for ForgeConfig {
+    fn default() -> Self {
+        Self {
+            kind: "github".to_string(),
+            title: None,
+            remote: "origin".to_string(),
+            repo: None,
+            poll: DurationSpec(DEFAULT_FORGE_POLL_SECS),
+            token: None,
+        }
+    }
+}
+
+/// Resolved frozen configuration attached to a run in `run_created`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub project_base: String,
+    #[serde(default)]
+    pub commands: BTreeMap<CommandName, CommandSpec>,
+    #[serde(default)]
+    pub guards: Vec<CommandName>,
+    #[serde(default)]
+    pub judges: Vec<String>,
+    #[serde(default)]
+    pub silencers: Vec<String>,
+    #[serde(default)]
+    pub providers: BTreeMap<ProviderId, ProviderConfig>,
+    #[serde(default)]
+    pub runners: BTreeMap<RunnerName, RunnerConfig>,
+    pub default_ask: AskPolicy,
+    pub default_loads: LoadsPolicy,
+    pub limits: LimitsConfig,
+    #[serde(default)]
+    pub network_hosts: Vec<String>,
+    #[serde(default)]
+    pub upstream_proxy: Option<String>,
+    #[serde(default)]
+    pub env_pass: Vec<String>,
+    #[serde(default)]
+    pub secrets: BTreeMap<SecretName, SecretSource>,
+    #[serde(default)]
+    pub mcp: BTreeMap<McpServerName, McpServerConfig>,
+    #[serde(default)]
+    pub skills_paths: Vec<String>,
+    #[serde(default)]
+    pub available_skills: BTreeSet<SkillName>,
+    pub permissions: PermissionsConfig,
+    pub workspace: WorkspaceConfig,
+    pub hooks: HooksConfig,
+    pub forge: ForgeConfig,
+    #[serde(default)]
+    pub knowledge_sources: BTreeSet<SourceId>,
+    #[serde(default)]
+    pub knowledge_rag_sources: BTreeSet<SourceId>,
+    #[serde(default)]
+    pub sandbox_external: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            project_base: "main".to_string(),
+            commands: BTreeMap::new(),
+            guards: Vec::new(),
+            judges: Vec::new(),
+            silencers: Vec::new(),
+            providers: BTreeMap::new(),
+            runners: BTreeMap::new(),
+            default_ask: AskPolicy::WhenNeeded,
+            default_loads: LoadsPolicy::Run,
+            limits: LimitsConfig::default(),
+            network_hosts: Vec::new(),
+            upstream_proxy: None,
+            env_pass: Vec::new(),
+            secrets: BTreeMap::new(),
+            mcp: BTreeMap::new(),
+            skills_paths: Vec::new(),
+            available_skills: BTreeSet::new(),
+            permissions: PermissionsConfig::default(),
+            workspace: WorkspaceConfig::default(),
+            hooks: HooksConfig::default(),
+            forge: ForgeConfig::default(),
+            knowledge_sources: BTreeSet::new(),
+            knowledge_rag_sources: BTreeSet::new(),
+            sandbox_external: false,
+        }
+    }
+}
+
+/// Partial configuration parsed from one config file layer.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigLayer {
+    pub scope: Option<ConfigScope>,
+    pub config: Config,
+    pub explicit_limits: BTreeSet<String>,
+    pub explicit_network_hosts: bool,
+    pub explicit_read_mode: bool,
+    pub explicit_scope_requests_mode: bool,
+    pub explicit_default_ask: bool,
+}
+
+/// Parses a YAML configuration document with strict key checking and layer scope validation.
+pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlError> {
+    let root = parse_yaml(src)?;
+    let map = root.as_mapping("config")?;
+
+    const ROOT_KEYS: &[&str] = &[
+        "version",
+        "sandbox",
+        "project",
+        "commands",
+        "guards",
+        "judges",
+        "silencers",
+        "providers",
+        "runners",
+        "defaults",
+        "limits",
+        "network",
+        "env",
+        "secrets",
+        "mcp",
+        "skills",
+        "permissions",
+        "workspace",
+        "hooks",
+        "forge",
+        "packs",
+        "pricing",
+        "client",
+        "daemon",
+        "retention",
+        "server",
+        "knowledge",
+        "learning",
+        "merge_queue",
+        "flaky",
+        "adoption",
+        "metrics",
+    ];
+    reject_unknown_keys(map, ROOT_KEYS, "config")?;
+
+    let mut layer = ConfigLayer {
+        scope: Some(scope),
+        ..ConfigLayer::default()
+    };
+
+    if let Some((_, ver)) = map.get("version") {
+        let v = ver.as_i64("version")?;
+        if v != 1 {
+            return Err(YamlError::at(
+                "config-version",
+                ver.span,
+                format!("unsupported config version `{v}`; expected `1`"),
+                Some("set `version: 1`".to_string()),
+            ));
+        }
+    }
+
+    if let Some((kspan, sbox)) = map.get("sandbox") {
+        let mode = sbox.as_str("sandbox")?;
+        if mode == "external" {
+            if scope != ConfigScope::Machine {
+                return Err(YamlError::at(
+                    "sandbox-external-scope",
+                    *kspan,
+                    "`sandbox: external` is only allowed in the machine layer",
+                    Some("remove `sandbox: external` from this config layer".to_string()),
+                ));
+            }
+            layer.config.sandbox_external = true;
+        } else {
+            return Err(YamlError::at(
+                "sandbox-mode",
+                sbox.span,
+                format!("unknown `sandbox` value `{mode}`; only `external` is accepted"),
+                None,
+            ));
+        }
+    }
+
+    if let Some((kspan, _)) = map.get("client") {
+        if scope != ConfigScope::Person {
+            return Err(YamlError::at(
+                "client-layer-only",
+                *kspan,
+                "`client` is only accepted in the person config layer",
+                None,
+            ));
+        }
+    }
+
+    if let Some((_, proj)) = map.get("project") {
+        let pmap = proj.as_mapping("project")?;
+        reject_unknown_keys(pmap, &["base", "attributes"], "project")?;
+        if let Some((_, base)) = pmap.get("base") {
+            layer.config.project_base = base.as_str("project.base")?.to_string();
+        }
+    }
+
+    if let Some((_, cmds)) = map.get("commands") {
+        let cmap = cmds.as_mapping("commands")?;
+        for (name, (kspan, node)) in cmap {
+            let cmd_name = CommandName::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            let spec = parse_command_spec(node)?;
+            layer.config.commands.insert(cmd_name, spec);
+        }
+    }
+
+    if let Some((_, guards)) = map.get("guards") {
+        for item in guards.as_seq("guards")? {
+            let name = CommandName::parse(item.as_str("guards item")?)
+                .map_err(|e| YamlError::at("invalid-id", item.span, e.to_string(), None))?;
+            layer.config.guards.push(name);
+        }
+    }
+
+    if let Some((_, judges)) = map.get("judges") {
+        for item in judges.as_seq("judges")? {
+            layer
+                .config
+                .judges
+                .push(item.as_str("judges item")?.to_string());
+        }
+    }
+
+    if let Some((_, silencers)) = map.get("silencers") {
+        for item in silencers.as_seq("silencers")? {
+            layer
+                .config
+                .silencers
+                .push(item.as_str("silencers item")?.to_string());
+        }
+    }
+
+    if let Some((_, providers)) = map.get("providers") {
+        let pmap = providers.as_mapping("providers")?;
+        for (name, (kspan, node)) in pmap {
+            let id = ProviderId::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            layer
+                .config
+                .providers
+                .insert(id, parse_provider_config(node)?);
+        }
+    }
+
+    if let Some((_, runners)) = map.get("runners") {
+        let rmap = runners.as_mapping("runners")?;
+        for (name, (kspan, node)) in rmap {
+            let id = RunnerName::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            layer.config.runners.insert(id, parse_runner_config(node)?);
+        }
+    }
+
+    if let Some((_, defaults)) = map.get("defaults") {
+        let dmap = defaults.as_mapping("defaults")?;
+        reject_unknown_keys(dmap, &["ask", "loads"], "defaults")?;
+        if let Some((_, ask)) = dmap.get("ask") {
+            layer.config.default_ask = parse_ask_policy(ask)?;
+            layer.explicit_default_ask = true;
+        }
+        if let Some((_, loads)) = dmap.get("loads") {
+            layer.config.default_loads = parse_loads_policy(loads)?;
+        }
+    }
+
+    if let Some((_, limits)) = map.get("limits") {
+        parse_limits(limits, &mut layer)?;
+    }
+
+    if let Some((_, net)) = map.get("network") {
+        let nmap = net.as_mapping("network")?;
+        reject_unknown_keys(nmap, &["hosts", "upstream_proxy"], "network")?;
+        if let Some((_, hosts)) = nmap.get("hosts") {
+            layer.explicit_network_hosts = true;
+            for item in hosts.as_seq("network.hosts")? {
+                layer
+                    .config
+                    .network_hosts
+                    .push(item.as_str("network host")?.to_string());
+            }
+        }
+        if let Some((_, proxy)) = nmap.get("upstream_proxy") {
+            layer.config.upstream_proxy = Some(proxy.as_str("network.upstream_proxy")?.to_string());
+        }
+    }
+
+    if let Some((_, env_node)) = map.get("env") {
+        let emap = env_node.as_mapping("env")?;
+        reject_unknown_keys(emap, &["pass"], "env")?;
+        if let Some((_, pass)) = emap.get("pass") {
+            for item in pass.as_seq("env.pass")? {
+                layer
+                    .config
+                    .env_pass
+                    .push(item.as_str("env.pass item")?.to_string());
+            }
+        }
+    }
+
+    if let Some((_, secrets)) = map.get("secrets") {
+        let smap = secrets.as_mapping("secrets")?;
+        for (name, (kspan, node)) in smap {
+            let id = SecretName::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            layer.config.secrets.insert(id, parse_secret_source(node)?);
+        }
+    }
+
+    if let Some((_, mcp)) = map.get("mcp") {
+        let mmap = mcp.as_mapping("mcp")?;
+        for (name, (kspan, node)) in mmap {
+            let id = McpServerName::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            layer.config.mcp.insert(id, parse_mcp_config(node)?);
+        }
+    }
+
+    if let Some((_, skills)) = map.get("skills") {
+        let smap = skills.as_mapping("skills")?;
+        reject_unknown_keys(smap, &["paths"], "skills")?;
+        if let Some((_, paths)) = smap.get("paths") {
+            for item in paths.as_seq("skills.paths")? {
+                layer
+                    .config
+                    .skills_paths
+                    .push(item.as_str("skills.paths item")?.to_string());
+            }
+        }
+    }
+
+    if let Some((_, perms)) = map.get("permissions") {
+        parse_permissions(perms, &mut layer)?;
+    }
+
+    if let Some((_, ws)) = map.get("workspace") {
+        parse_workspace(ws, &mut layer.config.workspace)?;
+    }
+
+    if let Some((_, hooks)) = map.get("hooks") {
+        parse_hooks(hooks, &mut layer.config.hooks)?;
+    }
+
+    if let Some((_, forge)) = map.get("forge") {
+        parse_forge(forge, &mut layer.config.forge)?;
+    }
+
+    if let Some((_, knowledge)) = map.get("knowledge") {
+        parse_knowledge_sources(knowledge, scope, &mut layer.config)?;
+    }
+
+    Ok(layer)
+}
+
+fn parse_command_spec(node: &YamlNode) -> Result<CommandSpec, YamlError> {
+    match &node.value {
+        YamlValue::String(cmd) => Ok(CommandSpec {
+            cmd: cmd.clone(),
+            network: Vec::new(),
+            secrets: Vec::new(),
+            repeatable: false,
+            flake_sensitive: false,
+            report: CommandReportFormat::None,
+            environment: None,
+        }),
+        YamlValue::Mapping(map) => {
+            reject_unknown_keys(
+                map,
+                &[
+                    "cmd",
+                    "network",
+                    "secrets",
+                    "repeatable",
+                    "flake_sensitive",
+                    "report",
+                    "environment",
+                ],
+                "command specification",
+            )?;
+            let cmd = map
+                .get("cmd")
+                .ok_or_else(|| {
+                    YamlError::at("missing-key", node.span, "command requires `cmd`", None)
+                })?
+                .1
+                .as_str("commands.<name>.cmd")?
+                .to_string();
+            let mut network = Vec::new();
+            if let Some((_, n)) = map.get("network") {
+                for item in n.as_seq("command network")? {
+                    network.push(item.as_str("network host")?.to_string());
+                }
+            }
+            let mut secrets = Vec::new();
+            if let Some((_, s)) = map.get("secrets") {
+                for item in s.as_seq("command secrets")? {
+                    secrets.push(SecretName::parse(item.as_str("secret name")?).map_err(|e| {
+                        YamlError::at("invalid-id", item.span, e.to_string(), None)
+                    })?);
+                }
+            }
+            let repeatable = match map.get("repeatable") {
+                Some((_, b)) => b.as_bool("repeatable")?,
+                None => false,
+            };
+            let flake_sensitive = match map.get("flake_sensitive") {
+                Some((_, b)) => b.as_bool("flake_sensitive")?,
+                None => false,
+            };
+            let report = match map.get("report") {
+                Some((_, r)) => {
+                    match r.as_str("report")? {
+                        "none" => CommandReportFormat::None,
+                        "junit_xml" => CommandReportFormat::JunitXml,
+                        other => {
+                            return Err(YamlError::at(
+                            "invalid-value",
+                            r.span,
+                            format!("unknown report format `{other}`; expected `none` or `junit_xml`"),
+                            None,
+                        ));
+                        }
+                    }
+                }
+                None => CommandReportFormat::None,
+            };
+            let environment = match map.get("environment") {
+                Some((_, e)) => {
+                    Some(EnvName::parse(e.as_str("environment")?).map_err(|err| {
+                        YamlError::at("invalid-id", e.span, err.to_string(), None)
+                    })?)
+                }
+                None => None,
+            };
+            Ok(CommandSpec {
+                cmd,
+                network,
+                secrets,
+                repeatable,
+                flake_sensitive,
+                report,
+                environment,
+            })
+        }
+        _ => Err(YamlError::at(
+            "yaml-type",
+            node.span,
+            "command must be a shell string or mapping",
+            None,
+        )),
+    }
+}
+
+fn parse_provider_config(node: &YamlNode) -> Result<ProviderConfig, YamlError> {
+    let map = node.as_mapping("provider")?;
+    reject_unknown_keys(
+        map,
+        &["cli", "acp", "command", "hosts", "env", "secrets"],
+        "provider",
+    )?;
+    let cli = match map.get("cli") {
+        Some((_, c)) => Some(match c.as_str("provider.cli")? {
+            "claude" => KnownCli::Claude,
+            "codex" => KnownCli::Codex,
+            "antigravity" => KnownCli::Antigravity,
+            other => {
+                return Err(YamlError::at(
+                    "unknown-cli",
+                    c.span,
+                    format!("unknown provider CLI `{other}`; expected `claude`, `codex`, or `antigravity`"),
+                    None,
+                ));
+            }
+        }),
+        None => None,
+    };
+    let mut acp = Vec::new();
+    if let Some((_, a)) = map.get("acp") {
+        for item in a.as_seq("provider.acp")? {
+            acp.push(item.as_str("acp arg")?.to_string());
+        }
+    }
+    if cli.is_some() == !acp.is_empty() {
+        return Err(YamlError::at(
+            "provider-kind",
+            node.span,
+            "provider must declare exactly one of `cli` or `acp`",
+            None,
+        ));
+    }
+    let mut command = Vec::new();
+    if let Some((_, c)) = map.get("command") {
+        for item in c.as_seq("provider.command")? {
+            command.push(item.as_str("command arg")?.to_string());
+        }
+    }
+    let mut hosts = Vec::new();
+    if let Some((_, h)) = map.get("hosts") {
+        for item in h.as_seq("provider.hosts")? {
+            hosts.push(item.as_str("host")?.to_string());
+        }
+    }
+    let mut env = BTreeMap::new();
+    if let Some((_, e)) = map.get("env") {
+        for (k, (_, v)) in e.as_mapping("provider.env")? {
+            env.insert(k.clone(), v.as_scalar_string("provider.env value")?);
+        }
+    }
+    let mut secrets = Vec::new();
+    if let Some((_, s)) = map.get("secrets") {
+        for item in s.as_seq("provider.secrets")? {
+            secrets.push(
+                SecretName::parse(item.as_str("secret name")?)
+                    .map_err(|err| YamlError::at("invalid-id", item.span, err.to_string(), None))?,
+            );
+        }
+    }
+    Ok(ProviderConfig {
+        cli,
+        acp,
+        command,
+        hosts,
+        env,
+        secrets,
+    })
+}
+
+fn parse_runner_config(node: &YamlNode) -> Result<RunnerConfig, YamlError> {
+    let map = node.as_mapping("runner")?;
+    reject_unknown_keys(map, &["provider", "model", "effort", "fallback"], "runner")?;
+    let provider_node = map.get("provider").ok_or_else(|| {
+        YamlError::at("missing-key", node.span, "runner requires `provider`", None)
+    })?;
+    let provider = ProviderId::parse(provider_node.1.as_str("runner.provider")?)
+        .map_err(|e| YamlError::at("invalid-id", provider_node.1.span, e.to_string(), None))?;
+    let model = map
+        .get("model")
+        .ok_or_else(|| YamlError::at("missing-key", node.span, "runner requires `model`", None))?
+        .1
+        .as_str("runner.model")?
+        .to_string();
+    let effort = match map.get("effort") {
+        Some((_, e)) => Some(e.as_str("runner.effort")?.to_string()),
+        None => None,
+    };
+    let mut fallback = Vec::new();
+    if let Some((_, fb)) = map.get("fallback") {
+        for item in fb.as_seq("runner.fallback")? {
+            fallback.push(
+                RunnerName::parse(item.as_str("fallback runner")?)
+                    .map_err(|e| YamlError::at("invalid-id", item.span, e.to_string(), None))?,
+            );
+        }
+    }
+    Ok(RunnerConfig {
+        provider,
+        model,
+        effort,
+        fallback,
+    })
+}
+
+fn parse_secret_source(node: &YamlNode) -> Result<SecretSource, YamlError> {
+    let map = node.as_mapping("secret source")?;
+    reject_unknown_keys(map, &["env", "file", "exec"], "secret source")?;
+    if map.len() != 1 {
+        return Err(YamlError::at(
+            "secret-source",
+            node.span,
+            "secret source must declare exactly one of `env`, `file`, or `exec`",
+            None,
+        ));
+    }
+    if let Some((_, e)) = map.get("env") {
+        return Ok(SecretSource::Env(e.as_str("secret.env")?.to_string()));
+    }
+    if let Some((_, f)) = map.get("file") {
+        return Ok(SecretSource::File(f.as_str("secret.file")?.to_string()));
+    }
+    if let Some((_, x)) = map.get("exec") {
+        let mut cmd = Vec::new();
+        for item in x.as_seq("secret.exec")? {
+            cmd.push(item.as_str("secret.exec item")?.to_string());
+        }
+        return Ok(SecretSource::Exec(cmd));
+    }
+    Err(YamlError::at(
+        "secret-source",
+        node.span,
+        "invalid secret source",
+        None,
+    ))
+}
+
+fn parse_mcp_config(node: &YamlNode) -> Result<McpServerConfig, YamlError> {
+    let map = node.as_mapping("mcp server")?;
+    reject_unknown_keys(map, &["command", "url", "hosts", "secrets"], "mcp server")?;
+    let mut command = Vec::new();
+    if let Some((_, c)) = map.get("command") {
+        for item in c.as_seq("mcp.command")? {
+            command.push(item.as_str("mcp command arg")?.to_string());
+        }
+    }
+    let url = match map.get("url") {
+        Some((_, u)) => Some(u.as_str("mcp.url")?.to_string()),
+        None => None,
+    };
+    if command.is_empty() == url.is_none() {
+        return Err(YamlError::at(
+            "mcp-server",
+            node.span,
+            "MCP server must declare exactly one of `command` or `url`",
+            None,
+        ));
+    }
+    let mut hosts = Vec::new();
+    if let Some((_, h)) = map.get("hosts") {
+        for item in h.as_seq("mcp.hosts")? {
+            hosts.push(item.as_str("mcp host")?.to_string());
+        }
+    }
+    let mut secrets = Vec::new();
+    if let Some((_, s)) = map.get("secrets") {
+        for item in s.as_seq("mcp.secrets")? {
+            secrets.push(
+                SecretName::parse(item.as_str("secret name")?)
+                    .map_err(|e| YamlError::at("invalid-id", item.span, e.to_string(), None))?,
+            );
+        }
+    }
+    Ok(McpServerConfig {
+        command,
+        url,
+        hosts,
+        secrets,
+    })
+}
+
+pub(crate) fn parse_ask_policy(node: &YamlNode) -> Result<AskPolicy, YamlError> {
+    match node.as_str("ask")? {
+        "when_needed" => Ok(AskPolicy::WhenNeeded),
+        "always" => Ok(AskPolicy::Always),
+        other => Err(YamlError::at(
+            "invalid-value",
+            node.span,
+            format!("unknown `ask` value `{other}`; expected `when_needed` or `always`"),
+            None,
+        )),
+    }
+}
+
+pub(crate) fn parse_loads_policy(node: &YamlNode) -> Result<LoadsPolicy, YamlError> {
+    match node.as_str("loads")? {
+        "run" => Ok(LoadsPolicy::Run),
+        "person" => Ok(LoadsPolicy::Person),
+        other => Err(YamlError::at(
+            "invalid-value",
+            node.span,
+            format!("unknown `loads` value `{other}`; expected `run` or `person`"),
+            None,
+        )),
+    }
+}
+
+fn parse_byte_size_node(node: &YamlNode, ctx: &str) -> Result<ByteSize, YamlError> {
+    match &node.value {
+        YamlValue::Int(i) => u64::try_from(*i).map(ByteSize).map_err(|_| {
+            YamlError::at(
+                "invalid-size",
+                node.span,
+                format!("negative size in {ctx}"),
+                None,
+            )
+        }),
+        YamlValue::String(s) => ByteSize::parse(s)
+            .map_err(|e| YamlError::at("invalid-size", node.span, e.to_string(), None)),
+        _ => Err(YamlError::at(
+            "yaml-type",
+            node.span,
+            format!("expected byte size string or integer for {ctx}"),
+            None,
+        )),
+    }
+}
+
+pub(crate) fn parse_duration_node(node: &YamlNode, ctx: &str) -> Result<DurationSpec, YamlError> {
+    let raw = node.as_str(ctx)?;
+    DurationSpec::parse(raw)
+        .map_err(|e| YamlError::at("invalid-duration", node.span, e.to_string(), None))
+}
+
+fn parse_u32_node(node: &YamlNode, ctx: &str) -> Result<u32, YamlError> {
+    let v = node.as_u64(ctx)?;
+    u32::try_from(v)
+        .map_err(|_| YamlError::at("yaml-type", node.span, format!("{ctx} exceeds u32"), None))
+}
+
+fn parse_limits(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+    let map = node.as_mapping("limits")?;
+    reject_unknown_keys(
+        map,
+        &[
+            "weighted_tokens_per_run",
+            "weighted_tokens_per_session",
+            "tool_output_inline",
+            "session_idle",
+            "session_wall",
+            "session_memory",
+            "session_processes",
+            "parallel_sessions",
+            "parallel_runs",
+            "parallel_environments",
+            "max_concurrent_runs_per_repo",
+            "contest_rounds",
+            "visits",
+            "call_depth",
+            "inline_context",
+            "object_size",
+            "artifact_size",
+            "checkpoint_size",
+            "knowledge_calls_per_session",
+            "disk",
+        ],
+        "limits",
+    )?;
+    for key in map.keys() {
+        layer.explicit_limits.insert(key.clone());
+    }
+    let lim = &mut layer.config.limits;
+    if let Some((_, v)) = map.get("weighted_tokens_per_run") {
+        lim.weighted_tokens_per_run = v.as_u64("limits.weighted_tokens_per_run")?;
+    }
+    if let Some((_, v)) = map.get("weighted_tokens_per_session") {
+        lim.weighted_tokens_per_session = v.as_u64("limits.weighted_tokens_per_session")?;
+    }
+    if let Some((_, v)) = map.get("tool_output_inline") {
+        lim.tool_output_inline = parse_byte_size_node(v, "limits.tool_output_inline")?;
+    }
+    if let Some((_, v)) = map.get("session_idle") {
+        lim.session_idle = parse_duration_node(v, "limits.session_idle")?;
+    }
+    if let Some((_, v)) = map.get("session_wall") {
+        lim.session_wall = Some(parse_duration_node(v, "limits.session_wall")?);
+    }
+    if let Some((_, v)) = map.get("session_memory") {
+        lim.session_memory = Some(parse_byte_size_node(v, "limits.session_memory")?);
+    }
+    if let Some((_, v)) = map.get("session_processes") {
+        lim.session_processes = Some(parse_u32_node(v, "limits.session_processes")?);
+    }
+    if let Some((_, v)) = map.get("parallel_sessions") {
+        lim.parallel_sessions = parse_u32_node(v, "limits.parallel_sessions")?;
+    }
+    if let Some((_, v)) = map.get("parallel_runs") {
+        lim.parallel_runs = parse_u32_node(v, "limits.parallel_runs")?;
+    }
+    if let Some((_, v)) = map.get("parallel_environments") {
+        lim.parallel_environments = parse_u32_node(v, "limits.parallel_environments")?;
+    }
+    if let Some((_, v)) = map.get("max_concurrent_runs_per_repo") {
+        lim.max_concurrent_runs_per_repo =
+            parse_u32_node(v, "limits.max_concurrent_runs_per_repo")?;
+    }
+    if let Some((_, v)) = map.get("contest_rounds") {
+        lim.contest_rounds = parse_u32_node(v, "limits.contest_rounds")?;
+    }
+    if let Some((_, v)) = map.get("visits") {
+        lim.visits = parse_u32_node(v, "limits.visits")?;
+    }
+    if let Some((_, v)) = map.get("call_depth") {
+        lim.call_depth = parse_u32_node(v, "limits.call_depth")?;
+    }
+    if let Some((_, v)) = map.get("inline_context") {
+        lim.inline_context = parse_byte_size_node(v, "limits.inline_context")?;
+    }
+    if let Some((_, v)) = map.get("object_size") {
+        lim.object_size = parse_byte_size_node(v, "limits.object_size")?;
+    }
+    if let Some((_, v)) = map.get("artifact_size") {
+        lim.artifact_size = parse_byte_size_node(v, "limits.artifact_size")?;
+    }
+    if let Some((_, v)) = map.get("checkpoint_size") {
+        lim.checkpoint_size = parse_byte_size_node(v, "limits.checkpoint_size")?;
+    }
+    if let Some((_, v)) = map.get("knowledge_calls_per_session") {
+        lim.knowledge_calls_per_session = parse_u32_node(v, "limits.knowledge_calls_per_session")?;
+    }
+    if let Some((_, v)) = map.get("disk") {
+        lim.disk = Some(parse_byte_size_node(v, "limits.disk")?);
+    }
+    Ok(())
+}
+
+fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
+    let map = node.as_mapping("permissions")?;
+    reject_unknown_keys(
+        map,
+        &["read", "paths", "commands", "scope_requests"],
+        "permissions",
+    )?;
+    if let Some((_, read)) = map.get("read") {
+        let rmap = read.as_mapping("permissions.read")?;
+        reject_unknown_keys(rmap, &["mode", "allow", "deny"], "permissions.read")?;
+        if let Some((_, m)) = rmap.get("mode") {
+            layer.explicit_read_mode = true;
+            layer.config.permissions.read_mode = match m.as_str("permissions.read.mode")? {
+                "private-home" => ReadMode::PrivateHome,
+                "open" => ReadMode::Open,
+                "allowlist" => ReadMode::Allowlist,
+                other => {
+                    return Err(YamlError::at(
+                        "invalid-value",
+                        m.span,
+                        format!("unknown `permissions.read.mode` `{other}`"),
+                        None,
+                    ));
+                }
+            };
+        }
+        if let Some((_, a)) = rmap.get("allow") {
+            for item in a.as_seq("permissions.read.allow")? {
+                layer
+                    .config
+                    .permissions
+                    .read_allow
+                    .push(item.as_str("path")?.to_string());
+            }
+        }
+        if let Some((_, d)) = rmap.get("deny") {
+            for item in d.as_seq("permissions.read.deny")? {
+                layer
+                    .config
+                    .permissions
+                    .read_deny
+                    .push(item.as_str("path")?.to_string());
+            }
+        }
+    }
+    if let Some((_, paths)) = map.get("paths") {
+        let pmap = paths.as_mapping("permissions.paths")?;
+        reject_unknown_keys(pmap, &["deny"], "permissions.paths")?;
+        if let Some((_, d)) = pmap.get("deny") {
+            for item in d.as_seq("permissions.paths.deny")? {
+                layer
+                    .config
+                    .permissions
+                    .paths_deny
+                    .push(item.as_str("glob")?.to_string());
+            }
+        }
+    }
+    if let Some((_, cmds)) = map.get("commands") {
+        let cmap = cmds.as_mapping("permissions.commands")?;
+        reject_unknown_keys(cmap, &["allow", "deny"], "permissions.commands")?;
+        if let Some((_, a)) = cmap.get("allow") {
+            for item in a.as_seq("permissions.commands.allow")? {
+                layer
+                    .config
+                    .permissions
+                    .commands_allow
+                    .push(item.as_str("command pattern")?.to_string());
+            }
+        }
+        if let Some((_, d)) = cmap.get("deny") {
+            for item in d.as_seq("permissions.commands.deny")? {
+                layer
+                    .config
+                    .permissions
+                    .commands_deny
+                    .push(item.as_str("command pattern")?.to_string());
+            }
+        }
+    }
+    if let Some((_, sr)) = map.get("scope_requests") {
+        let smap = sr.as_mapping("permissions.scope_requests")?;
+        reject_unknown_keys(
+            smap,
+            &["mode", "allow", "max_files"],
+            "permissions.scope_requests",
+        )?;
+        if let Some((_, m)) = smap.get("mode") {
+            layer.explicit_scope_requests_mode = true;
+            layer.config.permissions.scope_requests_mode =
+                match m.as_str("permissions.scope_requests.mode")? {
+                    "rules" => ScopeRequestMode::Rules,
+                    "ask" => ScopeRequestMode::Ask,
+                    "deny" => ScopeRequestMode::Deny,
+                    other => {
+                        return Err(YamlError::at(
+                            "invalid-value",
+                            m.span,
+                            format!("unknown `permissions.scope_requests.mode` `{other}`"),
+                            None,
+                        ));
+                    }
+                };
+        }
+        if let Some((_, a)) = smap.get("allow") {
+            for item in a.as_seq("permissions.scope_requests.allow")? {
+                layer
+                    .config
+                    .permissions
+                    .scope_requests_allow
+                    .push(item.as_str("glob")?.to_string());
+            }
+        }
+        if let Some((_, mf)) = smap.get("max_files") {
+            layer.config.permissions.scope_requests_max_files =
+                parse_u32_node(mf, "permissions.scope_requests.max_files")?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_workspace(node: &YamlNode, ws: &mut WorkspaceConfig) -> Result<(), YamlError> {
+    let map = node.as_mapping("workspace")?;
+    reject_unknown_keys(
+        map,
+        &[
+            "warm",
+            "vars",
+            "branch",
+            "worktree",
+            "test_paths",
+            "environments",
+        ],
+        "workspace",
+    )?;
+    if let Some((_, warm)) = map.get("warm") {
+        for item in warm.as_seq("workspace.warm")? {
+            ws.warm.push(item.as_str("warm path")?.to_string());
+        }
+    }
+    if let Some((_, vars)) = map.get("vars") {
+        for (k, (_, v)) in vars.as_mapping("workspace.vars")? {
+            ws.vars
+                .insert(k.clone(), v.as_str("workspace.vars value")?.to_string());
+        }
+    }
+    if let Some((_, branch)) = map.get("branch") {
+        match &branch.value {
+            YamlValue::String(s) => ws.branch_template = s.clone(),
+            YamlValue::Mapping(bmap) => {
+                reject_unknown_keys(bmap, &["template", "edit_template"], "workspace.branch")?;
+                if let Some((_, t)) = bmap.get("template") {
+                    ws.branch_template = t.as_str("workspace.branch.template")?.to_string();
+                }
+                if let Some((_, et)) = bmap.get("edit_template") {
+                    ws.edit_branch_template =
+                        et.as_str("workspace.branch.edit_template")?.to_string();
+                }
+            }
+            _ => {
+                return Err(YamlError::at(
+                    "yaml-type",
+                    branch.span,
+                    "workspace.branch must be a template string or mapping",
+                    None,
+                ));
+            }
+        }
+    }
+    if let Some((_, wt)) = map.get("worktree") {
+        ws.worktree_template = wt.as_str("workspace.worktree")?.to_string();
+    }
+    if let Some((_, tp)) = map.get("test_paths") {
+        for item in tp.as_seq("workspace.test_paths")? {
+            ws.test_paths
+                .push(item.as_str("test path glob")?.to_string());
+        }
+    }
+    if let Some((_, envs)) = map.get("environments") {
+        for (name, (kspan, _)) in envs.as_mapping("workspace.environments")? {
+            let env_name = EnvName::parse(name)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            ws.environments.insert(env_name);
+        }
+    }
+    Ok(())
+}
+
+fn parse_hooks(node: &YamlNode, hooks: &mut HooksConfig) -> Result<(), YamlError> {
+    let map = node.as_mapping("hooks")?;
+    reject_unknown_keys(
+        map,
+        &["before", "after", "failed", "finished", "attention"],
+        "hooks",
+    )?;
+    if let Some((_, s)) = map.get("before") {
+        hooks.before = parse_hook_steps(s, true)?;
+    }
+    if let Some((_, s)) = map.get("after") {
+        hooks.after = parse_hook_steps(s, true)?;
+    }
+    if let Some((_, s)) = map.get("failed") {
+        hooks.failed = parse_hook_steps(s, false)?;
+    }
+    if let Some((_, s)) = map.get("finished") {
+        hooks.finished = parse_hook_steps(s, false)?;
+    }
+    if let Some((_, s)) = map.get("attention") {
+        hooks.attention = parse_hook_steps(s, false)?;
+    }
+    Ok(())
+}
+
+fn parse_hook_steps(node: &YamlNode, allow_if_fails: bool) -> Result<Vec<HookStep>, YamlError> {
+    let mut out = Vec::new();
+    for item in node.as_seq("hook steps")? {
+        let map = item.as_mapping("hook step")?;
+        if allow_if_fails {
+            reject_unknown_keys(map, &["run", "if_fails", "timeout"], "hook step")?;
+        } else {
+            if let Some((kspan, _)) = map.get("if_fails") {
+                return Err(YamlError::at(
+                    "hook-if-fails",
+                    *kspan,
+                    "`if_fails` is only permitted on `before` and `after` hooks",
+                    Some("remove `if_fails` from this terminal/attention hook".to_string()),
+                ));
+            }
+            reject_unknown_keys(map, &["run", "timeout"], "hook step")?;
+        }
+        let run_node = map.get("run").ok_or_else(|| {
+            YamlError::at("missing-key", item.span, "hook step requires `run`", None)
+        })?;
+        let run = CommandName::parse(run_node.1.as_str("hook.run")?)
+            .map_err(|e| YamlError::at("invalid-id", run_node.1.span, e.to_string(), None))?;
+        let if_fails = match map.get("if_fails") {
+            Some((_, f)) => match f.as_str("hook.if_fails")? {
+                "stop" => HookFailPolicy::Stop,
+                "continue" => HookFailPolicy::Continue,
+                other => {
+                    return Err(YamlError::at(
+                        "invalid-value",
+                        f.span,
+                        format!(
+                            "unknown `if_fails` value `{other}`; expected `stop` or `continue`"
+                        ),
+                        None,
+                    ));
+                }
+            },
+            None => {
+                if allow_if_fails {
+                    HookFailPolicy::Stop
+                } else {
+                    HookFailPolicy::Continue
+                }
+            }
+        };
+        let timeout = match map.get("timeout") {
+            Some((_, t)) => parse_duration_node(t, "hook.timeout")?,
+            None => default_hook_timeout(),
+        };
+        out.push(HookStep {
+            run,
+            if_fails,
+            timeout,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_forge(node: &YamlNode, forge: &mut ForgeConfig) -> Result<(), YamlError> {
+    let map = node.as_mapping("forge")?;
+    reject_unknown_keys(
+        map,
+        &["kind", "title", "remote", "repo", "poll", "token"],
+        "forge",
+    )?;
+    if let Some((_, k)) = map.get("kind") {
+        forge.kind = k.as_str("forge.kind")?.to_string();
+    }
+    if let Some((_, t)) = map.get("title") {
+        forge.title = Some(t.as_str("forge.title")?.to_string());
+    }
+    if let Some((_, r)) = map.get("remote") {
+        forge.remote = r.as_str("forge.remote")?.to_string();
+    }
+    if let Some((_, r)) = map.get("repo") {
+        forge.repo = Some(r.as_str("forge.repo")?.to_string());
+    }
+    if let Some((_, p)) = map.get("poll") {
+        forge.poll = parse_duration_node(p, "forge.poll")?;
+    }
+    if let Some((_, tok)) = map.get("token") {
+        forge.token = Some(parse_secret_source(tok)?);
+    }
+    Ok(())
+}
+
+fn parse_knowledge_sources(
+    node: &YamlNode,
+    scope: ConfigScope,
+    cfg: &mut Config,
+) -> Result<(), YamlError> {
+    let map = node.as_mapping("knowledge")?;
+    if let Some((_, sources)) = map.get("sources") {
+        let smap = sources.as_mapping("knowledge.sources")?;
+        for (id_s, (kspan, src_node)) in smap {
+            let sid = SourceId::parse(id_s)
+                .map_err(|e| YamlError::at("invalid-id", *kspan, e.to_string(), None))?;
+            let src_map = src_node.as_mapping("knowledge source")?;
+            if let Some((kind_span, kind_node)) = src_map.get("kind") {
+                let kind = kind_node.as_str("knowledge source kind")?;
+                if kind == "local" && scope == ConfigScope::Project {
+                    return Err(YamlError::at(
+                        "knowledge-local-project",
+                        *kind_span,
+                        "`kind: local` knowledge sources are forbidden in project `.yunta/config.yaml`",
+                        Some("declare `kind: local` in the person config layer or use `kind: git`".to_string()),
+                    ));
+                }
+                if kind == "rag" {
+                    cfg.knowledge_rag_sources.insert(sid.clone());
+                }
+            }
+            cfg.knowledge_sources.insert(sid);
+        }
+    }
+    Ok(())
+}
+
+/// Resolves layers ordered from most general (machine) to nearest (project / run flags),
+/// enforcing shrinking ceilings and monotonically rising `ask`.
+pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
+    let mut out = Config::default();
+    let mut had_network_ceiling = false;
+
+    for layer in layers {
+        let c = &layer.config;
+        if c.project_base != "main" {
+            out.project_base = c.project_base.clone();
+        }
+        out.commands.extend(c.commands.clone());
+        if !c.guards.is_empty() {
+            out.guards = c.guards.clone();
+        }
+        if !c.judges.is_empty() {
+            out.judges = c.judges.clone();
+        }
+        if !c.silencers.is_empty() {
+            out.silencers = c.silencers.clone();
+        }
+        out.providers.extend(c.providers.clone());
+        out.runners.extend(c.runners.clone());
+        out.mcp.extend(c.mcp.clone());
+        out.secrets.extend(c.secrets.clone());
+        out.knowledge_sources
+            .extend(c.knowledge_sources.iter().cloned());
+        out.knowledge_rag_sources
+            .extend(c.knowledge_rag_sources.iter().cloned());
+
+        // `ask` only rises across layers.
+        if layer.explicit_default_ask {
+            out.default_ask = out.default_ask.max(c.default_ask);
+        }
+        out.default_loads = c.default_loads;
+
+        // Ceilings only shrink on the way down.
+        if layer.explicit_limits.contains("weighted_tokens_per_run") {
+            out.limits.weighted_tokens_per_run = out
+                .limits
+                .weighted_tokens_per_run
+                .min(c.limits.weighted_tokens_per_run);
+        }
+        if layer
+            .explicit_limits
+            .contains("weighted_tokens_per_session")
+        {
+            out.limits.weighted_tokens_per_session = out
+                .limits
+                .weighted_tokens_per_session
+                .min(c.limits.weighted_tokens_per_session);
+        }
+        if layer.explicit_limits.contains("visits") {
+            out.limits.visits = out.limits.visits.min(c.limits.visits);
+        }
+        if layer.explicit_limits.contains("call_depth") {
+            out.limits.call_depth = out.limits.call_depth.min(c.limits.call_depth);
+        }
+        if layer.explicit_limits.contains("parallel_sessions") {
+            out.limits.parallel_sessions =
+                out.limits.parallel_sessions.min(c.limits.parallel_sessions);
+        }
+        if layer.explicit_limits.contains("parallel_runs") {
+            out.limits.parallel_runs = out.limits.parallel_runs.min(c.limits.parallel_runs);
+        }
+        if layer.explicit_limits.contains("contest_rounds") {
+            out.limits.contest_rounds = out.limits.contest_rounds.min(c.limits.contest_rounds);
+        }
+
+        if layer.explicit_read_mode {
+            out.permissions.read_mode = out.permissions.read_mode.max(c.permissions.read_mode);
+        }
+        if layer.explicit_scope_requests_mode {
+            out.permissions.scope_requests_mode = out
+                .permissions
+                .scope_requests_mode
+                .max(c.permissions.scope_requests_mode);
+        }
+        out.permissions
+            .commands_deny
+            .extend(c.permissions.commands_deny.iter().cloned());
+        out.permissions
+            .paths_deny
+            .extend(c.permissions.paths_deny.iter().cloned());
+        out.permissions
+            .read_deny
+            .extend(c.permissions.read_deny.iter().cloned());
+        if !c.permissions.read_allow.is_empty() {
+            out.permissions.read_allow = c.permissions.read_allow.clone();
+        }
+
+        if layer.explicit_network_hosts {
+            if had_network_ceiling {
+                let allowed: BTreeSet<&str> =
+                    out.network_hosts.iter().map(String::as_str).collect();
+                out.network_hosts = c
+                    .network_hosts
+                    .iter()
+                    .filter(|h| allowed.contains(h.as_str()))
+                    .cloned()
+                    .collect();
+            } else {
+                out.network_hosts = c.network_hosts.clone();
+                had_network_ceiling = true;
+            }
+        }
+
+        // Nearest layer skills_paths searched first.
+        if !c.skills_paths.is_empty() {
+            let mut merged = c.skills_paths.clone();
+            merged.append(&mut out.skills_paths);
+            out.skills_paths = merged;
+        }
+
+        // Hooks accumulate across layers.
+        out.hooks.before.extend(c.hooks.before.iter().cloned());
+        out.hooks.after.extend(c.hooks.after.iter().cloned());
+        out.hooks.failed.extend(c.hooks.failed.iter().cloned());
+        out.hooks.finished.extend(c.hooks.finished.iter().cloned());
+        out.hooks
+            .attention
+            .extend(c.hooks.attention.iter().cloned());
+
+        if !c.workspace.warm.is_empty() {
+            out.workspace.warm = c.workspace.warm.clone();
+        }
+        out.workspace.vars.extend(c.workspace.vars.clone());
+        if c.workspace.branch_template != WorkspaceConfig::default().branch_template {
+            out.workspace.branch_template = c.workspace.branch_template.clone();
+        }
+        if c.workspace.edit_branch_template != WorkspaceConfig::default().edit_branch_template {
+            out.workspace.edit_branch_template = c.workspace.edit_branch_template.clone();
+        }
+        if c.workspace.worktree_template != WorkspaceConfig::default().worktree_template {
+            out.workspace.worktree_template = c.workspace.worktree_template.clone();
+        }
+        if !c.workspace.test_paths.is_empty() {
+            out.workspace.test_paths = c.workspace.test_paths.clone();
+        }
+        out.workspace
+            .environments
+            .extend(c.workspace.environments.iter().cloned());
+
+        if c.sandbox_external && layer.scope == Some(ConfigScope::Machine) {
+            out.sandbox_external = true;
+        }
+    }
+
+    out
+}
+
+/// Convenience helper for parsing a single project config directly into [`Config`].
+pub fn parse_single_config(src: &str) -> Result<Config, YamlError> {
+    let layer = parse_config(src, ConfigScope::Project)?;
+    Ok(resolve_layers(&[layer]))
+}
+
+/// Validates that a key span exists when reporting config errors.
+pub fn config_span_zero() -> SourceSpan {
+    SourceSpan {
+        start_line: 1,
+        start_col: 1,
+        end_line: 1,
+        end_col: 1,
+        start_byte: 0,
+        end_byte: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_resolution_shrinks_ceilings_and_raises_ask() {
+        let org = parse_config(
+            "version: 1\ndefaults: { ask: always }\nlimits: { visits: 40 }\nnetwork: { hosts: [crates.io, docs.rs] }\n",
+            ConfigScope::Organization,
+        )
+        .unwrap();
+        let proj = parse_config(
+            "version: 1\ndefaults: { ask: when_needed }\nlimits: { visits: 200 }\nnetwork: { hosts: [crates.io, evil.example] }\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let resolved = resolve_layers(&[org, proj]);
+        assert_eq!(resolved.default_ask, AskPolicy::Always);
+        assert_eq!(resolved.limits.visits, 40);
+        assert_eq!(resolved.network_hosts, vec!["crates.io"]);
+    }
+
+    #[test]
+    fn rejects_sandbox_external_outside_machine_and_local_knowledge_in_project() {
+        assert!(parse_config("version: 1\nsandbox: external\n", ConfigScope::Project).is_err());
+        assert!(parse_config("version: 1\nsandbox: external\n", ConfigScope::Machine).is_ok());
+
+        let local_in_proj = "version: 1\nknowledge:\n  sources:\n    notes: { kind: local }\n";
+        assert!(parse_config(local_in_proj, ConfigScope::Project).is_err());
+        assert!(parse_config(local_in_proj, ConfigScope::Person).is_ok());
+    }
+}

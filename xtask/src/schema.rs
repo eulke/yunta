@@ -11,7 +11,20 @@ use crate::{workspace_root, Mode};
 /// Generates or checks committed JSON Schemas.
 pub fn run(mode: Mode) -> Result<(), String> {
     let root = workspace_root()?;
-    check_schemas_in(&root, mode, &[])
+    let owned: Vec<(String, String)> = yunta_domain::event::public_schemas()
+        .into_iter()
+        .map(|(file, val)| {
+            let rendered = serde_json::to_string_pretty(&val)
+                .map(|s| format!("{s}\n"))
+                .unwrap_or_else(|_| "{}\n".to_string());
+            (format!("schemas/{file}"), rendered)
+        })
+        .collect();
+    let borrowed: Vec<(&str, String)> = owned
+        .iter()
+        .map(|(p, body)| (p.as_str(), body.clone()))
+        .collect();
+    check_schemas_in(&root, mode, &borrowed)
 }
 
 /// Checks or writes `entries` (`(relative_path, json_contents)`) under `root`.

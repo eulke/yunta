@@ -1,0 +1,2228 @@
+//! Static workflow checker (`check`), pack-contents validator, and walk simulator.
+//!
+//! Enforces every closed rule in [`CheckRule`] before a single token is spent,
+//! enumerating gate combinations (capped at 10,000) to prove reads, routes,
+//! findings settlement, invariants, `fits` ceilings, visit budgets, and
+//! `untrusted-safe` boundaries across every reachable walk.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use indexmap::IndexMap;
+use serde::Serialize;
+
+use crate::config::{AskPolicy, Config};
+use crate::document::{DocumentKind, PackManifest};
+use crate::event::FailureKind;
+use crate::expr::{
+    collect_refs, eval_expr, eval_fits, extract_templates, gate_enum_type, type_check_expr, Expr,
+    ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
+};
+use crate::id::{NodeId, OptionId, OutputName};
+use crate::workflow::{
+    FailureRoute, IfMissing, InputType, NetworkSpec, Node, NodeCriterion, NodeKind, OutputType,
+    PermissionsMode, PromptSource, ReadKind, ScopeSpec, TaskPlanSource, Workflow,
+};
+use crate::yaml::SourceSpan;
+
+/// Maximum gate answer combinations enumerated by `check` before refusing.
+pub const MAX_GATE_COMBINATIONS: usize = 10_000;
+
+/// Checking security profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckProfile {
+    #[default]
+    Standard,
+    UntrustedSafe,
+}
+
+/// Closed set of static workflow validation rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CheckRule {
+    ForwardAcyclic,
+    BoundedRoutes,
+    FailureRouted,
+    FindingsAreSettled,
+    ReadsResolve,
+    WhenReadsEarlier,
+    InvariantStandalone,
+    RouteTargetValid,
+    RouteTargetBuilds,
+    StandbyReady,
+    FitsReadsOnRoute,
+    FitsHasCeiling,
+    ExternalOptions,
+    ExpiryOptionExists,
+    RecommenderMatches,
+    MenuCanHold,
+    WritersHaveScope,
+    KnownNames,
+    CapsDeclared,
+    PackContentsListed,
+    UntrustedSafe,
+    ExprType,
+    GateCombinations,
+}
+
+impl CheckRule {
+    /// Canonical kebab-case rule name printed in diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ForwardAcyclic => "forward-acyclic",
+            Self::BoundedRoutes => "bounded-routes",
+            Self::FailureRouted => "failure-routed",
+            Self::FindingsAreSettled => "findings-are-settled",
+            Self::ReadsResolve => "reads-resolve",
+            Self::WhenReadsEarlier => "when-reads-earlier",
+            Self::InvariantStandalone => "invariant-standalone",
+            Self::RouteTargetValid => "route-target-valid",
+            Self::RouteTargetBuilds => "route-target-builds",
+            Self::StandbyReady => "standby-ready",
+            Self::FitsReadsOnRoute => "fits-reads-on-route",
+            Self::FitsHasCeiling => "fits-has-ceiling",
+            Self::ExternalOptions => "external-options",
+            Self::ExpiryOptionExists => "expiry-option-exists",
+            Self::RecommenderMatches => "recommender-matches",
+            Self::MenuCanHold => "menu-can-hold",
+            Self::WritersHaveScope => "writers-have-scope",
+            Self::KnownNames => "known-names",
+            Self::CapsDeclared => "caps-declared",
+            Self::PackContentsListed => "pack-contents-listed",
+            Self::UntrustedSafe => "untrusted-safe",
+            Self::ExprType => "expr-type",
+            Self::GateCombinations => "gate-combinations",
+        }
+    }
+}
+
+/// One static validation failure carrying rule, source location, explanation, and fix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckDiagnostic {
+    pub rule: CheckRule,
+    pub span: SourceSpan,
+    pub node: Option<NodeId>,
+    pub message: String,
+    pub fix: String,
+}
+
+impl std::fmt::Display for CheckDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let where_str = match &self.node {
+            Some(n) => format!(
+                "node `{n}` at line {}:{}",
+                self.span.start_line.max(1),
+                self.span.start_col.max(1)
+            ),
+            None => format!(
+                "line {}:{}",
+                self.span.start_line.max(1),
+                self.span.start_col.max(1)
+            ),
+        };
+        write!(
+            f,
+            "[{}] ({where_str}): {}; fix: {}",
+            self.rule.as_str(),
+            self.message,
+            self.fix
+        )
+    }
+}
+
+/// A validated workflow paired with its precomputed forward DAG and invariant list.
+#[derive(Debug, Clone)]
+pub struct CheckedWorkflow {
+    pub workflow: Workflow,
+    /// Direct forward dependencies (`node -> dependencies that must finish before it`).
+    pub forward_deps: IndexMap<NodeId, BTreeSet<NodeId>>,
+    /// Topological order of all non-invariant, non-standby nodes (plus standby nodes).
+    pub topo_order: Vec<NodeId>,
+    /// Invariant node ids (run in delivery judgment, never part of the forward walk).
+    pub invariants: Vec<NodeId>,
+}
+
+impl CheckedWorkflow {
+    /// Returns all transitive forward ancestors of `node`.
+    pub fn ancestors(&self, node: &NodeId) -> BTreeSet<NodeId> {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<NodeId> = self
+            .forward_deps
+            .get(node)
+            .into_iter()
+            .flat_map(|s| s.iter().cloned())
+            .collect();
+        while let Some(curr) = stack.pop() {
+            if seen.insert(curr.clone()) {
+                if let Some(parents) = self.forward_deps.get(&curr) {
+                    for p in parents {
+                        if !seen.contains(p) {
+                            stack.push(p.clone());
+                        }
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    /// Returns whether `node` has a required read of `producer`.
+    pub fn has_required_read(&self, node: &NodeId, producer: &NodeId) -> bool {
+        let Some(n) = self.workflow.nodes.get(node) else {
+            return false;
+        };
+        required_read_nodes(n).contains(producer)
+    }
+}
+
+/// Context passed into [`check_workflow`] beyond the workflow and config.
+#[derive(Debug, Clone, Default)]
+pub struct CheckContext {
+    pub profile: CheckProfile,
+    /// Known workflow names available for `call` nodes.
+    pub known_workflows: BTreeSet<String>,
+    /// Known prompt files relative to the workflow directory (when checked on disk).
+    pub known_prompt_files: Option<BTreeSet<String>>,
+    /// Current nested `call` depth (0 for top-level workflow).
+    pub call_depth: u32,
+}
+
+/// Validates `workflow` against `config` and `ctx`, returning a [`CheckedWorkflow`]
+/// or all collected [`CheckDiagnostic`]s in one pass.
+pub fn check_workflow(
+    workflow: Workflow,
+    config: &Config,
+    ctx: &CheckContext,
+) -> Result<CheckedWorkflow, Vec<CheckDiagnostic>> {
+    let mut diags = Vec::new();
+    let mut invariants = Vec::new();
+
+    // 1. Validate invariants and build forward edges.
+    for (id, node) in &workflow.nodes {
+        if node.is_invariant() {
+            invariants.push(id.clone());
+            check_invariant_standalone(id, node, &mut diags);
+        }
+    }
+    let inv_set: BTreeSet<NodeId> = invariants.iter().cloned().collect();
+
+    let mut forward_deps: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
+    for (id, node) in &workflow.nodes {
+        let mut deps = BTreeSet::new();
+        for (span, target) in &node.common.after {
+            if !workflow.nodes.contains_key(target) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: *span,
+                    node: Some(id.clone()),
+                    message: format!("`after` references unknown node `{target}`"),
+                    fix: format!("declare node `{target}` or remove it from `after`"),
+                });
+                continue;
+            }
+            if inv_set.contains(target) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::InvariantStandalone,
+                    span: *span,
+                    node: Some(id.clone()),
+                    message: format!("node `{id}` cannot wait on invariant `{target}`"),
+                    fix: "invariants run in delivery judgment and cannot be named in `after`"
+                        .to_string(),
+                });
+                continue;
+            }
+            deps.insert(target.clone());
+        }
+        for (span, target, _opt) in referenced_node_reads(node) {
+            if !workflow.nodes.contains_key(&target) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::ReadsResolve,
+                    span,
+                    node: Some(id.clone()),
+                    message: format!("read references unknown node `{target}`"),
+                    fix: format!("declare node `{target}` or fix the read reference"),
+                });
+                continue;
+            }
+            if inv_set.contains(&target) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::InvariantStandalone,
+                    span,
+                    node: Some(id.clone()),
+                    message: format!("node `{id}` cannot read invariant `{target}`"),
+                    fix: "use a plain `command` node instead of an invariant when another node reads its outputs".to_string(),
+                });
+                continue;
+            }
+            deps.insert(target);
+        }
+        // `recommended_by` creates an ordering edge from recommender to gate.
+        if let NodeKind::Gate(g) = &node.kind {
+            if let Some((span, rec)) = &g.recommended_by {
+                if !workflow.nodes.contains_key(rec) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::RecommenderMatches,
+                        span: *span,
+                        node: Some(id.clone()),
+                        message: format!("`recommended_by` names unknown node `{rec}`"),
+                        fix: format!("declare agent node `{rec}` with a `recommendation` output"),
+                    });
+                } else {
+                    deps.insert(rec.clone());
+                }
+            }
+        }
+        // `when` references to gates/nodes create ordering edges (and must not cycle).
+        if let Some((_, expr, _)) = &node.common.when {
+            let mut refs = Vec::new();
+            collect_refs(expr, &mut refs);
+            for r in refs {
+                if r.root == "gates" || r.root == "nodes" {
+                    if let Some(target_s) = r.segments.first() {
+                        if let Ok(target) = NodeId::parse(target_s) {
+                            if workflow.nodes.contains_key(&target) {
+                                deps.insert(target);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        forward_deps.insert(id.clone(), deps);
+    }
+
+    // 2. Forward acyclicity (Kahn's algorithm) & topological order.
+    let topo_order = match topo_sort(&workflow, &forward_deps) {
+        Ok(order) => order,
+        Err(cycle_nodes) => {
+            let first = cycle_nodes.first().cloned();
+            let span = first
+                .as_ref()
+                .and_then(|n| workflow.nodes.get(n))
+                .map_or_else(SourceSpan::default, |n| n.common.span);
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::ForwardAcyclic,
+                span,
+                node: first,
+                message: format!(
+                    "forward dependency graph contains a cycle involving: {}",
+                    cycle_nodes
+                        .iter()
+                        .map(NodeId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                fix: "remove one forward edge (`after`, read, or `when`) or use a `to:` route back"
+                    .to_string(),
+            });
+            workflow.nodes.keys().cloned().collect()
+        }
+    };
+
+    let checked_stub = CheckedWorkflow {
+        workflow: workflow.clone(),
+        forward_deps: forward_deps.clone(),
+        topo_order: topo_order.clone(),
+        invariants: invariants.clone(),
+    };
+
+    // 3. Per-node static checks: types, known names, scope, gate rules, failure routing.
+    let type_env = WorkflowTypeEnv::new(&workflow);
+    for (id, node) in &workflow.nodes {
+        check_node_expressions(id, node, &type_env, &checked_stub, &mut diags);
+        check_writers_have_scope(id, node, &mut diags);
+        check_known_names(id, node, &workflow, config, ctx, &mut diags);
+        check_gate_rules(id, node, &workflow, &checked_stub, &mut diags);
+        check_failure_routed(id, node, &workflow, &mut diags);
+    }
+
+    // Check `when` reads only earlier nodes (no forward reference or self-reference).
+    for (id, node) in &workflow.nodes {
+        if let Some((span, expr, _)) = &node.common.when {
+            let mut refs = Vec::new();
+            collect_refs(expr, &mut refs);
+            for r in refs {
+                if r.root == "nodes" {
+                    if let Some(target_s) = r.segments.first() {
+                        if let Ok(target) = NodeId::parse(target_s) {
+                            if target == *id {
+                                diags.push(CheckDiagnostic {
+                                    rule: CheckRule::WhenReadsEarlier,
+                                    span: *span,
+                                    node: Some(id.clone()),
+                                    message: format!("`when` on `{id}` cannot read its own output"),
+                                    fix: "read only inputs, gates, or earlier nodes in `when`"
+                                        .to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Enumerate gate combinations (bounded at MAX_GATE_COMBINATIONS).
+    let gate_combos = enumerate_gate_combinations(&workflow, &mut diags);
+
+    // 5. Route checks: route-target-valid, route-target-builds, standby-ready, bounded-routes.
+    check_routes(&workflow, &checked_stub, &gate_combos, &mut diags);
+
+    // 6. Walk-level checks across every gate combination:
+    //    reads-resolve, findings-are-settled, fits-reads-on-route, menu-can-hold, caps-declared, untrusted-safe.
+    check_walks(
+        &workflow,
+        &checked_stub,
+        config,
+        ctx,
+        &gate_combos,
+        &mut diags,
+    );
+
+    // 7. Call depth cap.
+    if ctx.call_depth > config.limits.call_depth {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::CapsDeclared,
+            span: SourceSpan::default(),
+            node: None,
+            message: format!(
+                "workflow `call` depth {} exceeds `limits.call_depth` ({})",
+                ctx.call_depth, config.limits.call_depth
+            ),
+            fix: "flatten nested `call` workflows or raise `limits.call_depth`".to_string(),
+        });
+    }
+
+    if diags.is_empty() {
+        Ok(checked_stub)
+    } else {
+        Err(diags)
+    }
+}
+
+fn check_invariant_standalone(id: &NodeId, node: &Node, diags: &mut Vec<CheckDiagnostic>) {
+    let NodeKind::Command(cmd) = &node.kind else {
+        return;
+    };
+    if node.common.when.is_some()
+        || node.common.standby
+        || !node.common.after.is_empty()
+        || !cmd.context.is_empty()
+    {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::InvariantStandalone,
+            span: node.common.span,
+            node: Some(id.clone()),
+            message: format!("invariant `{id}` must have no `when`, `standby`, `after`, or `context` reads"),
+            fix: "remove edges and reads from the invariant node; invariants run at delivery judgment".to_string(),
+        });
+    }
+    if cmd.permissions == PermissionsMode::Edit {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::InvariantStandalone,
+            span: node.common.span,
+            node: Some(id.clone()),
+            message: format!("invariant `{id}` cannot write to the worktree (`permissions: edit`)"),
+            fix: "remove `permissions: edit` from the invariant".to_string(),
+        });
+    }
+    if cmd.if_missing == IfMissing::Skip {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::InvariantStandalone,
+            span: node.common.span,
+            node: Some(id.clone()),
+            message: format!("invariant `{id}` cannot declare `if_missing: skip`"),
+            fix: "remove `if_missing: skip` so missing invariant commands fail preflight"
+                .to_string(),
+        });
+    }
+}
+
+fn topo_sort(
+    workflow: &Workflow,
+    deps: &IndexMap<NodeId, BTreeSet<NodeId>>,
+) -> Result<Vec<NodeId>, Vec<NodeId>> {
+    let mut in_deg: IndexMap<NodeId, usize> = IndexMap::new();
+    let mut dependents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for id in workflow.nodes.keys() {
+        let d = deps.get(id).map_or(0, BTreeSet::len);
+        in_deg.insert(id.clone(), d);
+        if let Some(parents) = deps.get(id) {
+            for p in parents {
+                dependents.entry(p.clone()).or_default().push(id.clone());
+            }
+        }
+    }
+    let mut q: VecDeque<NodeId> = in_deg
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut order = Vec::new();
+    while let Some(curr) = q.pop_front() {
+        order.push(curr.clone());
+        if let Some(children) = dependents.get(&curr) {
+            for child in children {
+                if let Some(deg) = in_deg.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        q.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    if order.len() != workflow.nodes.len() {
+        let cycle: Vec<NodeId> = in_deg
+            .into_iter()
+            .filter_map(|(k, deg)| (deg > 0).then_some(k))
+            .collect();
+        return Err(cycle);
+    }
+    Ok(order)
+}
+
+struct WorkflowTypeEnv<'a> {
+    workflow: &'a Workflow,
+    in_tasks_node: bool,
+}
+
+impl<'a> WorkflowTypeEnv<'a> {
+    fn new(workflow: &'a Workflow) -> Self {
+        Self {
+            workflow,
+            in_tasks_node: false,
+        }
+    }
+
+    fn with_tasks(&self) -> Self {
+        Self {
+            workflow: self.workflow,
+            in_tasks_node: true,
+        }
+    }
+}
+
+impl TypeEnv for WorkflowTypeEnv<'_> {
+    fn resolve_ref(&self, path: &RefPath) -> Option<ExprType> {
+        match (path.root.as_str(), path.segments.as_slice()) {
+            ("inputs", [name]) => {
+                let id = crate::id::InputName::parse(name).ok()?;
+                let inp = self.workflow.inputs.get(&id)?;
+                Some(match inp.kind {
+                    InputType::Text => ExprType::Text,
+                    InputType::Bool => ExprType::Bool,
+                    InputType::Int => ExprType::Int,
+                    InputType::Enum => ExprType::Enum(inp.values.iter().cloned().collect()),
+                    InputType::Document(dk) => ExprType::Document(dk),
+                })
+            }
+            ("gates", [gid]) => {
+                let id = NodeId::parse(gid).ok()?;
+                let node = self.workflow.nodes.get(&id)?;
+                let NodeKind::Gate(g) = &node.kind else {
+                    return None;
+                };
+                let opts: Vec<OptionId> = g.options.iter().map(|o| o.id.clone()).collect();
+                Some(gate_enum_type(&opts))
+            }
+            ("nodes", [nid, out]) => {
+                let id = NodeId::parse(nid).ok()?;
+                let out_name = OutputName::parse(out).ok()?;
+                let node = self.workflow.nodes.get(&id)?;
+                let outputs = node.declared_outputs();
+                let ty = outputs.get(&out_name)?;
+                Some(match ty {
+                    OutputType::Text => ExprType::Text,
+                    OutputType::Bool => ExprType::Bool,
+                    OutputType::Int => ExprType::Int,
+                    OutputType::Paths => ExprType::Paths,
+                    OutputType::Document(dk) => ExprType::Document(*dk),
+                })
+            }
+            ("task", [field]) if self.in_tasks_node => match field.as_str() {
+                "files" => Some(ExprType::Paths),
+                "id" => Some(ExprType::Text),
+                _ => None,
+            },
+            ("run", [field]) => match field.as_str() {
+                "changed" => Some(ExprType::Paths),
+                "base" | "short_id" => Some(ExprType::Text),
+                _ => None,
+            },
+            ("project", [field]) if field == "slug" => Some(ExprType::Text),
+            ("workflow", [field]) if field == "name" => Some(ExprType::Text),
+            ("work_item", [field]) => match field.as_str() {
+                "source" | "external_id" | "title" | "issue_type" => {
+                    Some(ExprType::Optional(Box::new(ExprType::Text)))
+                }
+                "labels" => Some(ExprType::Optional(Box::new(ExprType::ListText))),
+                _ => None,
+            },
+            ("attributes", [_]) => Some(ExprType::Optional(Box::new(ExprType::Text))),
+            ("vars", [_]) => Some(ExprType::Text),
+            _ => None,
+        }
+    }
+}
+
+fn check_node_expressions(
+    id: &NodeId,
+    node: &Node,
+    base_env: &WorkflowTypeEnv<'_>,
+    _checked: &CheckedWorkflow,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let env = if matches!(node.kind, NodeKind::Tasks(_)) {
+        base_env.with_tasks()
+    } else {
+        WorkflowTypeEnv::new(base_env.workflow)
+    };
+
+    if let Some((span, expr, _)) = &node.common.when {
+        check_bool_expr(expr, &env, *span, id, "when", diags);
+    }
+
+    match &node.kind {
+        NodeKind::Agent(a) => {
+            if let Some((pspan, PromptSource::Inline(txt))) = &a.prompt {
+                check_prompt_templates(txt, &env, *pspan, id, diags);
+            }
+            for sk in &a.skills {
+                if let Some(expr) = &sk.when {
+                    check_bool_expr(expr, &env, sk.span, id, "skill.when", diags);
+                }
+            }
+            for rd in &a.context {
+                if let Some(expr) = &rd.when {
+                    check_bool_expr(expr, &env, rd.span, id, "context.when", diags);
+                }
+                if rd.kind == ReadKind::Failure && !node.common.standby {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::ReadsResolve,
+                        span: rd.span,
+                        node: Some(id.clone()),
+                        message: format!(
+                            "`failure` read is only allowed on `standby: true` nodes (not `{id}`)"
+                        ),
+                        fix:
+                            "set `standby: true` on repair nodes or remove `failure` from `context`"
+                                .to_string(),
+                    });
+                }
+            }
+            for crit in &a.criteria {
+                if let NodeCriterion::Expect { span, expr, .. } = crit {
+                    check_bool_expr(expr, &env, *span, id, "criteria.expect", diags);
+                }
+            }
+        }
+        NodeKind::Tasks(t) => {
+            if let Some((pspan, PromptSource::Inline(txt))) = &t.prompt {
+                check_prompt_templates(txt, &env, *pspan, id, diags);
+            }
+            for sk in &t.skills {
+                if let Some(expr) = &sk.when {
+                    check_bool_expr(expr, &env, sk.span, id, "skill.when", diags);
+                }
+            }
+            for rd in &t.context {
+                if let Some(expr) = &rd.when {
+                    check_bool_expr(expr, &env, rd.span, id, "context.when", diags);
+                }
+            }
+        }
+        NodeKind::Gate(g) => {
+            for opt in &g.options {
+                if let Some((span, expr, _)) = &opt.requires {
+                    check_bool_expr(expr, &env, *span, id, "option.requires", diags);
+                }
+                if let Some((span, expr, _)) = &opt.fits {
+                    check_bool_expr(expr, &env, *span, id, "option.fits", diags);
+                }
+            }
+        }
+        NodeKind::Command(c) => {
+            for rd in &c.context {
+                if let Some(expr) = &rd.when {
+                    check_bool_expr(expr, &env, rd.span, id, "context.when", diags);
+                }
+                if rd.kind == ReadKind::Failure && !node.common.standby {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::ReadsResolve,
+                        span: rd.span,
+                        node: Some(id.clone()),
+                        message: format!(
+                            "`failure` read is only allowed on `standby: true` nodes (not `{id}`)"
+                        ),
+                        fix: "set `standby: true` or remove `failure` from `context`".to_string(),
+                    });
+                }
+            }
+        }
+        NodeKind::Call(_) | NodeKind::PullRequest(_) => {}
+    }
+}
+
+fn check_bool_expr(
+    expr: &Expr,
+    env: &dyn TypeEnv,
+    span: SourceSpan,
+    id: &NodeId,
+    field: &str,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    match type_check_expr(expr, env) {
+        Ok(ExprType::Bool) => {}
+        Ok(_) => diags.push(CheckDiagnostic {
+            rule: CheckRule::ExprType,
+            span,
+            node: Some(id.clone()),
+            message: format!("`{field}` expression must evaluate to `bool`"),
+            fix: format!("change `{field}` to a boolean comparison or function call"),
+        }),
+        Err(err) => diags.push(CheckDiagnostic {
+            rule: CheckRule::ExprType,
+            span,
+            node: Some(id.clone()),
+            message: format!("invalid `{field}` expression: {err}"),
+            fix: "fix the referenced identifier, function signature, or operand types".to_string(),
+        }),
+    }
+}
+
+fn check_prompt_templates(
+    text: &str,
+    env: &dyn TypeEnv,
+    span: SourceSpan,
+    id: &NodeId,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    match extract_templates(text) {
+        Ok(exprs) => {
+            for expr in exprs {
+                if let Err(err) = type_check_expr(&expr, env) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span,
+                        node: Some(id.clone()),
+                        message: format!("invalid prompt template expression: {err}"),
+                        fix: "reference a declared input, gate, or earlier node output".to_string(),
+                    });
+                }
+            }
+        }
+        Err(err) => diags.push(CheckDiagnostic {
+            rule: CheckRule::KnownNames,
+            span,
+            node: Some(id.clone()),
+            message: format!("invalid prompt template syntax: {err}"),
+            fix: "close every `${...}` template expression cleanly".to_string(),
+        }),
+    }
+}
+
+fn check_writers_have_scope(id: &NodeId, node: &Node, diags: &mut Vec<CheckDiagnostic>) {
+    let missing_scope = match &node.kind {
+        NodeKind::Agent(a) => a.permissions == PermissionsMode::Edit && a.scope.is_none(),
+        NodeKind::Command(c) => c.permissions == PermissionsMode::Edit && c.scope.is_none(),
+        _ => false,
+    };
+    if missing_scope {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::WritersHaveScope,
+            span: node.common.span,
+            node: Some(id.clone()),
+            message: format!("node `{id}` has `permissions: edit` without declaring `scope`"),
+            fix: "declare explicit globs, `scope: run`, `scope: test_paths`, or whole-tree `scope: tree`".to_string(),
+        });
+    }
+    let unexpected_scope = match &node.kind {
+        NodeKind::Agent(a) => a.permissions == PermissionsMode::Read && a.scope.is_some(),
+        NodeKind::Command(c) => c.permissions == PermissionsMode::Read && c.scope.is_some(),
+        _ => false,
+    };
+    if unexpected_scope {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::WritersHaveScope,
+            span: node.common.span,
+            node: Some(id.clone()),
+            message: format!("read-only node `{id}` cannot declare `scope`"),
+            fix: "remove `scope` or set `permissions: edit`".to_string(),
+        });
+    }
+}
+
+fn check_known_names(
+    id: &NodeId,
+    node: &Node,
+    workflow: &Workflow,
+    config: &Config,
+    ctx: &CheckContext,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let check_runner =
+        |r: &crate::id::RunnerName, span: SourceSpan, d: &mut Vec<CheckDiagnostic>| {
+            if !config.runners.contains_key(r) {
+                d.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span,
+                    node: Some(id.clone()),
+                    message: format!("unknown runner `{r}`"),
+                    fix: format!("define runner `{r}` under `runners:` in config"),
+                });
+            }
+        };
+
+    match &node.kind {
+        NodeKind::Agent(a) => {
+            if !a.runners.is_empty() {
+                for r in &a.runners {
+                    check_runner(r, node.common.span, diags);
+                }
+            } else if let Some(r) = a.runner.as_ref().or(workflow.defaults.runner.as_ref()) {
+                check_runner(r, node.common.span, diags);
+            } else {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!(
+                        "agent node `{id}` has no `runner`, `runners`, or `defaults.runner`"
+                    ),
+                    fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
+                });
+            }
+            for s in &a.secrets {
+                if !config.secrets.contains_key(s) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown secret `{s}`"),
+                        fix: format!("declare `{s}` under `secrets:` in config"),
+                    });
+                }
+            }
+            for m in &a.mcp {
+                if !config.mcp.contains_key(m) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown MCP server `{m}`"),
+                        fix: format!("declare `{m}` under `mcp:` in config"),
+                    });
+                }
+            }
+            for sk in &a.skills {
+                if !config.available_skills.is_empty()
+                    && !config.available_skills.contains(&sk.name)
+                {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: sk.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown skill `{}`", sk.name),
+                        fix: "install or add the skill to `.yunta/skills/` or `skills.paths`"
+                            .to_string(),
+                    });
+                }
+            }
+            for crit in &a.criteria {
+                if let NodeCriterion::Run { span, run, .. } = crit {
+                    if !config.commands.contains_key(run) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: *span,
+                            node: Some(id.clone()),
+                            message: format!("criterion references unknown command `{run}`"),
+                            fix: format!("define `{run}` under `commands:` in config"),
+                        });
+                    }
+                }
+            }
+            if let Some((pspan, PromptSource::File(pfile))) = &a.prompt {
+                if let Some(known) = &ctx.known_prompt_files {
+                    if !known.contains(pfile) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: *pspan,
+                            node: Some(id.clone()),
+                            message: format!("prompt file `{pfile}` does not exist"),
+                            fix: format!("create `{pfile}` next to the workflow"),
+                        });
+                    }
+                }
+            }
+            if let Some(env_name) = &a.environment {
+                if !config.workspace.environments.contains(env_name) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown environment `{env_name}`"),
+                        fix: format!("declare `{env_name}` under `workspace.environments`"),
+                    });
+                }
+            }
+            if let Some((sspan, ScopeSpec::TestPaths)) = &a.scope {
+                if config.workspace.test_paths.is_empty() {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: *sspan,
+                        node: Some(id.clone()),
+                        message:
+                            "node uses `scope: test_paths` but `workspace.test_paths` is empty"
+                                .to_string(),
+                        fix: "declare `workspace.test_paths` globs in config".to_string(),
+                    });
+                }
+            }
+            for src in &a.knowledge_rag {
+                if !config.knowledge_rag_sources.contains(src) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown RAG knowledge source `{src}`"),
+                        fix: format!("declare `{src}` with `kind: rag` in `knowledge.sources`"),
+                    });
+                }
+            }
+            for rd in &a.context {
+                if let ReadKind::Command(cmd) = &rd.kind {
+                    if !config.commands.contains_key(cmd) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: rd.span,
+                            node: Some(id.clone()),
+                            message: format!("context read references unknown command `{cmd}`"),
+                            fix: format!("define `{cmd}` under `commands:` in config"),
+                        });
+                    }
+                }
+            }
+        }
+        NodeKind::Command(c) => {
+            if let Some((span, run)) = &c.run {
+                if !config.commands.contains_key(run)
+                    && (c.invariant || c.if_missing == IfMissing::Fail)
+                {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: *span,
+                        node: Some(id.clone()),
+                        message: format!("unknown command `{run}`"),
+                        fix: format!("define `{run}` under `commands:` in config"),
+                    });
+                }
+            }
+            for s in &c.secrets {
+                if !config.secrets.contains_key(s) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::KnownNames,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!("unknown secret `{s}`"),
+                        fix: format!("declare `{s}` under `secrets:` in config"),
+                    });
+                }
+            }
+        }
+        NodeKind::Tasks(t) => {
+            if let Some(r) = t.runner.as_ref().or(workflow.defaults.runner.as_ref()) {
+                check_runner(r, node.common.span, diags);
+            } else {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("tasks node `{id}` has no `runner` or `defaults.runner`"),
+                    fix: "set `runner: <name>` on the node or under `defaults`".to_string(),
+                });
+            }
+            if let Some((pspan, PromptSource::File(pfile))) = &t.prompt {
+                if let Some(known) = &ctx.known_prompt_files {
+                    if !known.contains(pfile) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::KnownNames,
+                            span: *pspan,
+                            node: Some(id.clone()),
+                            message: format!("prompt file `{pfile}` does not exist"),
+                            fix: format!("create `{pfile}` next to the workflow"),
+                        });
+                    }
+                }
+            }
+            if let TaskPlanSource::Ref(plan_ref) = &t.plan {
+                match crate::workflow::parse_read_string(plan_ref, t.plan_span) {
+                    Ok(ReadKind::NodeOutput {
+                        node: pnode,
+                        output,
+                        ..
+                    }) => {
+                        let valid = workflow
+                            .nodes
+                            .get(&pnode)
+                            .and_then(|n| n.declared_outputs().get(&output).copied())
+                            == Some(OutputType::Document(DocumentKind::Tasks));
+                        if !valid {
+                            diags.push(CheckDiagnostic {
+                                rule: CheckRule::ReadsResolve,
+                                span: t.plan_span,
+                                node: Some(id.clone()),
+                                message: format!("`plan: {plan_ref}` does not resolve to an output of type `tasks`"),
+                                fix: "point `plan` to a `tasks` output, a `tasks` input, or `self`".to_string(),
+                            });
+                        }
+                    }
+                    Ok(ReadKind::Input { name, .. }) => {
+                        let valid = workflow
+                            .inputs
+                            .get(&name)
+                            .is_some_and(|i| i.kind == InputType::Document(DocumentKind::Tasks));
+                        if !valid {
+                            diags.push(CheckDiagnostic {
+                                rule: CheckRule::ReadsResolve,
+                                span: t.plan_span,
+                                node: Some(id.clone()),
+                                message: format!("`plan: {plan_ref}` does not resolve to an input of type `tasks`"),
+                                fix: "declare the input with `type: tasks`".to_string(),
+                            });
+                        }
+                    }
+                    _ => diags.push(CheckDiagnostic {
+                        rule: CheckRule::ReadsResolve,
+                        span: t.plan_span,
+                        node: Some(id.clone()),
+                        message: format!("invalid `plan` reference `{plan_ref}`"),
+                        fix: "use `nodes.<id>.<output>`, `inputs.<name>`, or `self`".to_string(),
+                    }),
+                }
+            }
+        }
+        NodeKind::Call(c) => {
+            if !ctx.known_workflows.is_empty() && !ctx.known_workflows.contains(c.workflow.as_str())
+            {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::KnownNames,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("unknown called workflow `{}`", c.workflow),
+                    fix: "declare the workflow or install the pack that provides it".to_string(),
+                });
+            }
+        }
+        NodeKind::Gate(_) | NodeKind::PullRequest(_) => {}
+    }
+}
+
+fn check_gate_rules(
+    id: &NodeId,
+    node: &Node,
+    workflow: &Workflow,
+    checked: &CheckedWorkflow,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let NodeKind::Gate(g) = &node.kind else {
+        return;
+    };
+
+    let opt_ids: BTreeSet<&OptionId> = g.options.iter().map(|o| &o.id).collect();
+
+    // `expiry-option-exists`
+    if let Some((span, expiry_opt)) = &g.on_expiry {
+        if !opt_ids.contains(expiry_opt) {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::ExpiryOptionExists,
+                span: *span,
+                node: Some(id.clone()),
+                message: format!("`on_expiry` names unknown option `{expiry_opt}` on gate `{id}`"),
+                fix: "set `on_expiry` to one of the gate's declared option ids".to_string(),
+            });
+        }
+    }
+
+    // `external-options`
+    if g.external.is_some() {
+        const ALLOWED_EXT: &[&str] = &["approved", "changes_requested", "merged", "closed"];
+        for opt in &g.options {
+            if !ALLOWED_EXT.contains(&opt.id.as_str()) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::ExternalOptions,
+                    span: opt.span,
+                    node: Some(id.clone()),
+                    message: format!("external gate `{id}` declares invalid option `{}`", opt.id),
+                    fix: "external gates accept only `approved`, `changes_requested`, `merged`, and `closed`".to_string(),
+                });
+            }
+        }
+        let has_merged = g.options.iter().any(|o| o.id.as_str() == "merged");
+        let has_closed = g.options.iter().any(|o| o.id.as_str() == "closed");
+        if !has_merged || !has_closed {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::ExternalOptions,
+                span: node.common.span,
+                node: Some(id.clone()),
+                message: format!(
+                    "external gate `{id}` must declare both `merged` and `closed` options"
+                ),
+                fix: "add both `{ id: merged }` and `{ id: closed }`".to_string(),
+            });
+        }
+        if g.ask == Some(AskPolicy::Always) || !g.approvers.is_empty() {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::ExternalOptions,
+                span: node.common.span,
+                node: Some(id.clone()),
+                message: format!(
+                    "external gate `{id}` cannot declare `ask: always` or `approvers`"
+                ),
+                fix: "remove `ask: always` and `approvers`; the forge enforces PR approval rules"
+                    .to_string(),
+            });
+        }
+    }
+
+    // `recommender-matches`
+    if let Some((span, rec_id)) = &g.recommended_by {
+        if let Some(rec_node) = workflow.nodes.get(rec_id) {
+            let has_rec_output = rec_node
+                .declared_outputs()
+                .values()
+                .any(|ty| *ty == OutputType::Document(DocumentKind::Recommendation));
+            let is_earlier = checked.ancestors(id).contains(rec_id);
+            if !has_rec_output || !is_earlier {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::RecommenderMatches,
+                    span: *span,
+                    node: Some(id.clone()),
+                    message: format!("`recommended_by: {rec_id}` must name an earlier node with a `recommendation` output"),
+                    fix: format!("declare `outputs: {{ recommendation: recommendation }}` on `{rec_id}` before `{id}`"),
+                });
+            }
+        }
+    }
+
+    // `fits-has-ceiling` and `bounded-routes` on gate options.
+    let any_fits = g.options.iter().any(|o| o.fits.is_some());
+    if any_fits {
+        if let Some(last) = g.options.last() {
+            if last.fits.is_some() || last.requires.is_some() || last.to.is_some() {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::FitsHasCeiling,
+                    span: last.span,
+                    node: Some(id.clone()),
+                    message: format!(
+                        "last option `{}` of gate `{id}` with `fits` must be an unconditional ceiling (no `fits`, `requires`, or `to`)",
+                        last.id
+                    ),
+                    fix: "make the last option unconditional so reopening always has a landing option".to_string(),
+                });
+            }
+        }
+    }
+
+    let non_human_can_answer = g.recommended_by.is_some() || g.external.is_some();
+    for opt in &g.options {
+        if opt.to.is_some() && opt.fits.is_some() {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::BoundedRoutes,
+                span: opt.span,
+                node: Some(id.clone()),
+                message: format!(
+                    "option `{}` on gate `{id}` cannot carry both `to` and `fits`",
+                    opt.id
+                ),
+                fix: "remove `fits` from route-back options".to_string(),
+            });
+        }
+        let expiry_targets_opt = g.on_expiry.as_ref().is_some_and(|(_, eo)| eo == &opt.id);
+        if opt.to.is_some() && (non_human_can_answer || expiry_targets_opt) && opt.max.is_none() {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::BoundedRoutes,
+                span: opt.span,
+                node: Some(id.clone()),
+                message: format!(
+                    "option `{}` on gate `{id}` has `to` and can be taken automatically without `max`",
+                    opt.id
+                ),
+                fix: "add `max: <n>` to bound automatic rounds".to_string(),
+            });
+        }
+    }
+}
+
+fn check_failure_routed(
+    id: &NodeId,
+    node: &Node,
+    workflow: &Workflow,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let possible = possible_workflow_failures(node);
+    for kind in possible {
+        if !kind.requires_workflow_route() {
+            continue;
+        }
+        let has_route = node.common.on_failure.contains_key(kind.as_str())
+            || node.common.on_failure.contains_key("*")
+            || workflow.defaults.on_failure.contains_key(kind.as_str())
+            || workflow.defaults.on_failure.contains_key("*");
+        if !has_route {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::FailureRouted,
+                span: node.common.span,
+                node: Some(id.clone()),
+                message: format!(
+                    "node `{id}` can produce `{}` failure with no route in `on_failure` or `defaults.on_failure`",
+                    kind.as_str()
+                ),
+                fix: format!("add `{}: ask` (or a `retry`/`to` route) or `\"*\": ask` under `on_failure`", kind.as_str()),
+            });
+        }
+    }
+}
+
+fn possible_workflow_failures(node: &Node) -> Vec<FailureKind> {
+    match &node.kind {
+        NodeKind::Agent(a) => {
+            let mut out = vec![FailureKind::Session];
+            if !a.outputs.is_empty() {
+                out.push(FailureKind::Document);
+            }
+            if !a.criteria.is_empty() {
+                out.push(FailureKind::Criteria);
+                if a.criteria.iter().any(
+                    |c| matches!(c, NodeCriterion::Expect { raw, .. } if raw.contains("open(")),
+                ) {
+                    out.push(FailureKind::Findings);
+                }
+            }
+            if a.permissions == PermissionsMode::Edit {
+                out.extend([
+                    FailureKind::Guards,
+                    FailureKind::Scope,
+                    FailureKind::Protected,
+                    FailureKind::Silenced,
+                ]);
+            }
+            if a.environment.is_some() {
+                out.push(FailureKind::Infra);
+            }
+            out
+        }
+        NodeKind::Command(c) => {
+            let mut out = vec![FailureKind::Command];
+            if c.permissions == PermissionsMode::Edit {
+                out.extend([
+                    FailureKind::Guards,
+                    FailureKind::Scope,
+                    FailureKind::Protected,
+                    FailureKind::Silenced,
+                ]);
+            }
+            if c.environment.is_some() {
+                out.push(FailureKind::Infra);
+            }
+            out
+        }
+        NodeKind::Tasks(t) => {
+            let mut out = vec![
+                FailureKind::Session,
+                FailureKind::Criteria,
+                FailureKind::Guards,
+                FailureKind::Scope,
+                FailureKind::Protected,
+                FailureKind::Silenced,
+                FailureKind::Merge,
+            ];
+            if t.environment.is_some() {
+                out.push(FailureKind::Infra);
+            }
+            out
+        }
+        NodeKind::PullRequest(_) => vec![FailureKind::Forge],
+        NodeKind::Gate(_) | NodeKind::Call(_) => Vec::new(),
+    }
+}
+
+type GateAssignment = BTreeMap<NodeId, OptionId>;
+
+fn enumerate_gate_combinations(
+    workflow: &Workflow,
+    diags: &mut Vec<CheckDiagnostic>,
+) -> Vec<GateAssignment> {
+    let mut gates: Vec<(&NodeId, Vec<OptionId>)> = Vec::new();
+    for (id, node) in &workflow.nodes {
+        if let NodeKind::Gate(g) = &node.kind {
+            // Only forward options (without `to`) determine which forward walk is taken.
+            let forward_opts: Vec<OptionId> = g
+                .options
+                .iter()
+                .filter(|o| o.to.is_none())
+                .map(|o| o.id.clone())
+                .collect();
+            if !forward_opts.is_empty() {
+                gates.push((id, forward_opts));
+            }
+        }
+    }
+
+    let mut total: usize = 1;
+    for (_, opts) in &gates {
+        total = total.saturating_mul(opts.len());
+        if total > MAX_GATE_COMBINATIONS {
+            let names: Vec<&str> = gates.iter().map(|(id, _)| id.as_str()).collect();
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::GateCombinations,
+                span: SourceSpan::default(),
+                node: None,
+                message: format!(
+                    "gate combinations exceed {MAX_GATE_COMBINATIONS} (multiplying gates: {})",
+                    names.join(", ")
+                ),
+                fix: "reduce the number of gates or options, or fix child gates in `call.gates`"
+                    .to_string(),
+            });
+            return vec![BTreeMap::new()];
+        }
+    }
+
+    let mut combos = vec![BTreeMap::new()];
+    for (gid, opts) in gates {
+        let mut next = Vec::with_capacity(combos.len() * opts.len());
+        for base in &combos {
+            for opt in &opts {
+                let mut cloned = base.clone();
+                cloned.insert(gid.clone(), opt.clone());
+                next.push(cloned);
+            }
+        }
+        combos = next;
+    }
+    combos
+}
+
+fn compute_walk_for_assignment(
+    workflow: &Workflow,
+    checked: &CheckedWorkflow,
+    assignment: &GateAssignment,
+) -> BTreeSet<NodeId> {
+    let mut env = MapValueEnv::default();
+    for (gid, opt) in assignment {
+        env.values.insert(
+            format!("gates.{}", gid.as_str()),
+            ExprValue::Text(opt.as_str().to_string()),
+        );
+    }
+
+    let mut in_walk = BTreeSet::new();
+    for id in &checked.topo_order {
+        let Some(node) = workflow.nodes.get(id) else {
+            continue;
+        };
+        if node.common.standby || node.is_invariant() {
+            continue;
+        }
+        if let Some((_, when_expr, _)) = &node.common.when {
+            if let Ok(Some(ExprValue::Bool(false))) = eval_expr(when_expr, &env) {
+                continue;
+            }
+        }
+        // Inherit exclusion through required reads.
+        let reqs = required_read_nodes(node);
+        if reqs.iter().any(|dep| !in_walk.contains(dep)) {
+            continue;
+        }
+        in_walk.insert(id.clone());
+    }
+    in_walk
+}
+
+fn check_routes(
+    workflow: &Workflow,
+    checked: &CheckedWorkflow,
+    gate_combos: &[GateAssignment],
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let mut standby_senders: BTreeMap<NodeId, Vec<(NodeId, SourceSpan)>> = BTreeMap::new();
+
+    for (id, node) in &workflow.nodes {
+        let ancestors = checked.ancestors(id);
+
+        // Failure routes.
+        for (_key, (span, route)) in &node.common.on_failure {
+            if let FailureRoute::To { target, .. } = route {
+                validate_route_target(
+                    id,
+                    target,
+                    *span,
+                    true,
+                    workflow,
+                    checked,
+                    &ancestors,
+                    gate_combos,
+                    &mut standby_senders,
+                    diags,
+                );
+            }
+        }
+
+        // Gate option routes.
+        if let NodeKind::Gate(g) = &node.kind {
+            for opt in &g.options {
+                if let Some((span, target)) = &opt.to {
+                    validate_route_target(
+                        id,
+                        target,
+                        *span,
+                        false,
+                        workflow,
+                        checked,
+                        &ancestors,
+                        gate_combos,
+                        &mut standby_senders,
+                        diags,
+                    );
+                }
+            }
+        }
+    }
+
+    // `standby-ready`: a standby node must not wait on any sender, and its required reads
+    // must be ancestors of EVERY sender that routes to it.
+    for (standby_id, senders) in standby_senders {
+        let Some(standby_node) = workflow.nodes.get(&standby_id) else {
+            continue;
+        };
+        let standby_ancestors = checked.ancestors(&standby_id);
+        let standby_reqs = required_read_nodes(standby_node);
+        for (sender_id, _) in &senders {
+            if standby_ancestors.contains(sender_id) {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::StandbyReady,
+                    span: standby_node.common.span,
+                    node: Some(standby_id.clone()),
+                    message: format!(
+                        "standby node `{standby_id}` depends on `{sender_id}`, which routes to it"
+                    ),
+                    fix: format!(
+                        "remove `{sender_id}` from `after` and `context` of `{standby_id}`; use `context: [failure]` instead"
+                    ),
+                });
+            }
+            let sender_ancestors = checked.ancestors(sender_id);
+            for req in &standby_reqs {
+                if !sender_ancestors.contains(req) {
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::StandbyReady,
+                        span: standby_node.common.span,
+                        node: Some(standby_id.clone()),
+                        message: format!(
+                            "standby node `{standby_id}` requires `{req}`, which sender `{sender_id}` does not depend on"
+                        ),
+                        fix: format!(
+                            "make `{req}` optional (`?`) or ensure `{sender_id}` waits for `{req}`"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_route_target(
+    sender: &NodeId,
+    target: &NodeId,
+    span: SourceSpan,
+    is_failure_route: bool,
+    workflow: &Workflow,
+    checked: &CheckedWorkflow,
+    sender_ancestors: &BTreeSet<NodeId>,
+    gate_combos: &[GateAssignment],
+    standby_senders: &mut BTreeMap<NodeId, Vec<(NodeId, SourceSpan)>>,
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let Some(target_node) = workflow.nodes.get(target) else {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::RouteTargetValid,
+            span,
+            node: Some(sender.clone()),
+            message: format!("route target `{target}` does not exist"),
+            fix: format!("declare node `{target}` or fix the `to:` target"),
+        });
+        return;
+    };
+
+    if target_node.is_invariant() {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::RouteTargetValid,
+            span,
+            node: Some(sender.clone()),
+            message: format!("cannot route to invariant `{target}`"),
+            fix: "route to an earlier node or a `standby: true` repair node".to_string(),
+        });
+        return;
+    }
+
+    if target_node.common.standby {
+        standby_senders
+            .entry(target.clone())
+            .or_default()
+            .push((sender.clone(), span));
+        return;
+    }
+
+    if !sender_ancestors.contains(target) {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::RouteTargetValid,
+            span,
+            node: Some(sender.clone()),
+            message: format!(
+                "route target `{target}` is neither an ancestor of `{sender}` nor a `standby` node"
+            ),
+            fix: format!("route to an earlier node that `{sender}` depends on, or mark `{target}` as `standby: true`"),
+        });
+        return;
+    }
+
+    // `route-target-builds`: no route may target a `tasks` node that the sender waits for
+    // and that reads its plan from another node.
+    if let NodeKind::Tasks(t) = &target_node.kind {
+        if let TaskPlanSource::Ref(plan_ref) = &t.plan {
+            let planner_hint = plan_ref
+                .strip_prefix("nodes.")
+                .and_then(|r| r.split('.').next())
+                .map(|p| format!("route to `{p}` (which writes the plan) or use `plan: self`"))
+                .unwrap_or_else(|| {
+                    "route to the node that writes the plan or use `plan: self`".to_string()
+                });
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::RouteTargetBuilds,
+                span,
+                node: Some(sender.clone()),
+                message: format!(
+                    "cannot route to `tasks` node `{target}` because it reads its plan from `{plan_ref}` and all tasks of that plan are already closed"
+                ),
+                fix: planner_hint,
+            });
+        }
+    }
+
+    // Check target availability across walks.
+    let mut sender_walks = 0usize;
+    let mut target_present_walks = 0usize;
+    for combo in gate_combos {
+        let walk = compute_walk_for_assignment(workflow, checked, combo);
+        if walk.contains(sender) {
+            sender_walks += 1;
+            if walk.contains(target) {
+                target_present_walks += 1;
+            }
+        }
+    }
+    if sender_walks > 0 {
+        if is_failure_route && target_present_walks < sender_walks {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::RouteTargetValid,
+                span,
+                node: Some(sender.clone()),
+                message: format!(
+                    "failure route target `{target}` is outside the walk in some walk where `{sender}` runs"
+                ),
+                fix: "route to a node present on every walk of the sender, or to a `standby: true` repair node".to_string(),
+            });
+        } else if !is_failure_route && target_present_walks == 0 {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::RouteTargetValid,
+                span,
+                node: Some(sender.clone()),
+                message: format!(
+                    "gate option target `{target}` is outside the walk in every walk of gate `{sender}`"
+                ),
+                fix: "remove the unreachable option or point `to:` to a node present in at least one walk".to_string(),
+            });
+        }
+    }
+}
+
+fn check_walks(
+    workflow: &Workflow,
+    checked: &CheckedWorkflow,
+    config: &Config,
+    ctx: &CheckContext,
+    gate_combos: &[GateAssignment],
+    diags: &mut Vec<CheckDiagnostic>,
+) {
+    let mut reported_unsettled: BTreeSet<NodeId> = BTreeSet::new();
+    let mut reported_fits: BTreeSet<(NodeId, OptionId)> = BTreeSet::new();
+    let mut reported_untrusted: BTreeSet<NodeId> = BTreeSet::new();
+    let mut max_walk_visits: u32 = 0;
+
+    for combo in gate_combos {
+        let walk = compute_walk_for_assignment(workflow, checked, combo);
+
+        // 1. `findings-are-settled`: every read-only agent node with no outputs (or reviewer)
+        //    that can post findings must be followed by either an `open(...)` criterion with a
+        //    `findings` route or a gate that shows `findings`.
+        let mut nodes_with_findings_settle: BTreeSet<NodeId> = BTreeSet::new();
+        for id in &walk {
+            let Some(node) = workflow.nodes.get(id) else {
+                continue;
+            };
+            let settles = match &node.kind {
+                NodeKind::Gate(g) => g.shows.iter().any(|r| r.kind == ReadKind::Findings),
+                NodeKind::Agent(a) => a.criteria.iter().any(
+                    |c| matches!(c, NodeCriterion::Expect { raw, .. } if raw.contains("open(")),
+                ),
+                _ => false,
+            };
+            if settles {
+                nodes_with_findings_settle.insert(id.clone());
+            }
+        }
+        for id in &walk {
+            let Some(node) = workflow.nodes.get(id) else {
+                continue;
+            };
+            let can_post_findings = matches!(
+                &node.kind,
+                NodeKind::Agent(a) if a.permissions == PermissionsMode::Read
+                    && a.outputs.is_empty()
+                    && !a.criteria.iter().any(|c| matches!(c, NodeCriterion::Expect { raw, .. } if raw.contains("open(")))
+            );
+            if can_post_findings && !reported_unsettled.contains(id) {
+                let settled_after = nodes_with_findings_settle
+                    .iter()
+                    .any(|s| s == id || checked.ancestors(s).contains(id));
+                if !settled_after {
+                    reported_unsettled.insert(id.clone());
+                    diags.push(CheckDiagnostic {
+                        rule: CheckRule::FindingsAreSettled,
+                        span: node.common.span,
+                        node: Some(id.clone()),
+                        message: format!(
+                            "read-only agent `{id}` can post findings, but no later criterion (`open(...)`) or gate (`shows: [findings]`) settles them on this walk"
+                        ),
+                        fix: "add an `expect: open(\"major\") == 0` criterion or a later gate with `shows: [findings]`".to_string(),
+                    });
+                }
+            }
+        }
+
+        // 2. `fits-reads-on-route`: if an option is standing in this assignment, any non-optional
+        //    `nodes.<x>.<y>` reference inside its `fits` must be in the walk when that option stands.
+        for (gid, standing_opt) in combo {
+            let Some(Node {
+                kind: NodeKind::Gate(g),
+                ..
+            }) = workflow.nodes.get(gid)
+            else {
+                continue;
+            };
+            if let Some(opt) = g.options.iter().find(|o| &o.id == standing_opt) {
+                if let Some((fspan, fexpr, _)) = &opt.fits {
+                    let mut refs = Vec::new();
+                    collect_refs(fexpr, &mut refs);
+                    for r in refs {
+                        if r.root == "nodes" && !r.optional {
+                            if let Some(target_s) = r.segments.first() {
+                                if let Ok(target) = NodeId::parse(target_s) {
+                                    // Skip if guarded by `present(nodes.<target>.<out>?)`.
+                                    let guarded_by_present =
+                                        fexpr_guards_node(fexpr, target.as_str());
+                                    if !guarded_by_present
+                                        && !walk.contains(&target)
+                                        && reported_fits.insert((gid.clone(), opt.id.clone()))
+                                    {
+                                        diags.push(CheckDiagnostic {
+                                            rule: CheckRule::FitsReadsOnRoute,
+                                            span: *fspan,
+                                            node: Some(gid.clone()),
+                                            message: format!(
+                                                "`fits` on option `{}` of gate `{gid}` reads `{target}`, which is not in the walk when `{}` is standing",
+                                                opt.id, opt.id
+                                            ),
+                                            fix: format!(
+                                                "guard with `present(nodes.{target}.<out>?)` or read a node that runs when `{}` stands",
+                                                opt.id
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. `caps-declared`: longest non-human-extended walk must fit in `limits.visits`.
+        let mut visits = u32::try_from(walk.len()).unwrap_or(u32::MAX);
+        for id in &walk {
+            let Some(node) = workflow.nodes.get(id) else {
+                continue;
+            };
+            for (_, (_, route)) in &node.common.on_failure {
+                match route {
+                    FailureRoute::Retry { max } => visits = visits.saturating_add(*max),
+                    FailureRoute::To { target, max } => {
+                        let span_nodes =
+                            if workflow.nodes.get(target).is_some_and(|t| t.common.standby) {
+                                2u32
+                            } else {
+                                let between = walk
+                                    .iter()
+                                    .filter(|n| {
+                                        *n == target
+                                            || *n == id
+                                            || (checked.ancestors(id).contains(*n)
+                                                && checked.ancestors(n).contains(target))
+                                    })
+                                    .count();
+                                u32::try_from(between.max(1)).unwrap_or(1)
+                            };
+                        visits = visits.saturating_add(max.saturating_mul(span_nodes));
+                    }
+                    FailureRoute::Ask => {}
+                }
+            }
+        }
+        max_walk_visits = max_walk_visits.max(visits);
+
+        // 4. `untrusted-safe` profile check before the first `ask: always` human gate.
+        if ctx.profile == CheckProfile::UntrustedSafe {
+            let mut passed_human_gate = false;
+            for id in &checked.topo_order {
+                if !walk.contains(id) {
+                    continue;
+                }
+                let Some(node) = workflow.nodes.get(id) else {
+                    continue;
+                };
+                if let NodeKind::Gate(g) = &node.kind {
+                    let effective_ask = g
+                        .ask
+                        .or(workflow.defaults.ask)
+                        .unwrap_or(config.default_ask);
+                    if effective_ask == AskPolicy::Always && g.external.is_none() {
+                        passed_human_gate = true;
+                    }
+                    continue;
+                }
+                if passed_human_gate {
+                    continue;
+                }
+                if let Some(reason) = untrusted_violation(node, config) {
+                    if reported_untrusted.insert(id.clone()) {
+                        diags.push(CheckDiagnostic {
+                            rule: CheckRule::UntrustedSafe,
+                            span: node.common.span,
+                            node: Some(id.clone()),
+                            message: format!(
+                                "node `{id}` runs before the first `ask: always` human gate under `--profile untrusted-safe`: {reason}"
+                            ),
+                            fix: "move this node after an `ask: always` gate or remove the privileged capability".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if max_walk_visits > config.limits.visits {
+        diags.push(CheckDiagnostic {
+            rule: CheckRule::CapsDeclared,
+            span: SourceSpan::default(),
+            node: None,
+            message: format!(
+                "longest automatic walk needs {max_walk_visits} visits, exceeding `limits.visits` ({})",
+                config.limits.visits
+            ),
+            fix: "lower failure route `max` bounds or raise `limits.visits`".to_string(),
+        });
+    }
+
+    // 5. `menu-can-hold`: every gate must keep at least one option that can be offered.
+    for (id, node) in &workflow.nodes {
+        let NodeKind::Gate(g) = &node.kind else {
+            continue;
+        };
+        if g.options.is_empty() {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::MenuCanHold,
+                span: node.common.span,
+                node: Some(id.clone()),
+                message: format!("gate `{id}` declares no options"),
+                fix: "declare at least one forward option on the gate".to_string(),
+            });
+        } else {
+            let all_permanently_false = g.options.iter().all(|o| {
+                matches!(
+                    o.requires.as_ref().map(|(_, e, _)| e),
+                    Some(Expr::Lit(crate::expr::Literal::Bool(false)))
+                )
+            });
+            if all_permanently_false {
+                diags.push(CheckDiagnostic {
+                    rule: CheckRule::MenuCanHold,
+                    span: node.common.span,
+                    node: Some(id.clone()),
+                    message: format!("every option of gate `{id}` has `requires: false`"),
+                    fix: "keep at least one option offerable".to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn untrusted_violation(node: &Node, config: &Config) -> Option<&'static str> {
+    if !config.hooks.before.is_empty() || !config.hooks.after.is_empty() {
+        return Some("hooks cannot run before the first `ask: always` gate");
+    }
+    match &node.kind {
+        NodeKind::Command(_) => Some("`command` nodes cannot run before a human gate"),
+        NodeKind::Tasks(_) => Some("`tasks` nodes cannot run before a human gate"),
+        NodeKind::PullRequest(_) => Some("`pull_request` nodes cannot run before a human gate"),
+        NodeKind::Agent(a) => {
+            if a.permissions == PermissionsMode::Edit {
+                return Some("`permissions: edit` is forbidden before a human gate");
+            }
+            if !matches!(a.network, Some(NetworkSpec::None)) {
+                return Some("`network` must be `none` before a human gate");
+            }
+            if !a.secrets.is_empty() {
+                return Some("`secrets` are forbidden before a human gate");
+            }
+            if !a.mcp.is_empty() {
+                return Some("`mcp` servers are forbidden before a human gate");
+            }
+            if !a.knowledge_rag.is_empty() {
+                return Some("`knowledge_rag` is forbidden before a human gate");
+            }
+            if a.environment.is_some() {
+                return Some("`environment` is forbidden before a human gate");
+            }
+            if a.context
+                .iter()
+                .any(|r| matches!(r.kind, ReadKind::Command(_)))
+            {
+                return Some("`context: [{ command: ... }]` is forbidden before a human gate");
+            }
+            None
+        }
+        NodeKind::Gate(_) | NodeKind::Call(_) => None,
+    }
+}
+
+fn fexpr_guards_node(expr: &Expr, node_name: &str) -> bool {
+    match expr {
+        Expr::Call { name, args } if name == "present" => args.first().is_some_and(|a| {
+            matches!(
+                a,
+                Expr::Ref(RefPath { root, segments, .. })
+                    if root == "nodes" && segments.first().map(String::as_str) == Some(node_name)
+            )
+        }),
+        Expr::Not(inner) => fexpr_guards_node(inner, node_name),
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            fexpr_guards_node(a, node_name) || fexpr_guards_node(b, node_name)
+        }
+        _ => false,
+    }
+}
+
+fn required_read_nodes(node: &Node) -> BTreeSet<NodeId> {
+    referenced_node_reads(node)
+        .into_iter()
+        .filter_map(|(_, target, optional)| (!optional).then_some(target))
+        .collect()
+}
+
+fn referenced_node_reads(node: &Node) -> Vec<(SourceSpan, NodeId, bool)> {
+    let mut out = Vec::new();
+    let collect_list = |reads: &[crate::workflow::ReadSpec],
+                        acc: &mut Vec<(SourceSpan, NodeId, bool)>| {
+        for r in reads {
+            if let ReadKind::NodeOutput { node, optional, .. } = &r.kind {
+                acc.push((r.span, node.clone(), *optional || r.when.is_some()));
+            }
+        }
+    };
+    match &node.kind {
+        NodeKind::Agent(a) => {
+            collect_list(&a.context, &mut out);
+            if let Some((pspan, PromptSource::Inline(txt))) = &a.prompt {
+                if let Ok(exprs) = extract_templates(txt) {
+                    for e in exprs {
+                        let mut refs = Vec::new();
+                        collect_refs(&e, &mut refs);
+                        for r in refs {
+                            if r.root == "nodes" {
+                                if let Some(ns) = r.segments.first() {
+                                    if let Ok(nid) = NodeId::parse(ns) {
+                                        out.push((*pspan, nid, r.optional));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        NodeKind::Command(c) => collect_list(&c.context, &mut out),
+        NodeKind::Tasks(t) => {
+            collect_list(&t.context, &mut out);
+            if let TaskPlanSource::Ref(plan_ref) = &t.plan {
+                if let Ok(ReadKind::NodeOutput { node, optional, .. }) =
+                    crate::workflow::parse_read_string(plan_ref, t.plan_span)
+                {
+                    out.push((t.plan_span, node, optional));
+                }
+            }
+            if let Some((span, ReadKind::NodeOutput { node, optional, .. })) = &t.spec {
+                out.push((*span, node.clone(), *optional));
+            }
+        }
+        NodeKind::Gate(g) => collect_list(&g.shows, &mut out),
+        NodeKind::Call(_) | NodeKind::PullRequest(_) => {}
+    }
+    out
+}
+
+/// Validates `pack-contents-listed` over a pack manifest, its actual relative file paths,
+/// and the prompt files referenced by its workflows.
+pub fn check_pack_contents(
+    manifest: &PackManifest,
+    actual_files: &BTreeSet<String>,
+    workflow_prompt_files: &[String],
+) -> Result<(), Vec<CheckDiagnostic>> {
+    let mut diags = Vec::new();
+    let mut listed_entries: Vec<&str> = Vec::new();
+    listed_entries.extend(manifest.contents.workflows.iter().map(String::as_str));
+    listed_entries.extend(manifest.contents.prompts.iter().map(String::as_str));
+    listed_entries.extend(manifest.contents.skills.iter().map(String::as_str));
+    listed_entries.extend(manifest.contents.docs.iter().map(String::as_str));
+
+    let covers = |entry: &str, file: &str| -> bool {
+        let trimmed = entry.trim_end_matches('/');
+        file == trimmed || file.starts_with(&format!("{trimmed}/"))
+    };
+
+    for entry in &listed_entries {
+        if !actual_files.iter().any(|f| covers(entry, f)) {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::PackContentsListed,
+                span: SourceSpan::default(),
+                node: None,
+                message: format!(
+                    "pack manifest lists `{entry}`, which matches no file in the pack"
+                ),
+                fix: format!("create `{entry}` or remove it from `pack.yaml`"),
+            });
+        }
+    }
+
+    for file in actual_files {
+        if file == "pack.yaml" {
+            continue;
+        }
+        if !listed_entries.iter().any(|entry| covers(entry, file)) {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::PackContentsListed,
+                span: SourceSpan::default(),
+                node: None,
+                message: format!("pack file `{file}` is not listed in `pack.yaml` `contents`"),
+                fix: format!("add `{file}` (or its parent directory) to `pack.yaml` `contents`"),
+            });
+        }
+    }
+
+    for prompt in workflow_prompt_files {
+        if !manifest.contents.prompts.iter().any(|p| covers(p, prompt)) {
+            diags.push(CheckDiagnostic {
+                rule: CheckRule::PackContentsListed,
+                span: SourceSpan::default(),
+                node: None,
+                message: format!("workflow prompt `{prompt}` is not covered by `contents.prompts`"),
+                fix: format!("move `{prompt}` under a path listed in `contents.prompts`"),
+            });
+        }
+    }
+
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+/// Simulation inputs for [`simulate_walk`] (supporting gate answers, simulated outputs, and major findings).
+#[derive(Debug, Clone, Default)]
+pub struct WalkOptions {
+    pub gates: BTreeMap<NodeId, OptionId>,
+    /// Simulated node output values keyed as `nodes.<node>.<output>`.
+    pub outputs: BTreeMap<String, ExprValue>,
+    /// If true, simulate a major finding on the first review node to show repair routing.
+    pub simulate_major_finding: bool,
+}
+
+/// Step in a simulated workflow walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkEntry {
+    pub node: NodeId,
+    pub note: String,
+    pub offered_options: Vec<OptionId>,
+    pub delivery_invariants: Vec<NodeId>,
+}
+
+/// Output of [`simulate_walk`].
+#[derive(Debug, Clone)]
+pub struct WalkTrace {
+    pub entries: Vec<WalkEntry>,
+    pub final_gates: BTreeMap<NodeId, OptionId>,
+    pub invariants: Vec<NodeId>,
+}
+
+/// Simulates a workflow walk from start to `end`, applying gate answers, forward `fits`
+/// reopenings, optional major-finding repair rounds, delivery-point invariants, and offered menus.
+pub fn simulate_walk(checked: &CheckedWorkflow, opts: &WalkOptions) -> WalkTrace {
+    let wf = &checked.workflow;
+    let mut env = MapValueEnv::default();
+    let mut gates = opts.gates.clone();
+    for (gid, oid) in &gates {
+        env.values.insert(
+            format!("gates.{}", gid.as_str()),
+            ExprValue::Text(oid.as_str().to_string()),
+        );
+    }
+
+    let mut entries = Vec::new();
+    let mut visited: BTreeSet<NodeId> = BTreeSet::new();
+    let mut triggered_finding = false;
+    let mut changed_tree = false;
+
+    // Iteratively run the next ready node in topological order, recomputing walk on reopen.
+    /// Safety cap on simulation loop iterations.
+    const MAX_SIM_STEPS: usize = 256;
+    for _ in 0..MAX_SIM_STEPS {
+        // Evaluate `fits` on all currently standing gates before starting the next node.
+        let gate_ids: Vec<NodeId> = gates.keys().cloned().collect();
+        for gid in gate_ids {
+            let Some(standing) = gates.get(&gid).cloned() else {
+                continue;
+            };
+            let Some(Node {
+                kind: NodeKind::Gate(g),
+                ..
+            }) = wf.nodes.get(&gid)
+            else {
+                continue;
+            };
+            if let Some(pos) = g.options.iter().position(|o| o.id == standing) {
+                if let Some(opt) = g.options.get(pos) {
+                    if let Some((_, fexpr, _)) = &opt.fits {
+                        if let Ok(FitsOutcome::False) = eval_fits(fexpr, &env) {
+                            // Reopen forward to the first later non-`to` option whose `fits` is not False.
+                            for later in g.options.iter().skip(pos + 1) {
+                                if later.to.is_some() {
+                                    continue;
+                                }
+                                let ok = match &later.fits {
+                                    None => true,
+                                    Some((_, le, _)) => {
+                                        !matches!(eval_fits(le, &env), Ok(FitsOutcome::False))
+                                    }
+                                };
+                                if ok {
+                                    gates.insert(gid.clone(), later.id.clone());
+                                    env.values.insert(
+                                        format!("gates.{}", gid.as_str()),
+                                        ExprValue::Text(later.id.as_str().to_string()),
+                                    );
+                                    entries.push(WalkEntry {
+                                        node: gid.clone(),
+                                        note: format!(
+                                            "reopened {standing} -> {} (by fit)",
+                                            later.id
+                                        ),
+                                        offered_options: Vec::new(),
+                                        delivery_invariants: Vec::new(),
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute active walk for current gates.
+        let active_walk = compute_walk_for_assignment(wf, checked, &gates);
+
+        // Skip recommender-only nodes when all gates referencing them are already pinned.
+        let mut skipped_recommenders = BTreeSet::new();
+        for (nid, node) in &wf.nodes {
+            if let NodeKind::Agent(a) = &node.kind {
+                let only_rec_or_fit = !a.outputs.is_empty()
+                    && a.outputs
+                        .values()
+                        .any(|t| *t == OutputType::Document(DocumentKind::Recommendation));
+                if only_rec_or_fit {
+                    let target_gates: Vec<&NodeId> = wf
+                        .nodes
+                        .iter()
+                        .filter_map(|(gid, gn)| match &gn.kind {
+                            NodeKind::Gate(g)
+                                if g.recommended_by.as_ref().is_some_and(|(_, r)| r == nid) =>
+                            {
+                                Some(gid)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let all_pinned = !target_gates.is_empty()
+                        && target_gates.iter().all(|gid| gates.contains_key(*gid));
+                    let has_simulated_output = opts
+                        .outputs
+                        .keys()
+                        .any(|k| k.starts_with(&format!("nodes.{}.", nid.as_str())));
+                    if all_pinned && !has_simulated_output {
+                        skipped_recommenders.insert(nid.clone());
+                    }
+                }
+            }
+        }
+
+        // Find next unvisited node in active walk whose in-walk deps are visited.
+        let next_node = checked.topo_order.iter().find(|id| {
+            active_walk.contains(*id)
+                && !visited.contains(*id)
+                && !skipped_recommenders.contains(*id)
+                && checked
+                    .forward_deps
+                    .get(*id)
+                    .into_iter()
+                    .flat_map(|s| s.iter())
+                    .filter(|d| active_walk.contains(*d) && !skipped_recommenders.contains(*d))
+                    .all(|d| visited.contains(d))
+        });
+
+        let Some(nid) = next_node.cloned() else {
+            break;
+        };
+        let Some(node) = wf.nodes.get(&nid) else {
+            break;
+        };
+
+        // Expose any simulated outputs of this node into `env`.
+        let prefix = format!("nodes.{}.", nid.as_str());
+        for (k, v) in &opts.outputs {
+            if k.starts_with(&prefix) {
+                env.values.insert(k.clone(), v.clone());
+            }
+        }
+
+        let mut offered = Vec::new();
+        let mut delivery_invs = Vec::new();
+        let mut note = String::new();
+
+        match &node.kind {
+            NodeKind::Gate(g) => {
+                for opt in &g.options {
+                    let target_ok = match &opt.to {
+                        None => true,
+                        Some((_, target)) => {
+                            active_walk.contains(target)
+                                || wf.nodes.get(target).is_some_and(|t| t.common.standby)
+                        }
+                    };
+                    if target_ok {
+                        offered.push(opt.id.clone());
+                    }
+                }
+                if g.shows.iter().any(|r| r.kind == ReadKind::Changes) && changed_tree {
+                    delivery_invs.clone_from(&checked.invariants);
+                }
+                if !gates.contains_key(&nid) {
+                    if let Some(first_fwd) = g.options.iter().find(|o| o.to.is_none()) {
+                        gates.insert(nid.clone(), first_fwd.id.clone());
+                        env.values.insert(
+                            format!("gates.{}", nid.as_str()),
+                            ExprValue::Text(first_fwd.id.as_str().to_string()),
+                        );
+                    }
+                }
+                if let Some(chosen) = gates.get(&nid) {
+                    note = format!("gate={chosen}");
+                }
+            }
+            NodeKind::Tasks(t) => {
+                changed_tree = true;
+                note = match &t.plan {
+                    TaskPlanSource::SelfPlan => "tasks (plan: self)".to_string(),
+                    TaskPlanSource::Ref(r) => format!("tasks (plan: {r})"),
+                };
+            }
+            NodeKind::Agent(a) => {
+                if a.permissions == PermissionsMode::Edit {
+                    changed_tree = true;
+                }
+                if !a.runners.is_empty() {
+                    note = format!(
+                        "agent [{}]",
+                        a.runners
+                            .iter()
+                            .map(crate::id::RunnerName::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+            NodeKind::PullRequest(_) => {
+                if changed_tree {
+                    delivery_invs.clone_from(&checked.invariants);
+                }
+                note = "pull_request".to_string();
+            }
+            NodeKind::Command(_) | NodeKind::Call(_) => {}
+        }
+
+        visited.insert(nid.clone());
+        entries.push(WalkEntry {
+            node: nid.clone(),
+            note,
+            offered_options: offered,
+            delivery_invariants: delivery_invs,
+        });
+
+        // Simulate major finding repair round on review node if requested.
+        if opts.simulate_major_finding && !triggered_finding {
+            if let Some((_, FailureRoute::To { target, .. })) =
+                node.common.on_failure.get("findings")
+            {
+                triggered_finding = true;
+                entries.push(WalkEntry {
+                    node: target.clone(),
+                    note: format!("repair triggered by findings on {nid}"),
+                    offered_options: Vec::new(),
+                    delivery_invariants: Vec::new(),
+                });
+                entries.push(WalkEntry {
+                    node: nid.clone(),
+                    note: "re-run after repair".to_string(),
+                    offered_options: Vec::new(),
+                    delivery_invariants: Vec::new(),
+                });
+            }
+        }
+    }
+
+    WalkTrace {
+        entries,
+        final_gates: gates,
+        invariants: checked.invariants.clone(),
+    }
+}

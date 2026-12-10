@@ -12,6 +12,7 @@ This manual documents Yunta from product overview down to technical guarantees. 
 - [Security Model](../SECURITY.md) — threat model, macOS Seatbelt and Linux bubblewrap confinement, egress proxy policy, honest credential-reachability tables, and security disclosure.
 - [Contributing](../CONTRIBUTING.md) — local toolchain, compiler cache setup, tiered verification commands (`quick`, `phase`, `ci`), and code quality standards.
 
-## 3. Expanding manual sections
+## 3. Technical reference
 
-Additional guides, tutorials, architecture explanations, and type-generated references appear here alongside the capabilities they document as each milestone ships.
+- [Workflow Language, Contracts, and Event Store](reference/language.md) — workflow YAML structure, node kinds, typed expressions, static check rules, bundled packs (`starter`, `fragua`), event fold, and SQLite store.
+- Public JSON Schemas live under `schemas/` (`event`, `public-event`, `failure`, `tasks-document`, `spec-document`, `pack-manifest`, `packs-lock`, `receipt`, `rejudgment-receipt`).

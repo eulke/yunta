@@ -5,8 +5,8 @@ This page tracks Yunta's product capabilities as they ship. Every entry reflects
 | Capability | Status | Summary |
 |---|---|---|
 | Workspace tooling, dependency boundaries, smell ratchet, and single-source CI | `Available` | Workspace lints, architectural dependency checks (`xtask deps`), prose and boundary checks (`xtask smells`), doc integrity (`xtask docs`), diff-aware `quick` verification, and generated `.github/workflows/ci.yml`. |
-| Workflow language, static checker, event log, fold/scheduler, and SQLite store | `In progress` | Span-preserving YAML parser, typed expression evaluator, static `check`, pure `fold`/`next` state machine, rebuildable store, and core `starter` and `fragua` packs. |
-| OS confinement, egress proxy, and provider CLI drivers | `Planned` | macOS Seatbelt and Linux bubblewrap backends, per-session proxy, session MCP bridge, and Claude Code, Codex, and Antigravity protocol drivers with quota handover. |
+| Workflow language, static checker, event log, fold/scheduler, and SQLite store | `Available` | Span-preserving `saphyr` YAML parser, typed expression evaluator, static `check` across 21 rules, pure `fold`/`next` state machine, session contract builder, WAL SQLite + content-addressed blob store, JSON Schemas, and core `starter` and `fragua` packs. |
+| OS confinement, egress proxy, and provider CLI drivers | `In progress` | macOS Seatbelt and Linux bubblewrap backends, per-session proxy, session MCP bridge, and Claude Code, Codex, and Antigravity protocol drivers with quota handover. |
 | Execution engine, hermetic workspaces, daemon, CLI, and MCP server | `Planned` | Worktree leases, prompt compilation, tiered closing and delivery judgments, gate notes, JSON-RPC daemon, CLI, and MCP server. |
 | Interactive terminal UI and cross-platform Windows client | `Planned` | Full-screen terminal interface built on Surco and Windows native remote client. |
 | Team server, authentication, organization policies, and container deployment | `Planned` | HTTPS/WebSocket API, RBAC, policy layers and ceilings, key-through-gateway mode, and rootless container images. |

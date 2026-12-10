@@ -1,0 +1,1152 @@
+//! Closed append-only event log types, coarse public events, structured failures,
+//! and the public JSON Schema registry.
+//!
+//! Every [`Failure`] variant carries typed data and explicitly declares who routes
+//! it (`Workflow` vs `Engine`), which `check` reads directly so mechanical failure
+//! coverage never drifts from the event model.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+use crate::document::{
+    DocumentKind, FindingLocation, FindingSeverity, PackManifest, PacksLock, Part, Passage,
+    Receipt, RejudgmentReceipt, SpecDocument, TasksDocument, TokenTotals,
+};
+use crate::id::{
+    DecisionId, Digest, EnvName, FindingId, GateId, LeaseEpoch, LeaseId, NodePath, OptionId,
+    OutputName, ProjectId, ProviderId, RunId, RunnerName, Seq, SessionId, SourceId, StepId, TaskId,
+    Timestamp, WorkerId, WorkflowName,
+};
+
+/// Lifecycle state of a run derived by folding the event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Running,
+    Waiting,
+    Stopped,
+    Finished,
+    Closed,
+}
+
+impl RunStatus {
+    /// Whether this state is terminal (no further events may be appended).
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Finished | Self::Closed)
+    }
+}
+
+/// Typed reason a run entered [`RunStatus::Stopped`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopReason {
+    Person,
+    Cap { cap: CapKind },
+    ProviderLimit { come_back_at: Timestamp },
+    QuotaExhausted,
+    Authentication,
+    EngineFault { fault_id: String },
+}
+
+/// Terminal outcome of a finished run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Delivered,
+    NoChanges,
+}
+
+/// Who initiated an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    Person,
+    Agent,
+    Bridge,
+    Schedule,
+    Engine,
+    System,
+}
+
+/// Which client interface originated an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    Cli,
+    Tui,
+    Mcp,
+    Web,
+    Desktop,
+    Bridge,
+    Engine,
+}
+
+/// Actor metadata attached to every event envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Actor {
+    pub kind: ActorKind,
+    pub id: String,
+    pub via: Surface,
+    #[serde(default)]
+    pub relayed_by: Option<String>,
+}
+
+impl Actor {
+    /// Engine actor helper for internal transitions.
+    pub fn engine() -> Self {
+        Self {
+            kind: ActorKind::Engine,
+            id: "engine".to_string(),
+            via: Surface::Engine,
+            relayed_by: None,
+        }
+    }
+
+    /// Person actor helper for tests and examples.
+    pub fn person(id: impl Into<String>, via: Surface) -> Self {
+        Self {
+            kind: ActorKind::Person,
+            id: id.into(),
+            via,
+            relayed_by: None,
+        }
+    }
+}
+
+/// Append-only event envelope stored per run in `(run, seq)` order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Event {
+    pub run: RunId,
+    pub seq: Seq,
+    pub at: Timestamp,
+    pub actor: Actor,
+    pub body: EventBody,
+}
+
+/// Who routes a given [`FailureKind`]. `check` reads this directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureRouteOwner {
+    /// Workflow `on_failure` (node or `defaults`) must declare a route.
+    Workflow,
+    /// Engine owns the transition (workflow does not declare it).
+    Engine,
+    /// Engine applies built-in recovery/fallback first, then falls back to workflow route.
+    EngineThenWorkflow,
+}
+
+/// Closed set of failure discriminants matching `on_failure` keys.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Criteria,
+    Guards,
+    Scope,
+    Protected,
+    Silenced,
+    Document,
+    Findings,
+    Notes,
+    Command,
+    Merge,
+    Forge,
+    Session,
+    Contested,
+    Cap,
+    Checkout,
+    Interrupted,
+    Infra,
+}
+
+impl FailureKind {
+    /// Canonical `on_failure` key name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Criteria => "criteria",
+            Self::Guards => "guards",
+            Self::Scope => "scope",
+            Self::Protected => "protected",
+            Self::Silenced => "silenced",
+            Self::Document => "document",
+            Self::Findings => "findings",
+            Self::Notes => "notes",
+            Self::Command => "command",
+            Self::Merge => "merge",
+            Self::Forge => "forge",
+            Self::Session => "session",
+            Self::Contested => "contested",
+            Self::Cap => "cap",
+            Self::Checkout => "checkout",
+            Self::Interrupted => "interrupted",
+            Self::Infra => "infra",
+        }
+    }
+
+    /// Parses an `on_failure` key into a [`FailureKind`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "criteria" => Some(Self::Criteria),
+            "guards" => Some(Self::Guards),
+            "scope" => Some(Self::Scope),
+            "protected" => Some(Self::Protected),
+            "silenced" => Some(Self::Silenced),
+            "document" => Some(Self::Document),
+            "findings" => Some(Self::Findings),
+            "notes" => Some(Self::Notes),
+            "command" => Some(Self::Command),
+            "merge" => Some(Self::Merge),
+            "forge" => Some(Self::Forge),
+            "session" => Some(Self::Session),
+            "contested" => Some(Self::Contested),
+            "cap" => Some(Self::Cap),
+            "checkout" => Some(Self::Checkout),
+            "interrupted" => Some(Self::Interrupted),
+            "infra" => Some(Self::Infra),
+            _ => None,
+        }
+    }
+
+    /// Declares who owns routing for this failure kind.
+    pub fn routed_by(self) -> FailureRouteOwner {
+        match self {
+            Self::Criteria
+            | Self::Guards
+            | Self::Scope
+            | Self::Protected
+            | Self::Silenced
+            | Self::Document
+            | Self::Findings
+            | Self::Command
+            | Self::Merge
+            | Self::Forge => FailureRouteOwner::Workflow,
+            Self::Session | Self::Infra => FailureRouteOwner::EngineThenWorkflow,
+            Self::Notes | Self::Contested | Self::Cap | Self::Checkout | Self::Interrupted => {
+                FailureRouteOwner::Engine
+            }
+        }
+    }
+
+    /// Whether `check` requires a route in `on_failure` (or `defaults.on_failure`) when a node can produce it.
+    pub fn requires_workflow_route(self) -> bool {
+        matches!(
+            self.routed_by(),
+            FailureRouteOwner::Workflow | FailureRouteOwner::EngineThenWorkflow
+        )
+    }
+}
+
+/// Specific cause of a `session` failure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum SessionFailureCause {
+    Died,
+    Silent,
+    RefusedAuthentication,
+    RefusedModel,
+    RefusedFinal { detail: String },
+    Unreachable,
+    QuotaExhausted,
+    ContextExhausted,
+    Limit { come_back_at: Timestamp },
+}
+
+/// Resource cap discriminant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CapKind {
+    Tokens,
+    WallTime,
+    Visits,
+    Depth,
+    Memory,
+    Processes,
+    Disk,
+}
+
+/// Structured note identity referenced by `notes` failures and `note_answered`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct NoteKey {
+    pub decision: DecisionId,
+    pub part: Part,
+    #[serde(default)]
+    pub passage: Option<Passage>,
+    pub author: String,
+}
+
+/// Closed typed failure enum carried by `node_failed`. Never text-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Failure {
+    Criteria {
+        red: Vec<String>,
+    },
+    Guards {
+        red: Vec<String>,
+    },
+    Scope {
+        paths: Vec<String>,
+    },
+    Protected {
+        paths: Vec<(String, String)>,
+    },
+    Silenced {
+        lines: Vec<String>,
+    },
+    Document {
+        output: OutputName,
+        problems: Vec<String>,
+    },
+    Findings {
+        severity: FindingSeverity,
+        open_count: u32,
+    },
+    Notes {
+        unanswered: Vec<NoteKey>,
+    },
+    Command {
+        exit_code: Option<i32>,
+        rule: Option<String>,
+        output: Option<Digest>,
+    },
+    Merge {
+        conflicts: Vec<String>,
+        broken_criteria: Vec<String>,
+    },
+    Forge {
+        action: String,
+        response: String,
+        no_changes: bool,
+    },
+    Session {
+        cause: SessionFailureCause,
+    },
+    Contested {
+        criterion: String,
+        reason: String,
+    },
+    Cap {
+        cap: CapKind,
+        used: u64,
+        allowed: u64,
+    },
+    Checkout {
+        expected: String,
+        found: String,
+    },
+    Interrupted {
+        step: StepId,
+        network: Vec<String>,
+        secrets: Vec<String>,
+    },
+    Infra {
+        detail: String,
+        retries: u32,
+    },
+}
+
+impl Failure {
+    /// Returns the [`FailureKind`] discriminant for routing and checking.
+    pub fn kind(&self) -> FailureKind {
+        match self {
+            Self::Criteria { .. } => FailureKind::Criteria,
+            Self::Guards { .. } => FailureKind::Guards,
+            Self::Scope { .. } => FailureKind::Scope,
+            Self::Protected { .. } => FailureKind::Protected,
+            Self::Silenced { .. } => FailureKind::Silenced,
+            Self::Document { .. } => FailureKind::Document,
+            Self::Findings { .. } => FailureKind::Findings,
+            Self::Notes { .. } => FailureKind::Notes,
+            Self::Command { .. } => FailureKind::Command,
+            Self::Merge { .. } => FailureKind::Merge,
+            Self::Forge { .. } => FailureKind::Forge,
+            Self::Session { .. } => FailureKind::Session,
+            Self::Contested { .. } => FailureKind::Contested,
+            Self::Cap { .. } => FailureKind::Cap,
+            Self::Checkout { .. } => FailureKind::Checkout,
+            Self::Interrupted { .. } => FailureKind::Interrupted,
+            Self::Infra { .. } => FailureKind::Infra,
+        }
+    }
+}
+
+/// Phase in which a criterion was judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CriterionPhase {
+    Base,
+    Proof,
+    Head,
+    Delivered,
+}
+
+/// Result of judging one criterion or guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CriterionVerdict {
+    Green,
+    Red { exit_code: i32 },
+    NoResult { cause: String },
+    Skipped { reason: String },
+}
+
+/// Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CriterionJudgment {
+    pub name: String,
+    pub verdict: CriterionVerdict,
+    #[serde(default)]
+    pub output: Option<Digest>,
+    pub duration_ms: u64,
+    pub reused: bool,
+    pub phase: CriterionPhase,
+    #[serde(default)]
+    pub red_on_base: bool,
+}
+
+/// Closed set of decision kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    Gate,
+    Questions,
+    Scope,
+    Contest,
+    JudgeChange,
+    Failure,
+    Cap,
+    Reopen,
+}
+
+/// One option offered (or withheld with reason) on an opened decision menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionOption {
+    pub id: OptionId,
+    pub label: String,
+    pub offered: bool,
+    #[serde(default)]
+    pub withheld_reason: Option<String>,
+    #[serde(default)]
+    pub to: Option<NodePath>,
+}
+
+/// How a decision was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionResolutionHow {
+    Person,
+    Recommendation,
+    Fit,
+    Start,
+    Forge,
+    Rule,
+    Expiry,
+}
+
+/// Kind of scheduled deadline that fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadlineKind {
+    DecisionExpiry,
+    ComeBack,
+    RetryWait,
+    ParkAffinity,
+    PreemptGrace,
+}
+
+/// Hook lifecycle moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HookMoment {
+    Before,
+    After,
+    Failed,
+    Finished,
+    Attention,
+}
+
+/// Outcome of a hook step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HookResult {
+    Passed,
+    Failed { exit_code: i32 },
+    TimedOut,
+    Interrupted,
+}
+
+/// Classification of a flaky test diagnosis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlakeClass {
+    InfraFlake,
+    PreexistingBaseFlake,
+    NewCriterionFlake,
+}
+
+/// Kind of federated knowledge consultation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeOp {
+    DocGet,
+    IndexSearch,
+    RagSearch,
+}
+
+/// Status of a federated knowledge consultation (only `Ok` replays as cached hit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeStatus {
+    Ok,
+    Timeout,
+    Error,
+}
+
+/// Reason a remote worker lease ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerReleaseReason {
+    Completed,
+    Parked,
+    Preempted,
+}
+
+/// Read binding recorded when a node visit starts (`visit_number`, `digest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadBinding {
+    pub read: String,
+    pub visit: u32,
+    pub digest: Digest,
+}
+
+/// Closed set of run event bodies stored in the append-only log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EventBody {
+    RunCreated {
+        project: ProjectId,
+        workflow: WorkflowName,
+        workflow_digest: Digest,
+        config: Box<Config>,
+        base_sha: String,
+        #[serde(default)]
+        inputs: BTreeMap<String, String>,
+        #[serde(default)]
+        given_gates: BTreeMap<GateId, OptionId>,
+    },
+    RunStopped {
+        reason: StopReason,
+    },
+    RunResumed {
+        #[serde(default)]
+        runner_override: Option<RunnerName>,
+    },
+    RunFinished {
+        outcome: RunOutcome,
+        receipt: Digest,
+    },
+    RunClosed,
+    GrantRecorded {
+        cap: CapKind,
+        amount: u64,
+    },
+    NodeStarted {
+        node: NodePath,
+        visit: u32,
+        base_commit: String,
+        #[serde(default)]
+        reads: Vec<ReadBinding>,
+        #[serde(default)]
+        owed_by_route: Option<Seq>,
+        #[serde(default)]
+        run_changed_digest: Option<Digest>,
+    },
+    NodeFinished {
+        node: NodePath,
+        visit: u32,
+        #[serde(default)]
+        outputs: BTreeMap<OutputName, serde_json::Value>,
+    },
+    NodeFailed {
+        node: NodePath,
+        visit: u32,
+        failure: Failure,
+        #[serde(default)]
+        retry_at: Option<Timestamp>,
+    },
+    NodeRouted {
+        from: NodePath,
+        to: NodePath,
+        round: u32,
+        rule: String,
+    },
+    SessionOpened {
+        session: SessionId,
+        node: NodePath,
+        visit: u32,
+        provider: ProviderId,
+        model: String,
+        #[serde(default)]
+        resume_handle: Option<String>,
+    },
+    TurnStarted {
+        session: SessionId,
+        step: StepId,
+        #[serde(default)]
+        carried_messages: Vec<Digest>,
+    },
+    MessageAccepted {
+        session: SessionId,
+        text: Digest,
+        interrupt: bool,
+    },
+    TurnFinished {
+        session: SessionId,
+        usage: TokenTotals,
+        stop_reason: String,
+    },
+    SessionClosed {
+        session: SessionId,
+        reason: String,
+        #[serde(default)]
+        hosts_used: Vec<String>,
+    },
+    SessionLost {
+        session: SessionId,
+        cause: String,
+    },
+    CapabilityDegraded {
+        session: SessionId,
+        capability: String,
+        why: String,
+    },
+    ToolRefused {
+        session: SessionId,
+        tool: String,
+        rule: String,
+    },
+    DocumentAccepted {
+        node: NodePath,
+        visit: u32,
+        output: OutputName,
+        doc_kind: DocumentKind,
+        digest: Digest,
+        #[serde(default)]
+        session: Option<SessionId>,
+    },
+    TaskStarted {
+        node: NodePath,
+        task: TaskId,
+        attempt: u32,
+        base_commit: String,
+    },
+    JudgmentStarted {
+        step: StepId,
+        node: NodePath,
+        #[serde(default)]
+        task: Option<TaskId>,
+        phase: CriterionPhase,
+    },
+    CriteriaJudged {
+        step: StepId,
+        node: NodePath,
+        #[serde(default)]
+        task: Option<TaskId>,
+        results: Vec<CriterionJudgment>,
+    },
+    DeliveryJudged {
+        step: StepId,
+        commit: String,
+        delivery_point: String,
+        results: Vec<CriterionJudgment>,
+    },
+    TaskClosed {
+        node: NodePath,
+        task: TaskId,
+        passed: bool,
+        #[serde(default)]
+        commit: Option<String>,
+    },
+    CriterionContested {
+        node: NodePath,
+        task: Option<TaskId>,
+        criterion: String,
+        reason: String,
+    },
+    ContestResolved {
+        decision: DecisionId,
+        accepted_criterion: Option<String>,
+    },
+    ScopeRequested {
+        session: SessionId,
+        paths: Vec<String>,
+        reason: String,
+    },
+    ScopeDecided {
+        session: SessionId,
+        granted: bool,
+        by: String,
+    },
+    TreeAudited {
+        node: NodePath,
+        changed_paths: Vec<String>,
+        out_of_scope: Vec<String>,
+        silencers: Vec<String>,
+    },
+    FindingPosted {
+        id: FindingId,
+        node: NodePath,
+        severity: FindingSeverity,
+        title: String,
+        location: FindingLocation,
+    },
+    FindingUpdated {
+        id: FindingId,
+        detail: String,
+    },
+    FindingAnswered {
+        id: FindingId,
+        session: SessionId,
+        answer: Digest,
+    },
+    FindingWithdrawn {
+        id: FindingId,
+        reason: String,
+    },
+    FindingSettled {
+        id: FindingId,
+        how: String,
+    },
+    DecisionOpened {
+        decision: DecisionId,
+        decision_kind: DecisionKind,
+        node: NodePath,
+        menu: Vec<DecisionOption>,
+        #[serde(default)]
+        commit: Option<String>,
+        #[serde(default)]
+        expires_at: Option<Timestamp>,
+        #[serde(default)]
+        parked_session: Option<SessionId>,
+        #[serde(default)]
+        discarded_auto: Option<String>,
+    },
+    DecisionNoted {
+        decision: DecisionId,
+        part: Part,
+        #[serde(default)]
+        passage: Option<Passage>,
+        /// `None` indicates the author retracted the note.
+        #[serde(default)]
+        text: Option<Digest>,
+    },
+    NoteAnswered {
+        note: NoteKey,
+        session: SessionId,
+        #[serde(default)]
+        task: Option<TaskId>,
+        followed: bool,
+        text: Digest,
+    },
+    DecisionResolved {
+        decision: DecisionId,
+        option: OptionId,
+        #[serde(default)]
+        text: Option<Digest>,
+        how: DecisionResolutionHow,
+    },
+    TreeLeased {
+        lease_id: LeaseId,
+        tree: String,
+        commit: String,
+        writable: bool,
+        warm: bool,
+    },
+    TreeReleased {
+        lease_id: LeaseId,
+        tree: String,
+    },
+    BranchBound {
+        branch_name: String,
+        remote: String,
+    },
+    BranchRebound {
+        old_branch: String,
+        new_branch: String,
+    },
+    CommitRecorded {
+        sha: String,
+        node: NodePath,
+        #[serde(default)]
+        task: Option<TaskId>,
+        step: StepId,
+    },
+    WorkerLeased {
+        worker_id: WorkerId,
+        lease_epoch: LeaseEpoch,
+    },
+    WorkerReleased {
+        worker_id: WorkerId,
+        lease_epoch: LeaseEpoch,
+        reason: WorkerReleaseReason,
+    },
+    WorkerLost {
+        worker_id: WorkerId,
+        lease_epoch: LeaseEpoch,
+        cause: String,
+    },
+    CheckpointSaved {
+        digest: Digest,
+    },
+    EnvironmentProvisioned {
+        env_name: EnvName,
+        endpoints: BTreeMap<String, String>,
+    },
+    EnvironmentReleased {
+        env_name: EnvName,
+        reason: String,
+    },
+    FlakeDiagnosed {
+        command: String,
+        classification: FlakeClass,
+    },
+    KnowledgeConsulted {
+        node: NodePath,
+        visit: u32,
+        step: StepId,
+        source_id: SourceId,
+        op: KnowledgeOp,
+        query_digest: Digest,
+        result_digest: Digest,
+        item_count: u32,
+        status: KnowledgeStatus,
+    },
+    PullRequestOpened {
+        number: u64,
+        url: String,
+        receipt: Digest,
+    },
+    PullRequestChanged {
+        number: u64,
+        state: String,
+        #[serde(default)]
+        receipt: Option<Digest>,
+        #[serde(default)]
+        reviewer: Option<String>,
+    },
+    HookStarted {
+        moment: HookMoment,
+        step: StepId,
+    },
+    HookRan {
+        moment: HookMoment,
+        step: StepId,
+        result: HookResult,
+        continued: bool,
+    },
+    HostSuspended {
+        from: Timestamp,
+        until: Timestamp,
+    },
+    DeadlineReached {
+        source_seq: Seq,
+        deadline_kind: DeadlineKind,
+    },
+    EngineFault {
+        fault_id: String,
+        detail: String,
+    },
+    /// Forward-compatibility placeholder for event kinds written by newer builds.
+    /// Runs containing `Unknown` can be inspected but never driven.
+    Unknown {
+        original_kind: String,
+        payload: serde_json::Value,
+    },
+}
+
+impl EventBody {
+    /// Returns the stable `snake_case` discriminant name stored in the SQLite `events.kind` column.
+    pub fn kind_name(&self) -> &str {
+        match self {
+            Self::RunCreated { .. } => "run_created",
+            Self::RunStopped { .. } => "run_stopped",
+            Self::RunResumed { .. } => "run_resumed",
+            Self::RunFinished { .. } => "run_finished",
+            Self::RunClosed => "run_closed",
+            Self::GrantRecorded { .. } => "grant_recorded",
+            Self::NodeStarted { .. } => "node_started",
+            Self::NodeFinished { .. } => "node_finished",
+            Self::NodeFailed { .. } => "node_failed",
+            Self::NodeRouted { .. } => "node_routed",
+            Self::SessionOpened { .. } => "session_opened",
+            Self::TurnStarted { .. } => "turn_started",
+            Self::MessageAccepted { .. } => "message_accepted",
+            Self::TurnFinished { .. } => "turn_finished",
+            Self::SessionClosed { .. } => "session_closed",
+            Self::SessionLost { .. } => "session_lost",
+            Self::CapabilityDegraded { .. } => "capability_degraded",
+            Self::ToolRefused { .. } => "tool_refused",
+            Self::DocumentAccepted { .. } => "document_accepted",
+            Self::TaskStarted { .. } => "task_started",
+            Self::JudgmentStarted { .. } => "judgment_started",
+            Self::CriteriaJudged { .. } => "criteria_judged",
+            Self::DeliveryJudged { .. } => "delivery_judged",
+            Self::TaskClosed { .. } => "task_closed",
+            Self::CriterionContested { .. } => "criterion_contested",
+            Self::ContestResolved { .. } => "contest_resolved",
+            Self::ScopeRequested { .. } => "scope_requested",
+            Self::ScopeDecided { .. } => "scope_decided",
+            Self::TreeAudited { .. } => "tree_audited",
+            Self::FindingPosted { .. } => "finding_posted",
+            Self::FindingUpdated { .. } => "finding_updated",
+            Self::FindingAnswered { .. } => "finding_answered",
+            Self::FindingWithdrawn { .. } => "finding_withdrawn",
+            Self::FindingSettled { .. } => "finding_settled",
+            Self::DecisionOpened { .. } => "decision_opened",
+            Self::DecisionNoted { .. } => "decision_noted",
+            Self::NoteAnswered { .. } => "note_answered",
+            Self::DecisionResolved { .. } => "decision_resolved",
+            Self::TreeLeased { .. } => "tree_leased",
+            Self::TreeReleased { .. } => "tree_released",
+            Self::BranchBound { .. } => "branch_bound",
+            Self::BranchRebound { .. } => "branch_rebound",
+            Self::CommitRecorded { .. } => "commit_recorded",
+            Self::WorkerLeased { .. } => "worker_leased",
+            Self::WorkerReleased { .. } => "worker_released",
+            Self::WorkerLost { .. } => "worker_lost",
+            Self::CheckpointSaved { .. } => "checkpoint_saved",
+            Self::EnvironmentProvisioned { .. } => "environment_provisioned",
+            Self::EnvironmentReleased { .. } => "environment_released",
+            Self::FlakeDiagnosed { .. } => "flake_diagnosed",
+            Self::KnowledgeConsulted { .. } => "knowledge_consulted",
+            Self::PullRequestOpened { .. } => "pull_request_opened",
+            Self::PullRequestChanged { .. } => "pull_request_changed",
+            Self::HookStarted { .. } => "hook_started",
+            Self::HookRan { .. } => "hook_ran",
+            Self::HostSuspended { .. } => "host_suspended",
+            Self::DeadlineReached { .. } => "deadline_reached",
+            Self::EngineFault { .. } => "engine_fault",
+            Self::Unknown { original_kind, .. } => original_kind.as_str(),
+        }
+    }
+
+    /// Maps an internal event to one of the 12 coarse [`PublicEvent`] transitions if externalizable.
+    pub fn to_public_event(&self) -> Option<PublicEvent> {
+        match self {
+            Self::RunCreated { workflow, .. } => Some(PublicEvent::RunStarted {
+                workflow: workflow.clone(),
+            }),
+            Self::RunStopped { reason } => Some(PublicEvent::RunStopped {
+                reason: reason.clone(),
+            }),
+            Self::RunResumed { .. } => Some(PublicEvent::RunResumed),
+            Self::RunFinished { outcome, receipt } => Some(PublicEvent::RunFinished {
+                outcome: *outcome,
+                receipt: receipt.clone(),
+            }),
+            Self::RunClosed => Some(PublicEvent::RunClosed),
+            Self::NodeStarted { node, visit, .. } => Some(PublicEvent::NodeStarted {
+                node: node.clone(),
+                visit: *visit,
+            }),
+            Self::NodeFinished { node, visit, .. } => Some(PublicEvent::NodeFinished {
+                node: node.clone(),
+                visit: *visit,
+            }),
+            Self::NodeFailed {
+                node,
+                visit,
+                failure,
+                ..
+            } => Some(PublicEvent::NodeFailed {
+                node: node.clone(),
+                visit: *visit,
+                failure_kind: failure.kind(),
+            }),
+            Self::DecisionOpened {
+                decision,
+                decision_kind,
+                node,
+                ..
+            } => Some(PublicEvent::DecisionOpened {
+                decision: decision.clone(),
+                decision_kind: *decision_kind,
+                node: node.clone(),
+            }),
+            Self::DecisionResolved {
+                decision,
+                option,
+                how,
+                ..
+            } => Some(PublicEvent::DecisionResolved {
+                decision: decision.clone(),
+                option: option.clone(),
+                how: *how,
+            }),
+            Self::PullRequestOpened { number, url, .. } => Some(PublicEvent::PullRequestOpened {
+                number: *number,
+                url: url.clone(),
+            }),
+            Self::FindingPosted {
+                id,
+                severity,
+                title,
+                ..
+            } => Some(PublicEvent::FindingPosted {
+                id: id.clone(),
+                severity: *severity,
+                title: title.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The 12 coarse externalizable public events served on the global `public_events` cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PublicEvent {
+    RunStarted {
+        workflow: WorkflowName,
+    },
+    RunStopped {
+        reason: StopReason,
+    },
+    RunResumed,
+    RunFinished {
+        outcome: RunOutcome,
+        receipt: Digest,
+    },
+    RunClosed,
+    NodeStarted {
+        node: NodePath,
+        visit: u32,
+    },
+    NodeFinished {
+        node: NodePath,
+        visit: u32,
+    },
+    NodeFailed {
+        node: NodePath,
+        visit: u32,
+        failure_kind: FailureKind,
+    },
+    DecisionOpened {
+        decision: DecisionId,
+        decision_kind: DecisionKind,
+        node: NodePath,
+    },
+    DecisionResolved {
+        decision: DecisionId,
+        option: OptionId,
+        how: DecisionResolutionHow,
+    },
+    PullRequestOpened {
+        number: u64,
+        url: String,
+    },
+    FindingPosted {
+        id: FindingId,
+        severity: FindingSeverity,
+        title: String,
+    },
+}
+
+impl PublicEvent {
+    /// Returns the stable `snake_case` kind name.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::RunStarted { .. } => "run_started",
+            Self::RunStopped { .. } => "run_stopped",
+            Self::RunResumed => "run_resumed",
+            Self::RunFinished { .. } => "run_finished",
+            Self::RunClosed => "run_closed",
+            Self::NodeStarted { .. } => "node_started",
+            Self::NodeFinished { .. } => "node_finished",
+            Self::NodeFailed { .. } => "node_failed",
+            Self::DecisionOpened { .. } => "decision_opened",
+            Self::DecisionResolved { .. } => "decision_resolved",
+            Self::PullRequestOpened { .. } => "pull_request_opened",
+            Self::FindingPosted { .. } => "finding_posted",
+        }
+    }
+}
+
+/// Returns all public domain JSON Schemas as `(filename, schema_json)` pairs for `cargo xtask schema`.
+pub fn public_schemas() -> Vec<(&'static str, serde_json::Value)> {
+    vec![
+        (
+            "event.schema.json",
+            serde_json::to_value(schemars::schema_for!(Event)).unwrap_or_default(),
+        ),
+        (
+            "public-event.schema.json",
+            serde_json::to_value(schemars::schema_for!(PublicEvent)).unwrap_or_default(),
+        ),
+        (
+            "failure.schema.json",
+            serde_json::to_value(schemars::schema_for!(Failure)).unwrap_or_default(),
+        ),
+        (
+            "tasks-document.schema.json",
+            serde_json::to_value(schemars::schema_for!(TasksDocument)).unwrap_or_default(),
+        ),
+        (
+            "spec-document.schema.json",
+            serde_json::to_value(schemars::schema_for!(SpecDocument)).unwrap_or_default(),
+        ),
+        (
+            "pack-manifest.schema.json",
+            serde_json::to_value(schemars::schema_for!(PackManifest)).unwrap_or_default(),
+        ),
+        (
+            "packs-lock.schema.json",
+            serde_json::to_value(schemars::schema_for!(PacksLock)).unwrap_or_default(),
+        ),
+        (
+            "receipt.schema.json",
+            serde_json::to_value(schemars::schema_for!(Receipt)).unwrap_or_default(),
+        ),
+        (
+            "rejudgment-receipt.schema.json",
+            serde_json::to_value(schemars::schema_for!(RejudgmentReceipt)).unwrap_or_default(),
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_kind_routing_ownership_covers_all_variants() {
+        assert_eq!(FailureKind::Forge.routed_by(), FailureRouteOwner::Workflow);
+        assert_eq!(FailureKind::Checkout.routed_by(), FailureRouteOwner::Engine);
+        assert_eq!(
+            FailureKind::Session.routed_by(),
+            FailureRouteOwner::EngineThenWorkflow
+        );
+        assert!(FailureKind::Criteria.requires_workflow_route());
+        assert!(!FailureKind::Notes.requires_workflow_route());
+    }
+
+    #[test]
+    fn public_schemas_generate_valid_json() {
+        let schemas = public_schemas();
+        assert_eq!(schemas.len(), 9);
+        for (name, val) in schemas {
+            assert!(val.is_object(), "schema {name} should be a JSON object");
+        }
+    }
+}

@@ -1,0 +1,816 @@
+//! WAL-mode SQLite implementation of [`EventStore`].
+//!
+//! Every appended event updates `events`, `public_events`, `runs`, `decisions`,
+//! and run-owned `object_refs` atomically inside one immediate transaction.
+//! [`SqliteStore::rebuild_projections`] reconstructs all run-derived tables from
+//! `events` while leaving pre-run `ingestion` and post-finish `merge_queue`
+//! object roots intact.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use yunta_domain::event::{
+    Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, RunStatus,
+};
+use yunta_domain::fold::{fold, RunState};
+use yunta_domain::id::{
+    DecisionId, Digest, NodePath, ProjectId, RunId, Seq, Timestamp, WorkflowName,
+};
+
+use crate::migrations::migrate;
+use crate::traits::{
+    EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry, PublicEventRow, RunSummary,
+    StoreError,
+};
+
+/// SQLite-backed [`EventStore`] running in WAL mode with cached prepared statements.
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteStore {
+    /// Opens or creates a SQLite store at `path` in WAL mode and runs forward migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        configure_connection(&conn)?;
+        migrate(&mut conn, Some(path))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Opens an in-memory SQLite store for fast unit tests.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory()?;
+        configure_connection(&conn)?;
+        migrate(&mut conn, None)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+        self.conn.lock().map_err(|_| {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
+                "sqlite connection lock poisoned".to_string(),
+            ))
+        })
+    }
+}
+
+fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
+impl EventStore for SqliteStore {
+    fn append(&self, event: &Event) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Check existing run state (enforce gap-free seq and forbid appends to finished/closed runs).
+        let existing: Option<(String, i64)> = tx
+            .prepare("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([event.run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+
+        let expected_seq = match existing {
+            Some((status_s, last_seq)) => {
+                if status_s == "finished" || status_s == "closed" {
+                    return Err(StoreError::RunFinalized {
+                        run: event.run.clone(),
+                    });
+                }
+                u64::try_from(last_seq).unwrap_or(0).saturating_add(1)
+            }
+            None => 1,
+        };
+        if event.seq.get() != expected_seq {
+            return Err(StoreError::SequenceMismatch {
+                run: event.run.clone(),
+                expected: expected_seq,
+                got: event.seq.get(),
+            });
+        }
+
+        let actor_json = serde_json::to_string(&event.actor)?;
+        let body_json = serde_json::to_string(&event.body)?;
+
+        tx.prepare(
+            "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            event.run.as_str(),
+            i64::try_from(event.seq.get()).unwrap_or(i64::MAX),
+            event.at.as_millis(),
+            event.body.kind_name(),
+            actor_json,
+            body_json,
+        ])?;
+
+        if let Some(pub_ev) = event.body.to_public_event() {
+            let pub_json = serde_json::to_string(&pub_ev)?;
+            tx.prepare(
+                "INSERT INTO public_events (at_ms, kind, run_id, body_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![
+                event.at.as_millis(),
+                pub_ev.kind_name(),
+                event.run.as_str(),
+                pub_json,
+            ])?;
+        }
+
+        apply_event_to_projections(&tx, event)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn events_for_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT seq, at_ms, actor_json, body_json
+             FROM events WHERE run_id = ?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([run.as_str()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq_i, at_ms, actor_json, body_json) = row?;
+            let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
+            let actor: Actor = serde_json::from_str(&actor_json)?;
+            let body = deserialize_event_body(&body_json)?;
+            out.push(Event {
+                run: run.clone(),
+                seq,
+                at: Timestamp::from_millis(at_ms),
+                actor,
+                body,
+            });
+        }
+        Ok(out)
+    }
+
+    fn public_events_since(
+        &self,
+        since_position: u64,
+        limit: u32,
+    ) -> Result<Vec<PublicEventRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT position, at_ms, run_id, body_json
+             FROM public_events WHERE position > ?1 ORDER BY position ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(since_position).unwrap_or(i64::MAX),
+                i64::from(limit)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (pos, at_ms, run_s, body_json) = row?;
+            let event: PublicEvent = serde_json::from_str(&body_json)?;
+            out.push(PublicEventRow {
+                position: u64::try_from(pos).unwrap_or(0),
+                at: Timestamp::from_millis(at_ms),
+                run: RunId::parse(run_s)?,
+                event,
+            });
+        }
+        Ok(out)
+    }
+
+    fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms
+             FROM runs ORDER BY run_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (run_s, proj_s, wf_s, status_s, outcome_s, last_seq, created, updated) = row?;
+            out.push(RunSummary {
+                run: RunId::parse(run_s)?,
+                project: ProjectId::parse(proj_s)?,
+                workflow: WorkflowName::parse(wf_s)?,
+                status: parse_run_status(&status_s),
+                outcome: outcome_s.as_deref().and_then(parse_run_outcome),
+                last_seq: u64::try_from(last_seq).unwrap_or(0),
+                created_at: Timestamp::from_millis(created),
+                updated_at: Timestamp::from_millis(updated),
+            });
+        }
+        Ok(out)
+    }
+
+    fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT decision_id, run_id, kind, node_path, opened_at_ms, expires_at_ms
+             FROM decisions ORDER BY decision_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (dec_s, run_s, kind_s, node_s, opened, expires) = row?;
+            let kind: DecisionKind = serde_json::from_str(&format!("\"{kind_s}\""))?;
+            out.push(OpenDecisionRow {
+                decision: DecisionId::parse(dec_s)?,
+                run: RunId::parse(run_s)?,
+                kind,
+                node: NodePath::parse(node_s)?,
+                opened_at: Timestamp::from_millis(opened),
+                expires_at: expires.map(Timestamp::from_millis),
+            });
+        }
+        Ok(out)
+    }
+
+    fn record_object_ref(
+        &self,
+        owner: ObjectRefOwner,
+        owner_id: &str,
+        digest: &Digest,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT OR IGNORE INTO object_refs (owner_kind, owner_id, digest)
+             VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![owner.as_str(), owner_id, digest.as_str()])?;
+        Ok(())
+    }
+
+    fn referenced_objects(&self) -> Result<Vec<Digest>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT digest FROM object_refs ORDER BY digest ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Digest::parse(row?)?);
+        }
+        Ok(out)
+    }
+
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let val: Option<i64> = conn
+            .prepare("SELECT cursor FROM cursors WHERE stream = ?1 AND reader = ?2")?
+            .query_row(params![stream, reader], |row| row.get(0))
+            .optional()?;
+        Ok(val.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
+    }
+
+    fn set_cursor(&self, stream: &str, reader: &str, cursor: u64) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO cursors (stream, reader, cursor) VALUES (?1, ?2, ?3)
+             ON CONFLICT(stream, reader) DO UPDATE SET cursor = excluded.cursor",
+        )?
+        .execute(params![
+            stream,
+            reader,
+            i64::try_from(cursor).unwrap_or(i64::MAX)
+        ])?;
+        Ok(())
+    }
+
+    fn enqueue_outbox(&self, topic: &str, payload: &str, at: Timestamp) -> Result<i64, StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO outbox (topic, payload, created_at_ms, attempts)
+             VALUES (?1, ?2, ?3, 0)",
+        )?
+        .execute(params![topic, payload, at.as_millis()])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    fn pending_outbox(&self, limit: u32) -> Result<Vec<OutboxEntry>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, topic, payload, created_at_ms, attempts
+             FROM outbox ORDER BY id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([i64::from(limit)], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, topic, payload, created_at_ms, attempts) = row?;
+            out.push(OutboxEntry {
+                id,
+                topic,
+                payload,
+                created_at: Timestamp::from_millis(created_at_ms),
+                attempts: u32::try_from(attempts).unwrap_or(0),
+            });
+        }
+        Ok(out)
+    }
+
+    fn complete_outbox(&self, id: i64) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare("DELETE FROM outbox WHERE id = ?1")?
+            .execute([id])?;
+        Ok(())
+    }
+
+    fn rebuild_projections(&self) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Empty ONLY run-derived tables, preserving ingestion and merge_queue object_refs.
+        tx.execute("DELETE FROM runs", [])?;
+        tx.execute("DELETE FROM run_snapshots", [])?;
+        tx.execute("DELETE FROM decisions", [])?;
+        tx.execute("DELETE FROM object_refs WHERE owner_kind = 'run'", [])?;
+
+        let mut all_events: Vec<Event> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT run_id, seq, at_ms, actor_json, body_json
+                 FROM events ORDER BY run_id ASC, seq ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?;
+            for row in rows {
+                let (run_s, seq_i, at_ms, actor_json, body_json) = row?;
+                all_events.push(Event {
+                    run: RunId::parse(run_s)?,
+                    seq: Seq::new(u64::try_from(seq_i).unwrap_or(1))?,
+                    at: Timestamp::from_millis(at_ms),
+                    actor: serde_json::from_str(&actor_json)?,
+                    body: deserialize_event_body(&body_json)?,
+                });
+            }
+        }
+
+        let mut folded_by_run: BTreeMap<RunId, RunState> = BTreeMap::new();
+        for ev in &all_events {
+            apply_event_to_projections(&tx, ev)?;
+            let prev = folded_by_run.remove(&ev.run).unwrap_or_default();
+            folded_by_run.insert(ev.run.clone(), fold(prev, ev));
+        }
+        for (run_id, state) in folded_by_run {
+            let state_json = serde_json::to_string(&state)?;
+            tx.execute(
+                "INSERT INTO run_snapshots (run_id, seq, state_json) VALUES (?1, ?2, ?3)",
+                params![
+                    run_id.as_str(),
+                    i64::try_from(state.last_seq).unwrap_or(0),
+                    state_json,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn backup(&self, destination: &Path) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        if destination.exists() {
+            std::fs::remove_file(destination)?;
+        }
+        conn.execute("VACUUM INTO ?1", [destination.to_string_lossy().as_ref()])?;
+        Ok(())
+    }
+}
+
+fn deserialize_event_body(json: &str) -> Result<EventBody, StoreError> {
+    match serde_json::from_str::<EventBody>(json) {
+        Ok(body) => Ok(body),
+        Err(_) => {
+            let raw: serde_json::Value = serde_json::from_str(json)?;
+            let original_kind = raw
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            Ok(EventBody::Unknown {
+                original_kind,
+                payload: raw,
+            })
+        }
+    }
+}
+
+fn apply_event_to_projections(
+    tx: &rusqlite::Transaction<'_>,
+    event: &Event,
+) -> Result<(), StoreError> {
+    let run_id = event.run.as_str();
+    let seq = i64::try_from(event.seq.get()).unwrap_or(i64::MAX);
+    let at_ms = event.at.as_millis();
+
+    match &event.body {
+        EventBody::RunCreated {
+            project,
+            workflow,
+            workflow_digest,
+            ..
+        } => {
+            tx.prepare(
+                "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5)",
+            )?
+            .execute(params![run_id, project.as_str(), workflow.as_str(), seq, at_ms])?;
+            insert_run_object_ref(tx, run_id, workflow_digest)?;
+        }
+        EventBody::RunStopped { .. } => {
+            tx.prepare(
+                "UPDATE runs SET status = 'stopped', last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+        }
+        EventBody::RunResumed { .. } => {
+            let open_cnt: i64 = tx
+                .prepare("SELECT COUNT(*) FROM decisions WHERE run_id = ?1")?
+                .query_row([run_id], |r| r.get(0))?;
+            let status = if open_cnt == 0 { "running" } else { "waiting" };
+            tx.prepare(
+                "UPDATE runs SET status = ?2, last_seq = ?3, updated_at_ms = ?4 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, status, seq, at_ms])?;
+        }
+        EventBody::RunFinished { outcome, receipt } => {
+            let outcome_s = match outcome {
+                RunOutcome::Delivered => "delivered",
+                RunOutcome::NoChanges => "no_changes",
+            };
+            tx.prepare(
+                "UPDATE runs SET status = 'finished', outcome = ?2, last_seq = ?3, updated_at_ms = ?4 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, outcome_s, seq, at_ms])?;
+            tx.prepare("DELETE FROM decisions WHERE run_id = ?1")?
+                .execute([run_id])?;
+            insert_run_object_ref(tx, run_id, receipt)?;
+        }
+        EventBody::RunClosed => {
+            tx.prepare(
+                "UPDATE runs SET status = 'closed', last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+            tx.prepare("DELETE FROM decisions WHERE run_id = ?1")?
+                .execute([run_id])?;
+        }
+        EventBody::DecisionOpened {
+            decision,
+            decision_kind,
+            node,
+            expires_at,
+            ..
+        } => {
+            let kind_s = serde_json::to_string(decision_kind)?
+                .trim_matches('"')
+                .to_string();
+            tx.prepare(
+                "INSERT INTO decisions (decision_id, run_id, kind, node_path, opened_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                decision.as_str(),
+                run_id,
+                kind_s,
+                node.as_str(),
+                at_ms,
+                expires_at.map(Timestamp::as_millis),
+            ])?;
+            tx.prepare(
+                "UPDATE runs SET status = CASE WHEN status = 'running' THEN 'waiting' ELSE status END,
+                 last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+        }
+        EventBody::DecisionResolved { decision, text, .. } => {
+            tx.prepare("DELETE FROM decisions WHERE decision_id = ?1")?
+                .execute([decision.as_str()])?;
+            let open_cnt: i64 = tx
+                .prepare("SELECT COUNT(*) FROM decisions WHERE run_id = ?1")?
+                .query_row([run_id], |r| r.get(0))?;
+            let next_status = if open_cnt == 0 { "running" } else { "waiting" };
+            tx.prepare(
+                "UPDATE runs SET status = CASE WHEN status = 'waiting' THEN ?2 ELSE status END,
+                 last_seq = ?3, updated_at_ms = ?4 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, next_status, seq, at_ms])?;
+            if let Some(d) = text {
+                insert_run_object_ref(tx, run_id, d)?;
+            }
+        }
+        EventBody::EngineFault { .. } => {
+            tx.prepare(
+                "UPDATE runs SET status = 'stopped', last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
+        }
+        other => {
+            tx.prepare("UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1")?
+                .execute(params![run_id, seq, at_ms])?;
+            for digest in event_digests(other) {
+                insert_run_object_ref(tx, run_id, digest)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_run_object_ref(
+    tx: &rusqlite::Transaction<'_>,
+    run_id: &str,
+    digest: &Digest,
+) -> Result<(), StoreError> {
+    tx.prepare(
+        "INSERT OR IGNORE INTO object_refs (owner_kind, owner_id, digest)
+         VALUES ('run', ?1, ?2)",
+    )?
+    .execute(params![run_id, digest.as_str()])?;
+    Ok(())
+}
+
+fn event_digests(body: &EventBody) -> Vec<&Digest> {
+    match body {
+        EventBody::DocumentAccepted { digest, .. }
+        | EventBody::CheckpointSaved { digest }
+        | EventBody::PullRequestOpened {
+            receipt: digest, ..
+        } => vec![digest],
+        EventBody::MessageAccepted { text, .. }
+        | EventBody::FindingAnswered { answer: text, .. }
+        | EventBody::NoteAnswered { text, .. } => vec![text],
+        EventBody::DecisionNoted { text: Some(d), .. }
+        | EventBody::PullRequestChanged {
+            receipt: Some(d), ..
+        } => vec![d],
+        EventBody::KnowledgeConsulted {
+            query_digest,
+            result_digest,
+            ..
+        } => vec![query_digest, result_digest],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_run_status(s: &str) -> RunStatus {
+    match s {
+        "waiting" => RunStatus::Waiting,
+        "stopped" => RunStatus::Stopped,
+        "finished" => RunStatus::Finished,
+        "closed" => RunStatus::Closed,
+        _ => RunStatus::Running,
+    }
+}
+
+fn parse_run_outcome(s: &str) -> Option<RunOutcome> {
+    match s {
+        "delivered" => Some(RunOutcome::Delivered),
+        "no_changes" => Some(RunOutcome::NoChanges),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::config::Config;
+    use yunta_domain::document::DocumentKind;
+    use yunta_domain::event::{DecisionOption, DecisionResolutionHow};
+    use yunta_domain::id::{OptionId, OutputName};
+
+    #[test]
+    fn rebuild_matches_live_tables_and_preserves_non_run_object_refs() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run = RunId::example();
+        let wf_digest = Digest::of_bytes(b"workflow");
+        let doc_digest = Digest::of_bytes(b"plan-doc");
+        let ing_digest = Digest::of_bytes(b"jira-attachment");
+        let mq_digest = Digest::of_bytes(b"rejudgment-receipt");
+
+        // Pre-run ingestion root and post-finish merge_queue root.
+        store
+            .record_object_ref(ObjectRefOwner::Ingestion, "item-1", &ing_digest)
+            .unwrap();
+        store
+            .record_object_ref(ObjectRefOwner::MergeQueue, "mq-1", &mq_digest)
+            .unwrap();
+
+        let dec_id = DecisionId::example();
+        let events = vec![
+            Event {
+                run: run.clone(),
+                seq: Seq::new(1).unwrap(),
+                at: Timestamp::from_millis(1000),
+                actor: Actor::engine(),
+                body: EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::example(),
+                    workflow_digest: wf_digest.clone(),
+                    config: Box::new(Config::default()),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                },
+            },
+            Event {
+                run: run.clone(),
+                seq: Seq::new(2).unwrap(),
+                at: Timestamp::from_millis(2000),
+                actor: Actor::engine(),
+                body: EventBody::DocumentAccepted {
+                    node: NodePath::parse("plan").unwrap(),
+                    visit: 1,
+                    output: OutputName::parse("tasks").unwrap(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: doc_digest.clone(),
+                    session: None,
+                },
+            },
+            Event {
+                run: run.clone(),
+                seq: Seq::new(3).unwrap(),
+                at: Timestamp::from_millis(3000),
+                actor: Actor::engine(),
+                body: EventBody::DecisionOpened {
+                    decision: dec_id.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: NodePath::parse("approve").unwrap(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::example(),
+                        label: "Approve".to_string(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                },
+            },
+        ];
+
+        for ev in &events {
+            store.append(ev).unwrap();
+        }
+
+        let live_runs = store.list_runs().unwrap();
+        let live_decisions = store.list_open_decisions().unwrap();
+        let live_refs = store.referenced_objects().unwrap();
+        assert_eq!(live_runs.len(), 1);
+        assert_eq!(live_runs[0].status, RunStatus::Waiting);
+        assert_eq!(live_decisions.len(), 1);
+        assert_eq!(live_refs.len(), 4);
+
+        // Rebuild and verify bit-for-bit identical derived tables AND preserved non-run roots.
+        store.rebuild_projections().unwrap();
+        assert_eq!(store.list_runs().unwrap(), live_runs);
+        assert_eq!(store.list_open_decisions().unwrap(), live_decisions);
+        assert_eq!(store.referenced_objects().unwrap(), live_refs);
+
+        // Resolve decision and finish run; further appends must fail.
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::new(4).unwrap(),
+                at: Timestamp::from_millis(4000),
+                actor: Actor::person("alice", yunta_domain::event::Surface::Cli),
+                body: EventBody::DecisionResolved {
+                    decision: dec_id,
+                    option: OptionId::example(),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            })
+            .unwrap();
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::new(5).unwrap(),
+                at: Timestamp::from_millis(5000),
+                actor: Actor::engine(),
+                body: EventBody::RunFinished {
+                    outcome: RunOutcome::Delivered,
+                    receipt: Digest::example(),
+                },
+            })
+            .unwrap();
+
+        let err = store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::new(6).unwrap(),
+                at: Timestamp::from_millis(6000),
+                actor: Actor::engine(),
+                body: EventBody::RunClosed,
+            })
+            .unwrap_err();
+        assert!(matches!(err, StoreError::RunFinalized { .. }));
+
+        // Verify outbox, cursors, and public events.
+        let pubs = store.public_events_since(0, 50).unwrap();
+        assert_eq!(pubs.len(), 4);
+        assert_eq!(pubs[0].position, 1);
+        store
+            .set_cursor("public_events", "github", pubs[3].position)
+            .unwrap();
+        assert_eq!(store.get_cursor("public_events", "github").unwrap(), 4);
+
+        let oid = store
+            .enqueue_outbox("pr.opened", "{}", Timestamp::from_millis(7000))
+            .unwrap();
+        assert_eq!(store.pending_outbox(10).unwrap().len(), 1);
+        store.complete_outbox(oid).unwrap();
+        assert!(store.pending_outbox(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn newer_database_version_refuses_to_open_and_backup_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("yunta.db");
+        let store = SqliteStore::open(&db_path).unwrap();
+        let backup_path = dir.path().join("backup.db");
+        store.backup(&backup_path).unwrap();
+        assert!(backup_path.is_file());
+        drop(store);
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = '999' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let err = SqliteStore::open(&db_path).err().unwrap();
+        assert!(matches!(
+            err,
+            StoreError::NewerDatabase {
+                found: 999,
+                supported: 1
+            }
+        ));
+    }
+}

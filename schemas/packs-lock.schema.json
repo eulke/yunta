@@ -1,0 +1,143 @@
+{
+  "$defs": {
+    "AcceptedCapabilities": {
+      "additionalProperties": false,
+      "description": "Derived capabilities accepted by the user when installing or updating a pack.",
+      "properties": {
+        "commands": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "network": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "secrets": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "written_paths": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "Digest": {
+      "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+      "type": "string"
+    },
+    "LockedPack": {
+      "additionalProperties": false,
+      "description": "Locked installation record for one pack.",
+      "properties": {
+        "accepted": {
+          "$ref": "#/$defs/AcceptedCapabilities"
+        },
+        "content_hash": {
+          "$ref": "#/$defs/Digest"
+        },
+        "origin": {
+          "$ref": "#/$defs/PackOrigin"
+        },
+        "signature": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "origin",
+        "content_hash",
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "PackOrigin": {
+      "description": "Source origin of an installed pack.",
+      "oneOf": [
+        {
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "dir": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "git",
+              "type": "string"
+            },
+            "ref": {
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "url",
+            "ref",
+            "commit"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "local",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Project or personal pack lock file (`packs.lock`).",
+  "properties": {
+    "packs": {
+      "additionalProperties": {
+        "$ref": "#/$defs/LockedPack"
+      },
+      "type": "object"
+    }
+  },
+  "required": [
+    "packs"
+  ],
+  "title": "PacksLock",
+  "type": "object"
+}
