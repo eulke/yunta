@@ -17,7 +17,8 @@ This manual documents Yunta from product overview down to technical guarantees. 
 - [Team Server and Remote Clients](guides/server.md) — remote HTTP JSON-RPC server, bearer tokens and RBAC, Windows clients, schedules, live backups, and redacted diagnostics.
 - [Organizations, Policy Bundles, and Gateway](guides/organizations.md) — monotonic policy ceilings, Ed25519 signed bundles, key-through-gateway with JWKS, `yunta/verified`, `remote_only`, audit JSONL export, and rootless containers.
 - [Public Events, Webhooks, and External Bridges](guides/bridges.md) — `events.since`/`events.ack` cursors, HMAC-SHA256 webhooks, and GitHub/Slack bridges.
-- [Writing and Auditing Packs](guides/writing-packs.md) — pack manifests, lockfiles, auditing, and bundled `starter` and `fragua` packs.
+- [Bidirectional Ingestion, Untrusted Safety, and Gradual Adoption](guides/ingestion-and-adoption.md) — `WorkItemEnvelope`, `incidents` deduplication, Jira and GitHub issue ingestion, delegated actor mapping, `--profile untrusted-safe`, Ed25519 signed packs, and adoption levels.
+- [Writing and Auditing Packs](guides/writing-packs.md) — pack manifests, lockfiles, auditing, and bundled `starter`, `fragua`, and `bugfix-repro` packs.
 - [Recovery and Workspace Cleanup](guides/recovery.md) — daemon lifecycle, event-log projection rebuilds, resuming stopped runs, and garbage collection.
 
 ## 3. Security and operation

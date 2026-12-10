@@ -522,6 +522,16 @@
             "config": {
               "$ref": "#/$defs/Config"
             },
+            "effective_level": {
+              "default": null,
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "given_gates": {
               "additionalProperties": {
                 "$ref": "#/$defs/OptionId"
@@ -542,6 +552,13 @@
             },
             "project": {
               "$ref": "#/$defs/ProjectId"
+            },
+            "work_item_fingerprint": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "workflow": {
               "$ref": "#/$defs/WorkflowName"

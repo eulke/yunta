@@ -256,8 +256,18 @@ impl WorkflowStore {
         Ok(sha256_hex(source.as_bytes()))
     }
 
-    /// Runs the domain static checker on `source` against `config`.
+    /// Runs the domain static checker on `source` against `config` using the standard profile.
     pub fn check_source(&self, source: &str, config: &Config) -> WorkflowCheckView {
+        self.check_source_with_profile(source, config, yunta_domain::check::CheckProfile::Standard)
+    }
+
+    /// Runs the domain static checker on `source` against `config` under `profile`.
+    pub fn check_source_with_profile(
+        &self,
+        source: &str,
+        config: &Config,
+        profile: yunta_domain::check::CheckProfile,
+    ) -> WorkflowCheckView {
         let wf = match parse_workflow(source) {
             Ok(w) => w,
             Err(err) => {
@@ -271,7 +281,11 @@ impl WorkflowStore {
                 };
             }
         };
-        match check_workflow(wf, config, &CheckContext::default()) {
+        let ctx = CheckContext {
+            profile,
+            ..CheckContext::default()
+        };
+        match check_workflow(wf, config, &ctx) {
             Ok(_) => WorkflowCheckView {
                 ok: true,
                 diagnostics: Vec::new(),

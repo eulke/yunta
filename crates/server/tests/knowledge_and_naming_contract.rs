@@ -484,6 +484,8 @@ async fn workspace_preview_custom_branch_and_manual_rename_rebind_replay_cleanly
                 base_sha: base_sha.clone(),
                 inputs: BTreeMap::new(),
                 given_gates: BTreeMap::new(),
+                work_item_fingerprint: None,
+                effective_level: None,
             },
         })
         .unwrap();

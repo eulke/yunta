@@ -144,6 +144,7 @@ impl SlackBridge {
                             option,
                             text: None,
                             answers: BTreeMap::new(),
+                            delegated_actor: None,
                         },
                     )
                     .await?;
@@ -215,6 +216,7 @@ impl SlackBridge {
                                     option,
                                     text: note_text,
                                     answers: BTreeMap::new(),
+                                    delegated_actor: None,
                                 },
                             )
                             .await?;

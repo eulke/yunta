@@ -544,6 +544,10 @@ pub enum EventBody {
         inputs: BTreeMap<String, String>,
         #[serde(default)]
         given_gates: BTreeMap<GateId, OptionId>,
+        #[serde(default)]
+        work_item_fingerprint: Option<String>,
+        #[serde(default)]
+        effective_level: Option<u8>,
     },
     RunStopped {
         reason: StopReason,

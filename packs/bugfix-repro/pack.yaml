@@ -1,0 +1,8 @@
+name: bugfix-repro
+publisher: yunta
+version: 1.0.0
+description: Reproduces a reported bug with a failing test before fixing it under proof.
+license: Apache-2.0
+contents:
+  workflows:
+    - workflows/bugfix-repro.yaml

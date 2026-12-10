@@ -6,28 +6,35 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use yunta_domain::check::{check_workflow, CheckContext, CheckedWorkflow};
+use yunta_domain::check::{check_workflow, CheckContext, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{parse_config, resolve_layers, Config, ConfigScope};
 use yunta_domain::document::{DocumentKind, Receipt, TasksDocument};
 use yunta_domain::event::{
     Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind,
-    DecisionResolutionHow, Event, EventBody, Failure, RunStatus, StopReason,
+    DecisionOption, DecisionResolutionHow, Event, EventBody, Failure, RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, LeaseId, NodeId, OptionId, ProjectId, RunId, Seq, Timestamp, WorkflowName,
+    DecisionId, Digest, LeaseId, NodeId, NodePath, OptionId, ProjectId, RunId, Seq, Timestamp,
+    WorkflowName,
+};
+use yunta_domain::ingestion::{
+    effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
+    DEFAULT_INCIDENT_COOLDOWN_MS,
 };
 use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
+use yunta_domain::policy::OrgPolicy;
 use yunta_domain::scheduler::{next, Step};
 use yunta_domain::workflow::{parse_workflow, NodeKind, OutputType, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgePort, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    BoxRunResult, DecisionNoteParams, DecisionResolveParams, KnowledgeGetParams,
-    KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult, KnowledgeSearchParams,
-    KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult, RunGrantParams, RunRequest,
-    RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
+    AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView, BoxRunResult,
+    DecisionNoteParams, DecisionResolveParams, IngestionSubmitParams, IngestionSubmitResult,
+    KnowledgeGetParams, KnowledgeGetResult, KnowledgeResolveParams, KnowledgeResolveResult,
+    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSyncParams, KnowledgeSyncResult,
+    RunGrantParams, RunRequest, RunResumeParams, SessionMessageParams, WorkspacePreviewParams,
 };
 use yunta_protocol::views::{
     DecisionView, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
@@ -37,7 +44,7 @@ use yunta_sandbox::env::{
     build_session_env, write_session_git_config, SecretRedactor, SessionEnvSpec,
 };
 use yunta_store::blobs::LocalBlobStore;
-use yunta_store::sqlite::SqliteStore;
+use yunta_store::sqlite::{IncidentCheck, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner};
 use yunta_workspace::manager::WorkspaceManager;
 
@@ -297,6 +304,335 @@ impl Engine {
         self.knowledge.get(params, Some(self.workspace.git()))
     }
 
+    /// Registers an immutable `(provider, external_account_id) -> oidc_subject` mapping.
+    pub fn set_identity_mapping(
+        &self,
+        provider: &str,
+        external_account_id: &str,
+        oidc_subject: &str,
+    ) -> Result<(), ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store
+            .set_identity_mapping(provider, external_account_id, oidc_subject)
+            .map_err(store_err)
+    }
+
+    /// Resolves `(provider, external_account_id)` to its verified `oidc_subject`.
+    pub fn resolve_identity_mapping(
+        &self,
+        provider: &str,
+        external_account_id: &str,
+    ) -> Result<Option<String>, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store
+            .resolve_identity_mapping(provider, external_account_id)
+            .map_err(store_err)
+    }
+
+    /// Records a delegated bridge webhook event ID once, returning `false` on replay.
+    pub fn record_delegated_approval_once(
+        &self,
+        webhook_event_id: &str,
+        at_ms: i64,
+    ) -> Result<bool, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        store
+            .record_delegated_approval_once(webhook_event_id, at_ms)
+            .map_err(store_err)
+    }
+
+    /// Reads current and effective adoption level for `(project_id, pack_ref)`.
+    pub fn adoption_status(
+        &self,
+        params: &AdoptionStatusParams,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<AdoptionStatusView, ProtocolError> {
+        let project_id = params
+            .project_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let pack_ref = params
+            .pack_ref
+            .clone()
+            .unwrap_or_else(|| "project/default".to_string());
+        let current_u8 = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store
+                .get_adoption_level(&project_id, &pack_ref)
+                .map_err(store_err)?
+        };
+        let policy_max_u8 = policy.map_or(3, |p| p.adoption_max_level);
+        let effective = effective_adoption_level(current_u8, policy_max_u8, current_u8);
+        Ok(AdoptionStatusView {
+            project_id,
+            pack_ref,
+            current_level: AdoptionLevel::from_u8(current_u8),
+            policy_max_level: AdoptionLevel::from_u8(policy_max_u8),
+            effective_level: effective,
+        })
+    }
+
+    /// Promotes a project/pack adoption level (enforcing `policy.adoption_max_level`).
+    pub fn adoption_promote(
+        &self,
+        params: &AdoptionPromoteParams,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<AdoptionStatusView, ProtocolError> {
+        let project_id = params
+            .project_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let policy_max_u8 = policy.map_or(3, |p| p.adoption_max_level);
+        if params.target_level > policy_max_u8 {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("adoption_max_level"),
+                format!(
+                    "target adoption level {} exceeds organization policy ceiling {}",
+                    params.target_level, policy_max_u8
+                ),
+            ));
+        }
+        let now_ms = (self.clock)().as_millis();
+        {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store
+                .set_adoption_level(&project_id, &params.pack_ref, params.target_level, now_ms)
+                .map_err(store_err)?;
+        }
+        self.adoption_status(
+            &AdoptionStatusParams {
+                project_id: Some(project_id),
+                pack_ref: Some(params.pack_ref.clone()),
+            },
+            policy,
+        )
+    }
+
+    /// Ingests one normalized [`yunta_domain::ingestion::WorkItemEnvelope`], enforcing
+    /// atomic `incidents` deduplication, `packs.require_signature`, `content_trust`
+    /// (`gate_before_any_agent` or `untrusted-safe`), and frozen `effective_level`.
+    pub async fn ingest_work_item(
+        &self,
+        params: &IngestionSubmitParams,
+        policy: Option<&OrgPolicy>,
+        actor: Actor,
+    ) -> Result<IngestionSubmitResult, ProtocolError> {
+        let env = &params.envelope;
+        let project_id = if env.target.project_id.trim().is_empty() {
+            "default".to_string()
+        } else {
+            env.target.project_id.clone()
+        };
+        let wf_name_raw = env.target.workflow.trim();
+        if wf_name_raw.is_empty() {
+            return Err(ProtocolError::invalid(
+                "missing_workflow",
+                "WorkItemEnvelope.target.workflow must not be empty",
+            ));
+        }
+
+        // Enforce pack signature policy if enabled.
+        if let Some(org) = policy.filter(|p| p.packs_require_signature) {
+            let findings = self.packs.audit_with_policy(false, Some(org))?;
+            if !findings.is_empty() {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("packs_require_signature"),
+                    findings.join("; "),
+                ));
+            }
+        }
+
+        // Compute frozen effective adoption level for this project/workflow.
+        let pack_key = if wf_name_raw.contains('/') {
+            wf_name_raw.to_string()
+        } else {
+            format!("project/{wf_name_raw}")
+        };
+        let adoption = self.adoption_status(
+            &AdoptionStatusParams {
+                project_id: Some(project_id.clone()),
+                pack_ref: Some(pack_key),
+            },
+            policy,
+        )?;
+
+        // Resolve workflow source and validate untrusted-input rules before allocating an incident slot.
+        let (src_view, wf) = self.workflows.get(wf_name_raw, None)?;
+        let cfg = self.load_config();
+        let mut gated_untrusted = false;
+        if env.content_trust == ContentTrust::ExternalUntrusted {
+            let mode = policy.map_or(UntrustedMode::GateBeforeAnyAgent, |p| p.untrusted_mode);
+            match mode {
+                UntrustedMode::GateBeforeAnyAgent => {
+                    gated_untrusted = true;
+                }
+                UntrustedMode::UntrustedSafeWorkflow => {
+                    if let Some(org) = policy {
+                        if !org.untrusted_allowed_workflows.is_empty()
+                            && !org
+                                .untrusted_allowed_workflows
+                                .iter()
+                                .any(|w| w == wf_name_raw)
+                        {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("untrusted_workflow_denied"),
+                                format!(
+                                    "workflow `{wf_name_raw}` is not listed in `untrusted_allowed_workflows`"
+                                ),
+                            ));
+                        }
+                    }
+                    let check = self.workflows.check_source_with_profile(
+                        &src_view.source,
+                        &cfg,
+                        CheckProfile::UntrustedSafe,
+                    );
+                    if !check.ok {
+                        let msg = check
+                            .diagnostics
+                            .iter()
+                            .map(|d| format!("[{}] {}", d.rule, d.message))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("untrusted_safe"),
+                            msg,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Atomic incident deduplication check.
+        let candidate_run_id = self.next_run_id();
+        let now_ms = (self.clock)().as_millis();
+        let cooldown = params.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
+        let dedup = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store
+                .check_or_record_incident(&env.fingerprint, &candidate_run_id, now_ms, cooldown)
+                .map_err(store_err)?
+        };
+        if let IncidentCheck::Deduplicated {
+            active_run_id,
+            occurrence_count,
+        } = dedup
+        {
+            return Ok(IngestionSubmitResult {
+                accepted: false,
+                deduplicated: true,
+                occurrence_count,
+                run_id: active_run_id,
+                gated_untrusted,
+                effective_level: adoption.effective_level,
+            });
+        }
+
+        // Create run with frozen work_item_fingerprint and effective_level.
+        let checked = check_workflow(wf, &cfg, &CheckContext::default()).map_err(|diags| {
+            let msg = diags
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ");
+            ProtocolError::invalid("workflow_check", msg)
+        })?;
+        let base_sha = self.workspace.resolve_base(None).map_err(ws_err)?;
+        let wf_digest = self
+            .blobs
+            .put(src_view.source.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
+            .map_err(store_err)?;
+        let project_typed = ProjectId::parse(&project_id).unwrap_or_else(|_| ProjectId::example());
+        let wf_typed = WorkflowName::parse(wf_name_raw)
+            .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
+        let inputs = env.to_workflow_inputs(&BTreeMap::new());
+        let request_text = inputs.get("request").cloned();
+
+        let created = Event {
+            run: candidate_run_id.clone(),
+            seq: Seq::FIRST,
+            at: (self.clock)(),
+            actor: actor.clone(),
+            body: EventBody::RunCreated {
+                project: project_typed,
+                workflow: wf_typed,
+                workflow_digest: wf_digest.clone(),
+                config: Box::new(cfg),
+                base_sha,
+                inputs,
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: Some(env.fingerprint.clone()),
+                effective_level: Some(adoption.effective_level.as_u8()),
+            },
+        };
+        self.append_event(&created)?;
+        if let Ok(store) = self.store.lock() {
+            // best-effort: record workflow blob reachability for garbage collection.
+            let _ =
+                store.record_object_ref(ObjectRefOwner::Run, candidate_run_id.as_str(), &wf_digest);
+        }
+        if let Some(req_txt) = request_text {
+            if let Ok(mut map) = self.requests.lock() {
+                map.insert(candidate_run_id.clone(), req_txt);
+            }
+        }
+        if let Ok(mut map) = self.run_workflows.lock() {
+            map.insert(candidate_run_id.clone(), checked);
+        }
+
+        if gated_untrusted {
+            // Prepend synthetic `gate_before_any_agent` decision so zero agent sessions open
+            // before human review of external untrusted content.
+            let dec_id = self.next_decision_id();
+            let node = NodePath::parse("untrusted-entry").unwrap_or_else(|_| NodePath::example());
+            let menu = vec![
+                DecisionOption {
+                    id: OptionId::parse("approve-run").unwrap_or_else(|_| OptionId::example()),
+                    label: "Approve untrusted work item and run".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+                DecisionOption {
+                    id: OptionId::parse("close").unwrap_or_else(|_| OptionId::example()),
+                    label: "Close without running".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+            ];
+            self.append_next(
+                &candidate_run_id,
+                Actor::engine(),
+                EventBody::DecisionOpened {
+                    decision: dec_id,
+                    decision_kind: DecisionKind::Gate,
+                    node,
+                    menu,
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                },
+            )?;
+        } else {
+            self.drive_run(&candidate_run_id, actor).await?;
+        }
+
+        Ok(IngestionSubmitResult {
+            accepted: true,
+            deduplicated: false,
+            occurrence_count: 1,
+            run_id: Some(candidate_run_id),
+            gated_untrusted,
+            effective_level: adoption.effective_level,
+        })
+    }
+
     /// Returns the loaded project config (or default config if `.yunta/config.yaml` is absent).
     pub fn load_config(&self) -> Config {
         let path = self.project_root.join(".yunta/config.yaml");
@@ -458,6 +794,8 @@ impl Engine {
                 base_sha: effective_base,
                 inputs,
                 given_gates: req.gates.clone(),
+                work_item_fingerprint: None,
+                effective_level: None,
             },
         };
         self.append_event(&created)?;
@@ -1769,6 +2107,7 @@ nodes:
                     option: OptionId::parse("go").unwrap(),
                     text: None,
                     answers: BTreeMap::new(),
+                    delegated_actor: None,
                 },
                 actor.clone(),
             )

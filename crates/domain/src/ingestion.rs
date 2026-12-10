@@ -1,0 +1,514 @@
+//! Normalized bidirectional work-item ingestion (`WorkItemEnvelope`), server
+//! routing rules, canonical deduplication fingerprints, untrusted-input policy
+//! modes, Ed25519 `packs.lock` signature verification, and gradual adoption
+//! levels (`0..=3`, `wasm32`-ready).
+
+use std::collections::BTreeMap;
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use ed25519_compact::{PublicKey, Signature};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::document::LockedPack;
+use crate::id::{Digest, PackRef};
+use crate::policy::PolicyKeyPair;
+
+/// Maximum adoption level permitted across all deployment profiles (`Level 3`).
+pub const MAX_ADOPTION_LEVEL: u8 = 3;
+
+/// Default incident deduplication cooldown window in milliseconds (30 minutes).
+pub const DEFAULT_INCIDENT_COOLDOWN_MS: i64 = 30 * 60 * 1_000;
+
+/// Origin system of an ingested work item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkItemSource {
+    Github,
+    Jira,
+    Sentry,
+    Datadog,
+    Snyk,
+    Zendesk,
+    Schedule,
+}
+
+impl WorkItemSource {
+    /// Canonical lowercase label used in fingerprints and routing rules.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Jira => "jira",
+            Self::Sentry => "sentry",
+            Self::Datadog => "datadog",
+            Self::Snyk => "snyk",
+            Self::Zendesk => "zendesk",
+            Self::Schedule => "schedule",
+        }
+    }
+}
+
+/// Trust classification of inbound work-item content.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentTrust {
+    Internal,
+    #[default]
+    ExternalUntrusted,
+}
+
+/// Organization policy governing how `ContentTrust::ExternalUntrusted` items execute.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UntrustedMode {
+    /// Prepends a mandatory `ask: always` gate before any agent opens (default).
+    #[default]
+    GateBeforeAnyAgent,
+    /// Allows only allowlisted workflows passing `yunta check --profile untrusted-safe`.
+    UntrustedSafeWorkflow,
+}
+
+/// Gradual factory adoption level (`0 = repro_only` through `3 = selective_auto_merge`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AdoptionLevel {
+    /// Level 0: writes restricted strictly to `workspace.test_paths`.
+    #[default]
+    ReproOnly,
+    /// Level 1: production edits allowed with `unproven` + guards + double human gate.
+    GuardedUnproven,
+    /// Level 2: full red-before-green criteria required for non-doc scopes.
+    FullEvidence,
+    /// Level 3: selective auto-merge gated by `deployment.status` and clean PR streak.
+    SelectiveAutoMerge,
+}
+
+impl AdoptionLevel {
+    /// Converts a numeric level (`0..=3`) into an [`AdoptionLevel`], clamping above 3.
+    #[must_use]
+    pub const fn from_u8(level: u8) -> Self {
+        match level {
+            0 => Self::ReproOnly,
+            1 => Self::GuardedUnproven,
+            2 => Self::FullEvidence,
+            _ => Self::SelectiveAutoMerge,
+        }
+    }
+
+    /// Returns the numeric level (`0..=3`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::ReproOnly => 0,
+            Self::GuardedUnproven => 1,
+            Self::FullEvidence => 2,
+            Self::SelectiveAutoMerge => 3,
+        }
+    }
+}
+
+/// Computes `effective_level = min(config_level, policy_max_level, current_state_level)`.
+#[must_use]
+pub fn effective_adoption_level(
+    config_level: u8,
+    policy_max_level: u8,
+    current_state_level: u8,
+) -> AdoptionLevel {
+    let raw = config_level
+        .min(policy_max_level)
+        .min(current_state_level)
+        .min(MAX_ADOPTION_LEVEL);
+    AdoptionLevel::from_u8(raw)
+}
+
+/// Scheduling priority for an ingested work item (`urgent > high > normal > low`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkItemPriority {
+    Urgent,
+    High,
+    #[default]
+    Normal,
+    Low,
+}
+
+/// Target project, workflow, and scheduling priority for an ingested work item.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkItemTarget {
+    pub project_id: String,
+    pub workflow: String,
+    #[serde(default)]
+    pub priority: WorkItemPriority,
+}
+
+/// Untrusted external actor identifier resolved server-side against `identity_mappings`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkItemTriggerActor {
+    pub external_account_id: String,
+}
+
+/// Content-addressed attachment reference attached to an ingested work item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkItemArtifact {
+    pub kind: String,
+    pub blob_digest: Digest,
+}
+
+/// Normalized work-item body fields mapped into workflow `inputs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkItemPayload {
+    pub title: String,
+    #[serde(default)]
+    pub body_markdown: String,
+    #[serde(default)]
+    pub issue_type: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<WorkItemArtifact>,
+}
+
+/// Outbound bridge callback metadata for status comments and transitions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkItemCallback {
+    pub bridge: String,
+    pub thread_ref: String,
+}
+
+/// Canonical inbound work-item envelope submitted via `ingestion.submit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkItemEnvelope {
+    pub source: WorkItemSource,
+    pub external_id: String,
+    pub fingerprint: String,
+    pub idempotency_key: String,
+    pub target: WorkItemTarget,
+    #[serde(default)]
+    pub trigger_actor: WorkItemTriggerActor,
+    #[serde(default)]
+    pub content_trust: ContentTrust,
+    pub payload: WorkItemPayload,
+    #[serde(default)]
+    pub callback: Option<WorkItemCallback>,
+}
+
+impl WorkItemEnvelope {
+    /// Builds the canonical GitHub Issue deduplication fingerprint (`github:<owner>/<repo>#<number>`).
+    #[must_use]
+    pub fn github_fingerprint(owner: &str, repo: &str, number: u64) -> String {
+        format!("github:{owner}/{repo}#{number}")
+    }
+
+    /// Builds the canonical Jira Issue deduplication fingerprint (`jira:<site_id>:<issue_key>`).
+    #[must_use]
+    pub fn jira_fingerprint(site_id: &str, issue_key: &str) -> String {
+        format!("jira:{site_id}:{issue_key}")
+    }
+
+    /// Classifies GitHub `author_association` into [`ContentTrust`].
+    #[must_use]
+    pub fn trust_from_github_association(author_association: &str) -> ContentTrust {
+        match author_association.to_ascii_uppercase().as_str() {
+            "MEMBER" | "OWNER" => ContentTrust::Internal,
+            _ => ContentTrust::ExternalUntrusted,
+        }
+    }
+
+    /// Classifies Jira account type and group membership into [`ContentTrust`].
+    #[must_use]
+    pub fn trust_from_jira_account(
+        account_type: &str,
+        actor_groups: &[String],
+        allowed_org_groups: &[String],
+    ) -> ContentTrust {
+        if !account_type.eq_ignore_ascii_case("atlassian") {
+            return ContentTrust::ExternalUntrusted;
+        }
+        if !allowed_org_groups.is_empty()
+            && !allowed_org_groups
+                .iter()
+                .any(|g| actor_groups.iter().any(|ag| ag == g))
+        {
+            return ContentTrust::ExternalUntrusted;
+        }
+        ContentTrust::Internal
+    }
+
+    /// Maps this envelope deterministically into workflow `inputs` (`request` defaults to
+    /// `title + "\n\n" + body_markdown`, plus any `input_map` bindings and artifact digests).
+    #[must_use]
+    pub fn to_workflow_inputs(
+        &self,
+        input_map: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut inputs = BTreeMap::new();
+        let request = if self.payload.body_markdown.trim().is_empty() {
+            self.payload.title.clone()
+        } else {
+            format!("{}\n\n{}", self.payload.title, self.payload.body_markdown)
+        };
+        inputs.insert("request".to_string(), request);
+        inputs.insert("work_item_id".to_string(), self.external_id.clone());
+        inputs.insert(
+            "work_item_source".to_string(),
+            self.source.as_str().to_string(),
+        );
+        if let Some(ref issue_type) = self.payload.issue_type {
+            inputs.insert("issue_type".to_string(), issue_type.clone());
+        }
+        for (idx, art) in self.payload.artifacts.iter().enumerate() {
+            inputs.insert(
+                format!("artifact_{idx}_{}", art.kind),
+                art.blob_digest.as_str().to_string(),
+            );
+        }
+        for (dest_key, source_expr) in input_map {
+            let val = match source_expr.as_str() {
+                "payload.title" => self.payload.title.clone(),
+                "payload.body_markdown" => self.payload.body_markdown.clone(),
+                "payload.issue_type" => self.payload.issue_type.clone().unwrap_or_default(),
+                "external_id" => self.external_id.clone(),
+                "fingerprint" => self.fingerprint.clone(),
+                literal => literal.to_string(),
+            };
+            inputs.insert(dest_key.clone(), val);
+        }
+        inputs
+    }
+}
+
+/// Match predicate inside `server.ingestion.routing`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IngestionRouteMatch {
+    #[serde(default)]
+    pub source: Option<WorkItemSource>,
+    #[serde(default)]
+    pub repo_or_project: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub issue_type: Option<String>,
+}
+
+/// Server-level routing rule resolving target `project_id`, `workflow`, `priority`, and `input_map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IngestionRouteRule {
+    pub r#match: IngestionRouteMatch,
+    pub project_id: String,
+    pub workflow: String,
+    #[serde(default)]
+    pub priority: WorkItemPriority,
+    #[serde(default)]
+    pub input_map: BTreeMap<String, String>,
+}
+
+/// Resolves the first matching routing rule for `envelope`.
+#[must_use]
+pub fn resolve_ingestion_route<'a>(
+    rules: &'a [IngestionRouteRule],
+    envelope: &WorkItemEnvelope,
+) -> Option<&'a IngestionRouteRule> {
+    rules.iter().find(|rule| {
+        let m = &rule.r#match;
+        if let Some(src) = m.source {
+            if src != envelope.source {
+                return false;
+            }
+        }
+        if let Some(ref target) = m.repo_or_project {
+            if envelope.target.project_id != *target && !envelope.external_id.starts_with(target) {
+                return false;
+            }
+        }
+        if let Some(ref it) = m.issue_type {
+            if envelope.payload.issue_type.as_deref() != Some(it.as_str()) {
+                return false;
+            }
+        }
+        if !m.labels.is_empty()
+            && !m
+                .labels
+                .iter()
+                .all(|req| envelope.payload.labels.iter().any(|l| l == req))
+        {
+            return false;
+        }
+        true
+    })
+}
+
+/// Failure verifying an Ed25519 signature on a locked pack entry.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PackSignatureError {
+    #[error("pack `{0}` is unsigned while `packs.require_signature` is enabled")]
+    MissingSignature(String),
+    #[error("publisher `{0}` has no trusted public key configured in `packs.publishers.keys`")]
+    UnknownPublisher(String),
+    #[error("invalid public key encoding for publisher `{0}`")]
+    InvalidPublicKey(String),
+    #[error("invalid signature encoding on pack `{0}`")]
+    InvalidSignatureEncoding(String),
+    #[error("Ed25519 signature verification failed for pack `{0}`")]
+    VerificationFailed(String),
+}
+
+/// Signs `locked` for `pack_ref` using `keypair` over [`LockedPack::canonical_signature_payload`],
+/// returning a URL-safe base64 Ed25519 signature string.
+#[must_use]
+pub fn sign_locked_pack(
+    pack_ref: &PackRef,
+    locked: &LockedPack,
+    keypair: &PolicyKeyPair,
+) -> String {
+    let payload = locked.canonical_signature_payload(pack_ref);
+    let sig = keypair.sign_raw(payload.as_bytes());
+    URL_SAFE_NO_PAD.encode(sig)
+}
+
+/// Verifies `locked.signature` against the publisher's hex-encoded Ed25519 public key in
+/// `publisher_keys` over [`LockedPack::canonical_signature_payload`].
+pub fn verify_locked_pack_signature(
+    pack_ref: &PackRef,
+    locked: &LockedPack,
+    publisher_keys: &BTreeMap<String, String>,
+) -> Result<(), PackSignatureError> {
+    let Some(sig_b64) = locked.signature.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(PackSignatureError::MissingSignature(
+            pack_ref.as_str().to_string(),
+        ));
+    };
+    let publisher = pack_ref
+        .as_str()
+        .split_once('/')
+        .map(|(p, _)| p)
+        .unwrap_or(pack_ref.as_str());
+    let Some(pk_hex) = publisher_keys.get(publisher) else {
+        return Err(PackSignatureError::UnknownPublisher(publisher.to_string()));
+    };
+    let pk_bytes = decode_hex_32(pk_hex)
+        .ok_or_else(|| PackSignatureError::InvalidPublicKey(publisher.to_string()))?;
+    let pk = PublicKey::from_slice(&pk_bytes)
+        .map_err(|_| PackSignatureError::InvalidPublicKey(publisher.to_string()))?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64.as_bytes())
+        .map_err(|_| PackSignatureError::InvalidSignatureEncoding(pack_ref.as_str().to_string()))?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|_| PackSignatureError::InvalidSignatureEncoding(pack_ref.as_str().to_string()))?;
+    let payload = locked.canonical_signature_payload(pack_ref);
+    pk.verify(payload.as_bytes(), &sig)
+        .map_err(|_| PackSignatureError::VerificationFailed(pack_ref.as_str().to_string()))
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = hex_nibble(*bytes.get(i * 2)?)?;
+        let lo = hex_nibble(*bytes.get(i * 2 + 1)?)?;
+        if let Some(slot) = out.get_mut(i) {
+            *slot = (hi << 4) | lo;
+        }
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{AcceptedCapabilities, PackOrigin};
+
+    #[test]
+    fn ed25519_pack_signature_verifies_canonical_payload_and_rejects_tampering() {
+        let kp = PolicyKeyPair::from_seed("yunta-pub", [0x42; 32]);
+        let pack_ref = PackRef::parse("yunta/bugfix-repro").unwrap();
+        let mut locked = LockedPack {
+            version: "1.0.0".into(),
+            origin: PackOrigin::Git {
+                url: "https://github.com/eulke/yunta.git".into(),
+                dir: Some("packs/bugfix-repro".into()),
+                reference: "main".into(),
+                commit: "0000000000000000000000000000000000000000".into(),
+            },
+            content_hash: Digest::example(),
+            accepted: AcceptedCapabilities::default(),
+            signature: None,
+        };
+        let mut keys = BTreeMap::new();
+        keys.insert("yunta".into(), kp.public_key_hex());
+
+        // Unsigned fails.
+        assert_eq!(
+            verify_locked_pack_signature(&pack_ref, &locked, &keys),
+            Err(PackSignatureError::MissingSignature(
+                "yunta/bugfix-repro".into()
+            ))
+        );
+
+        // Signed passes.
+        locked.signature = Some(sign_locked_pack(&pack_ref, &locked, &kp));
+        assert!(verify_locked_pack_signature(&pack_ref, &locked, &keys).is_ok());
+
+        // Cross-version replay fails.
+        locked.version = "1.0.1".into();
+        assert_eq!(
+            verify_locked_pack_signature(&pack_ref, &locked, &keys),
+            Err(PackSignatureError::VerificationFailed(
+                "yunta/bugfix-repro".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn adoption_level_takes_minimum_of_config_policy_and_state() {
+        assert_eq!(
+            effective_adoption_level(2, 1, 3),
+            AdoptionLevel::GuardedUnproven
+        );
+        assert_eq!(effective_adoption_level(3, 3, 0), AdoptionLevel::ReproOnly);
+    }
+}

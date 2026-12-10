@@ -153,6 +153,16 @@ impl PackManager {
 
     /// Audits installed packs against `check_pack_contents` and `packs.lock` digests.
     pub fn audit(&self, global: bool) -> Result<Vec<String>, ProtocolError> {
+        self.audit_with_policy(global, None)
+    }
+
+    /// Audits installed packs for manifest coverage, content hash integrity, and
+    /// (when `policy.packs_require_signature` is enabled) canonical Ed25519 signatures.
+    pub fn audit_with_policy(
+        &self,
+        global: bool,
+        policy: Option<&yunta_domain::policy::OrgPolicy>,
+    ) -> Result<Vec<String>, ProtocolError> {
         let lock = self.read_lock(global)?;
         let packs = self.list(global)?;
         let mut findings = Vec::new();
@@ -173,10 +183,46 @@ impl PackManager {
                             p.name, locked.content_hash
                         ));
                     }
+                    if let Some(org) = policy.filter(|pol| pol.packs_require_signature) {
+                        if let Err(sig_err) = yunta_domain::ingestion::verify_locked_pack_signature(
+                            &pref,
+                            locked,
+                            &org.packs_publisher_keys,
+                        ) {
+                            findings.push(format!("{}: {sig_err}", p.name));
+                        }
+                    }
+                } else if policy.is_some_and(|pol| pol.packs_require_signature) {
+                    findings.push(format!(
+                        "{}: missing packs.lock entry while signature verification is required",
+                        p.name
+                    ));
                 }
             }
         }
         Ok(findings)
+    }
+
+    /// Signs a locked pack entry in `packs.lock` using `keypair` (used by publishers and tests).
+    pub fn sign_locked_entry(
+        &self,
+        global: bool,
+        pack_ref: &yunta_domain::id::PackRef,
+        keypair: &yunta_domain::policy::PolicyKeyPair,
+    ) -> Result<(), ProtocolError> {
+        let mut lock = self.read_lock(global)?;
+        let Some(entry) = lock.packs.get_mut(pack_ref) else {
+            return Err(ProtocolError::not_found("pack", pack_ref.as_str()));
+        };
+        entry.signature = Some(yunta_domain::ingestion::sign_locked_pack(
+            pack_ref, entry, keypair,
+        ));
+        let base = self.base_dir(global);
+        let raw = serde_json::to_string_pretty(&lock)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        std::fs::write(base.join("packs.lock"), raw)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        Ok(())
     }
 
     /// Scaffolds a new empty pack directory with a valid `pack.yaml`.

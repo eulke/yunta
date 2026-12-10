@@ -1922,6 +1922,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "yunta-bridge-jira"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+ "surco-markdown",
+ "tempfile",
+ "tokio",
+ "yunta-client",
+ "yunta-domain",
+ "yunta-engine",
+ "yunta-forge",
+ "yunta-protocol",
+ "yunta-render",
+ "yunta-server",
+]
+
+[[package]]
 name = "yunta-bridge-slack"
 version = "0.1.0"
 dependencies = [

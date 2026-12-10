@@ -115,6 +115,10 @@ pub struct RunState {
     pub bound_branch: Option<String>,
     #[serde(default)]
     pub knowledge_pins: BTreeMap<String, String>,
+    #[serde(default)]
+    pub work_item_fingerprint: Option<String>,
+    #[serde(default)]
+    pub effective_level: Option<u8>,
 }
 
 impl Default for RunState {
@@ -151,6 +155,8 @@ impl Default for RunState {
             writer_lease_held_by: None,
             bound_branch: None,
             knowledge_pins: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
         }
     }
 }
@@ -204,6 +210,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             base_sha,
             inputs,
             given_gates,
+            work_item_fingerprint,
+            effective_level,
         } => {
             state.project = Some(project.clone());
             state.workflow = Some(workflow.clone());
@@ -213,6 +221,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             state.head_commit = base_sha.clone();
             state.inputs = inputs.clone();
             state.given_gates = given_gates.clone();
+            state.work_item_fingerprint = work_item_fingerprint.clone();
+            state.effective_level = *effective_level;
             state.status = RunStatus::Running;
         }
         EventBody::RunStopped { reason } => {

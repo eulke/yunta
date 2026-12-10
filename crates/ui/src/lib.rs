@@ -64,6 +64,7 @@ mod tests {
                 option: yunta_domain::id::OptionId::example(),
                 text: None,
                 answers: Default::default(),
+                delegated_actor: None,
             }),
             Effect::SteerSession(SessionMessageParams {
                 run_id: RunId::example(),

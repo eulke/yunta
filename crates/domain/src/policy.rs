@@ -6,7 +6,7 @@
 //! project layers, and signed bundles are verified in memory without per-step
 //! network calls.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -14,6 +14,8 @@ use ed25519_compact::{KeyPair, PublicKey, Seed, Signature};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::ingestion::{UntrustedMode, MAX_ADOPTION_LEVEL};
 
 /// Execution placement policy for a project.
 #[derive(
@@ -96,10 +98,32 @@ pub struct OrgPolicy {
     /// Governs the learning loop independently from metrics.
     #[serde(default = "default_true")]
     pub learning_allowed: bool,
+    /// Opt-in flag allowing `bridge_relay` actors to resolve decisions via `identity_mappings`.
+    #[serde(default)]
+    pub trusted_identity_mapping: bool,
+    /// Enforcement mode for `ContentTrust::ExternalUntrusted` work items.
+    #[serde(default)]
+    pub untrusted_mode: UntrustedMode,
+    /// Allowlist of workflows permitted under `UntrustedMode::UntrustedSafeWorkflow`.
+    #[serde(default)]
+    pub untrusted_allowed_workflows: Vec<String>,
+    /// When `true`, every pack in `packs.lock` must carry a valid Ed25519 signature.
+    #[serde(default)]
+    pub packs_require_signature: bool,
+    /// Map of trusted publisher name to hex-encoded Ed25519 public key.
+    #[serde(default)]
+    pub packs_publisher_keys: BTreeMap<String, String>,
+    /// Upper ceiling for gradual adoption level (`0..=3`).
+    #[serde(default = "default_max_adoption")]
+    pub adoption_max_level: u8,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_max_adoption() -> u8 {
+    MAX_ADOPTION_LEVEL
 }
 
 impl Default for OrgPolicy {
@@ -123,6 +147,12 @@ impl Default for OrgPolicy {
             sandbox_external_forbid: false,
             metrics_allowed: true,
             learning_allowed: true,
+            trusted_identity_mapping: false,
+            untrusted_mode: UntrustedMode::GateBeforeAnyAgent,
+            untrusted_allowed_workflows: Vec::new(),
+            packs_require_signature: false,
+            packs_publisher_keys: BTreeMap::new(),
+            adoption_max_level: MAX_ADOPTION_LEVEL,
         }
     }
 }
@@ -166,6 +196,20 @@ impl OrgPolicy {
             sandbox_external_forbid: self.sandbox_external_forbid || lower.sandbox_external_forbid,
             metrics_allowed: self.metrics_allowed && lower.metrics_allowed,
             learning_allowed: self.learning_allowed && lower.learning_allowed,
+            trusted_identity_mapping: self.trusted_identity_mapping
+                && lower.trusted_identity_mapping,
+            untrusted_mode: self.untrusted_mode.min(lower.untrusted_mode),
+            untrusted_allowed_workflows: intersect_allowlist(
+                &self.untrusted_allowed_workflows,
+                &lower.untrusted_allowed_workflows,
+            ),
+            packs_require_signature: self.packs_require_signature || lower.packs_require_signature,
+            packs_publisher_keys: if self.packs_publisher_keys.is_empty() {
+                lower.packs_publisher_keys.clone()
+            } else {
+                self.packs_publisher_keys.clone()
+            },
+            adoption_max_level: self.adoption_max_level.min(lower.adoption_max_level),
         }
     }
 
@@ -234,6 +278,15 @@ impl PolicyKeyPair {
             key_id: key_id.into(),
             pair,
         }
+    }
+
+    /// Signs arbitrary raw bytes and returns the 64-byte Ed25519 signature.
+    #[must_use]
+    pub fn sign_raw(&self, payload: &[u8]) -> [u8; 64] {
+        let sig = self.pair.sk.sign(payload, None);
+        let mut out = [0u8; 64];
+        out.copy_from_slice(sig.as_ref());
+        out
     }
 
     /// Returns the JWK key identifier (`kid`).

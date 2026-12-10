@@ -38,6 +38,8 @@ fn main() -> ExitCode {
             base_sha: "abc123".to_string(),
             inputs: BTreeMap::new(),
             given_gates: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
         },
     };
     if store.append(&init).is_err() {

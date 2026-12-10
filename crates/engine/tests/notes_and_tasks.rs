@@ -468,6 +468,7 @@ nodes:
                 option: OptionId::parse("adjust").unwrap(),
                 text: Some("Please tighten".into()),
                 answers: BTreeMap::new(),
+                delegated_actor: None,
             },
             actor.clone(),
         )
@@ -490,6 +491,7 @@ nodes:
                 option: OptionId::parse("go").unwrap(),
                 text: None,
                 answers: BTreeMap::new(),
+                delegated_actor: None,
             },
             actor.clone(),
         )
