@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
+use yunta_domain::cluster::{
+    DeploymentOutcome, DeploymentStatusRecord, WorkerCapabilities, WorkerLeaseRecord,
+    WorkerNodeRecord,
+};
 use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt, RejudgmentReceipt};
-use yunta_domain::event::{Event, Surface};
+use yunta_domain::event::{Event, EventBody, Surface};
 use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
 use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
+use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
 use yunta_domain::learning::{
     LearningCluster, LearningProposal, LearningSignal, ProposedFileChange,
@@ -111,7 +116,15 @@ impl Role {
                     | Method::TokenCreate
                     | Method::IngestionSubmit
             ),
-            Self::Worker | Self::Deployer => matches!(method, Method::DaemonStatus),
+            Self::Worker => matches!(
+                method,
+                Method::DaemonStatus
+                    | Method::WorkerRegister
+                    | Method::WorkerClaim
+                    | Method::WorkerAppendEvents
+                    | Method::WorkerRelease
+            ),
+            Self::Deployer => matches!(method, Method::DaemonStatus | Method::DeploymentStatus),
         }
     }
 }
@@ -338,6 +351,36 @@ pub enum Method {
     MergeQueueEvict,
     #[serde(rename = "merge_queue.verify")]
     MergeQueueVerify,
+
+    // Multi-repo initiatives and deployment status
+    #[serde(rename = "initiative.define")]
+    InitiativeDefine,
+    #[serde(rename = "initiative.check")]
+    InitiativeCheck,
+    #[serde(rename = "initiative.start")]
+    InitiativeStart,
+    #[serde(rename = "initiative.get")]
+    InitiativeGet,
+    #[serde(rename = "initiative.list")]
+    InitiativeList,
+    #[serde(rename = "initiative.pause")]
+    InitiativePause,
+    #[serde(rename = "initiative.resume")]
+    InitiativeResume,
+    #[serde(rename = "initiative.abort")]
+    InitiativeAbort,
+    #[serde(rename = "deployment.status")]
+    DeploymentStatus,
+
+    // Internal worker pool RPCs (never exposed as CLI/MCP tools)
+    #[serde(rename = "worker.register")]
+    WorkerRegister,
+    #[serde(rename = "worker.claim")]
+    WorkerClaim,
+    #[serde(rename = "worker.append_events")]
+    WorkerAppendEvents,
+    #[serde(rename = "worker.release")]
+    WorkerRelease,
 }
 
 impl Method {
@@ -435,6 +478,19 @@ impl Method {
         Self::MergeQueueResume,
         Self::MergeQueueEvict,
         Self::MergeQueueVerify,
+        Self::InitiativeDefine,
+        Self::InitiativeCheck,
+        Self::InitiativeStart,
+        Self::InitiativeGet,
+        Self::InitiativeList,
+        Self::InitiativePause,
+        Self::InitiativeResume,
+        Self::InitiativeAbort,
+        Self::DeploymentStatus,
+        Self::WorkerRegister,
+        Self::WorkerClaim,
+        Self::WorkerAppendEvents,
+        Self::WorkerRelease,
     ];
 
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
@@ -538,6 +594,19 @@ impl Method {
             Self::MergeQueueResume => "merge_queue.resume",
             Self::MergeQueueEvict => "merge_queue.evict",
             Self::MergeQueueVerify => "merge_queue.verify",
+            Self::InitiativeDefine => "initiative.define",
+            Self::InitiativeCheck => "initiative.check",
+            Self::InitiativeStart => "initiative.start",
+            Self::InitiativeGet => "initiative.get",
+            Self::InitiativeList => "initiative.list",
+            Self::InitiativePause => "initiative.pause",
+            Self::InitiativeResume => "initiative.resume",
+            Self::InitiativeAbort => "initiative.abort",
+            Self::DeploymentStatus => "deployment.status",
+            Self::WorkerRegister => "worker.register",
+            Self::WorkerClaim => "worker.claim",
+            Self::WorkerAppendEvents => "worker.append_events",
+            Self::WorkerRelease => "worker.release",
         }
     }
 
@@ -548,7 +617,16 @@ impl Method {
 
     /// Whether this method is transport-internal and exempt from CLI/MCP parity.
     pub fn is_internal(self) -> bool {
-        matches!(self, Self::Initialize | Self::Subscribe | Self::Unsubscribe)
+        matches!(
+            self,
+            Self::Initialize
+                | Self::Subscribe
+                | Self::Unsubscribe
+                | Self::WorkerRegister
+                | Self::WorkerClaim
+                | Self::WorkerAppendEvents
+                | Self::WorkerRelease
+        )
     }
 
     /// Minimum role authorized to call this method.
@@ -596,7 +674,10 @@ impl Method {
             | Self::LearningSignals
             | Self::LearningProposals
             | Self::MergeQueueStatus
-            | Self::MergeQueueVerify => Role::Viewer,
+            | Self::MergeQueueVerify
+            | Self::InitiativeCheck
+            | Self::InitiativeGet
+            | Self::InitiativeList => Role::Viewer,
 
             Self::WorkflowSave
             | Self::RunPreflight
@@ -614,7 +695,12 @@ impl Method {
             | Self::MergeQueueEnqueue
             | Self::MergeQueuePause
             | Self::MergeQueueResume
-            | Self::MergeQueueEvict => Role::Runner,
+            | Self::MergeQueueEvict
+            | Self::InitiativeDefine
+            | Self::InitiativeStart
+            | Self::InitiativePause
+            | Self::InitiativeResume
+            | Self::InitiativeAbort => Role::Runner,
 
             Self::RunGrant | Self::DecisionNote | Self::DecisionResolve | Self::LearningDismiss => {
                 Role::Approver
@@ -647,7 +733,12 @@ impl Method {
             | Self::AdoptionPromote
             | Self::LearningTrigger
             | Self::LearningPurgeRun
-            | Self::LearningPurgeActor => Role::Admin,
+            | Self::LearningPurgeActor
+            | Self::DeploymentStatus
+            | Self::WorkerRegister
+            | Self::WorkerClaim
+            | Self::WorkerAppendEvents
+            | Self::WorkerRelease => Role::Admin,
         }
     }
 }
@@ -1232,6 +1323,58 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<MergeQueueItemIdParams>(),
             schema_val::<MergeQueueVerifyResult>(),
         ),
+        Method::InitiativeDefine => (
+            schema_val::<InitiativeDefineParams>(),
+            schema_val::<InitiativeView>(),
+        ),
+        Method::InitiativeCheck => (
+            schema_val::<InitiativeDefineParams>(),
+            schema_val::<InitiativeCheckResult>(),
+        ),
+        Method::InitiativeStart => (
+            schema_val::<InitiativeIdParams>(),
+            schema_val::<InitiativeView>(),
+        ),
+        Method::InitiativeGet => (
+            schema_val::<InitiativeIdParams>(),
+            schema_val::<InitiativeView>(),
+        ),
+        Method::InitiativeList => (
+            schema_val::<EmptyParams>(),
+            schema_val::<InitiativeListResult>(),
+        ),
+        Method::InitiativePause => (
+            schema_val::<InitiativeIdParams>(),
+            schema_val::<InitiativeView>(),
+        ),
+        Method::InitiativeResume => (
+            schema_val::<InitiativeIdParams>(),
+            schema_val::<InitiativeView>(),
+        ),
+        Method::InitiativeAbort => (
+            schema_val::<InitiativeIdParams>(),
+            schema_val::<InitiativeAbortResult>(),
+        ),
+        Method::DeploymentStatus => (
+            schema_val::<DeploymentStatusParams>(),
+            schema_val::<DeploymentStatusResult>(),
+        ),
+        Method::WorkerRegister => (
+            schema_val::<WorkerRegisterParams>(),
+            schema_val::<WorkerNodeRecord>(),
+        ),
+        Method::WorkerClaim => (
+            schema_val::<WorkerClaimParams>(),
+            schema_val::<WorkerLeaseRecord>(),
+        ),
+        Method::WorkerAppendEvents => (
+            schema_val::<WorkerAppendEventsParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::WorkerRelease => (
+            schema_val::<WorkerReleaseParams>(),
+            schema_val::<AckResult>(),
+        ),
     }
 }
 
@@ -1777,6 +1920,87 @@ pub struct MergeQueueVerifyResult {
     pub rejudgment_receipt: Option<RejudgmentReceipt>,
     pub events: Vec<MergeQueueEventRecord>,
     pub problems: Vec<String>,
+}
+
+/// Parameters for `initiative.define` and `initiative.check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitiativeDefineParams {
+    pub spec: InitiativeSpec,
+}
+
+/// Result of `initiative.check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitiativeCheckResult {
+    pub ok: bool,
+    pub errors: Vec<String>,
+}
+
+/// Parameters targeting one initiative by `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitiativeIdParams {
+    pub id: String,
+}
+
+/// Result of `initiative.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitiativeListResult {
+    pub initiatives: Vec<InitiativeView>,
+}
+
+/// Result of `initiative.abort`, including merged stages requiring revert compensation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InitiativeAbortResult {
+    pub initiative: InitiativeView,
+    pub compensation_reverts: Vec<(String, String)>,
+}
+
+/// Parameters for `deployment.status` (`deployer` token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeploymentStatusParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub environment: String,
+    pub merge_sha: String,
+    pub outcome: DeploymentOutcome,
+}
+
+/// Result of `deployment.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeploymentStatusResult {
+    pub record: DeploymentStatusRecord,
+    pub demoted_packs: usize,
+}
+
+/// Internal parameters for `worker.register`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerRegisterParams {
+    pub worker_id: String,
+    pub capabilities: WorkerCapabilities,
+}
+
+/// Internal parameters for `worker.claim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerClaimParams {
+    pub run_id: RunId,
+    pub worker_id: String,
+}
+
+/// Internal parameters for `worker.append_events` fenced by `(run_id, lease_epoch)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerAppendEventsParams {
+    pub run_id: RunId,
+    pub worker_id: String,
+    pub lease_epoch: u64,
+    pub bodies: Vec<EventBody>,
+}
+
+/// Internal parameters for `worker.release` fenced by `(run_id, lease_epoch)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerReleaseParams {
+    pub run_id: RunId,
+    pub worker_id: String,
+    pub lease_epoch: u64,
+    pub reason: String,
 }
 
 #[cfg(test)]

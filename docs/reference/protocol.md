@@ -12,7 +12,7 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 
 | Group | Methods |
 |---|---|
-| Transport (internal) | `initialize`, `subscribe`, `unsubscribe` |
+| Transport (internal) | `initialize`, `subscribe`, `unsubscribe`, `worker.register`, `worker.claim`, `worker.append_events`, `worker.release` |
 | Project | `project.init`, `project.list`, `project.add`, `project.remove`, `project.get` |
 | Workflows & Schemas | `workflow.list`, `workflow.get`, `workflow.check`, `workflow.graph`, `workflow.save`, `document.shape` |
 | Runs | `run.preflight`, `run.start`, `run.get`, `run.list`, `run.stop`, `run.resume`, `run.close`, `run.grant`, `run.sync`, `run.events`, `run.receipt`, `run.stats`, `run.verify` |
@@ -28,6 +28,7 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | Ingestion & Adoption | `ingestion.submit`, `adoption.status`, `adoption.promote` |
 | Metrics & Learning | `metrics.summary`, `metrics.flaky`, `metrics.export`, `learning.signals`, `learning.proposals`, `learning.dismiss`, `learning.trigger`, `learning.purge_run`, `learning.purge_actor` |
 | PR-Only Merge Queue | `merge_queue.enqueue`, `merge_queue.status`, `merge_queue.pause`, `merge_queue.resume`, `merge_queue.evict`, `merge_queue.verify` |
+| Initiatives & Deployment | `initiative.define`, `initiative.check`, `initiative.start`, `initiative.get`, `initiative.list`, `initiative.pause`, `initiative.resume`, `initiative.abort`, `deployment.status` |
 
 ## Structured errors
 

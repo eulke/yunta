@@ -21,6 +21,7 @@ const STAGES: &[&str] = &[
     "ingestion",
     "factory",
     "environments",
+    "cluster",
     "all",
 ];
 
@@ -54,8 +55,15 @@ pub fn run(stage: &str) -> Result<(), String> {
     )?;
     run_cargo(
         &root,
-        &["build", "--bin", "yunta", "--locked"],
-        "build yunta",
+        &[
+            "build",
+            "--bin",
+            "yunta",
+            "--bin",
+            "yunta-worker",
+            "--locked",
+        ],
+        "build yunta and yunta-worker",
     )?;
     run_tests(&root)?;
 
@@ -70,6 +78,7 @@ pub fn run(stage: &str) -> Result<(), String> {
             | "ingestion"
             | "factory"
             | "environments"
+            | "cluster"
             | "all"
     ) {
         packs::run()?;
@@ -88,11 +97,12 @@ pub fn run(stage: &str) -> Result<(), String> {
             | "ingestion"
             | "factory"
             | "environments"
+            | "cluster"
             | "all"
     ) {
         let wasm_crates: &[&str] = if matches!(
             stage,
-            "web" | "knowledge" | "ingestion" | "factory" | "environments" | "all"
+            "web" | "knowledge" | "ingestion" | "factory" | "environments" | "cluster" | "all"
         ) {
             &[
                 "yunta-domain",

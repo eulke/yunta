@@ -19,18 +19,20 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
     BoxRunParams, Capability, ConfigSaveParams, DecisionGetParams, DecisionListParams,
-    DecisionNoteParams, DecisionResolveParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams,
-    EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
-    InitializeResult, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
+    DecisionNoteParams, DecisionResolveParams, DeploymentStatusParams, DiagnoseBundle,
+    DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams, GcParams,
+    IngestionSubmitParams, InitializeParams, InitializeResult, InitiativeDefineParams,
+    InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
     KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
     LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, PackParams,
     PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams, RunRequest,
     RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams,
     ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
-    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
-    WorkspacePreviewParams, PROTOCOL_VERSION,
+    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    WorkerAppendEventsParams, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
+    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{DaemonStatusView, Page, RunChange, WorkflowPlace};
@@ -319,6 +321,8 @@ impl Dispatcher {
                     Capability::Knowledge,
                     Capability::MergeQueue,
                     Capability::Environments,
+                    Capability::Cluster,
+                    Capability::Initiatives,
                 ];
                 if active_policy.as_ref().is_none_or(|p| p.metrics_allowed) {
                     capabilities.push(Capability::Metrics);
@@ -1213,6 +1217,63 @@ impl Dispatcher {
             "merge_queue.verify" => {
                 let p: MergeQueueItemIdParams = parse_params(params)?;
                 to_val(self.engine.merge_queue_verify(&p.item_id)?)
+            }
+            "initiative.define" => {
+                let p: InitiativeDefineParams = parse_params(params)?;
+                to_val(self.engine.initiative_define(&p.spec)?)
+            }
+            "initiative.check" => {
+                let p: InitiativeDefineParams = parse_params(params)?;
+                to_val(self.engine.initiative_check(&p.spec))
+            }
+            "initiative.start" => {
+                let p: InitiativeIdParams = parse_params(params)?;
+                to_val(self.engine.initiative_start(&p.id)?)
+            }
+            "initiative.get" => {
+                let p: InitiativeIdParams = parse_params(params)?;
+                to_val(self.engine.initiative_get(&p.id)?)
+            }
+            "initiative.list" => to_val(self.engine.initiative_list()?),
+            "initiative.pause" => {
+                let p: InitiativeIdParams = parse_params(params)?;
+                to_val(self.engine.initiative_pause(&p.id)?)
+            }
+            "initiative.resume" => {
+                let p: InitiativeIdParams = parse_params(params)?;
+                to_val(self.engine.initiative_resume(&p.id)?)
+            }
+            "initiative.abort" => {
+                let p: InitiativeIdParams = parse_params(params)?;
+                to_val(self.engine.initiative_abort(&p.id)?)
+            }
+            "deployment.status" => {
+                let p: DeploymentStatusParams = parse_params(params)?;
+                to_val(self.engine.record_deployment_status(&p)?)
+            }
+            "worker.register" => {
+                let p: WorkerRegisterParams = parse_params(params)?;
+                to_val(self.engine.worker_register(&p)?)
+            }
+            "worker.claim" => {
+                let p: WorkerClaimParams = parse_params(params)?;
+                to_val(self.engine.worker_claim(&p)?)
+            }
+            "worker.append_events" => {
+                let p: WorkerAppendEventsParams = parse_params(params)?;
+                let count = self.engine.worker_append_events(&p)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(format!("appended {count} events")),
+                })
+            }
+            "worker.release" => {
+                let p: WorkerReleaseParams = parse_params(params)?;
+                self.engine.worker_release(&p)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(p.reason),
+                })
             }
             other => Err(ProtocolError::invalid(
                 "unknown_method",

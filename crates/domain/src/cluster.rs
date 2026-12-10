@@ -1,0 +1,428 @@
+//! Cluster coordination domain model: Active-Passive leader lease, Weighted Fair
+//! Queuing (WFQ) with safe preemption, worker fencing (`lease_epoch`), filtered
+//! bounded checkpoints (`<= 32 MiB`), Kubernetes ephemeral environment manifests,
+//! and deployment status for Adoption Level 3 gating.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::environment::{validate_environment_spec, EnvValidationError, EnvironmentSpec};
+use crate::id::Digest;
+
+/// Maximum compressed portable checkpoint artifact size (`32 MiB`).
+pub const MAX_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Grace period in seconds before cancelling preemption of a running turn (`180` seconds).
+pub const PREEMPT_GRACE_SECS: u64 = 180;
+
+/// Minimum consecutive clean merged PRs required before Adoption Level 3 is eligible.
+pub const LEVEL_3_MIN_CLEAN_PRS: u32 = 30;
+
+/// Maximum leader failover duration budget in milliseconds (`15` seconds).
+pub const LEADER_FAILOVER_BUDGET_MS: u64 = 15_000;
+
+/// Maximum worker dispatch overhead median budget in milliseconds (`250` ms).
+pub const WORKER_DISPATCH_OVERHEAD_BUDGET_MS: u64 = 250;
+
+/// Priority tier weight for urgent work items (`40` percent share).
+const SHARE_URGENT: u32 = 40;
+/// Priority tier weight for high-priority work items (`25` percent share).
+const SHARE_HIGH: u32 = 25;
+/// Priority tier weight for normal work items (`25` percent share).
+const SHARE_NORMAL: u32 = 25;
+/// Priority tier weight for low-priority work items (`10` percent share).
+const SHARE_LOW: u32 = 10;
+
+/// Active-Passive control-plane role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderRole {
+    Active,
+    Standby,
+}
+
+/// Active leader lease metadata stored in Postgres advisory lock metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeaderLease {
+    pub leader_id: String,
+    pub term: u64,
+    pub internal_url: String,
+    pub acquired_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// Queue priority tier used by per-pool Weighted Fair Queuing.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePriority {
+    Urgent,
+    High,
+    Normal,
+    Low,
+}
+
+impl QueuePriority {
+    /// Minimum pool share percentage for this priority tier (`40 / 25 / 25 / 10`).
+    pub fn min_share_pct(self) -> u32 {
+        match self {
+            Self::Urgent => SHARE_URGENT,
+            Self::High => SHARE_HIGH,
+            Self::Normal => SHARE_NORMAL,
+            Self::Low => SHARE_LOW,
+        }
+    }
+}
+
+/// Queued run waiting for a worker slot inside a capability pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PoolQueueEntry {
+    pub run_id: String,
+    pub project_id: String,
+    pub pool: String,
+    pub priority: QueuePriority,
+    pub enqueued_at_ms: i64,
+    #[serde(default)]
+    pub is_merge_repair: bool,
+}
+
+/// Selects the next queued run using Weighted Fair Queuing across projects and priorities.
+///
+/// Prevents a single busy repository from starving other repositories by enforcing
+/// `max_concurrent_per_repo` (with a `+1` anti-inversion burst slot for `Urgent` and
+/// `High` `merge_repair` runs), preferring projects with fewer active slots first and
+/// higher priority within equal fairness deficits.
+pub fn select_next_wfq(
+    queue: &[PoolQueueEntry],
+    active_per_project: &BTreeMap<String, u32>,
+    max_concurrent_per_repo: u32,
+) -> Option<usize> {
+    let mut best: Option<(usize, (u32, QueuePriority, i64))> = None;
+    for (idx, entry) in queue.iter().enumerate() {
+        let active = active_per_project
+            .get(&entry.project_id)
+            .copied()
+            .unwrap_or(0);
+        let burst = u32::from(
+            entry.priority == QueuePriority::Urgent
+                || (entry.priority == QueuePriority::High && entry.is_merge_repair),
+        );
+        let cap = max_concurrent_per_repo.saturating_add(burst);
+        if active >= cap {
+            continue;
+        }
+        // Lower active count on the repo gets fairness priority, then higher QueuePriority, then FIFO.
+        let key = (active, entry.priority, entry.enqueued_at_ms);
+        match best {
+            None => best = Some((idx, key)),
+            Some((_, best_key)) if key < best_key => best = Some((idx, key)),
+            _ => {}
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Capability advertisement submitted by a standalone `yunta-worker` on registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerCapabilities {
+    pub pool: String,
+    pub os: String,
+    pub arch: String,
+    pub max_slots: u32,
+    #[serde(default)]
+    pub has_env_runtime: bool,
+}
+
+/// Registered standalone worker node metadata persisted in `worker_nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerNodeRecord {
+    pub worker_id: String,
+    pub capabilities: WorkerCapabilities,
+    pub last_heartbeat_ms: i64,
+}
+
+/// Fenced worker lease persisted in `worker_leases`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerLeaseRecord {
+    pub run_id: String,
+    pub worker_id: String,
+    pub lease_epoch: u64,
+}
+
+/// Filtered, bounded portable checkpoint artifact stored in `BlobStore` (`<= 32 MiB`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CheckpointArtifact {
+    pub run_id: String,
+    pub base_sha: String,
+    pub bundle_digest: Digest,
+    #[serde(default)]
+    pub patch_digest: Option<Digest>,
+    #[serde(default)]
+    pub untracked_digest: Option<Digest>,
+    pub compressed_bytes: u64,
+    #[serde(default)]
+    pub included_untracked_paths: Vec<String>,
+    #[serde(default)]
+    pub excluded_warm_paths: Vec<String>,
+    #[serde(default)]
+    pub interrupted_non_repeatable: bool,
+}
+
+/// Error validating a portable checkpoint artifact before upload.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum CheckpointError {
+    #[error("checkpoint compressed size `{actual}` exceeds limit `{limit}` bytes (trim large binaries or adjust ignore rules)")]
+    SizeExceeded { actual: u64, limit: u64 },
+    #[error("checkpoint attempted to archive warm cache path `{0}` which must remain excluded")]
+    WarmPathIncluded(String),
+    #[error("checkpoint attempted to include forbidden `.git` or escaping path `{0}`")]
+    UnsafePath(String),
+}
+
+/// Validates that `artifact` obeys `limits.checkpoint_size` (`<= 32 MiB`), excludes
+/// `workspace.warm` paths, and contains no escaping or `.git` paths.
+pub fn validate_checkpoint_artifact(
+    artifact: &CheckpointArtifact,
+    warm_paths: &[String],
+    max_bytes: u64,
+) -> Result<(), CheckpointError> {
+    if artifact.compressed_bytes > max_bytes {
+        return Err(CheckpointError::SizeExceeded {
+            actual: artifact.compressed_bytes,
+            limit: max_bytes,
+        });
+    }
+    for path in &artifact.included_untracked_paths {
+        let norm = path.trim().trim_start_matches("./");
+        if norm.starts_with('/')
+            || norm.contains("..")
+            || norm == ".git"
+            || norm.starts_with(".git/")
+        {
+            return Err(CheckpointError::UnsafePath(path.clone()));
+        }
+        for warm in warm_paths {
+            let w = warm.trim().trim_start_matches("./").trim_end_matches('/');
+            if !w.is_empty() && (norm == w || norm.starts_with(&format!("{w}/"))) {
+                return Err(CheckpointError::WarmPathIncluded(path.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outcome reported by `deployment.status` (`deployer` token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentOutcome {
+    Deployed,
+    RolledBack,
+    Failed,
+}
+
+/// Deployment status record correlated to `tracked_prs.merge_sha` for Adoption Level 3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeploymentStatusRecord {
+    pub project_id: String,
+    pub environment: String,
+    pub merge_sha: String,
+    pub outcome: DeploymentOutcome,
+    pub recorded_at_ms: i64,
+}
+
+/// Generated Kubernetes manifests for one egress-blocked ephemeral environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct K8sEnvironmentManifests {
+    pub namespace: String,
+    pub namespace_yaml: String,
+    pub network_policy_yaml: String,
+    pub pod_yaml: String,
+}
+
+/// Validates `spec` against `allowed_registries` + `@sha256:` pins and generates
+/// Kubernetes `Namespace` (`PodSecurity: restricted`), default-deny egress `NetworkPolicy`
+/// (blocking internet, LAN, and `169.254.169.254`), and rootless `Pod` YAML with zero `docker.sock`.
+pub fn generate_k8s_environment_manifests(
+    run_id: &str,
+    spec: &EnvironmentSpec,
+    allowed_registries: &[String],
+) -> Result<K8sEnvironmentManifests, EnvValidationError> {
+    validate_environment_spec(spec, allowed_registries)?;
+    let safe_run: String = run_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let safe_env: String = spec
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let namespace = format!("yunta-env-{safe_run}-{safe_env}");
+
+    let namespace_yaml = format!(
+        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: \"{namespace}\"\n  labels:\n    pod-security.kubernetes.io/enforce: \"restricted\"\n    com.yunta.run: \"{run_id}\"\n    com.yunta.env: \"{}\"\n",
+        spec.name
+    );
+
+    let network_policy_yaml = format!(
+        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: yunta-default-deny-egress\n  namespace: \"{namespace}\"\nspec:\n  podSelector: {{}}\n  policyTypes:\n    - Egress\n  egress: []\n"
+    );
+
+    let mut pod_yaml = format!(
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: yunta-stack\n  namespace: \"{namespace}\"\n  labels:\n    com.yunta.run: \"{run_id}\"\n    com.yunta.env: \"{}\"\nspec:\n  automountServiceAccountToken: false\n  securityContext:\n    runAsNonRoot: true\n    seccompProfile:\n      type: RuntimeDefault\n  containers:\n",
+        spec.name
+    );
+    for (svc_name, svc) in &spec.services {
+        pod_yaml.push_str(&format!("    - name: {svc_name}\n"));
+        pod_yaml.push_str(&format!("      image: \"{}\"\n", svc.image));
+        pod_yaml.push_str("      securityContext:\n");
+        pod_yaml.push_str("        allowPrivilegeEscalation: false\n");
+        pod_yaml.push_str("        capabilities:\n");
+        pod_yaml.push_str("          drop: [\"ALL\"]\n");
+        pod_yaml.push_str("      ports:\n");
+        pod_yaml.push_str(&format!("        - containerPort: {}\n", svc.port));
+        pod_yaml.push_str("      resources:\n");
+        pod_yaml.push_str("        limits:\n");
+        pod_yaml.push_str(&format!("          cpu: \"{}\"\n", svc.resources.cpu));
+        pod_yaml.push_str(&format!("          memory: \"{}\"\n", svc.resources.memory));
+    }
+
+    Ok(K8sEnvironmentManifests {
+        namespace,
+        namespace_yaml,
+        network_policy_yaml,
+        pod_yaml,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::environment::{
+        EnvResetStrategy, EnvServiceResources, EnvServiceSpec, DEFAULT_ENV_MAX_TTL_SECS,
+    };
+
+    #[test]
+    fn wfq_prevents_repo_starvation_and_grants_burst_for_urgent_and_merge_repair() {
+        let mut active = BTreeMap::new();
+        active.insert("repo-a".into(), 2);
+        active.insert("repo-b".into(), 0);
+
+        let queue = vec![
+            PoolQueueEntry {
+                run_id: "r1".into(),
+                project_id: "repo-a".into(),
+                pool: "linux-default".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: 100,
+                is_merge_repair: false,
+            },
+            PoolQueueEntry {
+                run_id: "r2".into(),
+                project_id: "repo-b".into(),
+                pool: "linux-default".into(),
+                priority: QueuePriority::Normal,
+                enqueued_at_ms: 200,
+                is_merge_repair: false,
+            },
+        ];
+        // repo-a is at cap 2, so repo-b is selected.
+        assert_eq!(select_next_wfq(&queue, &active, 2), Some(1));
+
+        // Urgent on repo-a receives +1 burst slot when repo-b is absent.
+        let urgent_only = vec![PoolQueueEntry {
+            run_id: "r3".into(),
+            project_id: "repo-a".into(),
+            pool: "linux-default".into(),
+            priority: QueuePriority::Urgent,
+            enqueued_at_ms: 300,
+            is_merge_repair: false,
+        }];
+        assert_eq!(select_next_wfq(&urgent_only, &active, 2), Some(0));
+    }
+
+    #[test]
+    fn checkpoint_validation_enforces_32mib_cap_and_excludes_warm_paths() {
+        let ok = CheckpointArtifact {
+            run_id: "R1".into(),
+            base_sha: "abc".into(),
+            bundle_digest: Digest::example(),
+            patch_digest: None,
+            untracked_digest: None,
+            compressed_bytes: 1024,
+            included_untracked_paths: vec!["src/new.rs".into()],
+            excluded_warm_paths: vec!["target".into()],
+            interrupted_non_repeatable: false,
+        };
+        assert!(
+            validate_checkpoint_artifact(&ok, &["target".into()], MAX_CHECKPOINT_BYTES).is_ok()
+        );
+
+        let warm_leak = CheckpointArtifact {
+            included_untracked_paths: vec!["target/debug/bin".into()],
+            ..ok.clone()
+        };
+        assert!(matches!(
+            validate_checkpoint_artifact(&warm_leak, &["target".into()], MAX_CHECKPOINT_BYTES),
+            Err(CheckpointError::WarmPathIncluded(_))
+        ));
+
+        let huge = CheckpointArtifact {
+            compressed_bytes: MAX_CHECKPOINT_BYTES + 1,
+            ..ok
+        };
+        assert!(matches!(
+            validate_checkpoint_artifact(&huge, &["target".into()], MAX_CHECKPOINT_BYTES),
+            Err(CheckpointError::SizeExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn k8s_manifests_enforce_pod_security_restricted_and_default_deny_egress() {
+        let digest = "d".repeat(64);
+        let mut services = BTreeMap::new();
+        services.insert(
+            "postgres".into(),
+            EnvServiceSpec {
+                image: format!("ghcr.io/org/postgres@sha256:{digest}"),
+                port: 5432,
+                env: BTreeMap::new(),
+                readiness: None,
+                resources: EnvServiceResources::default(),
+            },
+        );
+        let spec = EnvironmentSpec {
+            name: "pg".into(),
+            max_total_ttl_secs: DEFAULT_ENV_MAX_TTL_SECS,
+            reset_strategy: EnvResetStrategy::Recreate,
+            seed_command: None,
+            services,
+        };
+        let m = generate_k8s_environment_manifests("RUN1", &spec, &["ghcr.io".into()]).unwrap();
+        assert!(m
+            .namespace_yaml
+            .contains("pod-security.kubernetes.io/enforce: \"restricted\""));
+        assert!(m.network_policy_yaml.contains("egress: []"));
+        assert!(m.pod_yaml.contains("runAsNonRoot: true"));
+        assert!(m.pod_yaml.contains("allowPrivilegeEscalation: false"));
+        assert!(!m.pod_yaml.contains("docker.sock"));
+    }
+}

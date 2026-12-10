@@ -26722,6 +26722,5625 @@
         "title": "MergeQueueVerifyResult",
         "type": "object"
       }
+    },
+    {
+      "method": "initiative.define",
+      "mcp_tool": "initiative_define",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "InitiativeSpec": {
+            "description": "Declarative multi-repository initiative DAG manifest.",
+            "properties": {
+              "description": {
+                "default": "",
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "stages": {
+                "items": {
+                  "$ref": "#/$defs/InitiativeStageSpec"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "stages"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageSpec": {
+            "description": "One stage inside a multi-repository [`InitiativeSpec`].",
+            "properties": {
+              "after": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "inputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "on_upstream_no_changes": {
+                "$ref": "#/$defs/UpstreamNoChangesPolicy",
+                "default": "skip"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "wait_for": {
+                "$ref": "#/$defs/StageWaitFor",
+                "default": "merged"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow"
+            ],
+            "type": "object"
+          },
+          "StageWaitFor": {
+            "description": "Upstream stage completion trigger required before downstream stages launch.",
+            "enum": [
+              "merged",
+              "pr_opened"
+            ],
+            "type": "string"
+          },
+          "UpstreamNoChangesPolicy": {
+            "description": "Behavior when an upstream stage completes with `no_changes`.",
+            "enum": [
+              "skip",
+              "fail",
+              "continue"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `initiative.define` and `initiative.check`.",
+        "properties": {
+          "spec": {
+            "$ref": "#/$defs/InitiativeSpec"
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "title": "InitiativeDefineParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "InitiativeStageRuntime": {
+            "description": "Runtime snapshot of one stage.",
+            "properties": {
+              "head_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/InitiativeStageStatus"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageStatus": {
+            "description": "Runtime state of one stage within an initiative.",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "no_changes",
+              "skipped",
+              "failed",
+              "merged_needs_compensation"
+            ],
+            "type": "string"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable runtime view of a multi-repository initiative.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/$defs/InitiativeStageRuntime"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/$defs/InitiativeState"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "state",
+          "stages",
+          "updated_at_ms"
+        ],
+        "title": "InitiativeView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "initiative.check",
+      "mcp_tool": "initiative_check",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "InitiativeSpec": {
+            "description": "Declarative multi-repository initiative DAG manifest.",
+            "properties": {
+              "description": {
+                "default": "",
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "stages": {
+                "items": {
+                  "$ref": "#/$defs/InitiativeStageSpec"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "stages"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageSpec": {
+            "description": "One stage inside a multi-repository [`InitiativeSpec`].",
+            "properties": {
+              "after": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "inputs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "on_upstream_no_changes": {
+                "$ref": "#/$defs/UpstreamNoChangesPolicy",
+                "default": "skip"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "wait_for": {
+                "$ref": "#/$defs/StageWaitFor",
+                "default": "merged"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow"
+            ],
+            "type": "object"
+          },
+          "StageWaitFor": {
+            "description": "Upstream stage completion trigger required before downstream stages launch.",
+            "enum": [
+              "merged",
+              "pr_opened"
+            ],
+            "type": "string"
+          },
+          "UpstreamNoChangesPolicy": {
+            "description": "Behavior when an upstream stage completes with `no_changes`.",
+            "enum": [
+              "skip",
+              "fail",
+              "continue"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `initiative.define` and `initiative.check`.",
+        "properties": {
+          "spec": {
+            "$ref": "#/$defs/InitiativeSpec"
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "title": "InitiativeDefineParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `initiative.check`.",
+        "properties": {
+          "errors": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "errors"
+        ],
+        "title": "InitiativeCheckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "initiative.start",
+      "mcp_tool": "initiative_start",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one initiative by `id`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "InitiativeIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "InitiativeStageRuntime": {
+            "description": "Runtime snapshot of one stage.",
+            "properties": {
+              "head_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/InitiativeStageStatus"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageStatus": {
+            "description": "Runtime state of one stage within an initiative.",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "no_changes",
+              "skipped",
+              "failed",
+              "merged_needs_compensation"
+            ],
+            "type": "string"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable runtime view of a multi-repository initiative.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/$defs/InitiativeStageRuntime"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/$defs/InitiativeState"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "state",
+          "stages",
+          "updated_at_ms"
+        ],
+        "title": "InitiativeView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "initiative.get",
+      "mcp_tool": "initiative_get",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one initiative by `id`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "InitiativeIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "InitiativeStageRuntime": {
+            "description": "Runtime snapshot of one stage.",
+            "properties": {
+              "head_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/InitiativeStageStatus"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageStatus": {
+            "description": "Runtime state of one stage within an initiative.",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "no_changes",
+              "skipped",
+              "failed",
+              "merged_needs_compensation"
+            ],
+            "type": "string"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable runtime view of a multi-repository initiative.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/$defs/InitiativeStageRuntime"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/$defs/InitiativeState"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "state",
+          "stages",
+          "updated_at_ms"
+        ],
+        "title": "InitiativeView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "initiative.list",
+      "mcp_tool": "initiative_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "InitiativeStageRuntime": {
+            "description": "Runtime snapshot of one stage.",
+            "properties": {
+              "head_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/InitiativeStageStatus"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageStatus": {
+            "description": "Runtime state of one stage within an initiative.",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "no_changes",
+              "skipped",
+              "failed",
+              "merged_needs_compensation"
+            ],
+            "type": "string"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "InitiativeView": {
+            "description": "Durable runtime view of a multi-repository initiative.",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "stages": {
+                "items": {
+                  "$ref": "#/$defs/InitiativeStageRuntime"
+                },
+                "type": "array"
+              },
+              "state": {
+                "$ref": "#/$defs/InitiativeState"
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "description",
+              "state",
+              "stages",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `initiative.list`.",
+        "properties": {
+          "initiatives": {
+            "items": {
+              "$ref": "#/$defs/InitiativeView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "initiatives"
+        ],
+        "title": "InitiativeListResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "initiative.pause",
+      "mcp_tool": "initiative_pause",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one initiative by `id`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "InitiativeIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "InitiativeStageRuntime": {
+            "description": "Runtime snapshot of one stage.",
+            "properties": {
+              "head_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/InitiativeStageStatus"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageStatus": {
+            "description": "Runtime state of one stage within an initiative.",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "no_changes",
+              "skipped",
+              "failed",
+              "merged_needs_compensation"
+            ],
+            "type": "string"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable runtime view of a multi-repository initiative.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/$defs/InitiativeStageRuntime"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/$defs/InitiativeState"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "state",
+          "stages",
+          "updated_at_ms"
+        ],
+        "title": "InitiativeView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "initiative.resume",
+      "mcp_tool": "initiative_resume",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one initiative by `id`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "InitiativeIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "InitiativeStageRuntime": {
+            "description": "Runtime snapshot of one stage.",
+            "properties": {
+              "head_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/InitiativeStageStatus"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageStatus": {
+            "description": "Runtime state of one stage within an initiative.",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "no_changes",
+              "skipped",
+              "failed",
+              "merged_needs_compensation"
+            ],
+            "type": "string"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Durable runtime view of a multi-repository initiative.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/$defs/InitiativeStageRuntime"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/$defs/InitiativeState"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "state",
+          "stages",
+          "updated_at_ms"
+        ],
+        "title": "InitiativeView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "initiative.abort",
+      "mcp_tool": "initiative_abort",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters targeting one initiative by `id`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "InitiativeIdParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "InitiativeStageRuntime": {
+            "description": "Runtime snapshot of one stage.",
+            "properties": {
+              "head_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "pr_url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "run_id": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/InitiativeStageStatus"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "project_id",
+              "workflow",
+              "status"
+            ],
+            "type": "object"
+          },
+          "InitiativeStageStatus": {
+            "description": "Runtime state of one stage within an initiative.",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "no_changes",
+              "skipped",
+              "failed",
+              "merged_needs_compensation"
+            ],
+            "type": "string"
+          },
+          "InitiativeState": {
+            "description": "Overall lifecycle state of an initiative.",
+            "enum": [
+              "defined",
+              "running",
+              "paused",
+              "completed",
+              "aborted",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "InitiativeView": {
+            "description": "Durable runtime view of a multi-repository initiative.",
+            "properties": {
+              "description": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "stages": {
+                "items": {
+                  "$ref": "#/$defs/InitiativeStageRuntime"
+                },
+                "type": "array"
+              },
+              "state": {
+                "$ref": "#/$defs/InitiativeState"
+              },
+              "updated_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "description",
+              "state",
+              "stages",
+              "updated_at_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `initiative.abort`, including merged stages requiring revert compensation.",
+        "properties": {
+          "compensation_reverts": {
+            "items": {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "initiative": {
+            "$ref": "#/$defs/InitiativeView"
+          }
+        },
+        "required": [
+          "initiative",
+          "compensation_reverts"
+        ],
+        "title": "InitiativeAbortResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "deployment.status",
+      "mcp_tool": "deployment_status",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "DeploymentOutcome": {
+            "description": "Outcome reported by `deployment.status` (`deployer` token).",
+            "enum": [
+              "deployed",
+              "rolled_back",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `deployment.status` (`deployer` token).",
+        "properties": {
+          "environment": {
+            "type": "string"
+          },
+          "merge_sha": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/$defs/DeploymentOutcome"
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "environment",
+          "merge_sha",
+          "outcome"
+        ],
+        "title": "DeploymentStatusParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "DeploymentOutcome": {
+            "description": "Outcome reported by `deployment.status` (`deployer` token).",
+            "enum": [
+              "deployed",
+              "rolled_back",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "DeploymentStatusRecord": {
+            "description": "Deployment status record correlated to `tracked_prs.merge_sha` for Adoption Level 3.",
+            "properties": {
+              "environment": {
+                "type": "string"
+              },
+              "merge_sha": {
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/$defs/DeploymentOutcome"
+              },
+              "project_id": {
+                "type": "string"
+              },
+              "recorded_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "project_id",
+              "environment",
+              "merge_sha",
+              "outcome",
+              "recorded_at_ms"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `deployment.status`.",
+        "properties": {
+          "demoted_packs": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "record": {
+            "$ref": "#/$defs/DeploymentStatusRecord"
+          }
+        },
+        "required": [
+          "record",
+          "demoted_packs"
+        ],
+        "title": "DeploymentStatusResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "worker.register",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "WorkerCapabilities": {
+            "description": "Capability advertisement submitted by a standalone `yunta-worker` on registration.",
+            "properties": {
+              "arch": {
+                "type": "string"
+              },
+              "has_env_runtime": {
+                "default": false,
+                "type": "boolean"
+              },
+              "max_slots": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "os": {
+                "type": "string"
+              },
+              "pool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pool",
+              "os",
+              "arch",
+              "max_slots"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `worker.register`.",
+        "properties": {
+          "capabilities": {
+            "$ref": "#/$defs/WorkerCapabilities"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "capabilities"
+        ],
+        "title": "WorkerRegisterParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "WorkerCapabilities": {
+            "description": "Capability advertisement submitted by a standalone `yunta-worker` on registration.",
+            "properties": {
+              "arch": {
+                "type": "string"
+              },
+              "has_env_runtime": {
+                "default": false,
+                "type": "boolean"
+              },
+              "max_slots": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "os": {
+                "type": "string"
+              },
+              "pool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "pool",
+              "os",
+              "arch",
+              "max_slots"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Registered standalone worker node metadata persisted in `worker_nodes`.",
+        "properties": {
+          "capabilities": {
+            "$ref": "#/$defs/WorkerCapabilities"
+          },
+          "last_heartbeat_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "capabilities",
+          "last_heartbeat_ms"
+        ],
+        "title": "WorkerNodeRecord",
+        "type": "object"
+      }
+    },
+    {
+      "method": "worker.claim",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `worker.claim`.",
+        "properties": {
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "worker_id"
+        ],
+        "title": "WorkerClaimParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Fenced worker lease persisted in `worker_leases`.",
+        "properties": {
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "worker_id",
+          "lease_epoch"
+        ],
+        "title": "WorkerLeaseRecord",
+        "type": "object"
+      }
+    },
+    {
+      "method": "worker.append_events",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "AskPolicy": {
+            "description": "Gate asking dial (`when_needed` < `always`). Only rises across layers.",
+            "enum": [
+              "when_needed",
+              "always"
+            ],
+            "type": "string"
+          },
+          "ByteSize": {
+            "description": "Parsed byte size (`512KiB`, `4MiB`, `2GiB`, or plain integer bytes).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "CapKind": {
+            "description": "Resource cap discriminant.",
+            "enum": [
+              "tokens",
+              "wall_time",
+              "visits",
+              "depth",
+              "memory",
+              "processes",
+              "disk"
+            ],
+            "type": "string"
+          },
+          "CommandName": {
+            "description": "Identifier of a configured project command.",
+            "type": "string"
+          },
+          "CommandReportFormat": {
+            "description": "Optional structured test report format written to `$YUNTA_REPORT`.",
+            "enum": [
+              "none",
+              "junit_xml"
+            ],
+            "type": "string"
+          },
+          "CommandSpec": {
+            "additionalProperties": false,
+            "description": "Configured project command specification.",
+            "properties": {
+              "cmd": {
+                "type": "string"
+              },
+              "environment": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/EnvName"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "flake_sensitive": {
+                "default": false,
+                "type": "boolean"
+              },
+              "network": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "repeatable": {
+                "default": false,
+                "type": "boolean"
+              },
+              "report": {
+                "$ref": "#/$defs/CommandReportFormat",
+                "default": "none"
+              },
+              "secrets": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SecretName"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "cmd"
+            ],
+            "type": "object"
+          },
+          "Config": {
+            "additionalProperties": false,
+            "description": "Resolved frozen configuration attached to a run in `run_created`.",
+            "properties": {
+              "available_skills": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SkillName"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "commands": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/CommandSpec"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "default_ask": {
+                "$ref": "#/$defs/AskPolicy"
+              },
+              "default_loads": {
+                "$ref": "#/$defs/LoadsPolicy"
+              },
+              "env_pass": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "forge": {
+                "$ref": "#/$defs/ForgeConfig"
+              },
+              "guards": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/CommandName"
+                },
+                "type": "array"
+              },
+              "hooks": {
+                "$ref": "#/$defs/HooksConfig"
+              },
+              "judges": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "knowledge_rag_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "knowledge_sources": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SourceId"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "limits": {
+                "$ref": "#/$defs/LimitsConfig"
+              },
+              "mcp": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/McpServerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "network_hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions": {
+                "$ref": "#/$defs/PermissionsConfig"
+              },
+              "project_base": {
+                "type": "string"
+              },
+              "providers": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/ProviderConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "runners": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/RunnerConfig"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "sandbox_external": {
+                "default": false,
+                "type": "boolean"
+              },
+              "secrets": {
+                "additionalProperties": {
+                  "$ref": "#/$defs/SecretSource"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "silencers": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "skills_paths": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "upstream_proxy": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspace": {
+                "$ref": "#/$defs/WorkspaceConfig"
+              }
+            },
+            "required": [
+              "project_base",
+              "default_ask",
+              "default_loads",
+              "limits",
+              "permissions",
+              "workspace",
+              "hooks",
+              "forge"
+            ],
+            "type": "object"
+          },
+          "CriterionJudgment": {
+            "additionalProperties": false,
+            "description": "Per-criterion judgment entry recorded in `criteria_judged` and `delivery_judged`.",
+            "properties": {
+              "duration_ms": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "output": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "phase": {
+                "$ref": "#/$defs/CriterionPhase"
+              },
+              "red_on_base": {
+                "default": false,
+                "type": "boolean"
+              },
+              "reused": {
+                "type": "boolean"
+              },
+              "verdict": {
+                "$ref": "#/$defs/CriterionVerdict"
+              }
+            },
+            "required": [
+              "name",
+              "verdict",
+              "duration_ms",
+              "reused",
+              "phase"
+            ],
+            "type": "object"
+          },
+          "CriterionPhase": {
+            "description": "Phase in which a criterion was judged.",
+            "enum": [
+              "base",
+              "proof",
+              "head",
+              "delivered"
+            ],
+            "type": "string"
+          },
+          "CriterionVerdict": {
+            "description": "Result of judging one criterion or guard.",
+            "oneOf": [
+              {
+                "properties": {
+                  "status": {
+                    "const": "green",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "exit_code": {
+                    "format": "int32",
+                    "type": "integer"
+                  },
+                  "status": {
+                    "const": "red",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "exit_code"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "no_result",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "reason": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "const": "skipped",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "DeadlineKind": {
+            "description": "Kind of scheduled deadline that fired.",
+            "enum": [
+              "decision_expiry",
+              "come_back",
+              "retry_wait",
+              "park_affinity",
+              "preempt_grace"
+            ],
+            "type": "string"
+          },
+          "DecisionId": {
+            "description": "Unique ULID identifier of a decision waiting on a person or rule.",
+            "type": "string"
+          },
+          "DecisionKind": {
+            "description": "Closed set of decision kinds.",
+            "enum": [
+              "gate",
+              "questions",
+              "scope",
+              "contest",
+              "judge_change",
+              "failure",
+              "cap",
+              "reopen"
+            ],
+            "type": "string"
+          },
+          "DecisionOption": {
+            "additionalProperties": false,
+            "description": "One option offered (or withheld with reason) on an opened decision menu.",
+            "properties": {
+              "id": {
+                "$ref": "#/$defs/OptionId"
+              },
+              "label": {
+                "type": "string"
+              },
+              "offered": {
+                "type": "boolean"
+              },
+              "to": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "withheld_reason": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "label",
+              "offered"
+            ],
+            "type": "object"
+          },
+          "DecisionResolutionHow": {
+            "description": "How a decision was resolved.",
+            "enum": [
+              "person",
+              "recommendation",
+              "fit",
+              "start",
+              "forge",
+              "rule",
+              "expiry"
+            ],
+            "type": "string"
+          },
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "DocumentKind": {
+            "description": "Closed set of typed document kinds understood by the engine.",
+            "enum": [
+              "tasks",
+              "spec",
+              "findings",
+              "questions",
+              "recommendation",
+              "text"
+            ],
+            "type": "string"
+          },
+          "DurationSpec": {
+            "description": "Parsed duration value stored in whole seconds (`30s`, `10m`, `2h`, `7d`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "EnvName": {
+            "description": "Identifier of an ephemeral environment stack.",
+            "type": "string"
+          },
+          "EventBody": {
+            "description": "Closed set of run event bodies stored in the append-only log.",
+            "oneOf": [
+              {
+                "properties": {
+                  "base_sha": {
+                    "type": "string"
+                  },
+                  "config": {
+                    "$ref": "#/$defs/Config"
+                  },
+                  "effective_level": {
+                    "default": null,
+                    "format": "uint8",
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "given_gates": {
+                    "additionalProperties": {
+                      "$ref": "#/$defs/OptionId"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "inputs": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "default": {},
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "run_created",
+                    "type": "string"
+                  },
+                  "project": {
+                    "$ref": "#/$defs/ProjectId"
+                  },
+                  "work_item_fingerprint": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "workflow": {
+                    "$ref": "#/$defs/WorkflowName"
+                  },
+                  "workflow_digest": {
+                    "$ref": "#/$defs/Digest"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "project",
+                  "workflow",
+                  "workflow_digest",
+                  "config",
+                  "base_sha"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "run_stopped",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "$ref": "#/$defs/StopReason"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "run_resumed",
+                    "type": "string"
+                  },
+                  "runner_override": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/RunnerName"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "run_finished",
+                    "type": "string"
+                  },
+                  "outcome": {
+                    "$ref": "#/$defs/RunOutcome"
+                  },
+                  "receipt": {
+                    "$ref": "#/$defs/Digest"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "outcome",
+                  "receipt"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "run_closed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "amount": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cap": {
+                    "$ref": "#/$defs/CapKind"
+                  },
+                  "kind": {
+                    "const": "grant_recorded",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cap",
+                  "amount"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "base_commit": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "node_started",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "owed_by_route": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Seq"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "reads": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/$defs/ReadBinding"
+                    },
+                    "type": "array"
+                  },
+                  "run_changed_digest": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "base_commit"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "node_finished",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "outputs": {
+                    "additionalProperties": true,
+                    "default": {},
+                    "type": "object"
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "failure": {
+                    "$ref": "#/$defs/Failure"
+                  },
+                  "kind": {
+                    "const": "node_failed",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "retry_at": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Timestamp"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "failure"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "from": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "kind": {
+                    "const": "node_routed",
+                    "type": "string"
+                  },
+                  "round": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "rule": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "$ref": "#/$defs/NodePath"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from",
+                  "to",
+                  "round",
+                  "rule"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "session_opened",
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "provider": {
+                    "$ref": "#/$defs/ProviderId"
+                  },
+                  "resume_handle": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "node",
+                  "visit",
+                  "provider",
+                  "model"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "carried_messages": {
+                    "default": [],
+                    "items": {
+                      "$ref": "#/$defs/Digest"
+                    },
+                    "type": "array"
+                  },
+                  "kind": {
+                    "const": "turn_started",
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "step"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "interrupt": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "message_accepted",
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "text": {
+                    "$ref": "#/$defs/Digest"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "text",
+                  "interrupt"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "turn_finished",
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "stop_reason": {
+                    "type": "string"
+                  },
+                  "usage": {
+                    "$ref": "#/$defs/TokenTotals"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "usage",
+                  "stop_reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "hosts_used": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "kind": {
+                    "const": "session_closed",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "session_lost",
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "capability": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "capability_degraded",
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "why": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "capability",
+                  "why"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "tool_refused",
+                    "type": "string"
+                  },
+                  "rule": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "tool": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "tool",
+                  "rule"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "digest": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "doc_kind": {
+                    "$ref": "#/$defs/DocumentKind"
+                  },
+                  "kind": {
+                    "const": "document_accepted",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "output": {
+                    "$ref": "#/$defs/OutputName"
+                  },
+                  "session": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "output",
+                  "doc_kind",
+                  "digest"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "attempt": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "base_commit": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "task_started",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "task",
+                  "attempt",
+                  "base_commit"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "judgment_started",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "phase": {
+                    "$ref": "#/$defs/CriterionPhase"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  },
+                  "task": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/TaskId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "kind",
+                  "step",
+                  "node",
+                  "phase"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "criteria_judged",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "results": {
+                    "items": {
+                      "$ref": "#/$defs/CriterionJudgment"
+                    },
+                    "type": "array"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  },
+                  "task": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/TaskId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "kind",
+                  "step",
+                  "node",
+                  "results"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "commit": {
+                    "type": "string"
+                  },
+                  "delivery_point": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "delivery_judged",
+                    "type": "string"
+                  },
+                  "results": {
+                    "items": {
+                      "$ref": "#/$defs/CriterionJudgment"
+                    },
+                    "type": "array"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "step",
+                  "commit",
+                  "delivery_point",
+                  "results"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "commit": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "task_closed",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "passed": {
+                    "type": "boolean"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "task",
+                  "passed"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "criterion": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "criterion_contested",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/TaskId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "criterion",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "accepted_criterion": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "kind": {
+                    "const": "contest_resolved",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "decision"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "scope_requested",
+                    "type": "string"
+                  },
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "paths",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "by": {
+                    "type": "string"
+                  },
+                  "granted": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "scope_decided",
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "session",
+                  "granted",
+                  "by"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "changed_paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "kind": {
+                    "const": "tree_audited",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "out_of_scope": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "silencers": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "changed_paths",
+                  "out_of_scope",
+                  "silencers"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding_posted",
+                    "type": "string"
+                  },
+                  "location": {
+                    "$ref": "#/$defs/FindingLocation"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "severity": {
+                    "$ref": "#/$defs/FindingSeverity"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "node",
+                  "severity",
+                  "title",
+                  "location"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "detail": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding_updated",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "answer": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding_answered",
+                    "type": "string"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "session",
+                  "answer"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding_withdrawn",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "how": {
+                    "type": "string"
+                  },
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding_settled",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "how"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "commit": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "decision_kind": {
+                    "$ref": "#/$defs/DecisionKind"
+                  },
+                  "discarded_auto": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "expires_at": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Timestamp"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "kind": {
+                    "const": "decision_opened",
+                    "type": "string"
+                  },
+                  "menu": {
+                    "items": {
+                      "$ref": "#/$defs/DecisionOption"
+                    },
+                    "type": "array"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "parked_session": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/SessionId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "kind",
+                  "decision",
+                  "decision_kind",
+                  "node",
+                  "menu"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "kind": {
+                    "const": "decision_noted",
+                    "type": "string"
+                  },
+                  "part": {
+                    "$ref": "#/$defs/Part"
+                  },
+                  "passage": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Passage"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "text": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "description": "`None` indicates the author retracted the note."
+                  }
+                },
+                "required": [
+                  "kind",
+                  "decision",
+                  "part"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "followed": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "note_answered",
+                    "type": "string"
+                  },
+                  "note": {
+                    "$ref": "#/$defs/NoteKey"
+                  },
+                  "session": {
+                    "$ref": "#/$defs/SessionId"
+                  },
+                  "task": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/TaskId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "text": {
+                    "$ref": "#/$defs/Digest"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "note",
+                  "session",
+                  "followed",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "decision": {
+                    "$ref": "#/$defs/DecisionId"
+                  },
+                  "how": {
+                    "$ref": "#/$defs/DecisionResolutionHow"
+                  },
+                  "kind": {
+                    "const": "decision_resolved",
+                    "type": "string"
+                  },
+                  "option": {
+                    "$ref": "#/$defs/OptionId"
+                  },
+                  "text": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "kind",
+                  "decision",
+                  "option",
+                  "how"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "commit": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "tree_leased",
+                    "type": "string"
+                  },
+                  "lease_id": {
+                    "$ref": "#/$defs/LeaseId"
+                  },
+                  "tree": {
+                    "type": "string"
+                  },
+                  "warm": {
+                    "type": "boolean"
+                  },
+                  "writable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "lease_id",
+                  "tree",
+                  "commit",
+                  "writable",
+                  "warm"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "tree_released",
+                    "type": "string"
+                  },
+                  "lease_id": {
+                    "$ref": "#/$defs/LeaseId"
+                  },
+                  "tree": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "lease_id",
+                  "tree"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "branch_name": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "branch_bound",
+                    "type": "string"
+                  },
+                  "remote": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "branch_name",
+                  "remote"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "branch_rebound",
+                    "type": "string"
+                  },
+                  "new_branch": {
+                    "type": "string"
+                  },
+                  "old_branch": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "old_branch",
+                  "new_branch"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "commit_recorded",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "sha": {
+                    "type": "string"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  },
+                  "task": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/TaskId"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "kind",
+                  "sha",
+                  "node",
+                  "step"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "worker_leased",
+                    "type": "string"
+                  },
+                  "lease_epoch": {
+                    "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "worker_id": {
+                    "$ref": "#/$defs/WorkerId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "worker_id",
+                  "lease_epoch"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "worker_released",
+                    "type": "string"
+                  },
+                  "lease_epoch": {
+                    "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "reason": {
+                    "$ref": "#/$defs/WorkerReleaseReason"
+                  },
+                  "worker_id": {
+                    "$ref": "#/$defs/WorkerId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "worker_id",
+                  "lease_epoch",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "worker_lost",
+                    "type": "string"
+                  },
+                  "lease_epoch": {
+                    "$ref": "#/$defs/LeaseEpoch"
+                  },
+                  "worker_id": {
+                    "$ref": "#/$defs/WorkerId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "worker_id",
+                  "lease_epoch",
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "digest": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "kind": {
+                    "const": "checkpoint_saved",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "digest"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "endpoints": {
+                    "additionalProperties": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "env_name": {
+                    "$ref": "#/$defs/EnvName"
+                  },
+                  "kind": {
+                    "const": "environment_provisioned",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "env_name",
+                  "endpoints"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "env_name": {
+                    "$ref": "#/$defs/EnvName"
+                  },
+                  "kind": {
+                    "const": "environment_released",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "env_name",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "classification": {
+                    "$ref": "#/$defs/FlakeClass"
+                  },
+                  "command": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "flake_diagnosed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "command",
+                  "classification"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "item_count": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "knowledge_consulted",
+                    "type": "string"
+                  },
+                  "node": {
+                    "$ref": "#/$defs/NodePath"
+                  },
+                  "op": {
+                    "$ref": "#/$defs/KnowledgeOp"
+                  },
+                  "query_digest": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "result_digest": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "source_id": {
+                    "$ref": "#/$defs/SourceId"
+                  },
+                  "status": {
+                    "$ref": "#/$defs/KnowledgeStatus"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  },
+                  "visit": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "node",
+                  "visit",
+                  "step",
+                  "source_id",
+                  "op",
+                  "query_digest",
+                  "result_digest",
+                  "item_count",
+                  "status"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "pull_request_opened",
+                    "type": "string"
+                  },
+                  "number": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "receipt": {
+                    "$ref": "#/$defs/Digest"
+                  },
+                  "url": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "number",
+                  "url",
+                  "receipt"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "pull_request_changed",
+                    "type": "string"
+                  },
+                  "number": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "receipt": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "reviewer": {
+                    "default": null,
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "state": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "number",
+                  "state"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "hook_started",
+                    "type": "string"
+                  },
+                  "moment": {
+                    "$ref": "#/$defs/HookMoment"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "moment",
+                  "step"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "continued": {
+                    "type": "boolean"
+                  },
+                  "kind": {
+                    "const": "hook_ran",
+                    "type": "string"
+                  },
+                  "moment": {
+                    "$ref": "#/$defs/HookMoment"
+                  },
+                  "result": {
+                    "$ref": "#/$defs/HookResult"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "moment",
+                  "step",
+                  "result",
+                  "continued"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "from": {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  "kind": {
+                    "const": "host_suspended",
+                    "type": "string"
+                  },
+                  "until": {
+                    "$ref": "#/$defs/Timestamp"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from",
+                  "until"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "deadline_kind": {
+                    "$ref": "#/$defs/DeadlineKind"
+                  },
+                  "kind": {
+                    "const": "deadline_reached",
+                    "type": "string"
+                  },
+                  "source_seq": {
+                    "$ref": "#/$defs/Seq"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "source_seq",
+                  "deadline_kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "detail": {
+                    "type": "string"
+                  },
+                  "fault_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "engine_fault",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "fault_id",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Forward-compatibility placeholder for event kinds written by newer builds.\nRuns containing `Unknown` can be inspected but never driven.",
+                "properties": {
+                  "kind": {
+                    "const": "unknown",
+                    "type": "string"
+                  },
+                  "original_kind": {
+                    "type": "string"
+                  },
+                  "payload": true
+                },
+                "required": [
+                  "kind",
+                  "original_kind",
+                  "payload"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Failure": {
+            "description": "Closed typed failure enum carried by `node_failed`. Never text-only.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "criteria",
+                    "type": "string"
+                  },
+                  "red": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "red"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "guards",
+                    "type": "string"
+                  },
+                  "red": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "red"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "scope",
+                    "type": "string"
+                  },
+                  "paths": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "paths"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "protected",
+                    "type": "string"
+                  },
+                  "paths": {
+                    "items": {
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "prefixItems": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "string"
+                        }
+                      ],
+                      "type": "array"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "paths"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "silenced",
+                    "type": "string"
+                  },
+                  "lines": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "lines"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "document",
+                    "type": "string"
+                  },
+                  "output": {
+                    "$ref": "#/$defs/OutputName"
+                  },
+                  "problems": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "output",
+                  "problems"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "findings",
+                    "type": "string"
+                  },
+                  "open_count": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "severity": {
+                    "$ref": "#/$defs/FindingSeverity"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "severity",
+                  "open_count"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "notes",
+                    "type": "string"
+                  },
+                  "unanswered": {
+                    "items": {
+                      "$ref": "#/$defs/NoteKey"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "unanswered"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "exit_code": {
+                    "format": "int32",
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "kind": {
+                    "const": "command",
+                    "type": "string"
+                  },
+                  "output": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Digest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "rule": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "broken_criteria": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "conflicts": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "kind": {
+                    "const": "merge",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "conflicts",
+                  "broken_criteria"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "action": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "forge",
+                    "type": "string"
+                  },
+                  "no_changes": {
+                    "type": "boolean"
+                  },
+                  "response": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "action",
+                  "response",
+                  "no_changes"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "$ref": "#/$defs/SessionFailureCause"
+                  },
+                  "kind": {
+                    "const": "session",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "criterion": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "contested",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "criterion",
+                  "reason"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "allowed": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cap": {
+                    "$ref": "#/$defs/CapKind"
+                  },
+                  "kind": {
+                    "const": "cap",
+                    "type": "string"
+                  },
+                  "used": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cap",
+                  "used",
+                  "allowed"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "expected": {
+                    "type": "string"
+                  },
+                  "found": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "checkout",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "expected",
+                  "found"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "interrupted",
+                    "type": "string"
+                  },
+                  "network": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "secrets": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "step": {
+                    "$ref": "#/$defs/StepId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "step",
+                  "network",
+                  "secrets"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "detail": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "infra",
+                    "type": "string"
+                  },
+                  "retries": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "detail",
+                  "retries"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "FindingId": {
+            "description": "Unique ULID identifier of a review finding.",
+            "type": "string"
+          },
+          "FindingLocation": {
+            "description": "Tagged location of a review finding: either a worktree file or a document [`Part`].",
+            "oneOf": [
+              {
+                "description": "A path inside the worktree with an optional 1-based line number.",
+                "properties": {
+                  "kind": {
+                    "const": "tree",
+                    "type": "string"
+                  },
+                  "line": {
+                    "default": null,
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "A part (and optional passage) of a reviewed document.",
+                "properties": {
+                  "kind": {
+                    "const": "document",
+                    "type": "string"
+                  },
+                  "part": {
+                    "$ref": "#/$defs/Part"
+                  },
+                  "passage": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/$defs/Passage"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  },
+                  "read": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "read",
+                  "part"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "FindingSeverity": {
+            "description": "Severity of a review finding, ordered from most severe to least severe.",
+            "enum": [
+              "note",
+              "minor",
+              "major",
+              "blocking"
+            ],
+            "type": "string"
+          },
+          "FlakeClass": {
+            "description": "Classification of a flaky test diagnosis.",
+            "enum": [
+              "infra_flake",
+              "preexisting_base_flake",
+              "new_criterion_flake"
+            ],
+            "type": "string"
+          },
+          "ForgeConfig": {
+            "additionalProperties": false,
+            "description": "Forge connection settings (token never enters session `secrets`).",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "poll": {
+                "$ref": "#/$defs/DurationSpec"
+              },
+              "remote": {
+                "type": "string"
+              },
+              "repo": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "title": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "token": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/SecretSource"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "kind",
+              "remote",
+              "poll"
+            ],
+            "type": "object"
+          },
+          "HookFailPolicy": {
+            "description": "Hook failure behavior for `before` and `after` hooks.",
+            "enum": [
+              "stop",
+              "continue"
+            ],
+            "type": "string"
+          },
+          "HookMoment": {
+            "description": "Hook lifecycle moment.",
+            "enum": [
+              "before",
+              "after",
+              "failed",
+              "finished",
+              "attention"
+            ],
+            "type": "string"
+          },
+          "HookResult": {
+            "description": "Outcome of a hook step.",
+            "oneOf": [
+              {
+                "properties": {
+                  "status": {
+                    "const": "passed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "exit_code": {
+                    "format": "int32",
+                    "type": "integer"
+                  },
+                  "status": {
+                    "const": "failed",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status",
+                  "exit_code"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "status": {
+                    "const": "timed_out",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "status": {
+                    "const": "interrupted",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "status"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "HookStep": {
+            "additionalProperties": false,
+            "description": "One hook command step.",
+            "properties": {
+              "if_fails": {
+                "$ref": "#/$defs/HookFailPolicy",
+                "default": "stop"
+              },
+              "run": {
+                "$ref": "#/$defs/CommandName"
+              },
+              "timeout": {
+                "$ref": "#/$defs/DurationSpec",
+                "default": 60
+              }
+            },
+            "required": [
+              "run"
+            ],
+            "type": "object"
+          },
+          "HooksConfig": {
+            "additionalProperties": false,
+            "description": "Configured hooks across the five lifecycle moments.",
+            "properties": {
+              "after": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "attention": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "before": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "failed": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              },
+              "finished": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/HookStep"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "KnowledgeOp": {
+            "description": "Kind of federated knowledge consultation.",
+            "enum": [
+              "doc_get",
+              "index_search",
+              "rag_search"
+            ],
+            "type": "string"
+          },
+          "KnowledgeStatus": {
+            "description": "Status of a federated knowledge consultation (only `Ok` replays as cached hit).",
+            "enum": [
+              "ok",
+              "timeout",
+              "error"
+            ],
+            "type": "string"
+          },
+          "KnownCli": {
+            "description": "Known built-in provider CLI identifier.",
+            "enum": [
+              "claude",
+              "codex",
+              "antigravity"
+            ],
+            "type": "string"
+          },
+          "LeaseEpoch": {
+            "description": "Strictly monotonic worker fencing epoch.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "LeaseId": {
+            "description": "Unique ULID identifier of a worktree lease.",
+            "type": "string"
+          },
+          "LimitsConfig": {
+            "additionalProperties": false,
+            "description": "Resource and execution ceilings.",
+            "properties": {
+              "artifact_size": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "call_depth": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "checkpoint_size": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "contest_rounds": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "disk": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ByteSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "inline_context": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "knowledge_calls_per_session": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "max_concurrent_runs_per_repo": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "object_size": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "parallel_environments": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parallel_runs": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parallel_sessions": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_idle": {
+                "$ref": "#/$defs/DurationSpec"
+              },
+              "session_memory": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ByteSize"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "session_processes": {
+                "default": null,
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "session_wall": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/DurationSpec"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "tool_output_inline": {
+                "$ref": "#/$defs/ByteSize"
+              },
+              "visits": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "weighted_tokens_per_run": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "weighted_tokens_per_session": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "weighted_tokens_per_run",
+              "weighted_tokens_per_session",
+              "tool_output_inline",
+              "session_idle",
+              "parallel_sessions",
+              "parallel_runs",
+              "parallel_environments",
+              "max_concurrent_runs_per_repo",
+              "contest_rounds",
+              "visits",
+              "call_depth",
+              "inline_context",
+              "object_size",
+              "artifact_size",
+              "checkpoint_size",
+              "knowledge_calls_per_session"
+            ],
+            "type": "object"
+          },
+          "LoadsPolicy": {
+            "description": "Session configuration loading policy (`run` keeps personal CLI config out).",
+            "enum": [
+              "run",
+              "person"
+            ],
+            "type": "string"
+          },
+          "McpServerConfig": {
+            "additionalProperties": false,
+            "description": "MCP server definition in `mcp:`.",
+            "properties": {
+              "command": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "secrets": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SecretName"
+                },
+                "type": "array"
+              },
+              "url": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "NodePath": {
+            "description": "Hierarchical path of one or more [`NodeId`] segments joined by `/` (`build/plan`).",
+            "type": "string"
+          },
+          "NoteKey": {
+            "additionalProperties": false,
+            "description": "Structured note identity referenced by `notes` failures and `note_answered`.",
+            "properties": {
+              "author": {
+                "type": "string"
+              },
+              "decision": {
+                "$ref": "#/$defs/DecisionId"
+              },
+              "part": {
+                "$ref": "#/$defs/Part"
+              },
+              "passage": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Passage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "decision",
+              "part",
+              "author"
+            ],
+            "type": "object"
+          },
+          "OptionId": {
+            "description": "Identifier of a gate option.",
+            "type": "string"
+          },
+          "OutputName": {
+            "description": "Identifier of a typed node output.",
+            "type": "string"
+          },
+          "Part": {
+            "description": "Closed set of addressable parts of a document or gate `shows` item.",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "plan",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "task",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "change",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "shape",
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "name"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof",
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "proof_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "task": {
+                    "$ref": "#/$defs/TaskId"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "task",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "choices",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/TaskId"
+                  },
+                  "kind": {
+                    "const": "choice",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "out_of_scope",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "risks",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "findings",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "id": {
+                    "$ref": "#/$defs/FindingId"
+                  },
+                  "kind": {
+                    "const": "finding",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "changed_file",
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "path"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "kind": {
+                    "const": "shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Disambiguated part inside the `index`-th shown item (`shown:<n>#<part>`).",
+                "properties": {
+                  "index": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "inner": {
+                    "$ref": "#/$defs/Part"
+                  },
+                  "kind": {
+                    "const": "qualified_shown",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "index",
+                  "inner"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Passage": {
+            "description": "Inclusive 1-based range of consecutive lines or list items inside a [`Part`].\n\nNot Surco's `Span`, which is a styled text run.",
+            "properties": {
+              "end": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "start": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ],
+            "type": "object"
+          },
+          "PermissionsConfig": {
+            "additionalProperties": false,
+            "description": "Permissions and read-mode policy.",
+            "properties": {
+              "commands_allow": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "commands_deny": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "paths_deny": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_allow": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_deny": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "read_mode": {
+                "$ref": "#/$defs/ReadMode"
+              },
+              "scope_requests_allow": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "scope_requests_max_files": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scope_requests_mode": {
+                "$ref": "#/$defs/ScopeRequestMode"
+              }
+            },
+            "required": [
+              "read_mode",
+              "scope_requests_mode",
+              "scope_requests_max_files"
+            ],
+            "type": "object"
+          },
+          "ProjectId": {
+            "description": "Stable project identifier derived by hashing the git remote URL (or canonical local path).",
+            "type": "string"
+          },
+          "ProviderConfig": {
+            "additionalProperties": false,
+            "description": "Provider entry in `providers:` (either a known CLI or an arbitrary ACP agent command).",
+            "properties": {
+              "acp": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "cli": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/KnownCli"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "command": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "hosts": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "secrets": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/SecretName"
+                },
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "ProviderId": {
+            "description": "Identifier of a configured provider.",
+            "type": "string"
+          },
+          "ReadBinding": {
+            "additionalProperties": false,
+            "description": "Read binding recorded when a node visit starts (`visit_number`, `digest`).",
+            "properties": {
+              "digest": {
+                "$ref": "#/$defs/Digest"
+              },
+              "read": {
+                "type": "string"
+              },
+              "visit": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "read",
+              "visit",
+              "digest"
+            ],
+            "type": "object"
+          },
+          "ReadMode": {
+            "description": "Home read confinement mode ordered from loosest (`Open`) to strictest (`Allowlist`).",
+            "enum": [
+              "open",
+              "private-home",
+              "allowlist"
+            ],
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "RunOutcome": {
+            "description": "Terminal outcome of a finished run.",
+            "enum": [
+              "delivered",
+              "no_changes"
+            ],
+            "type": "string"
+          },
+          "RunnerConfig": {
+            "additionalProperties": false,
+            "description": "Named runner mapping to a provider, model, effort, and fallback chain.",
+            "properties": {
+              "effort": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "fallback": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/RunnerName"
+                },
+                "type": "array"
+              },
+              "model": {
+                "type": "string"
+              },
+              "provider": {
+                "$ref": "#/$defs/ProviderId"
+              }
+            },
+            "required": [
+              "provider",
+              "model"
+            ],
+            "type": "object"
+          },
+          "RunnerName": {
+            "description": "Identifier of a configured runner.",
+            "type": "string"
+          },
+          "ScopeRequestMode": {
+            "description": "Scope request handling mode ordered from loosest (`Rules`) to strictest (`Deny`).",
+            "enum": [
+              "rules",
+              "ask",
+              "deny"
+            ],
+            "type": "string"
+          },
+          "SecretName": {
+            "description": "Environment-variable secret name (`[A-Z][A-Z0-9_]*`).",
+            "type": "string"
+          },
+          "SecretSource": {
+            "description": "Secret value source resolved only outside the box.",
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "env": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "env"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "file": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "exec": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "exec"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "Seq": {
+            "description": "Per-run gap-free event sequence number starting at 1.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "SessionFailureCause": {
+            "description": "Specific cause of a `session` failure.",
+            "oneOf": [
+              {
+                "properties": {
+                  "cause": {
+                    "const": "died",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "silent",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "refused_authentication",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "refused_model",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "refused_final",
+                    "type": "string"
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "detail"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "unreachable",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "quota_exhausted",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "context_exhausted",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "cause"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cause": {
+                    "const": "limit",
+                    "type": "string"
+                  },
+                  "come_back_at": {
+                    "$ref": "#/$defs/Timestamp"
+                  }
+                },
+                "required": [
+                  "cause",
+                  "come_back_at"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "SessionId": {
+            "description": "Unique ULID identifier of an agent session.",
+            "type": "string"
+          },
+          "SkillName": {
+            "description": "Bare project skill name or pack-qualified `publisher/skill` name.",
+            "type": "string"
+          },
+          "SourceId": {
+            "description": "Identifier of a federated knowledge source.",
+            "type": "string"
+          },
+          "StepId": {
+            "description": "Deterministic idempotency identifier computed by `next` for every step (`YUNTA_STEP` and `Yunta-Step`).",
+            "type": "string"
+          },
+          "StopReason": {
+            "description": "Typed reason a run entered [`RunStatus::Stopped`].",
+            "oneOf": [
+              {
+                "properties": {
+                  "kind": {
+                    "const": "person",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "cap": {
+                    "$ref": "#/$defs/CapKind"
+                  },
+                  "kind": {
+                    "const": "cap",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "cap"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "come_back_at": {
+                    "$ref": "#/$defs/Timestamp"
+                  },
+                  "kind": {
+                    "const": "provider_limit",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "come_back_at"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "quota_exhausted",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "authentication",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "fault_id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "engine_fault",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "fault_id"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "TaskId": {
+            "description": "Identifier of a task inside a tasks document or choice inside a plan.",
+            "type": "string"
+          },
+          "Timestamp": {
+            "description": "UTC instant stored as milliseconds since Unix epoch (deterministic and WASM-safe).",
+            "format": "int64",
+            "type": "integer"
+          },
+          "TokenTotals": {
+            "additionalProperties": false,
+            "description": "Four-counter raw token usage plus cost-weighted normalized total.",
+            "properties": {
+              "cache_read": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cache_write": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "output": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "uncached_input": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "weighted_tokens": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "uncached_input",
+              "cache_write",
+              "cache_read",
+              "output",
+              "weighted_tokens"
+            ],
+            "type": "object"
+          },
+          "WorkerId": {
+            "description": "Unique ULID identifier of a registered worker node.",
+            "type": "string"
+          },
+          "WorkerReleaseReason": {
+            "description": "Reason a remote worker lease ended.",
+            "enum": [
+              "completed",
+              "parked",
+              "preempted"
+            ],
+            "type": "string"
+          },
+          "WorkflowName": {
+            "description": "Bare project workflow name or pack-qualified `publisher/workflow` name.",
+            "type": "string"
+          },
+          "WorkspaceConfig": {
+            "additionalProperties": false,
+            "description": "Workspace naming, warm paths, test paths, and ephemeral environment declarations.",
+            "properties": {
+              "branch_template": {
+                "type": "string"
+              },
+              "edit_branch_template": {
+                "type": "string"
+              },
+              "environments": {
+                "default": [],
+                "items": {
+                  "$ref": "#/$defs/EnvName"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "test_paths": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "vars": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "warm": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "worktree_template": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "branch_template",
+              "edit_branch_template",
+              "worktree_template"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `worker.append_events` fenced by `(run_id, lease_epoch)`.",
+        "properties": {
+          "bodies": {
+            "items": {
+              "$ref": "#/$defs/EventBody"
+            },
+            "type": "array"
+          },
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "worker_id",
+          "lease_epoch",
+          "bodies"
+        ],
+        "title": "WorkerAppendEventsParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "worker.release",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `worker.release` fenced by `(run_id, lease_epoch)`.",
+        "properties": {
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "worker_id",
+          "lease_epoch",
+          "reason"
+        ],
+        "title": "WorkerReleaseParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
     }
   ]
 }

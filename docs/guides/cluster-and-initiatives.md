@@ -1,0 +1,42 @@
+# Cluster Scaling, Standalone Workers, Kubernetes Environments, and Initiatives
+
+Yunta scales horizontally across a pool of isolated execution workers coordinated by an Active-Passive Control Plane, with Kubernetes ephemeral environments, multi-repository Initiative DAGs, and Adoption Level 3 gating.
+
+## Active-Passive Control Plane and WFQ scheduling
+
+- **Leader election (`pg_try_advisory_lock`)**: one Active Leader serializes `public_events.position`, `learning_events.signal_seq`, and forge operations while Standby instances promote automatically via `run_snapshots` within the 15-second failover budget without duplicating event positions.
+- **Weighted Fair Queuing (WFQ)**: per-pool queues apply `40% / 25% / 25% / 10%` priority shares (`urgent`, `high`, `normal`, `low`) while enforcing per-repository concurrency caps so one busy repository cannot starve others, with a `+1` burst slot for urgent work and `merge_repair`.
+
+## Standalone `yunta-worker` and `lease_epoch` fencing
+
+`yunta-worker` is a standalone Unix execution binary linking `yunta-exec` without linking `yunta-store`, `yunta-forge`, or `yunta-engine`:
+
+- **Strict credential separation**: workers hold zero database credentials, zero forge tokens, and zero external RAG tokens. Private source bundles and evidence blobs move through time-bounded presigned `BlobStore` URLs.
+- **Monotonic `lease_epoch` fencing**: every `worker.claim` increments `lease_epoch` in `worker_leases`. Every `worker.append_events` and `worker.release` call carries `(run_id, lease_epoch)` and fails immediately with `conflict/stale_lease` if a killed or partitioned worker attempts to write after failover.
+- **Filtered bounded checkpoints**: portable checkpoints exclude `workspace.warm` paths and `.git`, enforce the 32 MiB compressed cap (`limits.checkpoint_size`), and allow surviving workers to resume cleanly after `worker_lost` with a consistent recovery banner across Web, TUI, and Desktop.
+
+## Kubernetes ephemeral environments
+
+In cluster deployments, ephemeral environments run as isolated Kubernetes `Namespace` stacks with `pod-security.kubernetes.io/enforce: restricted`, rootless `Pod` containers (`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, zero `docker.sock` mount), and a default-deny egress `NetworkPolicy` blocking internet, LAN, and cloud metadata access.
+
+## Multi-repository Initiatives and Adoption Level 3
+
+`Initiative` manifests coordinate ordered workflow stages across repositories:
+
+- `yunta initiative check` verifies DAG acyclicity, valid `(project_id, workflow)` entries, and that `${stages.<id>.merge_sha}` is only referenced when the upstream stage declares `wait_for: merged` (`pr_opened` exposes only `pr_url` and `head_sha`).
+- Upstream `no_changes` outcomes with `on_upstream_no_changes: skip` propagate `skipped` transitively without evaluating skipped placeholders.
+- `yunta initiative abort` marks already-merged stages `merged_needs_compensation` and lists their `merge_sha` commits for bounded revert runs.
+- **Adoption Level 3 (`selective_auto_merge`)**: requires `policy.adoption_max_level == 3`, active `deployment.status` telemetry (`deployer` token), and at least 30 consecutive clean merged PRs. Any single `rolled_back` deployment immediately demotes Level 3 packs back to Level 2 until manually promoted.
+
+CLI commands:
+
+```bash
+yunta initiative check rollout.json
+yunta initiative define rollout.json
+yunta initiative start oidc-rollout
+yunta initiative list
+yunta initiative pause oidc-rollout
+yunta initiative resume oidc-rollout
+yunta initiative abort oidc-rollout
+yunta deployment status --env production --sha <merge-sha> --outcome deployed
+```

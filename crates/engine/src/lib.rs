@@ -9,10 +9,12 @@
 //! - `knowledge`: Local and Git federated knowledge registry, symlink/binary-safe scanner, mirror pinning, search, and line-range reads.
 //! - `rag`: Control-Plane-only federated `kind: rag` broker with anti-SSRF validation, redaction, and crash-safe deterministic replay.
 //! - `merge_queue`: PR-only merge queue coordinator, `RejudgmentReceipt` persistence/verification, and guarded `merge_repair`.
+//! - `cluster`: Active-Passive leader election and Kubernetes ephemeral environment controller.
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
+pub mod cluster;
 pub mod engine;
 pub mod knowledge;
 pub mod merge_queue;

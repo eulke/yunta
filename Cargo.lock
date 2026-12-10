@@ -2135,6 +2135,7 @@ dependencies = [
  "yunta-providers",
  "yunta-sandbox",
  "yunta-store",
+ "yunta-worker",
  "yunta-workspace",
 ]
 
@@ -2207,6 +2208,19 @@ dependencies = [
  "yunta-protocol",
  "yunta-render",
  "yunta-ui",
+]
+
+[[package]]
+name = "yunta-worker"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "yunta-client",
+ "yunta-domain",
+ "yunta-exec",
+ "yunta-protocol",
 ]
 
 [[package]]
