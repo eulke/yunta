@@ -1,0 +1,561 @@
+//! PR-only Merge Queue coordinator (`pr_api_strict`, `external`, `manual_pr_merge`),
+//! `RejudgmentReceipt` persistence/verification, and guarded `yunta/merge-repair`.
+//!
+//! Never appends events to a `finished` run, keeping `Receipt.through` and `yunta verify`
+//! immutable while tracking queue transitions in `merge_queue_items`, `merge_queue_events`,
+//! and `tracked_prs`.
+
+use yunta_domain::document::RejudgmentReceipt;
+use yunta_domain::event::PublicEvent;
+use yunta_domain::id::{Digest, RunId, Timestamp};
+use yunta_domain::merge_queue::{
+    check_merge_repair_reapproval, MergeQueueConfig, MergeQueueEventKind, MergeQueueItem,
+    MergeQueueItemState, MergeQueueMode, MergeRepairSpec, TrackedPrRecord,
+};
+use yunta_forge::port::{CommitCheckSpec, ForgePort};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::{
+    MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueStatusView, MergeQueueVerifyResult,
+};
+use yunta_store::sqlite::SqliteStore;
+use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner};
+
+/// Maximum serialized `RejudgmentReceipt` blob size in bytes (`1 MiB`).
+const MAX_REJUDGMENT_RECEIPT_BYTES: u64 = 1024 * 1024;
+
+/// Enqueues a pull request backed by a finished run receipt into `merge_queue_items`.
+pub fn enqueue_item(
+    store: &SqliteStore,
+    params: &MergeQueueEnqueueParams,
+    parent_receipt: Digest,
+    now: Timestamp,
+) -> Result<MergeQueueItem, ProtocolError> {
+    let project_id = params
+        .project_id
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+    let item_id = format!("mq-{}-pr{}", project_id, params.pr_number);
+    let item = MergeQueueItem {
+        item_id: item_id.clone(),
+        project_id: project_id.clone(),
+        pr_number: params.pr_number,
+        run_id: params.run_id.as_str().to_string(),
+        branch_name: params.branch_name.clone(),
+        target_branch: params.target_branch.clone(),
+        pr_head_sha: params.pr_head_sha.clone(),
+        parent_receipt,
+        rejudgment_receipt: None,
+        state: MergeQueueItemState::Queued,
+        repair_count: 0,
+        requires_human_reapproval: false,
+        human_approved_sha: None,
+        merge_sha: None,
+        eviction_reason: None,
+        updated_at_ms: now.as_millis(),
+    };
+    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    store
+        .append_merge_queue_event(
+            &item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Enqueued,
+            &format!(
+                "enqueued PR #{} targeting `{}`",
+                params.pr_number, params.target_branch
+            ),
+            Some(&params.pr_head_sha),
+            None,
+        )
+        .map_err(store_err)?;
+    store
+        .upsert_tracked_pr(&TrackedPrRecord {
+            project_id,
+            pr_number: params.pr_number,
+            run_id: params.run_id.as_str().to_string(),
+            branch_name: params.branch_name.clone(),
+            head_sha: params.pr_head_sha.clone(),
+            merge_sha: None,
+            merged_at_ms: None,
+        })
+        .map_err(store_err)?;
+    Ok(item)
+}
+
+/// Returns current merge queue status for `project_id` (or all projects).
+pub fn queue_status(
+    store: &SqliteStore,
+    config: &MergeQueueConfig,
+    project_id: Option<&str>,
+) -> Result<MergeQueueStatusView, ProtocolError> {
+    let items = store
+        .list_merge_queue_items(project_id)
+        .map_err(store_err)?;
+    let paused = !items.is_empty()
+        && items
+            .iter()
+            .filter(|i| {
+                !matches!(
+                    i.state,
+                    MergeQueueItemState::Merged | MergeQueueItemState::Evicted
+                )
+            })
+            .all(|i| i.state == MergeQueueItemState::Paused);
+    Ok(MergeQueueStatusView {
+        mode: config.mode,
+        paused,
+        items,
+    })
+}
+
+/// Pauses one merge queue item so reconciliation skips it until resumed.
+pub fn pause_item(
+    store: &SqliteStore,
+    item_id: &str,
+    now: Timestamp,
+) -> Result<MergeQueueItem, ProtocolError> {
+    let mut item = load_item(store, item_id)?;
+    item.state = MergeQueueItemState::Paused;
+    item.updated_at_ms = now.as_millis();
+    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    store
+        .append_merge_queue_event(
+            item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Paused,
+            "merge queue item paused",
+            Some(&item.pr_head_sha),
+            item.rejudgment_receipt.as_ref(),
+        )
+        .map_err(store_err)?;
+    Ok(item)
+}
+
+/// Resumes a paused merge queue item back to `Queued` (or `AwaitingReapproval` if repair modified code).
+pub fn resume_item(
+    store: &SqliteStore,
+    item_id: &str,
+    now: Timestamp,
+) -> Result<MergeQueueItem, ProtocolError> {
+    let mut item = load_item(store, item_id)?;
+    item.state = if item.requires_human_reapproval
+        && item.human_approved_sha.as_deref() != Some(item.pr_head_sha.as_str())
+    {
+        MergeQueueItemState::AwaitingReapproval
+    } else {
+        MergeQueueItemState::Queued
+    };
+    item.updated_at_ms = now.as_millis();
+    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    store
+        .append_merge_queue_event(
+            item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Resumed,
+            "merge queue item resumed",
+            Some(&item.pr_head_sha),
+            item.rejudgment_receipt.as_ref(),
+        )
+        .map_err(store_err)?;
+    Ok(item)
+}
+
+/// Evicts one item from the merge queue, publishes `PublicEvent::MergeQueueEvicted`,
+/// and posts diagnostics on the pull request.
+pub fn evict_item(
+    store: &SqliteStore,
+    forge: &dyn ForgePort,
+    params: &MergeQueueEvictParams,
+    now: Timestamp,
+) -> Result<MergeQueueItem, ProtocolError> {
+    let mut item = load_item(store, &params.item_id)?;
+    item.state = MergeQueueItemState::Evicted;
+    item.eviction_reason = Some(params.reason.clone());
+    item.updated_at_ms = now.as_millis();
+    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    store
+        .append_merge_queue_event(
+            &item.item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Evicted,
+            &params.reason,
+            Some(&item.pr_head_sha),
+            item.rejudgment_receipt.as_ref(),
+        )
+        .map_err(store_err)?;
+    store
+        .publish_public_event(
+            now.as_millis(),
+            &item.run_id,
+            &PublicEvent::MergeQueueEvicted {
+                item_id: item.item_id.clone(),
+                pr_number: item.pr_number,
+                reason: params.reason.clone(),
+            },
+        )
+        .map_err(store_err)?;
+    // best-effort: post eviction diagnostic comment on the forge PR when reachable
+    let _ = forge.post_comment(
+        item.pr_number,
+        &format!(
+            "Yunta merge queue evicted PR #{} (`{}`): {}",
+            item.pr_number, item.item_id, params.reason
+        ),
+    );
+    Ok(item)
+}
+
+/// Records a `yunta/merge-repair` child run result on a queue item.
+///
+/// Whenever `spec.modified_code_files` is non-empty, sets `requires_human_reapproval = true`
+/// and transitions to `AwaitingReapproval` (non-disableable in Levels 1–2). Exhausting
+/// `config.max_repairs` evicts the item cleanly.
+pub fn record_merge_repair(
+    store: &SqliteStore,
+    forge: &dyn ForgePort,
+    config: &MergeQueueConfig,
+    item_id: &str,
+    spec: &MergeRepairSpec,
+    repaired_head_sha: &str,
+    now: Timestamp,
+) -> Result<MergeQueueItem, ProtocolError> {
+    let mut item = load_item(store, item_id)?;
+    item.repair_count = item.repair_count.saturating_add(1);
+    if item.repair_count > config.max_repairs {
+        return evict_item(
+            store,
+            forge,
+            &MergeQueueEvictParams {
+                item_id: item_id.to_string(),
+                reason: format!(
+                    "exhausted max_repairs ({}) for PR #{}",
+                    config.max_repairs, item.pr_number
+                ),
+            },
+            now,
+        );
+    }
+    item.pr_head_sha = repaired_head_sha.to_string();
+    // best-effort: sync repaired head SHA in forge double.
+    let _ = forge.update_pull_request(item.pr_number, None, None, Some(repaired_head_sha));
+    if !spec.modified_code_files.is_empty() {
+        item.requires_human_reapproval = true;
+        item.state = MergeQueueItemState::AwaitingReapproval;
+    } else {
+        item.state = MergeQueueItemState::Queued;
+    }
+    item.updated_at_ms = now.as_millis();
+    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    store
+        .append_merge_queue_event(
+            item_id,
+            now.as_millis(),
+            MergeQueueEventKind::RepairSpawned,
+            &format!(
+                "merge_repair attempt {} against guard_baseline_sha `{}` (code_modified={})",
+                item.repair_count,
+                spec.guard_baseline_sha,
+                !spec.modified_code_files.is_empty()
+            ),
+            Some(repaired_head_sha),
+            None,
+        )
+        .map_err(store_err)?;
+    if item.requires_human_reapproval {
+        store
+            .append_merge_queue_event(
+                item_id,
+                now.as_millis(),
+                MergeQueueEventKind::ReapprovalRequested,
+                "fresh human approval required after merge_repair modified code",
+                Some(repaired_head_sha),
+                None,
+            )
+            .map_err(store_err)?;
+    }
+    Ok(item)
+}
+
+/// Records fresh human approval on `approved_sha` so an `AwaitingReapproval` item can re-enter the queue.
+pub fn record_human_reapproval(
+    store: &SqliteStore,
+    item_id: &str,
+    approved_sha: &str,
+    approver: &str,
+    now: Timestamp,
+) -> Result<MergeQueueItem, ProtocolError> {
+    let mut item = load_item(store, item_id)?;
+    item.human_approved_sha = Some(approved_sha.to_string());
+    if approved_sha == item.pr_head_sha && item.state == MergeQueueItemState::AwaitingReapproval {
+        item.state = MergeQueueItemState::Queued;
+    }
+    item.updated_at_ms = now.as_millis();
+    store.upsert_merge_queue_item(&item).map_err(store_err)?;
+    store
+        .append_merge_queue_event(
+            item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Reapproved,
+            &format!("fresh human approval recorded by `{approver}`"),
+            Some(approved_sha),
+            None,
+        )
+        .map_err(store_err)?;
+    Ok(item)
+}
+
+/// Runs one serial reconciliation tick over queued items for `project_id`.
+///
+/// Under `PrApiStrict` (default):
+/// 1. Enforces mandatory human re-approval if `merge_repair` modified code.
+/// 2. Syncs PR branch against `target_branch` via forge API (zero direct push to `main`).
+/// 3. Persists a [`RejudgmentReceipt`] blob + `ObjectRefOwner::MergeQueue` GC root without
+///    mutating the finished parent run.
+/// 4. Publishes `yunta/verified` check tied to that `RejudgmentReceipt` on `pr_head_sha`.
+/// 5. Merges via `forge.merge_pull_request_strict(pr_number, synced_sha)` and publishes
+///    `PublicEvent::MergeQueueMerged`.
+pub fn reconcile_next_item<B: BlobStore>(
+    store: &SqliteStore,
+    blobs: &B,
+    forge: &dyn ForgePort,
+    config: &MergeQueueConfig,
+    project_id: Option<&str>,
+    rejudgment_passed: bool,
+    now: Timestamp,
+) -> Result<Option<MergeQueueItem>, ProtocolError> {
+    let items = store
+        .list_merge_queue_items(project_id)
+        .map_err(store_err)?;
+    let Some(mut item) = items
+        .into_iter()
+        .find(|i| i.state == MergeQueueItemState::Queued)
+    else {
+        return Ok(None);
+    };
+
+    // Enforce mandatory fresh human approval if repair modified code.
+    if let Err(msg) = check_merge_repair_reapproval(
+        item.requires_human_reapproval,
+        item.human_approved_sha.as_deref(),
+        &item.pr_head_sha,
+    ) {
+        item.state = MergeQueueItemState::AwaitingReapproval;
+        item.updated_at_ms = now.as_millis();
+        store.upsert_merge_queue_item(&item).map_err(store_err)?;
+        return Err(ProtocolError::new(
+            ErrorCode::Refused,
+            Some("merge_repair_reapproval_required"),
+            msg,
+        ));
+    }
+
+    // 1. Sync PR branch via forge API (NEVER direct git push to protected target_branch).
+    let synced_sha = forge
+        .sync_pr_branch(item.pr_number, &item.target_branch)
+        .map_err(|e| ProtocolError::new(ErrorCode::Conflict, Some("forge_sync"), e.to_string()))?;
+    item.pr_head_sha = synced_sha.clone();
+    store
+        .append_merge_queue_event(
+            &item.item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Synced,
+            &format!(
+                "synced PR #{} against `{}`",
+                item.pr_number, item.target_branch
+            ),
+            Some(&synced_sha),
+            None,
+        )
+        .map_err(store_err)?;
+
+    // 2. Store signed/content-addressed RejudgmentReceipt in BlobStore + MergeQueue GC root.
+    let receipt = RejudgmentReceipt {
+        parent_receipt: item.parent_receipt.clone(),
+        head_sha: synced_sha.clone(),
+        passed: rejudgment_passed,
+        created_at: now,
+    };
+    let receipt_bytes = serde_json::to_vec(&receipt)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+    let receipt_digest = blobs
+        .put(&receipt_bytes, MAX_REJUDGMENT_RECEIPT_BYTES)
+        .map_err(store_err)?;
+    store
+        .record_object_ref(ObjectRefOwner::MergeQueue, &item.item_id, &receipt_digest)
+        .map_err(store_err)?;
+    item.rejudgment_receipt = Some(receipt_digest.clone());
+    store
+        .append_merge_queue_event(
+            &item.item_id,
+            now.as_millis(),
+            MergeQueueEventKind::Rejudged,
+            if rejudgment_passed {
+                "delivery re-judgment passed"
+            } else {
+                "delivery re-judgment failed"
+            },
+            Some(&synced_sha),
+            Some(&receipt_digest),
+        )
+        .map_err(store_err)?;
+
+    // 3. Publish `yunta/verified` status check bound to this RejudgmentReceipt on `pr_head_sha`.
+    // best-effort: publish check status to forge.
+    let _ = forge.publish_commit_check(
+        item.pr_number,
+        &CommitCheckSpec {
+            sha: synced_sha.clone(),
+            context: "yunta/verified".to_string(),
+            state: if rejudgment_passed {
+                "success".to_string()
+            } else {
+                "failure".to_string()
+            },
+            description: format!("RejudgmentReceipt {}", receipt_digest.as_str()),
+            workflow_digest: item.parent_receipt.as_str().to_string(),
+            receipt_digest: receipt_digest.as_str().to_string(),
+        },
+    );
+
+    if !rejudgment_passed {
+        item.state = MergeQueueItemState::Repairing;
+        item.updated_at_ms = now.as_millis();
+        store.upsert_merge_queue_item(&item).map_err(store_err)?;
+        return Ok(Some(item));
+    }
+
+    match config.mode {
+        MergeQueueMode::PrApiStrict => {
+            let merge_sha = forge
+                .merge_pull_request_strict(item.pr_number, &synced_sha)
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Conflict, Some("forge_merge"), e.to_string())
+                })?;
+            item.state = MergeQueueItemState::Merged;
+            item.merge_sha = Some(merge_sha.clone());
+            item.updated_at_ms = now.as_millis();
+            store.upsert_merge_queue_item(&item).map_err(store_err)?;
+            store
+                .append_merge_queue_event(
+                    &item.item_id,
+                    now.as_millis(),
+                    MergeQueueEventKind::Merged,
+                    &format!("merged PR #{} via pr_api_strict", item.pr_number),
+                    Some(&merge_sha),
+                    Some(&receipt_digest),
+                )
+                .map_err(store_err)?;
+            store
+                .upsert_tracked_pr(&TrackedPrRecord {
+                    project_id: item.project_id.clone(),
+                    pr_number: item.pr_number,
+                    run_id: item.run_id.clone(),
+                    branch_name: item.branch_name.clone(),
+                    head_sha: synced_sha,
+                    merge_sha: Some(merge_sha.clone()),
+                    merged_at_ms: Some(now.as_millis()),
+                })
+                .map_err(store_err)?;
+            store
+                .publish_public_event(
+                    now.as_millis(),
+                    &item.run_id,
+                    &PublicEvent::MergeQueueMerged {
+                        item_id: item.item_id.clone(),
+                        pr_number: item.pr_number,
+                        merge_sha,
+                    },
+                )
+                .map_err(store_err)?;
+        }
+        MergeQueueMode::External | MergeQueueMode::ManualPrMerge => {
+            item.state = MergeQueueItemState::ReadyToMerge;
+            item.updated_at_ms = now.as_millis();
+            store.upsert_merge_queue_item(&item).map_err(store_err)?;
+        }
+    }
+
+    Ok(Some(item))
+}
+
+/// Verifies a merge queue item and its persisted [`RejudgmentReceipt`] (`yunta verify --queue-item <id>`).
+pub fn verify_queue_item<B: BlobStore>(
+    store: &SqliteStore,
+    blobs: &B,
+    item_id: &str,
+) -> Result<MergeQueueVerifyResult, ProtocolError> {
+    let item = load_item(store, item_id)?;
+    let events = store.list_merge_queue_events(item_id).map_err(store_err)?;
+    let mut problems = Vec::new();
+    let mut parsed_receipt = None;
+
+    if let Some(ref digest) = item.rejudgment_receipt {
+        match blobs.get(digest) {
+            Ok(bytes) => {
+                let actual = Digest::of_bytes(&bytes);
+                if &actual != digest {
+                    problems.push(format!(
+                        "rejudgment receipt blob digest mismatch: expected `{}`, got `{}`",
+                        digest.as_str(),
+                        actual.as_str()
+                    ));
+                }
+                match serde_json::from_slice::<RejudgmentReceipt>(&bytes) {
+                    Ok(r) => {
+                        if r.parent_receipt != item.parent_receipt {
+                            problems.push(
+                                "rejudgment receipt `parent_receipt` does not match queue item parent receipt"
+                                    .to_string(),
+                            );
+                        }
+                        if item.state == MergeQueueItemState::Merged && !r.passed {
+                            problems.push(
+                                "merged queue item carries a failing RejudgmentReceipt".to_string(),
+                            );
+                        }
+                        parsed_receipt = Some(r);
+                    }
+                    Err(e) => problems.push(format!("invalid RejudgmentReceipt JSON: {e}")),
+                }
+            }
+            Err(e) => problems.push(format!("missing RejudgmentReceipt blob: {e}")),
+        }
+    } else if item.state == MergeQueueItemState::Merged {
+        problems.push("merged queue item has no RejudgmentReceipt".to_string());
+    }
+
+    // Confirm parent run event log was not mutated with merge queue events.
+    if let Ok(run_id) = RunId::parse(&item.run_id) {
+        if let Ok(run_events) = store.events_for_run(&run_id) {
+            if let Some(finish_pos) = run_events
+                .iter()
+                .position(|e| matches!(e.body, yunta_domain::event::EventBody::RunFinished { .. }))
+            {
+                if finish_pos + 1 < run_events.len() {
+                    problems.push(
+                        "parent run event log contains unexpected events appended after `run_finished`"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(MergeQueueVerifyResult {
+        ok: problems.is_empty(),
+        item,
+        rejudgment_receipt: parsed_receipt,
+        events,
+        problems,
+    })
+}
+
+fn load_item(store: &SqliteStore, item_id: &str) -> Result<MergeQueueItem, ProtocolError> {
+    store
+        .get_merge_queue_item(item_id)
+        .map_err(store_err)?
+        .ok_or_else(|| ProtocolError::not_found("merge_queue_item", item_id))
+}
+
+fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
+    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
+}

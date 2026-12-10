@@ -12,9 +12,12 @@
 //! - `expr`: Closed typed expression lexer, parser, static type checker, evaluator, and three-valued `fits`.
 //! - `config`: Layered configuration parser and ceiling-preserving resolver.
 //! - `edit`: Span-preserving structural YAML edit operations (`WorkflowEdit`) keeping comments and formatting intact.
+//! - `environment`: Ephemeral environment manifest validation, egress-blocked Compose YAML generation, and forwarder env vars.
+//! - `flakiness`: JUnit XML (`$YUNTA_REPORT`) parser and deterministic flakiness diagnosis with vacuous-subset rejection.
 //! - `ingestion`: Normalized work-item envelopes, server routing rules, Ed25519 pack signature verification, untrusted-input policy modes, and gradual adoption levels.
 //! - `knowledge`: Federated knowledge source merging, anti-hijack rules, frontmatter parsing, RBAC filtering, and deterministic byte-budget compilation.
 //! - `learning`: Continuous learning signals, deterministic pre-clustering, Draft PR proposals, and anti-weakening guards.
+//! - `merge_queue`: PR-only merge queue state model, protected-branch direct-push guard, repair re-approval checks, and polling backoff.
 //! - `metrics`: Zero-phone-home four-quadrant organization metrics and shared flaky test quarantine rules.
 //! - `naming`: Configurable `${...}` workspace branch and worktree naming with 7-step git ref normalization and collision fallbacks.
 //! - `policy`: Organization policy ceilings, ceiling-monotonic clamping, and Ed25519 signed policy bundles.
@@ -29,13 +32,16 @@ pub mod check;
 pub mod config;
 pub mod document;
 pub mod edit;
+pub mod environment;
 pub mod event;
 pub mod expr;
+pub mod flakiness;
 pub mod fold;
 pub mod id;
 pub mod ingestion;
 pub mod knowledge;
 pub mod learning;
+pub mod merge_queue;
 pub mod metrics;
 pub mod naming;
 pub mod policy;

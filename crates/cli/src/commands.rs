@@ -146,6 +146,12 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::LearningTrigger => Some("learning trigger"),
         Method::LearningPurgeRun => Some("learning purge-run"),
         Method::LearningPurgeActor => Some("learning purge-actor"),
+        Method::MergeQueueEnqueue => Some("merge-queue enqueue"),
+        Method::MergeQueueStatus => Some("merge-queue status"),
+        Method::MergeQueuePause => Some("merge-queue pause"),
+        Method::MergeQueueResume => Some("merge-queue resume"),
+        Method::MergeQueueEvict => Some("merge-queue evict"),
+        Method::MergeQueueVerify => Some("verify --queue-item"),
     }
 }
 
@@ -378,7 +384,7 @@ pub async fn run_cli_with_transport(
         "close" => run_id_method(Method::RunClose, "close", sub, &flags, transport).await,
         "sync" => run_id_method(Method::RunSync, "sync", sub, &flags, transport).await,
         "receipt" => run_id_method(Method::RunReceipt, "receipt", sub, &flags, transport).await,
-        "verify" => run_id_method(Method::RunVerify, "verify", sub, &flags, transport).await,
+        "verify" => handle_verify(sub, &flags, transport).await,
         "events" => handle_events(sub, &flags, transport).await,
         "token" => handle_token(sub, &flags, transport).await,
         "schedule" => handle_schedule(sub, &flags, transport).await,
@@ -391,6 +397,7 @@ pub async fn run_cli_with_transport(
         "adoption" => handle_adoption(sub, &flags, transport).await,
         "metrics" => handle_metrics(sub, &flags, transport).await,
         "learning" => handle_learning(sub, &flags, transport).await,
+        "merge-queue" => handle_merge_queue(sub, &flags, transport).await,
         "open" => handle_open(sub, &flags, transport).await,
         "backup" => {
             let Some(dest) = sub.first() else {
@@ -1776,6 +1783,131 @@ async fn handle_pack(
         _ => json!({ "global": global }),
     };
     exec_and_render(method, params, flags, transport, None).await
+}
+
+async fn handle_verify(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    if let Some(pos) = sub.iter().position(|a| a == "--queue-item") {
+        let Some(item_id) = sub.get(pos + 1) else {
+            return CliOutput::err("yunta verify --queue-item: missing `<item-id>`\n".into(), 2);
+        };
+        return exec_and_render(
+            Method::MergeQueueVerify,
+            json!({ "item_id": item_id }),
+            flags,
+            transport,
+            None,
+        )
+        .await;
+    }
+    run_id_method(Method::RunVerify, "verify", sub, flags, transport).await
+}
+
+fn find_flag(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|pos| args.get(pos + 1).cloned())
+}
+
+async fn handle_merge_queue(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    let action = sub.first().map(String::as_str).unwrap_or("status");
+    let rest = sub.get(1..).unwrap_or(&[]);
+    match action {
+        "status" => {
+            let project_id = find_flag(rest, "--project");
+            exec_and_render(
+                Method::MergeQueueStatus,
+                json!({ "project_id": project_id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "enqueue" => {
+            let Some(pr_str) = find_flag(rest, "--pr") else {
+                return CliOutput::err("yunta merge-queue enqueue: missing `--pr <number>`\n".into(), 2);
+            };
+            let Ok(pr_number) = pr_str.parse::<u64>() else {
+                return CliOutput::err("yunta merge-queue enqueue: invalid `--pr` number\n".into(), 2);
+            };
+            let Some(run_id) = find_flag(rest, "--run") else {
+                return CliOutput::err("yunta merge-queue enqueue: missing `--run <run-id>`\n".into(), 2);
+            };
+            let Some(branch_name) = find_flag(rest, "--branch") else {
+                return CliOutput::err("yunta merge-queue enqueue: missing `--branch <name>`\n".into(), 2);
+            };
+            let target_branch = find_flag(rest, "--target").unwrap_or_else(|| "main".to_string());
+            let pr_head_sha = find_flag(rest, "--sha").unwrap_or_else(|| "HEAD".to_string());
+            let project_id = find_flag(rest, "--project");
+            exec_and_render(
+                Method::MergeQueueEnqueue,
+                json!({
+                    "project_id": project_id,
+                    "pr_number": pr_number,
+                    "run_id": run_id,
+                    "branch_name": branch_name,
+                    "target_branch": target_branch,
+                    "pr_head_sha": pr_head_sha,
+                }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "pause" => {
+            let Some(item_id) = rest.first() else {
+                return CliOutput::err("yunta merge-queue pause: missing `<item-id>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::MergeQueuePause,
+                json!({ "item_id": item_id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "resume" => {
+            let Some(item_id) = rest.first() else {
+                return CliOutput::err("yunta merge-queue resume: missing `<item-id>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::MergeQueueResume,
+                json!({ "item_id": item_id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "evict" => {
+            let Some(item_id) = rest.first() else {
+                return CliOutput::err("yunta merge-queue evict: missing `<item-id>`\n".into(), 2);
+            };
+            let reason = find_flag(rest, "--reason").unwrap_or_else(|| "manual eviction".to_string());
+            exec_and_render(
+                Method::MergeQueueEvict,
+                json!({ "item_id": item_id, "reason": reason }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(
+            format!("yunta merge-queue: unknown subcommand `{other}` (expected enqueue|status|pause|resume|evict)\n"),
+            2,
+        ),
+    }
 }
 
 async fn handle_provider(

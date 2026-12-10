@@ -1,0 +1,8 @@
+name: merge-repair
+publisher: yunta
+version: 1.0.0
+description: Repairs merge conflicts and integration guard failures on a queued PR with mandatory human re-approval on code changes.
+license: Apache-2.0
+contents:
+  workflows:
+    - workflows/merge-repair.yaml

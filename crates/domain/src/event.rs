@@ -1065,6 +1065,16 @@ pub enum PublicEvent {
         severity: FindingSeverity,
         title: String,
     },
+    MergeQueueMerged {
+        item_id: String,
+        pr_number: u64,
+        merge_sha: String,
+    },
+    MergeQueueEvicted {
+        item_id: String,
+        pr_number: u64,
+        reason: String,
+    },
 }
 
 impl PublicEvent {
@@ -1083,6 +1093,8 @@ impl PublicEvent {
             Self::DecisionResolved { .. } => "decision_resolved",
             Self::PullRequestOpened { .. } => "pull_request_opened",
             Self::FindingPosted { .. } => "finding_posted",
+            Self::MergeQueueMerged { .. } => "merge_queue_merged",
+            Self::MergeQueueEvicted { .. } => "merge_queue_evicted",
         }
     }
 }

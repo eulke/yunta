@@ -23,7 +23,8 @@ use yunta_protocol::methods::{
     EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
     InitializeResult, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
     KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
-    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, PackParams,
+    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
+    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, PackParams,
     PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams, RunRequest,
     RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams,
     ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
@@ -316,6 +317,8 @@ impl Dispatcher {
                     Capability::Schedules,
                     Capability::Webhooks,
                     Capability::Knowledge,
+                    Capability::MergeQueue,
+                    Capability::Environments,
                 ];
                 if active_policy.as_ref().is_none_or(|p| p.metrics_allowed) {
                     capabilities.push(Capability::Metrics);
@@ -1186,6 +1189,30 @@ impl Dispatcher {
                     ok: true,
                     detail: Some(format!("purged {purged} learning signals")),
                 })
+            }
+            "merge_queue.enqueue" => {
+                let p: MergeQueueEnqueueParams = parse_params(params)?;
+                to_val(self.engine.merge_queue_enqueue(&p)?)
+            }
+            "merge_queue.status" => {
+                let p: MergeQueueStatusParams = parse_params(params)?;
+                to_val(self.engine.merge_queue_status(&p)?)
+            }
+            "merge_queue.pause" => {
+                let p: MergeQueueItemIdParams = parse_params(params)?;
+                to_val(self.engine.merge_queue_pause(&p.item_id)?)
+            }
+            "merge_queue.resume" => {
+                let p: MergeQueueItemIdParams = parse_params(params)?;
+                to_val(self.engine.merge_queue_resume(&p.item_id)?)
+            }
+            "merge_queue.evict" => {
+                let p: MergeQueueEvictParams = parse_params(params)?;
+                to_val(self.engine.merge_queue_evict(&p)?)
+            }
+            "merge_queue.verify" => {
+                let p: MergeQueueItemIdParams = parse_params(params)?;
+                to_val(self.engine.merge_queue_verify(&p.item_id)?)
             }
             other => Err(ProtocolError::invalid(
                 "unknown_method",

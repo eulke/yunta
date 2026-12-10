@@ -3,6 +3,7 @@
 //! Its map:
 //!
 //! - `confinement`: Declarative [`confinement::Confinement`] model, path canonicalization, and backend dispatch.
+//! - `compose`: Egress-blocked Compose ephemeral environment lifecycle, concurrency caps, and forwarder bindings.
 //! - `env`: From-scratch session environment builder and [`env::SecretRedactor`].
 //! - `hardlink`: Pre-session hardlink alias check over protected paths.
 //! - `seatbelt`: macOS `/usr/bin/sandbox-exec` Seatbelt profile generator.
@@ -13,6 +14,7 @@
 //! - `probe`: Cached host confinement verification and actionable remediation reporting.
 
 pub mod bwrap;
+pub mod compose;
 pub mod confinement;
 pub mod env;
 pub mod hardlink;

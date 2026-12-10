@@ -19,6 +19,7 @@ This manual documents Yunta from product overview down to technical guarantees. 
 - [Public Events, Webhooks, and External Bridges](guides/bridges.md) — `events.since`/`events.ack` cursors, HMAC-SHA256 webhooks, and GitHub/Slack bridges.
 - [Bidirectional Ingestion, Untrusted Safety, and Gradual Adoption](guides/ingestion-and-adoption.md) — `WorkItemEnvelope`, `incidents` deduplication, Jira and GitHub issue ingestion, delegated actor mapping, `--profile untrusted-safe`, Ed25519 signed packs, and adoption levels.
 - [Postgres/S3 Storage, Toggleable Metrics, Federated RAG, and Guarded Learning](guides/metrics-rag-and-learning.md) — PostgreSQL event store, S3 presigned blobs, four-quadrant opt-in metrics, Control-Plane HTTP RAG with deterministic replay, and anti-weakening draft-PR learning proposals.
+- [Ephemeral Environments, JUnit Flakiness, and PR-Only Merge Queue](guides/environments-and-merge-queue.md) — egress-blocked Compose test stacks, strict JUnit flakiness diagnosis, PR-only `pr_api_strict` merge queue with `RejudgmentReceipt` verification, guarded `yunta/merge-repair`, and Adoption Level 2.
 - [Writing and Auditing Packs](guides/writing-packs.md) — pack manifests, lockfiles, auditing, and bundled `starter`, `fragua`, and `bugfix-repro` packs.
 - [Recovery and Workspace Cleanup](guides/recovery.md) — daemon lifecycle, event-log projection rebuilds, resuming stopped runs, and garbage collection.
 

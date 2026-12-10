@@ -426,6 +426,42 @@ pub fn verify_locked_pack_signature(
         .map_err(|_| PackSignatureError::VerificationFailed(pack_ref.as_str().to_string()))
 }
 
+/// Validates that a tasks document obeys Adoption Level 2 (`full_evidence`):
+/// prohibits `unproven` on any task whose scope touches files outside docs/comments
+/// (`**/*.md`, `docs/**`), unless the run is a `merge_repair` carrying inherited criteria.
+pub fn validate_adoption_level_2_tasks(
+    adoption_level: AdoptionLevel,
+    tasks: &crate::document::TasksDocument,
+    is_merge_repair: bool,
+) -> Result<(), Vec<String>> {
+    if adoption_level < AdoptionLevel::FullEvidence || is_merge_repair {
+        return Ok(());
+    }
+    let mut violations = Vec::new();
+    for task in &tasks.tasks {
+        if task.unproven.is_some() {
+            let touches_non_doc =
+                task.scope.is_empty() || task.scope.iter().any(|p| !is_doc_only_scope_pattern(p));
+            if touches_non_doc {
+                violations.push(format!(
+                    "task `{}` uses `unproven` on non-documentation scope under Adoption Level 2 (full_evidence)",
+                    task.id.as_str()
+                ));
+            }
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
+fn is_doc_only_scope_pattern(pattern: &str) -> bool {
+    let norm = pattern.trim().trim_start_matches("./");
+    norm.ends_with(".md") || norm.starts_with("docs/") || norm == "docs"
+}
+
 fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {

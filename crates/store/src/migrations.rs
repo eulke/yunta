@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::traits::StoreError;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -238,6 +238,13 @@ CREATE TABLE IF NOT EXISTS knowledge_index (
 );
 "#;
 
+const MIGRATION_2_SQL: &str = r#"
+ALTER TABLE merge_queue_items ADD COLUMN body_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE tracked_prs ADD COLUMN branch_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracked_prs ADD COLUMN head_sha TEXT NOT NULL DEFAULT '';
+ALTER TABLE tracked_prs ADD COLUMN merge_sha TEXT;
+"#;
+
 /// Applies pending forward migrations inside a transaction, taking a `VACUUM INTO`
 /// backup before upgrading an existing on-disk database.
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), StoreError> {
@@ -266,16 +273,19 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), Stor
     if current < 1 {
         tx.execute_batch(MIGRATION_1_SQL)?;
         tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [SCHEMA_VERSION.to_string()],
-        )?;
-        tx.execute(
             "INSERT INTO meta (key, value) VALUES ('created_by', ?1)
              ON CONFLICT(key) DO NOTHING",
             [env!("CARGO_PKG_VERSION")],
         )?;
     }
+    if current < 2 {
+        tx.execute_batch(MIGRATION_2_SQL)?;
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SCHEMA_VERSION.to_string()],
+    )?;
     tx.commit()?;
     Ok(())
 }

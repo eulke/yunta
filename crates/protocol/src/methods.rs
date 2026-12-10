@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use schemars::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
-use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt};
+use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt, RejudgmentReceipt};
 use yunta_domain::event::{Event, Surface};
 use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
 use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
@@ -13,6 +13,7 @@ use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
 use yunta_domain::learning::{
     LearningCluster, LearningProposal, LearningSignal, ProposedFileChange,
 };
+use yunta_domain::merge_queue::{MergeQueueEventRecord, MergeQueueItem, MergeQueueMode};
 use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_domain::naming::{NamingContext, ResolvedWorkspaceNames, WorkspaceNamingConfig};
 use yunta_domain::policy::{OrgPolicy, SignedPolicyBundle};
@@ -323,6 +324,20 @@ pub enum Method {
     LearningPurgeRun,
     #[serde(rename = "learning.purge_actor")]
     LearningPurgeActor,
+
+    // PR-only merge queue
+    #[serde(rename = "merge_queue.enqueue")]
+    MergeQueueEnqueue,
+    #[serde(rename = "merge_queue.status")]
+    MergeQueueStatus,
+    #[serde(rename = "merge_queue.pause")]
+    MergeQueuePause,
+    #[serde(rename = "merge_queue.resume")]
+    MergeQueueResume,
+    #[serde(rename = "merge_queue.evict")]
+    MergeQueueEvict,
+    #[serde(rename = "merge_queue.verify")]
+    MergeQueueVerify,
 }
 
 impl Method {
@@ -414,6 +429,12 @@ impl Method {
         Self::LearningTrigger,
         Self::LearningPurgeRun,
         Self::LearningPurgeActor,
+        Self::MergeQueueEnqueue,
+        Self::MergeQueueStatus,
+        Self::MergeQueuePause,
+        Self::MergeQueueResume,
+        Self::MergeQueueEvict,
+        Self::MergeQueueVerify,
     ];
 
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
@@ -511,6 +532,12 @@ impl Method {
             Self::LearningTrigger => "learning.trigger",
             Self::LearningPurgeRun => "learning.purge_run",
             Self::LearningPurgeActor => "learning.purge_actor",
+            Self::MergeQueueEnqueue => "merge_queue.enqueue",
+            Self::MergeQueueStatus => "merge_queue.status",
+            Self::MergeQueuePause => "merge_queue.pause",
+            Self::MergeQueueResume => "merge_queue.resume",
+            Self::MergeQueueEvict => "merge_queue.evict",
+            Self::MergeQueueVerify => "merge_queue.verify",
         }
     }
 
@@ -567,7 +594,9 @@ impl Method {
             | Self::MetricsFlaky
             | Self::MetricsExport
             | Self::LearningSignals
-            | Self::LearningProposals => Role::Viewer,
+            | Self::LearningProposals
+            | Self::MergeQueueStatus
+            | Self::MergeQueueVerify => Role::Viewer,
 
             Self::WorkflowSave
             | Self::RunPreflight
@@ -581,7 +610,11 @@ impl Method {
             | Self::ConfigSave
             | Self::ScheduleFire
             | Self::EventsAck
-            | Self::IngestionSubmit => Role::Runner,
+            | Self::IngestionSubmit
+            | Self::MergeQueueEnqueue
+            | Self::MergeQueuePause
+            | Self::MergeQueueResume
+            | Self::MergeQueueEvict => Role::Runner,
 
             Self::RunGrant | Self::DecisionNote | Self::DecisionResolve | Self::LearningDismiss => {
                 Role::Approver
@@ -1175,6 +1208,30 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<LearningPurgeActorParams>(),
             schema_val::<AckResult>(),
         ),
+        Method::MergeQueueEnqueue => (
+            schema_val::<MergeQueueEnqueueParams>(),
+            schema_val::<MergeQueueItem>(),
+        ),
+        Method::MergeQueueStatus => (
+            schema_val::<MergeQueueStatusParams>(),
+            schema_val::<MergeQueueStatusView>(),
+        ),
+        Method::MergeQueuePause => (
+            schema_val::<MergeQueueItemIdParams>(),
+            schema_val::<MergeQueueItem>(),
+        ),
+        Method::MergeQueueResume => (
+            schema_val::<MergeQueueItemIdParams>(),
+            schema_val::<MergeQueueItem>(),
+        ),
+        Method::MergeQueueEvict => (
+            schema_val::<MergeQueueEvictParams>(),
+            schema_val::<MergeQueueItem>(),
+        ),
+        Method::MergeQueueVerify => (
+            schema_val::<MergeQueueItemIdParams>(),
+            schema_val::<MergeQueueVerifyResult>(),
+        ),
     }
 }
 
@@ -1664,6 +1721,62 @@ pub struct LearningPurgeRunParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LearningPurgeActorParams {
     pub actor_id: String,
+}
+
+/// Parameters for `merge_queue.enqueue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MergeQueueEnqueueParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub pr_number: u64,
+    pub run_id: RunId,
+    pub branch_name: String,
+    #[serde(default = "default_main_branch")]
+    pub target_branch: String,
+    pub pr_head_sha: String,
+}
+
+fn default_main_branch() -> String {
+    "main".to_string()
+}
+
+/// Parameters for `merge_queue.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MergeQueueStatusParams {
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+/// Status view returned by `merge_queue.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MergeQueueStatusView {
+    pub mode: MergeQueueMode,
+    pub paused: bool,
+    pub items: Vec<MergeQueueItem>,
+}
+
+/// Parameters targeting one merge queue item (`merge_queue.pause`, `resume`, `verify`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MergeQueueItemIdParams {
+    pub item_id: String,
+}
+
+/// Parameters for `merge_queue.evict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MergeQueueEvictParams {
+    pub item_id: String,
+    pub reason: String,
+}
+
+/// Verification report returned by `merge_queue.verify` (`yunta verify --queue-item <id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MergeQueueVerifyResult {
+    pub ok: bool,
+    pub item: MergeQueueItem,
+    #[serde(default)]
+    pub rejudgment_receipt: Option<RejudgmentReceipt>,
+    pub events: Vec<MergeQueueEventRecord>,
+    pub problems: Vec<String>,
 }
 
 #[cfg(test)]

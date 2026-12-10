@@ -13,6 +13,8 @@ pub enum ForgeError {
     NotFound { number: u64 },
     #[error("forge authentication refused: {0}")]
     AuthRefused(String),
+    #[error("forge conflict: {0}")]
+    Conflict(String),
     #[error("forge transport error: {0}")]
     Transport(String),
 }
@@ -97,6 +99,29 @@ pub trait ForgePort: Send + Sync {
     fn post_comment(&self, number: u64, body: &str) -> Result<(), ForgeError>;
 
     fn publish_commit_check(&self, number: u64, spec: &CommitCheckSpec) -> Result<(), ForgeError>;
+
+    /// Updates the PR branch against `target_branch` via the forge API and returns the new synced head SHA.
+    fn sync_pr_branch(&self, number: u64, _target_branch: &str) -> Result<String, ForgeError> {
+        let pr = self.get_pull_request(number)?;
+        Ok(pr.head_sha)
+    }
+
+    /// Merges pull request `#number` via the forge PR API strictly checking `expected_head_sha`
+    /// (never executing a direct push to the target branch). Returns the resulting merge commit SHA.
+    fn merge_pull_request_strict(
+        &self,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> Result<String, ForgeError> {
+        let pr = self.get_pull_request(number)?;
+        if pr.head_sha != expected_head_sha {
+            return Err(ForgeError::Conflict(format!(
+                "PR #{number} head `{}` does not match expected `{expected_head_sha}`",
+                pr.head_sha
+            )));
+        }
+        Ok(format!("merge-{number}-{expected_head_sha}"))
+    }
 }
 
 /// In-memory [`ForgePort`] double for deterministic engine, external-gate, and parity tests.
@@ -108,6 +133,10 @@ pub struct InMemoryForge {
 #[derive(Debug, Default)]
 struct InMemoryForgeState {
     next_number: u64,
+    sync_seq: u64,
+    direct_push_count: u64,
+    branch_heads: BTreeMap<String, String>,
+    pr_synced_base: BTreeMap<u64, String>,
     prs: BTreeMap<u64, PullRequestRecord>,
     comments: BTreeMap<u64, Vec<String>>,
     checks: BTreeMap<u64, Vec<CommitCheckSpec>>,
@@ -149,6 +178,20 @@ impl InMemoryForge {
             .ok()
             .and_then(|g| g.checks.get(&number).cloned())
             .unwrap_or_default()
+    }
+
+    /// Returns the recorded head SHA of a protected target branch (e.g. `main`).
+    pub fn branch_head(&self, branch: &str) -> String {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.branch_heads.get(branch).cloned())
+            .unwrap_or_else(|| format!("base-{branch}-0"))
+    }
+
+    /// Number of direct pushes attempted against protected branches (always `0` in PR-only mode).
+    pub fn direct_push_count(&self) -> u64 {
+        self.inner.lock().map(|g| g.direct_push_count).unwrap_or(0)
     }
 }
 
@@ -244,6 +287,71 @@ impl ForgePort for InMemoryForge {
         }
         guard.checks.entry(number).or_default().push(spec.clone());
         Ok(())
+    }
+
+    fn sync_pr_branch(&self, number: u64, target_branch: &str) -> Result<String, ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let target_head = guard
+            .branch_heads
+            .entry(target_branch.to_string())
+            .or_insert_with(|| format!("base-{target_branch}-0"))
+            .clone();
+        guard.sync_seq = guard.sync_seq.saturating_add(1);
+        let seq = guard.sync_seq;
+        let pr = guard
+            .prs
+            .get_mut(&number)
+            .ok_or(ForgeError::NotFound { number })?;
+        let synced_sha = format!("sync-pr{number}-s{seq}-{target_head}");
+        pr.head_sha = synced_sha.clone();
+        guard.pr_synced_base.insert(number, target_head);
+        Ok(synced_sha)
+    }
+
+    fn merge_pull_request_strict(
+        &self,
+        number: u64,
+        expected_head_sha: &str,
+    ) -> Result<String, ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        let pr = guard
+            .prs
+            .get(&number)
+            .cloned()
+            .ok_or(ForgeError::NotFound { number })?;
+        if pr.head_sha != expected_head_sha {
+            return Err(ForgeError::Conflict(format!(
+                "PR #{number} head `{}` changed from expected `{expected_head_sha}`",
+                pr.head_sha
+            )));
+        }
+        let target_head = guard
+            .branch_heads
+            .entry(pr.base_branch.clone())
+            .or_insert_with(|| format!("base-{}-0", pr.base_branch))
+            .clone();
+        if let Some(synced_base) = guard.pr_synced_base.get(&number) {
+            if synced_base != &target_head {
+                return Err(ForgeError::Conflict(format!(
+                    "target branch `{}` moved from `{synced_base}` to `{target_head}` (strict up-to-date check)",
+                    pr.base_branch
+                )));
+            }
+        }
+        let merge_sha = format!("merge-pr{number}-{expected_head_sha}");
+        if let Some(slot) = guard.prs.get_mut(&number) {
+            slot.state = PullRequestState::Merged;
+        }
+        guard
+            .branch_heads
+            .insert(pr.base_branch.clone(), merge_sha.clone());
+        Ok(merge_sha)
     }
 }
 
