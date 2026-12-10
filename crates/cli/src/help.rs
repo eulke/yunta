@@ -180,7 +180,7 @@ fn format_row(typed: &str, column: usize, desc: &str, paint: Paint) -> String {
     )
 }
 
-/// Parses `args` (including argv[0]) using `stdout_paint` for help/version and
+/// Parses `args` (including `argv[0]`) using `stdout_paint` for help/version and
 /// `stderr_paint` for usage refusals.
 pub fn parse_cli(
     args: &[OsString],

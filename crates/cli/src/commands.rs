@@ -312,7 +312,7 @@ fn parse_passage(raw: &str) -> Result<Passage, ProtocolError> {
     })
 }
 
-/// Parses `raw_args` (without argv[0]) through `clap` and executes the command
+/// Parses `raw_args` (without `argv[0]`) through `clap` and executes the command
 /// against `transport` using detected process TTY state.
 pub async fn run_cli_with_transport(
     raw_args: &[String],
@@ -321,7 +321,7 @@ pub async fn run_cli_with_transport(
     run_cli_with_context(raw_args, transport, StreamContext::detect()).await
 }
 
-/// Parses `raw_args` (without argv[0]) through `clap` and executes the command
+/// Parses `raw_args` (without `argv[0]`) through `clap` and executes the command
 /// against `transport` under an explicit [`StreamContext`].
 pub async fn run_cli_with_context(
     raw_args: &[String],
