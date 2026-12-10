@@ -1,0 +1,539 @@
+name: Release
+
+# Merging a pull request that bumps `[workspace.package].version` in
+# `Cargo.toml` publishes `v<version>` when no GitHub release exists for it yet.
+# The GitHub release is the single source of truth; downstream channels
+# (GHCR container images, Homebrew tap, install.sh verification) consume its
+# built archives and never recompile from source.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: Cargo.toml
+          sparse-checkout-cone-mode: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(python3 -c '
+          import re, tomllib
+          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              raise SystemExit(f"version {version!r} under [workspace.package] is not X.Y.Z")
+          print(version)
+          ')"
+          tag="v$version"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$tag")"
+          case "$status" in
+            200)
+              publish=false
+              said="$tag is already released: this run publishes nothing."
+              ;;
+            404)
+              publish=true
+              said="$tag has no release yet: building and publishing $GITHUB_SHA as $tag."
+              ;;
+            *)
+              echo "::error::GitHub answered HTTP $status when checking release $tag"
+              exit 1
+              ;;
+          esac
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}"
+          } >> "$GITHUB_OUTPUT"
+          echo "$said" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  audit:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/audit.yml # zizmor: ignore[self-repository]
+
+  build-unix:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: ${{ matrix.target }}
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: "false"
+      - name: install Linux musl toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: build release yunta and yunta-worker
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" --bin yunta --bin yunta-worker
+      - name: verify binary sizes and version output
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          yunta="target/$TARGET/release/yunta"
+          worker="target/$TARGET/release/yunta-worker"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            yunta_bytes="$(stat -f %z "$yunta")"
+            worker_bytes="$(stat -f %z "$worker")"
+          else
+            yunta_bytes="$(stat -c %s "$yunta")"
+            worker_bytes="$(stat -c %s "$worker")"
+          fi
+          echo "yunta ($TARGET): $yunta_bytes bytes (ceiling 47185920)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "yunta-worker ($TARGET): $worker_bytes bytes (ceiling 10485760)" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$yunta_bytes" -gt 47185920 ]; then
+            echo "::error::yunta binary exceeded 45 MiB ceiling ($yunta_bytes bytes)"
+            exit 1
+          fi
+          if [ "$worker_bytes" -gt 10485760 ]; then
+            echo "::error::yunta-worker binary exceeded 10 MiB ceiling ($worker_bytes bytes)"
+            exit 1
+          fi
+          if [ "$TARGET" = "aarch64-apple-darwin" ] || [ "$TARGET" = "x86_64-unknown-linux-musl" ] || [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
+            test "$("$yunta" --version)" = "yunta $VERSION"
+            test "$("$worker" --version)" = "yunta-worker $VERSION"
+          fi
+      - name: package Unix archives
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          stage="yunta-${VERSION}-${TARGET}"
+          mkdir -p "$stage"
+          cp "target/$TARGET/release/yunta" LICENSE README.md "$stage/"
+          tar czf "${stage}.tar.gz" "$stage"
+
+          wstage="yunta-worker-${VERSION}-${TARGET}"
+          mkdir -p "$wstage"
+          cp "target/$TARGET/release/yunta-worker" LICENSE README.md "$wstage/"
+          tar czf "${wstage}.tar.gz" "$wstage"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yunta-${{ matrix.target }}
+          path: |
+            yunta-*.tar.gz
+          if-no-files-found: error
+
+  build-windows:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: "false"
+      - name: build and test Windows client
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cargo test -p yunta-client --features https --locked
+          cargo test -p yunta-ui --locked
+          cargo build --release --locked --bin yunta
+          said="$(./target/release/yunta.exe --version | tr -d '\r')"
+          test "$said" = "yunta $VERSION"
+      - name: package Windows client archive
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          stage="yunta-${VERSION}-x86_64-pc-windows-msvc"
+          mkdir -p "$stage"
+          cp target/release/yunta.exe LICENSE README.md "$stage/"
+          7z a -tzip "${stage}.zip" "$stage"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yunta-x86_64-pc-windows-msvc
+          path: yunta-*.zip
+          if-no-files-found: error
+
+  build-desktop:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: tar.gz }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, ext: tar.gz }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: "false"
+      - name: install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends at-spi2-core build-essential dbus-x11 libasound2-dev libclang-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb
+      - name: build and test yunta-desktop
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          cargo test --manifest-path crates/desktop/Cargo.toml --locked
+          cargo build --manifest-path crates/desktop/Cargo.toml --release --locked --bin yunta-desktop
+          if [ -f crates/desktop/target/release/yunta-desktop.exe ]; then
+            said="$(./crates/desktop/target/release/yunta-desktop.exe --version | tr -d '\r')"
+          else
+            said="$(./crates/desktop/target/release/yunta-desktop --version)"
+          fi
+          test "$said" = "yunta-desktop $VERSION"
+      - name: package desktop archive
+        env:
+          TARGET: ${{ matrix.target }}
+          EXT: ${{ matrix.ext }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          stage="yunta-desktop-${VERSION}-${TARGET}"
+          mkdir -p "$stage"
+          if [ "$EXT" = "zip" ]; then
+            cp crates/desktop/target/release/yunta-desktop.exe LICENSE README.md "$stage/"
+            7z a -tzip "${stage}.zip" "$stage"
+          else
+            cp crates/desktop/target/release/yunta-desktop LICENSE README.md "$stage/"
+            tar czf "${stage}.tar.gz" "$stage"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yunta-desktop-${{ matrix.target }}
+          path: yunta-desktop-*.*
+          if-no-files-found: error
+
+  build-schemas-and-sbom:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: "false"
+      - name: package public JSON schemas and CycloneDX SBOM
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          stage="yunta-schemas-${VERSION}"
+          mkdir -p "$stage/schemas" "$stage/protocol"
+          cp schemas/*.json "$stage/schemas/"
+          cp crates/protocol/schemas/methods.json "$stage/protocol/"
+          tar czf "yunta-schemas-${VERSION}.tar.gz" "$stage"
+
+          cargo metadata --format-version 1 --locked > metadata.json
+          python3 - <<'PY'
+          import datetime, json, os, uuid
+          version = os.environ["VERSION"]
+          meta = json.load(open("metadata.json", "r", encoding="utf-8"))
+          components = []
+          for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
+              comp = {
+                  "type": "library",
+                  "name": pkg["name"],
+                  "version": pkg["version"],
+                  "purl": f"pkg:cargo/{pkg['name']}@{pkg['version']}",
+              }
+              if pkg.get("license"):
+                  comp["licenses"] = [{"expression": pkg["license"]}]
+              components.append(comp)
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  "component": {
+                      "type": "application",
+                      "name": "yunta",
+                      "version": version,
+                  },
+              },
+              "components": components,
+          }
+          with open(f"yunta-{version}-sbom.cdx.json", "w", encoding="utf-8") as fh:
+              json.dump(sbom, fh, indent=2)
+              fh.write("\n")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yunta-metadata
+          path: |
+            yunta-schemas-*.tar.gz
+            yunta-*-sbom.cdx.json
+          if-no-files-found: error
+
+  release:
+    needs: [plan, audit, build-unix, build-windows, build-desktop, build-schemas-and-sbom]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: yunta-*
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: sha256sum yunta-* > checksums.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/yunta-*
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4 # zizmor: ignore[superfluous-actions]
+        with:
+          tag_name: v${{ needs.plan.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/yunta-*
+            dist/checksums.txt
+
+  publish-container:
+    needs: [plan, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: yunta-*-unknown-linux-musl
+          path: dist
+          merge-multiple: true
+      - name: extract Linux musl binaries for image build context
+        run: |
+          mkdir -p ctx/linux/amd64 ctx/linux/arm64
+          tar xzf dist/yunta-*-x86_64-unknown-linux-musl.tar.gz -C ctx/linux/amd64 --strip-components=1
+          tar xzf dist/yunta-*-aarch64-unknown-linux-musl.tar.gz -C ctx/linux/arm64 --strip-components=1
+          tar xzf dist/yunta-worker-*-x86_64-unknown-linux-musl.tar.gz -C ctx/linux/amd64 --strip-components=1
+          tar xzf dist/yunta-worker-*-aarch64-unknown-linux-musl.tar.gz -C ctx/linux/arm64 --strip-components=1
+      - name: compute image tags
+        id: tags
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          {
+            echo "version=$VERSION"
+            echo "minor=${VERSION%.*}"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: build and push control-plane image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Containerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ needs.plan.outputs.image }}:latest
+            ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.version }}
+            ${{ needs.plan.outputs.image }}:${{ steps.tags.outputs.minor }}
+      - name: build and push standalone worker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/Containerfile.worker.release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ needs.plan.outputs.image }}-worker:latest
+            ${{ needs.plan.outputs.image }}-worker:${{ steps.tags.outputs.version }}
+            ${{ needs.plan.outputs.image }}-worker:${{ steps.tags.outputs.minor }}
+
+  start-container:
+    needs: [plan, publish-container]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, platform: linux/amd64 }
+          - { os: ubuntu-24.04-arm, platform: linux/arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: verify published control-plane and worker images
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          said="$(docker run --rm --platform "$PLATFORM" "${IMAGE}:${VERSION}" --version)"
+          test "$said" = "yunta $VERSION"
+          wsaid="$(docker run --rm --platform "$PLATFORM" "${IMAGE}-worker:${VERSION}" --version)"
+          test "$wsaid" = "yunta-worker $VERSION"
+          echo "${IMAGE}:${VERSION} ($PLATFORM): $said / $wsaid" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  update-tap:
+    needs: [plan, release]
+    runs-on: macos-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: render and verify Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          NONINTERACTIVE: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/tap/Formula"
+          gh release download "v$VERSION" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern checksums.txt \
+            --dir "$RUNNER_TEMP/release"
+
+          ./scripts/render-homebrew-formula.sh \
+            "$VERSION" \
+            "$RUNNER_TEMP/release/checksums.txt" \
+            "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/tap/Formula/yunta.rb"
+
+          tap_dir="$(brew --repository)/Library/Taps/eulke/homebrew-tap"
+          rm -rf "$tap_dir"
+          mkdir -p "$(dirname "$tap_dir")"
+          ln -s "$RUNNER_TEMP/tap" "$tap_dir"
+
+          if brew commands --quiet | grep -qx trust; then
+            brew trust eulke/tap
+          fi
+
+          brew style --formula eulke/tap/yunta
+          brew audit --strict --formula eulke/tap/yunta
+          brew install --verbose eulke/tap/yunta
+          brew test --verbose eulke/tap/yunta
+      - name: mint tap token
+        id: tap-token
+        if: github.repository == 'eulke/yunta'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.HOMEBREW_TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: eulke
+          repositories: homebrew-tap
+          permission-contents: write
+      - name: publish formula to eulke/homebrew-tap
+        if: github.repository == 'eulke/yunta'
+        env:
+          GH_TOKEN: ${{ steps.tap-token.outputs.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          formula_path="$RUNNER_TEMP/tap/Formula/yunta.rb"
+          endpoint="repos/eulke/homebrew-tap/contents/Formula/yunta.rb"
+          current_sha=""
+          if current_json="$(gh api "$endpoint" 2>/dev/null)"; then
+            current_sha="$(jq -r '.sha' <<< "$current_json")"
+            jq -r '.content' <<< "$current_json" | tr -d '\n' | base64 -d > "$RUNNER_TEMP/current-yunta.rb"
+            if cmp -s "$formula_path" "$RUNNER_TEMP/current-yunta.rb"; then
+              echo "eulke/homebrew-tap already holds Formula/yunta.rb for $VERSION." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          encoded="$(base64 < "$formula_path" | tr -d '\n')"
+          payload="$(jq -n \
+            --arg message "yunta $VERSION" \
+            --arg content "$encoded" \
+            --arg sha "$current_sha" \
+            '{ message: $message, content: $content } + (if $sha != "" then { sha: $sha } else {} end)')"
+          gh api --method PUT "$endpoint" --input - <<< "$payload" > /dev/null
+
+  install:
+    needs: [plan, release]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install.sh downloads and verifies the release archive
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          export YUNTA_VERSION="v$VERSION" YUNTA_INSTALL_DIR="$RUNNER_TEMP/bin" YUNTA_REPOSITORY="$GITHUB_REPOSITORY" YUNTA_INSTALL_WORKER=1
+          ./install.sh | tee "$RUNNER_TEMP/install.log"
+          if ! grep -q '^downloaded and verified: ' "$RUNNER_TEMP/install.log"; then
+            echo "::error::install.sh did not download the verified archive for v$VERSION"
+            exit 1
+          fi
+          test "$("$YUNTA_INSTALL_DIR/yunta" --version)" = "yunta $VERSION"
+          test "$("$YUNTA_INSTALL_DIR/yunta-worker" --version)" = "yunta-worker $VERSION"

@@ -1,0 +1,12 @@
+# Rootless Yunta control-plane release image assembling prebuilt musl binaries.
+FROM debian:bookworm-slim
+ARG TARGETPLATFORM
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bubblewrap ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 yunta
+COPY ctx/${TARGETPLATFORM}/yunta /usr/local/bin/yunta
+USER yunta
+WORKDIR /home/yunta
+EXPOSE 8443
+ENTRYPOINT ["yunta"]

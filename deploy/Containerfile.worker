@@ -1,0 +1,17 @@
+# Rootless standalone Yunta execution worker container image with Linux bubblewrap confinement.
+# Contains only `yunta-worker` (zero database, forge, or control-plane engine code).
+
+FROM rust:1.100-slim AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release --bin yunta-worker --locked
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bubblewrap ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 yunta
+COPY --from=builder /src/target/release/yunta-worker /usr/local/bin/yunta-worker
+USER yunta
+WORKDIR /home/yunta
+ENTRYPOINT ["yunta-worker"]

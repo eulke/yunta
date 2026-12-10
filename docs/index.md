@@ -35,4 +35,6 @@ This manual documents Yunta from product overview down to technical guarantees. 
 
 - [Workflow Language, Contracts, and Event Store](reference/language.md) — workflow YAML structure, node kinds, typed expressions, static check rules, bundled packs (`starter`, `fragua`), event fold, and SQLite store.
 - [Protocol Reference](reference/protocol.md) — JSON-RPC 2.0 handshake, method groups, structured errors, and CLI/MCP parity.
+- [Compatibility Guarantees and Version Matrix](compatibility.md) — event-log replay guarantees, protocol and schema versioning, provider CLI version ranges, and release artifact matrix.
+- [Changelog](../CHANGELOG.md) and [Code of Conduct](../CODE_OF_CONDUCT.md).
 - Public JSON Schemas live under `schemas/` and protocol method schemas live at `crates/protocol/schemas/methods.json`.
