@@ -12,6 +12,12 @@ use crate::confinement::{SandboxBackend, SandboxError, WrappedCommand};
 /// Grace period between `SIGTERM` and `SIGKILL` during graceful session teardown.
 const KILL_GRACE_MS: u64 = 250;
 
+/// Maximum sweep verification passes after `SIGKILL` so the kernel finishes tearing down killed descendants.
+const SWEEP_SETTLE_PASSES: usize = 20;
+
+/// Interval in milliseconds between post-`SIGKILL` sweep verification passes.
+const SWEEP_SETTLE_INTERVAL_MS: u64 = 10;
+
 /// Live process spawned inside an OS sandbox with its own process group.
 pub struct ConfinedChild {
     pub child: Child,
@@ -81,7 +87,12 @@ impl ConfinedChild {
             let _ = self.child.wait().await;
         }
 
-        sweep_marked_processes(&self.session_mark);
+        for _ in 0..SWEEP_SETTLE_PASSES {
+            if sweep_marked_processes(&self.session_mark) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(SWEEP_SETTLE_INTERVAL_MS)).await;
+        }
         self.remove_markers();
     }
 
@@ -190,22 +201,36 @@ fn list_marked_processes(session_mark: &str) -> Vec<(u32, u64)> {
         if !has_mark {
             continue;
         }
-        let rss_bytes = read_linux_rss_bytes(&entry.path().join("status")).unwrap_or(0);
+        let Some(rss_bytes) = read_linux_live_rss_bytes(&entry.path().join("status")) else {
+            continue;
+        };
         found.push((pid, rss_bytes));
     }
     found
 }
 
+/// Returns `Some(rss_bytes)` for live Linux processes, or `None` for zombie (`Z`) / dead (`X`) entries.
 #[cfg(target_os = "linux")]
-fn read_linux_rss_bytes(status_path: &std::path::Path) -> Option<u64> {
+fn read_linux_live_rss_bytes(status_path: &std::path::Path) -> Option<u64> {
     let text = std::fs::read_to_string(status_path).ok()?;
+    let mut rss = 0u64;
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
-            return Some(kib.saturating_mul(BYTES_PER_KIB));
+        if let Some(state) = line.strip_prefix("State:") {
+            let code = state.trim().chars().next()?;
+            if matches!(code, 'Z' | 'X' | 'x') {
+                return None;
+            }
+        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kib) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                rss = kib.saturating_mul(BYTES_PER_KIB);
+            }
         }
     }
-    None
+    Some(rss)
 }
 
 /// Lists `(pid, rss_bytes)` for every live host process carrying `YUNTA_SESSION=<session_mark>`.
