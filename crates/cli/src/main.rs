@@ -82,14 +82,7 @@ async fn main() -> ExitCode {
         Some(Command::Mcp) => return run_mcp_stdio(&flags).await,
         Some(Command::Tui) => return run_tui_cmd(&flags).await,
         Some(Command::Completions { shell }) => {
-            let name = match shell {
-                yunta::cli::CompletionShell::Bash => "bash",
-                yunta::cli::CompletionShell::Zsh => "zsh",
-                yunta::cli::CompletionShell::Fish => "fish",
-                yunta::cli::CompletionShell::PowerShell => "powershell",
-                yunta::cli::CompletionShell::Elvish => "elvish",
-            };
-            return match completions_script(name) {
+            return match completions_script(*shell) {
                 Ok(script) => {
                     print!("{script}");
                     ExitCode::SUCCESS

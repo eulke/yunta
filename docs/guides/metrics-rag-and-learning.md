@@ -15,16 +15,16 @@ In team and cluster deployments, `PostgresStore` replaces the local SQLite datab
 
 Factory metrics are organized into four quadrants:
 
-- **Flow**: total runs, completed runs, median cycle time, and active runs.
-- **Quality & rework**: failed runs, average judgment rounds, and quarantined flaky tests.
-- **Human load**: open human gates and human-assisted decisions.
-- **Economics**: total recorded token cost in millicents.
+- **Flow**: total runs, running/waiting/finished/delivered counts, and median duration.
+- **Quality & rework**: total reroutes, open findings, quarantined flaky tests, and clean delivery rate.
+- **Harness health**: confined runs, untrusted gated runs, policy refusals, and engine faults.
+- **Economics**: weighted tokens, cache read tokens, average weighted tokens per run, and estimated cost in cents.
 
 Organization policy governs metrics monotonically:
 
 - Setting `metrics_allowed: false` disables collection and hides `Capability::Metrics` from `initialize`. Every `metrics.*` RPC returns `refused` with rule `feature_disabled`, and `GET /metrics` returns HTTP `403 Forbidden`.
 - `metrics_groups_deny` suppresses individual quadrants (for example `economics`) across both `metrics.summary` and the Health view.
-- `actor_attribution_ceiling` caps actor identity visibility (`none`, `role_only`, `team_only`, `actor_opt_in`) so metrics never leak individual attribution beyond organization policy.
+- `actor_attribution_ceiling` caps actor identity visibility (`none`, `team`, `individual`) so metrics never leak individual attribution beyond organization policy.
 
 CLI commands:
 
@@ -45,7 +45,7 @@ External knowledge bases (`kind: rag`) run strictly inside the Control Plane bro
 
 ## Guarded continuous learning loop
 
-Yunta collects structured learning signals (`gate_note`, `review_comment`, `flake_quarantine`, `repeated_failure`) and groups them deterministically into clusters before generating any improvement proposal.
+Yunta collects structured learning signals (`run_completed`, `pr_merged_clean`, `pr_merge_repaired`, `pr_human_rework`, `pr_reverted`) and groups them deterministically into clusters before generating any improvement proposal.
 
 Before a proposal can open a **Draft PR**, `check_learning_proposal_guard` verifies every proposed file change:
 
@@ -59,8 +59,8 @@ Dismissed proposals enter a `reject_cooldown` so the same cluster is not re-prop
 ```bash
 yunta learning signals
 yunta learning proposals
-yunta learning trigger --cluster <id>
-yunta learning dismiss --proposal <id> --reason "already covered"
-yunta learning purge-run --run <run-id>
-yunta learning purge-actor --actor <actor-id>
+yunta learning trigger <target-source-id>
+yunta learning dismiss <proposal-id> --cooldown-ms 1209600000
+yunta learning purge-run <run-id>
+yunta learning purge-actor <actor-id>
 ```

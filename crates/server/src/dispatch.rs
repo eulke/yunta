@@ -73,6 +73,8 @@ pub struct Dispatcher {
     run_starters: Mutex<BTreeMap<String, String>>,
     daemon_log: Mutex<Vec<String>>,
     secrets: Mutex<Vec<String>>,
+    config_write_lock: tokio::sync::Mutex<()>,
+    config_tmp_seq: AtomicU64,
     requests_total: AtomicU64,
     started_at: Instant,
     socket_path: PathBuf,
@@ -113,6 +115,8 @@ impl Dispatcher {
             run_starters: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
             secrets: Mutex::new(Vec::new()),
+            config_write_lock: tokio::sync::Mutex::new(()),
+            config_tmp_seq: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             started_at: Instant::now(),
             socket_path,
@@ -891,27 +895,47 @@ impl Dispatcher {
                         });
                     }
                 } else {
-                    for (cfg_path, layer_scope) in [
-                        (
+                    let mut layers = Vec::new();
+                    if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Person {
+                        layers.push((
                             self.engine.person_root().join("config.yaml"),
                             yunta_domain::config::ConfigScope::Person,
-                        ),
-                        (
+                        ));
+                    }
+                    if p.scope.is_none() || scope == yunta_domain::config::ConfigScope::Project {
+                        layers.push((
                             self.engine.project_root().join(".yunta/config.yaml"),
                             yunta_domain::config::ConfigScope::Project,
-                        ),
-                    ] {
+                        ));
+                    }
+                    for (cfg_path, layer_scope) in layers {
                         if tokio::fs::try_exists(&cfg_path).await.unwrap_or(false) {
-                            if let Ok(src) = tokio::fs::read_to_string(&cfg_path).await {
-                                if let Err(err) =
-                                    yunta_domain::config::parse_config(&src, layer_scope)
-                                {
+                            match tokio::fs::read_to_string(&cfg_path).await {
+                                Ok(src) => {
+                                    if let Err(err) =
+                                        yunta_domain::config::parse_config(&src, layer_scope)
+                                    {
+                                        diagnostics.push(WorkflowDiagnosticView {
+                                            rule: err.rule.to_string(),
+                                            message: format!(
+                                                "{}: {}",
+                                                cfg_path.display(),
+                                                err.message
+                                            ),
+                                            fix: err.fix.unwrap_or_else(|| {
+                                                "fix configuration YAML syntax or key".into()
+                                            }),
+                                        });
+                                    }
+                                }
+                                Err(err) => {
                                     diagnostics.push(WorkflowDiagnosticView {
-                                        rule: err.rule.to_string(),
-                                        message: format!("{}: {}", cfg_path.display(), err.message),
-                                        fix: err.fix.unwrap_or_else(|| {
-                                            "fix configuration YAML syntax or key".into()
-                                        }),
+                                        rule: "io".to_string(),
+                                        message: format!(
+                                            "cannot read `{}`: {err}",
+                                            cfg_path.display()
+                                        ),
+                                        fix: "ensure configuration file is readable UTF-8".into(),
                                     });
                                 }
                             }
@@ -943,15 +967,32 @@ impl Dispatcher {
                 };
                 let _parsed = yunta_domain::config::parse_config(&p.source, scope)
                     .map_err(|e| ProtocolError::invalid("config_parse", e.to_string()))?;
-                if let ExpectedRevision::Revision { sha256 } = &p.expected {
-                    let current = tokio::fs::read(&path)
-                        .await
-                        .ok()
-                        .map(|bytes| yunta_engine::workflows::sha256_hex(&bytes));
-                    if current.as_deref() != Some(sha256.as_str()) {
+                let _write_guard = self.config_write_lock.lock().await;
+                let current = if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                    let existing = tokio::fs::read(&path).await.map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                    })?;
+                    Some(yunta_engine::workflows::sha256_hex(&existing))
+                } else {
+                    None
+                };
+                match (&p.expected, current.as_deref()) {
+                    (ExpectedRevision::Absent, None) => {}
+                    (ExpectedRevision::Absent, Some(found)) => {
+                        return Err(ProtocolError::conflict(
+                            "already_exists",
+                            json!({ "found": found }),
+                            format!(
+                                "{} config already exists; pass `--expected {found}` or `--force`",
+                                p.scope
+                            ),
+                        ));
+                    }
+                    (ExpectedRevision::Revision { sha256 }, Some(found)) if sha256 == found => {}
+                    (ExpectedRevision::Revision { .. }, found) => {
                         return Err(ProtocolError::conflict(
                             "stale_revision",
-                            json!({ "found": current }),
+                            json!({ "found": found }),
                             "config file changed on disk; reload and retry save",
                         ));
                     }
@@ -961,7 +1002,8 @@ impl Dispatcher {
                         ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
                     })?;
                 }
-                let tmp = path.with_extension("yaml.tmp");
+                let seq = self.config_tmp_seq.fetch_add(1, Ordering::Relaxed);
+                let tmp = path.with_extension(format!("yaml.tmp.{}.{seq}", std::process::id()));
                 tokio::fs::write(&tmp, p.source.as_bytes())
                     .await
                     .map_err(|e| {

@@ -420,6 +420,321 @@ nodes:
             cfg_show.stdout
         );
 
+        // `yunta check --config` without a path validates default person + project layers.
+        let default_check = run_cli_with_transport(&argv(&["check", "--config"]), &tx).await;
+        assert_eq!(
+            default_check.exit_code, 0,
+            "default layer config check failed: {}",
+            default_check.stderr
+        );
+
+        // `yunta doctor` checks daemon status, providers, and config layers together.
+        let doc_json = run_cli_with_transport(&argv(&["--json", "doctor"]), &tx).await;
+        assert_eq!(doc_json.exit_code, 0, "doctor failed: {}", doc_json.stderr);
+        let doctor_val: Value = serde_json::from_str(&doc_json.stdout).unwrap();
+        assert!(doctor_val["daemon"]["version"].is_string());
+        assert!(doctor_val["providers"].is_array());
+        assert_eq!(doctor_val["config"]["ok"], Value::Bool(true));
+
+        let doc_human = run_cli_with_transport(&argv(&["doctor"]), &tx).await;
+        assert_eq!(
+            doc_human.exit_code, 0,
+            "doctor human failed: {}",
+            doc_human.stderr
+        );
+        assert!(doc_human.stdout.contains("Doctor check"));
+        assert!(doc_human.stdout.contains("Providers"));
+        assert!(doc_human.stdout.contains("Configuration"));
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cli_resume_grant_records_exactly_one_grant_with_exact_cap() {
+        use yunta_domain::event::{CapKind, EventBody};
+        use yunta_domain::id::RunId;
+
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "resume-grant").await;
+        let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+
+        let started =
+            run_cli_with_transport(&argv(&["--json", "run", "parity", "Grant test"]), &tx).await;
+        assert_eq!(started.exit_code, 0, "run failed: {}", started.stderr);
+        let run_json: Value = serde_json::from_str(&started.stdout).unwrap();
+        let run_id_str = run_json["id"].as_str().unwrap().to_string();
+        let run_id = RunId::parse(&run_id_str).unwrap();
+
+        // Check `yunta status <run> --node plan` and missing node error on real daemon.
+        let node_status =
+            run_cli_with_transport(&argv(&["status", &run_id_str, "--node", "plan"]), &tx).await;
+        assert_eq!(
+            node_status.exit_code, 0,
+            "status --node failed: {}",
+            node_status.stderr
+        );
+        assert!(node_status.stdout.contains("plan"));
+        let bad_node =
+            run_cli_with_transport(&argv(&["status", &run_id_str, "--node", "missing"]), &tx).await;
+        assert_eq!(bad_node.exit_code, 1);
+
+        // Stop run, then resume with `--grant 50000` (default tokens).
+        let stop1 = run_cli_with_transport(&argv(&["stop", &run_id_str]), &tx).await;
+        assert_eq!(stop1.exit_code, 0, "stop failed: {}", stop1.stderr);
+
+        let resume1 =
+            run_cli_with_transport(&argv(&["resume", &run_id_str, "--grant", "50000"]), &tx).await;
+        assert_eq!(resume1.exit_code, 0, "resume1 failed: {}", resume1.stderr);
+
+        let events1 = engine.events_for_run(&run_id).unwrap();
+        let grants1: Vec<(CapKind, u64)> = events1
+            .iter()
+            .filter_map(|ev| match ev.body {
+                EventBody::GrantRecorded { cap, amount } => Some((cap, amount)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            grants1,
+            vec![(CapKind::Tokens, 50_000)],
+            "expected exactly one Tokens grant, got: {grants1:?}"
+        );
+
+        // Stop again, then resume with `--grant 3 --cap visits --runner reviewer`.
+        let stop2 = run_cli_with_transport(&argv(&["stop", &run_id_str]), &tx).await;
+        assert_eq!(stop2.exit_code, 0, "stop2 failed: {}", stop2.stderr);
+
+        let resume2 = run_cli_with_transport(
+            &argv(&[
+                "resume",
+                &run_id_str,
+                "--grant",
+                "3",
+                "--cap",
+                "visits",
+                "--runner",
+                "reviewer",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(resume2.exit_code, 0, "resume2 failed: {}", resume2.stderr);
+
+        let events2 = engine.events_for_run(&run_id).unwrap();
+        let grants2: Vec<(CapKind, u64)> = events2
+            .iter()
+            .filter_map(|ev| match ev.body {
+                EventBody::GrantRecorded { cap, amount } => Some((cap, amount)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            grants2,
+            vec![(CapKind::Tokens, 50_000), (CapKind::Visits, 3)],
+            "visits grant must never emit a stray Tokens grant: {grants2:?}"
+        );
+        let resumed_with_reviewer = events2.iter().any(|ev| {
+            matches!(
+                &ev.body,
+                EventBody::RunResumed {
+                    runner_override: Some(r),
+                } if r.as_str() == "reviewer"
+            )
+        });
+        assert!(resumed_with_reviewer, "expected runner_override=reviewer");
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cli_config_save_enforces_absent_cas_and_force_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "cfg-cas").await;
+        let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+
+        let new_cfg = tmp.path().join("updated.yaml");
+        std::fs::write(
+            &new_cfg,
+            "version: 1\nrunners:\n  builder:\n    provider: claude\n    model: claude-sonnet-4-6\n",
+        )
+        .unwrap();
+
+        // `.yunta/config.yaml` already exists -> omitting `--expected` and `--force` must fail with conflict (exit 2).
+        let conflict =
+            run_cli_with_transport(&argv(&["config", "save", new_cfg.to_str().unwrap()]), &tx)
+                .await;
+        assert_eq!(
+            conflict.exit_code, 2,
+            "expected CAS conflict when config already exists; stdout={}, stderr={}",
+            conflict.stdout, conflict.stderr
+        );
+
+        // Wrong `--expected` revision must also fail with conflict (exit 2).
+        let wrong_rev = run_cli_with_transport(
+            &argv(&[
+                "config",
+                "save",
+                new_cfg.to_str().unwrap(),
+                "--expected",
+                "0000deadbeef",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(wrong_rev.exit_code, 2);
+
+        // Matching `--expected` SHA-256 succeeds and updates `.yunta/config.yaml`.
+        let orig_bytes = std::fs::read(engine.project_root().join(".yunta/config.yaml")).unwrap();
+        let orig_sha = yunta_engine::workflows::sha256_hex(&orig_bytes);
+        let ok_cas = run_cli_with_transport(
+            &argv(&[
+                "config",
+                "save",
+                new_cfg.to_str().unwrap(),
+                "--expected",
+                &orig_sha,
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            ok_cas.exit_code, 0,
+            "matching CAS save failed: {}",
+            ok_cas.stderr
+        );
+        let on_disk =
+            std::fs::read_to_string(engine.project_root().join(".yunta/config.yaml")).unwrap();
+        assert!(on_disk.contains("claude-sonnet-4-6"));
+
+        // `--force` performs a checked overwrite of the existing file.
+        let force_cfg = tmp.path().join("forced.yaml");
+        std::fs::write(
+            &force_cfg,
+            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        )
+        .unwrap();
+        let ok_force = run_cli_with_transport(
+            &argv(&["config", "save", force_cfg.to_str().unwrap(), "--force"]),
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            ok_force.exit_code, 0,
+            "--force config save failed: {}",
+            ok_force.stderr
+        );
+        let after_force =
+            std::fs::read_to_string(engine.project_root().join(".yunta/config.yaml")).unwrap();
+        assert!(after_force.contains("gpt-5.3-codex"));
+
+        // Absent person config succeeds on first save, then conflicts on second save without `--force`.
+        let first_person = run_cli_with_transport(
+            &argv(&[
+                "config",
+                "save",
+                new_cfg.to_str().unwrap(),
+                "--scope",
+                "person",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            first_person.exit_code, 0,
+            "first person config save failed: {}",
+            first_person.stderr
+        );
+        let second_person = run_cli_with_transport(
+            &argv(&[
+                "config",
+                "save",
+                new_cfg.to_str().unwrap(),
+                "--scope",
+                "person",
+            ]),
+            &tx,
+        )
+        .await;
+        assert_eq!(second_person.exit_code, 2);
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn nonexistent_run_mutations_return_not_found_and_write_zero_events() {
+        use yunta_domain::id::RunId;
+
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "no-orphan").await;
+        let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let ghost = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
+        for args in [
+            &["stop", ghost][..],
+            &["grant", ghost, "100"][..],
+            &["close", ghost][..],
+            &["resume", ghost][..],
+        ] {
+            let out = run_cli_with_transport(&argv(args), &tx).await;
+            assert_eq!(
+                out.exit_code, 1,
+                "expected not_found error for {args:?}; stdout={} stderr={}",
+                out.stdout, out.stderr
+            );
+        }
+
+        let ghost_id = RunId::parse(ghost).unwrap();
+        let events = engine.events_for_run(&ghost_id).unwrap();
+        assert!(
+            events.is_empty(),
+            "mutations on nonexistent run must write zero events: {events:?}"
+        );
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn doctor_and_scoped_config_check_catch_invalid_project_config_and_init_keeps_existing() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "scoped-cfg").await;
+        let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+
+        // `yunta init` without `--force` preserves existing `.yunta/config.yaml`.
+        let init_keep = run_cli_with_transport(&argv(&["init"]), &tx).await;
+        assert_eq!(init_keep.exit_code, 0, "init failed: {}", init_keep.stderr);
+        assert!(
+            init_keep.stdout.contains("existing config kept"),
+            "expected existing config kept: {}",
+            init_keep.stdout
+        );
+
+        // Write valid person config, break project config.
+        std::fs::create_dir_all(engine.person_root()).unwrap();
+        std::fs::write(engine.person_root().join("config.yaml"), "version: 1\n").unwrap();
+        std::fs::write(
+            engine.project_root().join(".yunta/config.yaml"),
+            "version: 99\nbogus_key: 1\n",
+        )
+        .unwrap();
+
+        // `--scope person` passes because only person layer is checked.
+        let person_ok =
+            run_cli_with_transport(&argv(&["check", "--config", "--scope", "person"]), &tx).await;
+        assert_eq!(
+            person_ok.exit_code, 0,
+            "person-scoped check should pass: {}",
+            person_ok.stderr
+        );
+
+        // `--scope project` fails on broken project config.
+        let proj_bad =
+            run_cli_with_transport(&argv(&["check", "--config", "--scope", "project"]), &tx).await;
+        assert_eq!(proj_bad.exit_code, 1);
+
+        // `yunta doctor` fails (exit 1) when default config layers have diagnostics.
+        let doc_bad = run_cli_with_transport(&argv(&["doctor"]), &tx).await;
+        assert_eq!(doc_bad.exit_code, 1);
+
         daemon.stop().await;
     }
 }

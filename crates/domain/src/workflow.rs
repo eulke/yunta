@@ -1813,3 +1813,96 @@ fn parse_source_ids_opt(
     }
     Ok(out)
 }
+
+/// Renders a valid starter workflow skeleton for `yunta new <name> --shape <shape>`.
+///
+/// Single source of truth shared across CLI, engine, and tests.
+#[must_use]
+pub fn workflow_skeleton(name: &str, shape: &str) -> String {
+    match shape {
+        "lint-fix" => format!(
+            "version: 1\n\
+             description: Run check and fix failures ({name}).\n\
+             defaults:\n\
+             \x20 runner: builder\n\
+             \x20 on_failure: {{ \"*\": ask }}\n\
+             nodes:\n\
+             \x20 check:\n\
+             \x20   kind: command\n\
+             \x20   run: test\n\
+             \x20   on_failure:\n\
+             \x20     command: {{ to: fix, max: 3 }}\n\
+             \x20 fix:\n\
+             \x20   kind: agent\n\
+             \x20   standby: true\n\
+             \x20   permissions: edit\n\
+             \x20   scope: tree\n\
+             \x20   prompt: Fix the failing check.\n"
+        ),
+        "tasks" => format!(
+            "version: 1\n\
+             description: Plan, approve, and execute tasks ({name}).\n\
+             defaults:\n\
+             \x20 runner: builder\n\
+             \x20 on_failure: {{ \"*\": ask }}\n\
+             nodes:\n\
+             \x20 plan:\n\
+             \x20   kind: agent\n\
+             \x20   prompt: Write a verified task plan.\n\
+             \x20   outputs:\n\
+             \x20     tasks: tasks\n\
+             \x20 approve:\n\
+             \x20   kind: gate\n\
+             \x20   shows: [nodes.plan.tasks]\n\
+             \x20   options:\n\
+             \x20     - {{ id: approve, label: Approve plan }}\n\
+             \x20     - {{ id: adjust, label: Adjust plan, to: plan, max: 3 }}\n\
+             \x20 implement:\n\
+             \x20   kind: tasks\n\
+             \x20   plan: nodes.plan.tasks\n\
+             \x20   after: [approve]\n\
+             \x20   prompt: Implement the assigned task.\n"
+        ),
+        _ => format!(
+            "version: 1\n\
+             description: Single-node workflow ({name}).\n\
+             defaults:\n\
+             \x20 runner: builder\n\
+             \x20 on_failure: {{ \"*\": ask }}\n\
+             nodes:\n\
+             \x20 work:\n\
+             \x20   kind: agent\n\
+             \x20   permissions: edit\n\
+             \x20   scope: tree\n\
+             \x20   prompt: Complete the requested change.\n"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod skeleton_tests {
+    use super::*;
+    use crate::check::{check_workflow, CheckContext};
+    use crate::config::{parse_config, resolve_layers, ConfigScope};
+
+    #[test]
+    fn every_workflow_skeleton_parses_and_passes_static_check() {
+        let cfg_layer = parse_config(
+            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\ncommands:\n  test:\n    cmd: \"cargo test\"\n",
+            ConfigScope::Project,
+        )
+        .unwrap();
+        let cfg = resolve_layers(&[cfg_layer]);
+        for shape in ["one-node", "lint-fix", "tasks"] {
+            let yaml = workflow_skeleton("demo", shape);
+            let wf = parse_workflow(&yaml)
+                .unwrap_or_else(|e| panic!("skeleton `{shape}` failed to parse: {e}"));
+            let checked = check_workflow(wf, &cfg, &CheckContext::default());
+            assert!(
+                checked.is_ok(),
+                "skeleton `{shape}` failed static check: {:?}",
+                checked.err()
+            );
+        }
+    }
+}

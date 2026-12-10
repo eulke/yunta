@@ -17,7 +17,6 @@ const HELP_GAP: &str = "  ";
 
 /// Visible subcommands grouped in the order a person meets them.
 /// Every visible subcommand belongs to exactly one group.
-#[cfg(unix)]
 pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
     ("Start", &["init", "doctor", "login"]),
     ("Workflows", &["new", "show", "check", "graph", "schema"]),
@@ -61,60 +60,11 @@ pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
             "gc",
             "diagnose",
             "backup",
+            #[cfg(unix)]
             "restore",
             "mcp",
+            #[cfg(unix)]
             "bridge",
-            "completions",
-        ],
-    ),
-];
-
-/// Visible subcommands on Windows (remote client only: no local daemon host commands).
-#[cfg(not(unix))]
-pub(crate) const GROUPS: [(&str, &[&str]); 6] = [
-    ("Start", &["init", "doctor", "login"]),
-    ("Workflows", &["new", "show", "check", "graph", "schema"]),
-    (
-        "Runs and decisions",
-        &[
-            "run", "list", "status", "decide", "say", "stop", "resume", "grant", "close", "sync",
-            "open", "tui",
-        ],
-    ),
-    (
-        "Evidence and audit",
-        &["receipt", "verify", "stats", "events", "audit"],
-    ),
-    (
-        "Platform",
-        &[
-            "workspace",
-            "knowledge",
-            "ingest",
-            "merge-queue",
-            "initiative",
-            "adoption",
-            "metrics",
-            "learning",
-            "deployment",
-        ],
-    ),
-    (
-        "Operate and extend",
-        &[
-            "pack",
-            "provider",
-            "config",
-            "project",
-            "schedule",
-            "webhook",
-            "policy",
-            "token",
-            "daemon",
-            "gc",
-            "diagnose",
-            "backup",
-            "mcp",
             "completions",
         ],
     ),

@@ -1,0 +1,356 @@
+//! Operational CLI handlers: packs, configuration, schedules, webhooks,
+//! organization policy, audit export, doctor health checks, daemon, and tokens.
+
+use serde_json::{json, Value};
+use yunta_protocol::error::ErrorCode;
+use yunta_protocol::methods::Method;
+use yunta_protocol::views::{
+    DaemonStatusView, ExpectedRevision, ProviderStatusView, WorkflowCheckView,
+};
+
+use super::{CliOutput, CommandCtx};
+use crate::cli::{
+    AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ScheduleAction, TokenAction,
+    WebhookAction,
+};
+
+pub(super) async fn handle_pack(ctx: &CommandCtx<'_>, action: PackAction) -> CliOutput {
+    match action {
+        PackAction::List { global } => {
+            ctx.exec(Method::PackList, json!({ "global": global }))
+                .await
+        }
+        PackAction::Add {
+            source,
+            global,
+            yes,
+        } => {
+            ctx.exec(
+                Method::PackAdd,
+                json!({ "source": source, "global": global, "yes": yes }),
+            )
+            .await
+        }
+        PackAction::Update {
+            source,
+            from,
+            global,
+            yes,
+        } => {
+            let Some(src) = from.or(source) else {
+                return CliOutput::err(
+                    "yunta pack update: specify `<source>` or `--from <source>`\n".into(),
+                    2,
+                );
+            };
+            ctx.exec(
+                Method::PackUpdate,
+                json!({ "source": src, "global": global, "yes": yes }),
+            )
+            .await
+        }
+        PackAction::Remove { name, global } => {
+            ctx.exec(
+                Method::PackRemove,
+                json!({ "name": name, "global": global }),
+            )
+            .await
+        }
+        PackAction::Audit { global, run } => {
+            ctx.exec(
+                Method::PackAudit,
+                json!({ "global": global, "run_id": run }),
+            )
+            .await
+        }
+        PackAction::New { name, global } => {
+            ctx.exec(Method::PackNew, json!({ "name": name, "global": global }))
+                .await
+        }
+    }
+}
+
+pub(super) async fn handle_config(ctx: &CommandCtx<'_>, action: Option<ConfigAction>) -> CliOutput {
+    match action.unwrap_or(ConfigAction::Show) {
+        ConfigAction::Show => ctx.exec(Method::ConfigGet, json!({})).await,
+        ConfigAction::Save {
+            file,
+            scope,
+            expected,
+            force,
+        } => {
+            let source = match tokio::fs::read_to_string(&file).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!(
+                            "yunta config save: cannot read `{}`: {err}\n",
+                            file.display()
+                        ),
+                        1,
+                    );
+                }
+            };
+            let initial_expected = match expected {
+                Some(sha256) => ExpectedRevision::Revision { sha256 },
+                None => ExpectedRevision::Absent,
+            };
+            let first = ctx
+                .invoke(
+                    Method::ConfigSave,
+                    json!({
+                        "scope": scope.as_str(),
+                        "source": source,
+                        "expected": initial_expected,
+                    }),
+                )
+                .await;
+            match first {
+                Ok(val) => ctx.format_output(Method::ConfigSave, &val, None),
+                Err(err) if force && err.code == ErrorCode::Conflict => {
+                    let found_rev = err
+                        .data
+                        .get("found")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let Some(sha256) = found_rev else {
+                        return ctx.render_error(&err);
+                    };
+                    ctx.exec(
+                        Method::ConfigSave,
+                        json!({
+                            "scope": scope.as_str(),
+                            "source": source,
+                            "expected": ExpectedRevision::Revision { sha256 },
+                        }),
+                    )
+                    .await
+                }
+                Err(err) => ctx.render_error(&err),
+            }
+        }
+    }
+}
+
+pub(super) async fn handle_schedule(ctx: &CommandCtx<'_>, action: ScheduleAction) -> CliOutput {
+    match action {
+        ScheduleAction::List => ctx.exec(Method::ScheduleList, json!({})).await,
+        ScheduleAction::Set {
+            name,
+            workflow,
+            cron,
+            overlap,
+            catchup,
+        } => {
+            ctx.exec(
+                Method::ScheduleSet,
+                json!({
+                    "name": name,
+                    "workflow": workflow,
+                    "cron": cron,
+                    "overlap": overlap.as_str(),
+                    "catchup": catchup.as_str(),
+                }),
+            )
+            .await
+        }
+        ScheduleAction::Remove { name } => {
+            ctx.exec(Method::ScheduleRemove, json!({ "name": name }))
+                .await
+        }
+        ScheduleAction::Fire { name, fire_at_ms } => {
+            ctx.exec(
+                Method::ScheduleFire,
+                json!({ "name": name, "fire_at_ms": fire_at_ms }),
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn handle_webhook(ctx: &CommandCtx<'_>, action: WebhookAction) -> CliOutput {
+    match action {
+        WebhookAction::List => ctx.exec(Method::WebhookList, json!({})).await,
+        WebhookAction::Set { name, url, secret } => {
+            ctx.exec(
+                Method::WebhookSet,
+                json!({ "name": name, "url": url, "secret": secret }),
+            )
+            .await
+        }
+        WebhookAction::Remove { name } => {
+            ctx.exec(Method::WebhookRemove, json!({ "name": name }))
+                .await
+        }
+    }
+}
+
+pub(super) async fn handle_policy(ctx: &CommandCtx<'_>, action: Option<PolicyAction>) -> CliOutput {
+    match action.unwrap_or(PolicyAction::Status) {
+        PolicyAction::Status => ctx.exec(Method::PolicyStatus, json!({})).await,
+        PolicyAction::Save { file, ttl_ms } => {
+            let raw = match tokio::fs::read_to_string(&file).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!(
+                            "yunta policy save: cannot read `{}`: {err}\n",
+                            file.display()
+                        ),
+                        1,
+                    );
+                }
+            };
+            let policy: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!(
+                            "yunta policy save: invalid policy JSON in `{}`: {err}\n",
+                            file.display()
+                        ),
+                        2,
+                    );
+                }
+            };
+            ctx.exec(
+                Method::PolicySave,
+                json!({ "policy": policy, "ttl_ms": ttl_ms }),
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn handle_audit(ctx: &CommandCtx<'_>, action: AuditAction) -> CliOutput {
+    match action {
+        AuditAction::Export {
+            since,
+            limit,
+            jsonl,
+        } => {
+            let params = json!({ "since_seq": since, "limit": limit });
+            if jsonl {
+                return match ctx.invoke(Method::AuditExport, params).await {
+                    Ok(val) => CliOutput::ok(
+                        val.get("jsonl")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    ),
+                    Err(err) => ctx.render_error(&err),
+                };
+            }
+            ctx.exec(Method::AuditExport, params).await
+        }
+    }
+}
+
+pub(super) async fn handle_doctor(
+    ctx: &CommandCtx<'_>,
+    session: bool,
+    rebuild: bool,
+    box_mode: bool,
+    command: Vec<String>,
+) -> CliOutput {
+    if rebuild {
+        return ctx.exec(Method::DaemonRebuild, json!({})).await;
+    }
+    if box_mode {
+        if command.is_empty() {
+            return CliOutput::err("yunta doctor --box: missing command after `--`\n".into(), 2);
+        }
+        return ctx
+            .exec(Method::BoxRun, json!({ "command": command }))
+            .await;
+    }
+    if session {
+        return ctx.exec(Method::ProviderStatus, json!({})).await;
+    }
+
+    let daemon_val = match ctx.invoke(Method::DaemonStatus, json!({})).await {
+        Ok(v) => v,
+        Err(err) => return ctx.render_error(&err),
+    };
+    let providers_val = match ctx.invoke(Method::ProviderStatus, json!({})).await {
+        Ok(v) => v,
+        Err(err) => return ctx.render_error(&err),
+    };
+    let config_val = match ctx.invoke(Method::ConfigCheck, json!({})).await {
+        Ok(v) => v,
+        Err(err) => return ctx.render_error(&err),
+    };
+
+    let config_ok = serde_json::from_value::<WorkflowCheckView>(config_val.clone())
+        .map(|rep| rep.ok)
+        .unwrap_or(true);
+
+    if ctx.flags.json {
+        let combined = json!({
+            "daemon": daemon_val,
+            "providers": providers_val,
+            "config": config_val,
+        });
+        let pretty = serde_json::to_string_pretty(&combined).unwrap_or_default();
+        return CliOutput {
+            stdout: format!("{pretty}\n"),
+            stderr: String::new(),
+            exit_code: u8::from(!config_ok),
+        };
+    }
+
+    if let (Ok(daemon), Ok(providers), Ok(config)) = (
+        serde_json::from_value::<DaemonStatusView>(daemon_val.clone()),
+        serde_json::from_value::<Vec<ProviderStatusView>>(providers_val),
+        serde_json::from_value::<WorkflowCheckView>(config_val),
+    ) {
+        let doc = yunta_render::views::render_doctor_report(&daemon, &providers, &config);
+        let rendered = ctx.draw(&doc, !config.ok);
+        return if config.ok {
+            CliOutput::ok(rendered)
+        } else {
+            CliOutput::err(rendered, 1)
+        };
+    }
+
+    ctx.format_output(Method::DaemonStatus, &daemon_val, None)
+}
+
+pub(super) async fn handle_daemon(ctx: &CommandCtx<'_>, action: DaemonAction) -> CliOutput {
+    match action {
+        DaemonAction::Status => ctx.exec(Method::DaemonStatus, json!({})).await,
+        DaemonAction::Stop => ctx.exec(Method::DaemonStop, json!({})).await,
+        DaemonAction::Restart => ctx.exec(Method::DaemonRestart, json!({})).await,
+        #[cfg(unix)]
+        DaemonAction::Start { .. } | DaemonAction::Install => CliOutput::err(
+            "daemon start and install run locally via the `yunta` binary\n".into(),
+            2,
+        ),
+    }
+}
+
+pub(super) async fn handle_token(ctx: &CommandCtx<'_>, action: TokenAction) -> CliOutput {
+    match action {
+        TokenAction::List => ctx.exec(Method::TokenList, json!({})).await,
+        TokenAction::Create {
+            name,
+            role,
+            project,
+            purpose,
+            expires,
+        } => {
+            ctx.exec(
+                Method::TokenCreate,
+                json!({
+                    "name": name,
+                    "role": role.as_str(),
+                    "project": project,
+                    "purpose": purpose.as_str(),
+                    "expires_at_ms": expires,
+                }),
+            )
+            .await
+        }
+        TokenAction::Revoke { id } => ctx.exec(Method::TokenRevoke, json!({ "id": id })).await,
+    }
+}

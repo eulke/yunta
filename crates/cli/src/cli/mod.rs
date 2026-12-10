@@ -1,0 +1,484 @@
+//! Complete `clap` command grammar and `clap_complete` shell completion
+//! generator for the `yunta` CLI.
+
+mod args;
+mod ops;
+mod platform;
+mod runs;
+
+use std::path::PathBuf;
+
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
+use surco_cli::ColorWhen;
+
+pub use self::args::{
+    parse_key_value, AskArg, CapArg, CheckProfileArg, ColorArg, CompletionShell, ConfigScopeArg,
+    DeploymentOutcomeArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg, ScheduleOverlapArg,
+    TokenPurposeArg, WorkflowShape,
+};
+#[cfg(unix)]
+pub use self::ops::BridgeTarget;
+pub use self::ops::{
+    AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ProjectAction,
+    ProviderAction, ScheduleAction, TokenAction, WebhookAction,
+};
+pub use self::platform::{
+    AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
+    LearningAction, MergeQueueAction, MetricsAction, WorkspaceAction,
+};
+pub use self::runs::{CheckArgs, DecideArgs, EventsAction, EventsArgs, RunArgs};
+
+/// Yunta: a workflow engine for software teams working with coding agents.
+#[derive(Debug, Clone, Parser)]
+#[command(name = "yunta", version, about, long_about = None)]
+pub struct Cli {
+    /// Subcommand to execute; omit on a terminal to open the interactive TUI.
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
+    /// Print the raw protocol JSON view instead of formatted output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// When to color terminal output (`auto`, `always`, or `never`).
+    #[arg(long, global = true, value_enum, default_value_t = ColorArg::Auto)]
+    pub color: ColorArg,
+
+    /// Local daemon Unix socket path (overrides `YUNTA_SOCKET`).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub socket: Option<String>,
+
+    /// Remote Yunta server endpoint (overrides `YUNTA_SERVER`).
+    #[arg(long, global = true, value_name = "URL")]
+    pub server: Option<String>,
+
+    /// Bearer token for authenticating to a remote server (overrides `YUNTA_TOKEN`).
+    #[arg(long, global = true, value_name = "TOKEN")]
+    pub token: Option<String>,
+}
+
+impl Cli {
+    /// Extracts the global client flags from the parsed invocation.
+    #[must_use]
+    pub fn global_flags(&self) -> GlobalFlags {
+        GlobalFlags {
+            json: self.json,
+            color: self.color.into(),
+            socket: self.socket.clone(),
+            server: self.server.clone(),
+            token: self.token.clone(),
+        }
+    }
+}
+
+/// Global client flags accepted anywhere on the command line.
+#[derive(Debug, Clone)]
+pub struct GlobalFlags {
+    pub json: bool,
+    pub color: ColorWhen,
+    pub socket: Option<String>,
+    pub server: Option<String>,
+    pub token: Option<String>,
+}
+
+/// All top-level commands of the `yunta` CLI.
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Prepare the repository for Yunta.
+    Init {
+        /// Overwrite existing config and starter pack.
+        #[arg(short, long)]
+        force: bool,
+    },
+
+    /// Manage registered projects.
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+
+    /// Create a workflow from a skeleton.
+    New {
+        /// Workflow name without `.yaml` extension.
+        workflow: String,
+        /// Skeleton shape to generate.
+        #[arg(long, value_enum, default_value_t = WorkflowShape::OneNode)]
+        shape: WorkflowShape,
+        /// Overwrite an existing workflow via checked save.
+        #[arg(short, long)]
+        force: bool,
+        /// Save in the personal layer (`~/.yunta/workflows`).
+        #[arg(short, long, conflicts_with = "project")]
+        global: bool,
+        /// Save in another registered project.
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
+    },
+
+    /// Show a workflow's inputs, gates, and revision.
+    Show {
+        /// Workflow name or `publisher/workflow` ref.
+        workflow: String,
+        /// Read from the personal layer (`~/.yunta/workflows`).
+        #[arg(short, long, conflicts_with = "project")]
+        global: bool,
+        /// Read from another registered project.
+        #[arg(long, value_name = "NAME")]
+        project: Option<String>,
+    },
+
+    /// Check a workflow or config file without running.
+    Check(CheckArgs),
+
+    /// Show a workflow's dependency graph.
+    Graph {
+        /// Workflow name to graph.
+        workflow: String,
+        /// Paint the graph with a run's live node states.
+        #[arg(long, value_name = "RUN")]
+        run: Option<String>,
+        /// Output format (`diagram`, `mermaid`, or `dot`).
+        #[arg(short = 'f', long, value_enum, default_value_t = GraphFormat::Diagram)]
+        format: GraphFormat,
+    },
+
+    /// List discoverable workflows or recorded runs.
+    List {
+        /// List runs instead of workflows.
+        #[arg(short, long)]
+        runs: bool,
+        /// Include finished and closed runs.
+        #[arg(short, long, requires = "runs")]
+        all: bool,
+    },
+
+    /// Start a workflow run.
+    Run(RunArgs),
+
+    /// Show where a run stands.
+    Status {
+        /// Run id or prefix.
+        run: String,
+        /// Follow run updates until completion.
+        #[arg(short, long)]
+        follow: bool,
+        /// Inspect a specific node path.
+        #[arg(long, value_name = "NODE")]
+        node: Option<String>,
+    },
+
+    /// Inspect, annotate, or resolve a waiting decision.
+    Decide(DecideArgs),
+
+    /// Steer or interrupt a live session.
+    Say {
+        /// Run id.
+        run: String,
+        /// Interrupt the active session turn.
+        #[arg(long)]
+        interrupt: bool,
+        /// Target a specific session id.
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+        /// Message text to deliver to the session.
+        #[arg(value_name = "MESSAGE")]
+        message: Vec<String>,
+    },
+
+    /// Stop a running or waiting run.
+    Stop {
+        /// Run id.
+        run: String,
+    },
+
+    /// Resume a stopped run.
+    Resume {
+        /// Run id.
+        run: String,
+        /// Grant additional cap units before resuming.
+        #[arg(long, value_name = "AMOUNT")]
+        grant: Option<u64>,
+        /// Cap kind for `--grant` (`tokens`, `visits`, `wall_time`).
+        #[arg(long, value_enum, default_value_t = CapArg::Tokens, requires = "grant")]
+        cap: CapArg,
+        /// Override runner name on resume.
+        #[arg(long, value_name = "RUNNER")]
+        runner: Option<String>,
+    },
+
+    /// Raise a cap on a live or stopped run.
+    Grant {
+        /// Run id.
+        run: String,
+        /// Additional cap units to grant.
+        amount: u64,
+        /// Cap kind (`tokens`, `visits`, or `wall_time`).
+        #[arg(long, value_enum, default_value_t = CapArg::Tokens)]
+        cap: CapArg,
+    },
+
+    /// Close a run without finishing.
+    Close {
+        /// Run id.
+        run: String,
+    },
+
+    /// Query the forge now for a run's pull request.
+    Sync {
+        /// Run id.
+        run: String,
+    },
+
+    /// Show the receipt of a run.
+    Receipt {
+        /// Run id.
+        run: String,
+    },
+
+    /// Verify a run receipt or merge queue item.
+    Verify {
+        /// Run id to verify.
+        #[arg(required_unless_present = "queue_item", conflicts_with = "queue_item")]
+        run: Option<String>,
+        /// Verify a merge queue rejudgment receipt instead.
+        #[arg(long, value_name = "ITEM_ID")]
+        queue_item: Option<String>,
+    },
+
+    /// Show token and wall-clock statistics.
+    Stats {
+        /// Optional run id to inspect.
+        run: Option<String>,
+        /// Filter statistics by workflow name.
+        #[arg(short, long, value_name = "WORKFLOW")]
+        workflow: Option<String>,
+    },
+
+    /// Inspect run events or the public event stream.
+    Events(EventsArgs),
+
+    /// Open the web workspace in a browser.
+    Open {
+        /// Optional run id to open directly.
+        run: Option<String>,
+    },
+
+    /// Manage installed workflow packs.
+    Pack {
+        #[command(subcommand)]
+        action: PackAction,
+    },
+
+    /// Inspect configured coding agent providers.
+    Provider {
+        #[command(subcommand)]
+        action: ProviderAction,
+    },
+
+    /// Show or save Yunta configuration.
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigAction>,
+    },
+
+    /// Manage recurring workflow schedules.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+
+    /// Manage outbound signed webhooks.
+    Webhook {
+        #[command(subcommand)]
+        action: WebhookAction,
+    },
+
+    /// Inspect or save organization policy.
+    Policy {
+        #[command(subcommand)]
+        action: Option<PolicyAction>,
+    },
+
+    /// Export protocol authorization audit logs.
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+
+    /// Check daemon health, sandbox, and providers.
+    Doctor {
+        /// Spend one turn per runner to prove login works.
+        #[arg(long, conflicts_with_all = ["rebuild", "box_mode"])]
+        session: bool,
+        /// Rebuild read projections from the event log.
+        #[arg(long, conflicts_with_all = ["session", "box_mode"])]
+        rebuild: bool,
+        /// Run a command inside the project confinement box.
+        #[arg(long = "box", conflicts_with_all = ["session", "rebuild"])]
+        box_mode: bool,
+        /// Command and arguments executed by `--box`.
+        #[arg(last = true, value_name = "CMD", requires = "box_mode")]
+        command: Vec<String>,
+    },
+
+    /// Reclaim stale worktrees and unreferenced blobs.
+    Gc {
+        /// Report what would be removed without deleting.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Build a redacted diagnostic bundle.
+    Diagnose {
+        /// Optional run id to include event kinds for.
+        run: Option<String>,
+    },
+
+    /// Back up daemon database and objects.
+    Backup {
+        /// Destination directory on the daemon host.
+        destination: PathBuf,
+    },
+
+    /// Restore a backup while the daemon is stopped.
+    #[cfg(unix)]
+    Restore {
+        /// Backup directory containing `yunta.db`.
+        source: PathBuf,
+    },
+
+    /// Manage the local or remote Yunta daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonAction,
+    },
+
+    /// Manage remote server access tokens.
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+
+    /// Show JSON schemas for workflow documents.
+    Schema {
+        /// Optional document kind name.
+        document: Option<String>,
+    },
+
+    /// Preview workspace branch and worktree naming.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceAction,
+    },
+
+    /// Submit normalized inbound work items.
+    Ingest {
+        #[command(subcommand)]
+        action: IngestAction,
+    },
+
+    /// Inspect and query federated knowledge sources.
+    Knowledge {
+        #[command(subcommand)]
+        action: KnowledgeAction,
+    },
+
+    /// Manage continuous learning signals and proposals.
+    Learning {
+        #[command(subcommand)]
+        action: LearningAction,
+    },
+
+    /// Query factory health metrics and flaky tests.
+    Metrics {
+        #[command(subcommand)]
+        action: MetricsAction,
+    },
+
+    /// Manage the PR-only merge queue.
+    #[command(name = "merge-queue", visible_alias = "queue")]
+    MergeQueue {
+        #[command(subcommand)]
+        action: MergeQueueAction,
+    },
+
+    /// Manage multi-repository initiatives.
+    Initiative {
+        #[command(subcommand)]
+        action: InitiativeAction,
+    },
+
+    /// Inspect or promote gradual adoption levels.
+    Adoption {
+        #[command(subcommand)]
+        action: AdoptionAction,
+    },
+
+    /// Report deployment outcomes for adoption checks.
+    Deployment {
+        #[command(subcommand)]
+        action: DeploymentAction,
+    },
+
+    /// Open the interactive terminal interface.
+    Tui,
+
+    /// Run the control MCP server over stdio.
+    Mcp,
+
+    /// Authenticate with a remote Yunta server.
+    Login {
+        /// OIDC issuer URL (optional when server advertises one).
+        #[arg(long, value_name = "URL")]
+        issuer: Option<String>,
+        /// OIDC client identifier.
+        #[arg(long, value_name = "ID")]
+        client_id: Option<String>,
+    },
+
+    /// Run a forge or chat bridge daemon.
+    #[cfg(unix)]
+    Bridge {
+        #[command(subcommand)]
+        target: BridgeTarget,
+    },
+
+    /// Generate shell completion scripts.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+
+    /// Internal stdio-to-socket MCP bridge for confined sessions.
+    #[cfg(unix)]
+    #[command(name = "session-bridge", hide = true)]
+    SessionBridge,
+
+    /// Internal Linux confinement proxy forwarder helper.
+    #[cfg(unix)]
+    #[command(name = "sandbox-helper", hide = true)]
+    SandboxHelper {
+        /// Unix socket path connected to the host egress proxy.
+        #[arg(long, value_name = "PATH")]
+        proxy_socket: PathBuf,
+        /// Per-session proxy authentication token.
+        #[arg(long, value_name = "TOKEN")]
+        proxy_token: String,
+        /// Confined child command and arguments.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+/// Generates a rich `clap_complete` completion script covering every command,
+/// subcommand, and flag of `yunta`.
+pub fn completions_script(shell: CompletionShell) -> Result<String, String> {
+    let target: Shell = shell.into();
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    clap_complete::generate(target, &mut cmd, "yunta", &mut buf);
+    String::from_utf8(buf)
+        .map_err(|e| format!("yunta completions: generated non-UTF-8 output: {e}"))
+}

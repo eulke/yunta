@@ -20,7 +20,7 @@ use yunta_protocol::views::{
 use crate::method_views::workflow_place_label;
 use crate::pieces::{plowed_step, NodeRow, NodeRows, Ribbon, RunEntry, Runs};
 
-pub use crate::method_views::render_method_result;
+pub use crate::method_views::{render_doctor_report, render_method_result, render_run_node_status};
 
 /// Renders a single [`RunView`] as a status page with ribbon, node map, open
 /// decisions, delivery verdicts, pull request, and usage facts.
@@ -423,15 +423,19 @@ pub fn render_stats(stats: &StatsView) -> Doc {
 /// Renders local daemon health and confinement probe status (`yunta daemon status`).
 #[must_use]
 pub fn render_daemon_status(status: &DaemonStatusView) -> Doc {
-    Doc::new().with(Heading::new("Daemon status")).with(
-        Fields::new()
-            .push_if("version", &status.version)
-            .push_if("uptime", format!("{}s", status.uptime_secs))
-            .push_if("sandbox", &status.sandbox_backend)
-            .push_if("live runs", status.live_runs.to_string())
-            .push_if("waiting runs", status.waiting_runs.to_string())
-            .push_if("socket", &status.socket_path),
-    )
+    Doc::new()
+        .with(Heading::new("Daemon status"))
+        .with(daemon_status_fields(status))
+}
+
+pub(crate) fn daemon_status_fields(status: &DaemonStatusView) -> Fields {
+    Fields::new()
+        .push_if("version", &status.version)
+        .push_if("uptime", format!("{}s", status.uptime_secs))
+        .push_if("sandbox", &status.sandbox_backend)
+        .push_if("live runs", status.live_runs.to_string())
+        .push_if("waiting runs", status.waiting_runs.to_string())
+        .push_if("socket", &status.socket_path)
 }
 
 /// Renders installed packs in aligned columns (`yunta pack list`).
@@ -463,6 +467,12 @@ pub fn render_provider_list(providers: &[ProviderStatusView]) -> Doc {
     if providers.is_empty() {
         return Doc::new().with(Prose::new("No providers configured."));
     }
+    Doc::new()
+        .with(Heading::new("Providers"))
+        .with(provider_status_table(providers))
+}
+
+pub(crate) fn provider_status_table(providers: &[ProviderStatusView]) -> Table {
     let mut table = Table::new(vec![
         Column::new("Provider", Holds::Id),
         Column::new("State", Holds::State),
@@ -485,7 +495,7 @@ pub fn render_provider_list(providers: &[ProviderStatusView]) -> Doc {
             ],
         ));
     }
-    Doc::new().with(Heading::new("Providers")).with(table)
+    table
 }
 
 /// Renders a structured [`ProtocolError`] with its rule and actionable fix.

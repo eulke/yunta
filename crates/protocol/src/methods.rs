@@ -975,6 +975,8 @@ pub struct PackParams {
     #[serde(default)]
     pub global: bool,
     #[serde(default)]
+    pub yes: bool,
+    #[serde(default)]
     pub run_id: Option<RunId>,
 }
 

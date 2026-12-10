@@ -1,0 +1,329 @@
+//! Platform CLI handlers: workspace naming, work-item ingestion, federated
+//! knowledge, continuous learning, merge queue, initiatives, adoption, and deployments.
+
+use serde_json::{json, Value};
+use yunta_protocol::methods::Method;
+
+use super::{CliOutput, CommandCtx};
+use crate::cli::{
+    AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
+    LearningAction, MergeQueueAction, WorkspaceAction,
+};
+
+pub(super) async fn handle_workspace(ctx: &CommandCtx<'_>, action: WorkspaceAction) -> CliOutput {
+    match action {
+        WorkspaceAction::Preview {
+            template,
+            fallback,
+            worktree,
+            work_key,
+            work_title,
+            workflow,
+            run,
+            existing,
+        } => {
+            let mut cfg = yunta_domain::naming::WorkspaceNamingConfig::default();
+            if let Some(t) = template {
+                cfg.branch.template = t;
+            }
+            if let Some(f) = fallback {
+                cfg.branch.fallback_template = Some(f);
+            }
+            if let Some(wt) = worktree {
+                cfg.worktree.rel_path = wt;
+            }
+            let naming_ctx = yunta_domain::naming::NamingContext {
+                run_id: run,
+                workflow_name: workflow,
+                work_item_key: work_key,
+                work_item_title: work_title,
+                ..Default::default()
+            };
+            ctx.exec(
+                Method::WorkspacePreview,
+                json!({
+                    "config": cfg,
+                    "context": naming_ctx,
+                    "existing_branches": existing,
+                    "existing_worktrees": [],
+                }),
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn handle_ingest(ctx: &CommandCtx<'_>, action: IngestAction) -> CliOutput {
+    match action {
+        IngestAction::Submit {
+            envelope,
+            cooldown_ms,
+        } => {
+            let raw = match tokio::fs::read_to_string(&envelope).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!(
+                            "yunta ingest submit: cannot read `{}`: {err}\n",
+                            envelope.display()
+                        ),
+                        1,
+                    );
+                }
+            };
+            let parsed: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!("yunta ingest submit: invalid JSON: {err}\n"),
+                        2,
+                    );
+                }
+            };
+            ctx.exec(
+                Method::IngestionSubmit,
+                json!({ "envelope": parsed, "cooldown_ms": cooldown_ms }),
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn handle_knowledge(ctx: &CommandCtx<'_>, action: KnowledgeAction) -> CliOutput {
+    match action {
+        KnowledgeAction::Sources => ctx.exec(Method::KnowledgeSources, json!({})).await,
+        KnowledgeAction::Resolve { project, budget } => {
+            ctx.exec(
+                Method::KnowledgeResolve,
+                json!({ "project_id": project, "budget_bytes": budget }),
+            )
+            .await
+        }
+        KnowledgeAction::Search {
+            query,
+            source,
+            limit,
+            project,
+        } => {
+            ctx.exec(
+                Method::KnowledgeSearch,
+                json!({
+                    "query": query,
+                    "source_id": source,
+                    "limit": limit,
+                    "project_id": project,
+                }),
+            )
+            .await
+        }
+        KnowledgeAction::Get {
+            source,
+            path,
+            start,
+            max_lines,
+            project,
+        } => {
+            ctx.exec(
+                Method::KnowledgeGet,
+                json!({
+                    "source_id": source,
+                    "path": path,
+                    "start_line": start,
+                    "max_lines": max_lines,
+                    "project_id": project,
+                }),
+            )
+            .await
+        }
+        KnowledgeAction::Sync { source } => {
+            ctx.exec(Method::KnowledgeSync, json!({ "source_id": source }))
+                .await
+        }
+    }
+}
+
+pub(super) async fn handle_learning(ctx: &CommandCtx<'_>, action: LearningAction) -> CliOutput {
+    match action {
+        LearningAction::Signals { since, limit } => {
+            ctx.exec(
+                Method::LearningSignals,
+                json!({ "since_seq": since, "limit": limit }),
+            )
+            .await
+        }
+        LearningAction::Proposals => ctx.exec(Method::LearningProposals, json!({})).await,
+        LearningAction::Dismiss {
+            proposal_id,
+            cooldown_ms,
+        } => {
+            ctx.exec(
+                Method::LearningDismiss,
+                json!({ "proposal_id": proposal_id, "cooldown_ms": cooldown_ms }),
+            )
+            .await
+        }
+        LearningAction::Trigger { target_source_id } => {
+            ctx.exec(
+                Method::LearningTrigger,
+                json!({ "target_source_id": target_source_id, "changes": [] }),
+            )
+            .await
+        }
+        LearningAction::PurgeRun { run_id } => {
+            ctx.exec(Method::LearningPurgeRun, json!({ "run_id": run_id }))
+                .await
+        }
+        LearningAction::PurgeActor { actor_id } => {
+            ctx.exec(Method::LearningPurgeActor, json!({ "actor_id": actor_id }))
+                .await
+        }
+    }
+}
+
+pub(super) async fn handle_merge_queue(
+    ctx: &CommandCtx<'_>,
+    action: MergeQueueAction,
+) -> CliOutput {
+    match action {
+        MergeQueueAction::Status { project } => {
+            ctx.exec(Method::MergeQueueStatus, json!({ "project_id": project }))
+                .await
+        }
+        MergeQueueAction::Enqueue {
+            pr,
+            run,
+            branch,
+            target,
+            sha,
+            project,
+        } => {
+            ctx.exec(
+                Method::MergeQueueEnqueue,
+                json!({
+                    "project_id": project,
+                    "pr_number": pr,
+                    "run_id": run,
+                    "branch_name": branch,
+                    "target_branch": target,
+                    "pr_head_sha": sha,
+                }),
+            )
+            .await
+        }
+        MergeQueueAction::Pause { item_id } => {
+            ctx.exec(Method::MergeQueuePause, json!({ "item_id": item_id }))
+                .await
+        }
+        MergeQueueAction::Resume { item_id } => {
+            ctx.exec(Method::MergeQueueResume, json!({ "item_id": item_id }))
+                .await
+        }
+        MergeQueueAction::Evict { item_id, reason } => {
+            ctx.exec(
+                Method::MergeQueueEvict,
+                json!({ "item_id": item_id, "reason": reason }),
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn handle_initiative(ctx: &CommandCtx<'_>, action: InitiativeAction) -> CliOutput {
+    match action {
+        InitiativeAction::List => ctx.exec(Method::InitiativeList, json!({})).await,
+        InitiativeAction::Define { ref spec } | InitiativeAction::Check { ref spec } => {
+            let is_define = matches!(action, InitiativeAction::Define { .. });
+            let label = if is_define { "define" } else { "check" };
+            let raw = match tokio::fs::read_to_string(spec).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!(
+                            "yunta initiative {label}: cannot read `{}`: {err}\n",
+                            spec.display()
+                        ),
+                        1,
+                    );
+                }
+            };
+            let parsed: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!("yunta initiative {label}: invalid JSON spec: {err}\n"),
+                        2,
+                    );
+                }
+            };
+            let method = if is_define {
+                Method::InitiativeDefine
+            } else {
+                Method::InitiativeCheck
+            };
+            ctx.exec(method, json!({ "spec": parsed })).await
+        }
+        InitiativeAction::Start { id } => {
+            ctx.exec(Method::InitiativeStart, json!({ "id": id })).await
+        }
+        InitiativeAction::Get { id } => ctx.exec(Method::InitiativeGet, json!({ "id": id })).await,
+        InitiativeAction::Pause { id } => {
+            ctx.exec(Method::InitiativePause, json!({ "id": id })).await
+        }
+        InitiativeAction::Resume { id } => {
+            ctx.exec(Method::InitiativeResume, json!({ "id": id }))
+                .await
+        }
+        InitiativeAction::Abort { id } => {
+            ctx.exec(Method::InitiativeAbort, json!({ "id": id })).await
+        }
+    }
+}
+
+pub(super) async fn handle_adoption(ctx: &CommandCtx<'_>, action: AdoptionAction) -> CliOutput {
+    match action {
+        AdoptionAction::Status { project, pack } => {
+            ctx.exec(
+                Method::AdoptionStatus,
+                json!({ "project_id": project, "pack_ref": pack }),
+            )
+            .await
+        }
+        AdoptionAction::Promote {
+            pack_ref,
+            level,
+            project,
+        } => {
+            ctx.exec(
+                Method::AdoptionPromote,
+                json!({
+                    "project_id": project,
+                    "pack_ref": pack_ref,
+                    "target_level": level,
+                }),
+            )
+            .await
+        }
+    }
+}
+
+pub(super) async fn handle_deployment(ctx: &CommandCtx<'_>, action: DeploymentAction) -> CliOutput {
+    match action {
+        DeploymentAction::Status {
+            sha,
+            environment,
+            outcome,
+            project,
+        } => {
+            ctx.exec(
+                Method::DeploymentStatus,
+                json!({
+                    "project_id": project,
+                    "environment": environment,
+                    "merge_sha": sha,
+                    "outcome": outcome.as_str(),
+                }),
+            )
+            .await
+        }
+    }
+}

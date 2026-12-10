@@ -6,7 +6,22 @@
 
 use std::process::Command;
 
-use tempfile::TempDir;
+#[cfg(unix)]
+struct DaemonGuard {
+    bin: &'static str,
+    home: std::path::PathBuf,
+    sock: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(self.bin)
+            .env("HOME", &self.home)
+            .args(["--socket", &self.sock.to_string_lossy(), "daemon", "stop"])
+            .output();
+    }
+}
 
 #[test]
 fn cli_help_version_schema_and_completions_stay_stable() {
@@ -67,42 +82,50 @@ fn cli_help_version_schema_and_completions_stay_stable() {
         .unwrap();
     assert_eq!(unknown.status.code(), Some(2));
 
-    let tmp = TempDir::new().unwrap();
-    let sock = tmp.path().join("contract.sock");
-    let sock_str = sock.to_str().unwrap();
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let sock = tmp.path().join("contract.sock");
+        let sock_str = sock.to_str().unwrap();
+        let _guard = DaemonGuard {
+            bin,
+            home: home.clone(),
+            sock: sock.clone(),
+        };
 
-    let schema_human = Command::new(bin)
-        .args(["--socket", sock_str, "schema"])
-        .output()
-        .unwrap();
-    assert!(
-        schema_human.status.success(),
-        "yunta schema failed: {}",
-        String::from_utf8_lossy(&schema_human.stderr)
-    );
-    let schema_text = String::from_utf8(schema_human.stdout).unwrap();
-    assert!(
-        !schema_text.trim_start().starts_with('{'),
-        "human `yunta schema` should render Surco output, not raw JSON:\n{schema_text}"
-    );
-    assert!(schema_text.contains("event.schema.json"));
-    assert!(schema_text.contains("receipt.schema.json"));
-    assert!(schema_text.contains("tasks-document.schema.json"));
+        let schema_human = Command::new(bin)
+            .env("HOME", &home)
+            .args(["--socket", sock_str, "schema"])
+            .output()
+            .unwrap();
+        assert!(
+            schema_human.status.success(),
+            "yunta schema failed: {}",
+            String::from_utf8_lossy(&schema_human.stderr)
+        );
+        let schema_text = String::from_utf8(schema_human.stdout).unwrap();
+        assert!(
+            !schema_text.trim_start().starts_with('{'),
+            "human `yunta schema` should render Surco output, not raw JSON:\n{schema_text}"
+        );
+        assert!(schema_text.contains("event.schema.json"));
+        assert!(schema_text.contains("receipt.schema.json"));
+        assert!(schema_text.contains("tasks-document.schema.json"));
 
-    let schema_json_out = Command::new(bin)
-        .args(["--socket", sock_str, "--json", "schema"])
-        .output()
-        .unwrap();
-    assert!(schema_json_out.status.success());
-    let schema_json: serde_json::Value = serde_json::from_slice(&schema_json_out.stdout)
-        .expect("yunta schema --json must emit valid JSON");
-    assert!(schema_json.get("event.schema.json").is_some());
-    assert!(schema_json.get("receipt.schema.json").is_some());
-    assert!(schema_json.get("tasks-document.schema.json").is_some());
-
-    let _ = Command::new(bin)
-        .args(["--socket", sock_str, "daemon", "stop"])
-        .output();
+        let schema_json_out = Command::new(bin)
+            .env("HOME", &home)
+            .args(["--socket", sock_str, "--json", "schema"])
+            .output()
+            .unwrap();
+        assert!(schema_json_out.status.success());
+        let schema_json: serde_json::Value = serde_json::from_slice(&schema_json_out.stdout)
+            .expect("yunta schema --json must emit valid JSON");
+        assert!(schema_json.get("event.schema.json").is_some());
+        assert!(schema_json.get("receipt.schema.json").is_some());
+        assert!(schema_json.get("tasks-document.schema.json").is_some());
+    }
 
     for shell in ["bash", "zsh", "fish"] {
         let comp = Command::new(bin)
@@ -121,7 +144,7 @@ fn cli_help_version_schema_and_completions_stay_stable() {
         ] {
             assert!(
                 script.contains(expected),
-                "{shell} completion missing `{expected}`"
+                "{shell} completions missing `{expected}`"
             );
         }
     }

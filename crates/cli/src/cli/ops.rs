@@ -1,0 +1,305 @@
+//! Subcommand enums for project, pack, provider, configuration, scheduling,
+//! webhook, policy, audit, daemon, token, and bridge operations.
+
+use std::path::PathBuf;
+
+use clap::Subcommand;
+
+use super::args::{
+    ConfigScopeArg, RoleArg, ScheduleCatchupArg, ScheduleOverlapArg, TokenPurposeArg,
+};
+
+/// Subcommands under `yunta project`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ProjectAction {
+    /// List registered projects.
+    List,
+    /// Register a project by name and optional path.
+    Add {
+        /// Project identifier.
+        name: String,
+        /// Filesystem path or git URL (defaults to cwd).
+        path: Option<String>,
+    },
+    /// Remove a registered project.
+    Remove {
+        /// Project identifier.
+        name: String,
+    },
+    /// Show details of a registered project.
+    #[command(visible_alias = "get")]
+    Show {
+        /// Project identifier (defaults to `default`).
+        name: Option<String>,
+    },
+}
+
+/// Subcommands under `yunta pack`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum PackAction {
+    /// List installed packs.
+    List {
+        /// List packs in the personal layer (`~/.yunta/packs`).
+        #[arg(short, long)]
+        global: bool,
+    },
+    /// Install a pack from a local directory or origin.
+    Add {
+        /// Path to the pack directory.
+        source: String,
+        /// Install in the personal layer (`~/.yunta/packs`).
+        #[arg(short, long)]
+        global: bool,
+        /// Accept derived pack capabilities without prompting.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Update an installed pack.
+    Update {
+        /// Path to the updated pack directory.
+        #[arg(required_unless_present = "from", conflicts_with = "from")]
+        source: Option<String>,
+        /// Alternate origin path for the pack update.
+        #[arg(
+            long,
+            value_name = "SOURCE",
+            required_unless_present = "source",
+            conflicts_with = "source"
+        )]
+        from: Option<String>,
+        /// Update in the personal layer (`~/.yunta/packs`).
+        #[arg(short, long)]
+        global: bool,
+        /// Accept capability changes without prompting.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Remove an installed pack.
+    Remove {
+        /// Pack name to remove.
+        name: String,
+        /// Remove from the personal layer (`~/.yunta/packs`).
+        #[arg(short, long)]
+        global: bool,
+    },
+    /// Verify pack manifests, hashes, and signatures.
+    Audit {
+        /// Audit packs in the personal layer (`~/.yunta/packs`).
+        #[arg(short, long)]
+        global: bool,
+        /// Audit packs referenced by a specific run.
+        #[arg(long, value_name = "RUN")]
+        run: Option<String>,
+    },
+    /// Scaffold a new empty workflow pack.
+    New {
+        /// Name of the new pack.
+        name: String,
+        /// Create inside the personal layer (`~/.yunta/packs`).
+        #[arg(short, long)]
+        global: bool,
+    },
+}
+
+/// Subcommands under `yunta provider`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ProviderAction {
+    /// List known providers and binary status.
+    List,
+    /// List default models per provider.
+    Models,
+    /// Show provider binary availability and hosts.
+    Status,
+}
+
+/// Subcommands under `yunta config`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ConfigAction {
+    /// Show resolved effective configuration.
+    Show,
+    /// Validate and save a configuration YAML file.
+    Save {
+        /// Path to the configuration YAML file.
+        file: PathBuf,
+        /// Target configuration layer (`project` or `person`).
+        #[arg(long, value_enum, default_value_t = ConfigScopeArg::Project)]
+        scope: ConfigScopeArg,
+        /// Expected SHA-256 revision for compare-and-swap save.
+        #[arg(long, value_name = "SHA256", conflicts_with = "force")]
+        expected: Option<String>,
+        /// Overwrite an existing configuration file via checked save.
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+/// Subcommands under `yunta schedule`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum ScheduleAction {
+    /// List configured schedules.
+    List,
+    /// Create or update a workflow schedule.
+    Set {
+        /// Schedule identifier.
+        name: String,
+        /// Workflow name to run.
+        workflow: String,
+        /// Five-field cron expression.
+        cron: String,
+        /// Behavior when a prior scheduled run is still alive.
+        #[arg(long, value_enum, default_value_t = ScheduleOverlapArg::Skip)]
+        overlap: ScheduleOverlapArg,
+        /// Missed firing policy after downtime.
+        #[arg(long, value_enum, default_value_t = ScheduleCatchupArg::Skip)]
+        catchup: ScheduleCatchupArg,
+    },
+    /// Remove a configured schedule.
+    Remove {
+        /// Schedule identifier.
+        name: String,
+    },
+    /// Trigger a schedule immediately.
+    Fire {
+        /// Schedule identifier.
+        name: String,
+        /// Optional explicit firing epoch timestamp in milliseconds.
+        #[arg(long, value_name = "MS")]
+        fire_at_ms: Option<i64>,
+    },
+}
+
+/// Subcommands under `yunta webhook`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum WebhookAction {
+    /// List configured outbound webhooks.
+    List,
+    /// Register or update a signed webhook endpoint.
+    Set {
+        /// Webhook identifier.
+        name: String,
+        /// Destination HTTP or HTTPS URL.
+        url: String,
+        /// HMAC-SHA256 signing secret.
+        secret: String,
+    },
+    /// Remove a configured webhook.
+    Remove {
+        /// Webhook identifier.
+        name: String,
+    },
+}
+
+/// Subcommands under `yunta policy`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum PolicyAction {
+    /// Show active organization policy and signing info.
+    Status,
+    /// Validate and apply an organization policy JSON file.
+    Save {
+        /// Path to the policy JSON file.
+        file: PathBuf,
+        /// Optional signed bundle TTL in milliseconds.
+        #[arg(long, value_name = "MS")]
+        ttl_ms: Option<i64>,
+    },
+}
+
+/// Subcommands under `yunta audit`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum AuditAction {
+    /// Export protocol authorization audit records.
+    Export {
+        /// Start from audit sequence number.
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// Maximum number of records to return.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Print raw JSON Lines output.
+        #[arg(long)]
+        jsonl: bool,
+    },
+}
+
+/// Subcommands under `yunta daemon`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum DaemonAction {
+    /// Show daemon status, uptime, and sandbox backend.
+    Status,
+    /// Stop the running daemon cleanly.
+    Stop,
+    /// Restart the daemon and resume active runs.
+    Restart,
+    /// Start the local daemon process in the foreground.
+    #[cfg(unix)]
+    Start {
+        /// Optional HTTP bind address (`host:port`) for remote mode.
+        #[arg(long, value_name = "ADDR")]
+        listen: Option<String>,
+    },
+    /// Print launchd or systemd service definition.
+    #[cfg(unix)]
+    Install,
+}
+
+/// Subcommands under `yunta token`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum TokenAction {
+    /// List registered tokens without secret values.
+    List,
+    /// Create a bearer token for a service or script.
+    Create {
+        /// Human-readable token name.
+        name: String,
+        /// Role assigned to this token.
+        #[arg(long, value_enum, default_value_t = RoleArg::Viewer)]
+        role: RoleArg,
+        /// Optional project scope restriction.
+        #[arg(long, value_name = "PROJECT")]
+        project: Option<String>,
+        /// Token purpose (`service`, `gate_link`, or `web`).
+        #[arg(long, value_enum, default_value_t = TokenPurposeArg::Service)]
+        purpose: TokenPurposeArg,
+        /// Optional expiration epoch timestamp in milliseconds.
+        #[arg(long, value_name = "MS")]
+        expires: Option<i64>,
+    },
+    /// Revoke an active bearer token by id.
+    Revoke {
+        /// Token id.
+        id: String,
+    },
+}
+
+/// Bridge targets supported by `yunta bridge`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Subcommand)]
+pub enum BridgeTarget {
+    /// Run the GitHub webhook and pull request bridge.
+    Github {
+        /// Address to listen for GitHub webhooks.
+        #[arg(long, default_value = "127.0.0.1:8781", value_name = "ADDR")]
+        listen: String,
+        /// GitHub webhook HMAC-SHA256 secret.
+        #[arg(long, value_name = "SECRET")]
+        webhook_secret: Option<String>,
+    },
+    /// Run the Jira bidirectional sync bridge.
+    Jira {
+        /// Address to listen for Jira webhooks.
+        #[arg(long, default_value = "127.0.0.1:8782", value_name = "ADDR")]
+        listen: String,
+        /// Jira webhook verification secret.
+        #[arg(long, value_name = "SECRET")]
+        webhook_secret: Option<String>,
+    },
+    /// Run the Slack events and thread bridge.
+    Slack {
+        /// Address to listen for Slack webhook events.
+        #[arg(long, default_value = "127.0.0.1:8783", value_name = "ADDR")]
+        listen: String,
+        /// Slack signing secret.
+        #[arg(long, value_name = "SECRET")]
+        signing_secret: Option<String>,
+    },
+}
