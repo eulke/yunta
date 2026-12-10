@@ -1,0 +1,143 @@
+//! Scripted scenario definitions shared by `fake-claude`, `fake-codex`, and `fake-acp`.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Script loaded by a compiled protocol double via `--script <path>`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DoubleScript {
+    pub session_id: String,
+    #[serde(default = "default_true")]
+    pub supports_load_session: bool,
+    #[serde(default)]
+    pub expect_resume_id: Option<String>,
+    pub turns: Vec<Vec<TurnAction>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One deterministic action executed by a protocol double during a turn.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TurnAction {
+    Voice {
+        text: String,
+    },
+    Notice {
+        message: String,
+    },
+    Usage {
+        input: u64,
+        output: u64,
+        cached: u64,
+    },
+    RequestWrite {
+        call_id: String,
+        path: String,
+        content: String,
+        #[serde(default)]
+        fail_after_allow: bool,
+    },
+    RequestCommand {
+        call_id: String,
+        command: String,
+        #[serde(default)]
+        disable_sandbox: bool,
+    },
+    RequestUnknownTool {
+        call_id: String,
+        tool: String,
+    },
+    CallBridgeTool {
+        tool: String,
+        arg: String,
+    },
+    PrintEnv,
+    WaitForInterrupt,
+    FailTurn {
+        message: String,
+    },
+    ExitWithCode {
+        code: i32,
+        stderr: String,
+    },
+}
+
+/// Loads a [`DoubleScript`] from a JSON file path.
+pub fn load_script(path: &Path) -> Result<DoubleScript, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read script `{}`: {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("invalid script JSON: {e}"))
+}
+
+/// Parses `--script <path>` from process arguments.
+pub fn find_script_arg(args: &[String]) -> Option<String> {
+    args.windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--script"))
+        .and_then(|w| w.get(1).cloned())
+}
+
+/// Calls `yunta session-bridge --socket <sock>` with an MCP `tools/call` request
+/// and returns the text response.
+pub fn invoke_bridge_tool(
+    yunta_bin: &Path,
+    socket_path: &Path,
+    tool: &str,
+    arg: &str,
+) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(yunta_bin)
+        .args(["session-bridge", "--socket", &socket_path.to_string_lossy()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot spawn session-bridge: {e}"))?;
+
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": { "message": arg }
+        }
+    });
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let line = format!("{req}\n");
+        stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("write bridge stdin: {e}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait bridge: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "session-bridge failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first_line = stdout.lines().next().unwrap_or("");
+    let resp: serde_json::Value =
+        serde_json::from_str(first_line).map_err(|e| format!("bad bridge JSON: {e}"))?;
+    let text = resp
+        .get("result")
+        .and_then(|r| r.get("content"))
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok(text)
+}

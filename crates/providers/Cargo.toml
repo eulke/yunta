@@ -1,0 +1,24 @@
+[package]
+name = "yunta-providers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Provider declarations and persistent bidirectional protocol drivers for Claude Code, Codex app-server, and ACP agents under OS confinement."
+
+[dependencies]
+globset.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+yunta-contract.workspace = true
+yunta-domain.workspace = true
+yunta-sandbox.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

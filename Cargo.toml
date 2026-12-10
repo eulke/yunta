@@ -4,6 +4,10 @@ members = [
     "crates/domain",
     "crates/contract",
     "crates/store",
+    "crates/sandbox",
+    "crates/providers",
+    "crates/testkit",
+    "crates/cli",
     "xtask",
 ]
 # Heavy hosts (desktop and browser targets) stay outside `default-members`
@@ -12,6 +16,10 @@ default-members = [
     "crates/domain",
     "crates/contract",
     "crates/store",
+    "crates/sandbox",
+    "crates/providers",
+    "crates/testkit",
+    "crates/cli",
     "xtask",
 ]
 
@@ -29,11 +37,16 @@ repository = "https://github.com/eulke/yunta"
 yunta-domain = { path = "crates/domain" }
 yunta-contract = { path = "crates/contract" }
 yunta-store = { path = "crates/store" }
+yunta-sandbox = { path = "crates/sandbox" }
+yunta-providers = { path = "crates/providers" }
+yunta-testkit = { path = "crates/testkit" }
 
+base64 = "0.23"
 # 0.4.22 is the first release whose character class never matches `/` under
 # literal separators.
 globset = "0.4.22"
 indexmap = { version = "2", features = ["serde"] }
+nix = { version = "0.32", features = ["signal", "process"] }
 proptest = "1"
 regex = "1"
 rusqlite = { version = "0.43", default-features = false }
@@ -45,6 +58,7 @@ sha2 = "0.11"
 surco-core = { version = "0.1.0", git = "https://github.com/eulke/surco", tag = "v0.1.0" }
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 toml = { version = "1", default-features = false, features = ["display", "serde"] }
 
 [workspace.lints.rust]

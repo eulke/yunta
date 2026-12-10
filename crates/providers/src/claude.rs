@@ -1,0 +1,776 @@
+//! Persistent Claude Code CLI driver (`stream-json` bidirectional control protocol).
+//!
+//! Spawns `claude --print --input-format stream-json --output-format stream-json
+//! --verbose --permission-prompt-tool stdio --permission-mode default --setting-sources ""`
+//! inside the OS sandbox, routes `can_use_tool` control requests through the
+//! [`crate::port::PolicyBroker`] (refusing unknown tools and
+//! `dangerouslyDisableSandbox`), records file writes only after a clean
+//! `tool_result`, and preserves session continuity across turns and resumes.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::ChildStdin;
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use yunta_sandbox::confinement::wrap_command;
+use yunta_sandbox::process::ConfinedChild;
+
+use crate::declaration::{CapabilitySet, ProviderKind};
+use crate::port::{
+    classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker, ProviderError,
+    ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
+    SessionSpec, StopReason, ToolPhase, Turn, Usage,
+};
+use crate::skills::materialize_skills;
+
+/// Channel capacity for streaming [`SessionEvent`] values from the Claude reader task.
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Maximum stderr bytes retained in failure diagnostics to bound memory.
+const STDERR_TAIL_BYTES: usize = 8192;
+
+/// Persistent bidirectional Claude Code driver.
+pub struct ClaudeControlDriver;
+
+impl ProviderRuntime for ClaudeControlDriver {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Claude
+    }
+
+    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        Box::pin(open_claude(spec))
+    }
+}
+
+struct ClaudeControl {
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    child: Arc<AsyncMutex<Option<ConfinedChild>>>,
+    resume_handle: Arc<Mutex<Option<String>>>,
+    current_turn_id: Arc<Mutex<String>>,
+    next_req_id: Arc<Mutex<u64>>,
+    closed: Arc<Mutex<bool>>,
+}
+
+impl SessionControl for ClaudeControl {
+    fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async move {
+            if let Ok(mut tid) = self.current_turn_id.lock() {
+                *tid = turn.id;
+            }
+            let frame = json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": turn.prompt,
+                }
+            });
+            write_ndjson(&self.stdin, &frame).await
+        })
+    }
+
+    fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async move {
+            let req_id = next_id(&self.next_req_id, "yunta-int");
+            let frame = json!({
+                "type": "control_request",
+                "request_id": req_id,
+                "request": {
+                    "subtype": "interrupt"
+                }
+            });
+            write_ndjson(&self.stdin, &frame).await
+        })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async move {
+            if let Ok(mut flag) = self.closed.lock() {
+                *flag = true;
+            }
+            {
+                let mut stdin_guard = self.stdin.lock().await;
+                stdin_guard.take();
+            }
+            let mut child_guard = self.child.lock().await;
+            if let Some(mut c) = child_guard.take() {
+                c.terminate_and_sweep().await;
+            }
+            Ok(())
+        })
+    }
+
+    fn resume_handle(&self) -> Option<String> {
+        self.resume_handle.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+impl Drop for ClaudeControl {
+    fn drop(&mut self) {
+        // ConfinedChild::drop kills the process group and sweeps YUNTA_SESSION marks.
+        if let Ok(mut guard) = self.child.try_lock() {
+            guard.take();
+        }
+    }
+}
+
+async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
+    tokio::fs::create_dir_all(&spec.session_dir).await?;
+
+    let materialized = materialize_skills(&spec.session_dir, spec.provider.skills, &spec.skills)?;
+
+    let mut args = vec![
+        "--print".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--permission-prompt-tool".to_string(),
+        "stdio".to_string(),
+        "--permission-mode".to_string(),
+        "default".to_string(),
+        "--setting-sources".to_string(),
+        String::new(),
+    ];
+
+    if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
+        let mcp_cfg_path = spec.session_dir.join("claude-mcp.json");
+        let cfg = json!({
+            "mcpServers": {
+                "yunta": {
+                    "command": yunta_bin.to_string_lossy(),
+                    "args": ["session-bridge", "--socket", sock.to_string_lossy()]
+                }
+            }
+        });
+        tokio::fs::write(
+            &mcp_cfg_path,
+            serde_json::to_string_pretty(&cfg)
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?,
+        )
+        .await?;
+        args.push("--strict-mcp-config".to_string());
+        args.push("--mcp-config".to_string());
+        args.push(mcp_cfg_path.to_string_lossy().into_owned());
+    }
+
+    if let Some(plugin_root) = &materialized.root_dir {
+        args.push("--plugin-dir".to_string());
+        args.push(plugin_root.to_string_lossy().into_owned());
+    }
+
+    if let Some(handle) = &spec.resume_handle {
+        args.push("--resume".to_string());
+        args.push(handle.clone());
+    }
+
+    if let Some(model) = &spec.model {
+        args.push("--model".to_string());
+        args.push(model.clone());
+    }
+
+    let mut sys_prompt = spec.system_prompt.clone().unwrap_or_default();
+    if let Some(extra) = &materialized.prompt_appendix {
+        sys_prompt.push_str(extra);
+    }
+    if !sys_prompt.is_empty() {
+        args.push("--append-system-prompt".to_string());
+        args.push(sys_prompt);
+    }
+
+    args.extend(spec.extra_args.iter().cloned());
+
+    let program = spec
+        .program_override
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&spec.provider.binary));
+    let wrapped = wrap_command(&spec.confinement, &program, &args)?;
+    let backend = wrapped.backend;
+    let mut confined = ConfinedChild::spawn(wrapped, spec.session_id.clone())?;
+
+    let stdin = confined
+        .child
+        .stdin
+        .take()
+        .ok_or_else(|| ProviderError::Protocol("missing child stdin".to_string()))?;
+    let stdout = confined
+        .child
+        .stdout
+        .take()
+        .ok_or_else(|| ProviderError::Protocol("missing child stdout".to_string()))?;
+    let stderr = confined
+        .child
+        .stderr
+        .take()
+        .ok_or_else(|| ProviderError::Protocol("missing child stderr".to_string()))?;
+
+    let stdin_arc = Arc::new(AsyncMutex::new(Some(stdin)));
+    let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
+    let resume_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
+    let turn_id_arc = Arc::new(Mutex::new(String::from("turn-0")));
+    let next_req_arc = Arc::new(Mutex::new(1u64));
+    let closed_arc = Arc::new(Mutex::new(false));
+
+    let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+
+    let stderr_handle = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut reader = stderr;
+        // best-effort: stderr may close early on child exit.
+        let _ = reader.read_to_end(&mut buf).await;
+        if buf.len() > STDERR_TAIL_BYTES {
+            let start = buf.len() - STDERR_TAIL_BYTES;
+            String::from_utf8_lossy(buf.get(start..).unwrap_or(&[])).into_owned()
+        } else {
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+    });
+
+    let stdin_bg = Arc::clone(&stdin_arc);
+    let child_bg = Arc::clone(&child_arc);
+    let resume_bg = Arc::clone(&resume_arc);
+    let turn_id_bg = Arc::clone(&turn_id_arc);
+    let closed_bg = Arc::clone(&closed_arc);
+    let policy = Arc::clone(&spec.policy);
+    let redactor = spec.redactor.clone();
+
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut pending_writes: HashMap<String, PathBuf> = HashMap::new();
+        let mut turn_text = String::new();
+        let mut terminal_emitted = false;
+
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+
+            if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
+                if !sid.is_empty() {
+                    if let Ok(mut guard) = resume_bg.lock() {
+                        *guard = Some(sid.to_string());
+                    }
+                }
+            }
+
+            match msg_type {
+                "system" => {
+                    if val.get("subtype").and_then(Value::as_str) == Some("notice") {
+                        let msg = val
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("provider notice");
+                        // best-effort: receiver may have dropped on session close.
+                        let _ = tx
+                            .send(SessionEvent::Notice {
+                                severity: "info".to_string(),
+                                message: redactor.redact(msg),
+                            })
+                            .await;
+                    }
+                }
+                "notice" | "warning" => {
+                    let msg = val
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("provider notice");
+                    // best-effort: receiver may have dropped on session close.
+                    let _ = tx
+                        .send(SessionEvent::Notice {
+                            severity: msg_type.to_string(),
+                            message: redactor.redact(msg),
+                        })
+                        .await;
+                }
+                "control_request" => {
+                    handle_claude_control_request(
+                        &val,
+                        &stdin_bg,
+                        &policy,
+                        &mut pending_writes,
+                        &tx,
+                    )
+                    .await;
+                }
+                "assistant" => {
+                    if let Some(content) = val
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in content {
+                            match item.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    if let Some(text) = item.get("text").and_then(Value::as_str) {
+                                        turn_text.push_str(text);
+                                        // best-effort: deliver voice delta.
+                                        let _ = tx
+                                            .send(SessionEvent::Voice {
+                                                delta: redactor.redact(text),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let call_id = item
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .to_string();
+                                    let name = item
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("unknown")
+                                        .to_string();
+                                    if is_claude_write_tool(&name) {
+                                        if let Some(path) = extract_write_path(item.get("input")) {
+                                            pending_writes.insert(call_id.clone(), path);
+                                        }
+                                    }
+                                    // best-effort: deliver tool activity.
+                                    let _ = tx
+                                        .send(SessionEvent::ToolActivity {
+                                            call_id,
+                                            tool: name,
+                                            phase: ToolPhase::Started,
+                                            detail: None,
+                                        })
+                                        .await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(usage) =
+                        parse_claude_usage(val.get("message").and_then(|m| m.get("usage")), None)
+                    {
+                        // best-effort: emit mid-turn usage.
+                        let _ = tx.send(SessionEvent::Usage(usage)).await;
+                    }
+                }
+                "stream_event" => {
+                    if let Some(text) = val
+                        .get("event")
+                        .and_then(|e| e.get("delta"))
+                        .and_then(|d| d.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        turn_text.push_str(text);
+                        // best-effort: deliver streaming voice delta.
+                        let _ = tx
+                            .send(SessionEvent::Voice {
+                                delta: redactor.redact(text),
+                            })
+                            .await;
+                    }
+                }
+                "user" => {
+                    if let Some(content) = val
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in content {
+                            if item.get("type").and_then(Value::as_str) == Some("tool_result") {
+                                let call_id = item
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let is_error = item
+                                    .get("is_error")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                if let Some(path) = pending_writes.remove(&call_id) {
+                                    if !is_error {
+                                        policy.on_file_written(&path);
+                                    }
+                                }
+                                // best-effort: emit tool completion.
+                                let _ = tx
+                                    .send(SessionEvent::ToolActivity {
+                                        call_id,
+                                        tool: "tool_result".to_string(),
+                                        phase: ToolPhase::Finished { is_error },
+                                        detail: None,
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    let is_error = val
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
+                    let cost = val.get("total_cost_usd").and_then(Value::as_f64);
+                    let usage = parse_claude_usage(val.get("usage"), cost);
+                    if let Some(u) = usage {
+                        // best-effort: emit final turn usage.
+                        let _ = tx.send(SessionEvent::Usage(u)).await;
+                    }
+                    let result_str = val
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if turn_text.is_empty() && !result_str.is_empty() && !is_error {
+                        turn_text = result_str.clone();
+                    }
+
+                    let turn_id = turn_id_bg
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "turn".to_string());
+
+                    if is_error || subtype.starts_with("error") {
+                        let msg = redactor.redact(&result_str);
+                        let cause = classify_provider_error(&msg);
+                        // best-effort: emit turn error.
+                        let _ = tx
+                            .send(SessionEvent::TurnEnded {
+                                turn_id,
+                                stop_reason: StopReason::Error {
+                                    message: msg.clone(),
+                                },
+                                usage,
+                                response_text: std::mem::take(&mut turn_text),
+                            })
+                            .await;
+                        if matches!(
+                            cause,
+                            SessionFailureCause::QuotaExhausted { .. }
+                                | SessionFailureCause::Limit { .. }
+                                | SessionFailureCause::RefusedAuthentication { .. }
+                        ) {
+                            terminal_emitted = true;
+                            // best-effort: emit terminal failure classification.
+                            let _ = tx
+                                .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                                .await;
+                        }
+                    } else {
+                        let stop_reason = if subtype == "interrupted" || subtype == "cancelled" {
+                            StopReason::Interrupted
+                        } else {
+                            StopReason::EndTurn
+                        };
+                        // best-effort: emit turn completion.
+                        let _ = tx
+                            .send(SessionEvent::TurnEnded {
+                                turn_id,
+                                stop_reason,
+                                usage,
+                                response_text: std::mem::take(&mut turn_text),
+                            })
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Wait for process exit and emit terminal SessionEvent::Ended if not already sent.
+        let exit_code = {
+            let mut guard = child_bg.lock().await;
+            if let Some(c) = guard.as_mut() {
+                c.child.wait().await.ok().and_then(|s| s.code())
+            } else {
+                None
+            }
+        };
+        let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
+
+        if !terminal_emitted {
+            let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
+            let end = if was_closed || exit_code == Some(0) {
+                SessionEnd::Clean
+            } else if !stderr_tail.is_empty() {
+                let classified = classify_provider_error(&stderr_tail);
+                if matches!(classified, SessionFailureCause::ProtocolError { .. }) {
+                    SessionEnd::Failed(SessionFailureCause::Died {
+                        exit_code,
+                        stderr_tail,
+                    })
+                } else {
+                    SessionEnd::Failed(classified)
+                }
+            } else {
+                SessionEnd::Failed(SessionFailureCause::Died {
+                    exit_code,
+                    stderr_tail,
+                })
+            };
+            // best-effort: emit final session end event.
+            let _ = tx.send(SessionEvent::Ended(end)).await;
+        }
+    });
+
+    let control = Arc::new(ClaudeControl {
+        stdin: stdin_arc,
+        child: child_arc,
+        resume_handle: resume_arc,
+        current_turn_id: turn_id_arc,
+        next_req_id: next_req_arc,
+        closed: closed_arc,
+    });
+
+    Ok(Session {
+        control,
+        events: rx,
+        backend,
+        capabilities: CapabilitySet {
+            voice_stream: true,
+            tool_activity: true,
+            write_gate: true,
+            command_gate: true,
+            mid_turn_usage: true,
+            interrupt: true,
+            resume: true,
+            native_skills: true,
+        },
+    })
+}
+
+async fn handle_claude_control_request(
+    val: &Value,
+    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
+    policy: &Arc<dyn PolicyBroker>,
+    pending_writes: &mut HashMap<String, PathBuf>,
+    tx: &mpsc::Sender<SessionEvent>,
+) {
+    let request_id = val
+        .get("request_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let req = val.get("request");
+    let subtype = req
+        .and_then(|r| r.get("subtype"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if subtype != "can_use_tool" {
+        let resp = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "error",
+                "request_id": request_id,
+                "error": format!("unsupported control request subtype `{subtype}`")
+            }
+        });
+        // best-effort: reply to unsupported control request.
+        let _ = write_ndjson(stdin, &resp).await;
+        return;
+    }
+
+    let tool_name = req
+        .and_then(|r| r.get("tool_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let input = req
+        .and_then(|r| r.get("input"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let tool_use_id = req
+        .and_then(|r| r.get("tool_use_id"))
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    let (target, decision) = evaluate_claude_tool(tool_name, &input, policy);
+
+    if matches!(decision, PermissionDecision::Allow) && is_claude_write_tool(tool_name) {
+        if let (Some(id), Some(path)) = (tool_use_id, extract_write_path(Some(&input))) {
+            pending_writes.insert(id, path);
+        }
+    }
+
+    // best-effort: emit permission decision event.
+    let _ = tx
+        .send(SessionEvent::Permission {
+            tool: tool_name.to_string(),
+            target,
+            decision: decision.clone(),
+        })
+        .await;
+
+    let response_body = match decision {
+        PermissionDecision::Allow => json!({
+            "behavior": "allow",
+            "updatedInput": input,
+        }),
+        PermissionDecision::Deny { reason } => json!({
+            "behavior": "deny",
+            "message": reason,
+        }),
+    };
+    let frame = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": request_id,
+            "response": response_body,
+        }
+    });
+    // best-effort: write control_response back to provider stdin.
+    let _ = write_ndjson(stdin, &frame).await;
+}
+
+fn evaluate_claude_tool(
+    tool_name: &str,
+    input: &Value,
+    policy: &Arc<dyn PolicyBroker>,
+) -> (Option<String>, PermissionDecision) {
+    if input
+        .get("dangerouslyDisableSandbox")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return (
+            None,
+            PermissionDecision::Deny {
+                reason: "dangerouslyDisableSandbox is forbidden inside Yunta sessions".to_string(),
+            },
+        );
+    }
+
+    if is_claude_write_tool(tool_name) {
+        let Some(path) = extract_write_path(Some(input)) else {
+            return (
+                None,
+                PermissionDecision::Deny {
+                    reason: format!("write tool `{tool_name}` missing file path"),
+                },
+            );
+        };
+        let target = Some(path.to_string_lossy().into_owned());
+        let decision = policy.authorize_write(&path);
+        return (target, decision);
+    }
+
+    if tool_name == "Bash" {
+        let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+        return (Some(cmd.to_string()), policy.authorize_command(cmd));
+    }
+
+    if matches!(tool_name, "Read" | "Glob" | "Grep" | "LS") || tool_name.starts_with("mcp__yunta__")
+    {
+        return (None, PermissionDecision::Allow);
+    }
+
+    // Closed-on-doubt: deny any unrecognized tool.
+    (
+        None,
+        PermissionDecision::Deny {
+            reason: format!("tool `{tool_name}` is not permitted by Yunta policy"),
+        },
+    )
+}
+
+fn is_claude_write_tool(name: &str) -> bool {
+    matches!(name, "Write" | "Edit" | "MultiEdit" | "NotebookEdit")
+}
+
+fn extract_write_path(input: Option<&Value>) -> Option<PathBuf> {
+    let obj = input?;
+    obj.get("file_path")
+        .or_else(|| obj.get("notebook_path"))
+        .or_else(|| obj.get("path"))
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+}
+
+fn parse_claude_usage(usage_val: Option<&Value>, cost_usd: Option<f64>) -> Option<Usage> {
+    let obj = usage_val?;
+    Some(Usage {
+        input_tokens: obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+        output_tokens: obj
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_read_tokens: obj
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_write_tokens: obj
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cost_usd,
+    })
+}
+
+async fn write_ndjson(
+    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
+    value: &Value,
+) -> Result<(), ProviderError> {
+    let mut line =
+        serde_json::to_string(value).map_err(|e| ProviderError::Protocol(e.to_string()))?;
+    line.push('\n');
+    let mut guard = stdin.lock().await;
+    let Some(pipe) = guard.as_mut() else {
+        return Err(ProviderError::Closed);
+    };
+    pipe.write_all(line.as_bytes()).await?;
+    pipe.flush().await?;
+    Ok(())
+}
+
+fn next_id(counter: &Arc<Mutex<u64>>, prefix: &str) -> String {
+    let n = counter
+        .lock()
+        .map(|mut g| {
+            let v = *g;
+            *g = g.saturating_add(1);
+            v
+        })
+        .unwrap_or(1);
+    format!("{prefix}-{n}")
+}
+
+/// Exposed for unit testing of Claude write/command policy gating without spawning.
+pub fn check_claude_tool_policy(
+    tool_name: &str,
+    input: &Value,
+    policy: &Arc<dyn PolicyBroker>,
+) -> PermissionDecision {
+    let (_, decision) = evaluate_claude_tool(tool_name, input, policy);
+    decision
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::port::DefaultPolicyBroker;
+    use tempfile::TempDir;
+
+    #[test]
+    fn denies_dangerously_disable_sandbox_and_unknown_tools() {
+        let dir = TempDir::new().unwrap();
+        let policy: Arc<dyn PolicyBroker> = Arc::new(
+            DefaultPolicyBroker::new(dir.path().to_path_buf(), &["src/**".into()], vec![], true)
+                .unwrap(),
+        );
+        let bypass = check_claude_tool_policy(
+            "Bash",
+            &json!({"command": "echo hi", "dangerouslyDisableSandbox": true}),
+            &policy,
+        );
+        assert!(matches!(bypass, PermissionDecision::Deny { .. }));
+
+        let unknown = check_claude_tool_policy("WebFetch", &json!({"url": "https://x"}), &policy);
+        assert!(matches!(unknown, PermissionDecision::Deny { .. }));
+
+        let mcp = check_claude_tool_policy("mcp__yunta__ping", &json!({}), &policy);
+        assert_eq!(mcp, PermissionDecision::Allow);
+    }
+}

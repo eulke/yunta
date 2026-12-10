@@ -1,0 +1,258 @@
+//! Linux bubblewrap (`bwrap`) confinement backend.
+//!
+//! Enforces filesystem writes (`--ro-bind / /` + `--bind` writable + pinned
+//! ancestor `--bind` + `--ro-bind` protected), private-home reads (`--tmpfs`
+//! over unreadable roots with `--ro-bind` readable paths on top), network
+//! isolation (`--unshare-net` + proxy Unix socket bridged via `yunta sandbox-helper`),
+//! socket covers (`--tmpfs` over `/run`, `/tmp`, `/var/tmp`, `/dev/shm`), and
+//! PID namespace teardown (`--unshare-pid`, `--die-with-parent`).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use crate::confinement::{
+    canonicalize_best_effort, intermediate_ancestors, Confinement, Network, ProxyEndpoint,
+    SandboxBackend, SandboxError, WrappedCommand,
+};
+
+/// Strategy for mounting `/dev` and `/proc` selected once by [`crate::probe::probe_bwrap_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevProcMode {
+    /// Mounts fresh `--dev /dev` (with `/dev/pts`) and `--proc /proc`.
+    FreshDevProc,
+    /// Falls back to `--dev-bind /dev /dev` (for SELinux policies that block fresh `/proc`).
+    BindHostDev,
+}
+
+/// Builds a `bwrap` command wrapping `(program, args)` under `confinement`.
+pub fn wrap(
+    confinement: &Confinement,
+    program: &Path,
+    args: &[String],
+    mode: DevProcMode,
+) -> Result<WrappedCommand, SandboxError> {
+    let bwrap_bin = find_bwrap().ok_or_else(|| SandboxError::Unavailable {
+        backend: "bubblewrap",
+        reason: "`bwrap` was not found on PATH".to_string(),
+        remediation: "install the `bubblewrap` package from your distribution".to_string(),
+    })?;
+
+    let mut bwrap_args: Vec<String> = vec![
+        "--unshare-user".to_string(),
+        "--unshare-pid".to_string(),
+        "--unshare-net".to_string(),
+        "--die-with-parent".to_string(),
+        "--ro-bind".to_string(),
+        "/".to_string(),
+        "/".to_string(),
+    ];
+
+    match mode {
+        DevProcMode::FreshDevProc => {
+            bwrap_args.extend(["--dev".to_string(), "/dev".to_string()]);
+            bwrap_args.extend(["--proc".to_string(), "/proc".to_string()]);
+        }
+        DevProcMode::BindHostDev => {
+            bwrap_args.extend([
+                "--dev-bind".to_string(),
+                "/dev".to_string(),
+                "/dev".to_string(),
+            ]);
+        }
+    }
+
+    // Cover standard shared socket directories so late-born host sockets stay unreachable.
+    for covered in ["/run", "/tmp", "/var/tmp", "/dev/shm"] {
+        if Path::new(covered).is_dir() {
+            bwrap_args.extend(["--tmpfs".to_string(), covered.to_string()]);
+        }
+    }
+
+    // Cover unreadable roots: use `--tmpfs` when a `readable` or `writable` path sits inside
+    // so children can mount cleanly on top; otherwise mount an empty tmpfs/file cover.
+    let canon_readable: Vec<PathBuf> = confinement
+        .readable
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+    let canon_writable: Vec<PathBuf> = confinement
+        .writable
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+
+    for u in &confinement.unreadable {
+        let canon = canonicalize_best_effort(u);
+        if canon.is_dir() {
+            bwrap_args.extend(["--tmpfs".to_string(), path_str(&canon)]);
+        } else if canon.is_file() {
+            bwrap_args.extend([
+                "--ro-bind".to_string(),
+                "/dev/null".to_string(),
+                path_str(&canon),
+            ]);
+        }
+    }
+
+    // Mount `tree` read-only first so read-only steps can always read the checkout even if it
+    // lives under `/tmp` or `$HOME`, then mount explicitly readable paths on top.
+    let canon_tree = canonicalize_best_effort(&confinement.tree);
+    if canon_tree.exists() {
+        bwrap_args.extend([
+            "--ro-bind".to_string(),
+            path_str(&canon_tree),
+            path_str(&canon_tree),
+        ]);
+    }
+    for r in &canon_readable {
+        if r.exists() {
+            bwrap_args.extend(["--ro-bind".to_string(), path_str(r), path_str(r)]);
+        }
+    }
+
+    // Bind writable paths (sorted shallowest first).
+    let mut writable_sorted = canon_writable.clone();
+    writable_sorted.sort_by_key(|p| p.components().count());
+    for w in &writable_sorted {
+        if w.exists() {
+            bwrap_args.extend(["--bind".to_string(), path_str(w), path_str(w)]);
+        }
+    }
+
+    // Pin intermediate ancestors of protected paths, then bind protected paths read-only.
+    // For absent protected paths inside a writable directory, create a `000` marker file
+    // so shell commands inside the box cannot create them.
+    let mut pinned_ancestors: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut cleanup_markers = Vec::new();
+    for p in &confinement.protected {
+        let canon = canonicalize_best_effort(p);
+        for w in &writable_sorted {
+            for anc in intermediate_ancestors(w, &canon) {
+                if anc.is_dir() {
+                    pinned_ancestors.insert(anc);
+                }
+            }
+        }
+    }
+    let mut ancestors_vec: Vec<PathBuf> = pinned_ancestors.into_iter().collect();
+    ancestors_vec.sort_by_key(|p| p.components().count());
+    for anc in ancestors_vec {
+        bwrap_args.extend(["--bind".to_string(), path_str(&anc), path_str(&anc)]);
+    }
+
+    for p in &confinement.protected {
+        let canon = canonicalize_best_effort(p);
+        if canon.exists() {
+            bwrap_args.extend(["--ro-bind".to_string(), path_str(&canon), path_str(&canon)]);
+        } else if let Some(parent) = canon.parent() {
+            if parent.is_dir()
+                && writable_sorted.iter().any(|w| canon.starts_with(w))
+                && create_zero_mode_marker(&canon).is_ok()
+            {
+                cleanup_markers.push(canon.clone());
+                bwrap_args.extend(["--ro-bind".to_string(), path_str(&canon), path_str(&canon)]);
+            }
+        }
+    }
+
+    // Mount explicitly permitted Unix sockets (session socket, env sockets, Linux proxy socket).
+    let mut all_sockets: Vec<PathBuf> = confinement.sockets.clone();
+    for ep in &confinement.env_endpoints {
+        all_sockets.push(ep.socket_path.clone());
+    }
+    if let Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, .. }) = &confinement.network {
+        all_sockets.push(socket_path.clone());
+    }
+    for sock in all_sockets {
+        let canon = canonicalize_best_effort(&sock);
+        if canon.exists() {
+            bwrap_args.extend(["--bind".to_string(), path_str(&canon), path_str(&canon)]);
+        }
+    }
+
+    // Bind absolute executable binaries read-only if they live under a covered directory
+    // (such as `$HOME` or `/tmp`), so test doubles and `yunta` execute without exposing `$HOME`.
+    for extra_bin in [Some(program), confinement.helper_binary.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if extra_bin.is_absolute() && extra_bin.exists() {
+            let canon = canonicalize_best_effort(extra_bin);
+            let already_covered = canon_writable.iter().any(|w| canon.starts_with(w))
+                || canon_readable.iter().any(|r| canon.starts_with(r));
+            if !already_covered {
+                bwrap_args.extend(["--ro-bind".to_string(), path_str(&canon), path_str(&canon)]);
+            }
+        }
+    }
+
+    // Clean environment passed strictly via `--clearenv` + `--setenv`.
+    bwrap_args.push("--clearenv".to_string());
+    for (k, v) in &confinement.env {
+        bwrap_args.extend(["--setenv".to_string(), k.clone(), v.clone()]);
+    }
+
+    bwrap_args.extend(["--chdir".to_string(), path_str(&canon_tree)]);
+    bwrap_args.push("--".to_string());
+
+    // When proxying over a Unix socket inside `--unshare-net`, interpose `yunta sandbox-helper`.
+    if let (Network::Proxy(ProxyEndpoint::UnixSocket { socket_path, token }), Some(helper_bin)) =
+        (&confinement.network, &confinement.helper_binary)
+    {
+        let canon_sock = canonicalize_best_effort(socket_path);
+        bwrap_args.push(path_str(helper_bin));
+        bwrap_args.push("sandbox-helper".to_string());
+        bwrap_args.push("--proxy-socket".to_string());
+        bwrap_args.push(path_str(&canon_sock));
+        bwrap_args.push("--proxy-token".to_string());
+        bwrap_args.push(token.clone());
+        bwrap_args.push("--".to_string());
+    }
+
+    bwrap_args.push(path_str(program));
+    bwrap_args.extend(args.iter().cloned());
+
+    Ok(WrappedCommand {
+        program: bwrap_bin,
+        args: bwrap_args,
+        env: confinement.env.clone(),
+        cwd: canon_tree,
+        backend: SandboxBackend::Bubblewrap,
+        cleanup_markers,
+    })
+}
+
+/// Locates `bwrap` in standard system directories or `PATH`.
+pub fn find_bwrap() -> Option<PathBuf> {
+    for candidate in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join("bwrap"))
+            .find(|p| p.is_file())
+    })
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[cfg(unix)]
+fn create_zero_mode_marker(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_zero_mode_marker(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}

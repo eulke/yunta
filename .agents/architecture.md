@@ -9,7 +9,11 @@ Yunta separates pure workflow semantics, operating-system confinement, provider 
 | `yunta-domain` | Validated identifiers, documents, span-preserving `saphyr` YAML loader, closed typed expression language, config layers, workflow AST, static `check`, walk simulator, events, failures, pure `fold`, and deterministic `next` scheduler | nothing in the workspace |
 | `yunta-contract` | Session rules table, structured refusals, per-node run tool catalog, immutable-to-volatile contract compiler, and document schema publisher | `domain` |
 | `yunta-store` | `EventStore` and `BlobStore` traits, WAL-mode SQLite log and transactional projections, content-addressed local objects, outbox, cursors, backups, and forward migrations | `domain` |
-| `xtask` | Dependency boundary checks, smell ratchet, agent and living doc checks, schema sync, diff-aware `quick` runner, stage checks, and `.github/workflows/ci.yml` generation | `domain` |
+| `yunta-sandbox` | Declarative `Confinement`, macOS Seatbelt and Linux `bubblewrap` backends, startup probe, hardlink alias audit, authenticated egress proxy, fresh env builder, secret redactor, process-group cleanup, and Linux `sandbox-helper` | `domain` |
+| `yunta-providers` | Declarative provider profiles (`claude`, `codex`, `antigravity`), skill materialization, symlink-safe write policy broker, error classification, and persistent bidirectional protocol drivers (`ClaudeControlDriver`, `CodexAppServerDriver`, `AcpDriver`) | `domain`, `contract`, `sandbox` |
+| `yunta-testkit` | Compiled Rust protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), Unix-socket MCP `TestToolServer`, and `DriverContract` suite | `domain`, `contract`, `sandbox`, `providers` |
+| `yunta` | CLI binary with internal `session-bridge` and `sandbox-helper` subcommands (`yunta-sandbox` gated behind `cfg(unix)`) | `domain` |
+| `xtask` | Dependency boundary checks, smell ratchet, agent and living doc checks, schema sync, diff-aware `quick` runner, stage checks, live `canary` probe, and `.github/workflows/ci.yml` generation | `domain`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries
 

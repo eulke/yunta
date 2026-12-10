@@ -2,6 +2,7 @@
 //!
 //! Its map:
 //!
+//! - `canary`: live confined provider session check and startup latency probe.
 //! - `ci`: single job table, `.github/workflows/ci.yml` generator, and local CI runner.
 //! - `deps`: workspace dependency boundary rules checked against `cargo metadata`.
 //! - `docs`: agent documentation shape checks (`--check`) and per-path digests (`--about`).
@@ -10,6 +11,7 @@
 //! - `schema`: JSON Schema emission and freshness verification for public types.
 //! - `smells`: source and prose smell ratchet over the repository tree.
 
+mod canary;
 mod ci;
 mod deps;
 mod docs;
@@ -25,6 +27,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
     let outcome = match borrowed.as_slice() {
+        ["canary", rest @ ..] => canary::run(rest),
         ["schema"] => schema::run(Mode::Write),
         ["schema", "--check"] => schema::run(Mode::Check),
         ["smells"] => smells::write(),
@@ -41,7 +44,8 @@ fn main() -> ExitCode {
         ["phase", id] => phase::run(id),
         ["ci", rest @ ..] => ci::run(rest),
         _ => Err(
-            "usage: cargo xtask <schema [--check] | smells [--check] | deps --check | \
+            "usage: cargo xtask <canary --provider <name> [--bench <N>] | \
+             schema [--check] | smells [--check] | deps --check | \
              docs <--check|--about [<paths>]> | quick | phase <id> | \
              ci [--job <name>] [--write-workflow] [--clean]>"
                 .to_string(),

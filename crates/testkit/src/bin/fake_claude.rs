@@ -1,0 +1,427 @@
+//! Compiled Rust Claude Code `stream-json` protocol double for `DriverContract`.
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use serde_json::{json, Value};
+use yunta_testkit::script::{find_script_arg, invoke_bridge_tool, load_script, TurnAction};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(script_path) = find_script_arg(&args) else {
+        eprintln!("fake-claude: missing --script <path>");
+        return ExitCode::from(2);
+    };
+    let script = match load_script(std::path::Path::new(&script_path)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("fake-claude: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // Check `--resume` if expected by the script.
+    let resume_arg = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--resume"))
+        .and_then(|w| w.get(1).cloned());
+    if let Some(expected) = &script.expect_resume_id {
+        if resume_arg.as_deref() != Some(expected.as_str()) {
+            eprintln!(
+                "fake-claude: expected --resume `{expected}`, got `{}`",
+                resume_arg.unwrap_or_default()
+            );
+            return ExitCode::from(3);
+        }
+    }
+
+    // Parse `--mcp-config <path>` to extract the session-bridge command & socket.
+    let bridge_cfg = parse_claude_mcp_bridge(&args);
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut stdout = io::stdout();
+
+    let session_id = resume_arg.unwrap_or_else(|| script.session_id.clone());
+    emit(
+        &mut stdout,
+        &json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": session_id,
+        }),
+    );
+
+    let mut turn_idx = 0usize;
+    let mut req_counter = 1u64;
+
+    while let Some(Ok(line)) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+
+        let actions = script.turns.get(turn_idx).cloned().unwrap_or_default();
+        turn_idx += 1;
+
+        let mut interrupted = false;
+        let mut failed_msg: Option<String> = None;
+        let mut last_usage = json!({"input_tokens": 10, "output_tokens": 5});
+
+        for action in actions {
+            match action {
+                TurnAction::Voice { text } => {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": text }]
+                            }
+                        }),
+                    );
+                }
+                TurnAction::Notice { message } => {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "notice",
+                            "message": message,
+                        }),
+                    );
+                }
+                TurnAction::Usage {
+                    input,
+                    output,
+                    cached,
+                } => {
+                    last_usage = json!({
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_read_input_tokens": cached,
+                    });
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "assistant",
+                                "content": [],
+                                "usage": last_usage,
+                            }
+                        }),
+                    );
+                }
+                TurnAction::RequestWrite {
+                    call_id,
+                    path,
+                    content,
+                    fail_after_allow,
+                } => {
+                    let req_id = format!("req-{req_counter}");
+                    req_counter += 1;
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{
+                                    "type": "tool_use",
+                                    "id": call_id,
+                                    "name": "Write",
+                                    "input": { "file_path": path, "content": content }
+                                }]
+                            }
+                        }),
+                    );
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "control_request",
+                            "request_id": req_id,
+                            "request": {
+                                "subtype": "can_use_tool",
+                                "tool_name": "Write",
+                                "tool_use_id": call_id,
+                                "input": { "file_path": path, "content": content }
+                            }
+                        }),
+                    );
+                    let allowed = wait_for_control_allow(&mut lines, &req_id);
+                    let is_error = if allowed && !fail_after_allow {
+                        if let Some(parent) = std::path::Path::new(&path).parent() {
+                            if !parent.as_os_str().is_empty() {
+                                // best-effort: create parent directory for allowed test write.
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        std::fs::write(&path, &content).is_err()
+                    } else {
+                        true
+                    };
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "user",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "user",
+                                "content": [{
+                                    "type": "tool_result",
+                                    "tool_use_id": call_id,
+                                    "is_error": is_error,
+                                    "content": if is_error { "denied or failed" } else { "written" }
+                                }]
+                            }
+                        }),
+                    );
+                }
+                TurnAction::RequestCommand {
+                    call_id,
+                    command,
+                    disable_sandbox,
+                } => {
+                    let req_id = format!("req-{req_counter}");
+                    req_counter += 1;
+                    let input = if disable_sandbox {
+                        json!({ "command": command, "dangerouslyDisableSandbox": true })
+                    } else {
+                        json!({ "command": command })
+                    };
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "control_request",
+                            "request_id": req_id,
+                            "request": {
+                                "subtype": "can_use_tool",
+                                "tool_name": "Bash",
+                                "tool_use_id": call_id,
+                                "input": input,
+                            }
+                        }),
+                    );
+                    let allowed = wait_for_control_allow(&mut lines, &req_id);
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "user",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "user",
+                                "content": [{
+                                    "type": "tool_result",
+                                    "tool_use_id": call_id,
+                                    "is_error": !allowed,
+                                    "content": if allowed { "ran" } else { "denied" }
+                                }]
+                            }
+                        }),
+                    );
+                }
+                TurnAction::RequestUnknownTool { call_id, tool } => {
+                    let req_id = format!("req-{req_counter}");
+                    req_counter += 1;
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "control_request",
+                            "request_id": req_id,
+                            "request": {
+                                "subtype": "can_use_tool",
+                                "tool_name": tool,
+                                "tool_use_id": call_id,
+                                "input": {},
+                            }
+                        }),
+                    );
+                    let allowed = wait_for_control_allow(&mut lines, &req_id);
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "user",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "user",
+                                "content": [{
+                                    "type": "tool_result",
+                                    "tool_use_id": call_id,
+                                    "is_error": !allowed,
+                                    "content": if allowed { "ok" } else { "denied" }
+                                }]
+                            }
+                        }),
+                    );
+                }
+                TurnAction::CallBridgeTool { tool, arg } => {
+                    let text = match &bridge_cfg {
+                        Some((bin, sock)) => match invoke_bridge_tool(bin, sock, &tool, &arg) {
+                            Ok(t) => t,
+                            Err(e) => format!("bridge-err:{e}"),
+                        },
+                        None => "bridge-err:missing-mcp-config".to_string(),
+                    };
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": text }]
+                            }
+                        }),
+                    );
+                }
+                TurnAction::PrintEnv => {
+                    let mut pairs: Vec<String> =
+                        std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+                    pairs.sort();
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": pairs.join("\n") }]
+                            }
+                        }),
+                    );
+                }
+                TurnAction::WaitForInterrupt => {
+                    // Signal readiness with a voice delta, then wait for interrupt control_request.
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": "waiting-interrupt" }]
+                            }
+                        }),
+                    );
+                    for next_line in lines.by_ref() {
+                        let Ok(raw) = next_line else {
+                            break;
+                        };
+                        if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
+                            if v.get("type").and_then(Value::as_str) == Some("control_request")
+                                && v.get("request")
+                                    .and_then(|r| r.get("subtype"))
+                                    .and_then(Value::as_str)
+                                    == Some("interrupt")
+                            {
+                                interrupted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                TurnAction::FailTurn { message } => {
+                    failed_msg = Some(message);
+                }
+                TurnAction::ExitWithCode { code, stderr } => {
+                    if !stderr.is_empty() {
+                        eprintln!("{stderr}");
+                    }
+                    return ExitCode::from(u8::try_from(code).unwrap_or(1));
+                }
+            }
+        }
+
+        if let Some(err_msg) = failed_msg {
+            emit(
+                &mut stdout,
+                &json!({
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": true,
+                    "session_id": session_id,
+                    "result": err_msg,
+                    "usage": last_usage,
+                }),
+            );
+        } else {
+            emit(
+                &mut stdout,
+                &json!({
+                    "type": "result",
+                    "subtype": if interrupted { "interrupted" } else { "success" },
+                    "is_error": false,
+                    "session_id": session_id,
+                    "result": "",
+                    "usage": last_usage,
+                }),
+            );
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn wait_for_control_allow<B: BufRead>(lines: &mut io::Lines<B>, req_id: &str) -> bool {
+    for next_line in lines.by_ref() {
+        let Ok(raw) = next_line else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) == Some("control_response") {
+            let resp = v.get("response");
+            if resp
+                .and_then(|r| r.get("request_id"))
+                .and_then(Value::as_str)
+                == Some(req_id)
+            {
+                return resp
+                    .and_then(|r| r.get("response"))
+                    .and_then(|inner| inner.get("behavior"))
+                    .and_then(Value::as_str)
+                    == Some("allow");
+            }
+        }
+    }
+    false
+}
+
+fn parse_claude_mcp_bridge(args: &[String]) -> Option<(PathBuf, PathBuf)> {
+    let cfg_path = args
+        .windows(2)
+        .find(|w| w.first().map(String::as_str) == Some("--mcp-config"))
+        .and_then(|w| w.get(1))?;
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let yunta = val.get("mcpServers")?.get("yunta")?;
+    let bin = PathBuf::from(yunta.get("command")?.as_str()?);
+    let sock = yunta
+        .get("args")?
+        .as_array()?
+        .windows(2)
+        .find(|w| w.first().and_then(Value::as_str) == Some("--socket"))
+        .and_then(|w| w.get(1).and_then(Value::as_str))?;
+    Some((bin, PathBuf::from(sock)))
+}
+
+fn emit(stdout: &mut io::Stdout, val: &Value) {
+    if let Ok(line) = serde_json::to_string(val) {
+        // best-effort: test double writes NDJSON frames to stdout.
+        let _ = writeln!(stdout, "{line}");
+        // best-effort: flush immediately so driver receives frame without buffering delay.
+        let _ = stdout.flush();
+    }
+}

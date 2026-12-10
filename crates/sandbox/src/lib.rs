@@ -1,0 +1,23 @@
+//! Operating-system confinement for Yunta sessions and commands.
+//!
+//! Its map:
+//!
+//! - `confinement`: Declarative [`confinement::Confinement`] model, path canonicalization, and backend dispatch.
+//! - `env`: From-scratch session environment builder and [`env::SecretRedactor`].
+//! - `hardlink`: Pre-session hardlink alias check over protected paths.
+//! - `seatbelt`: macOS `/usr/bin/sandbox-exec` Seatbelt profile generator.
+//! - `bwrap`: Linux `bubblewrap` (`bwrap`) invocation builder.
+//! - `proxy`: Per-session authenticated HTTP/CONNECT egress proxy with private-IP blocking.
+//! - `process`: Process-group spawning, graceful/forced teardown, `YUNTA_SESSION` mark sweeping, and watchdog sampling.
+//! - `helper`: Linux `--unshare-net` loopback-to-Unix-socket proxy bridge (`yunta sandbox-helper`).
+//! - `probe`: Cached host confinement verification and actionable remediation reporting.
+
+pub mod bwrap;
+pub mod confinement;
+pub mod env;
+pub mod hardlink;
+pub mod helper;
+pub mod probe;
+pub mod process;
+pub mod proxy;
+pub mod seatbelt;

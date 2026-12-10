@@ -8,7 +8,7 @@ use std::process::Command;
 use crate::{deps, docs, schema, smells, workspace_root};
 
 /// Available verification stages.
-const STAGES: &[&str] = &["base", "domain", "all"];
+const STAGES: &[&str] = &["base", "domain", "sandbox", "all"];
 
 /// Runs the requested verification stage without cleaning `target/`.
 pub fn run(stage: &str) -> Result<(), String> {
@@ -38,9 +38,14 @@ pub fn run(stage: &str) -> Result<(), String> {
         ],
         "clippy",
     )?;
+    run_cargo(
+        &root,
+        &["build", "--bin", "yunta", "--locked"],
+        "build yunta",
+    )?;
     run_tests(&root)?;
 
-    if matches!(stage, "domain" | "all") {
+    if matches!(stage, "domain" | "sandbox" | "all") {
         run_cargo(
             &root,
             &[
