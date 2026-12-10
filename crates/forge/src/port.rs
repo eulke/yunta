@@ -65,6 +65,17 @@ pub struct PullRequestRecord {
     pub draft: bool,
 }
 
+/// Signed commit verification status published by a Yunta team server (for example `yunta/verified`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitCheckSpec {
+    pub sha: String,
+    pub context: String,
+    pub state: String,
+    pub description: String,
+    pub workflow_digest: String,
+    pub receipt_digest: String,
+}
+
 /// Synchronous object-safe forge port implemented by real forge adapters and test doubles.
 pub trait ForgePort: Send + Sync {
     fn open_pull_request(
@@ -84,6 +95,8 @@ pub trait ForgePort: Send + Sync {
     fn get_pull_request(&self, number: u64) -> Result<PullRequestRecord, ForgeError>;
 
     fn post_comment(&self, number: u64, body: &str) -> Result<(), ForgeError>;
+
+    fn publish_commit_check(&self, number: u64, spec: &CommitCheckSpec) -> Result<(), ForgeError>;
 }
 
 /// In-memory [`ForgePort`] double for deterministic engine, external-gate, and parity tests.
@@ -97,6 +110,7 @@ struct InMemoryForgeState {
     next_number: u64,
     prs: BTreeMap<u64, PullRequestRecord>,
     comments: BTreeMap<u64, Vec<String>>,
+    checks: BTreeMap<u64, Vec<CommitCheckSpec>>,
 }
 
 impl InMemoryForge {
@@ -125,6 +139,15 @@ impl InMemoryForge {
             .lock()
             .ok()
             .and_then(|g| g.comments.get(&number).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Returns all commit status checks published on pull request `#number`.
+    pub fn checks_for(&self, number: u64) -> Vec<CommitCheckSpec> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.checks.get(&number).cloned())
             .unwrap_or_default()
     }
 }
@@ -208,6 +231,18 @@ impl ForgePort for InMemoryForge {
             .entry(number)
             .or_default()
             .push(body.to_string());
+        Ok(())
+    }
+
+    fn publish_commit_check(&self, number: u64, spec: &CommitCheckSpec) -> Result<(), ForgeError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| ForgeError::Transport("poisoned lock".to_string()))?;
+        if !guard.prs.contains_key(&number) {
+            return Err(ForgeError::NotFound { number });
+        }
+        guard.checks.entry(number).or_default().push(spec.clone());
         Ok(())
     }
 }

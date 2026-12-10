@@ -125,6 +125,9 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::WebhookList => Some("webhook list"),
         Method::WebhookSet => Some("webhook set"),
         Method::WebhookRemove => Some("webhook remove"),
+        Method::PolicyStatus => Some("policy status"),
+        Method::PolicySave => Some("policy save"),
+        Method::AuditExport => Some("audit export"),
     }
 }
 
@@ -362,6 +365,8 @@ pub async fn run_cli_with_transport(
         "token" => handle_token(sub, &flags, transport).await,
         "schedule" => handle_schedule(sub, &flags, transport).await,
         "webhook" => handle_webhook(sub, &flags, transport).await,
+        "policy" => handle_policy(sub, &flags, transport).await,
+        "audit" => handle_audit(sub, &flags, transport).await,
         "backup" => {
             let Some(dest) = sub.first() else {
                 return CliOutput::err("yunta backup: missing `<destination>`\n".into(), 2);
@@ -629,6 +634,96 @@ async fn handle_webhook(
             .await
         }
         other => CliOutput::err(format!("yunta webhook: unknown subcommand `{other}`\n"), 2),
+    }
+}
+
+async fn handle_policy(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    match sub.first().map(String::as_str).unwrap_or("status") {
+        "status" => exec_and_render(Method::PolicyStatus, json!({}), flags, transport, None).await,
+        "save" => {
+            let Some(path) = sub.get(1) else {
+                return CliOutput::err(
+                    "yunta policy save: usage: yunta policy save <policy.json>\n".into(),
+                    2,
+                );
+            };
+            let raw = match tokio::fs::read_to_string(path).await {
+                Ok(s) => s,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!("yunta policy save: cannot read `{path}`: {err}\n"),
+                        1,
+                    );
+                }
+            };
+            let policy: serde_json::Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(err) => {
+                    return CliOutput::err(
+                        format!("yunta policy save: invalid policy JSON in `{path}`: {err}\n"),
+                        2,
+                    );
+                }
+            };
+            exec_and_render(
+                Method::PolicySave,
+                json!({ "policy": policy }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(format!("yunta policy: unknown subcommand `{other}`\n"), 2),
+    }
+}
+
+async fn handle_audit(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    match sub.first().map(String::as_str).unwrap_or("export") {
+        "export" => {
+            let jsonl_only = sub.iter().any(|a| a == "--jsonl");
+            let mut since_seq: Option<u64> = None;
+            let mut i = 1;
+            while i < sub.len() {
+                if sub.get(i).map(String::as_str) == Some("--since") {
+                    since_seq = sub.get(i + 1).and_then(|s| s.parse().ok());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if jsonl_only {
+                return match transport
+                    .invoke(Method::AuditExport, json!({ "since_seq": since_seq }))
+                    .await
+                {
+                    Ok(val) => CliOutput::ok(
+                        val.get("jsonl")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    ),
+                    Err(err) => CliOutput::err(format!("{err}\n"), 1),
+                };
+            }
+            exec_and_render(
+                Method::AuditExport,
+                json!({ "since_seq": since_seq }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(format!("yunta audit: unknown subcommand `{other}`\n"), 2),
     }
 }
 
@@ -1443,7 +1538,7 @@ fn skeleton_yaml(shape: &str) -> &'static str {
 
 /// Generates a completion script for `bash`, `zsh`, or `fish`.
 pub fn completions_script(shell: &str) -> Result<String, String> {
-    let cmds = "init project new show check graph list run status decide say stop resume grant close sync receipt verify stats events token schedule webhook backup restore diagnose pack provider config doctor gc daemon schema mcp tui completions";
+    let cmds = "init project new show check graph list run status decide say stop resume grant close sync receipt verify stats events token schedule webhook policy audit backup restore diagnose pack provider config doctor gc daemon schema mcp tui completions";
     match shell {
         "bash" => Ok(format!(
             "_yunta_completions() {{\n  COMPREPLY=( $(compgen -W \"{cmds}\" -- \"${{COMP_WORDS[COMP_CWORD]}}\") )\n}}\ncomplete -F _yunta_completions yunta\n"
@@ -1486,7 +1581,7 @@ fn usage_text() -> String {
          Global flags: --json, --color <auto|always|never>, --socket <path>, --server <host:port>, --token <tok>\n\
          Commands: init, project, new, show, check, graph, list, run, status, decide, say,\n\
                    stop, resume, grant, close, sync, receipt, verify, stats, events,\n\
-                   token, schedule, webhook, backup, restore, diagnose,\n\
+                   token, schedule, webhook, policy, audit, backup, restore, diagnose,\n\
                    pack, provider, config, doctor, gc, daemon, schema, mcp, tui, completions\n",
         env!("CARGO_PKG_VERSION")
     )

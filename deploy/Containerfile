@@ -1,0 +1,18 @@
+# Rootless Yunta team server container image with Linux bubblewrap confinement.
+# Run with seccomp/AppArmor profiles allowing unprivileged user namespaces for `bwrap`.
+
+FROM rust:1.98-slim AS builder
+WORKDIR /src
+COPY . .
+RUN cargo build --release --bin yunta --locked
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bubblewrap ca-certificates git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 yunta
+COPY --from=builder /src/target/release/yunta /usr/local/bin/yunta
+USER yunta
+WORKDIR /home/yunta
+EXPOSE 8443
+ENTRYPOINT ["yunta", "daemon", "start", "--listen", "0.0.0.0:8443"]

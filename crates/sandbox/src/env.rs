@@ -139,10 +139,12 @@ pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf
     Ok(config)
 }
 
-/// Redacts known secret values (longest first) from any text leaving a session or daemon.
+/// Redacts known secret values (longest first) and policy regex patterns from
+/// any text leaving a session or daemon.
 #[derive(Debug, Clone, Default)]
 pub struct SecretRedactor {
     secrets: Vec<String>,
+    patterns: Vec<regex::Regex>,
 }
 
 impl SecretRedactor {
@@ -151,21 +153,38 @@ impl SecretRedactor {
 
     /// Creates a redactor from resolved secret strings.
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
+        Self::with_patterns(values, &[])
+    }
+
+    /// Creates a redactor from resolved secret strings plus organization policy regex patterns.
+    pub fn with_patterns(
+        values: impl IntoIterator<Item = String>,
+        raw_patterns: &[String],
+    ) -> Self {
         let mut secrets: Vec<String> = values
             .into_iter()
             .filter(|s| s.len() >= Self::MIN_MASK_LEN)
             .collect();
         secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
         secrets.dedup();
-        Self { secrets }
+        let patterns: Vec<regex::Regex> = raw_patterns
+            .iter()
+            .filter_map(|p| regex::Regex::new(p).ok())
+            .collect();
+        Self { secrets, patterns }
     }
 
-    /// Replaces every occurrence of a known secret value in `text` with `[REDACTED]`.
+    /// Replaces every occurrence of a known secret value or policy pattern in `text` with `[REDACTED]`.
     pub fn redact(&self, text: &str) -> String {
         let mut out = text.to_string();
         for secret in &self.secrets {
             if out.contains(secret.as_str()) {
                 out = out.replace(secret.as_str(), "[REDACTED]");
+            }
+        }
+        for re in &self.patterns {
+            if re.is_match(&out) {
+                out = re.replace_all(&out, "[REDACTED]").into_owned();
             }
         }
         out
@@ -217,11 +236,14 @@ mod tests {
     }
 
     #[test]
-    fn redactor_masks_secrets_longest_first() {
-        let r = SecretRedactor::new(["sk-1234567890".to_string(), "sk-1234".to_string()]);
+    fn redactor_masks_secrets_longest_first_and_policy_regex_patterns() {
+        let r = SecretRedactor::with_patterns(
+            ["sk-1234567890".to_string(), "sk-1234".to_string()],
+            &[r"ACME_[A-Z0-9]{8}".to_string()],
+        );
         assert_eq!(
-            r.redact("auth=sk-1234567890 and short=sk-1234"),
-            "auth=[REDACTED] and short=[REDACTED]"
+            r.redact("auth=sk-1234567890 short=sk-1234 custom=ACME_9988AABB"),
+            "auth=[REDACTED] short=[REDACTED] custom=[REDACTED]"
         );
     }
 }

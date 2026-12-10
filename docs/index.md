@@ -13,6 +13,7 @@ This manual documents Yunta from product overview down to technical guarantees. 
 - [Writing Workflows](guides/writing-workflows.md) — workflow YAML structure, static check rules, and revision-checked compare-and-swap saves.
 - [Interactive Terminal Interface (TUI)](guides/tui.md) — full-screen Surco application, six screens, inline Plan Review notes, and two-step confirmations.
 - [Team Server and Remote Clients](guides/server.md) — remote HTTP JSON-RPC server, bearer tokens and RBAC, Windows clients, schedules, live backups, and redacted diagnostics.
+- [Organizations, Policy Bundles, and Gateway](guides/organizations.md) — monotonic policy ceilings, Ed25519 signed bundles, key-through-gateway with JWKS, `yunta/verified`, `remote_only`, audit JSONL export, and rootless containers.
 - [Public Events, Webhooks, and External Bridges](guides/bridges.md) — `events.since`/`events.ack` cursors, HMAC-SHA256 webhooks, and GitHub/Slack bridges.
 - [Writing and Auditing Packs](guides/writing-packs.md) — pack manifests, lockfiles, auditing, and bundled `starter` and `fragua` packs.
 - [Recovery and Workspace Cleanup](guides/recovery.md) — daemon lifecycle, event-log projection rebuilds, resuming stopped runs, and garbage collection.

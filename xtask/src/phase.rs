@@ -9,7 +9,14 @@ use crate::{deps, docs, packs, schema, smells, workspace_root};
 
 /// Available verification stages.
 const STAGES: &[&str] = &[
-    "base", "domain", "sandbox", "engine", "tui", "server", "all",
+    "base",
+    "domain",
+    "sandbox",
+    "engine",
+    "tui",
+    "server",
+    "organizations",
+    "all",
 ];
 
 /// Runs the requested verification stage without cleaning `target/`.
@@ -47,15 +54,15 @@ pub fn run(stage: &str) -> Result<(), String> {
     )?;
     run_tests(&root)?;
 
-    if matches!(stage, "engine" | "tui" | "server" | "all") {
+    if matches!(stage, "engine" | "tui" | "server" | "organizations" | "all") {
         packs::run()?;
     }
 
     if matches!(
         stage,
-        "domain" | "sandbox" | "engine" | "tui" | "server" | "all"
+        "domain" | "sandbox" | "engine" | "tui" | "server" | "organizations" | "all"
     ) {
-        let wasm_crates: &[&str] = if matches!(stage, "tui" | "server" | "all") {
+        let wasm_crates: &[&str] = if matches!(stage, "tui" | "server" | "organizations" | "all") {
             &[
                 "yunta-domain",
                 "yunta-protocol",

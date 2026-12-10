@@ -152,6 +152,21 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
                 write_http_response(&mut write_half, "200 OK", "application/json", &payload).await;
         }
         ("GET", "/metrics") => {
+            if disp
+                .policy()
+                .active_policy()
+                .is_some_and(|p| !p.metrics_allowed)
+            {
+                // best-effort: notify caller that metrics are disabled by org policy.
+                let _ = write_http_response(
+                    &mut write_half,
+                    "403 Forbidden",
+                    "application/json",
+                    b"{\"error\":\"metrics disabled by organization policy\"}",
+                )
+                .await;
+                return;
+            }
             let text = disp.render_openmetrics();
             // best-effort: write OpenMetrics payload before closing socket.
             let _ = write_http_response(
@@ -161,6 +176,67 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
                 text.as_bytes(),
             )
             .await;
+        }
+        ("GET", "/.well-known/jwks.json") => {
+            let jwks = crate::gateway::GatewayState::jwks_json(disp.policy().keypair());
+            let payload = serde_json::to_vec(&jwks).unwrap_or_default();
+            // best-effort: write JWKS document before closing socket.
+            let _ =
+                write_http_response(&mut write_half, "200 OK", "application/json", &payload).await;
+        }
+        ("POST", "/gateway/messages") => {
+            let bearer = auth_header.as_deref().and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            });
+            let Some(run_token) = bearer else {
+                // best-effort: return 401 when gateway run token is absent.
+                let _ = write_http_response(
+                    &mut write_half,
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"error\":\"missing gateway run token\"}",
+                )
+                .await;
+                return;
+            };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+                .unwrap_or(0);
+            match disp
+                .gateway()
+                .forward_request(disp.policy().keypair(), run_token, &body, now_ms)
+                .await
+            {
+                Ok((code, upstream_body)) => {
+                    let status = if code == 200 {
+                        "200 OK".to_string()
+                    } else {
+                        format!("{code} Upstream")
+                    };
+                    // best-effort: relay upstream gateway response body to session.
+                    let _ = write_http_response(
+                        &mut write_half,
+                        &status,
+                        "application/json",
+                        &upstream_body,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let status = match err.code {
+                        ErrorCode::Unauthenticated => "401 Unauthorized",
+                        ErrorCode::Forbidden | ErrorCode::Refused => "403 Forbidden",
+                        _ => "502 Bad Gateway",
+                    };
+                    let payload = serde_json::to_vec(&err).unwrap_or_default();
+                    // best-effort: write structured gateway rejection before closing.
+                    let _ =
+                        write_http_response(&mut write_half, status, "application/json", &payload)
+                            .await;
+                }
+            }
         }
         ("POST", "/rpc") => {
             let surface = match surface_header.as_deref() {
@@ -221,6 +297,16 @@ async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatc
                 Ok(RpcFrame::Request(req)) => {
                     if let Some(m) = Method::parse(&req.method) {
                         if let Err(err) = auth.authorize(m) {
+                            disp.audit().record(
+                                now_ms,
+                                &auth.actor_id,
+                                auth.role,
+                                surface,
+                                &req.method,
+                                false,
+                                Some(err.code),
+                                err.rule.clone(),
+                            );
                             RpcResponse::err(req.id, err)
                         } else {
                             disp.handle_with_auth(req, surface, &auth).await

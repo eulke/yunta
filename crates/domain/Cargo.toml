@@ -8,6 +8,8 @@ publish = false
 description = "Pure domain types, YAML parser, expression language, static workflow checker, events, fold, and pure scheduler."
 
 [dependencies]
+base64.workspace = true
+ed25519-compact.workspace = true
 globset.workspace = true
 indexmap.workspace = true
 regex.workspace = true

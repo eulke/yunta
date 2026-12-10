@@ -21674,6 +21674,863 @@
         "title": "AckResult",
         "type": "object"
       }
+    },
+    {
+      "method": "policy.status",
+      "mcp_tool": "policy_status",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ExecutionMode": {
+            "description": "Execution placement policy for a project.",
+            "enum": [
+              "local",
+              "remote_only"
+            ],
+            "type": "string"
+          },
+          "NetworkCeiling": {
+            "description": "Maximum network reach permitted by policy (ordered from strictest to broadest).",
+            "enum": [
+              "none",
+              "allowlist",
+              "open"
+            ],
+            "type": "string"
+          },
+          "OrgPolicy": {
+            "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
+            "properties": {
+              "ask_floor": {
+                "default": [],
+                "description": "Gate ids whose `ask` floor is raised to `always`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "daily_spend_ceiling_cents": {
+                "default": null,
+                "description": "Daily currency spend ceiling in USD cents per project.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "execution": {
+                "$ref": "#/$defs/ExecutionMode",
+                "default": "local",
+                "description": "Local vs `remote_only` execution requirement."
+              },
+              "guards_required": {
+                "default": [],
+                "description": "Commands every project must keep as a guard.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "learning_allowed": {
+                "default": true,
+                "description": "Governs the learning loop independently from metrics.",
+                "type": "boolean"
+              },
+              "max_tokens_per_run": {
+                "default": null,
+                "description": "Maximum cost-weighted tokens permitted per run.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metrics_allowed": {
+                "default": true,
+                "description": "Governs aggregate organization metrics (`false` disables collection and `/metrics`).",
+                "type": "boolean"
+              },
+              "models_allow": {
+                "default": [],
+                "description": "Allowed model ids (empty means all models permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "monthly_spend_ceiling_cents": {
+                "default": null,
+                "description": "Monthly currency spend ceiling in USD cents per project.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "network_ceiling": {
+                "$ref": "#/$defs/NetworkCeiling",
+                "default": "open",
+                "description": "Broadest network mode permitted (`none < allowlist < open`)."
+              },
+              "network_hosts_deny": {
+                "default": [],
+                "description": "Hostnames denied across every run.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "no_self_approval": {
+                "default": false,
+                "description": "When `true`, whoever started a run cannot resolve its approval gates.",
+                "type": "boolean"
+              },
+              "packs_publishers_allow": {
+                "default": [],
+                "description": "Allowed pack publishers (empty means any publisher permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions_paths_deny": {
+                "default": [],
+                "description": "Repository paths denied for writes.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "providers_allow": {
+                "default": [],
+                "description": "Allowed provider ids (empty means all providers permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rate_limit_per_minute": {
+                "default": null,
+                "description": "Maximum RPC requests per actor per minute.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "redaction_patterns": {
+                "default": [],
+                "description": "Additional regex patterns masked by the secret filter on every output.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "sandbox_external_forbid": {
+                "default": false,
+                "description": "When `true`, refuses to run on machines declaring `sandbox: external`.",
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "SignedPolicyBundle": {
+            "description": "Ed25519-signed short-lived policy bundle held strictly in memory by daemons.",
+            "properties": {
+              "expires_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "issued_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "key_id": {
+                "type": "string"
+              },
+              "policy": {
+                "$ref": "#/$defs/OrgPolicy"
+              },
+              "signature_hex": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "policy",
+              "issued_at_ms",
+              "expires_at_ms",
+              "key_id",
+              "signature_hex"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Active organization policy status returned by `policy.status` and `policy.save`.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "bundle": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SignedPolicyBundle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expires_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gateway_enabled": {
+            "type": "boolean"
+          },
+          "key_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy": {
+            "$ref": "#/$defs/OrgPolicy"
+          },
+          "public_key_hex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "active",
+          "policy",
+          "gateway_enabled"
+        ],
+        "title": "PolicyStatusView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "policy.save",
+      "mcp_tool": "policy_save",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ExecutionMode": {
+            "description": "Execution placement policy for a project.",
+            "enum": [
+              "local",
+              "remote_only"
+            ],
+            "type": "string"
+          },
+          "NetworkCeiling": {
+            "description": "Maximum network reach permitted by policy (ordered from strictest to broadest).",
+            "enum": [
+              "none",
+              "allowlist",
+              "open"
+            ],
+            "type": "string"
+          },
+          "OrgPolicy": {
+            "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
+            "properties": {
+              "ask_floor": {
+                "default": [],
+                "description": "Gate ids whose `ask` floor is raised to `always`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "daily_spend_ceiling_cents": {
+                "default": null,
+                "description": "Daily currency spend ceiling in USD cents per project.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "execution": {
+                "$ref": "#/$defs/ExecutionMode",
+                "default": "local",
+                "description": "Local vs `remote_only` execution requirement."
+              },
+              "guards_required": {
+                "default": [],
+                "description": "Commands every project must keep as a guard.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "learning_allowed": {
+                "default": true,
+                "description": "Governs the learning loop independently from metrics.",
+                "type": "boolean"
+              },
+              "max_tokens_per_run": {
+                "default": null,
+                "description": "Maximum cost-weighted tokens permitted per run.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metrics_allowed": {
+                "default": true,
+                "description": "Governs aggregate organization metrics (`false` disables collection and `/metrics`).",
+                "type": "boolean"
+              },
+              "models_allow": {
+                "default": [],
+                "description": "Allowed model ids (empty means all models permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "monthly_spend_ceiling_cents": {
+                "default": null,
+                "description": "Monthly currency spend ceiling in USD cents per project.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "network_ceiling": {
+                "$ref": "#/$defs/NetworkCeiling",
+                "default": "open",
+                "description": "Broadest network mode permitted (`none < allowlist < open`)."
+              },
+              "network_hosts_deny": {
+                "default": [],
+                "description": "Hostnames denied across every run.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "no_self_approval": {
+                "default": false,
+                "description": "When `true`, whoever started a run cannot resolve its approval gates.",
+                "type": "boolean"
+              },
+              "packs_publishers_allow": {
+                "default": [],
+                "description": "Allowed pack publishers (empty means any publisher permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions_paths_deny": {
+                "default": [],
+                "description": "Repository paths denied for writes.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "providers_allow": {
+                "default": [],
+                "description": "Allowed provider ids (empty means all providers permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rate_limit_per_minute": {
+                "default": null,
+                "description": "Maximum RPC requests per actor per minute.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "redaction_patterns": {
+                "default": [],
+                "description": "Additional regex patterns masked by the secret filter on every output.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "sandbox_external_forbid": {
+                "default": false,
+                "description": "When `true`, refuses to run on machines declaring `sandbox: external`.",
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `policy.save`.",
+        "properties": {
+          "policy": {
+            "$ref": "#/$defs/OrgPolicy"
+          },
+          "ttl_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "policy"
+        ],
+        "title": "PolicySaveParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ExecutionMode": {
+            "description": "Execution placement policy for a project.",
+            "enum": [
+              "local",
+              "remote_only"
+            ],
+            "type": "string"
+          },
+          "NetworkCeiling": {
+            "description": "Maximum network reach permitted by policy (ordered from strictest to broadest).",
+            "enum": [
+              "none",
+              "allowlist",
+              "open"
+            ],
+            "type": "string"
+          },
+          "OrgPolicy": {
+            "description": "Organization policy ceilings enforced across config resolution, preflight,\nrun start, gate resolution, redaction, and gateway routing.",
+            "properties": {
+              "ask_floor": {
+                "default": [],
+                "description": "Gate ids whose `ask` floor is raised to `always`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "daily_spend_ceiling_cents": {
+                "default": null,
+                "description": "Daily currency spend ceiling in USD cents per project.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "execution": {
+                "$ref": "#/$defs/ExecutionMode",
+                "default": "local",
+                "description": "Local vs `remote_only` execution requirement."
+              },
+              "guards_required": {
+                "default": [],
+                "description": "Commands every project must keep as a guard.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "learning_allowed": {
+                "default": true,
+                "description": "Governs the learning loop independently from metrics.",
+                "type": "boolean"
+              },
+              "max_tokens_per_run": {
+                "default": null,
+                "description": "Maximum cost-weighted tokens permitted per run.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "metrics_allowed": {
+                "default": true,
+                "description": "Governs aggregate organization metrics (`false` disables collection and `/metrics`).",
+                "type": "boolean"
+              },
+              "models_allow": {
+                "default": [],
+                "description": "Allowed model ids (empty means all models permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "monthly_spend_ceiling_cents": {
+                "default": null,
+                "description": "Monthly currency spend ceiling in USD cents per project.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "network_ceiling": {
+                "$ref": "#/$defs/NetworkCeiling",
+                "default": "open",
+                "description": "Broadest network mode permitted (`none < allowlist < open`)."
+              },
+              "network_hosts_deny": {
+                "default": [],
+                "description": "Hostnames denied across every run.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "no_self_approval": {
+                "default": false,
+                "description": "When `true`, whoever started a run cannot resolve its approval gates.",
+                "type": "boolean"
+              },
+              "packs_publishers_allow": {
+                "default": [],
+                "description": "Allowed pack publishers (empty means any publisher permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "permissions_paths_deny": {
+                "default": [],
+                "description": "Repository paths denied for writes.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "providers_allow": {
+                "default": [],
+                "description": "Allowed provider ids (empty means all providers permitted).",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "rate_limit_per_minute": {
+                "default": null,
+                "description": "Maximum RPC requests per actor per minute.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "redaction_patterns": {
+                "default": [],
+                "description": "Additional regex patterns masked by the secret filter on every output.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "sandbox_external_forbid": {
+                "default": false,
+                "description": "When `true`, refuses to run on machines declaring `sandbox: external`.",
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "SignedPolicyBundle": {
+            "description": "Ed25519-signed short-lived policy bundle held strictly in memory by daemons.",
+            "properties": {
+              "expires_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "issued_at_ms": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "key_id": {
+                "type": "string"
+              },
+              "policy": {
+                "$ref": "#/$defs/OrgPolicy"
+              },
+              "signature_hex": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "policy",
+              "issued_at_ms",
+              "expires_at_ms",
+              "key_id",
+              "signature_hex"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Active organization policy status returned by `policy.status` and `policy.save`.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "bundle": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SignedPolicyBundle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expires_at_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "gateway_enabled": {
+            "type": "boolean"
+          },
+          "key_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy": {
+            "$ref": "#/$defs/OrgPolicy"
+          },
+          "public_key_hex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "active",
+          "policy",
+          "gateway_enabled"
+        ],
+        "title": "PolicyStatusView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "audit.export",
+      "mcp_tool": "audit_export",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `audit.export`.",
+        "properties": {
+          "limit": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "since_seq": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "AuditExportParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "AuditRecord": {
+            "description": "One protocol command audit record stored separately from per-run event logs.",
+            "properties": {
+              "actor_id": {
+                "type": "string"
+              },
+              "allowed": {
+                "type": "boolean"
+              },
+              "error_code": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/ErrorCode"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "method": {
+                "type": "string"
+              },
+              "role": {
+                "$ref": "#/$defs/Role"
+              },
+              "rule": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "surface": {
+                "$ref": "#/$defs/Surface"
+              },
+              "timestamp_ms": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "seq",
+              "timestamp_ms",
+              "actor_id",
+              "role",
+              "surface",
+              "method",
+              "allowed"
+            ],
+            "type": "object"
+          },
+          "ErrorCode": {
+            "description": "Closed set of daemon-to-client error codes.",
+            "enum": [
+              "invalid",
+              "not_found",
+              "conflict",
+              "refused",
+              "forbidden",
+              "unauthenticated",
+              "incompatible",
+              "unavailable",
+              "internal"
+            ],
+            "type": "string"
+          },
+          "Role": {
+            "description": "Closed set of actor roles enforced by the method authorization table.",
+            "enum": [
+              "viewer",
+              "runner",
+              "approver",
+              "admin",
+              "worker",
+              "bridge_relay",
+              "deployer"
+            ],
+            "type": "string"
+          },
+          "Surface": {
+            "description": "Which client interface originated an event.",
+            "enum": [
+              "cli",
+              "tui",
+              "mcp",
+              "web",
+              "desktop",
+              "bridge",
+              "engine"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Paged audit export response including ready-to-stream JSON Lines representation.",
+        "properties": {
+          "jsonl": {
+            "type": "string"
+          },
+          "next_seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "records": {
+            "items": {
+              "$ref": "#/$defs/AuditRecord"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "records",
+          "jsonl",
+          "next_seq"
+        ],
+        "title": "AuditExportPage",
+        "type": "object"
+      }
     }
   ]
 }

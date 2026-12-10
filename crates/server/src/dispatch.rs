@@ -12,26 +12,29 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
-use yunta_domain::event::{Actor, RunStatus, Surface};
-use yunta_forge::port::PullRequestSpec;
+use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
+use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, BackupParams, BoxRunParams, Capability, ConfigSaveParams, DecisionGetParams,
-    DecisionListParams, DecisionNoteParams, DecisionResolveParams, DiagnoseBundle, DiagnoseParams,
-    DocumentShapeParams, EventsAckParams, EventsSinceParams, GcParams, InitializeParams,
-    InitializeResult, PackParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams,
-    RunRequest, RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult,
-    ScheduleNameParams, ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams,
-    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
-    WorkflowSaveResult, PROTOCOL_VERSION,
+    AckResult, AuditExportParams, BackupParams, BoxRunParams, Capability, ConfigSaveParams,
+    DecisionGetParams, DecisionListParams, DecisionNoteParams, DecisionResolveParams,
+    DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams,
+    GcParams, InitializeParams, InitializeResult, PackParams, PolicySaveParams, ProjectParams,
+    RunGrantParams, RunIdParams, RunListParams, RunRequest, RunResumeParams, RunStatsParams,
+    ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
+    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{DaemonStatusView, Page, RunChange, WorkflowPlace};
 use yunta_sandbox::env::SecretRedactor;
 
+use crate::audit::AuditLog;
 use crate::auth::{AuthContext, TokenStore};
+use crate::gateway::GatewayState;
 use crate::outbox::OutboxHub;
+use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
 use crate::voice::VoiceRing;
 
@@ -41,6 +44,9 @@ const BROADCAST_CAPACITY: usize = 256;
 /// Maximum daemon log lines kept in the in-memory diagnostic ring.
 const MAX_DIAGNOSE_LOG_LINES: usize = 200;
 
+/// Default Ed25519 signing seed byte used for deterministic server key initialization.
+const DEFAULT_POLICY_KEY_SEED_BYTE: u8 = 0x59;
+
 /// Stateless-per-request dispatcher backed by a shared [`yunta_engine::engine::Engine`].
 pub struct Dispatcher {
     engine: Arc<yunta_engine::engine::Engine>,
@@ -48,8 +54,12 @@ pub struct Dispatcher {
     tokens: Arc<TokenStore>,
     schedules: Arc<ScheduleStore>,
     outbox: Arc<OutboxHub>,
+    policy: Arc<PolicyManager>,
+    gateway: Arc<GatewayState>,
+    audit: Arc<AuditLog>,
     projects: Mutex<BTreeMap<String, String>>,
     draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
+    run_starters: Mutex<BTreeMap<String, String>>,
     daemon_log: Mutex<Vec<String>>,
     secrets: Mutex<Vec<String>>,
     requests_total: AtomicU64,
@@ -81,8 +91,15 @@ impl Dispatcher {
             tokens: Arc::new(TokenStore::new()),
             schedules: Arc::new(ScheduleStore::open(&schedules_path)),
             outbox: Arc::new(OutboxHub::new()),
+            policy: Arc::new(PolicyManager::new(
+                "yunta-org-key-1",
+                [DEFAULT_POLICY_KEY_SEED_BYTE; 32],
+            )),
+            gateway: Arc::new(GatewayState::new()),
+            audit: Arc::new(AuditLog::new()),
             projects: Mutex::new(projects),
             draft_prs: Mutex::new(BTreeMap::new()),
+            run_starters: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
             secrets: Mutex::new(Vec::new()),
             requests_total: AtomicU64::new(0),
@@ -119,6 +136,21 @@ impl Dispatcher {
         &self.outbox
     }
 
+    /// Returns the in-memory organization policy manager.
+    pub fn policy(&self) -> &Arc<PolicyManager> {
+        &self.policy
+    }
+
+    /// Returns the optional included model gateway state.
+    pub fn gateway(&self) -> &Arc<GatewayState> {
+        &self.gateway
+    }
+
+    /// Returns the separate protocol command audit log.
+    pub fn audit(&self) -> &Arc<AuditLog> {
+        &self.audit
+    }
+
     /// Registers a secret value so it is redacted from daemon logs and `daemon.diagnose` bundles.
     pub fn register_secret(&self, secret: String) {
         if let Ok(mut list) = self.secrets.lock() {
@@ -140,7 +172,12 @@ impl Dispatcher {
 
     fn redactor(&self) -> SecretRedactor {
         let vals = self.secrets.lock().map(|g| g.clone()).unwrap_or_default();
-        SecretRedactor::new(vals)
+        let patterns = self
+            .policy
+            .active_policy()
+            .map(|p| p.redaction_patterns)
+            .unwrap_or_default();
+        SecretRedactor::with_patterns(vals, &patterns)
     }
 
     /// Renders an OpenMetrics 0.0.4 text snapshot for `GET /metrics`.
@@ -199,9 +236,49 @@ impl Dispatcher {
     ) -> RpcResponse {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         let id = req.id.clone();
+        let now_ms = now_epoch_ms();
+        if req.method != "initialize" {
+            if let Err(err) = self.policy.check_rate_limit(&auth.actor_id, now_ms) {
+                self.audit.record(
+                    now_ms,
+                    &auth.actor_id,
+                    auth.role,
+                    surface,
+                    &req.method,
+                    false,
+                    Some(err.code),
+                    err.rule.clone(),
+                );
+                return RpcResponse::err(id, err);
+            }
+        }
         match self.dispatch(&req.method, req.params, surface, auth).await {
-            Ok(val) => RpcResponse::ok(id, val),
-            Err(err) => RpcResponse::err(id, err),
+            Ok(val) => {
+                self.audit.record(
+                    now_ms,
+                    &auth.actor_id,
+                    auth.role,
+                    surface,
+                    &req.method,
+                    true,
+                    None,
+                    None,
+                );
+                RpcResponse::ok(id, val)
+            }
+            Err(err) => {
+                self.audit.record(
+                    now_ms,
+                    &auth.actor_id,
+                    auth.role,
+                    surface,
+                    &req.method,
+                    false,
+                    Some(err.code),
+                    err.rule.clone(),
+                );
+                RpcResponse::err(id, err)
+            }
         }
     }
 
@@ -228,15 +305,25 @@ impl Dispatcher {
                         ),
                     ));
                 }
+                let active_policy = self.policy.active_policy();
+                let mut capabilities = vec![
+                    Capability::Remote,
+                    Capability::Schedules,
+                    Capability::Webhooks,
+                ];
+                if active_policy.as_ref().is_none_or(|p| p.metrics_allowed) {
+                    capabilities.push(Capability::Metrics);
+                }
+                if active_policy.is_some() {
+                    capabilities.push(Capability::Policy);
+                }
+                if self.gateway.is_enabled() {
+                    capabilities.push(Capability::Gateway);
+                }
                 to_val(InitializeResult {
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
-                    capabilities: vec![
-                        Capability::Remote,
-                        Capability::Schedules,
-                        Capability::Webhooks,
-                        Capability::Metrics,
-                    ],
+                    capabilities,
                     actor_id: auth.actor_id.clone(),
                     role: auth.role,
                 })
@@ -429,7 +516,16 @@ impl Dispatcher {
             }
             "run.start" => {
                 let p: RunRequest = parse_params(params)?;
+                let cfg = self.engine.load_config();
+                self.policy
+                    .check_run_start(&cfg, auth.remote, now_epoch_ms())?;
                 let run = self.engine.start_run(&p, actor).await?;
+                if let Ok(mut starters) = self.run_starters.lock() {
+                    starters.insert(run.id.to_string(), auth.actor_id.clone());
+                }
+                if auth.remote {
+                    self.maybe_publish_verified_check(&run);
+                }
                 self.record_run_public_events("run_started", &run);
                 self.publish_run_change(&run);
                 to_val(run)
@@ -490,6 +586,9 @@ impl Dispatcher {
             "run.sync" => {
                 let p: RunIdParams = parse_params(params)?;
                 let run = self.engine.sync_run(&p.run_id, actor).await?;
+                if auth.remote {
+                    self.maybe_publish_verified_check(&run);
+                }
                 self.record_run_public_events("pull_request_changed", &run);
                 self.publish_run_change(&run);
                 to_val(run)
@@ -551,7 +650,17 @@ impl Dispatcher {
             }
             "decision.resolve" => {
                 let p: DecisionResolveParams = parse_params(params)?;
+                let starter = self
+                    .run_starters
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(p.run_id.as_str()).cloned());
+                self.policy
+                    .check_decision_approver(starter.as_deref(), &auth.actor_id)?;
                 let run = self.engine.resolve_decision(&p, actor).await?;
+                if auth.remote {
+                    self.maybe_publish_verified_check(&run);
+                }
                 self.outbox.record(
                     "decision_resolved",
                     run.id.clone(),
@@ -768,7 +877,11 @@ impl Dispatcher {
             }
             "box.run" => {
                 let p: BoxRunParams = parse_params(params)?;
-                to_val(self.engine.box_run(&p.command).await?)
+                let mut res = self.engine.box_run(&p.command).await?;
+                let redactor = self.redactor();
+                res.stdout = redactor.redact(&res.stdout);
+                res.stderr = redactor.redact(&res.stderr);
+                to_val(res)
             }
             "token.create" => {
                 let p: TokenCreateParams = parse_params(params)?;
@@ -891,11 +1004,69 @@ impl Dispatcher {
                     detail: Some(p.name),
                 })
             }
+            "policy.status" => to_val(self.policy.status(self.gateway.is_enabled())?),
+            "policy.save" => {
+                let p: PolicySaveParams = parse_params(params)?;
+                let view = self.policy.save_policy(
+                    p.policy,
+                    now_epoch_ms(),
+                    p.ttl_ms,
+                    self.gateway.is_enabled(),
+                )?;
+                to_val(view)
+            }
+            "audit.export" => {
+                let p: AuditExportParams = parse_params(params)?;
+                to_val(self.audit.export(&p)?)
+            }
             other => Err(ProtocolError::invalid(
                 "unknown_method",
                 format!("method `{other}` is not supported"),
             )),
         }
+    }
+
+    fn maybe_publish_verified_check(&self, run: &yunta_protocol::views::RunView) {
+        if run.status != RunStatus::Finished {
+            return;
+        }
+        let Some(pr) = &run.pull_request else {
+            return;
+        };
+        let Some(receipt_digest) = &run.receipt else {
+            return;
+        };
+        let workflow_digest = self
+            .engine
+            .events_for_run(&run.id)
+            .ok()
+            .and_then(|events| {
+                events.into_iter().find_map(|ev| match ev.body {
+                    EventBody::RunCreated {
+                        workflow_digest, ..
+                    } => Some(workflow_digest.as_str().to_string()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        let head_sha = self
+            .engine
+            .forge()
+            .get_pull_request(pr.number)
+            .map(|rec| rec.head_sha)
+            .unwrap_or_default();
+        // best-effort: publish `yunta/verified` status check tied to exact commit, workflow, and receipt.
+        let _ = self.engine.forge().publish_commit_check(
+            pr.number,
+            &CommitCheckSpec {
+                sha: head_sha,
+                context: "yunta/verified".to_string(),
+                state: "success".to_string(),
+                description: format!("Verified receipt {} for {}", receipt_digest, run.workflow),
+                workflow_digest,
+                receipt_digest: receipt_digest.as_str().to_string(),
+            },
+        );
     }
 
     fn open_or_update_workflow_draft_pr(

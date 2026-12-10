@@ -81,6 +81,7 @@ yunta-bridge-slack = { path = "crates/bridge-slack" }
 yunta-testkit = { path = "crates/testkit" }
 
 base64 = "0.23"
+ed25519-compact = { version = "2", default-features = false }
 # 0.4.22 is the first release whose character class never matches `/` under
 # literal separators.
 globset = "0.4.22"

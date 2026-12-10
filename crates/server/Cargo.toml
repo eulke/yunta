@@ -8,6 +8,7 @@ publish = false
 description = "Local Unix-socket JSON-RPC 2.0 daemon, method dispatcher, in-memory voice ring, subscription fan-out, and graceful restart."
 
 [dependencies]
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
