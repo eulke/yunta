@@ -39,7 +39,9 @@ multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
 allow-workspace = true
-skip = []
+skip = [
+    { crate = "syn:2.0.119", reason = "ratatui-core (strum_macros) inside surco-tui requires syn 2 while serde, tokio, and ratatui instability use syn 3" },
+]
 
 [sources]
 unknown-registry = "deny"

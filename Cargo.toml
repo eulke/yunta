@@ -14,6 +14,8 @@ members = [
     "crates/server",
     "crates/client",
     "crates/render",
+    "crates/ui",
+    "crates/tui",
     "crates/mcp",
     "crates/testkit",
     "crates/cli",
@@ -35,6 +37,8 @@ default-members = [
     "crates/server",
     "crates/client",
     "crates/render",
+    "crates/ui",
+    "crates/tui",
     "crates/mcp",
     "crates/testkit",
     "crates/cli",
@@ -65,6 +69,8 @@ yunta-engine = { path = "crates/engine" }
 yunta-server = { path = "crates/server" }
 yunta-client = { path = "crates/client" }
 yunta-render = { path = "crates/render" }
+yunta-ui = { path = "crates/ui" }
+yunta-tui = { path = "crates/tui" }
 yunta-mcp = { path = "crates/mcp" }
 yunta-testkit = { path = "crates/testkit" }
 
@@ -86,6 +92,8 @@ surco-tokens = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90
 surco-core = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
 surco-cli = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129", default-features = false }
 surco-markdown = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
+surco-tui = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
+surco-test = { git = "https://github.com/eulke/surco", rev = "3507a10250c54d90ce190007bd9f6e2b5af7e129" }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
