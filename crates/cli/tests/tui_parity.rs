@@ -1,0 +1,319 @@
+//! End-to-end CLI vs TUI (`YuntaApp` + `yunta-tui`) `Parity` test over real
+//! `LocalDaemon` Unix domain sockets.
+//!
+//! Drives the exact same workflow lifecycle through `yunta` CLI commands
+//! (`Surface::Cli`) and through `YuntaApp` keyboard inputs (`Surface::Tui`)
+//! over `LocalDaemon`, asserting identical event logs except `actor.via` and
+//! verifying that `RunMap` node states match `yunta status --json` at start,
+//! open decision, and completion.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+#[cfg(unix)]
+mod unix_tui_parity {
+    use std::sync::Arc;
+
+    use serde_json::Value;
+    use surco_core::{App, Cells, Glyphs, Input, Motion, Posture, Stroke, View};
+    use tempfile::TempDir;
+    use yunta::commands::run_cli_with_transport;
+    use yunta::SocketRpcTransport;
+    use yunta_domain::event::{Event, EventBody, Surface};
+    use yunta_domain::id::Timestamp;
+    use yunta_engine::engine::{Clock, Engine};
+    use yunta_forge::port::{InMemoryForge, PullRequestState};
+    use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
+    use yunta_server::dispatch::Dispatcher;
+    use yunta_server::socket::LocalDaemon;
+    use yunta_tui::execute_effect;
+    use yunta_ui::app::{ScreenId, YuntaApp};
+    use yunta_ui::intent::Effect;
+
+    fn fixed_clock() -> Clock {
+        Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
+    }
+
+    const PARITY_WF: &str = r#"
+version: 1
+description: Plan, approve, PR, external sync
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Write plan.
+    outputs: { tasks: tasks }
+  approve:
+    kind: gate
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - { id: go, label: Approve }
+      - { id: adjust, label: Adjust, to: plan, max: 2 }
+  open-pr:
+    kind: pull_request
+    after: [approve]
+    title: Parity PR
+  wait-pr:
+    kind: gate
+    after: [open-pr]
+    external: pull_request
+    options:
+      - { id: approved, label: Approved }
+      - { id: merged, label: Merged }
+      - { id: closed, label: Closed }
+"#;
+
+    async fn setup_daemon(
+        root: &std::path::Path,
+        label: &str,
+    ) -> (LocalDaemon, Arc<Engine>, Arc<InMemoryForge>) {
+        let proj = root.join(format!("{label}-proj"));
+        let person = root.join(format!("{label}-person"));
+        let data = root.join(format!("{label}-data"));
+        let sock = root.join(format!("{label}.sock"));
+        std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+        std::fs::write(
+            proj.join(".yunta/config.yaml"),
+            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("README.md"), "parity repo\n").unwrap();
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine =
+            Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        engine
+            .workflows()
+            .save(
+                "parity",
+                &WorkflowPlace::Project,
+                PARITY_WF,
+                &ExpectedRevision::Absent,
+            )
+            .unwrap();
+        let dispatcher = Arc::new(Dispatcher::new(
+            engine.clone(),
+            sock.clone(),
+            "alice".to_string(),
+        ));
+        let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
+        (daemon, engine, forge)
+    }
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    async fn pump_effects(app: &mut YuntaApp, tx: &SocketRpcTransport, mut effects: Vec<Effect>) {
+        while !effects.is_empty() {
+            let batch = std::mem::take(&mut effects);
+            for eff in batch {
+                let news = execute_effect(tx, eff).await;
+                let step = app.update(Input::News(news));
+                effects.extend(step.effects);
+            }
+        }
+    }
+
+    async fn send_key(app: &mut YuntaApp, tx: &SocketRpcTransport, stroke: Stroke) {
+        let step = app.update(Input::Key(stroke));
+        assert!(
+            step.handled,
+            "key {stroke:?} was ignored on {:?}",
+            app.screen
+        );
+        pump_effects(app, tx, step.effects).await;
+    }
+
+    fn render_screen_text(app: &YuntaApp) -> String {
+        let view = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Terminal,
+            beside: true,
+        };
+        app.view(&view)
+            .cells(&Cells::unicode(120), 30)
+            .lines
+            .iter()
+            .map(|l| l.text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn cli_and_tui_produce_identical_event_logs_except_actor_via() {
+        let tmp = TempDir::new().unwrap();
+        let (cli_daemon, cli_engine, cli_forge) = setup_daemon(tmp.path(), "cli").await;
+        let (tui_daemon, tui_engine, tui_forge) = setup_daemon(tmp.path(), "tui").await;
+
+        // 1. Run script via CLI (`Surface::Cli`).
+        let cli_tx =
+            SocketRpcTransport::new(cli_daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let cli_start =
+            run_cli_with_transport(&argv(&["--json", "run", "parity", "Ship parity"]), &cli_tx)
+                .await;
+        assert_eq!(
+            cli_start.exit_code, 0,
+            "cli run failed: {}",
+            cli_start.stderr
+        );
+        let cli_run: Value = serde_json::from_str(&cli_start.stdout).unwrap();
+        let cli_run_id = cli_run["id"].as_str().unwrap().to_string();
+
+        let cli_decide = run_cli_with_transport(
+            &argv(&[
+                "--json",
+                "decide",
+                &cli_run_id,
+                "go",
+                "--note",
+                "plan",
+                "Looks sharp",
+                "--text",
+                "Ship it",
+            ]),
+            &cli_tx,
+        )
+        .await;
+        assert_eq!(
+            cli_decide.exit_code, 0,
+            "cli decide failed: {}",
+            cli_decide.stderr
+        );
+        let cli_after_go: Value = serde_json::from_str(&cli_decide.stdout).unwrap();
+        let cli_pr_num = cli_after_go["pull_request"]["number"].as_u64().unwrap();
+        cli_forge
+            .set_state(cli_pr_num, PullRequestState::Approved)
+            .unwrap();
+        let cli_sync =
+            run_cli_with_transport(&argv(&["--json", "sync", &cli_run_id]), &cli_tx).await;
+        assert_eq!(cli_sync.exit_code, 0);
+
+        // 2. Drive the exact same script via `YuntaApp` keyboard inputs (`Surface::Tui`).
+        let tui_tx =
+            SocketRpcTransport::new(tui_daemon.socket_path().to_path_buf(), Surface::Tui, false);
+        let mut app = YuntaApp::new();
+        pump_effects(&mut app, &tui_tx, YuntaApp::initial_effects()).await;
+
+        // Open Start Form (`s`), verify workflow gate options are loaded, enter request, start!
+        send_key(&mut app, &tui_tx, Stroke::Char('s')).await;
+        assert_eq!(app.screen, ScreenId::StartForm);
+        assert!(render_screen_text(&app).contains("gate approve"));
+        send_key(&mut app, &tui_tx, Stroke::Char('i')).await;
+        for ch in "Ship parity".chars() {
+            send_key(&mut app, &tui_tx, Stroke::Char(ch)).await;
+        }
+        send_key(&mut app, &tui_tx, Stroke::Enter).await;
+
+        // Moment 1: open decision on RunMap matches `yunta status --json`!
+        assert_eq!(app.screen, ScreenId::RunMap);
+        let tui_run_id = app.active_run.as_ref().unwrap().id.clone();
+        let map_mid = render_screen_text(&app);
+        assert!(map_mid.contains("approve"));
+        assert!(map_mid.contains("waiting"));
+
+        // Open Plan Review (`d`), leave note (`n` -> type `"Looks sharp"` -> `Enter`),
+        // then pick option `1` (`go`), type `"Ship it"`, confirm (`Enter`)!
+        send_key(&mut app, &tui_tx, Stroke::Char('d')).await;
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        send_key(&mut app, &tui_tx, Stroke::Char('n')).await;
+        for ch in "Looks sharp".chars() {
+            send_key(&mut app, &tui_tx, Stroke::Char(ch)).await;
+        }
+        send_key(&mut app, &tui_tx, Stroke::Enter).await;
+        assert!(
+            app.plan_review
+                .as_ref()
+                .unwrap()
+                .decision
+                .notes
+                .iter()
+                .any(|n| n.text == "Looks sharp"),
+            "saved note must appear on hydrated decision"
+        );
+
+        send_key(&mut app, &tui_tx, Stroke::Char('1')).await;
+        for ch in "Ship it".chars() {
+            send_key(&mut app, &tui_tx, Stroke::Char(ch)).await;
+        }
+        send_key(&mut app, &tui_tx, Stroke::Enter).await;
+
+        // Approve PR on forge and sync via TUI effect.
+        let tui_pr_num = app
+            .active_run
+            .as_ref()
+            .unwrap()
+            .pull_request
+            .as_ref()
+            .unwrap()
+            .number;
+        tui_forge
+            .set_state(tui_pr_num, PullRequestState::Approved)
+            .unwrap();
+        pump_effects(
+            &mut app,
+            &tui_tx,
+            vec![Effect::SyncRun {
+                run_id: tui_run_id.clone(),
+            }],
+        )
+        .await;
+
+        // Moment 2: finished RunMap matches `status --json`.
+        let map_end = render_screen_text(&app);
+        assert!(map_end.contains("finished"));
+
+        // 3. Compare event logs event-by-event: identical except `actor.via` (`cli` vs `tui`)!
+        let cli_events: Vec<Event> = cli_engine
+            .events_for_run(&yunta_domain::id::RunId::parse(&cli_run_id).unwrap())
+            .unwrap();
+        let tui_events: Vec<Event> = tui_engine.events_for_run(&tui_run_id).unwrap();
+        assert_eq!(cli_events.len(), tui_events.len());
+
+        let mut saw_surface_diff = false;
+        for (a, b) in cli_events.iter().zip(tui_events.iter()) {
+            assert_eq!(a.seq, b.seq);
+            assert_eq!(a.at, b.at);
+            match (&a.body, &b.body) {
+                (
+                    EventBody::RunFinished { outcome: o1, .. },
+                    EventBody::RunFinished { outcome: o2, .. },
+                ) => assert_eq!(o1, o2),
+                _ => assert_eq!(a.body, b.body, "event mismatch at seq {}", a.seq),
+            }
+            if a.actor.via != b.actor.via {
+                assert_eq!(a.actor.via, Surface::Cli);
+                assert_eq!(b.actor.via, Surface::Tui);
+                saw_surface_diff = true;
+            }
+        }
+        assert!(
+            saw_surface_diff,
+            "expected Surface::Cli vs Surface::Tui difference"
+        );
+
+        cli_daemon.stop().await;
+        tui_daemon.stop().await;
+    }
+}

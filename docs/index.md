@@ -11,6 +11,7 @@ This manual documents Yunta from product overview down to technical guarantees. 
 ## 2. Guides
 
 - [Writing Workflows](guides/writing-workflows.md) — workflow YAML structure, static check rules, and revision-checked compare-and-swap saves.
+- [Interactive Terminal Interface (TUI)](guides/tui.md) — full-screen Surco application, six screens, inline Plan Review notes, and two-step confirmations.
 - [Writing and Auditing Packs](guides/writing-packs.md) — pack manifests, lockfiles, auditing, and bundled `starter` and `fragua` packs.
 - [Recovery and Workspace Cleanup](guides/recovery.md) — daemon lifecycle, event-log projection rebuilds, resuming stopped runs, and garbage collection.
 

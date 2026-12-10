@@ -405,7 +405,9 @@ impl Piece for PlanDesk {
             out.push(to.cut(&Line::new().plain(row)));
         }
         out.push(Line::new());
-        out.push(to.cut(&Line::new().push(Tone::Running, &self.foot_prompt)));
+        for part in wrap_unbroken(&self.foot_prompt, to.width.cells()) {
+            out.push(Line::new().push(Tone::Running, part));
+        }
         out
     }
 
@@ -450,16 +452,20 @@ impl Piece for PlanDesk {
 
 impl LaysRegion for PlanDesk {
     fn lay(&self, to: &Cells, within: &Within<'_>) -> Paned {
-        let foot = to.cut(&Line::new().push(Tone::Running, &self.foot_prompt));
-        if within.rows <= 1 {
+        let foot_lines: Vec<Line> = wrap_unbroken(&self.foot_prompt, to.width.cells())
+            .into_iter()
+            .map(|part| Line::new().push(Tone::Running, part))
+            .collect();
+        let foot_rows = foot_lines.len().min(within.rows.max(1));
+        if within.rows <= foot_rows {
             return Paned {
-                lines: vec![foot],
+                lines: foot_lines.into_iter().take(within.rows).collect(),
                 caret: None,
-                laid: Laid::new(0, 1, self.body.len()),
+                laid: Laid::new(0, foot_rows, self.body.len()),
             };
         }
         let sep = usize::from(!within.close);
-        let body_budget = within.rows.saturating_sub(1 + sep);
+        let body_budget = within.rows.saturating_sub(foot_rows + sep);
         let all_body: Vec<Line> = std::iter::once(Line::new().push(Tone::Strong, &self.title))
             .chain(self.body.iter().map(|b| Line::new().plain(b)))
             .map(|l| to.cut(&l))
@@ -467,10 +473,10 @@ impl LaysRegion for PlanDesk {
         let kept = all_body.len().min(body_budget);
         let hidden = all_body.len().saturating_sub(kept);
         let mut out: Vec<Line> = all_body.iter().take(kept).cloned().collect();
-        if !within.close && out.len() + 1 < within.rows {
+        if !within.close && out.len() + foot_rows < within.rows {
             out.push(Line::new());
         }
-        out.push(foot);
+        out.extend(foot_lines);
         Paned {
             lines: out,
             caret: None,

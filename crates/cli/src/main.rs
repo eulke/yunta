@@ -1,6 +1,7 @@
 //! Yunta command-line binary, local daemon launcher, control MCP server, and
 //! internal confined session helpers (`session-bridge`, `sandbox-helper`).
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -24,6 +25,10 @@ async fn main() -> ExitCode {
             run_daemon_install(args.get(2..).unwrap_or(&[]))
         }
         Some("mcp") => run_mcp_stdio(args.get(1..).unwrap_or(&[])).await,
+        Some("tui") => run_tui_cmd(args.get(1..).unwrap_or(&[])).await,
+        None if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() => {
+            run_tui_cmd(&[]).await
+        }
         _ => run_client_command(&args).await,
     }
 }
@@ -84,6 +89,46 @@ async fn run_mcp_stdio(args: &[String]) -> ExitCode {
     {
         drop(socket);
         eprintln!("yunta mcp: specify `--server <url>` to connect from Windows");
+        ExitCode::from(1)
+    }
+}
+
+async fn run_tui_cmd(args: &[String]) -> ExitCode {
+    let (flags, _) = strip_global_flags(args);
+    let socket = flags
+        .socket
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    #[cfg(unix)]
+    {
+        let transport = std::sync::Arc::new(yunta::SocketRpcTransport::new(
+            socket,
+            yunta_domain::event::Surface::Tui,
+            true,
+        ));
+        let handle = tokio::runtime::Handle::current();
+        let color = flags.color;
+        let res =
+            tokio::task::spawn_blocking(move || yunta_tui::run_tui(transport, handle, color)).await;
+        match res {
+            Ok(Ok(_)) => ExitCode::SUCCESS,
+            Ok(Err(err)) => {
+                eprintln!("yunta tui: {err}");
+                ExitCode::from(1)
+            }
+            Err(err) => {
+                eprintln!("yunta tui: {err}");
+                ExitCode::from(1)
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        drop((socket, flags));
+        eprintln!("yunta tui: specify `--server <url>` to connect from Windows");
         ExitCode::from(1)
     }
 }

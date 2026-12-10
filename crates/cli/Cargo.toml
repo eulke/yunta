@@ -19,6 +19,8 @@ yunta-domain.workspace = true
 yunta-mcp.workspace = true
 yunta-protocol.workspace = true
 yunta-render.workspace = true
+yunta-tui.workspace = true
+yunta-ui.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 yunta-client = { workspace = true, features = ["socket"] }
@@ -28,6 +30,7 @@ yunta-sandbox.workspace = true
 yunta-server.workspace = true
 
 [dev-dependencies]
+surco-test.workspace = true
 tempfile.workspace = true
 
 [lints]

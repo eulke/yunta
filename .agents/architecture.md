@@ -19,9 +19,11 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-server` | Local `0600` Unix-socket daemon, dispatcher, subscriptions, and `VoiceRing` | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-client` | Transport-free `ClientCore` (`wasm32`-ready) and Unix-socket client (`socket` feature) | `protocol` |
 | `yunta-render` | Single prose glossary, Yunta Surco pieces, proof-file folding, `Stories`, and `Doc` builders (`wasm32`-ready) | `domain`, `protocol` |
+| `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Review Desk, 6 screens, `Stories`, `wasm32`-ready) | `domain`, `protocol`, `client`, `render` |
+| `yunta-tui` | Thin terminal host (`surco_tui::run` + `DaemonPerformer`, no custom loop or drawing) | `protocol`, `client`, `ui` |
 | `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `client`, `render` |
 | `yunta-testkit` | Compiled protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), `TestToolServer`, and `DriverContract` | `domain`, `contract`, `sandbox`, `providers` |
-| `yunta` | CLI binary, daemon auto-start, `mcp`, and `session-bridge`/`sandbox-helper` (daemon/sandbox under `cfg(unix)`) | `domain`, `protocol`, `client`, `render`, `mcp` |
+| `yunta` | CLI binary, TUI launch, daemon auto-start, `mcp`, and `session-bridge`/`sandbox-helper` (daemon/sandbox under `cfg(unix)`) | `domain`, `protocol`, `client`, `render`, `ui`, `tui`, `mcp` |
 | `xtask` | `deps`, `smells`, `docs`, `schema`, `packs`, `quick`, `phase`, `canary`, and `.github/workflows/ci.yml` generator | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries

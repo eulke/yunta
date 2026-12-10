@@ -149,3 +149,14 @@ impl yunta_mcp::McpTransport for SocketRpcTransport {
         Box::pin(async move { self.call_inner(method, params).await })
     }
 }
+
+#[cfg(unix)]
+impl yunta_tui::TuiTransport for SocketRpcTransport {
+    fn invoke<'a>(
+        &'a self,
+        method: Method,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        Box::pin(async move { self.call_inner(method, params).await })
+    }
+}
