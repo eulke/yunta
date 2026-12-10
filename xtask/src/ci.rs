@@ -15,6 +15,7 @@ use crate::workspace_root;
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Os {
     Linux,
+    LinuxDesktop,
     MacOs,
     Windows,
 }
@@ -23,6 +24,7 @@ impl Os {
     fn runner(self) -> &'static str {
         match self {
             Self::Linux => "ubuntu-26.04",
+            Self::LinuxDesktop => "ubuntu-24.04",
             Self::MacOs => "macos-latest",
             Self::Windows => "windows-latest",
         }
@@ -30,7 +32,7 @@ impl Os {
 
     fn matches_host(self) -> bool {
         match self {
-            Self::Linux => cfg!(target_os = "linux"),
+            Self::Linux | Self::LinuxDesktop => cfg!(target_os = "linux"),
             Self::MacOs => cfg!(target_os = "macos"),
             Self::Windows => cfg!(target_os = "windows"),
         }
@@ -38,7 +40,7 @@ impl Os {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Linux => "linux",
+            Self::Linux | Self::LinuxDesktop => "linux",
             Self::MacOs => "macos",
             Self::Windows => "windows",
         }
@@ -280,7 +282,7 @@ pub(crate) const JOBS: &[Job] = &[
     },
     Job {
         id: "desktop-linux",
-        os: Os::Linux,
+        os: Os::LinuxDesktop,
         timeout_minutes: 30,
         extra_targets: "",
         steps: &[

@@ -457,10 +457,18 @@ mod unix_contract {
             "expected >= 4 denied requests, got {}",
             stats.denied_requests
         );
-        assert!(
-            TcpStream::connect(("127.0.0.1", port)).await.is_err(),
-            "proxy listener must refuse connections after close"
-        );
+        // On Linux, connecting to a freshly unbound ephemeral port on loopback can
+        // select that same port as the client source port (TCP simultaneous
+        // self-connect). Hold any self-connected socket open and retry once so the
+        // kernel must choose a distinct source port.
+        let closed = match TcpStream::connect(("127.0.0.1", port)).await {
+            Err(_) => true,
+            Ok(self_conn) if self_conn.local_addr().ok() == self_conn.peer_addr().ok() => {
+                TcpStream::connect(("127.0.0.1", port)).await.is_err()
+            }
+            Ok(_) => false,
+        };
+        assert!(closed, "proxy listener must refuse connections after close");
         upstream_task.abort();
     }
 
