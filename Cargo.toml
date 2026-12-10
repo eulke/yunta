@@ -94,7 +94,7 @@ ed25519-compact = { version = "2", default-features = false }
 # literal separators.
 globset = "0.4.22"
 indexmap = { version = "2", features = ["serde"] }
-nix = { version = "0.32", features = ["signal", "process"] }
+nix = { version = "0.32", features = ["signal", "process", "socket"] }
 proptest = "1"
 regex = "1"
 rusqlite = { version = "0.43", default-features = false }
