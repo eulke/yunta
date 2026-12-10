@@ -180,9 +180,66 @@ jobs:
       - name: test Windows client crates and HTTP transport
         run: cargo test -p yunta-client --features https --locked && cargo test -p yunta-ui --locked && cargo test -p yunta --lib --locked
 
+  desktop-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: clippy yunta-desktop on macOS
+        run: cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: test and build yunta-desktop on macOS
+        run: cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked
+
+  desktop-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: install Linux desktop libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends at-spi2-core build-essential dbus-x11 libasound2-dev libclang-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xauth xvfb
+
+      - name: clippy, test, and smoke-run yunta-desktop on Linux (Xvfb)
+        run: cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked && LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x820x24' dbus-run-session -- env SURCO_DESKTOP_QUIT_AFTER_MS=2000 timeout --kill-after=5s 30s ./crates/desktop/target/debug/yunta-desktop
+
+  desktop-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: ""
+          rustflags: ""
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: clippy, test, and build yunta-desktop on Windows
+        run: cargo clippy --manifest-path crates/desktop/Cargo.toml --all-targets --locked -- -D warnings && cargo test --manifest-path crates/desktop/Cargo.toml --locked && cargo build --manifest-path crates/desktop/Cargo.toml --bin yunta-desktop --locked
+
   ok:
     if: always()
-    needs: [lint, test-linux, test-linux-container, test-macos, web, windows-client]
+    needs: [lint, test-linux, test-linux-container, test-macos, web, windows-client, desktop-macos, desktop-linux, desktop-windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

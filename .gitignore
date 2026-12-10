@@ -1,4 +1,5 @@
 /target
+/crates/desktop/target
 
 # What a run distils into the knowledge layer is the run's, never a doc of the tree.
 /.yunta/knowledge/

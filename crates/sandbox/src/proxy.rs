@@ -236,6 +236,7 @@ impl EgressProxy {
                     }
                 }
             }
+            drop(listener);
         });
 
         Ok(Self {
@@ -284,6 +285,7 @@ impl EgressProxy {
                     }
                 }
             }
+            drop(listener);
         });
 
         Ok(Self {

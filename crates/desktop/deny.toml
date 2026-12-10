@@ -1,0 +1,54 @@
+# cargo-deny configuration for `yunta-desktop` (native desktop sub-workspace).
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained notice for ttf-parser pulled transitively by surco-desktop font stack" },
+    { id = "RUSTSEC-2026-0370", reason = "unmaintained notice for zbus_names pulled transitively by surco-desktop linux accessibility" },
+    { id = "RUSTSEC-2026-0371", reason = "unmaintained notice for zvariant pulled transitively by surco-desktop linux accessibility" },
+    { id = "RUSTSEC-2026-0372", reason = "unmaintained notice for zvariant_derive pulled transitively by surco-desktop linux accessibility" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "BSD-2-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "MIT-0",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "Zlib",
+    "NCSA",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+allow-workspace = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/eulke/surco",
+    "https://github.com/zed-industries/gpui",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/xim-rs.git",
+]

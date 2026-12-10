@@ -5,10 +5,12 @@
 //! - `plan_review`: Interactive Plan Review Desk state machine, note passage selection, and 2-step confirmation.
 //! - `editor`: Visual and keyboard workflow editor ([`editor::WorkflowEditorState`]) over span-preserving YAML edits.
 //! - `workspace_views`: 3-layer calm workspace destinations (`Today`, `Work`, `Health`, `Knowledge`, 3-scope `Settings`) and evidence drawer state.
+//! - `desktop_state`: `Posture::Desktop` single-foreground session continuity, drawer focus restoration, non-destructive notification routing, and file handoff.
 //! - `app`: [`app::YuntaApp`] implementing [`surco_core::App`] across Terminal, Web, and Desktop postures.
 //! - `stories`: Seeded [`stories::ScreenStory`] catalog for guards, golden matrix checks, and frame benchmarks.
 
 pub mod app;
+pub mod desktop_state;
 pub mod editor;
 pub mod intent;
 pub mod plan_review;
