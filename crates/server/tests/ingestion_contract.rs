@@ -116,14 +116,16 @@ async fn setup_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String, Stri
     (tmp, dispatcher, server, endpoint, admin_tok)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
     let (_tmp, _dispatcher, _server, endpoint, token) = setup_server().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(50));
 
     let mut handles = Vec::with_capacity(50);
     for idx in 0..50usize {
         let ep = endpoint.clone();
         let tok = token.clone();
+        let bar = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
             let mut client = HttpClient::connect(&ep, &tok, "bridge", "0.1.0", Surface::Bridge)
                 .await
@@ -152,6 +154,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 },
                 callback: None,
             };
+            bar.wait().await;
             let t0 = Instant::now();
             let res: IngestionSubmitResult = client
                 .call(

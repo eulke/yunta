@@ -570,11 +570,6 @@ impl Engine {
             },
         };
         self.append_event(&created)?;
-        if let Ok(store) = self.store.lock() {
-            // best-effort: record workflow blob reachability for garbage collection.
-            let _ =
-                store.record_object_ref(ObjectRefOwner::Run, candidate_run_id.as_str(), &wf_digest);
-        }
         if let Some(req_txt) = request_text {
             if let Ok(mut map) = self.requests.lock() {
                 map.insert(candidate_run_id.clone(), req_txt);
