@@ -1,13 +1,11 @@
 name: Release
 
-# Merging a pull request that bumps `[workspace.package].version` in
-# `Cargo.toml` publishes `v<version>` when no GitHub release exists for it yet.
+# Publishes `v<version>` from `[workspace.package].version` in `Cargo.toml`
+# when dispatched manually and no GitHub release exists for that tag yet.
 # The GitHub release is the single source of truth; downstream channels
 # (GHCR container images, Homebrew tap, install.sh verification) consume its
 # built archives and never recompile from source.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
