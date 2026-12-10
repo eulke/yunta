@@ -20388,13 +20388,75 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `config.check`.",
+        "properties": {
+          "path": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ConfigCheckParams",
         "type": "object"
       },
       "result_schema": {
+        "$defs": {
+          "WorkflowDiagnosticView": {
+            "description": "One diagnostic from `workflow.check`.",
+            "properties": {
+              "fix": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "rule": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "rule",
+              "message",
+              "fix"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "AnyValue"
+        "description": "Static workflow check report returned by `workflow.check`.",
+        "properties": {
+          "diagnostics": {
+            "items": {
+              "$ref": "#/$defs/WorkflowDiagnosticView"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "diagnostics"
+        ],
+        "title": "WorkflowCheckView",
+        "type": "object"
       }
     },
     {

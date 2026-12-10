@@ -3,9 +3,13 @@
 //! session helpers.
 //!
 //! Its map:
-//! - `commands`: CLI argument parsing, protocol method routing, and Surco terminal rendering.
+//! - `cli`: Complete `clap` command tree and `clap_complete` shell completions.
+//! - `help`: Grouped root help template and Surco-styled argument parsing.
+//! - `commands`: Protocol method routing and TTY-aware Surco terminal rendering.
 
+pub mod cli;
 pub mod commands;
+pub mod help;
 
 use std::future::Future;
 use std::path::PathBuf;

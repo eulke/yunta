@@ -4,7 +4,8 @@
 //! obtain their prose from this module so wording never drifts across interfaces.
 
 use surco_core::components::{
-    Fields, Fix, Heading, Note as SurcoNote, Problem, Prose, Section, Severity,
+    Cell, Column, Fields, Fix, Heading, Holds, Note as SurcoNote, Problem, Prose, Row, Section,
+    Severity, Table,
 };
 use surco_core::diagram::Diagram;
 use surco_core::{Doc, Line, Mark, Tone};
@@ -16,7 +17,10 @@ use yunta_protocol::views::{
     VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
 };
 
+use crate::method_views::workflow_place_label;
 use crate::pieces::{plowed_step, NodeRow, NodeRows, Ribbon, RunEntry, Runs};
+
+pub use crate::method_views::render_method_result;
 
 /// Renders a single [`RunView`] as a status page with ribbon, node map, open
 /// decisions, delivery verdicts, pull request, and usage facts.
@@ -190,20 +194,27 @@ pub fn render_run_list(runs: &[RunView]) -> Doc {
     Doc::new().with(Runs { groups })
 }
 
-/// Renders the discoverable workflows list.
+/// Renders the discoverable workflows list in aligned columns.
 #[must_use]
 pub fn render_workflow_list(items: &[WorkflowSummaryView]) -> Doc {
     if items.is_empty() {
         return Doc::new().with(Prose::new("No workflows found."));
     }
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "Workflows"));
+    let mut table = Table::new(vec![
+        Column::new("Workflow", Holds::Id),
+        Column::new("Layer", Holds::Words),
+        Column::new("Nodes", Holds::Figure),
+        Column::new("Description", Holds::Prose),
+    ]);
     for wf in items {
-        sec = sec.with(Fields::new().push_if(
-            &wf.name,
-            format!("{} ({} nodes)", wf.description, wf.node_count),
-        ));
+        table = table.row(Row::new(vec![
+            Cell::toned(Tone::Strong, &wf.name),
+            Cell::toned(Tone::Muted, workflow_place_label(&wf.place)),
+            Cell::plain(wf.node_count.to_string()),
+            Cell::plain(&wf.description),
+        ]));
     }
-    Doc::new().with(sec)
+    Doc::new().with(Heading::new("Workflows")).with(table)
 }
 
 /// Renders a workflow's inputs, gates, and revision metadata for `yunta show`.
@@ -235,6 +246,24 @@ pub fn render_workflow_check(report: &WorkflowCheckView) -> Doc {
         return Doc::new().with(Prose::new("Workflow check passed with zero diagnostics."));
     }
     let mut doc = Doc::new().with(Heading::new("Workflow check failed"));
+    for d in &report.diagnostics {
+        doc = doc.with(
+            Problem::new(Severity::Error, format!("[{}] {}", d.rule, d.message))
+                .fix(Fix::said(&d.fix)),
+        );
+    }
+    doc
+}
+
+/// Renders configuration check diagnostics for `yunta check --config`.
+#[must_use]
+pub fn render_config_check(report: &WorkflowCheckView) -> Doc {
+    if report.ok {
+        return Doc::new().with(Prose::new(
+            "Configuration check passed with zero diagnostics.",
+        ));
+    }
+    let mut doc = Doc::new().with(Heading::new("Configuration check failed"));
     for d in &report.diagnostics {
         doc = doc.with(
             Problem::new(Severity::Error, format!("[{}] {}", d.rule, d.message))
@@ -405,38 +434,58 @@ pub fn render_daemon_status(status: &DaemonStatusView) -> Doc {
     )
 }
 
-/// Renders installed packs (`yunta pack list`).
+/// Renders installed packs in aligned columns (`yunta pack list`).
 #[must_use]
 pub fn render_pack_list(packs: &[PackSummary]) -> Doc {
     if packs.is_empty() {
         return Doc::new().with(Prose::new("No packs installed."));
     }
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "Installed packs"));
+    let mut table = Table::new(vec![
+        Column::new("Pack", Holds::Id),
+        Column::new("Version", Holds::Words),
+        Column::new("Publisher", Holds::Words),
+        Column::new("Source", Holds::Rest),
+    ]);
     for p in packs {
-        sec = sec.with(Fields::new().push_if(
-            &p.name,
-            format!("v{} by {} ({})", p.version, p.publisher, p.source),
-        ));
+        table = table.row(Row::new(vec![
+            Cell::toned(Tone::Strong, &p.name),
+            Cell::plain(format!("v{}", p.version)),
+            Cell::toned(Tone::Muted, &p.publisher),
+            Cell::plain(&p.source),
+        ]));
     }
-    Doc::new().with(sec)
+    Doc::new().with(Heading::new("Installed packs")).with(table)
 }
 
-/// Renders provider CLI availability and host policies (`yunta provider status`).
+/// Renders provider CLI availability and host policies in aligned columns (`yunta provider status`).
 #[must_use]
 pub fn render_provider_list(providers: &[ProviderStatusView]) -> Doc {
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "Providers"));
+    if providers.is_empty() {
+        return Doc::new().with(Prose::new("No providers configured."));
+    }
+    let mut table = Table::new(vec![
+        Column::new("Provider", Holds::Id),
+        Column::new("State", Holds::State),
+        Column::new("Binary", Holds::Words),
+        Column::new("Hosts", Holds::Prose),
+    ]);
     for p in providers {
-        let state = if p.available { "available" } else { "missing" };
-        sec = sec.with(Fields::new().push_if(
-            &p.id,
-            format!(
-                "{state} (binary: {}, hosts: {})",
-                p.binary,
-                p.hosts.join(", ")
-            ),
+        let (mark, state, tone) = if p.available {
+            (Mark::Done, "available", Tone::Done)
+        } else {
+            (Mark::Absent, "missing", Tone::Muted)
+        };
+        table = table.row(Row::marked(
+            mark,
+            vec![
+                Cell::toned(Tone::Strong, &p.id),
+                Cell::toned(tone, state),
+                Cell::plain(&p.binary),
+                Cell::plain(p.hosts.join(", ")),
+            ],
         ));
     }
-    Doc::new().with(sec)
+    Doc::new().with(Heading::new("Providers")).with(table)
 }
 
 /// Renders a structured [`ProtocolError`] with its rule and actionable fix.

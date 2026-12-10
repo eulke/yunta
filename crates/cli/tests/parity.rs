@@ -336,4 +336,90 @@ nodes:
         cli_daemon.stop().await;
         mcp_daemon.stop().await;
     }
+
+    #[tokio::test]
+    async fn cli_init_check_config_and_pack_discovery_work_end_to_end() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _forge) = setup_daemon(tmp.path(), "init-cfg").await;
+        let tx = SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+
+        // `yunta init --force` installs bundled starter pack and writes valid config.
+        let init = run_cli_with_transport(&argv(&["init", "--force"]), &tx).await;
+        assert_eq!(init.exit_code, 0, "init failed: {}", init.stderr);
+        assert!(
+            init.stdout.contains("Project initialized")
+                && !init.stdout.trim_start().starts_with('{'),
+            "expected Surco rendered output, got: {}",
+            init.stdout
+        );
+
+        // `yunta list` discovers starter pack workflows in aligned Surco output.
+        let list = run_cli_with_transport(&argv(&["list"]), &tx).await;
+        assert_eq!(list.exit_code, 0, "list failed: {}", list.stderr);
+        assert!(
+            list.stdout.contains("yunta/fix"),
+            "list output: {}",
+            list.stdout
+        );
+        assert!(
+            list.stdout.contains("yunta/review"),
+            "list output: {}",
+            list.stdout
+        );
+        assert!(
+            !list.stdout.trim_start().starts_with('{'),
+            "list must not dump raw JSON"
+        );
+
+        // `yunta check --config <valid>` passes, and `yunta check --config <invalid>` fails!
+        let valid_cfg = engine.project_root().join(".yunta/config.yaml");
+        let ok = run_cli_with_transport(
+            &argv(&["check", "--config", valid_cfg.to_str().unwrap()]),
+            &tx,
+        )
+        .await;
+        assert_eq!(ok.exit_code, 0, "valid config check failed: {}", ok.stderr);
+
+        let bad_cfg = tmp.path().join("bad-config.yaml");
+        std::fs::write(&bad_cfg, "version: 99\nunknown_key: true\n").unwrap();
+        let bad = run_cli_with_transport(
+            &argv(&["check", "--config", bad_cfg.to_str().unwrap()]),
+            &tx,
+        )
+        .await;
+        assert_eq!(
+            bad.exit_code, 1,
+            "invalid config must fail check; stdout={}, stderr={}",
+            bad.stdout, bad.stderr
+        );
+
+        // `yunta project add/show/remove` round-trips real arguments.
+        let add =
+            run_cli_with_transport(&argv(&["project", "add", "alpha", "/tmp/alpha"]), &tx).await;
+        assert_eq!(add.exit_code, 0, "project add failed: {}", add.stderr);
+        let show = run_cli_with_transport(&argv(&["project", "show", "alpha"]), &tx).await;
+        assert_eq!(show.exit_code, 0, "project show failed: {}", show.stderr);
+        assert!(
+            show.stdout.contains("/tmp/alpha"),
+            "show output: {}",
+            show.stdout
+        );
+        let rm = run_cli_with_transport(&argv(&["project", "remove", "alpha"]), &tx).await;
+        assert_eq!(rm.exit_code, 0, "project remove failed: {}", rm.stderr);
+
+        // `yunta config show` renders Surco output, never raw JSON.
+        let cfg_show = run_cli_with_transport(&argv(&["config", "show"]), &tx).await;
+        assert_eq!(
+            cfg_show.exit_code, 0,
+            "config show failed: {}",
+            cfg_show.stderr
+        );
+        assert!(
+            !cfg_show.stdout.trim_start().starts_with('{'),
+            "config show must render Surco output, not raw JSON: {}",
+            cfg_show.stdout
+        );
+
+        daemon.stop().await;
+    }
 }

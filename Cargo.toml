@@ -89,6 +89,8 @@ yunta-bridge-slack = { path = "crates/bridge-slack" }
 yunta-testkit = { path = "crates/testkit" }
 
 base64 = "0.22"
+clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions", "color"] }
+clap_complete = "4"
 ed25519-compact = { version = "2", default-features = false }
 # 0.4.22 is the first release whose character class never matches `/` under
 # literal separators.
@@ -108,6 +110,7 @@ surco-core = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-cli = { git = "https://github.com/eulke/surco", tag = "v0.2.1", default-features = false }
 surco-markdown = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-tui = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+surco-tty = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-web = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-test = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 tempfile = "3"

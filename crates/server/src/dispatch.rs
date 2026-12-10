@@ -18,10 +18,10 @@ use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
-    BoxRunParams, Capability, ConfigSaveParams, DecisionGetParams, DecisionListParams,
-    DecisionNoteParams, DecisionResolveParams, DeploymentStatusParams, DiagnoseBundle,
-    DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams, GcParams,
-    IngestionSubmitParams, InitializeParams, InitializeResult, InitiativeDefineParams,
+    BoxRunParams, Capability, ConfigCheckParams, ConfigSaveParams, DecisionGetParams,
+    DecisionListParams, DecisionNoteParams, DecisionResolveParams, DeploymentStatusParams,
+    DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams,
+    GcParams, IngestionSubmitParams, InitializeParams, InitializeResult, InitiativeDefineParams,
     InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
     KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
     LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
@@ -35,7 +35,10 @@ use yunta_protocol::methods::{
     WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
-use yunta_protocol::views::{DaemonStatusView, Page, RunChange, WorkflowPlace};
+use yunta_protocol::views::{
+    DaemonStatusView, ExpectedRevision, Page, RunChange, WorkflowCheckView, WorkflowDiagnosticView,
+    WorkflowPlace,
+};
 use yunta_sandbox::env::SecretRedactor;
 
 use crate::audit::AuditLog;
@@ -360,10 +363,10 @@ impl Dispatcher {
             }
             "project.init" => {
                 let p: ProjectParams = parse_params(params)?;
-                self.engine.workflows().init_project(p.force)?;
+                let detail = self.engine.init_project(p.force)?;
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(self.engine.project_root().display().to_string()),
+                    detail: Some(detail),
                 })
             }
             "project.list" => {
@@ -839,28 +842,134 @@ impl Dispatcher {
                 );
                 to_val(models)
             }
-            "config.get" | "config.check" => {
+            "config.get" => {
                 let cfg = self.engine.load_config();
                 to_val(cfg)
             }
+            "config.check" => {
+                let p: ConfigCheckParams = parse_params(params)?;
+                let scope = match p.scope.as_deref() {
+                    Some("machine") => yunta_domain::config::ConfigScope::Machine,
+                    Some("organization" | "org") => yunta_domain::config::ConfigScope::Organization,
+                    Some("person") => yunta_domain::config::ConfigScope::Person,
+                    Some("project") | None => yunta_domain::config::ConfigScope::Project,
+                    Some(other) => {
+                        return Err(ProtocolError::invalid(
+                            "config_scope",
+                            format!("unsupported config scope `{other}`; expected `project`, `person`, `organization`, or `machine`"),
+                        ));
+                    }
+                };
+                let mut diagnostics = Vec::new();
+                if let Some(src) = p.source {
+                    if let Err(err) = yunta_domain::config::parse_config(&src, scope) {
+                        diagnostics.push(WorkflowDiagnosticView {
+                            rule: err.rule.to_string(),
+                            message: err.message,
+                            fix: err
+                                .fix
+                                .unwrap_or_else(|| "fix configuration YAML syntax or key".into()),
+                        });
+                    }
+                } else if let Some(raw_path) = p.path {
+                    let target = PathBuf::from(&raw_path);
+                    let resolved = if target.is_absolute() {
+                        target
+                    } else {
+                        self.engine.project_root().join(target)
+                    };
+                    let src = tokio::fs::read_to_string(&resolved).await.map_err(|e| {
+                        ProtocolError::not_found("config", &format!("{}: {e}", resolved.display()))
+                    })?;
+                    if let Err(err) = yunta_domain::config::parse_config(&src, scope) {
+                        diagnostics.push(WorkflowDiagnosticView {
+                            rule: err.rule.to_string(),
+                            message: err.message,
+                            fix: err
+                                .fix
+                                .unwrap_or_else(|| "fix configuration YAML syntax or key".into()),
+                        });
+                    }
+                } else {
+                    for (cfg_path, layer_scope) in [
+                        (
+                            self.engine.person_root().join("config.yaml"),
+                            yunta_domain::config::ConfigScope::Person,
+                        ),
+                        (
+                            self.engine.project_root().join(".yunta/config.yaml"),
+                            yunta_domain::config::ConfigScope::Project,
+                        ),
+                    ] {
+                        if tokio::fs::try_exists(&cfg_path).await.unwrap_or(false) {
+                            if let Ok(src) = tokio::fs::read_to_string(&cfg_path).await {
+                                if let Err(err) =
+                                    yunta_domain::config::parse_config(&src, layer_scope)
+                                {
+                                    diagnostics.push(WorkflowDiagnosticView {
+                                        rule: err.rule.to_string(),
+                                        message: format!("{}: {}", cfg_path.display(), err.message),
+                                        fix: err.fix.unwrap_or_else(|| {
+                                            "fix configuration YAML syntax or key".into()
+                                        }),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                to_val(WorkflowCheckView {
+                    ok: diagnostics.is_empty(),
+                    diagnostics,
+                })
+            }
             "config.save" => {
                 let p: ConfigSaveParams = parse_params(params)?;
-                let _parsed = yunta_domain::config::parse_config(
-                    &p.source,
-                    yunta_domain::config::ConfigScope::Project,
-                )
-                .map_err(|e| ProtocolError::invalid("config_parse", e.to_string()))?;
-                let path = self.engine.project_root().join(".yunta/config.yaml");
+                let (scope, path) = match p.scope.as_str() {
+                    "person" => (
+                        yunta_domain::config::ConfigScope::Person,
+                        self.engine.person_root().join("config.yaml"),
+                    ),
+                    "project" => (
+                        yunta_domain::config::ConfigScope::Project,
+                        self.engine.project_root().join(".yunta/config.yaml"),
+                    ),
+                    other => {
+                        return Err(ProtocolError::invalid(
+                            "config_scope",
+                            format!("unsupported config scope `{other}`; expected `project` or `person`"),
+                        ));
+                    }
+                };
+                let _parsed = yunta_domain::config::parse_config(&p.source, scope)
+                    .map_err(|e| ProtocolError::invalid("config_parse", e.to_string()))?;
+                if let ExpectedRevision::Revision { sha256 } = &p.expected {
+                    let current = tokio::fs::read(&path)
+                        .await
+                        .ok()
+                        .map(|bytes| yunta_engine::workflows::sha256_hex(&bytes));
+                    if current.as_deref() != Some(sha256.as_str()) {
+                        return Err(ProtocolError::conflict(
+                            "stale_revision",
+                            json!({ "found": current }),
+                            "config file changed on disk; reload and retry save",
+                        ));
+                    }
+                }
                 if let Some(parent) = path.parent() {
                     tokio::fs::create_dir_all(parent).await.map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
                     })?;
                 }
-                tokio::fs::write(&path, p.source.as_bytes())
+                let tmp = path.with_extension("yaml.tmp");
+                tokio::fs::write(&tmp, p.source.as_bytes())
                     .await
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
                     })?;
+                tokio::fs::rename(&tmp, &path).await.map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                })?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(path.display().to_string()),

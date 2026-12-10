@@ -84,6 +84,7 @@ const COMMAND_NODE_TIMEOUT_SECS: u64 = 120;
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
 pub struct Engine {
     project_root: PathBuf,
+    person_root: PathBuf,
     data_dir: PathBuf,
     store: Mutex<SqliteStore>,
     blobs: Arc<LocalBlobStore>,
@@ -123,7 +124,7 @@ impl Engine {
         let workspace = WorkspaceManager::new(project_root.clone(), data_dir.join("worktrees"))
             .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), person_root.clone());
-        let packs = PackManager::new(project_root.clone(), person_root);
+        let packs = PackManager::new(project_root.clone(), person_root.clone());
         let knowledge = Arc::new(KnowledgeRegistry::new(
             project_root.clone(),
             data_dir.join("knowledge-mirrors"),
@@ -139,6 +140,7 @@ impl Engine {
 
         Ok(Self {
             project_root,
+            person_root,
             data_dir,
             store: Mutex::new(store),
             blobs,
@@ -164,6 +166,26 @@ impl Engine {
     /// Returns the project root path.
     pub fn project_root(&self) -> &Path {
         &self.project_root
+    }
+
+    /// Returns the person layer root directory (`~/.yunta`).
+    pub fn person_root(&self) -> &Path {
+        &self.person_root
+    }
+
+    /// Initializes `.yunta/config.yaml`, `.yunta/workflows/`, and the bundled `starter` pack.
+    pub fn init_project(&self, force: bool) -> Result<String, ProtocolError> {
+        let init = self.workflows.init_project(force)?;
+        let starter = self.packs.install_bundled_starter(force)?;
+        Ok(format!(
+            "{} (provider: {}/{}, test: `{}`, pack: {}@{})",
+            self.project_root.display(),
+            init.provider,
+            init.model,
+            init.test_command,
+            starter.name,
+            starter.version
+        ))
     }
 
     /// Returns the daemon data directory path (holding `yunta.db`, `objects/`, `worktrees/`).
