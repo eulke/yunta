@@ -117,6 +117,38 @@ impl Engine {
         &self.project_root
     }
 
+    /// Returns the daemon data directory path (holding `yunta.db`, `objects/`, `worktrees/`).
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Returns the forge integration port used for pull requests and draft workflow edits.
+    pub fn forge(&self) -> &Arc<dyn ForgePort> {
+        &self.forge
+    }
+
+    /// Returns the raw project configuration YAML text (empty when no config file exists).
+    pub fn raw_config_text(&self) -> String {
+        std::fs::read_to_string(self.project_root.join(".yunta/config.yaml")).unwrap_or_default()
+    }
+
+    /// Creates a consistent live SQLite backup (via `VACUUM INTO`) and copies the
+    /// content-addressed `objects/` tree into `destination_dir`.
+    pub fn backup(&self, destination_dir: &Path) -> Result<PathBuf, ProtocolError> {
+        std::fs::create_dir_all(destination_dir).map_err(io_err)?;
+        let db_dest = destination_dir.join("yunta.db");
+        {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store.backup(&db_dest).map_err(store_err)?;
+        }
+        let objects_src = self.data_dir.join("objects");
+        let objects_dest = destination_dir.join("objects");
+        if objects_src.exists() {
+            copy_dir_recursive(&objects_src, &objects_dest).map_err(io_err)?;
+        }
+        Ok(destination_dir.to_path_buf())
+    }
+
     /// Returns the workflow store handle.
     pub fn workflows(&self) -> &WorkflowStore {
         &self.workflows
@@ -1431,6 +1463,21 @@ impl Engine {
     pub fn digest_hex(bytes: &[u8]) -> String {
         sha256_hex(bytes)
     }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
 }
 
 fn lock_err() -> ProtocolError {

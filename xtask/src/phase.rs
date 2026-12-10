@@ -8,7 +8,9 @@ use std::process::Command;
 use crate::{deps, docs, packs, schema, smells, workspace_root};
 
 /// Available verification stages.
-const STAGES: &[&str] = &["base", "domain", "sandbox", "engine", "tui", "all"];
+const STAGES: &[&str] = &[
+    "base", "domain", "sandbox", "engine", "tui", "server", "all",
+];
 
 /// Runs the requested verification stage without cleaning `target/`.
 pub fn run(stage: &str) -> Result<(), String> {
@@ -45,12 +47,15 @@ pub fn run(stage: &str) -> Result<(), String> {
     )?;
     run_tests(&root)?;
 
-    if matches!(stage, "engine" | "tui" | "all") {
+    if matches!(stage, "engine" | "tui" | "server" | "all") {
         packs::run()?;
     }
 
-    if matches!(stage, "domain" | "sandbox" | "engine" | "tui" | "all") {
-        let wasm_crates: &[&str] = if matches!(stage, "tui" | "all") {
+    if matches!(
+        stage,
+        "domain" | "sandbox" | "engine" | "tui" | "server" | "all"
+    ) {
+        let wasm_crates: &[&str] = if matches!(stage, "tui" | "server" | "all") {
             &[
                 "yunta-domain",
                 "yunta-protocol",

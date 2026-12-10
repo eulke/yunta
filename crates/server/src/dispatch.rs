@@ -1,9 +1,11 @@
 //! Protocol method dispatcher wiring every [`yunta_protocol::methods::Method`]
-//! to [`yunta_engine::engine::Engine`] and broadcasting subscription updates.
+//! to [`yunta_engine::engine::Engine`], role-based authorization, persistent
+//! schedules, outward public events, and subscription broadcast.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::de::DeserializeOwned;
@@ -11,27 +13,46 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use yunta_domain::event::{Actor, RunStatus, Surface};
+use yunta_forge::port::PullRequestSpec;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, BoxRunParams, ConfigSaveParams, DecisionGetParams, DecisionListParams,
-    DecisionNoteParams, DecisionResolveParams, DocumentShapeParams, GcParams, InitializeParams,
-    InitializeResult, PackParams, ProjectParams, Role, RunGrantParams, RunIdParams, RunListParams,
-    RunRequest, RunResumeParams, RunStatsParams, SessionMessageParams, SubscribeParams,
-    SubscribeResult, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
-    WorkflowSaveParams, WorkflowSaveResult, PROTOCOL_VERSION,
+    AckResult, BackupParams, BoxRunParams, Capability, ConfigSaveParams, DecisionGetParams,
+    DecisionListParams, DecisionNoteParams, DecisionResolveParams, DiagnoseBundle, DiagnoseParams,
+    DocumentShapeParams, EventsAckParams, EventsSinceParams, GcParams, InitializeParams,
+    InitializeResult, PackParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams,
+    RunRequest, RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult,
+    ScheduleNameParams, ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams,
+    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
+    WorkflowSaveResult, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
-use yunta_protocol::views::{DaemonStatusView, Page, RunChange};
+use yunta_protocol::views::{DaemonStatusView, Page, RunChange, WorkflowPlace};
+use yunta_sandbox::env::SecretRedactor;
 
+use crate::auth::{AuthContext, TokenStore};
+use crate::outbox::OutboxHub;
+use crate::schedules::ScheduleStore;
 use crate::voice::VoiceRing;
 
 /// Capacity of the broadcast channel pushing subscription notifications to connected clients.
 const BROADCAST_CAPACITY: usize = 256;
 
+/// Maximum daemon log lines kept in the in-memory diagnostic ring.
+const MAX_DIAGNOSE_LOG_LINES: usize = 200;
+
 /// Stateless-per-request dispatcher backed by a shared [`yunta_engine::engine::Engine`].
 pub struct Dispatcher {
     engine: Arc<yunta_engine::engine::Engine>,
     voice: VoiceRing,
+    tokens: Arc<TokenStore>,
+    schedules: Arc<ScheduleStore>,
+    outbox: Arc<OutboxHub>,
+    projects: Mutex<BTreeMap<String, String>>,
+    draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
+    daemon_log: Mutex<Vec<String>>,
+    secrets: Mutex<Vec<String>>,
+    requests_total: AtomicU64,
     started_at: Instant,
     socket_path: PathBuf,
     actor_id: String,
@@ -48,9 +69,23 @@ impl Dispatcher {
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (shutdown_tx, _) = broadcast::channel(8);
+        let schedules_path = engine.data_dir().join("schedules.json");
+        let mut projects = BTreeMap::new();
+        projects.insert(
+            "default".to_string(),
+            engine.project_root().display().to_string(),
+        );
         Self {
             engine,
             voice: VoiceRing::new(),
+            tokens: Arc::new(TokenStore::new()),
+            schedules: Arc::new(ScheduleStore::open(&schedules_path)),
+            outbox: Arc::new(OutboxHub::new()),
+            projects: Mutex::new(projects),
+            draft_prs: Mutex::new(BTreeMap::new()),
+            daemon_log: Mutex::new(Vec::new()),
+            secrets: Mutex::new(Vec::new()),
+            requests_total: AtomicU64::new(0),
             started_at: Instant::now(),
             socket_path,
             actor_id,
@@ -69,6 +104,76 @@ impl Dispatcher {
         &self.voice
     }
 
+    /// Returns the SHA-256 hashed bearer token store.
+    pub fn tokens(&self) -> &Arc<TokenStore> {
+        &self.tokens
+    }
+
+    /// Returns the persistent schedule registry.
+    pub fn schedules(&self) -> &Arc<ScheduleStore> {
+        &self.schedules
+    }
+
+    /// Returns the outward public event stream and webhook hub.
+    pub fn outbox(&self) -> &Arc<OutboxHub> {
+        &self.outbox
+    }
+
+    /// Registers a secret value so it is redacted from daemon logs and `daemon.diagnose` bundles.
+    pub fn register_secret(&self, secret: String) {
+        if let Ok(mut list) = self.secrets.lock() {
+            list.push(secret);
+        }
+    }
+
+    /// Appends one daemon diagnostic log line after applying the active secret redactor.
+    pub fn append_log(&self, line: &str) {
+        let redactor = self.redactor();
+        let clean = redactor.redact(line);
+        if let Ok(mut log) = self.daemon_log.lock() {
+            if log.len() >= MAX_DIAGNOSE_LOG_LINES {
+                log.remove(0);
+            }
+            log.push(clean);
+        }
+    }
+
+    fn redactor(&self) -> SecretRedactor {
+        let vals = self.secrets.lock().map(|g| g.clone()).unwrap_or_default();
+        SecretRedactor::new(vals)
+    }
+
+    /// Renders an OpenMetrics 0.0.4 text snapshot for `GET /metrics`.
+    #[must_use]
+    pub fn render_openmetrics(&self) -> String {
+        let runs = self.engine.list_runs().unwrap_or_default();
+        let live = runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Running)
+            .count();
+        let waiting = runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Waiting)
+            .count();
+        let total_reqs = self.requests_total.load(Ordering::Relaxed);
+        let failed_wh = self.outbox.total_failed_deliveries();
+        format!(
+            "# HELP yunta_rpc_requests_total Total JSON-RPC requests handled.\n\
+             # TYPE yunta_rpc_requests_total counter\n\
+             yunta_rpc_requests_total {total_reqs}\n\
+             # HELP yunta_runs_active Active running workflow runs.\n\
+             # TYPE yunta_runs_active gauge\n\
+             yunta_runs_active {live}\n\
+             # HELP yunta_runs_waiting Workflow runs waiting on decisions.\n\
+             # TYPE yunta_runs_waiting gauge\n\
+             yunta_runs_waiting {waiting}\n\
+             # HELP yunta_webhook_failed_deliveries_total Dead-lettered webhook deliveries.\n\
+             # TYPE yunta_webhook_failed_deliveries_total counter\n\
+             yunta_webhook_failed_deliveries_total {failed_wh}\n\
+             # EOF\n"
+        )
+    }
+
     /// Subscribes to server-wide subscription notifications.
     pub fn subscribe_notifications(&self) -> broadcast::Receiver<RpcNotification> {
         self.events_tx.subscribe()
@@ -79,22 +184,36 @@ impl Dispatcher {
         self.shutdown_tx.subscribe()
     }
 
-    /// Handles one [`RpcRequest`] for a caller connected over `surface` and returns its [`RpcResponse`].
+    /// Handles one local [`RpcRequest`] over `surface` using local `Admin` privileges.
     pub async fn handle(&self, req: RpcRequest, surface: Surface) -> RpcResponse {
+        let auth = AuthContext::local_admin(self.actor_id.clone());
+        self.handle_with_auth(req, surface, &auth).await
+    }
+
+    /// Handles one [`RpcRequest`] under explicit [`AuthContext`] privileges.
+    pub async fn handle_with_auth(
+        &self,
+        req: RpcRequest,
+        surface: Surface,
+        auth: &AuthContext,
+    ) -> RpcResponse {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
         let id = req.id.clone();
-        match self.dispatch(&req.method, req.params, surface).await {
+        match self.dispatch(&req.method, req.params, surface, auth).await {
             Ok(val) => RpcResponse::ok(id, val),
             Err(err) => RpcResponse::err(id, err),
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch(
         &self,
         method: &str,
         params: Value,
         surface: Surface,
+        auth: &AuthContext,
     ) -> Result<Value, ProtocolError> {
-        let actor = Actor::person(self.actor_id.clone(), surface);
+        let actor = Actor::person(auth.actor_id.clone(), surface);
 
         match method {
             "initialize" => {
@@ -112,9 +231,14 @@ impl Dispatcher {
                 to_val(InitializeResult {
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
-                    capabilities: Vec::new(),
-                    actor_id: self.actor_id.clone(),
-                    role: Role::Admin,
+                    capabilities: vec![
+                        Capability::Remote,
+                        Capability::Schedules,
+                        Capability::Webhooks,
+                        Capability::Metrics,
+                    ],
+                    actor_id: auth.actor_id.clone(),
+                    role: auth.role,
                 })
             }
             "subscribe" => {
@@ -139,14 +263,59 @@ impl Dispatcher {
                     detail: Some(self.engine.project_root().display().to_string()),
                 })
             }
-            "project.list" => to_val(Page {
-                items: vec![self.engine.project_root().display().to_string()],
-                next_cursor: None,
-            }),
-            "project.add" | "project.remove" | "project.get" => to_val(AckResult {
-                ok: true,
-                detail: Some(self.engine.project_root().display().to_string()),
-            }),
+            "project.list" => {
+                let items: Vec<String> = self
+                    .projects
+                    .lock()
+                    .map(|g| g.iter().map(|(k, v)| format!("{k}={v}")).collect())
+                    .unwrap_or_default();
+                to_val(Page {
+                    items,
+                    next_cursor: None,
+                })
+            }
+            "project.add" => {
+                let p: ProjectParams = parse_params(params)?;
+                let name = p.name.unwrap_or_else(|| "default".to_string());
+                let path = p
+                    .path
+                    .unwrap_or_else(|| self.engine.project_root().display().to_string());
+                if let Ok(mut g) = self.projects.lock() {
+                    g.insert(name.clone(), path.clone());
+                }
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(format!("{name}={path}")),
+                })
+            }
+            "project.remove" => {
+                let p: ProjectParams = parse_params(params)?;
+                let name = p.name.ok_or_else(|| {
+                    ProtocolError::invalid("missing_name", "pass `name` to remove a project")
+                })?;
+                let removed = self.projects.lock().ok().and_then(|mut g| g.remove(&name));
+                if removed.is_none() {
+                    return Err(ProtocolError::not_found("project", &name));
+                }
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(name),
+                })
+            }
+            "project.get" => {
+                let p: ProjectParams = parse_params(params)?;
+                let name = p.name.unwrap_or_else(|| "default".to_string());
+                let found = self
+                    .projects
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(&name).cloned())
+                    .ok_or_else(|| ProtocolError::not_found("project", &name))?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(found),
+                })
+            }
             "workflow.list" => {
                 let items = self.engine.workflows().list()?;
                 to_val(Page {
@@ -195,6 +364,37 @@ impl Dispatcher {
             }
             "workflow.save" => {
                 let p: WorkflowSaveParams = parse_params(params)?;
+                if auth.remote {
+                    if p.place == WorkflowPlace::Person {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Refused,
+                            Some("remote_person_workflow_forbidden"),
+                            "remote servers have no personal workflow layer; save to `project` to open a draft pull request",
+                        ));
+                    }
+                    let cfg = self.engine.load_config();
+                    let report = self.engine.workflows().check_source(&p.source, &cfg);
+                    if !report.ok {
+                        let summary = report
+                            .diagnostics
+                            .iter()
+                            .map(|d| d.message.as_str())
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        return Err(ProtocolError::invalid(
+                            "workflow_invalid",
+                            format!(
+                                "workflow failed validation before opening draft PR: {summary}"
+                            ),
+                        ));
+                    }
+                    let rev = self.open_or_update_workflow_draft_pr(&p.name, &p.source)?;
+                    return to_val(WorkflowSaveResult {
+                        name: p.name,
+                        place: p.place,
+                        revision: rev,
+                    });
+                }
                 let rev =
                     self.engine
                         .workflows()
@@ -230,6 +430,7 @@ impl Dispatcher {
             "run.start" => {
                 let p: RunRequest = parse_params(params)?;
                 let run = self.engine.start_run(&p, actor).await?;
+                self.record_run_public_events("run_started", &run);
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -254,18 +455,29 @@ impl Dispatcher {
             "run.stop" => {
                 let p: RunIdParams = parse_params(params)?;
                 let run = self.engine.stop_run(&p.run_id, actor)?;
+                self.outbox.record(
+                    "run_stopped",
+                    run.id.clone(),
+                    json!({ "workflow": run.workflow.as_str() }),
+                );
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.resume" => {
                 let p: RunResumeParams = parse_params(params)?;
                 let run = self.engine.resume_run(&p, actor).await?;
+                self.record_run_public_events("run_resumed", &run);
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.close" => {
                 let p: RunIdParams = parse_params(params)?;
                 let run = self.engine.close_run(&p.run_id, actor)?;
+                self.outbox.record(
+                    "run_closed",
+                    run.id.clone(),
+                    json!({ "workflow": run.workflow.as_str() }),
+                );
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -278,6 +490,7 @@ impl Dispatcher {
             "run.sync" => {
                 let p: RunIdParams = parse_params(params)?;
                 let run = self.engine.sync_run(&p.run_id, actor).await?;
+                self.record_run_public_events("pull_request_changed", &run);
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -339,6 +552,15 @@ impl Dispatcher {
             "decision.resolve" => {
                 let p: DecisionResolveParams = parse_params(params)?;
                 let run = self.engine.resolve_decision(&p, actor).await?;
+                self.outbox.record(
+                    "decision_resolved",
+                    run.id.clone(),
+                    json!({
+                        "decision_id": p.decision_id.as_str(),
+                        "option": p.option.as_str(),
+                    }),
+                );
+                self.record_run_public_events("decision_resolved", &run);
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -374,7 +596,7 @@ impl Dispatcher {
                 let summary = self
                     .engine
                     .packs()
-                    .add_from_dir(std::path::Path::new(&src), p.global)?;
+                    .add_from_dir(Path::new(&src), p.global)?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{}@{}", summary.name, summary.version)),
@@ -498,6 +720,44 @@ impl Dispatcher {
                     detail: Some("projections rebuilt from event log".to_string()),
                 })
             }
+            "daemon.backup" => {
+                let p: BackupParams = parse_params(params)?;
+                let dest = self.engine.backup(Path::new(&p.destination))?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(dest.display().to_string()),
+                })
+            }
+            "daemon.diagnose" => {
+                let p: DiagnoseParams = parse_params(params)?;
+                let redactor = self.redactor();
+                let backend = yunta_sandbox::probe::probe_sandbox(false)
+                    .map(|r| r.backend.as_str().to_string())
+                    .unwrap_or_else(|_| "unavailable".to_string());
+                let raw_cfg = self.engine.raw_config_text();
+                let config_redacted = redactor.redact(&raw_cfg);
+                let daemon_log_tail: Vec<String> = self
+                    .daemon_log
+                    .lock()
+                    .map(|g| g.iter().map(|line| redactor.redact(line)).collect())
+                    .unwrap_or_default();
+                let run_event_kinds = if let Some(run_id) = p.run_id {
+                    self.engine
+                        .events_for_run(&run_id)?
+                        .into_iter()
+                        .map(|ev| ev.body.kind_name().to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                to_val(DiagnoseBundle {
+                    version: env!("CARGO_PKG_VERSION").to_string(),
+                    sandbox_backend: backend,
+                    config_redacted,
+                    daemon_log_tail,
+                    run_event_kinds,
+                })
+            }
             "daemon.stop" | "daemon.restart" => {
                 // best-effort: notify daemon accept loop to shut down cleanly.
                 let _ = self.shutdown_tx.send(());
@@ -510,10 +770,220 @@ impl Dispatcher {
                 let p: BoxRunParams = parse_params(params)?;
                 to_val(self.engine.box_run(&p.command).await?)
             }
+            "token.create" => {
+                let p: TokenCreateParams = parse_params(params)?;
+                let created = self.tokens.create(&p)?;
+                self.register_secret(created.token.clone());
+                to_val(created)
+            }
+            "token.list" => {
+                let items = self.tokens.list()?;
+                to_val(Page {
+                    items,
+                    next_cursor: None,
+                })
+            }
+            "token.revoke" => {
+                let p: TokenRevokeParams = parse_params(params)?;
+                self.tokens.revoke(&p.id)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(p.id),
+                })
+            }
+            "schedule.list" => {
+                let items = self.schedules.list()?;
+                to_val(Page {
+                    items,
+                    next_cursor: None,
+                })
+            }
+            "schedule.set" => {
+                let p: ScheduleSetParams = parse_params(params)?;
+                let entry = self.schedules.set(&p)?;
+                to_val(entry)
+            }
+            "schedule.remove" => {
+                let p: ScheduleNameParams = parse_params(params)?;
+                self.schedules.remove(&p.name)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(p.name),
+                })
+            }
+            "schedule.fire" => {
+                let p: ScheduleFireParams = parse_params(params)?;
+                let fire_at_ms = p.fire_at_ms.unwrap_or_else(now_epoch_ms);
+                let Some(entry) = self.schedules.claim_slot(&p.name, fire_at_ms)? else {
+                    return to_val(ScheduleFireResult {
+                        fired: false,
+                        skipped_reason: Some("already_fired".to_string()),
+                        run_id: None,
+                    });
+                };
+                if entry.overlap == ScheduleOverlap::Skip {
+                    let has_live = self
+                        .engine
+                        .list_runs()?
+                        .iter()
+                        .any(|r| r.workflow.as_str() == entry.workflow && !r.status.is_final());
+                    if has_live {
+                        return to_val(ScheduleFireResult {
+                            fired: false,
+                            skipped_reason: Some("overlap_skip".to_string()),
+                            run_id: None,
+                        });
+                    }
+                }
+                let req = RunRequest {
+                    workflow: entry.workflow.clone(),
+                    request: Some(format!(
+                        "scheduled firing of `{}` at {fire_at_ms}",
+                        entry.name
+                    )),
+                    inputs: BTreeMap::new(),
+                    gates: BTreeMap::new(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: BTreeMap::new(),
+                    idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
+                };
+                let run = self.engine.start_run(&req, actor).await?;
+                self.record_run_public_events("run_started", &run);
+                self.publish_run_change(&run);
+                to_val(ScheduleFireResult {
+                    fired: true,
+                    skipped_reason: None,
+                    run_id: Some(run.id),
+                })
+            }
+            "events.since" => {
+                let p: EventsSinceParams = parse_params(params)?;
+                to_val(self.outbox.since(&p)?)
+            }
+            "events.ack" => {
+                let p: EventsAckParams = parse_params(params)?;
+                self.outbox.ack(&p.reader, p.cursor)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(format!("{}@{}", p.reader, p.cursor)),
+                })
+            }
+            "webhook.list" => {
+                let items = self.outbox.list_webhooks()?;
+                to_val(Page {
+                    items,
+                    next_cursor: None,
+                })
+            }
+            "webhook.set" => {
+                let p: WebhookSetParams = parse_params(params)?;
+                self.register_secret(p.secret.clone());
+                let entry = self.outbox.set_webhook(&p)?;
+                to_val(entry)
+            }
+            "webhook.remove" => {
+                let p: WebhookNameParams = parse_params(params)?;
+                self.outbox.remove_webhook(&p.name)?;
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(p.name),
+                })
+            }
             other => Err(ProtocolError::invalid(
                 "unknown_method",
                 format!("method `{other}` is not supported"),
             )),
+        }
+    }
+
+    fn open_or_update_workflow_draft_pr(
+        &self,
+        workflow_name: &str,
+        source: &str,
+    ) -> Result<String, ProtocolError> {
+        let branch = format!("yunta/workflow/{workflow_name}");
+        let title = format!("Update workflow `{workflow_name}`");
+        let body = format!(
+            "Draft pull request proposing changes to `.yunta/workflows/{workflow_name}.yaml`.\n\n```yaml\n{source}\n```"
+        );
+        let head_sha = yunta_engine::engine::Engine::digest_hex(source.as_bytes());
+
+        let existing_num = self
+            .draft_prs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(workflow_name).map(|(_, n)| *n));
+
+        let pr = if let Some(num) = existing_num {
+            self.engine
+                .forge()
+                .update_pull_request(num, Some(&title), Some(&body), Some(&head_sha))
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
+                })?
+        } else {
+            let opened = self
+                .engine
+                .forge()
+                .open_pull_request(
+                    &PullRequestSpec {
+                        head_branch: branch.clone(),
+                        base_branch: "main".to_string(),
+                        title,
+                        body,
+                        draft: true,
+                    },
+                    &head_sha,
+                )
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string())
+                })?;
+            if let Ok(mut g) = self.draft_prs.lock() {
+                g.insert(workflow_name.to_string(), (branch, opened.number));
+            }
+            opened
+        };
+        Ok(format!("draft-pr#{}", pr.number))
+    }
+
+    fn record_run_public_events(&self, trigger: &str, run: &yunta_protocol::views::RunView) {
+        if trigger == "run_started" {
+            self.outbox.record(
+                "run_started",
+                run.id.clone(),
+                json!({ "workflow": run.workflow.as_str() }),
+            );
+        }
+        for dec in &run.decisions {
+            if dec.open {
+                self.outbox.record(
+                    "decision_opened",
+                    run.id.clone(),
+                    json!({
+                        "decision_id": dec.id.as_str(),
+                        "node": dec.node.as_str(),
+                    }),
+                );
+            }
+        }
+        if let Some(pr) = &run.pull_request {
+            self.outbox.record(
+                "pull_request_opened",
+                run.id.clone(),
+                json!({ "number": pr.number, "url": pr.url }),
+            );
+        }
+        if run.status == RunStatus::Finished {
+            self.outbox.record(
+                "run_finished",
+                run.id.clone(),
+                json!({
+                    "workflow": run.workflow.as_str(),
+                    "outcome": run.outcome,
+                }),
+            );
         }
     }
 
@@ -533,6 +1003,13 @@ impl Dispatcher {
         // best-effort: no subscribers may be attached.
         let _ = self.events_tx.send(notif);
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
 }
 
 fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {

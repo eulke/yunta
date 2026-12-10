@@ -110,7 +110,21 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::DaemonStop => Some("daemon stop"),
         Method::DaemonGc => Some("gc"),
         Method::DaemonRebuild => Some("doctor --rebuild"),
+        Method::DaemonBackup => Some("backup"),
+        Method::DaemonDiagnose => Some("diagnose"),
         Method::BoxRun => Some("doctor --box"),
+        Method::TokenCreate => Some("token create"),
+        Method::TokenList => Some("token list"),
+        Method::TokenRevoke => Some("token revoke"),
+        Method::ScheduleList => Some("schedule list"),
+        Method::ScheduleSet => Some("schedule set"),
+        Method::ScheduleRemove => Some("schedule remove"),
+        Method::ScheduleFire => Some("schedule fire"),
+        Method::EventsSince => Some("events --public"),
+        Method::EventsAck => Some("events ack"),
+        Method::WebhookList => Some("webhook list"),
+        Method::WebhookSet => Some("webhook set"),
+        Method::WebhookRemove => Some("webhook remove"),
     }
 }
 
@@ -121,10 +135,11 @@ pub struct GlobalFlags {
     pub color: ColorWhen,
     pub socket: Option<String>,
     pub server: Option<String>,
+    pub token: Option<String>,
 }
 
-/// Strips global client flags (`--json`, `--color`, `--socket`, `--server`) from
-/// `args` and returns `(flags, remaining_args)`.
+/// Strips global client flags (`--json`, `--color`, `--socket`, `--server`, `--token`)
+/// from `args` and returns `(flags, remaining_args)`.
 #[must_use]
 pub fn strip_global_flags(args: &[String]) -> (GlobalFlags, Vec<String>) {
     let mut flags = GlobalFlags {
@@ -132,6 +147,7 @@ pub fn strip_global_flags(args: &[String]) -> (GlobalFlags, Vec<String>) {
         color: ColorWhen::Auto,
         socket: None,
         server: None,
+        token: None,
     };
     let mut rest = Vec::new();
     let mut i = 0;
@@ -176,6 +192,14 @@ pub fn strip_global_flags(args: &[String]) -> (GlobalFlags, Vec<String>) {
             "--server" => {
                 if let Some(val) = args.get(i + 1) {
                     flags.server = Some(val.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--token" => {
+                if let Some(val) = args.get(i + 1) {
+                    flags.token = Some(val.clone());
                     i += 2;
                 } else {
                     i += 1;
@@ -334,7 +358,34 @@ pub async fn run_cli_with_transport(
         "sync" => run_id_method(Method::RunSync, "sync", sub, &flags, transport).await,
         "receipt" => run_id_method(Method::RunReceipt, "receipt", sub, &flags, transport).await,
         "verify" => run_id_method(Method::RunVerify, "verify", sub, &flags, transport).await,
-        "events" => run_id_method(Method::RunEvents, "events", sub, &flags, transport).await,
+        "events" => handle_events(sub, &flags, transport).await,
+        "token" => handle_token(sub, &flags, transport).await,
+        "schedule" => handle_schedule(sub, &flags, transport).await,
+        "webhook" => handle_webhook(sub, &flags, transport).await,
+        "backup" => {
+            let Some(dest) = sub.first() else {
+                return CliOutput::err("yunta backup: missing `<destination>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::DaemonBackup,
+                json!({ "destination": dest }),
+                &flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "diagnose" => {
+            let run_id = sub.first().cloned();
+            exec_and_render(
+                Method::DaemonDiagnose,
+                json!({ "run_id": run_id }),
+                &flags,
+                transport,
+                None,
+            )
+            .await
+        }
         "grant" => handle_grant(sub, &flags, transport).await,
         "resume" => handle_resume(sub, &flags, transport).await,
         "stats" => handle_stats(sub, &flags, transport).await,
@@ -373,6 +424,211 @@ pub async fn run_cli_with_transport(
             }
         }
         other => CliOutput::err(format!("yunta: unknown command `{other}`\n"), 2),
+    }
+}
+
+async fn handle_events(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    if sub.first().map(String::as_str) == Some("ack") {
+        let (Some(reader), Some(cursor_s)) = (sub.get(1), sub.get(2)) else {
+            return CliOutput::err(
+                "yunta events ack: usage: yunta events ack <reader> <cursor>\n".into(),
+                2,
+            );
+        };
+        let Ok(cursor) = cursor_s.parse::<u64>() else {
+            return CliOutput::err(
+                format!("yunta events ack: invalid cursor `{cursor_s}`\n"),
+                2,
+            );
+        };
+        return exec_and_render(
+            Method::EventsAck,
+            json!({ "reader": reader, "cursor": cursor }),
+            flags,
+            transport,
+            None,
+        )
+        .await;
+    }
+    if sub.iter().any(|a| a == "--public") {
+        let mut since: Option<u64> = None;
+        let mut reader: Option<String> = None;
+        let mut i = 0;
+        while i < sub.len() {
+            match sub.get(i).map(String::as_str) {
+                Some("--since") => {
+                    if let Some(v) = sub.get(i + 1).and_then(|s| s.parse::<u64>().ok()) {
+                        since = Some(v);
+                    }
+                    i += 2;
+                }
+                Some("--reader") => {
+                    reader = sub.get(i + 1).cloned();
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        return exec_and_render(
+            Method::EventsSince,
+            json!({ "since": since, "reader": reader }),
+            flags,
+            transport,
+            None,
+        )
+        .await;
+    }
+    run_id_method(Method::RunEvents, "events", sub, flags, transport).await
+}
+
+async fn handle_token(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    match sub.first().map(String::as_str).unwrap_or("list") {
+        "list" => exec_and_render(Method::TokenList, json!({}), flags, transport, None).await,
+        "create" => {
+            let Some(name) = sub.get(1) else {
+                return CliOutput::err(
+                    "yunta token create: usage: yunta token create <name> [--role <role>]\n".into(),
+                    2,
+                );
+            };
+            let mut role = "viewer".to_string();
+            let mut i = 2;
+            while i < sub.len() {
+                if sub.get(i).map(String::as_str) == Some("--role") {
+                    if let Some(v) = sub.get(i + 1) {
+                        role = v.clone();
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            exec_and_render(
+                Method::TokenCreate,
+                json!({ "name": name, "role": role }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "revoke" => {
+            let Some(id) = sub.get(1) else {
+                return CliOutput::err("yunta token revoke: missing `<id>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::TokenRevoke,
+                json!({ "id": id }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(format!("yunta token: unknown subcommand `{other}`\n"), 2),
+    }
+}
+
+async fn handle_schedule(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    match sub.first().map(String::as_str).unwrap_or("list") {
+        "list" => exec_and_render(Method::ScheduleList, json!({}), flags, transport, None).await,
+        "set" => {
+            let (Some(name), Some(workflow), Some(cron)) = (sub.get(1), sub.get(2), sub.get(3))
+            else {
+                return CliOutput::err(
+                    "yunta schedule set: usage: yunta schedule set <name> <workflow> <cron>\n"
+                        .into(),
+                    2,
+                );
+            };
+            exec_and_render(
+                Method::ScheduleSet,
+                json!({ "name": name, "workflow": workflow, "cron": cron }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "remove" => {
+            let Some(name) = sub.get(1) else {
+                return CliOutput::err("yunta schedule remove: missing `<name>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::ScheduleRemove,
+                json!({ "name": name }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "fire" => {
+            let Some(name) = sub.get(1) else {
+                return CliOutput::err("yunta schedule fire: missing `<name>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::ScheduleFire,
+                json!({ "name": name }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(format!("yunta schedule: unknown subcommand `{other}`\n"), 2),
+    }
+}
+
+async fn handle_webhook(
+    sub: &[String],
+    flags: &GlobalFlags,
+    transport: &dyn CliTransport,
+) -> CliOutput {
+    match sub.first().map(String::as_str).unwrap_or("list") {
+        "list" => exec_and_render(Method::WebhookList, json!({}), flags, transport, None).await,
+        "set" => {
+            let (Some(name), Some(url), Some(secret)) = (sub.get(1), sub.get(2), sub.get(3)) else {
+                return CliOutput::err(
+                    "yunta webhook set: usage: yunta webhook set <name> <url> <secret>\n".into(),
+                    2,
+                );
+            };
+            exec_and_render(
+                Method::WebhookSet,
+                json!({ "name": name, "url": url, "secret": secret }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        "remove" => {
+            let Some(name) = sub.get(1) else {
+                return CliOutput::err("yunta webhook remove: missing `<name>`\n".into(), 2);
+            };
+            exec_and_render(
+                Method::WebhookRemove,
+                json!({ "name": name }),
+                flags,
+                transport,
+                None,
+            )
+            .await
+        }
+        other => CliOutput::err(format!("yunta webhook: unknown subcommand `{other}`\n"), 2),
     }
 }
 
@@ -1187,7 +1443,7 @@ fn skeleton_yaml(shape: &str) -> &'static str {
 
 /// Generates a completion script for `bash`, `zsh`, or `fish`.
 pub fn completions_script(shell: &str) -> Result<String, String> {
-    let cmds = "init project new show check graph list run status decide say stop resume grant close sync receipt verify stats events pack provider config doctor gc daemon schema mcp completions";
+    let cmds = "init project new show check graph list run status decide say stop resume grant close sync receipt verify stats events token schedule webhook backup restore diagnose pack provider config doctor gc daemon schema mcp tui completions";
     match shell {
         "bash" => Ok(format!(
             "_yunta_completions() {{\n  COMPREPLY=( $(compgen -W \"{cmds}\" -- \"${{COMP_WORDS[COMP_CWORD]}}\") )\n}}\ncomplete -F _yunta_completions yunta\n"
@@ -1227,10 +1483,11 @@ fn usage_text() -> String {
     format!(
         "yunta {}\n\
          Usage: yunta [global-flags] <command> [args]\n\n\
-         Global flags: --json, --color <auto|always|never>, --socket <path>, --server <name>\n\
+         Global flags: --json, --color <auto|always|never>, --socket <path>, --server <host:port>, --token <tok>\n\
          Commands: init, project, new, show, check, graph, list, run, status, decide, say,\n\
                    stop, resume, grant, close, sync, receipt, verify, stats, events,\n\
-                   pack, provider, config, doctor, gc, daemon, schema, mcp, completions\n",
+                   token, schedule, webhook, backup, restore, diagnose,\n\
+                   pack, provider, config, doctor, gc, daemon, schema, mcp, tui, completions\n",
         env!("CARGO_PKG_VERSION")
     )
 }

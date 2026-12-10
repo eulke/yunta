@@ -14,7 +14,7 @@ surco-cli.workspace = true
 surco-core.workspace = true
 surco-markdown.workspace = true
 tokio.workspace = true
-yunta-client.workspace = true
+yunta-client = { workspace = true, features = ["https"] }
 yunta-domain.workspace = true
 yunta-mcp.workspace = true
 yunta-protocol.workspace = true

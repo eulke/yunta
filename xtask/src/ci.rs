@@ -12,9 +12,11 @@ use crate::workspace_root;
 
 /// Target operating system for a CI job.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Os {
     Linux,
     MacOs,
+    Windows,
 }
 
 impl Os {
@@ -22,6 +24,7 @@ impl Os {
         match self {
             Self::Linux => "ubuntu-26.04",
             Self::MacOs => "macos-latest",
+            Self::Windows => "windows-latest",
         }
     }
 
@@ -29,6 +32,7 @@ impl Os {
         match self {
             Self::Linux => cfg!(target_os = "linux"),
             Self::MacOs => cfg!(target_os = "macos"),
+            Self::Windows => cfg!(target_os = "windows"),
         }
     }
 
@@ -36,6 +40,7 @@ impl Os {
         match self {
             Self::Linux => "linux",
             Self::MacOs => "macos",
+            Self::Windows => "windows",
         }
     }
 }
@@ -137,7 +142,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
@@ -208,6 +213,26 @@ pub(crate) const JOBS: &[Job] = &[
             Step::Shell {
                 name: "workspace unit, integration, and property tests",
                 run: "cargo test --workspace --locked",
+                env: &[],
+                portable: false,
+            },
+        ],
+    },
+    Job {
+        id: "windows-client",
+        os: Os::Windows,
+        timeout_minutes: 15,
+        extra_targets: "",
+        steps: &[
+            Step::Shell {
+                name: "build Windows yunta client binary (CLI, MCP, TUI)",
+                run: "cargo build --bin yunta --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "test Windows client crates and HTTP transport",
+                run: "cargo test -p yunta-client --features https --locked && cargo test -p yunta-ui --locked && cargo test -p yunta --lib --locked",
                 env: &[],
                 portable: false,
             },

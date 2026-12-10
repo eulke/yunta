@@ -1,0 +1,27 @@
+[package]
+name = "yunta-bridge-slack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Slack interactive decision card and slash-command bridge speaking the Yunta daemon protocol."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+surco-markdown.workspace = true
+tokio.workspace = true
+yunta-client = { workspace = true, features = ["https"] }
+yunta-domain.workspace = true
+yunta-protocol.workspace = true
+yunta-render.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+yunta-engine.workspace = true
+yunta-forge.workspace = true
+yunta-server.workspace = true
+
+[lints]
+workspace = true

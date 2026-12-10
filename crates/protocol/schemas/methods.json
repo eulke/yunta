@@ -20527,6 +20527,127 @@
       }
     },
     {
+      "method": "daemon.backup",
+      "mcp_tool": "daemon_backup",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `daemon.backup`.",
+        "properties": {
+          "destination": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "destination"
+        ],
+        "title": "BackupParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "daemon.diagnose",
+      "mcp_tool": "daemon_diagnose",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `daemon.diagnose`.",
+        "properties": {
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          }
+        },
+        "title": "DiagnoseParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Redacted diagnostic bundle returned by `daemon.diagnose`.",
+        "properties": {
+          "config_redacted": {
+            "type": "string"
+          },
+          "daemon_log_tail": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "run_event_kinds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sandbox_backend": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "sandbox_backend",
+          "config_redacted",
+          "daemon_log_tail",
+          "run_event_kinds"
+        ],
+        "title": "DiagnoseBundle",
+        "type": "object"
+      }
+    },
+    {
       "method": "box.run",
       "mcp_tool": "box_run",
       "internal": false,
@@ -20582,6 +20703,975 @@
           "backend"
         ],
         "title": "BoxRunResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "token.create",
+      "mcp_tool": "token_create",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Role": {
+            "description": "Closed set of actor roles enforced by the method authorization table.",
+            "enum": [
+              "viewer",
+              "runner",
+              "approver",
+              "admin",
+              "worker",
+              "bridge_relay",
+              "deployer"
+            ],
+            "type": "string"
+          },
+          "TokenPurpose": {
+            "description": "Purpose of a server-issued bearer token.",
+            "enum": [
+              "service",
+              "gate_link",
+              "web"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `token.create`.",
+        "properties": {
+          "expires_at_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "purpose": {
+            "$ref": "#/$defs/TokenPurpose",
+            "default": "service"
+          },
+          "role": {
+            "$ref": "#/$defs/Role"
+          }
+        },
+        "required": [
+          "name",
+          "role"
+        ],
+        "title": "TokenCreateParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Role": {
+            "description": "Closed set of actor roles enforced by the method authorization table.",
+            "enum": [
+              "viewer",
+              "runner",
+              "approver",
+              "admin",
+              "worker",
+              "bridge_relay",
+              "deployer"
+            ],
+            "type": "string"
+          },
+          "TokenPurpose": {
+            "description": "Purpose of a server-issued bearer token.",
+            "enum": [
+              "service",
+              "gate_link",
+              "web"
+            ],
+            "type": "string"
+          },
+          "TokenView": {
+            "description": "Public token metadata returned by `token.list` (never includes raw secret).",
+            "properties": {
+              "expires_at_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "purpose": {
+                "$ref": "#/$defs/TokenPurpose"
+              },
+              "revoked": {
+                "type": "boolean"
+              },
+              "role": {
+                "$ref": "#/$defs/Role"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "role",
+              "purpose",
+              "revoked"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "One-time response returned by `token.create` carrying the plaintext bearer token.",
+        "properties": {
+          "meta": {
+            "$ref": "#/$defs/TokenView"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "meta"
+        ],
+        "title": "TokenCreatedView",
+        "type": "object"
+      }
+    },
+    {
+      "method": "token.list",
+      "mcp_tool": "token_list",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "Role": {
+            "description": "Closed set of actor roles enforced by the method authorization table.",
+            "enum": [
+              "viewer",
+              "runner",
+              "approver",
+              "admin",
+              "worker",
+              "bridge_relay",
+              "deployer"
+            ],
+            "type": "string"
+          },
+          "TokenPurpose": {
+            "description": "Purpose of a server-issued bearer token.",
+            "enum": [
+              "service",
+              "gate_link",
+              "web"
+            ],
+            "type": "string"
+          },
+          "TokenView": {
+            "description": "Public token metadata returned by `token.list` (never includes raw secret).",
+            "properties": {
+              "expires_at_ms": {
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "project": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "purpose": {
+                "$ref": "#/$defs/TokenPurpose"
+              },
+              "revoked": {
+                "type": "boolean"
+              },
+              "role": {
+                "$ref": "#/$defs/Role"
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "role",
+              "purpose",
+              "revoked"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Paged list response carrying an opaque continuation cursor.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/TokenView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      }
+    },
+    {
+      "method": "token.revoke",
+      "mcp_tool": "token_revoke",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `token.revoke`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "TokenRevokeParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "schedule.list",
+      "mcp_tool": "schedule_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ScheduleCatchup": {
+            "description": "Missed-firing policy while a daemon was stopped.",
+            "enum": [
+              "skip",
+              "once"
+            ],
+            "type": "string"
+          },
+          "ScheduleEntry": {
+            "description": "Configured workflow schedule entry.",
+            "properties": {
+              "catchup": {
+                "$ref": "#/$defs/ScheduleCatchup",
+                "default": "skip"
+              },
+              "cron": {
+                "type": "string"
+              },
+              "last_fired_ms": {
+                "default": null,
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "overlap": {
+                "$ref": "#/$defs/ScheduleOverlap",
+                "default": "skip"
+              },
+              "workflow": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "workflow",
+              "cron"
+            ],
+            "type": "object"
+          },
+          "ScheduleOverlap": {
+            "description": "Overlap behavior when a schedule fires while its previous run is still alive.",
+            "enum": [
+              "skip",
+              "queue",
+              "allow"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Paged list response carrying an opaque continuation cursor.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/ScheduleEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      }
+    },
+    {
+      "method": "schedule.set",
+      "mcp_tool": "schedule_set",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "ScheduleCatchup": {
+            "description": "Missed-firing policy while a daemon was stopped.",
+            "enum": [
+              "skip",
+              "once"
+            ],
+            "type": "string"
+          },
+          "ScheduleOverlap": {
+            "description": "Overlap behavior when a schedule fires while its previous run is still alive.",
+            "enum": [
+              "skip",
+              "queue",
+              "allow"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `schedule.set`.",
+        "properties": {
+          "catchup": {
+            "$ref": "#/$defs/ScheduleCatchup",
+            "default": "skip"
+          },
+          "cron": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "overlap": {
+            "$ref": "#/$defs/ScheduleOverlap",
+            "default": "skip"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "workflow",
+          "cron"
+        ],
+        "title": "ScheduleSetParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "ScheduleCatchup": {
+            "description": "Missed-firing policy while a daemon was stopped.",
+            "enum": [
+              "skip",
+              "once"
+            ],
+            "type": "string"
+          },
+          "ScheduleOverlap": {
+            "description": "Overlap behavior when a schedule fires while its previous run is still alive.",
+            "enum": [
+              "skip",
+              "queue",
+              "allow"
+            ],
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Configured workflow schedule entry.",
+        "properties": {
+          "catchup": {
+            "$ref": "#/$defs/ScheduleCatchup",
+            "default": "skip"
+          },
+          "cron": {
+            "type": "string"
+          },
+          "last_fired_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "overlap": {
+            "$ref": "#/$defs/ScheduleOverlap",
+            "default": "skip"
+          },
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "workflow",
+          "cron"
+        ],
+        "title": "ScheduleEntry",
+        "type": "object"
+      }
+    },
+    {
+      "method": "schedule.remove",
+      "mcp_tool": "schedule_remove",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `schedule.remove`.",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ScheduleNameParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "schedule.fire",
+      "mcp_tool": "schedule_fire",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `schedule.fire` (idempotent on `(name, fire_at_ms)`).",
+        "properties": {
+          "fire_at_ms": {
+            "default": null,
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ScheduleFireParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Result of `schedule.fire`.",
+        "properties": {
+          "fired": {
+            "type": "boolean"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skipped_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "fired"
+        ],
+        "title": "ScheduleFireResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "events.since",
+      "mcp_tool": "events_since",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `events.since`.",
+        "properties": {
+          "limit": {
+            "default": null,
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reader": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "title": "EventsSinceParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "PublicEventRecord": {
+            "description": "One public outward event returned by `events.since` and signed webhook payloads.",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "payload": true,
+              "position": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              }
+            },
+            "required": [
+              "position",
+              "kind",
+              "run_id",
+              "payload"
+            ],
+            "type": "object"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Paged public events response from `events.since`.",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/$defs/PublicEventRecord"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor"
+        ],
+        "title": "EventsSincePage",
+        "type": "object"
+      }
+    },
+    {
+      "method": "events.ack",
+      "mcp_tool": "events_ack",
+      "internal": false,
+      "min_role": "runner",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `events.ack`.",
+        "properties": {
+          "cursor": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reader": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reader",
+          "cursor"
+        ],
+        "title": "EventsAckParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "webhook.list",
+      "mcp_tool": "webhook_list",
+      "internal": false,
+      "min_role": "viewer",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Empty parameter object for parameterless methods.",
+        "title": "EmptyParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "WebhookEntry": {
+            "description": "Registered outbound webhook receiver.",
+            "properties": {
+              "failed_deliveries": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "name": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "url",
+              "failed_deliveries"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Paged list response carrying an opaque continuation cursor.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/WebhookEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "Page",
+        "type": "object"
+      }
+    },
+    {
+      "method": "webhook.set",
+      "mcp_tool": "webhook_set",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `webhook.set`.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url",
+          "secret"
+        ],
+        "title": "WebhookSetParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Registered outbound webhook receiver.",
+        "properties": {
+          "failed_deliveries": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url",
+          "failed_deliveries"
+        ],
+        "title": "WebhookEntry",
+        "type": "object"
+      }
+    },
+    {
+      "method": "webhook.remove",
+      "mcp_tool": "webhook_remove",
+      "internal": false,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Parameters for `webhook.remove`.",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "WebhookNameParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
         "type": "object"
       }
     }

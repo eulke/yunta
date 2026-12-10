@@ -20,7 +20,9 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | Sessions | `session.steer`, `session.interrupt` |
 | Packs | `pack.add`, `pack.update`, `pack.remove`, `pack.list`, `pack.audit`, `pack.new` |
 | Providers & Config | `provider.list`, `provider.models`, `provider.status`, `config.get`, `config.check`, `config.save` |
-| Daemon & Sandbox | `daemon.status`, `daemon.restart`, `daemon.stop`, `daemon.gc`, `daemon.rebuild`, `box.run` |
+| Daemon & Sandbox | `daemon.status`, `daemon.restart`, `daemon.stop`, `daemon.gc`, `daemon.rebuild`, `daemon.backup`, `daemon.diagnose`, `box.run` |
+| Auth & Schedules | `token.create`, `token.list`, `token.revoke`, `schedule.list`, `schedule.set`, `schedule.remove`, `schedule.fire` |
+| Public Events & Webhooks | `events.since`, `events.ack`, `webhook.list`, `webhook.set`, `webhook.remove` |
 
 ## Structured errors
 
