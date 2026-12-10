@@ -1,0 +1,404 @@
+//! Surco [`Doc`] builders for protocol method responses across core workflow,
+//! operational, and platform domains.
+
+mod core;
+mod labels;
+mod ops;
+mod platform;
+
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+use surco_core::components::{Fields, Heading, Headline, Note as SurcoNote, Prose};
+use surco_core::{Doc, Mark};
+use yunta_domain::document::Receipt;
+use yunta_domain::event::Event;
+use yunta_domain::initiative::InitiativeView;
+use yunta_domain::learning::LearningProposal;
+use yunta_domain::merge_queue::MergeQueueItem;
+use yunta_domain::metrics::MetricsSummaryView;
+use yunta_domain::naming::ResolvedWorkspaceNames;
+use yunta_protocol::methods::{
+    AckResult, AdoptionStatusView, AuditExportPage, BoxRunResult, DeploymentStatusResult,
+    DiagnoseBundle, EventsSincePage, IngestionSubmitResult, InitiativeAbortResult,
+    InitiativeCheckResult, InitiativeListResult, KnowledgeGetResult, KnowledgeResolveResult,
+    KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncResult, LearningProposalsResult,
+    LearningSignalsResult, LearningTriggerResult, MergeQueueStatusView, MergeQueueVerifyResult,
+    Method, MetricsExportResult, MetricsFlakyResult, PolicyStatusView, ScheduleEntry,
+    ScheduleFireResult, TokenCreatedView, TokenView, WebhookEntry, WorkflowSaveResult,
+};
+use yunta_protocol::views::{
+    DaemonStatusView, DecisionSummaryView, DecisionView, PackSummary, Page, PreflightReport,
+    ProviderStatusView, RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView,
+    WorkflowSourceView, WorkflowSummaryView,
+};
+
+use crate::plan::render_decision;
+use crate::views::{
+    render_config_check, render_daemon_status, render_pack_list, render_preflight,
+    render_provider_list, render_receipt, render_run_list, render_run_status, render_stats,
+    render_verify, render_workflow_check, render_workflow_graph, render_workflow_list,
+    render_workflow_show,
+};
+
+pub use self::core::{
+    render_config_value, render_decision_list, render_doctor_report, render_document_shape,
+    render_project_list, render_provider_models, render_run_events, render_run_node_status,
+    render_workflow_save,
+};
+pub(crate) use self::labels::workflow_place_label;
+pub use self::ops::{
+    render_audit_export, render_box_run, render_diagnose, render_policy_status,
+    render_public_events, render_schedule_entry, render_schedule_fire, render_schedule_list,
+    render_token_created, render_token_list, render_webhook_entry, render_webhook_list,
+};
+pub use self::platform::{
+    render_adoption_status, render_deployment_status, render_ingestion_submit, render_initiative,
+    render_initiative_abort, render_initiative_check, render_initiative_list, render_knowledge_get,
+    render_knowledge_resolve, render_knowledge_search, render_knowledge_sources,
+    render_knowledge_sync, render_learning_proposal, render_learning_proposals,
+    render_learning_signals, render_learning_trigger, render_merge_queue_item,
+    render_merge_queue_status, render_merge_queue_verify, render_metrics_export,
+    render_metrics_flaky, render_metrics_summary, render_workspace_preview,
+};
+
+/// Renders the protocol result JSON of any non-internal [`Method`] as a Surco
+/// [`Doc`], guaranteeing aligned human output instead of raw JSON dumps.
+#[must_use]
+pub fn render_method_result(method: Method, val: &Value) -> Option<Doc> {
+    if method.is_internal() {
+        return None;
+    }
+    Some(
+        render_method_typed(method, val)
+            .unwrap_or_else(|| render_generic_value(method.name(), val)),
+    )
+}
+
+/// Attempts typed Surco [`Doc`] rendering for `method` without falling back to
+/// the generic key/value renderer. Returns `None` for internal methods or when
+/// `val` does not match the method's typed protocol result schema.
+#[must_use]
+pub fn render_method_typed(method: Method, val: &Value) -> Option<Doc> {
+    if method.is_internal() {
+        return None;
+    }
+    match method {
+        Method::Initialize
+        | Method::Subscribe
+        | Method::Unsubscribe
+        | Method::WorkerRegister
+        | Method::WorkerClaim
+        | Method::WorkerAppendEvents
+        | Method::WorkerRelease => None,
+
+        Method::RunGet
+        | Method::RunStart
+        | Method::RunStop
+        | Method::RunResume
+        | Method::RunGrant
+        | Method::RunClose
+        | Method::RunSync
+        | Method::DecisionResolve => serde_json::from_value::<RunView>(val.clone())
+            .ok()
+            .map(|r| render_run_status(&r)),
+        Method::RunList => serde_json::from_value::<Page<RunView>>(val.clone())
+            .ok()
+            .map(|p| render_run_list(&p.items)),
+        Method::RunPreflight => serde_json::from_value::<PreflightReport>(val.clone())
+            .ok()
+            .map(|r| render_preflight(&r)),
+        Method::RunReceipt => serde_json::from_value::<Receipt>(val.clone())
+            .ok()
+            .map(|r| render_receipt(&r)),
+        Method::RunVerify => serde_json::from_value::<VerifyReport>(val.clone())
+            .ok()
+            .map(|r| render_verify(&r)),
+        Method::RunStats => serde_json::from_value::<StatsView>(val.clone())
+            .ok()
+            .map(|s| render_stats(&s)),
+        Method::RunEvents => serde_json::from_value::<Page<Event>>(val.clone())
+            .ok()
+            .map(|p| render_run_events(&p.items)),
+        Method::DecisionList => serde_json::from_value::<Page<DecisionSummaryView>>(val.clone())
+            .ok()
+            .map(|p| render_decision_list(&p.items)),
+        Method::DecisionGet | Method::DecisionNote => {
+            serde_json::from_value::<DecisionView>(val.clone())
+                .ok()
+                .map(|d| render_decision(&d))
+        }
+        Method::WorkflowList => serde_json::from_value::<Page<WorkflowSummaryView>>(val.clone())
+            .ok()
+            .map(|p| render_workflow_list(&p.items)),
+        Method::WorkflowGet => serde_json::from_value::<WorkflowSourceView>(val.clone())
+            .ok()
+            .map(|w| render_workflow_show(&w)),
+        Method::WorkflowCheck => serde_json::from_value::<WorkflowCheckView>(val.clone())
+            .ok()
+            .map(|w| render_workflow_check(&w)),
+        Method::WorkflowGraph => serde_json::from_value::<WorkflowGraphView>(val.clone())
+            .ok()
+            .map(|g| render_workflow_graph(&g)),
+        Method::WorkflowSave => serde_json::from_value::<WorkflowSaveResult>(val.clone())
+            .ok()
+            .map(|w| render_workflow_save(&w)),
+        Method::DocumentShape => Some(render_document_shape(val)),
+        Method::ProjectList => serde_json::from_value::<Page<String>>(val.clone())
+            .ok()
+            .map(|p| render_project_list(&p.items)),
+        Method::ProjectInit
+        | Method::ProjectAdd
+        | Method::ProjectRemove
+        | Method::ProjectGet
+        | Method::SessionSteer
+        | Method::SessionInterrupt
+        | Method::PackAdd
+        | Method::PackUpdate
+        | Method::PackRemove
+        | Method::PackAudit
+        | Method::PackNew
+        | Method::ConfigSave
+        | Method::DaemonRestart
+        | Method::DaemonStop
+        | Method::DaemonGc
+        | Method::DaemonRebuild
+        | Method::DaemonBackup
+        | Method::TokenRevoke
+        | Method::ScheduleRemove
+        | Method::EventsAck
+        | Method::WebhookRemove
+        | Method::LearningPurgeRun
+        | Method::LearningPurgeActor => serde_json::from_value::<AckResult>(val.clone())
+            .ok()
+            .map(|a| render_ack(ack_heading(method), &a)),
+        Method::PackList => serde_json::from_value::<Page<PackSummary>>(val.clone())
+            .ok()
+            .map(|p| render_pack_list(&p.items)),
+        Method::ProviderList | Method::ProviderStatus => {
+            serde_json::from_value::<Vec<ProviderStatusView>>(val.clone())
+                .ok()
+                .map(|p| render_provider_list(&p))
+        }
+        Method::ProviderModels => {
+            serde_json::from_value::<BTreeMap<String, Vec<String>>>(val.clone())
+                .ok()
+                .map(|m| render_provider_models(&m))
+        }
+        Method::ConfigGet => Some(render_config_value(val)),
+        Method::ConfigCheck => serde_json::from_value::<WorkflowCheckView>(val.clone())
+            .ok()
+            .map(|r| render_config_check(&r))
+            .or_else(|| Some(render_config_value(val))),
+        Method::DaemonStatus => serde_json::from_value::<DaemonStatusView>(val.clone())
+            .ok()
+            .map(|s| render_daemon_status(&s)),
+        Method::DaemonDiagnose => serde_json::from_value::<DiagnoseBundle>(val.clone())
+            .ok()
+            .map(|b| render_diagnose(&b)),
+        Method::BoxRun => serde_json::from_value::<BoxRunResult>(val.clone())
+            .ok()
+            .map(|r| render_box_run(&r)),
+        Method::TokenCreate => serde_json::from_value::<TokenCreatedView>(val.clone())
+            .ok()
+            .map(|t| render_token_created(&t)),
+        Method::TokenList => serde_json::from_value::<Page<TokenView>>(val.clone())
+            .ok()
+            .map(|p| render_token_list(&p.items)),
+        Method::ScheduleList => serde_json::from_value::<Page<ScheduleEntry>>(val.clone())
+            .ok()
+            .map(|p| render_schedule_list(&p.items)),
+        Method::ScheduleSet => serde_json::from_value::<ScheduleEntry>(val.clone())
+            .ok()
+            .map(|e| render_schedule_entry(&e)),
+        Method::ScheduleFire => serde_json::from_value::<ScheduleFireResult>(val.clone())
+            .ok()
+            .map(|r| render_schedule_fire(&r)),
+        Method::EventsSince => serde_json::from_value::<EventsSincePage>(val.clone())
+            .ok()
+            .map(|p| render_public_events(&p)),
+        Method::WebhookList => serde_json::from_value::<Page<WebhookEntry>>(val.clone())
+            .ok()
+            .map(|p| render_webhook_list(&p.items)),
+        Method::WebhookSet => serde_json::from_value::<WebhookEntry>(val.clone())
+            .ok()
+            .map(|e| render_webhook_entry(&e)),
+        Method::PolicyStatus | Method::PolicySave => {
+            serde_json::from_value::<PolicyStatusView>(val.clone())
+                .ok()
+                .map(|p| render_policy_status(&p))
+        }
+        Method::AuditExport => serde_json::from_value::<AuditExportPage>(val.clone())
+            .ok()
+            .map(|p| render_audit_export(&p)),
+        Method::WorkspacePreview => serde_json::from_value::<ResolvedWorkspaceNames>(val.clone())
+            .ok()
+            .map(|w| render_workspace_preview(&w)),
+        Method::KnowledgeSources => serde_json::from_value::<KnowledgeSourcesResult>(val.clone())
+            .ok()
+            .map(|k| render_knowledge_sources(&k)),
+        Method::KnowledgeResolve => serde_json::from_value::<KnowledgeResolveResult>(val.clone())
+            .ok()
+            .map(|k| render_knowledge_resolve(&k)),
+        Method::KnowledgeSearch => serde_json::from_value::<KnowledgeSearchResult>(val.clone())
+            .ok()
+            .map(|k| render_knowledge_search(&k)),
+        Method::KnowledgeGet => serde_json::from_value::<KnowledgeGetResult>(val.clone())
+            .ok()
+            .map(|k| render_knowledge_get(&k)),
+        Method::KnowledgeSync => serde_json::from_value::<KnowledgeSyncResult>(val.clone())
+            .ok()
+            .map(|k| render_knowledge_sync(&k)),
+        Method::IngestionSubmit => serde_json::from_value::<IngestionSubmitResult>(val.clone())
+            .ok()
+            .map(|r| render_ingestion_submit(&r)),
+        Method::AdoptionStatus | Method::AdoptionPromote => {
+            serde_json::from_value::<AdoptionStatusView>(val.clone())
+                .ok()
+                .map(|a| render_adoption_status(&a))
+        }
+        Method::MetricsSummary => serde_json::from_value::<MetricsSummaryView>(val.clone())
+            .ok()
+            .map(|m| render_metrics_summary(&m)),
+        Method::MetricsFlaky => serde_json::from_value::<MetricsFlakyResult>(val.clone())
+            .ok()
+            .map(|m| render_metrics_flaky(&m)),
+        Method::MetricsExport => serde_json::from_value::<MetricsExportResult>(val.clone())
+            .ok()
+            .map(|m| render_metrics_export(&m)),
+        Method::LearningSignals => serde_json::from_value::<LearningSignalsResult>(val.clone())
+            .ok()
+            .map(|l| render_learning_signals(&l)),
+        Method::LearningProposals => serde_json::from_value::<LearningProposalsResult>(val.clone())
+            .ok()
+            .map(|l| render_learning_proposals(&l)),
+        Method::LearningDismiss => serde_json::from_value::<LearningProposal>(val.clone())
+            .ok()
+            .map(|p| render_learning_proposal(&p)),
+        Method::LearningTrigger => serde_json::from_value::<LearningTriggerResult>(val.clone())
+            .ok()
+            .map(|r| render_learning_trigger(&r)),
+        Method::MergeQueueStatus => serde_json::from_value::<MergeQueueStatusView>(val.clone())
+            .ok()
+            .map(|s| render_merge_queue_status(&s)),
+        Method::MergeQueueEnqueue
+        | Method::MergeQueuePause
+        | Method::MergeQueueResume
+        | Method::MergeQueueEvict => serde_json::from_value::<MergeQueueItem>(val.clone())
+            .ok()
+            .map(|i| render_merge_queue_item(&i)),
+        Method::MergeQueueVerify => serde_json::from_value::<MergeQueueVerifyResult>(val.clone())
+            .ok()
+            .map(|v| render_merge_queue_verify(&v)),
+        Method::InitiativeDefine
+        | Method::InitiativeStart
+        | Method::InitiativeGet
+        | Method::InitiativePause
+        | Method::InitiativeResume => serde_json::from_value::<InitiativeView>(val.clone())
+            .ok()
+            .map(|i| render_initiative(&i)),
+        Method::InitiativeCheck => serde_json::from_value::<InitiativeCheckResult>(val.clone())
+            .ok()
+            .map(|c| render_initiative_check(&c)),
+        Method::InitiativeList => serde_json::from_value::<InitiativeListResult>(val.clone())
+            .ok()
+            .map(|l| render_initiative_list(&l)),
+        Method::InitiativeAbort => serde_json::from_value::<InitiativeAbortResult>(val.clone())
+            .ok()
+            .map(|a| render_initiative_abort(&a)),
+        Method::DeploymentStatus => serde_json::from_value::<DeploymentStatusResult>(val.clone())
+            .ok()
+            .map(|d| render_deployment_status(&d)),
+    }
+}
+
+fn ack_heading(method: Method) -> &'static str {
+    match method {
+        Method::ProjectInit => "Project initialized",
+        Method::ProjectAdd => "Project added",
+        Method::ProjectRemove => "Project removed",
+        Method::ProjectGet => "Project",
+        Method::SessionSteer => "Message queued",
+        Method::SessionInterrupt => "Interrupt sent",
+        Method::PackAdd => "Pack installed",
+        Method::PackUpdate => "Pack updated",
+        Method::PackRemove => "Pack removed",
+        Method::PackAudit => "Pack audit",
+        Method::PackNew => "Pack scaffolded",
+        Method::ConfigSave => "Configuration saved",
+        Method::DaemonRestart => "Daemon restarting",
+        Method::DaemonStop => "Daemon stopping",
+        Method::DaemonGc => "Garbage collection",
+        Method::DaemonRebuild => "Projections rebuilt",
+        Method::DaemonBackup => "Backup created",
+        Method::TokenRevoke => "Token revoked",
+        Method::ScheduleRemove => "Schedule removed",
+        Method::EventsAck => "Cursor acknowledged",
+        Method::WebhookRemove => "Webhook removed",
+        Method::LearningPurgeRun => "Run signals purged",
+        Method::LearningPurgeActor => "Actor signals purged",
+        _ => "Done",
+    }
+}
+
+/// Renders a standard [`AckResult`] headline with optional detail text.
+#[must_use]
+pub fn render_ack(label: &str, ack: &AckResult) -> Doc {
+    let mark = if ack.ok { Mark::Done } else { Mark::Failed };
+    let status = if ack.ok { "ok" } else { "failed" };
+    let mut doc = Doc::new().with(Headline::new(mark, label, status));
+    if let Some(detail) = &ack.detail {
+        if !detail.is_empty() {
+            doc = doc.with(Fields::new().push_literal("detail", detail));
+        }
+    }
+    doc
+}
+
+pub(super) fn render_generic_value(title: &str, val: &Value) -> Doc {
+    let mut doc = Doc::new().with(Heading::new(title));
+    match val {
+        Value::Object(map) => {
+            if map.is_empty() {
+                return doc.with(Prose::new("Empty response."));
+            }
+            let mut fields = Fields::new();
+            for (k, v) in map {
+                fields = fields.push_if(k, compact_scalar(v));
+            }
+            doc.with(fields)
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return doc.with(Prose::new("No items."));
+            }
+            for item in items {
+                doc = doc.with(SurcoNote::new(compact_scalar(item)));
+            }
+            doc
+        }
+        other => doc.with(Prose::new(compact_scalar(other))),
+    }
+}
+
+fn compact_scalar(val: &Value) -> String {
+    match val {
+        Value::Null => "none".to_string(),
+        Value::Bool(b) => if *b { "yes" } else { "no" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => format!("{} items", a.len()),
+        Value::Object(o) => format!("{} fields", o.len()),
+    }
+}
+
+pub(super) fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let single_line = text.replace(['\n', '\r'], " ");
+    let mut chars = single_line.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}

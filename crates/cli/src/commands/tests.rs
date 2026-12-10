@@ -1,0 +1,644 @@
+//! Unit tests for CLI parsing, method routing, Surco formatting, and flag semantics.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+use surco_cli::ColorWhen;
+use yunta_domain::event::RunStatus;
+use yunta_domain::id::{NodePath, RunId};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::Method;
+use yunta_protocol::views::{
+    DaemonStatusView, NodeRouteView, ProviderStatusView, RouteView, RunView, UsageView,
+    WorkflowCheckView, WorkflowPlace, WorkflowSummaryView,
+};
+
+use super::*;
+use crate::cli::CompletionShell;
+
+struct RecordingTransport {
+    calls: Mutex<Vec<(Method, Value)>>,
+    responses: Mutex<VecDeque<Result<Value, ProtocolError>>>,
+    fallback: Value,
+}
+
+impl RecordingTransport {
+    fn new(fallback: Value) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(VecDeque::new()),
+            fallback,
+        }
+    }
+
+    fn with_responses(responses: Vec<Result<Value, ProtocolError>>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into()),
+            fallback: json!({}),
+        }
+    }
+
+    fn recorded(&self) -> Vec<(Method, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl CliTransport for RecordingTransport {
+    fn invoke<'a>(
+        &'a self,
+        method: Method,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        self.calls.lock().unwrap().push((method, params));
+        let next = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(self.fallback.clone()));
+        Box::pin(async move { next })
+    }
+}
+
+fn argv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn sample_run_view(status: RunStatus) -> RunView {
+    RunView {
+        id: RunId::example(),
+        revision: 2,
+        workflow: "yunta/fix".into(),
+        status,
+        stop_reason: None,
+        outcome: None,
+        request: Some("Fix test".into()),
+        base_sha: "abc123".into(),
+        head_commit: "abc123".into(),
+        branch: None,
+        route: RouteView {
+            nodes: vec![
+                NodeRouteView {
+                    path: NodePath::parse("plan").unwrap(),
+                    kind: "agent".into(),
+                    in_walk: true,
+                    excluded_reason: None,
+                    status: "done".into(),
+                    visits: 1,
+                    parked_by: None,
+                },
+                NodeRouteView {
+                    path: NodePath::parse("verify").unwrap(),
+                    kind: "command".into(),
+                    in_walk: true,
+                    excluded_reason: None,
+                    status: "running".into(),
+                    visits: 1,
+                    parked_by: None,
+                },
+            ],
+        },
+        tasks: Vec::new(),
+        decisions: Vec::new(),
+        findings: Vec::new(),
+        sessions: Vec::new(),
+        usage: UsageView::default(),
+        trees: Vec::new(),
+        delivery: Vec::new(),
+        pull_request: None,
+        receipt: None,
+    }
+}
+
+#[test]
+fn every_non_internal_protocol_method_has_cli_and_mcp_mapping() {
+    use clap::CommandFactory;
+    let root_cmd = Cli::command();
+
+    for &method in Method::ALL {
+        if method.is_internal() {
+            assert!(cli_command_for_method(method).is_none());
+        } else {
+            let cli_path = cli_command_for_method(method).unwrap_or_else(|| {
+                panic!(
+                    "protocol method `{}` is missing a CLI command mapping",
+                    method.name()
+                )
+            });
+
+            // Verify the CLI command path resolves to real clap subcommands and flags.
+            let mut current = &root_cmd;
+            for token in cli_path.split_whitespace() {
+                if let Some(long_flag) = token.strip_prefix("--") {
+                    let has_arg = current
+                        .get_arguments()
+                        .any(|arg| arg.get_long() == Some(long_flag));
+                    assert!(
+                        has_arg,
+                        "CLI mapping `{cli_path}` for `{}` references unknown flag `--{long_flag}`",
+                        method.name()
+                    );
+                } else {
+                    current = current.find_subcommand(token).unwrap_or_else(|| {
+                        panic!(
+                            "CLI mapping `{cli_path}` for `{}` references unknown subcommand `{token}`",
+                            method.name()
+                        )
+                    });
+                }
+            }
+
+            let tool = yunta_mcp::tool_name(method);
+            assert_eq!(
+                yunta_mcp::method_for_tool(&tool),
+                Some(method),
+                "protocol method `{}` is missing an MCP tool mapping",
+                method.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
+    let ack = json!({ "ok": true, "detail": "done" });
+    assert!(yunta_render::method_views::render_method_typed(Method::ProjectInit, &ack).is_some());
+    assert!(
+        yunta_render::method_views::render_method_typed(Method::RunGet, &json!({})).is_none(),
+        "empty object must not pretend to match RunView in typed dispatch"
+    );
+
+    let run = serde_json::to_value(sample_run_view(RunStatus::Waiting)).unwrap();
+    assert!(yunta_render::method_views::render_method_typed(Method::RunGet, &run).is_some());
+
+    let daemon = serde_json::to_value(DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 5,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 1,
+        socket_path: "/tmp/d.sock".into(),
+    })
+    .unwrap();
+    assert!(
+        yunta_render::method_views::render_method_typed(Method::DaemonStatus, &daemon).is_some()
+    );
+}
+
+#[test]
+fn parses_note_address_with_and_without_passage() {
+    let (part, passage) =
+        parse_note_address("4-6@task:global-flag:crates/cli/src/pack.rs").unwrap();
+    assert_eq!(part.to_string(), "task:global-flag:crates/cli/src/pack.rs");
+    let p = passage.unwrap();
+    assert_eq!(p.start, 4);
+    assert_eq!(p.end, 6);
+
+    let (plain_part, no_passage) = parse_note_address("task:global-flag").unwrap();
+    assert_eq!(plain_part.to_string(), "task:global-flag");
+    assert!(no_passage.is_none());
+}
+
+#[test]
+fn completions_include_all_platform_and_client_commands() {
+    for shell in [
+        CompletionShell::Bash,
+        CompletionShell::Zsh,
+        CompletionShell::Fish,
+        CompletionShell::PowerShell,
+        CompletionShell::Elvish,
+    ] {
+        let script = completions_script(shell).unwrap();
+        for cmd in [
+            "workspace",
+            "knowledge",
+            "ingest",
+            "adoption",
+            "metrics",
+            "learning",
+            "merge-queue",
+            "initiative",
+            "deployment",
+            "login",
+        ] {
+            assert!(script.contains(cmd), "{shell:?} completion missing `{cmd}`");
+        }
+        #[cfg(unix)]
+        assert!(
+            script.contains("bridge"),
+            "{shell:?} completion missing `bridge`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_unknown_flags_and_malformed_key_values() {
+    let tx = RecordingTransport::new(json!({}));
+    let unknown = run_cli_with_context(
+        &argv(&["list", "--bogus-flag"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(unknown.exit_code, 2);
+    assert!(unknown.stderr.contains("--bogus-flag"));
+
+    let bad_kv = run_cli_with_context(
+        &argv(&["run", "starter", "--input", "not-a-pair"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(bad_kv.exit_code, 2);
+    assert!(bad_kv.stderr.contains("KEY=VALUE"));
+}
+
+#[tokio::test]
+async fn grant_resume_config_save_and_project_send_exact_protocol_payloads() {
+    let tx = RecordingTransport::new(json!({ "ok": true, "detail": "done" }));
+
+    // `yunta grant` sends `{ run_id, cap, amount }`.
+    let out = run_cli_with_context(
+        &argv(&[
+            "grant",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "50000",
+            "--cap=visits",
+        ]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+
+    // `yunta resume --grant` sends `run.grant` then `run.resume` with `grant_tokens: null`
+    // so the grant is never double-applied.
+    let out = run_cli_with_context(
+        &argv(&[
+            "resume",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--grant=25000",
+            "--runner=reviewer",
+        ]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+
+    // `yunta project add/remove/show` pass real arguments, never `{}`.
+    let _ = run_cli_with_context(
+        &argv(&["project", "add", "demo", "/tmp/demo"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    let _ = run_cli_with_context(
+        &argv(&["project", "show", "demo"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    let _ = run_cli_with_context(
+        &argv(&["project", "remove", "demo"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+
+    // `yunta config save` sends `{ scope, source, expected }`.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg_file = tmp.path().join("cfg.yaml");
+    std::fs::write(&cfg_file, "version: 1\n").unwrap();
+    let out = run_cli_with_context(
+        &argv(&[
+            "config",
+            "save",
+            cfg_file.to_str().unwrap(),
+            "--scope=person",
+            "--expected=abc123",
+        ]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+
+    let calls = tx.recorded();
+    assert_eq!(calls[0].0, Method::RunGrant);
+    assert_eq!(
+        calls[0].1,
+        json!({
+            "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "cap": "visits",
+            "amount": 50000
+        })
+    );
+    assert_eq!(calls[1].0, Method::RunGrant);
+    assert_eq!(
+        calls[1].1,
+        json!({
+            "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "cap": "tokens",
+            "amount": 25000
+        })
+    );
+    assert_eq!(calls[2].0, Method::RunResume);
+    assert_eq!(
+        calls[2].1,
+        json!({
+            "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "grant_tokens": null,
+            "runner_override": "reviewer"
+        })
+    );
+    assert_eq!(calls[3].0, Method::ProjectAdd);
+    assert_eq!(calls[3].1, json!({ "name": "demo", "path": "/tmp/demo" }));
+    assert_eq!(calls[4].0, Method::ProjectGet);
+    assert_eq!(calls[4].1, json!({ "name": "demo" }));
+    assert_eq!(calls[5].0, Method::ProjectRemove);
+    assert_eq!(calls[5].1, json!({ "name": "demo" }));
+    assert_eq!(calls[6].0, Method::ConfigSave);
+    assert_eq!(
+        calls[6].1,
+        json!({
+            "scope": "person",
+            "source": "version: 1\n",
+            "expected": { "kind": "revision", "sha256": "abc123" }
+        })
+    );
+}
+
+#[tokio::test]
+async fn check_config_accepts_optional_path_for_default_layer_validation() {
+    let tx = RecordingTransport::new(json!({ "ok": true, "diagnostics": [] }));
+
+    let default_out =
+        run_cli_with_context(&argv(&["check", "--config"]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(default_out.exit_code, 0, "stderr: {}", default_out.stderr);
+
+    let explicit_out = run_cli_with_context(
+        &argv(&["check", "--config", ".yunta/config.yaml", "--scope=project"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(explicit_out.exit_code, 0, "stderr: {}", explicit_out.stderr);
+
+    let calls = tx.recorded();
+    assert_eq!(calls[0].0, Method::ConfigCheck);
+    assert_eq!(calls[0].1, json!({ "path": null, "scope": null }));
+    assert_eq!(calls[1].0, Method::ConfigCheck);
+    assert_eq!(
+        calls[1].1,
+        json!({ "path": ".yunta/config.yaml", "scope": "project" })
+    );
+}
+
+#[tokio::test]
+async fn doctor_checks_daemon_providers_and_config_together() {
+    let daemon = serde_json::to_value(DaemonStatusView {
+        version: "0.1.0".into(),
+        uptime_secs: 42,
+        sandbox_backend: "seatbelt".into(),
+        live_runs: 0,
+        waiting_runs: 0,
+        socket_path: "/tmp/yunta.sock".into(),
+    })
+    .unwrap();
+    let providers = serde_json::to_value(vec![ProviderStatusView {
+        id: "claude".into(),
+        binary: "claude".into(),
+        available: true,
+        hosts: vec!["api.anthropic.com".into()],
+        loopback_ipc: false,
+    }])
+    .unwrap();
+    let config = serde_json::to_value(WorkflowCheckView {
+        ok: true,
+        diagnostics: Vec::new(),
+    })
+    .unwrap();
+    let tx = RecordingTransport::with_responses(vec![Ok(daemon), Ok(providers), Ok(config)]);
+
+    let out = run_cli_with_context(&argv(&["doctor"]), &tx, StreamContext::non_tty()).await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert!(out.stdout.contains("seatbelt"));
+    assert!(out.stdout.contains("claude"));
+    assert!(out.stdout.contains("Configuration check passed"));
+
+    let calls = tx.recorded();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].0, Method::DaemonStatus);
+    assert_eq!(calls[1].0, Method::ProviderStatus);
+    assert_eq!(calls[2].0, Method::ConfigCheck);
+}
+
+#[tokio::test]
+async fn status_node_filters_node_and_follow_waits_for_settlement() {
+    let running = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
+    let waiting = serde_json::to_value(sample_run_view(RunStatus::Waiting)).unwrap();
+    let tx = RecordingTransport::with_responses(vec![Ok(running), Ok(waiting.clone())]);
+
+    let out = run_cli_with_context(
+        &argv(&[
+            "status",
+            RunId::example().as_str(),
+            "--follow",
+            "--node",
+            "verify",
+        ]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert!(out.stdout.contains("verify"));
+    assert!(!out.stdout.contains("plan"));
+    assert_eq!(tx.recorded().len(), 2);
+
+    // Missing node reports a clear not-found error.
+    let tx_missing = RecordingTransport::with_responses(vec![Ok(waiting)]);
+    let missing = run_cli_with_context(
+        &argv(&["status", RunId::example().as_str(), "--node", "nope"]),
+        &tx_missing,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(missing.exit_code, 1);
+    assert!(missing.stderr.contains("nope"));
+}
+
+#[tokio::test]
+async fn run_detach_returns_immediately_while_non_detach_follows_until_settled() {
+    let preflight = json!({
+        "ok": true,
+        "workflow": "yunta/fix",
+        "base_sha": "abc123",
+        "errors": [],
+        "warnings": []
+    });
+    let running = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
+    let finished = serde_json::to_value(sample_run_view(RunStatus::Finished)).unwrap();
+
+    // With `--detach`: stops after `RunStart`, zero `RunGet` follow calls.
+    let tx_detach =
+        RecordingTransport::with_responses(vec![Ok(preflight.clone()), Ok(running.clone())]);
+    let detached = run_cli_with_context(
+        &argv(&["run", "yunta/fix", "--detach"]),
+        &tx_detach,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(detached.exit_code, 0, "stderr: {}", detached.stderr);
+    let detach_calls = tx_detach.recorded();
+    assert_eq!(detach_calls.len(), 2);
+    assert_eq!(detach_calls[0].0, Method::RunPreflight);
+    assert_eq!(detach_calls[1].0, Method::RunStart);
+
+    // Without `--detach`: follows `RunGet` until settled.
+    let tx_follow =
+        RecordingTransport::with_responses(vec![Ok(preflight), Ok(running), Ok(finished)]);
+    let followed = run_cli_with_context(
+        &argv(&["run", "yunta/fix"]),
+        &tx_follow,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(followed.exit_code, 0, "stderr: {}", followed.stderr);
+    let follow_calls = tx_follow.recorded();
+    assert_eq!(follow_calls.len(), 3);
+    assert_eq!(follow_calls[2].0, Method::RunGet);
+}
+
+#[test]
+fn draw_doc_emits_ansi_on_tty_and_plain_when_piped() {
+    let doc = yunta_render::views::render_workflow_list(&[WorkflowSummaryView {
+        name: "yunta/fix".into(),
+        place: WorkflowPlace::Project,
+        description: "Fix with proof".into(),
+        node_count: 4,
+    }]);
+    let auto_flags = GlobalFlags {
+        json: false,
+        color: ColorWhen::Auto,
+        socket: None,
+        server: None,
+        token: None,
+    };
+    let always_flags = GlobalFlags {
+        color: ColorWhen::Always,
+        ..auto_flags.clone()
+    };
+    let piped = draw_doc(&doc, &auto_flags, false, StreamContext::non_tty());
+    assert!(
+        !piped.contains("\x1b["),
+        "piped auto should be plain: {piped:?}"
+    );
+    assert!(piped.contains("yunta/fix"));
+
+    let forced = draw_doc(&doc, &always_flags, false, StreamContext::non_tty());
+    assert!(
+        forced.contains("\x1b["),
+        "--color always must emit ANSI: {forced:?}"
+    );
+}
+
+#[tokio::test]
+async fn open_prints_token_query_param_matching_server() {
+    let tx = RecordingTransport::new(json!({ "token": "web-tok-42" }));
+    let out = run_cli_with_context(
+        &argv(&["open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stdout.trim(),
+        "http://127.0.0.1:8443/?token=web-tok-42#/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    );
+}
+
+#[tokio::test]
+async fn invalid_runner_on_resume_rejects_before_committing_grant() {
+    let tx = RecordingTransport::new(json!({}));
+    let out = run_cli_with_context(
+        &argv(&[
+            "resume",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "--grant",
+            "1000",
+            "--runner",
+            "INVALID RUNNER!",
+        ]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 2);
+    assert!(
+        tx.recorded().is_empty(),
+        "invalid --runner must not emit partial RunGrant: {:?}",
+        tx.recorded()
+    );
+}
+
+#[tokio::test]
+async fn failed_verify_audit_and_check_methods_exit_nonzero() {
+    let cases: &[(&[&str], Value)] = &[
+        (
+            &["verify", "01ARZ3NDEKTSV4RRFFQ69G5FAV"],
+            json!({
+                "run_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "ok": false,
+                "reasons": ["log digest mismatch"]
+            }),
+        ),
+        (
+            &["verify", "--queue-item", "mq-1"],
+            json!({ "ok": false, "problems": ["stale sha"] }),
+        ),
+        (
+            &["pack", "audit"],
+            json!({ "ok": false, "detail": "tampered manifest" }),
+        ),
+    ];
+    for (args, payload) in cases {
+        let tx = RecordingTransport::new(payload.clone());
+        let human = run_cli_with_context(&argv(args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(human.exit_code, 1, "human failed for {args:?}");
+
+        let mut json_args = vec!["--json"];
+        json_args.extend_from_slice(args);
+        let json_out = run_cli_with_context(&argv(&json_args), &tx, StreamContext::non_tty()).await;
+        assert_eq!(json_out.exit_code, 1, "json failed for {args:?}");
+    }
+}
+
+#[tokio::test]
+async fn clap_rejects_contradictory_and_dangling_flags() {
+    let tx = RecordingTransport::new(json!({}));
+    for bad in [
+        &["list", "--all"][..],
+        &["doctor", "--rebuild", "--box", "--", "true"][..],
+        &["doctor", "--", "true"][..],
+        &["decide", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--text", "hi"][..],
+        &["resume", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--cap", "visits"][..],
+        &["check", "yunta/fix", "--scope", "person"][..],
+        &["check", "--scope", "person"][..],
+        &["check", "--config", "--profile", "untrusted-safe"][..],
+        &["pack", "update", "dir-a", "--from", "dir-b"][..],
+    ] {
+        let out = run_cli_with_context(&argv(bad), &tx, StreamContext::non_tty()).await;
+        assert_eq!(
+            out.exit_code, 2,
+            "expected clap refusal (exit 2) for {bad:?}, got exit {} stdout={} stderr={}",
+            out.exit_code, out.stdout, out.stderr
+        );
+    }
+}

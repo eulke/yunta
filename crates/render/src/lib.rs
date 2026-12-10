@@ -9,8 +9,10 @@
 //! - `pieces`: Yunta product Surco `Piece` and `LaysRegion` implementations (`AtAGlance`, `Ribbon`, `NodeRows`, `Runs`, `PlanDesk`, `NumberedCode`, `NumberedList`).
 //! - `plan`: Plan review `Doc` builder, proof-file helper folding, and note-aware code cuts.
 //! - `views`: Human prose glossary and `Doc` builders for every protocol view and error.
+//! - `method_views`: Protocol-wide `Doc` dispatch covering every non-internal RPC method.
 //! - `stories`: Named `Stories` catalog exercising every piece and rendered page.
 
+pub mod method_views;
 pub mod pieces;
 pub mod plan;
 pub mod stories;

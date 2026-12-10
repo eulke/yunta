@@ -84,6 +84,7 @@ const COMMAND_NODE_TIMEOUT_SECS: u64 = 120;
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
 pub struct Engine {
     project_root: PathBuf,
+    person_root: PathBuf,
     data_dir: PathBuf,
     store: Mutex<SqliteStore>,
     blobs: Arc<LocalBlobStore>,
@@ -123,7 +124,7 @@ impl Engine {
         let workspace = WorkspaceManager::new(project_root.clone(), data_dir.join("worktrees"))
             .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), person_root.clone());
-        let packs = PackManager::new(project_root.clone(), person_root);
+        let packs = PackManager::new(project_root.clone(), person_root.clone());
         let knowledge = Arc::new(KnowledgeRegistry::new(
             project_root.clone(),
             data_dir.join("knowledge-mirrors"),
@@ -139,6 +140,7 @@ impl Engine {
 
         Ok(Self {
             project_root,
+            person_root,
             data_dir,
             store: Mutex::new(store),
             blobs,
@@ -164,6 +166,35 @@ impl Engine {
     /// Returns the project root path.
     pub fn project_root(&self) -> &Path {
         &self.project_root
+    }
+
+    /// Returns the person layer root directory (`~/.yunta`).
+    pub fn person_root(&self) -> &Path {
+        &self.person_root
+    }
+
+    /// Initializes `.yunta/config.yaml`, `.yunta/workflows/`, and the bundled `starter` pack.
+    pub fn init_project(&self, force: bool) -> Result<String, ProtocolError> {
+        let init = self.workflows.init_project(force)?;
+        let starter = self.packs.install_bundled_starter(force)?;
+        if init.wrote_config {
+            Ok(format!(
+                "{} (provider: {}/{}, test: `{}`, pack: {}@{})",
+                self.project_root.display(),
+                init.provider,
+                init.model,
+                init.test_command,
+                starter.name,
+                starter.version
+            ))
+        } else {
+            Ok(format!(
+                "{} (existing config kept, pack: {}@{})",
+                self.project_root.display(),
+                starter.name,
+                starter.version
+            ))
+        }
     }
 
     /// Returns the daemon data directory path (holding `yunta.db`, `objects/`, `worktrees/`).
@@ -3110,11 +3141,12 @@ impl Engine {
         body: EventBody,
     ) -> Result<Event, ProtocolError> {
         let store = self.store.lock().map_err(|_| lock_err())?;
-        let existing = store.events_for_run(run_id).map_err(store_err)?;
-        let seq = existing.last().map_or(Seq::FIRST, |e| e.seq.next());
+        let Some(last_seq) = store.last_seq_for_run(run_id).map_err(store_err)? else {
+            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        };
         let ev = Event {
             run: run_id.clone(),
-            seq,
+            seq: last_seq.next(),
             at: (self.clock)(),
             actor,
             body,

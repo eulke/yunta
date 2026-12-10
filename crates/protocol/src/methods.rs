@@ -975,7 +975,20 @@ pub struct PackParams {
     #[serde(default)]
     pub global: bool,
     #[serde(default)]
+    pub yes: bool,
+    #[serde(default)]
     pub run_id: Option<RunId>,
+}
+
+/// Parameters for `config.check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigCheckParams {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// Parameters for `config.save`.
@@ -1160,9 +1173,13 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<EmptyParams>(),
             schema_val::<BTreeMap<String, Vec<String>>>(),
         ),
-        Method::ConfigGet | Method::ConfigCheck => (
+        Method::ConfigGet => (
             schema_val::<EmptyParams>(),
             schema_val::<serde_json::Value>(),
+        ),
+        Method::ConfigCheck => (
+            schema_val::<ConfigCheckParams>(),
+            schema_val::<WorkflowCheckView>(),
         ),
         Method::ConfigSave => (schema_val::<ConfigSaveParams>(), schema_val::<AckResult>()),
         Method::DaemonStatus => (

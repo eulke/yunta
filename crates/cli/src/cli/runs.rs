@@ -1,0 +1,127 @@
+//! Argument structs for workflow checks, run execution, decisions, and event streams.
+
+use std::path::PathBuf;
+
+use clap::{Args, Subcommand};
+
+use super::args::{parse_key_value, AskArg, CheckProfileArg, ConfigScopeArg, KeyValue};
+
+/// Arguments for `yunta check`.
+#[derive(Debug, Clone, Args)]
+pub struct CheckArgs {
+    /// Workflow name or path to a workflow YAML file.
+    #[arg(required_unless_present = "config", conflicts_with = "config")]
+    pub workflow: Option<String>,
+    /// Check configuration YAML files instead of a workflow (defaults to person and project layers).
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
+    pub config: Option<Option<PathBuf>>,
+    /// Configuration scope used with `--config` (`project` or `person`).
+    #[arg(long, value_enum, requires = "config", conflicts_with = "workflow")]
+    pub scope: Option<ConfigScopeArg>,
+    /// Static verification profile (`standard` or `untrusted-safe`).
+    #[arg(long, value_enum, conflicts_with = "config")]
+    pub profile: Option<CheckProfileArg>,
+}
+
+/// Arguments for `yunta run`.
+#[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    /// Workflow name or `publisher/workflow` ref.
+    pub workflow: String,
+    /// Optional work request prompt.
+    pub request: Option<String>,
+    /// Workflow input as `KEY=VALUE` or `KEY=@file`.
+    #[arg(short = 'i', long = "input", value_name = "KEY=VALUE", value_parser = parse_key_value)]
+    pub inputs: Vec<KeyValue>,
+    /// Pre-answer a gate option as `GATE=OPTION`.
+    #[arg(short = 'g', long = "gate", value_name = "GATE=OPTION", value_parser = parse_key_value)]
+    pub gates: Vec<KeyValue>,
+    /// Override gate asking policy (`when-needed` or `always`).
+    #[arg(long, value_enum)]
+    pub ask: Option<AskArg>,
+    /// Git ref to use as the run base commit.
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
+    /// Include uncommitted working tree changes.
+    #[arg(long)]
+    pub with_changes: bool,
+    /// Override a runner mapping as `ROLE=RUNNER`.
+    #[arg(long = "runner", value_name = "ROLE=RUNNER", value_parser = parse_key_value)]
+    pub runners: Vec<KeyValue>,
+    /// Start the run and return immediately.
+    #[arg(short, long)]
+    pub detach: bool,
+    /// Idempotency key for deduplicating retries.
+    #[arg(long, value_name = "KEY")]
+    pub idempotency_key: Option<String>,
+}
+
+/// Arguments for `yunta decide`.
+#[derive(Debug, Clone, Args)]
+pub struct DecideArgs {
+    /// Run id.
+    pub run: String,
+    /// Option id to resolve the decision with.
+    pub option: Option<String>,
+    /// Explicit decision id when several are open.
+    #[arg(long, value_name = "ID")]
+    pub decision: Option<String>,
+    /// Optional response note for the chosen option.
+    #[arg(short, long, value_name = "TEXT", requires = "option")]
+    pub text: Option<String>,
+    /// JSON file containing structured question answers.
+    #[arg(long, value_name = "FILE", requires = "option")]
+    pub answers: Option<PathBuf>,
+    /// Attach a note to a plan part (`[lines@]part text`).
+    #[arg(
+        short = 'n',
+        long = "note",
+        num_args = 2,
+        value_names = ["PART", "TEXT"],
+        action = clap::ArgAction::Append
+    )]
+    pub notes: Vec<String>,
+}
+
+/// Arguments for `yunta events`.
+#[derive(Debug, Clone, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct EventsArgs {
+    #[command(subcommand)]
+    pub action: Option<EventsAction>,
+    /// Run id whose raw event log to inspect.
+    #[arg(conflicts_with = "public")]
+    pub run: Option<String>,
+    /// Read the public outward event stream instead.
+    #[arg(long)]
+    pub public: bool,
+    /// Start reading public events after this cursor.
+    #[arg(long, value_name = "CURSOR", requires = "public")]
+    pub since: Option<u64>,
+    /// Reader name for public cursor tracking.
+    #[arg(
+        long = "as",
+        visible_alias = "reader",
+        value_name = "NAME",
+        requires = "public"
+    )]
+    pub reader: Option<String>,
+    /// Acknowledge public events through this cursor.
+    #[arg(long, value_name = "CURSOR", requires = "public", requires = "reader")]
+    pub ack: Option<u64>,
+    /// Maximum number of public events to return.
+    #[arg(long, value_name = "N", requires = "public")]
+    pub limit: Option<usize>,
+}
+
+/// Subcommands under `yunta events`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum EventsAction {
+    /// Acknowledge public events through a cursor.
+    Ack {
+        /// Reader identifier.
+        reader: String,
+        /// Last processed event position.
+        cursor: u64,
+    },
+}

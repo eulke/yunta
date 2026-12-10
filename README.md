@@ -40,8 +40,9 @@ Windows client binaries, native `yunta-desktop` archives, public JSON schemas, a
 ```sh
 yunta doctor          # verify OS confinement and available coding agent CLIs
 yunta init            # initialize .yunta/ and install the starter workflow pack
-yunta check           # statically validate every workflow before spending a token
-yunta run starter     # run a workflow with isolated worktrees and verified receipts
+yunta list            # list workflows from .yunta/ and installed packs
+yunta check yunta/fix # statically validate a workflow before spending a token
+yunta run yunta/fix "Fix flaky test"
 yunta tui             # open the interactive terminal workspace
 yunta open            # open the local browser workspace and visual workflow editor
 ```

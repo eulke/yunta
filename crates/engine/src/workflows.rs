@@ -1,7 +1,7 @@
 //! Workflow discovery, revision hashing, compare-and-swap saving, static checking,
 //! graph construction, and project initialization.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -9,6 +9,7 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use yunta_domain::check::{check_workflow, CheckContext};
 use yunta_domain::config::Config;
 use yunta_domain::workflow::{parse_workflow, FailureRoute, NodeKind, ReadKind, Workflow};
+use yunta_domain::yaml::{parse_yaml, YamlValue};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     ExpectedRevision, GraphEdgeView, GraphNodeView, WorkflowCheckView, WorkflowDiagnosticView,
@@ -34,8 +35,9 @@ impl WorkflowStore {
         }
     }
 
-    /// Initializes `.yunta/workflows/` and `.yunta/config.yaml` in `project_root`.
-    pub fn init_project(&self, force: bool) -> Result<(), ProtocolError> {
+    /// Initializes `.yunta/workflows/` and `.yunta/config.yaml` in `project_root`,
+    /// probing installed local providers and project test toolchains.
+    pub fn init_project(&self, force: bool) -> Result<InitSummary, ProtocolError> {
         let yunta_dir = self.project_root.join(".yunta");
         let wf_dir = yunta_dir.join("workflows");
         std::fs::create_dir_all(&wf_dir).map_err(|e| {
@@ -45,9 +47,30 @@ impl WorkflowStore {
                 format!("cannot create `.yunta/workflows`: {e}"),
             )
         })?;
+        let detected_providers = probe_installed_providers();
+        let (primary_provider, primary_model, fast_model) = detected_providers
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_provider_profile("claude"));
+        let secondary = detected_providers.get(1).cloned().unwrap_or_else(|| {
+            (
+                primary_provider.clone(),
+                primary_model.clone(),
+                fast_model.clone(),
+            )
+        });
+        let test_cmd = detect_project_test_command(&self.project_root);
+
         let cfg_path = yunta_dir.join("config.yaml");
-        if !cfg_path.exists() || force {
-            let starter_cfg = "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\ncommands:\n  test:\n    cmd: cargo test\n";
+        let wrote_config = if !cfg_path.exists() || force {
+            let starter_cfg = render_starter_config(
+                &primary_provider,
+                &primary_model,
+                &fast_model,
+                &secondary.0,
+                &secondary.1,
+                &test_cmd,
+            );
             std::fs::write(&cfg_path, starter_cfg).map_err(|e| {
                 ProtocolError::new(
                     ErrorCode::Internal,
@@ -55,13 +78,24 @@ impl WorkflowStore {
                     format!("cannot write `.yunta/config.yaml`: {e}"),
                 )
             })?;
-        }
-        Ok(())
+            true
+        } else {
+            false
+        };
+        Ok(InitSummary {
+            provider: primary_provider,
+            model: primary_model,
+            test_command: test_cmd,
+            wrote_config,
+        })
     }
 
-    /// Lists all workflows discovered in the project and person layers.
+    /// Lists all workflows discovered across project workflows, personal workflows,
+    /// and installed packs (project `.yunta/packs`, repository `packs/`, and `~/.yunta/packs`).
     pub fn list(&self) -> Result<Vec<WorkflowSummaryView>, ProtocolError> {
         let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+
         for (dir, place) in [
             (
                 self.project_root.join(".yunta/workflows"),
@@ -75,16 +109,21 @@ impl WorkflowStore {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("yaml") {
                     continue;
                 }
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                if seen.contains(stem) {
+                    continue;
+                }
                 if let Ok(source) = std::fs::read_to_string(&path) {
                     if let Ok(wf) = parse_workflow(&source) {
+                        seen.insert(stem.to_string());
                         out.push(WorkflowSummaryView {
                             name: stem.to_string(),
                             place: place.clone(),
@@ -95,6 +134,42 @@ impl WorkflowStore {
                 }
             }
         }
+
+        for (place, pack_dir, publisher) in self.pack_dirs() {
+            let wf_dir = pack_dir.join("workflows");
+            if !wf_dir.is_dir() {
+                continue;
+            }
+            let Ok(wf_entries) = std::fs::read_dir(&wf_dir) else {
+                continue;
+            };
+            let mut wf_paths: Vec<PathBuf> = wf_entries.flatten().map(|e| e.path()).collect();
+            wf_paths.sort();
+            for path in wf_paths {
+                if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let qualified = format!("{publisher}/{stem}");
+                if seen.contains(&qualified) {
+                    continue;
+                }
+                if let Ok(source) = std::fs::read_to_string(&path) {
+                    if let Ok(wf) = parse_workflow(&source) {
+                        seen.insert(qualified.clone());
+                        out.push(WorkflowSummaryView {
+                            name: qualified,
+                            place: place.clone(),
+                            description: wf.description.clone().unwrap_or_default(),
+                            node_count: wf.nodes.len(),
+                        });
+                    }
+                }
+            }
+        }
+
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
@@ -130,6 +205,13 @@ impl WorkflowStore {
                 return Err(ProtocolError::not_found("workflow", name));
             }
             (p, path)
+        } else if name.contains('/') {
+            validate_qualified_workflow_name(name)?;
+            if let Some((pack_place, pack_path)) = self.find_in_packs(name) {
+                (pack_place, pack_path)
+            } else {
+                return Err(ProtocolError::not_found("workflow", name));
+            }
         } else {
             let proj = self.path_for(name, &WorkflowPlace::Project)?;
             if proj.is_file() {
@@ -138,8 +220,8 @@ impl WorkflowStore {
                 let person = self.path_for(name, &WorkflowPlace::Person)?;
                 if person.is_file() {
                     (WorkflowPlace::Person, person)
-                } else if let Some(pack_path) = self.find_in_packs(name) {
-                    (WorkflowPlace::Project, pack_path)
+                } else if let Some((pack_place, pack_path)) = self.find_in_packs(name) {
+                    (pack_place, pack_path)
                 } else {
                     return Err(ProtocolError::not_found("workflow", name));
                 }
@@ -389,37 +471,214 @@ impl WorkflowStore {
         }
     }
 
-    fn find_in_packs(&self, name: &str) -> Option<PathBuf> {
-        let mut roots = vec![
-            self.project_root.join(".yunta/packs"),
-            self.project_root.join("packs"),
-            self.person_root.join("packs"),
-        ];
-        if let Some((pack, wf)) = name.split_once('/') {
-            for r in roots.drain(..) {
-                let candidate = r.join(pack).join("workflows").join(format!("{wf}.yaml"));
-                if candidate.is_file() {
-                    return Some(candidate);
+    /// Discovers installed pack directories across `.yunta/packs`, `packs/`, and
+    /// `~/.yunta/packs`, returning `(place, pack_dir, publisher)` in deterministic order.
+    fn pack_dirs(&self) -> Vec<(WorkflowPlace, PathBuf, String)> {
+        let mut out = Vec::new();
+        for (packs_root, place) in [
+            (
+                self.project_root.join(".yunta/packs"),
+                WorkflowPlace::Project,
+            ),
+            (self.project_root.join("packs"), WorkflowPlace::Project),
+            (self.person_root.join("packs"), WorkflowPlace::Person),
+        ] {
+            if !packs_root.is_dir() {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&packs_root) else {
+                continue;
+            };
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            for pack_dir in dirs {
+                if !pack_dir.join("pack.yaml").is_file() {
+                    continue;
+                }
+                let fallback_ns = pack_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("pack")
+                    .to_string();
+                let publisher = read_pack_publisher(&pack_dir).unwrap_or(fallback_ns);
+                out.push((place.clone(), pack_dir, publisher));
+            }
+        }
+        out
+    }
+
+    fn find_in_packs(&self, name: &str) -> Option<(WorkflowPlace, PathBuf)> {
+        let packs = self.pack_dirs();
+        if let Some((prefix, wf)) = name.split_once('/') {
+            let filename = format!("{wf}.yaml");
+            // Prefer publisher match first (matching `list()`'s `{publisher}/{stem}`),
+            // then fall back to pack directory name.
+            for (place, dir, publisher) in &packs {
+                if publisher == prefix {
+                    let candidate = dir.join("workflows").join(&filename);
+                    if candidate.is_file() {
+                        return Some((place.clone(), candidate));
+                    }
+                }
+            }
+            for (place, dir, _) in &packs {
+                if dir.file_name().and_then(|n| n.to_str()) == Some(prefix) {
+                    let candidate = dir.join("workflows").join(&filename);
+                    if candidate.is_file() {
+                        return Some((place.clone(), candidate));
+                    }
                 }
             }
             return None;
         }
-        for r in roots {
-            if !r.is_dir() {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&r) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let candidate = entry.path().join("workflows").join(format!("{name}.yaml"));
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+        let filename = format!("{name}.yaml");
+        for (place, dir, _) in &packs {
+            let candidate = dir.join("workflows").join(&filename);
+            if candidate.is_file() {
+                return Some((place.clone(), candidate));
             }
         }
         None
     }
+}
+
+/// Summary of the detected environment and files written by `project.init`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitSummary {
+    pub provider: String,
+    pub model: String,
+    pub test_command: String,
+    pub wrote_config: bool,
+}
+
+fn read_pack_publisher(pack_dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(pack_dir.join("pack.yaml")).ok()?;
+    let parsed = parse_yaml(&raw).ok()?;
+    let YamlValue::Mapping(map) = parsed.value else {
+        return None;
+    };
+    map.get("publisher")
+        .and_then(|(_, v)| v.as_str("publisher").ok())
+        .map(ToString::to_string)
+}
+
+fn default_provider_profile(id: &str) -> (String, String, String) {
+    match id {
+        "codex" => (
+            "codex".to_string(),
+            "gpt-5.3-codex".to_string(),
+            "gpt-5.3-codex".to_string(),
+        ),
+        "antigravity" => (
+            "antigravity".to_string(),
+            "gemini-2.5-pro".to_string(),
+            "gemini-2.5-flash".to_string(),
+        ),
+        _ => (
+            "claude".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            "claude-haiku-4-5".to_string(),
+        ),
+    }
+}
+
+fn probe_installed_providers() -> Vec<(String, String, String)> {
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+    let mut found = Vec::new();
+    for decl in yunta_providers::declaration::builtin_declarations() {
+        if dirs.iter().any(|dir| dir.join(&decl.binary).is_file()) {
+            found.push(default_provider_profile(&decl.id));
+        }
+    }
+    found
+}
+
+/// Detects the repository's primary test command from standard project manifests.
+#[must_use]
+pub fn detect_project_test_command(project_root: &Path) -> String {
+    if project_root.join("Cargo.toml").is_file() {
+        return "cargo test".to_string();
+    }
+    if project_root.join("package.json").is_file() {
+        if project_root.join("pnpm-lock.yaml").is_file() {
+            return "pnpm test".to_string();
+        }
+        if project_root.join("yarn.lock").is_file() {
+            return "yarn test".to_string();
+        }
+        if project_root.join("bun.lock").is_file() || project_root.join("bun.lockb").is_file() {
+            return "bun test".to_string();
+        }
+        return "npm test".to_string();
+    }
+    if project_root.join("go.mod").is_file() {
+        return "go test ./...".to_string();
+    }
+    if project_root.join("pyproject.toml").is_file()
+        || project_root.join("pytest.ini").is_file()
+        || project_root.join("setup.py").is_file()
+    {
+        return "pytest".to_string();
+    }
+    if project_root.join("Makefile").is_file() {
+        return "make test".to_string();
+    }
+    "true".to_string()
+}
+
+fn render_starter_config(
+    primary_provider: &str,
+    primary_model: &str,
+    fast_model: &str,
+    secondary_provider: &str,
+    secondary_model: &str,
+    test_cmd: &str,
+) -> String {
+    format!(
+        "version: 1\n\
+         runners:\n\
+         \x20 builder:\n\
+         \x20   provider: {primary_provider}\n\
+         \x20   model: {primary_model}\n\
+         \x20 reviewer:\n\
+         \x20   provider: {primary_provider}\n\
+         \x20   model: {primary_model}\n\
+         \x20 reviewer-alt:\n\
+         \x20   provider: {secondary_provider}\n\
+         \x20   model: {secondary_model}\n\
+         \x20 triage:\n\
+         \x20   provider: {primary_provider}\n\
+         \x20   model: {fast_model}\n\
+         \x20   effort: low\n\
+         \x20 fixer:\n\
+         \x20   provider: {primary_provider}\n\
+         \x20   model: {primary_model}\n\
+         \x20   effort: medium\n\
+         commands:\n\
+         \x20 test:\n\
+         \x20   cmd: \"{test_cmd}\"\n"
+    )
+}
+
+fn validate_qualified_workflow_name(name: &str) -> Result<(), ProtocolError> {
+    let Some((ns, wf)) = name.split_once('/') else {
+        return validate_workflow_filename(name);
+    };
+    if wf.contains('/') {
+        return Err(ProtocolError::invalid(
+            "workflow_name",
+            format!("invalid workflow name `{name}`"),
+        ));
+    }
+    validate_workflow_filename(ns)?;
+    validate_workflow_filename(wf)
 }
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.
@@ -430,21 +689,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-/// Renders a valid starter workflow skeleton for `yunta new <name> --shape <shape>`.
-pub fn workflow_skeleton(name: &str, shape: &str) -> String {
-    match shape {
-        "lint-fix" => format!(
-            "version: 1\ndescription: Lint and fix workflow ({name})\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  check:\n    kind: command\n    run: test\n  fix:\n    kind: agent\n    after: [check]\n    prompt: Fix reported issues.\n"
-        ),
-        "tasks" => format!(
-            "version: 1\ndescription: Plan and execute tasks ({name})\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  build:\n    kind: tasks\n    plan: self\n    prompt: Plan and complete the requested change.\n"
-        ),
-        _ => format!(
-            "version: 1\ndescription: Single-node workflow ({name})\ndefaults:\n  runner: builder\n  on_failure: {{ \"*\": ask }}\nnodes:\n  work:\n    kind: agent\n    prompt: Complete the requested change.\n"
-        ),
-    }
 }
 
 fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
@@ -464,15 +708,11 @@ fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Returns whether `dir` exists as a directory.
-pub fn dir_exists(dir: &Path) -> bool {
-    dir.is_dir()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+    use yunta_domain::workflow::workflow_skeleton;
 
     #[test]
     fn workflow_save_enforces_cas_and_isolates_project_vs_person_layers() {
@@ -554,6 +794,173 @@ mod tests {
                 .0
                 .revision,
             person_rev
+        );
+    }
+
+    #[test]
+    fn list_and_get_discover_project_repo_and_person_packs() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let person = tmp.path().join("person");
+
+        // Project installed pack (.yunta/packs/alpha)
+        let alpha_dir = proj.join(".yunta/packs/alpha");
+        std::fs::create_dir_all(alpha_dir.join("workflows")).unwrap();
+        std::fs::write(
+            alpha_dir.join("pack.yaml"),
+            "name: alpha\npublisher: acme\nversion: 1.0.0\ndescription: Alpha\nlicense: Apache-2.0\ncontents:\n  workflows: [workflows/ship.yaml]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            alpha_dir.join("workflows/ship.yaml"),
+            workflow_skeleton("ship", "one-node"),
+        )
+        .unwrap();
+
+        // Global person installed pack (~/.yunta/packs/fragua)
+        let fragua_dir = person.join("packs/fragua");
+        std::fs::create_dir_all(fragua_dir.join("workflows")).unwrap();
+        std::fs::write(
+            fragua_dir.join("pack.yaml"),
+            "name: fragua\npublisher: yunta\nversion: 1.0.0\ndescription: Fragua\nlicense: Apache-2.0\ncontents:\n  workflows: [workflows/fragua.yaml]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            fragua_dir.join("workflows/fragua.yaml"),
+            workflow_skeleton("fragua", "tasks"),
+        )
+        .unwrap();
+
+        let store = WorkflowStore::new(proj, person);
+        let listed = store.list().unwrap();
+        let names: Vec<&str> = listed.iter().map(|w| w.name.as_str()).collect();
+        assert!(
+            names.contains(&"acme/ship"),
+            "missing project pack workflow: {names:?}"
+        );
+        assert!(
+            names.contains(&"yunta/fragua"),
+            "missing global pack workflow: {names:?}"
+        );
+
+        // Both publisher/workflow and bare workflow names resolve cleanly.
+        let (view_qual, _) = store.get("yunta/fragua", None).unwrap();
+        assert_eq!(view_qual.place, WorkflowPlace::Person);
+        let (view_bare, _) = store.get("fragua", None).unwrap();
+        assert_eq!(view_bare.place, WorkflowPlace::Person);
+        let (view_acme, _) = store.get("acme/ship", None).unwrap();
+        assert_eq!(view_acme.place, WorkflowPlace::Project);
+    }
+
+    #[test]
+    fn init_project_detects_toolchain_and_generates_valid_config() {
+        let tmp = TempDir::new().unwrap();
+        let rust_proj = tmp.path().join("rust-repo");
+        std::fs::create_dir_all(&rust_proj).unwrap();
+        std::fs::write(rust_proj.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        assert_eq!(detect_project_test_command(&rust_proj), "cargo test");
+
+        let py_proj = tmp.path().join("py-repo");
+        std::fs::create_dir_all(&py_proj).unwrap();
+        std::fs::write(
+            py_proj.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_project_test_command(&py_proj), "pytest");
+
+        let empty_proj = tmp.path().join("empty-repo");
+        std::fs::create_dir_all(&empty_proj).unwrap();
+        assert_eq!(detect_project_test_command(&empty_proj), "true");
+
+        let store = WorkflowStore::new(rust_proj.clone(), tmp.path().join("person"));
+        let summary = store.init_project(false).unwrap();
+        assert!(summary.wrote_config);
+        assert_eq!(summary.test_command, "cargo test");
+
+        let cfg_text = std::fs::read_to_string(rust_proj.join(".yunta/config.yaml")).unwrap();
+        yunta_domain::config::parse_config(&cfg_text, yunta_domain::config::ConfigScope::Project)
+            .expect("generated config.yaml must parse cleanly");
+
+        let empty_store = WorkflowStore::new(empty_proj.clone(), tmp.path().join("person2"));
+        let empty_summary = empty_store.init_project(false).unwrap();
+        assert_eq!(empty_summary.test_command, "true");
+        let empty_cfg = std::fs::read_to_string(empty_proj.join(".yunta/config.yaml")).unwrap();
+        yunta_domain::config::parse_config(&empty_cfg, yunta_domain::config::ConfigScope::Project)
+            .expect("empty repo config.yaml with `true` command must parse as a string");
+    }
+
+    #[test]
+    fn list_and_find_in_packs_handle_shadowing_missing_manifest_and_publisher_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        let person = tmp.path().join("person");
+        let store = WorkflowStore::new(proj.clone(), person.clone());
+
+        // Malformed project file must not shadow valid personal workflow of the same name.
+        std::fs::create_dir_all(proj.join(".yunta/workflows")).unwrap();
+        std::fs::write(proj.join(".yunta/workflows/demo.yaml"), "version: 99\n").unwrap();
+        std::fs::create_dir_all(person.join("workflows")).unwrap();
+        std::fs::write(
+            person.join("workflows/demo.yaml"),
+            workflow_skeleton("demo", "one-node"),
+        )
+        .unwrap();
+
+        // Unrelated `packs/not-a-pack/workflows/*.yaml` without `pack.yaml` must be ignored.
+        std::fs::create_dir_all(proj.join("packs/not-a-pack/workflows")).unwrap();
+        std::fs::write(
+            proj.join("packs/not-a-pack/workflows/fake.yaml"),
+            workflow_skeleton("fake", "one-node"),
+        )
+        .unwrap();
+
+        // Pack dir named `yunta` with `publisher: acme` must not hijack `yunta/fix`
+        // away from a pack whose publisher is `yunta`.
+        let decoy = proj.join(".yunta/packs/yunta");
+        std::fs::create_dir_all(decoy.join("workflows")).unwrap();
+        std::fs::write(
+            decoy.join("pack.yaml"),
+            "name: decoy\npublisher: acme\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            decoy.join("workflows/fix.yaml"),
+            workflow_skeleton("decoy-fix", "one-node"),
+        )
+        .unwrap();
+
+        let real_pack = person.join("packs/starter");
+        std::fs::create_dir_all(real_pack.join("workflows")).unwrap();
+        std::fs::write(
+            real_pack.join("pack.yaml"),
+            "name: starter\npublisher: yunta\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            real_pack.join("workflows/fix.yaml"),
+            workflow_skeleton("real-fix", "one-node"),
+        )
+        .unwrap();
+
+        let listed = store.list().unwrap();
+        let names: Vec<&str> = listed.iter().map(|w| w.name.as_str()).collect();
+        assert!(
+            names.contains(&"demo"),
+            "valid person demo shadowed: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n.ends_with("/fake")),
+            "directory without pack.yaml should be ignored: {names:?}"
+        );
+        assert!(names.contains(&"acme/fix"), "missing acme/fix: {names:?}");
+        assert!(names.contains(&"yunta/fix"), "missing yunta/fix: {names:?}");
+
+        let (resolved, _) = store.get("yunta/fix", None).unwrap();
+        assert!(
+            resolved.source.contains("real-fix"),
+            "publisher match must beat directory name hijack: {}",
+            resolved.source
         );
     }
 }

@@ -245,6 +245,108 @@ impl PackManager {
         Ok(dst)
     }
 
+    /// Installs the bundled `starter` workflow pack into `.yunta/packs/starter`
+    /// and locks its digest in `.yunta/packs.lock`.
+    pub fn install_bundled_starter(&self, force: bool) -> Result<PackSummary, ProtocolError> {
+        const FILES: &[(&str, &str)] = &[
+            (
+                "pack.yaml",
+                include_str!("../../../packs/starter/pack.yaml"),
+            ),
+            (
+                "README.md",
+                include_str!("../../../packs/starter/README.md"),
+            ),
+            (
+                "workflows/fix.yaml",
+                include_str!("../../../packs/starter/workflows/fix.yaml"),
+            ),
+            (
+                "workflows/review.yaml",
+                include_str!("../../../packs/starter/workflows/review.yaml"),
+            ),
+            (
+                "prompts/fix.md",
+                include_str!("../../../packs/starter/prompts/fix.md"),
+            ),
+            (
+                "prompts/review.md",
+                include_str!("../../../packs/starter/prompts/review.md"),
+            ),
+        ];
+
+        let dst = self.base_dir(false).join("packs").join("starter");
+        if dst.join("pack.yaml").is_file() && !force {
+            let manifest = load_manifest(&dst.join("pack.yaml"))?;
+            return Ok(PackSummary {
+                name: manifest.name.clone(),
+                publisher: manifest.publisher.clone(),
+                version: manifest.version.clone(),
+                source: dst.to_string_lossy().into_owned(),
+                manifest,
+            });
+        }
+        if dst.exists() {
+            std::fs::remove_dir_all(&dst).map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("io"),
+                    format!("replace starter pack: {e}"),
+                )
+            })?;
+        }
+        for (rel, content) in FILES {
+            let target = dst.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                })?;
+            }
+            std::fs::write(&target, content.as_bytes())
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        }
+
+        let manifest = load_manifest(&dst.join("pack.yaml"))?;
+        let rel_files = collect_relative_files(&dst)?;
+        let actual: BTreeSet<String> = rel_files.into_iter().collect();
+        if let Err(issues) = check_pack_contents(&manifest, &actual, &[]) {
+            let msg = issues
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ProtocolError::refused("pack_contents", msg));
+        }
+
+        let digest_hex = hash_directory(&dst)?;
+        let digest = Digest::parse(format!("sha256:{digest_hex}"))
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("digest"), e.to_string()))?;
+        let pack_ref = manifest
+            .pack_ref()
+            .map_err(|e| ProtocolError::invalid("pack_ref", e.to_string()))?;
+        self.write_lock_entry(
+            false,
+            pack_ref,
+            LockedPack {
+                version: manifest.version.clone(),
+                origin: PackOrigin::Local {
+                    path: "bundled:starter".to_string(),
+                },
+                content_hash: digest,
+                accepted: AcceptedCapabilities::default(),
+                signature: None,
+            },
+        )?;
+
+        Ok(PackSummary {
+            name: manifest.name.clone(),
+            publisher: manifest.publisher.clone(),
+            version: manifest.version.clone(),
+            source: dst.to_string_lossy().into_owned(),
+            manifest,
+        })
+    }
+
     fn read_lock(&self, global: bool) -> Result<PacksLock, ProtocolError> {
         let lock_path = self.base_dir(global).join("packs.lock");
         if !lock_path.is_file() {

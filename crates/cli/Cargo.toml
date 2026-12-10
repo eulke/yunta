@@ -8,11 +8,14 @@ publish = false
 description = "Yunta command-line client, local daemon launcher, control MCP server, and internal session helpers."
 
 [dependencies]
+clap.workspace = true
+clap_complete.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-surco-cli.workspace = true
+surco-cli = { workspace = true, features = ["clap"] }
 surco-core.workspace = true
 surco-markdown.workspace = true
+surco-tty.workspace = true
 tokio.workspace = true
 yunta-client = { workspace = true, features = ["https"] }
 yunta-domain.workspace = true

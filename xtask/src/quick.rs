@@ -2,9 +2,10 @@
 //!
 //! Reads the working tree diff against `HEAD`, maps changed paths to workspace
 //! crates and their transitive reverse dependents, and runs `cargo nextest`
-//! (falling back to `cargo test`), scoped `clippy`, and `deps --check` only on
-//! that subgraph. Heavy hosts (`yunta-desktop`, `yunta-web`) stay out of the
-//! run unless directly touched by the diff.
+//! (falling back to `cargo test`), scoped `clippy`, scoped `rustdoc` with
+//! `-D warnings`, and `deps --check` only on that subgraph. Heavy hosts
+//! (`yunta-desktop`, `yunta-web`) stay out of the run unless directly touched
+//! by the diff.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -31,6 +32,7 @@ pub fn run() -> Result<(), String> {
         println!("quick: testing subgraph [{}]", affected.join(", "));
         run_tests(&root, &affected)?;
         run_clippy(&root, &affected)?;
+        run_doc(&root, &affected)?;
     }
 
     if touches_docs(&changed) {
@@ -178,6 +180,17 @@ fn run_clippy(root: &Path, crates: &[String]) -> Result<(), String> {
     }
     cmd.args(["--", "-D", "warnings"]);
     run_checked(&mut cmd, "quick clippy")
+}
+
+fn run_doc(root: &Path, crates: &[String]) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.current_dir(root)
+        .env("RUSTDOCFLAGS", "-D warnings")
+        .args(["doc", "--no-deps", "--document-private-items"]);
+    for name in crates {
+        cmd.arg("-p").arg(name);
+    }
+    run_checked(&mut cmd, "quick rustdoc")
 }
 
 fn touches_docs(changed: &[String]) -> bool {

@@ -20,7 +20,7 @@ When stdout is redirected or `--json` is supplied, `yunta` prints stream output 
 Press `n` on any place in Plan Review to open the single-line note editor:
 
 - Move the mark with `↑` and `↓` over parts and source/proof lines.
-- Press `tab` to stretch the passage over additional lines and `shift+tab` to shrink it, writing the exact same `decision_noted` passage as `yunta decide --note <start>-<end>@<part>`.
+- Press `tab` to stretch the passage over additional lines and `shift+tab` to shrink it, writing the exact same `decision_noted` passage as `yunta decide <run-id> --note <start>-<end>@<part> "<text>"`.
 - Press `enter` to save the note to the daemon immediately or `esc` to discard the draft.
 
 Pressing an option number (`1..9`) enters a mandatory two-step confirmation showing where the option leads, how notes route, which findings settle, and which places have not yet been opened during this visit. Press `enter` to confirm or `esc` to return without resolving.

@@ -122,6 +122,19 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Returns the latest recorded sequence number for `run` in O(1) directly
+    /// from the authoritative `events` table without deserializing event payloads.
+    pub fn last_seq_for_run(&self, run: &RunId) -> Result<Option<Seq>, StoreError> {
+        let conn = self.lock()?;
+        let row: Option<i64> = conn
+            .prepare("SELECT MAX(seq) FROM events WHERE run_id = ?1")?
+            .query_row([run.as_str()], |r| r.get(0))?;
+        match row {
+            Some(seq_i) if seq_i > 0 => Ok(Some(Seq::new(u64::try_from(seq_i).unwrap_or(1))?)),
+            _ => Ok(None),
+        }
+    }
+
     /// Atomically checks `incidents` for deduplication and either suppresses the duplicate
     /// (incrementing `occurrence_count`) or reserves `fingerprint` for `candidate_run_id`.
     pub fn check_or_record_incident(
@@ -1123,6 +1136,13 @@ impl EventStore for SqliteStore {
             return Err(StoreError::SequenceMismatch {
                 run: event.run.clone(),
                 expected: expected_seq,
+                got: event.seq.get(),
+            });
+        }
+        if expected_seq == 1 && !matches!(event.body, EventBody::RunCreated { .. }) {
+            return Err(StoreError::SequenceMismatch {
+                run: event.run.clone(),
+                expected: 0,
                 got: event.seq.get(),
             });
         }

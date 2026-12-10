@@ -4,24 +4,27 @@ This walkthrough guides you through initializing Yunta in a repository, checking
 
 ## 1. Initialize the repository
 
-Prepare `.yunta/` with a starter configuration and workflow directory:
+Prepare `.yunta/` with a detected starter configuration (probing installed coding agent CLIs and project test commands) and install the bundled `starter` workflow pack (`yunta/fix` and `yunta/review`):
 
 ```sh
 yunta init
+yunta list
 ```
 
-Check your local daemon health and OS confinement backend:
+Check your local daemon health, OS confinement backend, configured providers, and configuration layers:
 
 ```sh
 yunta doctor
+yunta check --config
 yunta provider status
 ```
 
-## 2. Create and check a workflow
+## 2. Run a starter workflow or create your own
 
-Create a starter workflow in `.yunta/workflows/` (or pass `--global` to store it in `~/.yunta/workflows/`):
+Validate one of the bundled starter workflows directly, or create a custom workflow in `.yunta/workflows/` (pass `--global` to store it in `~/.yunta/workflows/`):
 
 ```sh
+yunta check yunta/fix
 yunta new ship --shape tasks
 yunta check ship
 yunta show ship
