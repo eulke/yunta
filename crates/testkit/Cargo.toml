@@ -1,0 +1,33 @@
+[package]
+name = "yunta-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Compiled Rust protocol double binaries (fake-claude, fake-codex, fake-acp), Unix socket tool test server, and shared contract test helpers."
+
+[[bin]]
+name = "fake-claude"
+path = "src/bin/fake_claude.rs"
+
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake_codex.rs"
+
+[[bin]]
+name = "fake-acp"
+path = "src/bin/fake_acp.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+yunta-contract.workspace = true
+yunta-domain.workspace = true
+yunta-providers.workspace = true
+yunta-sandbox.workspace = true
+
+[lints]
+workspace = true

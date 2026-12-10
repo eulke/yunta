@@ -1,0 +1,246 @@
+//! Data-driven operating-system confinement specification (`Confinement`) and backend selection.
+//!
+//! `yunta-sandbox` knows nothing about runs, workflows, or providers: it enforces
+//! whatever [`Confinement`] data it is given and refuses to run unwrapped unless
+//! `external: true` was explicitly declared in the machine layer.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use yunta_domain::id::{ByteSize, DurationSpec};
+
+/// Network egress configuration inside a confined session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Network {
+    /// Zero network access (no proxy, no external hosts).
+    None,
+    /// All outbound HTTP/HTTPS traffic routes through a per-session authenticated proxy.
+    Proxy(ProxyEndpoint),
+}
+
+/// Endpoint of a per-session egress proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum ProxyEndpoint {
+    /// Loopback TCP proxy on `127.0.0.1:<port>` (macOS Seatbelt allows `localhost:<port>`).
+    LoopbackTcp { port: u16, token: String },
+    /// Host Unix domain socket mounted inside Linux `--unshare-net` and exposed via `sandbox-helper`.
+    UnixSocket { socket_path: PathBuf, token: String },
+}
+
+/// Dedicated forwarder endpoint for one declared ephemeral environment service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvEndpoint {
+    pub service: String,
+    pub socket_path: PathBuf,
+    pub loopback_port: Option<u16>,
+}
+
+/// Resource limits enforced by the session watchdog.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ResourceLimits {
+    pub idle: Option<DurationSpec>,
+    pub wall: Option<DurationSpec>,
+    pub memory: Option<ByteSize>,
+    pub processes: Option<u32>,
+}
+
+/// Complete declarative confinement specification enforced for one child process tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Confinement {
+    /// Session working directory (typically a worktree or temp directory).
+    pub tree: PathBuf,
+    /// Only paths the process may write to.
+    pub writable: Vec<PathBuf>,
+    /// Read-only paths carved out inside `writable` (`.git`, `.yunta/`, `judges`, `spec`, etc.).
+    pub protected: Vec<PathBuf>,
+    /// Unreadable directories or files (user `$HOME`, Yunta data dir, checkout, etc.).
+    pub unreadable: Vec<PathBuf>,
+    /// Explicitly readable paths carved back in inside `unreadable`.
+    pub readable: Vec<PathBuf>,
+    /// Network policy (`None` or authenticated per-session proxy).
+    pub network: Network,
+    /// Explicit Unix domain sockets reachable from inside the box.
+    pub sockets: Vec<PathBuf>,
+    /// Dedicated forwarders for ephemeral environment services.
+    pub env_endpoints: Vec<EnvEndpoint>,
+    /// Complete fresh environment passed to the child (never inherits daemon env).
+    pub env: BTreeMap<String, String>,
+    /// Watchdog limits.
+    pub limits: ResourceLimits,
+    /// Allows `localhost:*` bind/inbound/outbound on macOS Seatbelt when a CLI spawns
+    /// an internal loopback language server (for example Antigravity ACP).
+    pub loopback_ipc: bool,
+    /// Explicit machine-layer declaration that an outer VM/container confines Yunta.
+    pub external: bool,
+    /// Optional path to `yunta` binary for Linux `sandbox-helper` wrapping.
+    pub helper_binary: Option<PathBuf>,
+}
+
+/// Active OS confinement backend recorded in `session_opened` and receipts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxBackend {
+    Seatbelt,
+    Bubblewrap,
+    External,
+}
+
+impl SandboxBackend {
+    /// Canonical string recorded in receipts and confinement records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Seatbelt => "seatbelt",
+            Self::Bubblewrap => "bubblewrap",
+            Self::External => "external",
+        }
+    }
+}
+
+/// Auditable summary of how a session was confined.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfinementRecord {
+    pub backend: SandboxBackend,
+    pub read_mode: String,
+    pub network_mode: String,
+    pub loopback_ipc: bool,
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Command line prepared to launch a confined process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+    pub backend: SandboxBackend,
+    /// Marker files created for absent protected paths (cleaned up on session drop).
+    pub cleanup_markers: Vec<PathBuf>,
+}
+
+/// Error returned when confinement cannot be built, verified, or enforced.
+#[derive(Debug, Error)]
+pub enum SandboxError {
+    #[error("sandbox unavailable ({backend}): {reason}; remediation: {remediation}")]
+    Unavailable {
+        backend: &'static str,
+        reason: String,
+        remediation: String,
+    },
+    #[error("protected path `{path}` has {nlink} hard links; remove aliases before running")]
+    HardlinkAlias { path: PathBuf, nlink: u64 },
+    #[error("proxy error: {0}")]
+    Proxy(String),
+    #[error("process error: {0}")]
+    Process(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Canonicalizes `path` through its longest existing ancestor so symlinked roots
+/// (such as `/var` -> `/private/var` on macOS) match OS kernel path checks even when
+/// the leaf path does not yet exist.
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut curr = path.to_path_buf();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&curr) {
+            let mut out = canon;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return normalize_lexical(&out);
+        }
+        let Some(name) = curr.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return normalize_lexical(path);
+        };
+        suffix.push(name);
+        if !curr.pop() {
+            return normalize_lexical(path);
+        }
+    }
+}
+
+/// Normalizes `.` and `..` lexically without touching the filesystem.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Returns every ancestor directory strictly between `root` (exclusive) and `target` (exclusive),
+/// ordered shallowest to deepest, so backends can pin them against `rename` bypasses.
+pub fn intermediate_ancestors(root: &Path, target: &Path) -> Vec<PathBuf> {
+    let canon_root = canonicalize_best_effort(root);
+    let canon_target = canonicalize_best_effort(target);
+    let Ok(rel) = canon_target.strip_prefix(&canon_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut acc = canon_root;
+    let parts: Vec<_> = rel.components().collect();
+    if parts.len() <= 1 {
+        return out;
+    }
+    for comp in parts.iter().take(parts.len() - 1) {
+        acc.push(comp.as_os_str());
+        out.push(acc.clone());
+    }
+    out
+}
+
+/// Wraps `(program, args)` in the active operating-system sandbox for `confinement`.
+pub fn wrap_command(
+    confinement: &Confinement,
+    program: &Path,
+    args: &[String],
+) -> Result<WrappedCommand, SandboxError> {
+    crate::hardlink::verify_no_hardlink_aliases(&confinement.protected)?;
+
+    if confinement.external {
+        return Ok(WrappedCommand {
+            program: program.to_path_buf(),
+            args: args.to_vec(),
+            env: confinement.env.clone(),
+            cwd: canonicalize_best_effort(&confinement.tree),
+            backend: SandboxBackend::External,
+            cleanup_markers: Vec::new(),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        crate::seatbelt::wrap(confinement, program, args)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mode = crate::probe::probe_bwrap_mode()?;
+        crate::bwrap::wrap(confinement, program, args, mode)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        drop((program, args));
+        Err(SandboxError::Unavailable {
+            backend: "unsupported-os",
+            reason: "local execution confinement requires macOS or Linux".to_string(),
+            remediation: "run against a remote Unix Yunta server or declare `sandbox: external` in the machine layer".to_string(),
+        })
+    }
+}

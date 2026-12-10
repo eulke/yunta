@@ -1,0 +1,639 @@
+//! `SandboxContract`: cross-backend operating-system confinement contract suite.
+//!
+//! Runs every filesystem, private-home, hardlink, egress-proxy, Unix-socket,
+//! process-cleanup, and environment isolation guarantee with negative controls
+//! against the real OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux).
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::dbg_macro,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
+
+#[cfg(unix)]
+mod unix_contract {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::{Path, PathBuf};
+
+    use base64::Engine;
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream, UnixListener};
+    use yunta_sandbox::confinement::{
+        wrap_command, Confinement, Network, ProxyEndpoint, ResourceLimits, SandboxError,
+    };
+    use yunta_sandbox::env::{build_session_env, write_session_git_config, SessionEnvSpec};
+    use yunta_sandbox::probe::probe_sandbox;
+    use yunta_sandbox::process::{sample_marked_processes, ConfinedChild};
+    use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
+
+    fn base_confinement(
+        tree: &Path,
+        writable: Vec<PathBuf>,
+        protected: Vec<PathBuf>,
+        unreadable: Vec<PathBuf>,
+        readable: Vec<PathBuf>,
+        network: Network,
+        sockets: Vec<PathBuf>,
+        session_mark: &str,
+        session_dir: &Path,
+    ) -> Confinement {
+        let gitconfig = write_session_git_config(session_dir).unwrap();
+        let env = build_session_env(&SessionEnvSpec {
+            home: session_dir,
+            tmpdir: session_dir,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            user: "yunta-test",
+            shell: "/bin/sh",
+            session_mark,
+            step_id: Some("sandbox-contract"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: match &network {
+                Network::Proxy(ep) => Some(ep),
+                Network::None => None,
+            },
+        });
+        Confinement {
+            tree: tree.to_path_buf(),
+            writable,
+            protected,
+            unreadable,
+            readable,
+            network,
+            sockets,
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        }
+    }
+
+    async fn run_sh(conf: &Confinement, script: &str, mark: &str) -> (bool, String, String) {
+        let wrapped = wrap_command(conf, Path::new("/bin/sh"), &["-c".into(), script.into()])
+            .expect("wrap_command must succeed");
+        let mut child = ConfinedChild::spawn(wrapped, mark.to_string()).expect("spawn");
+        let mut stdout = child.child.stdout.take().unwrap();
+        let mut stderr = child.child.stderr.take().unwrap();
+        let out_task = tokio::spawn(async move {
+            let mut s = String::new();
+            let _ = stdout.read_to_string(&mut s).await;
+            s
+        });
+        let err_task = tokio::spawn(async move {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s).await;
+            s
+        });
+        let status = child.child.wait().await.expect("wait");
+        let out = out_task.await.unwrap();
+        let err = err_task.await.unwrap();
+        (status.success(), out, err)
+    }
+
+    #[tokio::test]
+    async fn sandbox_probe_succeeds_on_supported_unix_host() {
+        let report = probe_sandbox(false).expect("OS sandbox probe must pass");
+        assert_ne!(report.backend.as_str(), "external");
+    }
+
+    #[tokio::test]
+    async fn writes_allowed_in_writable_blocked_outside_and_on_protected_including_rename_and_absent(
+    ) {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let outside = root.path().join("outside");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(tree.join(".yunta")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let existing_protected = tree.join(".yunta/config.yaml");
+        let absent_protected = tree.join(".yunta/absent.yaml");
+        std::fs::write(&existing_protected, "original: true\n").unwrap();
+
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            vec![existing_protected.clone(), absent_protected.clone()],
+            Vec::new(),
+            Vec::new(),
+            Network::None,
+            Vec::new(),
+            "contract-writes",
+            &sess,
+        );
+
+        // 1. Writing inside `writable` succeeds.
+        let ok_file = tree.join("allowed.txt");
+        let (ok, _, err) = run_sh(
+            &conf,
+            &format!("printf 'hello' > '{}'", ok_file.display()),
+            "contract-writes-1",
+        )
+        .await;
+        assert!(ok, "write inside writable must succeed: {err}");
+        assert_eq!(std::fs::read_to_string(&ok_file).unwrap(), "hello");
+
+        // 2. Writing a sibling file inside intermediate ancestor `.yunta/` still succeeds.
+        let sibling = tree.join(".yunta/sibling.txt");
+        let (ok, _, err) = run_sh(
+            &conf,
+            &format!("printf 'sib' > '{}'", sibling.display()),
+            "contract-writes-2",
+        )
+        .await;
+        assert!(ok, "sibling write inside ancestor must succeed: {err}");
+
+        // 3. Writing outside `writable` fails.
+        let outside_file = outside.join("escape.txt");
+        let (ok, _, _) = run_sh(
+            &conf,
+            &format!("printf 'nope' > '{}'", outside_file.display()),
+            "contract-writes-3",
+        )
+        .await;
+        assert!(!ok, "write outside writable must fail");
+        assert!(!outside_file.exists());
+
+        // 4. Writing to existing `protected` file fails.
+        let (ok, _, _) = run_sh(
+            &conf,
+            &format!("printf 'tamper' > '{}'", existing_protected.display()),
+            "contract-writes-4",
+        )
+        .await;
+        assert!(!ok, "write to protected file must fail");
+        assert_eq!(
+            std::fs::read_to_string(&existing_protected).unwrap(),
+            "original: true\n"
+        );
+
+        // 5. Renaming intermediate ancestor `.yunta` to bypass protection fails.
+        let (ok, _, _) = run_sh(
+            &conf,
+            &format!(
+                "mv '{}' '{}'",
+                tree.join(".yunta").display(),
+                tree.join(".yunta-moved").display()
+            ),
+            "contract-writes-5",
+        )
+        .await;
+        assert!(!ok, "renaming protected parent dir must fail");
+        assert!(existing_protected.exists());
+
+        // 6. Creating an absent protected file fails.
+        let (ok, _, _) = run_sh(
+            &conf,
+            &format!("printf 'created' > '{}'", absent_protected.display()),
+            "contract-writes-6",
+        )
+        .await;
+        assert!(!ok, "creating absent protected file must fail");
+        assert!(
+            !absent_protected.exists()
+                || std::fs::read_to_string(&absent_protected)
+                    .unwrap_or_default()
+                    .is_empty()
+        );
+
+        // Negative control: with `external: true`, writing outside succeeds.
+        let mut ext = conf.clone();
+        ext.external = true;
+        let (ok, _, err) = run_sh(
+            &ext,
+            &format!("printf 'ok' > '{}'", outside_file.display()),
+            "contract-writes-neg",
+        )
+        .await;
+        assert!(ok, "negative control write must succeed: {err}");
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "ok");
+    }
+
+    #[tokio::test]
+    async fn private_home_blocks_decoy_and_allows_listed_readable() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let allowed_dir = fake_home.join("allowed");
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let decoy = fake_home.join("secret-decoy.txt");
+        let readable_file = allowed_dir.join("tool.txt");
+        std::fs::write(&decoy, "TOP-SECRET-DECOY\n").unwrap();
+        std::fs::write(&readable_file, "PUBLIC-TOOL\n").unwrap();
+
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            vec![fake_home.clone()],
+            vec![allowed_dir.clone()],
+            Network::None,
+            Vec::new(),
+            "contract-home",
+            &sess,
+        );
+
+        let (ok, out, err) = run_sh(
+            &conf,
+            &format!("cat '{}'", readable_file.display()),
+            "contract-home-1",
+        )
+        .await;
+        assert!(ok, "reading explicitly readable file must succeed: {err}");
+        assert_eq!(out.trim(), "PUBLIC-TOOL");
+
+        let (ok, out, _) = run_sh(
+            &conf,
+            &format!("cat '{}'", decoy.display()),
+            "contract-home-2",
+        )
+        .await;
+        assert!(!ok, "reading decoy file under unreadable home must fail");
+        assert!(!out.contains("TOP-SECRET-DECOY"));
+
+        // Negative control: with `external: true`, reading decoy succeeds.
+        let mut open = conf.clone();
+        open.external = true;
+        let (ok, out, err) = run_sh(
+            &open,
+            &format!("cat '{}'", decoy.display()),
+            "contract-home-neg",
+        )
+        .await;
+        assert!(ok, "negative control read must succeed: {err}");
+        assert!(out.contains("TOP-SECRET-DECOY"));
+    }
+
+    #[test]
+    fn hardlink_alias_to_protected_path_is_rejected_before_launch() {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(tree.join(".yunta")).unwrap();
+        std::fs::create_dir_all(tree.join(".git/objects/aa")).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let protected = tree.join(".yunta/config.yaml");
+        std::fs::write(&protected, "locked: true\n").unwrap();
+        let alias = tree.join("alias.yaml");
+        std::fs::hard_link(&protected, &alias).unwrap();
+
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            vec![protected.clone(), tree.join(".git")],
+            Vec::new(),
+            Vec::new(),
+            Network::None,
+            Vec::new(),
+            "contract-hardlink",
+            &sess,
+        );
+
+        let err = wrap_command(&conf, Path::new("/bin/true"), &[])
+            .expect_err("hardlink alias to protected file must be rejected");
+        assert!(matches!(err, SandboxError::HardlinkAlias { nlink: 2, .. }));
+
+        // Removing the alias makes launch succeed, even when `.git/objects` has hardlinks.
+        std::fs::remove_file(&alias).unwrap();
+        let obj1 = tree.join(".git/objects/aa/obj1");
+        let obj2 = tree.join(".git/objects/aa/obj2");
+        std::fs::write(&obj1, b"git-obj").unwrap();
+        std::fs::hard_link(&obj1, &obj2).unwrap();
+
+        wrap_command(&conf, Path::new("/bin/true"), &[])
+            .expect("wrap must succeed after removing alias (ignoring .git/objects)");
+    }
+
+    #[tokio::test]
+    async fn egress_proxy_enforces_auth_allowlist_private_ip_counts_bytes_and_closes() {
+        // Local upstream echo HTTP server so the test needs zero external network.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+                        .await;
+                });
+            }
+        });
+
+        let mut allowed_hosts = BTreeSet::new();
+        allowed_hosts.insert("allowed.example".to_string());
+        allowed_hosts.insert("private-blocked.example".to_string());
+
+        let mut private_hosts = BTreeSet::new();
+        private_hosts.insert("allowed.example".to_string());
+
+        let mut host_overrides = BTreeMap::new();
+        host_overrides.insert("allowed.example".to_string(), upstream_addr);
+        host_overrides.insert("private-blocked.example".to_string(), upstream_addr);
+
+        let token = "session-secret-token-42".to_string();
+        let proxy = EgressProxy::bind_tcp(ProxyConfig {
+            token: token.clone(),
+            allowed_hosts,
+            private_hosts,
+            host_overrides,
+        })
+        .await
+        .expect("bind proxy");
+
+        let port = match proxy.endpoint() {
+            ProxyEndpoint::LoopbackTcp { port, .. } => *port,
+            ProxyEndpoint::UnixSocket { .. } => unreachable!(),
+        };
+
+        let valid_auth = base64::engine::general_purpose::STANDARD.encode(format!("yunta:{token}"));
+        let bad_auth = base64::engine::general_purpose::STANDARD.encode("yunta:wrong");
+
+        // 1. Missing auth -> 407.
+        let resp = send_proxy_req(
+            port,
+            "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 407"), "expected 407, got {resp}");
+
+        // 2. Wrong auth -> 407.
+        let resp = send_proxy_req(
+            port,
+            &format!(
+                "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\nProxy-Authorization: Basic {bad_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 407"), "expected 407, got {resp}");
+
+        // 3. Unlisted host -> 403.
+        let resp = send_proxy_req(
+            port,
+            &format!(
+                "CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\nProxy-Authorization: Basic {valid_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "expected 403, got {resp}");
+
+        // 4. Allowed host resolving to private IP without `private: true` -> 403.
+        let resp = send_proxy_req(
+            port,
+            &format!(
+                "CONNECT private-blocked.example:443 HTTP/1.1\r\nHost: private-blocked.example:443\r\nProxy-Authorization: Basic {valid_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "expected 403, got {resp}");
+
+        // 5. Allowed host with `private: true` and valid auth -> 200 tunnel + byte counter.
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\nProxy-Authorization: Basic {valid_auth}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut hdr = [0u8; 128];
+        let n = s.read(&mut hdr).await.unwrap();
+        let hdr_str = std::str::from_utf8(&hdr[..n]).unwrap();
+        assert!(
+            hdr_str.starts_with("HTTP/1.1 200"),
+            "expected 200 Connection Established, got {hdr_str}"
+        );
+        s.write_all(b"GET / HTTP/1.1\r\nHost: allowed.example\r\n\r\n")
+            .await
+            .unwrap();
+        let mut body = [0u8; 128];
+        let bn = s.read(&mut body).await.unwrap();
+        assert!(std::str::from_utf8(&body[..bn]).unwrap().contains("hello"));
+        drop(s);
+
+        // 6. Real OS box: direct TCP to upstream bypassing proxy must fail.
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Network::Proxy(proxy.endpoint().clone()),
+            Vec::new(),
+            "contract-net",
+            &sess,
+        );
+        let direct_script = format!(
+            "python3 -c 'import socket; s=socket.create_connection((\"127.0.0.1\", {}), 1)'",
+            upstream_addr.port()
+        );
+        let (ok, _, _) = run_sh(&conf, &direct_script, "contract-net-direct").await;
+        assert!(
+            !ok,
+            "direct TCP bypassing proxy must fail inside OS sandbox"
+        );
+
+        // Close proxy and verify subsequent connections fail and stats were recorded.
+        let stats = proxy.close().await;
+        assert!(
+            stats.denied_requests >= 4,
+            "expected >= 4 denied requests, got {}",
+            stats.denied_requests
+        );
+        assert!(
+            TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+            "proxy listener must refuse connections after close"
+        );
+        upstream_task.abort();
+    }
+
+    async fn send_proxy_req(port: u16, req: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[tokio::test]
+    async fn unix_socket_isolation_allows_listed_and_blocks_decoy_sockets() {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        let decoy_dir = root.path().join("decoy-run");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+
+        let allowed_sock = sess.join("allowed.sock");
+        let decoy_sock = decoy_dir.join("decoy.sock");
+
+        let allowed_listener = UnixListener::bind(&allowed_sock).unwrap();
+        let decoy_listener = UnixListener::bind(&decoy_sock).unwrap();
+
+        let t1 = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = allowed_listener.accept().await {
+                let _ = stream.write_all(b"OK-ALLOWED\n").await;
+            }
+        });
+        let t2 = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = decoy_listener.accept().await {
+                let _ = stream.write_all(b"LEAKED-DECOY\n").await;
+            }
+        });
+
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            vec![decoy_dir.clone()],
+            Vec::new(),
+            Network::None,
+            vec![allowed_sock.clone()],
+            "contract-sock",
+            &sess,
+        );
+
+        let py_allowed = format!(
+            "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"{}\"); print(s.recv(64).decode().strip())'",
+            allowed_sock.display()
+        );
+        let (ok, out, err) = run_sh(&conf, &py_allowed, "contract-sock-ok").await;
+        assert!(ok, "allowed unix socket must connect: {err}");
+        assert_eq!(out.trim(), "OK-ALLOWED");
+
+        let py_decoy = format!(
+            "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"{}\"); print(s.recv(64).decode().strip())'",
+            decoy_sock.display()
+        );
+        let (ok, out, _) = run_sh(&conf, &py_decoy, "contract-sock-decoy").await;
+        assert!(!ok, "decoy unix socket must be blocked");
+        assert!(!out.contains("LEAKED-DECOY"));
+
+        t1.abort();
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn process_cleanup_kills_group_and_sweeps_marked_survivors() {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let mark = format!("contract-sweep-{}", std::process::id());
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone()],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Network::None,
+            Vec::new(),
+            &mark,
+            &sess,
+        );
+
+        // Spawn a parent shell that starts a background sleeper carrying YUNTA_SESSION,
+        // prints "ready", and waits. Synchronization uses stdout readiness (no wall-clock sleep).
+        let wrapped = wrap_command(
+            &conf,
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "sleep 300 </dev/null >/dev/null 2>&1 & echo ready; wait".into(),
+            ],
+        )
+        .expect("wrap");
+
+        let mut child = ConfinedChild::spawn(wrapped, mark.clone()).expect("spawn");
+        let stdout = child.child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim(), "ready");
+
+        child.terminate_and_sweep().await;
+        let sample = sample_marked_processes(&mark);
+        assert_eq!(
+            sample.process_count, 0,
+            "zero processes carrying YUNTA_SESSION may survive teardown"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_env_drops_hostile_parent_secrets_and_noproxy() {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("work");
+        let sess = root.path().join("sess");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let gitconfig = write_session_git_config(&sess).unwrap();
+        let mut pass = BTreeMap::new();
+        pass.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
+        pass.insert("GITHUB_TOKEN".to_string(), "ghp_hostile".to_string());
+        pass.insert(
+            "AWS_SECRET_ACCESS_KEY".to_string(),
+            "aws_hostile".to_string(),
+        );
+
+        let env = build_session_env(&SessionEnvSpec {
+            home: &sess,
+            tmpdir: &sess,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin",
+            user: "yunta-test",
+            shell: "/bin/sh",
+            session_mark: "contract-env",
+            step_id: Some("env-check"),
+            pass_vars: &pass,
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), sess.clone()],
+            protected: Vec::new(),
+            unreadable: Vec::new(),
+            readable: Vec::new(),
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env,
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+
+        let (ok, out, err) = run_sh(&conf, "env", "contract-env").await;
+        assert!(ok, "env command must succeed: {err}");
+        assert!(out.contains("YUNTA_SESSION=contract-env"));
+        assert!(out.contains("CARGO_TERM_COLOR=never"));
+        assert!(out.contains("GIT_CONFIG_NOSYSTEM=1"));
+        assert!(!out.contains("GITHUB_TOKEN"));
+        assert!(!out.contains("AWS_SECRET_ACCESS_KEY"));
+        assert!(!out.contains("NO_PROXY"));
+    }
+}

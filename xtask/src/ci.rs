@@ -131,7 +131,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-domain yunta-contract yunta-store xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-domain yunta-contract yunta-store yunta-sandbox yunta-providers yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
@@ -154,13 +154,37 @@ pub(crate) const JOBS: &[Job] = &[
     Job {
         id: "test-linux",
         os: Os::Linux,
-        timeout_minutes: 12,
+        timeout_minutes: 15,
         extra_targets: "",
-        steps: &[Step::Shell {
-            name: "workspace unit, integration, and property tests",
-            run: "cargo test --workspace --locked",
-            env: &[],
-            portable: false,
+        steps: &[
+            Step::Shell {
+                name: "install bubblewrap for Linux confinement tests",
+                run: "sudo apt-get update && sudo apt-get install -y bubblewrap && (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true)",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "build yunta helper binary",
+                run: "cargo build --bin yunta --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "workspace unit, integration, and property tests",
+                run: "cargo test --workspace --locked",
+                env: &[],
+                portable: false,
+            },
+        ],
+    },
+    Job {
+        id: "test-linux-container",
+        os: Os::Linux,
+        timeout_minutes: 15,
+        extra_targets: "",
+        steps: &[Step::CiContainer {
+            name: "run SandboxContract and DriverContract inside unprivileged Linux container with bubblewrap",
+            run: "docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined -v \"$PWD:/repo:ro\" -e CARGO_TARGET_DIR=/tmp/yunta-target -w /repo rust:1.98 bash -euo pipefail -c 'apt-get update -qq && apt-get install -y -qq bubblewrap python3 >/dev/null && useradd -m tester && mkdir -p /tmp/yunta-target /home/tester/.cargo && chown -R tester:tester /tmp/yunta-target /home/tester && su -s /bin/bash tester -c \"export PATH=/usr/local/cargo/bin:\\$PATH CARGO_TARGET_DIR=/tmp/yunta-target; cargo build --bin yunta --locked && cargo test -p yunta-sandbox --test sandbox_contract --locked && cargo test -p yunta-testkit --test driver_contract --locked\"'",
         }],
     },
     Job {
@@ -168,12 +192,20 @@ pub(crate) const JOBS: &[Job] = &[
         os: Os::MacOs,
         timeout_minutes: 15,
         extra_targets: "",
-        steps: &[Step::Shell {
-            name: "workspace unit, integration, and property tests",
-            run: "cargo test --workspace --locked",
-            env: &[],
-            portable: false,
-        }],
+        steps: &[
+            Step::Shell {
+                name: "build yunta helper binary",
+                run: "cargo build --bin yunta --locked",
+                env: &[],
+                portable: false,
+            },
+            Step::Shell {
+                name: "workspace unit, integration, and property tests",
+                run: "cargo test --workspace --locked",
+                env: &[],
+                portable: false,
+            },
+        ],
     },
 ];
 

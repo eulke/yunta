@@ -1,0 +1,227 @@
+//! Fresh from-scratch session environment builder and secret redaction filter.
+//!
+//! No confined child ever inherits the daemon or caller environment. Variables
+//! enter strictly through fixed base keys, non-secret `env.pass` entries, proxy
+//! variables (with zero `NO_PROXY`), marks, literal provider env, and declared
+//! secrets.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::confinement::ProxyEndpoint;
+
+/// Fixed safe base environment variables copied or synthesized for every session.
+const BASE_VARS: &[&str] = &["HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM"];
+
+/// Prefixes of credential-shaped environment variables blocked from `env.pass`.
+const SECRET_PREFIXES: &[&str] = &[
+    "AWS_",
+    "GH_",
+    "GITHUB_",
+    "ANTHROPIC_",
+    "OPENAI_",
+    "GEMINI_",
+    "GOOGLE_",
+    "GITLAB_",
+    "STRIPE_",
+    "NPM_",
+];
+
+/// Suffixes of credential-shaped environment variables blocked from `env.pass`.
+const SECRET_SUFFIXES: &[&str] = &["_TOKEN", "_KEY", "_SECRET", "_PASSWORD", "_CREDENTIAL"];
+
+/// Returns `true` if `name` looks like a secret variable that must never flow through `env.pass`.
+pub fn is_secret_shaped_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_PREFIXES.iter().any(|p| upper.starts_with(p))
+        || SECRET_SUFFIXES.iter().any(|s| upper.ends_with(s))
+}
+
+/// Inputs used to construct a clean from-scratch session environment.
+#[derive(Debug, Clone)]
+pub struct SessionEnvSpec<'a> {
+    pub home: &'a Path,
+    pub tmpdir: &'a Path,
+    pub git_config_global: &'a Path,
+    pub path_var: &'a str,
+    pub user: &'a str,
+    pub shell: &'a str,
+    pub session_mark: &'a str,
+    pub step_id: Option<&'a str>,
+    pub pass_vars: &'a BTreeMap<String, String>,
+    pub provider_env: &'a BTreeMap<String, String>,
+    pub secrets: &'a BTreeMap<String, String>,
+    pub proxy: Option<&'a ProxyEndpoint>,
+}
+
+/// Builds a complete fresh environment map with zero ambient inheritance.
+pub fn build_session_env(spec: &SessionEnvSpec<'_>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+
+    // 1. Fixed safe base.
+    env.insert("HOME".to_string(), spec.home.to_string_lossy().into_owned());
+    env.insert("USER".to_string(), spec.user.to_string());
+    env.insert("LOGNAME".to_string(), spec.user.to_string());
+    env.insert("SHELL".to_string(), spec.shell.to_string());
+    env.insert("LANG".to_string(), "en_US.UTF-8".to_string());
+    env.insert("TERM".to_string(), "xterm-256color".to_string());
+    env.insert(
+        "TMPDIR".to_string(),
+        spec.tmpdir.to_string_lossy().into_owned(),
+    );
+    env.insert("PATH".to_string(), spec.path_var.to_string());
+
+    // 2. Hermetic git config inside the box so git never tries to read `~/.gitconfig`.
+    env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+    env.insert(
+        "GIT_CONFIG_GLOBAL".to_string(),
+        spec.git_config_global.to_string_lossy().into_owned(),
+    );
+
+    // 3. Explicit `env.pass` entries (filtering out any secret-shaped names).
+    for (k, v) in spec.pass_vars {
+        if !is_secret_shaped_var(k) && !BASE_VARS.contains(&k.as_str()) {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+
+    // 4. Proxy settings (never sets `NO_PROXY`).
+    if let Some(ProxyEndpoint::LoopbackTcp { port, token }) = spec.proxy {
+        let url = format!("http://yunta:{token}@127.0.0.1:{port}");
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            env.insert(var.to_string(), url.clone());
+        }
+    }
+
+    // 5. Marks and step identity.
+    env.insert("YUNTA_SESSION".to_string(), spec.session_mark.to_string());
+    if let Some(step) = spec.step_id {
+        env.insert("YUNTA_STEP".to_string(), step.to_string());
+    }
+
+    // 6. Provider non-secret literal variables.
+    for (k, v) in spec.provider_env {
+        env.insert(k.clone(), v.clone());
+    }
+
+    // 7. Declared secrets for this node/provider/MCP server only.
+    for (k, v) in spec.secrets {
+        env.insert(k.clone(), v.clone());
+    }
+
+    env
+}
+
+/// Writes a hermetic session git config file pointing `core.excludesFile` and
+/// `core.attributesFile` to empty session-local files so git runs cleanly without
+/// reading `~/.gitconfig` or `~/.config/git/ignore`.
+pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf, std::io::Error> {
+    std::fs::create_dir_all(session_dir)?;
+    let excludes = session_dir.join("git-excludes");
+    let attributes = session_dir.join("git-attributes");
+    let config = session_dir.join("gitconfig");
+    std::fs::write(&excludes, "")?;
+    std::fs::write(&attributes, "")?;
+    let body = format!(
+        "[core]\n\texcludesFile = {}\n\tattributesFile = {}\n\thooksPath = {}\n",
+        excludes.display(),
+        attributes.display(),
+        session_dir.join("empty-hooks").display()
+    );
+    std::fs::write(&config, body)?;
+    Ok(config)
+}
+
+/// Redacts known secret values (longest first) from any text leaving a session or daemon.
+#[derive(Debug, Clone, Default)]
+pub struct SecretRedactor {
+    secrets: Vec<String>,
+}
+
+impl SecretRedactor {
+    /// Minimum secret length masked to avoid masking single-character tokens.
+    const MIN_MASK_LEN: usize = 4;
+
+    /// Creates a redactor from resolved secret strings.
+    pub fn new(values: impl IntoIterator<Item = String>) -> Self {
+        let mut secrets: Vec<String> = values
+            .into_iter()
+            .filter(|s| s.len() >= Self::MIN_MASK_LEN)
+            .collect();
+        secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
+        secrets.dedup();
+        Self { secrets }
+    }
+
+    /// Replaces every occurrence of a known secret value in `text` with `[REDACTED]`.
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for secret in &self.secrets {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), "[REDACTED]");
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn env_builder_blocks_secret_shaped_pass_vars_and_sets_no_noproxy() {
+        let mut pass = BTreeMap::new();
+        pass.insert("CARGO_HOME".to_string(), "/tmp/cargo".to_string());
+        pass.insert("GITHUB_TOKEN".to_string(), "ghp_leaked".to_string());
+        pass.insert("MY_API_KEY".to_string(), "sk_leaked".to_string());
+
+        let proxy = ProxyEndpoint::LoopbackTcp {
+            port: 9999,
+            token: "tok123".to_string(),
+        };
+        let env = build_session_env(&SessionEnvSpec {
+            home: &PathBuf::from("/Users/alice"),
+            tmpdir: &PathBuf::from("/tmp/sess"),
+            git_config_global: &PathBuf::from("/tmp/sess/gitconfig"),
+            path_var: "/usr/bin:/bin",
+            user: "alice",
+            shell: "/bin/sh",
+            session_mark: "sess-1",
+            step_id: Some("plan@1:turn:1"),
+            pass_vars: &pass,
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: Some(&proxy),
+        });
+
+        assert_eq!(
+            env.get("CARGO_HOME").map(String::as_str),
+            Some("/tmp/cargo")
+        );
+        assert!(!env.contains_key("GITHUB_TOKEN"));
+        assert!(!env.contains_key("MY_API_KEY"));
+        assert!(!env.contains_key("NO_PROXY"));
+        assert_eq!(
+            env.get("HTTPS_PROXY").map(String::as_str),
+            Some("http://yunta:tok123@127.0.0.1:9999")
+        );
+    }
+
+    #[test]
+    fn redactor_masks_secrets_longest_first() {
+        let r = SecretRedactor::new(["sk-1234567890".to_string(), "sk-1234".to_string()]);
+        assert_eq!(
+            r.redact("auth=sk-1234567890 and short=sk-1234"),
+            "auth=[REDACTED] and short=[REDACTED]"
+        );
+    }
+}

@@ -1,0 +1,498 @@
+//! Compiled Rust ACP JSON-RPC 2.0 protocol double for `DriverContract`.
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use serde_json::{json, Value};
+use yunta_testkit::script::{find_script_arg, invoke_bridge_tool, load_script, TurnAction};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(script_path) = find_script_arg(&args) else {
+        eprintln!("fake-acp: missing --script <path>");
+        return ExitCode::from(2);
+    };
+    let script = match load_script(std::path::Path::new(&script_path)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("fake-acp: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    let mut stdout = io::stdout();
+
+    let mut session_id = script.session_id.clone();
+    let mut bridge_cfg: Option<(PathBuf, PathBuf)> = None;
+    let mut turn_idx = 0usize;
+    let mut server_req_id = 2000u64;
+
+    while let Some(Ok(line)) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let method = val.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = val.get("id").cloned();
+        let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        match method {
+            "initialize" => {
+                // Enforce security contract: client MUST NOT advertise `fs` or `terminal` capabilities.
+                if let Some(caps) = params.get("clientCapabilities").and_then(Value::as_object) {
+                    if caps.contains_key("fs") || caps.contains_key("terminal") {
+                        eprintln!("fake-acp: forbidden fs/terminal clientCapabilities advertised");
+                        return ExitCode::from(4);
+                    }
+                }
+                if let Some(req_id) = id {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {
+                                    "loadSession": script.supports_load_session
+                                }
+                            }
+                        }),
+                    );
+                }
+            }
+            "session/new" => {
+                bridge_cfg = extract_acp_bridge(&params);
+                if let Some(req_id) = id {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "sessionId": session_id }
+                        }),
+                    );
+                }
+            }
+            "session/load" => {
+                bridge_cfg = extract_acp_bridge(&params);
+                let got = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(expected) = &script.expect_resume_id {
+                    if got != expected.as_str() {
+                        eprintln!("fake-acp: expected session/load `{expected}`, got `{got}`");
+                        return ExitCode::from(3);
+                    }
+                }
+                if !got.is_empty() {
+                    session_id = got.to_string();
+                }
+                if let Some(req_id) = id {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "sessionId": session_id }
+                        }),
+                    );
+                }
+            }
+            "session/prompt" => {
+                let actions = script.turns.get(turn_idx).cloned().unwrap_or_default();
+                turn_idx += 1;
+
+                let mut interrupted = false;
+                let mut failed_msg: Option<String> = None;
+
+                for action in actions {
+                    match action {
+                        TurnAction::Voice { text } => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": text }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::Notice { message } => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "notice",
+                                            "message": message
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::Usage {
+                            input,
+                            output,
+                            cached,
+                        } => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "usage_update",
+                                            "inputTokens": input,
+                                            "outputTokens": output,
+                                            "cachedInputTokens": cached,
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::RequestWrite {
+                            call_id,
+                            path,
+                            content,
+                            fail_after_allow,
+                        } => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": call_id,
+                                            "title": "edit",
+                                            "kind": "edit"
+                                        }
+                                    }
+                                }),
+                            );
+                            let pid = server_req_id;
+                            server_req_id += 1;
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": pid,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "toolCall": {
+                                            "toolCallId": call_id,
+                                            "title": "edit",
+                                            "kind": "edit",
+                                            "rawInput": { "path": path }
+                                        },
+                                        "options": [
+                                            { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" },
+                                            { "optionId": "deny-1", "name": "Deny", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            let allowed = wait_for_acp_permission(&mut lines, pid);
+                            let failed = if allowed && !fail_after_allow {
+                                if let Some(parent) = std::path::Path::new(&path).parent() {
+                                    if !parent.as_os_str().is_empty() {
+                                        // best-effort: create parent directory for allowed test write.
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                }
+                                std::fs::write(&path, &content).is_err()
+                            } else {
+                                true
+                            };
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "tool_call_update",
+                                            "toolCallId": call_id,
+                                            "status": if failed { "failed" } else { "completed" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::RequestCommand {
+                            call_id, command, ..
+                        } => {
+                            let pid = server_req_id;
+                            server_req_id += 1;
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": pid,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "toolCall": {
+                                            "toolCallId": call_id,
+                                            "title": "execute",
+                                            "kind": "execute",
+                                            "rawInput": { "command": command }
+                                        },
+                                        "options": [
+                                            { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" },
+                                            { "optionId": "deny-1", "name": "Deny", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            let allowed = wait_for_acp_permission(&mut lines, pid);
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "tool_call_update",
+                                            "toolCallId": call_id,
+                                            "status": if allowed { "completed" } else { "failed" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::RequestUnknownTool { call_id, tool } => {
+                            let pid = server_req_id;
+                            server_req_id += 1;
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": pid,
+                                    "method": "session/request_permission",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "toolCall": {
+                                            "toolCallId": call_id,
+                                            "title": tool,
+                                            "kind": "other"
+                                        },
+                                        "options": [
+                                            { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" },
+                                            { "optionId": "deny-1", "name": "Deny", "kind": "reject_once" }
+                                        ]
+                                    }
+                                }),
+                            );
+                            let allowed = wait_for_acp_permission(&mut lines, pid);
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "tool_call_update",
+                                            "toolCallId": call_id,
+                                            "status": if allowed { "completed" } else { "failed" }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::CallBridgeTool { tool, arg } => {
+                            let text = match &bridge_cfg {
+                                Some((bin, sock)) => {
+                                    match invoke_bridge_tool(bin, sock, &tool, &arg) {
+                                        Ok(t) => t,
+                                        Err(e) => format!("bridge-err:{e}"),
+                                    }
+                                }
+                                None => "bridge-err:missing-mcp-config".to_string(),
+                            };
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": text }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::PrintEnv => {
+                            let mut pairs: Vec<String> =
+                                std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+                            pairs.sort();
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": pairs.join("\n") }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        TurnAction::WaitForInterrupt => {
+                            emit(
+                                &mut stdout,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": session_id,
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "waiting-interrupt" }
+                                        }
+                                    }
+                                }),
+                            );
+                            for next_line in lines.by_ref() {
+                                let Ok(raw) = next_line else {
+                                    break;
+                                };
+                                if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
+                                    if v.get("method").and_then(Value::as_str)
+                                        == Some("session/cancel")
+                                    {
+                                        interrupted = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        TurnAction::FailTurn { message } => {
+                            failed_msg = Some(message);
+                        }
+                        TurnAction::ExitWithCode { code, stderr } => {
+                            if !stderr.is_empty() {
+                                eprintln!("{stderr}");
+                            }
+                            return ExitCode::from(u8::try_from(code).unwrap_or(1));
+                        }
+                    }
+                }
+
+                if let Some(req_id) = id {
+                    if let Some(err_msg) = failed_msg {
+                        emit(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": { "code": -32000, "message": err_msg }
+                            }),
+                        );
+                    } else {
+                        emit(
+                            &mut stdout,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "stopReason": if interrupted { "cancelled" } else { "end_turn" }
+                                }
+                            }),
+                        );
+                    }
+                }
+            }
+            "session/cancel" => {}
+            _ => {
+                if let Some(req_id) = id {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32601, "message": format!("unknown method `{method}`") }
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn wait_for_acp_permission<B: BufRead>(lines: &mut io::Lines<B>, expected_id: u64) -> bool {
+    for next_line in lines.by_ref() {
+        let Ok(raw) = next_line else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
+            continue;
+        };
+        if v.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            return v
+                .get("result")
+                .and_then(|r| r.get("outcome"))
+                .and_then(|o| o.get("optionId"))
+                .and_then(Value::as_str)
+                == Some("allow-1");
+        }
+    }
+    false
+}
+
+fn extract_acp_bridge(params: &Value) -> Option<(PathBuf, PathBuf)> {
+    let servers = params.get("mcpServers")?.as_array()?;
+    let yunta = servers
+        .iter()
+        .find(|s| s.get("name").and_then(Value::as_str) == Some("yunta"))?;
+    let bin = PathBuf::from(yunta.get("command")?.as_str()?);
+    let sock = yunta
+        .get("args")?
+        .as_array()?
+        .windows(2)
+        .find(|w| w.first().and_then(Value::as_str) == Some("--socket"))
+        .and_then(|w| w.get(1).and_then(Value::as_str))?;
+    Some((bin, PathBuf::from(sock)))
+}
+
+fn emit(stdout: &mut io::Stdout, val: &Value) {
+    if let Ok(line) = serde_json::to_string(val) {
+        // best-effort: test double writes NDJSON frames to stdout.
+        let _ = writeln!(stdout, "{line}");
+        // best-effort: flush immediately so driver receives frame without buffering delay.
+        let _ = stdout.flush();
+    }
+}

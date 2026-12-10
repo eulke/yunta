@@ -1,0 +1,39 @@
+# Operating-System Confinement and Provider Sessions
+
+Yunta runs every coding agent CLI inside a real operating-system sandbox (`sandbox-exec` on macOS and `bubblewrap` on Linux) unless the machine administrator explicitly declares `sandbox: external` inside an outer VM or container. There is no silent fallback to unconfined execution.
+
+## Confinement model
+
+Every session receives a declarative `Confinement` specification enforced by `yunta-sandbox`:
+
+- **Filesystem writes:** All writes are denied by default except explicitly declared writable roots (the session worktree, the session scratch directory, and the provider's state paths). Protected paths (`.git`, `.yunta/`, judge definitions, specs, and provider config/skill directories) are carved back out read-only. Intermediate ancestor directories are pinned against `rename` bypasses, absent protected paths are blocked from creation, and pre-session hardlink alias checks reject any protected file with `nlink > 1` (excluding `.git/objects`).
+- **Private home:** The user's home directory is unreadable by default. Only minimal declared `readable` paths (such as provider binaries and macOS Keychain for subscription auth) are mounted or allowed back in.
+- **Per-session egress proxy:** Direct outbound network connections are blocked. Every HTTP/HTTPS request flows through an in-process authenticated proxy requiring a per-session `Proxy-Authorization` token. Requests to unlisted hosts return `403 Forbidden`, unauthenticated requests return `407 Proxy Authentication Required`, and destinations resolving to loopback, RFC1918, link-local, or CGNAT IP ranges are rejected unless explicitly marked private. On Linux `--unshare-net`, `yunta sandbox-helper` bridges a namespace-local loopback port to a host Unix domain socket before launching the provider CLI.
+- **Socket isolation:** Only explicitly allowlisted Unix domain sockets (such as the per-session MCP bridge socket) are reachable from inside the sandbox. Shared socket directories (`/run`, `/tmp`, `/var/tmp`, `/dev/shm`) are covered on Linux so late-born host sockets stay unreachable.
+- **Fresh environment and redaction:** Child processes start with a cleared environment built strictly from safe base keys, hermetic `GIT_CONFIG_NOSYSTEM=1` + session `GIT_CONFIG_GLOBAL`, non-secret `env.pass` variables (blocking credential-shaped names), proxy URLs (never setting `NO_PROXY`), `YUNTA_SESSION` marks, and declared secrets. `SecretRedactor` scrubs secret values from stderr tails and session events.
+- **Process cleanup:** Each confined child runs in its own process group. On session close or drop, Yunta signals `SIGTERM`, waits briefly, escalates to `SIGKILL`, sweeps any surviving processes carrying `YUNTA_SESSION=<id>`, and closes the egress proxy.
+
+## Persistent provider drivers
+
+`yunta-providers` speaks three persistent bidirectional stdio protocols through a unified `ProviderRuntime` / `Session` port:
+
+| Provider | Wire protocol | Minimal API host | Native skill delivery | Loopback IPC |
+|---|---|---|---|---|
+| Claude Code (`claude`) | `stream-json` control protocol (`--permission-prompt-tool stdio`) | `api.anthropic.com` | `--plugin-dir` | `false` |
+| Codex (`codex`) | JSON-RPC 2.0 `app-server --stdio` | `chatgpt.com` | `skills/extraRoots/set` | `false` |
+| Antigravity (`agy`) | ACP JSON-RPC 2.0 (`agy acp --include-default-customizations=false`) | `daily-cloudcode-pa.googleapis.com` | `--add-dir` (`.agents/skills/`) | `true` |
+
+Key driver invariants enforced across all three protocols:
+
+- **Closed-on-doubt permission gating:** Write and command requests pass through `PolicyBroker`, which canonicalizes targets against the session tree, blocks symlink escapes, enforces `literal_separator(true)` writable globs, blocks protected paths, refuses `dangerouslyDisableSandbox` or sandbox escalations, and denies unrecognized tools or approval methods.
+- **Confirmed write evidence:** `PolicyBroker::on_file_written` is recorded only after the provider reports a clean, non-error tool completion.
+- **Zero ACP client escape surface:** The ACP driver advertises empty `clientCapabilities` (zero `fs` and zero `terminal` methods) and refuses any server-initiated `fs/*` or `terminal/*` call.
+- **Session MCP bridge:** `yunta session-bridge --socket <path>` bridges provider stdio MCP JSON-RPC frames over the single allowlisted Unix domain socket to the daemon or test tool server.
+- **Quota vs. transient rate-limit classification:** `SessionFailureCause` separates account quota exhaustion (`QuotaExhausted`) from transient rate limits (`Limit`) and authentication failures (`RefusedAuthentication`), enabling immediate fallback without masking billing exhaustion as a brief retry.
+- **Advisory notices and interruption:** Non-fatal provider notices stream as `SessionEvent::Notice` without terminating the session. Interrupting an in-flight turn cancels only that turn and leaves the session usable for subsequent turns.
+
+## Verification
+
+- `SandboxContract` (`crates/sandbox/tests/sandbox_contract.rs`) verifies every filesystem, private-home, hardlink, egress-proxy, socket-isolation, process-cleanup, and environment guarantee with negative controls on macOS Seatbelt, Linux `bubblewrap`, and inside unprivileged Linux containers.
+- `DriverContract` (`crates/testkit/tests/driver_contract.rs`) runs all three drivers inside the real OS sandbox against compiled Rust doubles (`fake-claude`, `fake-codex`, `fake-acp`) and a Unix-socket MCP `TestToolServer`.
+- `cargo xtask canary --provider <claude|codex|antigravity>` opens a real confined session against the installed CLI, verifies multi-turn exchange and bridge tool calls, reports allowed and denied proxy traffic, and measures startup latency (`--bench <N>`).

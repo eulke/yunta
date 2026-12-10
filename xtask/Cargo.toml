@@ -13,8 +13,13 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-core.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
 toml.workspace = true
 yunta-domain.workspace = true
+yunta-providers.workspace = true
+yunta-sandbox.workspace = true
+yunta-testkit.workspace = true
 
 [lints]
 workspace = true
