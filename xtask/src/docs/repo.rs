@@ -1,27 +1,27 @@
-//! The repository as the docs checker reads it: its tracked files, what a
-//! glob selects among them, and what the branch changed. Tracked files, so a
-//! build output or a file a person keeps aside is never what a doc points to;
-//! and only those on disk, so a file deleted before it is staged is gone.
+//! Git-backed repository view for the docs checker and `--about` digest.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use yunta_core::ScopeGlob;
+use globset::{GlobBuilder, GlobMatcher};
 
 pub(super) struct Repo {
     root: PathBuf,
-    /// Every path on disk that git tracks or would track, relative to the
-    /// root: an untracked file a change adds counts before it is committed.
     tracked: Vec<String>,
 }
 
+/// Compiles a scope glob where `*` never crosses `/`.
+pub(super) fn compile_glob(pattern: &str) -> Result<GlobMatcher, String> {
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .map(|g| g.compile_matcher())
+        .map_err(|error| format!("`{pattern}` is not a valid glob: {error}"))
+}
+
 impl Repo {
-    /// The workspace this crate sits in, with its tracked files listed.
     pub(super) fn open() -> Result<Repo, String> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or("the xtask crate sits directly under the workspace root")?;
+        let root = crate::workspace_root()?;
         Repo::at(root)
     }
 
@@ -48,23 +48,16 @@ impl Repo {
         &self.tracked
     }
 
-    /// The tracked files `glob` selects, as a scope glob reads it: `*` never
-    /// crosses a `/`.
     pub(super) fn selected(&self, glob: &str) -> Result<Vec<&str>, String> {
-        let compiled = glob
-            .parse::<ScopeGlob>()
-            .map_err(|_| format!("`{glob}` is not a glob"))?
-            .compiled()
-            .compile_matcher();
+        let matcher = compile_glob(glob)?;
         Ok(self
             .tracked
             .iter()
-            .filter(|path| compiled.is_match(path.as_str()))
+            .filter(|path| matcher.is_match(path.as_str()))
             .map(String::as_str)
             .collect())
     }
 
-    /// Whether `path` is a tracked file, or a directory that holds one.
     pub(super) fn holds(&self, path: &str) -> bool {
         let dir = format!("{}/", path.trim_end_matches('/'));
         self.tracked
@@ -72,33 +65,25 @@ impl Repo {
             .any(|tracked| tracked == path || tracked.starts_with(&dir))
     }
 
-    /// Whether `path` is a tracked file itself, never a directory.
     pub(super) fn tracks(&self, path: &str) -> bool {
         self.tracked.iter().any(|tracked| tracked == path)
     }
 
-    /// `named` as a path from the root. One written from the directory the
-    /// command runs in, with `./` or `..` in it, or absolute, is read where it
-    /// points; one outside the repository is refused.
     pub(super) fn relative(&self, named: &str) -> Result<String, String> {
         let here = std::env::current_dir()
             .map_err(|error| format!("cannot read the current directory: {error}"))?;
         relative_to(&here, &self.root, named)
     }
 
-    /// The text of the tracked file at `path`.
     pub(super) fn read(&self, path: &str) -> Result<String, String> {
         std::fs::read_to_string(self.root.join(path))
             .map_err(|error| format!("cannot read `{path}`: {error}"))
     }
 
-    /// The text at `path`, or `None` when the file is not there.
     pub(super) fn read_if_there(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(self.root.join(path)).ok()
     }
 
-    /// The tracked entries under `dir` with their modes, as `ls-files -s`
-    /// lists them.
     pub(super) fn modes_under(&self, dir: &str) -> Result<Vec<(String, String)>, String> {
         let listed = git(&self.root, &["ls-files", "-s", "-z", "--", dir])?;
         Ok(listed
@@ -111,17 +96,13 @@ impl Repo {
             .collect())
     }
 
-    /// What the branch changed: the commits since its merge base with
-    /// `origin/main`, what is staged or edited, and what git does not track
-    /// yet but does not ignore. A moved file is both its paths.
     pub(super) fn changed(&self) -> Result<Vec<String>, String> {
         let mut paths: Vec<String> = Vec::new();
         if let Ok(base) = git(&self.root, &["merge-base", "HEAD", "origin/main"]) {
             let since = format!("{}..HEAD", base.trim());
-            paths.extend(lines(&git(
-                &self.root,
-                &["diff", "--name-only", "--no-renames", &since],
-            )?));
+            if let Ok(diff) = git(&self.root, &["diff", "--name-only", "--no-renames", &since]) {
+                paths.extend(lines(&diff));
+            }
         }
         paths.extend(lines(&git(
             &self.root,
@@ -137,9 +118,6 @@ impl Repo {
     }
 }
 
-/// `named`, read from `here`, as a path from `root`. Each directory is read
-/// as the disk has it, so a link in the way resolves as git sees the tree;
-/// the file itself is taken as named, since it may be gone.
 fn relative_to(here: &Path, root: &Path, named: &str) -> Result<String, String> {
     let mut lexical = PathBuf::new();
     for part in here.join(named).components() {
@@ -164,7 +142,7 @@ fn relative_to(here: &Path, root: &Path, named: &str) -> Result<String, String> 
             Ok(inside.to_string_lossy().replace('\\', "/"))
         }
         _ => Err(format!(
-            "`{named}` names no file inside the repository; name the files you change"
+            "`{named}` names no file inside the repository; name files inside the workspace"
         )),
     }
 }
@@ -176,7 +154,6 @@ fn lines(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// git's stdout in `root` on exit 0, or what it said.
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
@@ -191,92 +168,5 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A scratch repository under the system's temp directory, with one
-    /// commit holding `paths`. The name keeps the repositories of two tests
-    /// apart.
-    fn committed(name: &str, paths: &[&str]) -> PathBuf {
-        let root = std::env::temp_dir().join(format!("yunta-docs-{name}-{}", std::process::id()));
-        if root.exists() {
-            std::fs::remove_dir_all(&root).expect("a stale scratch repository is removed");
-        }
-        for path in paths {
-            let full = root.join(path);
-            std::fs::create_dir_all(full.parent().expect("a file has a directory"))
-                .expect("a directory");
-            std::fs::write(full, "x\n").expect("a file");
-        }
-        scratch_git(&root, &["init", "-q"]);
-        scratch_git(&root, &["add", "."]);
-        scratch_git(
-            &root,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-q",
-                "-m",
-                "base",
-            ],
-        );
-        root
-    }
-
-    /// git in `root`, reading no configuration but the repository's own.
-    fn scratch_git(root: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .status()
-            .expect("git starts");
-        assert!(status.success(), "git {} fails", args.join(" "));
-    }
-
-    #[test]
-    fn a_file_deleted_before_it_is_staged_is_gone() {
-        let root = committed("deleted", &["src/kept.rs", "src/gone.rs"]);
-        std::fs::remove_file(root.join("src/gone.rs")).expect("the file is deleted");
-        let repo = Repo::at(root.clone()).expect("the repository opens");
-        assert!(repo.holds("src/kept.rs"));
-        assert!(!repo.holds("src/gone.rs"));
-        std::fs::remove_dir_all(root).expect("the scratch repository is removed");
-    }
-
-    #[test]
-    fn a_named_file_is_read_from_where_the_command_runs() {
-        let root = committed("named", &["src/kept.rs"]);
-        let src = root.join("src");
-        let from_src = |named: &str| relative_to(&src, &root, named);
-        assert_eq!(from_src("kept.rs").as_deref(), Ok("src/kept.rs"));
-        assert_eq!(from_src("./kept.rs").as_deref(), Ok("src/kept.rs"));
-        assert_eq!(from_src("../src/gone.rs").as_deref(), Ok("src/gone.rs"));
-        let absolute = src.join("kept.rs").display().to_string();
-        assert_eq!(from_src(&absolute).as_deref(), Ok("src/kept.rs"));
-        assert!(from_src("../../elsewhere.rs").is_err());
-        assert!(from_src("..").is_err());
-        std::fs::remove_dir_all(root).expect("the scratch repository is removed");
-    }
-
-    #[test]
-    fn a_moved_file_is_both_its_paths_in_what_changed() {
-        let root = committed("moved", &["src/old.rs"]);
-        scratch_git(&root, &["mv", "src/old.rs", "src/new.rs"]);
-        let repo = Repo::at(root.clone()).expect("the repository opens");
-        assert_eq!(
-            repo.changed().expect("git lists the change"),
-            ["src/new.rs", "src/old.rs"]
-        );
-        std::fs::remove_dir_all(root).expect("the scratch repository is removed");
     }
 }

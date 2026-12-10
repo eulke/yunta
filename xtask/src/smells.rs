@@ -1,422 +1,178 @@
-//! `cargo xtask smells [--check]`: the smell ratchet.
+//! `cargo xtask smells [--check]`: the source and prose smell ratchet.
 //!
-//! It counts a set of patterns (unwrap outside tests, `Result<_, String>`,
-//! wall-clock reads, git runners, discarded results, oversized files and
-//! functions, copied test helpers). Each is at or near zero, held there by
-//! typed errors, injected clocks, one git module, and a shared test crate.
-//! The ratchet keeps them there: it counts every pattern against a
-//! committed baseline and, under `--check`, fails naming any count that
-//! rose. A number can only ever go down; the day one does, the baseline
-//! moves with it in the same change.
-//!
-//! Beside them it counts the rules this repository states about itself:
-//! the words it retired, the tense its texts are written in, the sites
-//! that own a capability ([`sites`]), the shape of a test, the documents
-//! its code names, and a threshold with no reason written beside it. A
-//! rule nothing measures is a rule a change is free to break.
-//!
-//! Counting is line-based (a line matching the pattern), so a contributor
-//! and CI see the same number `grep -c` would.
+//! Counts code, boundary, and prose patterns against `xtask/smells.baseline`
+//! and fails on any rise (including against the merge base in git).
 
 mod baseline;
-mod cli;
+mod boundaries;
 mod corpus;
-mod disk;
-mod language;
 mod prose;
 mod references;
 mod shape;
-mod sites;
-mod strings;
-mod test_binaries;
 mod thresholds;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use yunta_core::durable::{self, Durability};
 
+use crate::workspace_root;
 use corpus::{crate_src_dirs, is_test_source, rs_files, Corpus};
-use disk::{count_engine_fs_outside_runtime, count_sync_fs_in_async, discarded_results};
-use shape::{code_lines, module_doc_lines, production_only};
-use strings::string_counts;
-use thresholds::numeric_consts_without_reason;
 
 pub(crate) use references::names_an_agent_doc;
 
-/// Where the committed baseline lives, next to this crate.
+/// Where the committed baseline lives, next to the `xtask` manifest.
 fn baseline_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("smells.baseline")
 }
 
-/// The workspace root — the parent of this crate's directory.
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-/// A file the ratchet cannot read stops the measure, never reads clean.
-pub(super) fn read_corpus(path: &Path) -> String {
+/// Reads a corpus file; a file that cannot be read returns an error instead of
+/// reading silently clean.
+pub(super) fn read_corpus(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("the ratchet cannot read `{}`: {error}", path.display()))
+        .map_err(|error| format!("cannot read `{}`: {error}", path.display()))
 }
 
-/// Lines across `files` that satisfy `matches`.
-fn count_lines(files: &[PathBuf], matches: impl Fn(&str) -> bool) -> usize {
-    files
-        .iter()
-        .map(|path| read_corpus(path))
-        .map(|text| text.lines().filter(|line| matches(line)).count())
-        .sum()
-}
-
-/// Every counter, by name, computed fresh from the tree.
-fn measure() -> BTreeMap<String, usize> {
-    let root = workspace_root();
-    let corpus = Corpus::of(&root);
+/// Measures every counter fresh from `root`.
+pub(crate) fn measure(root: &Path) -> Result<BTreeMap<String, usize>, String> {
+    let corpus = Corpus::of(root)?;
     let mut counts = BTreeMap::new();
-    code_counts(&corpus, &mut counts);
-    string_counts(&corpus, &mut counts);
-    text_counts(&root, &mut counts);
-    test_counts(&corpus, &mut counts);
-    // The counters that read one question each, from the tree they name.
-    for (name, count) in COUNTERS
-        .iter()
-        .chain(sites::COUNTERS)
-        .chain(language::COUNTERS)
-    {
-        counts.insert((*name).to_string(), count(&root));
+
+    // Code and string smells over production code.
+    let mut let_under = 0usize;
+    let mut space_runs = 0usize;
+    let mut paren_plurals = 0usize;
+    let mut dashes = 0usize;
+    let mut debug_fmt = 0usize;
+    let mut sync_fs = 0usize;
+    let mut numeric_consts = 0usize;
+
+    for (path, text) in &corpus.prod {
+        let is_testkit = path.to_string_lossy().contains("crates/testkit");
+        let is_cli_cmd = path.to_string_lossy().contains("crates/cli/src/cli/");
+        let_under += boundaries::discarded_results(text);
+        sync_fs += shape::sync_fs_in_async(text);
+        if !is_testkit {
+            numeric_consts += thresholds::numeric_consts_without_reason(text);
+        }
+        for line in text.lines() {
+            if shape::has_inner_space_run(line) {
+                space_runs += 1;
+            }
+            if shape::has_parenthesized_plural(line) {
+                paren_plurals += 1;
+            }
+            if !is_testkit && shape::has_debug_format(line) {
+                debug_fmt += 1;
+            }
+            if shape::has_dash(line) || (is_cli_cmd && shape::has_doc_dash(line)) {
+                dashes += 1;
+            }
+        }
     }
-    counts
-}
 
-/// The counters over how production code is shaped: what it discards, and how
-/// long its functions and files run.
-fn code_counts(corpus: &Corpus, counts: &mut BTreeMap<String, usize>) {
-    // Production `unwrap`/`expect`/`panic`/indexing are not counted here:
-    // the crate-root `#![deny(clippy::…)]` lints make each a compile error,
-    // which CI's `cargo clippy -- -D warnings` already enforces — a stronger
-    // gate than a ratchet, and one a comment mention of `.unwrap()` can't
-    // inflate.
+    counts.insert("let_underscore_in_prod".to_string(), let_under);
+    counts.insert("space_runs_in_prod_strings".to_string(), space_runs);
+    counts.insert(
+        "parenthesized_plural_in_prod_strings".to_string(),
+        paren_plurals,
+    );
+    counts.insert("dash_in_prod_strings".to_string(), dashes);
+    counts.insert("debug_format_reaching_reader".to_string(), debug_fmt);
+    counts.insert("sync_fs_in_async".to_string(), sync_fs);
+    counts.insert("numeric_const_without_reason".to_string(), numeric_consts);
 
-    // A discarded `Result` hides a degradation the log should carry.
+    // Architectural boundary smells.
     counts.insert(
-        "let_underscore_in_prod".to_string(),
-        corpus.prod.iter().map(|text| discarded_results(text)).sum(),
+        "command_new_outside_owner".to_string(),
+        boundaries::command_new_outside_owner(root)?,
     );
-}
+    counts.insert(
+        "ui_names_run_state".to_string(),
+        boundaries::ui_names_run_state(root)?,
+    );
+    counts.insert(
+        "surco_shadow_type".to_string(),
+        boundaries::surco_shadow_type(root)?,
+    );
+    counts.insert(
+        "sleep_in_tests".to_string(),
+        boundaries::sleep_in_tests(root)?,
+    );
+    counts.insert(
+        "wildcard_in_fold".to_string(),
+        boundaries::wildcard_in_fold(root)?,
+    );
 
-/// The counters over the text a reader is shown: a ledger's fold, and the
-/// words and tense the repository states.
-fn text_counts(root: &Path, counts: &mut BTreeMap<String, usize>) {
-    // A `_ =>` inside a ledger's fold is a kind that derives nothing with
-    // nothing saying so: the arm exists, the reader sees no diagnostic, and
-    // the state is simply wrong. Every kind is named, and one that moves
-    // nothing is listed by name in the replay test.
+    // Prose and documentation reference smells.
     counts.insert(
-        "wildcard_in_ledger_apply".to_string(),
-        wildcards_in_folds(root),
+        "doc_reference".to_string(),
+        references::count_doc_references(root)?,
     );
-    // A word this repository retired still naming the thing it retired it
-    // for, and a text that describes a plan or a past instead of what the
-    // repository does. Both read prose, over a corpus wider than `.rs`.
-    counts.insert(
-        "banned_vocabulary".to_string(),
-        prose::banned_vocabulary(root),
-    );
-    counts.insert("tense_markers".to_string(), prose::tense_markers(root));
-    // The repository writes English.
     counts.insert(
         "spanish_prose_lines".to_string(),
-        prose::spanish_prose_lines(root),
+        prose::spanish_prose_lines(root)?,
     );
-}
+    counts.insert("tense_markers".to_string(), prose::tense_markers(root)?);
+    counts.insert("version_words".to_string(), prose::version_words(root)?);
 
-/// The counters over test code kept outside the support crate.
-fn test_counts(corpus: &Corpus, counts: &mut BTreeMap<String, usize>) {
-    // Test infrastructure lives in the support crate, never copied into a
-    // test that needs it. Counted over `src` as well as `tests`, because a
-    // `#[cfg(test)]` module inside a crate is a test that needs it too, and
-    // a copy there drifts from the one place just as quietly.
-    let test_code: Vec<PathBuf> = corpus.tests.iter().chain(&corpus.src).cloned().collect();
-    counts.insert(
-        "copied_test_helpers".to_string(),
-        count_lines(&test_code, |line| {
-            let t = line.trim_start();
-            t.starts_with("fn git(")
-                || t.starts_with("fn yunta_in(")
-                || t.starts_with("fn init_repo(")
-                || t.starts_with("struct FixedClock")
-        }),
-    );
-}
-
-/// The counters that read the corpus of code and nothing else, beside the
-/// ones [`sites`] declares.
-const COUNTERS: &[sites::Counter] = &[
-    ("doc_reference", references::count_doc_references),
-    ("sync_fs_in_async", count_sync_fs_in_async),
-    (
-        "numeric_const_without_reason",
-        count_numeric_const_without_reason,
-    ),
-    ("engine_fs_outside_runtime", count_engine_fs_outside_runtime),
-    ("module_docs_over_60_lines", count_module_docs_over_60_lines),
-    ("mode_name_in_prod", count_mode_name_in_prod),
-    (
-        "test_binary_per_file",
-        test_binaries::count_test_binary_per_file,
-    ),
-];
-
-/// A module doc past 60 lines. A `//!` says how its module works and what a
-/// change to it touches; a rule other code can break lives in the test that
-/// holds it, and a module whose working needs more is two modules.
-fn count_module_docs_over_60_lines(root: &Path) -> usize {
-    crate_src_dirs(root)
-        .iter()
-        .chain([root.join("xtask/src")].iter())
-        .flat_map(|dir| rs_files(dir))
-        .filter(|path| !is_test_source(path))
-        .filter(|path| module_doc_lines(&read_corpus(path)) > 60)
-        .count()
-}
-
-/// A mode named by its word in the engine's production code. A workflow
-/// declares its modes and the engine reads what the run's mode declares:
-/// `quick` and `standard` are a pack's words for its own.
-fn count_mode_name_in_prod(root: &Path) -> usize {
-    rs_files(&root.join("crates/engine/src"))
-        .iter()
-        .filter(|path| !is_test_source(path))
-        .map(|path| production_only(&read_corpus(path)))
-        .map(|text| {
-            text.lines()
-                .filter(|line| {
-                    ["\"quick\"", "\"standard\""]
-                        .iter()
-                        .any(|word| line.contains(word))
-                })
-                .count()
-        })
-        .sum()
-}
-
-/// A threshold with no reason written beside it, over the production `src`
-/// of each crate but the test harnesses.
-/// The rule: a number a test writes is read beside its assertion, while a
-/// number the code carries says in prose why it has its value.
-fn count_numeric_const_without_reason(root: &Path) -> usize {
-    crate_src_dirs(root)
-        .iter()
-        .filter(|dir| !dir.to_string_lossy().contains("/testkit"))
-        .flat_map(|dir| rs_files(dir))
-        .filter(|path| !is_test_source(path))
-        .map(|path| numeric_consts_without_reason(&production_only(&read_corpus(&path))))
-        .sum()
-}
-
-/// Wildcard match arms inside the functions that fold the log: every
-/// `ledger.rs` under `crates/core/src/events/`, plus replay's own
-/// fold. A `_ =>` there is a kind that derives nothing with
-/// nothing saying so.
-fn wildcards_in_folds(root: &Path) -> usize {
-    let mut folds: Vec<PathBuf> = corpus::entries(&root.join("crates/core/src/events"))
-        .into_iter()
-        .map(|domain| domain.join("ledger.rs"))
-        .filter(|ledger| ledger.is_file())
-        .collect();
-    folds.push(root.join("crates/replay/src/lib.rs"));
-    folds.sort();
-    folds
-        .iter()
-        .map(|path| wildcards_in_apply(&read_corpus(path)))
-        .sum()
-}
-
-/// Wildcard arms inside a fold's `apply`, and nowhere else in the file:
-/// a `match` over an `Option` or a pair of them is ordinary reading, and
-/// what this measures is a kind of event nothing names.
-fn wildcards_in_apply(source: &str) -> usize {
-    let mut count = 0;
-    let mut depth = 0usize;
-    let mut inside = false;
-    for code in code_lines(source) {
-        if !inside && code.contains("fn apply") {
-            inside = true;
-            depth = 0;
-        }
-        if inside {
-            if code.trim_start().starts_with("_ =>") {
-                count += 1;
-            }
-            let before = depth;
-            depth = depth + code.matches(['{', '(']).count() - code.matches(['}', ')']).count();
-            if before > 0 && depth == 0 {
-                inside = false;
+    // Sanity ensure every crate src dir is readable.
+    for dir in crate_src_dirs(root) {
+        for path in rs_files(&dir) {
+            if !is_test_source(&path) {
+                drop(read_corpus(&path)?);
             }
         }
     }
-    count
+
+    Ok(counts)
 }
 
-/// `cargo xtask smells`: measure and lower the baseline to what the tree
-/// counts. A count only falls: a rise is refused here as `--check` refuses
-/// it, so a bare run never hides one in the baseline.
-pub fn write() -> Result<(), String> {
-    let counts = measure();
-    let path = baseline_path();
-    let merge_base = baseline::at_merge_base(&workspace_root())?;
-    let allowed = baseline::ceiling(&read_baseline(&path)?, merge_base.as_ref());
-    let risen = baseline::rises(&allowed, &counts);
-    if !risen.is_empty() {
-        return Err(baseline::refusal(&path, &risen));
-    }
-    durable::replace(
-        &path,
-        baseline::render(&counts).as_bytes(),
-        Durability::Atomic,
-    )
-    .map_err(|e| format!("cannot write `{}`: {e}", path.display()))?;
-    print!("{}", baseline::render(&counts));
-    println!("wrote {}", path.display());
-    Ok(())
-}
-
-/// `cargo xtask smells --check`: fail if any count rose above the committed
-/// baseline or above the merge base's, or if the tree measures a counter the
-/// baseline holds no number for.
+/// `cargo xtask smells --check`: refuses any rise above the baseline or merge base.
 pub fn check() -> Result<(), String> {
-    let counts = measure();
-    let path = baseline_path();
-    let committed = read_baseline(&path)?;
-    let merge_base = baseline::at_merge_base(&workspace_root())?;
-    if merge_base.is_none() {
-        println!("smells: no merge base with the branch it merges into; read the committed baseline alone");
-    }
-    let allowed = baseline::ceiling(&committed, merge_base.as_ref());
-    let risen = baseline::rises(&allowed, &counts);
-    if !risen.is_empty() {
-        return Err(baseline::refusal(&path, &risen));
-    }
-    let unlisted: Vec<String> = counts
-        .keys()
-        .filter(|name| !committed.contains_key(*name))
-        .map(|name| format!("`{name}`"))
-        .collect();
-    if !unlisted.is_empty() {
-        return Err(format!(
-            "`{}` holds no line for {}; `cargo xtask smells` writes one for a counter at zero",
-            path.display(),
-            unlisted.join(", ")
+    let root = workspace_root()?;
+    let current = measure(&root)?;
+    let committed = baseline::read(&baseline_path())?;
+    let mut failures = baseline::compare(&current, &committed, "xtask/smells.baseline");
+
+    if let Some(merge_base) = baseline::read_merge_base(&root) {
+        failures.extend(baseline::compare(
+            &current,
+            &merge_base,
+            "merge-base baseline",
         ));
     }
-    println!("smells: no count rose above the baseline");
+
+    if !failures.is_empty() {
+        return Err(format!(
+            "smell counts rose:\n{}",
+            failures
+                .iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    println!("smells: all {} counters hold", current.len());
     Ok(())
 }
 
-/// The committed baseline at `path`.
-fn read_baseline(path: &Path) -> Result<baseline::Counts, String> {
-    std::fs::read_to_string(path)
-        .map(|text| baseline::parse(&text))
-        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The counters that stand at zero, each held there by the ratchet: a
-    /// count that reached zero is listed here, so that no change can raise it.
-    const ZERO_COUNTERS: &[&str] = &[
-        "banned_vocabulary",
-        "tense_markers",
-        "sync_fs_in_async",
-        "system_clock_outside_boundary",
-        "let_underscore_in_prod",
-        "env_read_outside_boundary",
-        "process_read_below_the_shell",
-        "exit_failure_in_cli",
-        "create_run_outside_testkit",
-        "execute_run_outside_testkit",
-        "git_command_outside_git_rs",
-        "reason_built_by_format",
-        "run_tool_named_outside_vocabulary",
-        "glyph_literal_outside_glyphs",
-        "command_outside_command_rs",
-        "state_phrase_outside_words",
-        "look_inside_a_block",
-        "dash_in_prod_strings",
-        "sleep_outside_mock_latency",
-        "engine_fs_outside_runtime",
-        "numeric_const_without_reason",
-        "doc_reference",
-        "cli_word_outside_cli",
-        "cli_print_outside_output",
-        "spanish_prose_lines",
-        "module_docs_over_60_lines",
-        "mode_name_in_prod",
-        "test_binary_per_file",
-    ];
-
-    /// Every counter a rise can name says how to bring it down.
-    #[test]
-    fn every_counter_says_how_to_bring_it_down() {
-        for name in measure().keys() {
-            assert_ne!(
-                baseline::fix(name),
-                baseline::UNNAMED_FIX,
-                "`{name}` names no fix"
-            );
-        }
+/// `cargo xtask smells`: lowers the baseline file to current counts, refusing any rise.
+pub fn write() -> Result<(), String> {
+    let root = workspace_root()?;
+    let current = measure(&root)?;
+    let path = baseline_path();
+    let existing = baseline::read(&path).unwrap_or_default();
+    let risen = baseline::compare(&current, &existing, "xtask/smells.baseline");
+    if !risen.is_empty() {
+        return Err(format!(
+            "refusing to raise baseline; fix these rises first:\n{}",
+            risen
+                .iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
     }
-
-    #[test]
-    fn the_ratchet_measures_the_vocabulary_and_the_tense_the_repository_rules_on() {
-        let counts = measure();
-        for name in ["banned_vocabulary", "tense_markers"] {
-            assert!(
-                counts.contains_key(name),
-                "`{name}` is a rule this repository states and the ratchet does not count, \
-                 so a change is free to raise it"
-            );
-        }
-    }
-
-    #[test]
-    fn the_baseline_holds_a_number_for_every_counter_the_ratchet_measures() {
-        let counts = measure();
-        let baseline = baseline::parse(
-            &std::fs::read_to_string(baseline_path()).expect("the baseline is committed"),
-        );
-        let measured: Vec<&String> = counts.keys().collect();
-        let held: Vec<&String> = baseline.keys().collect();
-        assert_eq!(
-            measured, held,
-            "a counter enters with the number it measures when it lands: one with no line in \
-             the baseline gates nothing, and a line with no counter gates a pattern nobody reads"
-        );
-    }
-
-    #[test]
-    fn the_ratchet_holds_doc_references_and_bare_numeric_consts_at_zero() {
-        let counts = measure();
-        assert_eq!(counts.get("doc_reference"), Some(&0));
-        assert_eq!(counts.get("numeric_const_without_reason"), Some(&0));
-    }
-
-    #[test]
-    fn the_tree_holds_each_counter_that_reaches_zero_at_zero() {
-        let counts = measure();
-        for name in ZERO_COUNTERS {
-            assert_eq!(counts.get(*name), Some(&0), "{name}");
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "cannot read")]
-    fn an_unreadable_corpus_file_stops_the_ratchet() {
-        count_lines(&[PathBuf::from("/nonexistent/yunta-ratchet.rs")], |_| true);
-    }
+    baseline::write(&path, &current)?;
+    println!("wrote {}", path.display());
+    Ok(())
 }

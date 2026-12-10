@@ -1,8 +1,8 @@
-# A panic is a bug, never a fallible path: production code returns a
-# typed error instead of unwrapping, expecting, or panicking. Each crate
-# root denies that family; tests are the one place a failed assertion is
-# meant to abort, so these switches lift it for a `#[cfg(test)]` module
-# and a `#[test]` function.
+# Production code returns typed errors instead of panicking or indexing raw
+# slices. Unit tests are exempt from the five lints below; `todo`,
+# `unimplemented`, and `exit` stay denied everywhere.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+allow-dbg-in-tests = true
+allow-indexing-slicing-in-tests = true

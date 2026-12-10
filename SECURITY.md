@@ -1,47 +1,65 @@
 # Security Policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Report security vulnerabilities privately through
-[GitHub's private vulnerability reporting](https://github.com/eulke/yunta/security/advisories/new)
-on this repository, rather than as a public issue. This opens a private
-discussion with maintainers where you can share details (and a
-proof-of-concept, if you have one) without exposing it before a fix ships.
+If you discover a security vulnerability in Yunta, please report it privately through GitHub Security Advisories on this repository instead of opening a public issue. Include reproduction steps, affected operating system and version, and impact assessment.
 
-Include, if you can:
+## Threat model
 
-- The version (or commit) you tested against.
-- Steps to reproduce, or the workflow/config that triggers it.
-- What you'd expect the engine to do instead (refuse, degrade explicitly,
-  isolate the blast radius) and what it does today.
+An agent session executes unreviewed code guided by a model that may have read untrusted input. Yunta treats every agent session as an untrusted process.
 
-You should get an initial response within a few days. There's no bug bounty
-program; credit in the eventual advisory is offered by default unless you
-ask to stay anonymous.
+| Protected asset | Threat |
+|---|---|
+| Yunta state | A session answering its own gate, reading or modifying the event log, or speaking directly to the daemon. |
+| User secrets | A session reading SSH keys, cloud credentials, `.env` files, or tokens belonging to other tools. |
+| Repository integrity | A session mutating `.git`, workflow instructions, protected tests, or files outside its assigned worktree. |
+| Network egress | A session exfiltrating source code or credentials to unapproved hosts. |
+| Host resources | A session leaving surviving background processes, exhausting memory, or filling disk space. |
 
-## Scope
+## Core security invariants
 
-Yunta runs local workflows against a local SQLite event log and spawns
-adapter processes (coding-agent CLIs) under a git worktree. Reports that are
-particularly relevant to that shape:
+1. **No tool execution in the daemon:** Yunta runs every agent tool inside the session's operating-system box, never in the daemon process.
+2. **One OS box per session:** Every provider CLI and all of its child processes run under one Seatbelt profile (macOS) or `bwrap` namespace (Linux). On macOS, nested sandboxes fail inside an outer profile, so the CLI's inner sandbox is disabled inside Yunta's outer box.
+3. **No box, no run:** If the host cannot enforce confinement, preflight refuses to start the run and prints the remediation. Operators running inside an outer VM or container boundary may opt into `sandbox: external` only in the machine layer; that fact is recorded in every session and receipt.
+4. **Proxy-only network egress:** Direct network access is blocked inside the box. Allowed traffic routes through a per-session authenticated egress proxy that resolves DNS outside the box and rejects private, loopback, and link-local destinations unless explicitly marked `private: true`.
+5. **Fresh environment:** Every child process receives an explicitly constructed environment rather than inheriting the caller's or daemon's environment variables.
 
-- Anything that lets a workflow or pack escape its declared permissions
-  ceiling (`declares:`/`permissions:`, see the [workflow guide](docs/guide.md))
-  or execute outside its `scope`.
-- Anything that leaks a secret into the event log, an adapter event payload,
-  or a fixture — those are invariants the engine is supposed to hold
-  unconditionally.
-- Anything that lets a run's own state be forged or replayed into an
-  inconsistent result (the event log is the sole source of truth for
-  everything `status`/`resume`/`verify` report).
-- Supply-chain issues in a published artifact (the release binaries, the
-  container image) — a checksum mismatch, a build provenance attestation
-  that does not verify, a compromised build step, or a signing gap.
+## Confinement backends
 
-General bugs that don't have a security impact belong in a regular issue.
+### macOS (`sandbox-exec`)
 
-## Supported Versions
+Yunta compiles a per-session Seatbelt profile denying network and writes by default, allowing only the session's proxy loopback port (`localhost:<port>`), declared Unix sockets, declared writable paths, and declared readable paths inside the denied home directory.
 
-Fixes land on `main` and ship in the next tagged release (`vX.Y.Z`), which
-`install.sh` installs by default. The compatibility policy
-(`docs/compatibility.md`) says what a release keeps from the one before it.
+Apple marks `sandbox-exec` deprecated in its manual page; it remains functional on current macOS releases and is verified by preflight probes before every run. If a macOS release removes it, preflight refuses runs rather than falling back unconfined.
+
+### Linux (`bwrap`)
+
+Yunta launches one bubblewrap instance per session with `--ro-bind / /`, explicit `--bind` for writable paths, `--ro-bind` overlays (with pinned parent directories) for protected paths, `--tmpfs` covers over `$HOME`, `/run`, `/tmp`, `/var/tmp`, and `/dev/shm` with `--ro-bind` for listed `readable` paths, `--unshare-net` with an authenticated proxy bridge socket, and `--unshare-pid` with `--die-with-parent`.
+
+Documented Linux socket limit: covering `$HOME`, Yunta's data directory, `/run`, and `/tmp` blocks both pre-existing sockets and sockets created after session start in those directories. A host service that creates a new Unix domain socket after session startup in an uncovered system path remains reachable.
+
+## Honest credential reachability
+
+### Provider credentials by driver and login mode
+
+| Driver and login | Provider credential reachable by a session tool | Why | How it is closed |
+|---|---|---|---|
+| Claude Code, subscription | Yes (measured: 590 bytes from macOS Keychain) | The CLI reads its login from the same path, and one profile covers the CLI and its children. | Key-through-gateway mode. |
+| Codex, subscription | Yes (measured: 3,981 bytes from `~/.codex/auth.json`) | Denying reads of `auth.json` prevents the CLI from authenticating. | Key-through-gateway mode. |
+| Antigravity, Google login | Yes (measured: requires `~/Library/Keychains` readable on macOS) | One profile covers the CLI and its children. | Key-through-gateway mode (`GEMINI_API_KEY` + gateway base URL; zero Keychain access). |
+| Any provider, API key in environment | Yes | The API key lives in the CLI process environment. | Key-through-gateway mode. |
+| Any provider, key through gateway | No | The CLI receives a short-lived run token; the off-machine gateway injects the real upstream key. | Closed by design. |
+| All providers | Forge token: No | Only the daemon uses forge tokens, strictly outside the box. | Closed by design. |
+
+### Other user secrets by location
+
+| Secret location | Reachable by a session tool | Why |
+|---|---|---|
+| File in `$HOME` outside `readable` | No (in `private-home` and `allowlist` modes) | The entire home directory is unreadable by default without relying on a denylist. |
+| File inside a `readable` path | Yes | The path was explicitly listed; `yunta init` warns if a proposed path contains credential-shaped files. |
+| File anywhere under `mode: open` | Yes (except known credential directories) | `mode: open` relaxes home isolation and is recorded in the run receipt. |
+| Ambient environment of daemon caller | No | Session environments are built from scratch. |
+| macOS Keychain when the provider stores login there | Open items (`-A`): Yes (measured); ACL-restricted items (`-T`): Blocked (measured, interactive prompt required) | The CLI must read `~/Library/Keychains` to sign in. |
+| macOS Keychain with another provider or key through gateway | No (measured: exit 44, item not found, for both open and ACL items) | `~/Library/Keychains` stays inside the denied home directory. |
+
+The full guarantee that a session cannot read any user secret holds under `private-home` or `allowlist` combined with key-through-gateway mode.

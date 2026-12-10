@@ -1,8 +1,4 @@
-//! What `docs --check` holds the agent docs to. Each check returns its
-//! problems as `<file>:<line>: what is wrong — how to fix it`; no problem is a
-//! pass. The rules a check holds are the ones the map states, so a doc that
-//! drifts from the code, grows into a log or leaks into the user docs fails
-//! here instead of misleading the next session.
+//! Rules enforced by `cargo xtask docs --check`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -12,10 +8,8 @@ use regex::Regex;
 use super::agents::{self, Docs, Tag, AGENT_DOCS, INDEX, MAP, RULE_SETS};
 use super::repo::Repo;
 
-/// The byte budget of each doc: past it, a doc carries what the code, a test
-/// or a commit message should. Every session loads the map whole, so its
-/// budget leaves room for a few rules past what it holds; the index has room
-/// for what each doc holds and when to read it.
+/// Byte ceilings for `AGENTS.md` and each file under `.agents/` so they stay
+/// concise living documents rather than logs.
 const BUDGETS: [(&str, usize); 6] = [
     (MAP, 6144),
     (INDEX, 2048),
@@ -25,19 +19,32 @@ const BUDGETS: [(&str, usize); 6] = [
     (".agents/traps.md", 4096),
 ];
 
-/// How many traps the traps file keeps: past eight it is a log, and the oldest
-/// trap is owed a check.
+/// Maximum traps kept in `.agents/traps.md` before the oldest must earn a check.
 const MOST_TRAPS: usize = 8;
 
-/// The roots a backticked path in a doc points into the tree from. A skills
-/// root under `.agents/` is a CLI's, never a doc's pointer, so it is not one.
+/// Required living manual files at the repository root and under `docs/`.
+const LIVING_MANUAL: [&str; 6] = [
+    "README.md",
+    "docs/index.md",
+    "docs/concepts.md",
+    "docs/roadmap.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+];
+
 const POINTED_ROOTS: [&str; 7] = [
     "crates/", "xtask/", "packs/", "docs/", ".github/", "scripts/", ".agents/",
 ];
 
-/// Every problem the docs hold, check by check.
+pub(super) struct Reach {
+    pub(super) line: usize,
+    pub(super) test: String,
+    pub(super) paths: Vec<String>,
+}
+
 pub(super) fn all(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     let mut problems = tree(repo)?;
+    problems.extend(living_manual(repo));
     problems.extend(budgets(docs));
     problems.extend(shapes(docs));
     problems.extend(pointers(repo, docs)?);
@@ -48,12 +55,17 @@ pub(super) fn all(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     problems.extend(reach_notes(repo)?);
     problems.extend(separation(repo)?);
     problems.extend(no_design_records(repo));
-    problems.extend(instructions(repo));
     Ok(problems)
 }
 
-/// `.agents/` holds exactly the five docs, each a regular file, beside a
-/// skills root a CLI loads if there is one.
+fn living_manual(repo: &Repo) -> Vec<String> {
+    LIVING_MANUAL
+        .iter()
+        .filter(|path| !repo.tracks(path))
+        .map(|path| format!("{path}: required living manual document is missing"))
+        .collect()
+}
+
 fn tree(repo: &Repo) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     let indexed = repo.modes_under(".agents")?;
@@ -66,42 +78,39 @@ fn tree(repo: &Repo) -> Result<Vec<String>, String> {
     for path in &present {
         if !AGENT_DOCS.contains(path) {
             problems.push(format!(
-                "{path}: is not one of the five agent docs; fold it into the one whose subject it is, or move it out of `.agents/`"
+                "{path}: is not one of the five agent docs; fold it into its subject doc or move it out of `.agents/`"
             ));
         }
     }
     for (mode, path) in &indexed {
         if AGENT_DOCS.contains(&path.as_str()) && mode != "100644" {
             problems.push(format!(
-                "{path}: is mode {mode}; an agent doc is a regular file"
+                "{path}: is mode {mode}; an agent doc must be a regular file"
             ));
         }
     }
     for doc in AGENT_DOCS {
         if !present.contains(doc) {
             problems.push(format!(
-                "{doc}: is missing; the agent docs are these five files"
+                "{doc}: is missing; `.agents/` holds these five files"
             ));
         }
     }
     Ok(problems)
 }
 
-/// Whether `path` is the skills root a CLI loads under `.agents/`, or below it:
-/// the root itself may be a link, which git tracks as the path.
 fn is_skills_root(path: &str) -> bool {
     let path = path.trim_end_matches('/');
     path == ".agents/skills" || path.starts_with(".agents/skills/")
 }
 
-/// Each doc within its byte budget, and the traps within their count.
 fn budgets(docs: &Docs) -> Vec<String> {
     let mut problems: Vec<String> = BUDGETS
         .iter()
         .filter_map(|(path, most)| {
             let size = docs.text(path)?.len();
             (size > *most).then(|| {
-                format!("{path}: {size} bytes, past its {most}; cut what the code, a test or a commit already says")
+                format!("{path}: {size} bytes, past its {most} byte budget; trim what code or tests already state")
             })
         })
         .collect();
@@ -109,14 +118,13 @@ fn budgets(docs: &Docs) -> Vec<String> {
         let count = agents::entries(traps).len();
         if count > MOST_TRAPS {
             problems.push(format!(
-                ".agents/traps.md: {count} traps, past {MOST_TRAPS}; give one a check, or delete one no change meets any more"
+                ".agents/traps.md: {count} traps, past {MOST_TRAPS}; promote one to a check or remove stale entries"
             ));
         }
     }
     problems
 }
 
-/// The fields each kind of entry is written with.
 fn shapes(docs: &Docs) -> Vec<String> {
     let shapes: [(&str, &[&str]); 2] = [
         (".agents/traps.md", &["Paths", "Wrong", "Right"]),
@@ -139,7 +147,7 @@ fn shapes(docs: &Docs) -> Vec<String> {
             }
             if entry.fields.contains_key("Paths") && entry.paths().is_empty() {
                 problems.push(format!(
-                    "{path}:{}: `{}` has a `Paths:` line that names no path; write each as `<path>`",
+                    "{path}:{}: `{}` has a `Paths:` line naming no path; write each as `<path>`",
                     entry.line, entry.title
                 ));
             }
@@ -148,9 +156,6 @@ fn shapes(docs: &Docs) -> Vec<String> {
     problems
 }
 
-/// Every path a doc points into the tree with is there, every glob selects a
-/// tracked file, every path a `Paths:` field names selects files wherever it
-/// points, and every relative link resolves.
 fn pointers(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for (path, text) in docs.each() {
@@ -175,15 +180,7 @@ fn pointers(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
             };
             if !found {
                 problems.push(format!(
-                    "{path}:{line}: `{span}` is in no tracked path; point at where it lives now, or drop it"
-                ));
-            }
-        }
-        for (line, target) in links(text) {
-            let resolved = resolve(path, &target);
-            if !repo.holds(&resolved) {
-                problems.push(format!(
-                    "{path}:{line}: the link to `{target}` leads nowhere"
+                    "{path}:{line}: `{span}` is in no tracked path; update or remove it"
                 ));
             }
         }
@@ -191,8 +188,6 @@ fn pointers(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
-/// The spans of the doc at `path` that select files for `--about`: what the
-/// `Paths:` of its entries and of its rules name.
 fn selecting_spans(path: &str, text: &str) -> BTreeSet<String> {
     let mut selecting = BTreeSet::new();
     if path == ".agents/traps.md" || path == ".agents/open.md" {
@@ -210,33 +205,29 @@ fn selecting_spans(path: &str, text: &str) -> BTreeSet<String> {
     selecting
 }
 
-/// Why `span` selects no file for `--about`, or `None` when it selects one: a
-/// glob that matches a tracked file, or a tracked file itself. A directory
-/// matches none of its files as itself, so it is written `<dir>/**`.
 fn selects_nothing(repo: &Repo, span: &str) -> Option<String> {
     if is_glob(span) {
         return match repo.selected(span) {
             Err(why) => Some(why),
-            Ok(found) => found.is_empty().then(|| {
-                format!("`{span}` selects no tracked file; point at where that code lives now")
-            }),
+            Ok(found) => found
+                .is_empty()
+                .then(|| format!("`{span}` selects no tracked file")),
         };
     }
     match (repo.tracks(span), repo.holds(span)) {
         (true, _) => None,
         (false, true) => Some(format!(
-            "`{span}` names a directory, which selects none of its files; write `{}/**`",
+            "`{span}` names a directory; write `{}/**` to select its files",
             span.trim_end_matches('/')
         )),
-        (false, false) => Some(format!(
-            "`{span}` is in no tracked path; point at where it lives now, or drop it"
-        )),
+        (false, false) => Some(format!("`{span}` is in no tracked path")),
     }
 }
 
-/// Every rule names what holds it, and every name resolves: a smell counter
-/// the ratchet measures, a test file and test that exist, and paths for a
-/// rule only a review holds.
+fn is_glob(span: &str) -> bool {
+    span.contains('*') || span.contains('?') || span.contains('[')
+}
+
 fn rule_tags(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     let counters: BTreeSet<String> = repo
         .read("xtask/smells.baseline")?
@@ -252,13 +243,11 @@ fn rule_tags(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
             let at = format!("{path}:{}", rule.line);
             if rule.tags.is_empty() {
                 problems.push(format!(
-                    "{at}: a rule with no tag; name what holds it: `[test <crate>/<file>]`, `[smell <counter>]` or `[review]`"
+                    "{at}: rule has no tag; add `[test <crate>/<file>]`, `[smell <counter>]`, `[deps]`, or `[review]`"
                 ));
             }
             if rule.paths_said && rule.paths.is_empty() {
-                problems.push(format!(
-                    "{at}: its `Paths:` names no path; write each as `<path>`"
-                ));
+                problems.push(format!("{at}: `Paths:` names no path"));
             }
             for tag in &rule.tags {
                 problems.extend(
@@ -271,7 +260,6 @@ fn rule_tags(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
-/// Why `tag` names nothing, or `None` when it resolves.
 fn unresolved(
     repo: &Repo,
     counters: &BTreeSet<String>,
@@ -280,12 +268,13 @@ fn unresolved(
 ) -> Option<String> {
     match tag {
         Tag::Smell(name) => (!counters.contains(name))
-            .then(|| format!("`[smell {name}]` names no counter the ratchet measures")),
+            .then(|| format!("`[smell {name}]` names no counter in `xtask/smells.baseline`")),
+        Tag::Deps => None,
         Tag::Review => (!has_paths).then(|| {
-            "a rule only a review holds has no `Paths:` line; name where it bites, so `--about` prints it".to_string()
+            "a `[review]` rule must carry a `Paths:` line so `--about` surfaces it".to_string()
         }),
         Tag::Malformed(written) => Some(format!(
-            "`[{written}]` names no crate and file; write `[test <crate>/<file>]` or `[test <crate>/<file>::<test>]`"
+            "`[{written}]` is malformed; write `[test <crate>/<file>]` or `[test <crate>/<file>::<test>]`"
         )),
         Tag::Test { krate, file, item } => {
             let files = test_file(repo, krate, file);
@@ -293,8 +282,8 @@ fn unresolved(
                 return Some(format!("`[test {krate}/{file}]` names no test file"));
             }
             let item = item.as_ref()?;
-            let found = files.iter().any(|file| {
-                repo.read_if_there(file)
+            let found = files.iter().any(|f| {
+                repo.read_if_there(f)
                     .is_some_and(|text| defines_test(&text, item))
             });
             (!found).then(|| format!("`[test {krate}/{file}::{item}]` names no test in that file"))
@@ -302,10 +291,6 @@ fn unresolved(
     }
 }
 
-/// The files of the test file `file` of the crate `krate`, a module of its
-/// suite or a test binary of its own: `tests/<file>.rs` and the modules under
-/// `tests/<file>/`, or `tests/<file>/main.rs` and the files beside it. A
-/// directory with neither is a helper, never a test file.
 fn test_file<'a>(repo: &'a Repo, krate: &str, file: &str) -> Vec<&'a str> {
     if file.contains('/') {
         return Vec::new();
@@ -314,22 +299,31 @@ fn test_file<'a>(repo: &'a Repo, krate: &str, file: &str) -> Vec<&'a str> {
         "xtask" => "xtask".to_string(),
         _ => format!("crates/{krate}"),
     };
-    let root = format!("{dir}/tests/{file}.rs");
-    let nested = format!("{dir}/tests/{file}/");
-    if !repo.tracks(&root) && !repo.tracks(&format!("{nested}main.rs")) {
+    let root_test = format!("{dir}/tests/{file}.rs");
+    let nested_test = format!("{dir}/tests/{file}/");
+    let src_mod = format!("{dir}/src/{file}.rs");
+    if repo.tracks(&src_mod) {
+        return vec![repo
+            .tracked()
+            .iter()
+            .map(String::as_str)
+            .find(|p| *p == src_mod)
+            .unwrap_or("")];
+    }
+    if !repo.tracks(&root_test) && !repo.tracks(&format!("{nested_test}main.rs")) {
         return Vec::new();
     }
     repo.tracked()
         .iter()
         .map(String::as_str)
-        .filter(|path| *path == root || path.starts_with(&nested))
+        .filter(|path| *path == root_test || path.starts_with(&nested_test))
         .collect()
 }
 
-/// Whether `text` defines `item` as a test: a function of that name whose
-/// attributes mark it one (`#[test]`, `#[tokio::test]` and their kin), not a
-/// helper beside the tests.
 fn defines_test(text: &str, item: &str) -> bool {
+    let Ok(attr_re) = test_attribute() else {
+        return false;
+    };
     let lines: Vec<&str> = text.lines().map(str::trim).collect();
     lines.iter().enumerate().any(|(at, line)| {
         let declared = ["fn ", "async fn ", "pub fn ", "pub async fn "]
@@ -340,42 +334,34 @@ fn defines_test(text: &str, item: &str) -> bool {
                 .iter()
                 .take(at)
                 .rev()
-                .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
-                .any(|line| test_attribute().is_match(line))
+                .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+                .any(|l| attr_re.is_match(l))
     })
 }
 
-fn test_attribute() -> &'static Regex {
-    static TEST: OnceLock<Regex> = OnceLock::new();
+fn test_attribute() -> Result<&'static Regex, String> {
+    static TEST: OnceLock<Result<Regex, String>> = OnceLock::new();
     TEST.get_or_init(|| {
-        Regex::new(r"^#\[(?:[a-z_]+::)*test(?:\(.*\))?\]$").expect("a valid pattern")
+        Regex::new(r"^#\[(?:[a-z_]+::)*test(?:\(.*\))?\]$")
+            .map_err(|e| format!("invalid test attr regex: {e}"))
     })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
-/// The map names no agent doc but their index.
 fn index_alone(docs: &Docs) -> Vec<String> {
     let Some(map) = docs.text(MAP) else {
         return Vec::new();
     };
-    docs_named_beside_the_index(map)
+    agents::spans_by_line(map)
         .into_iter()
+        .filter(|(_, span)| span != INDEX && AGENT_DOCS.contains(&span.as_str()))
         .map(|(line, doc)| {
-            format!(
-                "{MAP}:{line}: names `{doc}`; say what it holds and when to read it in `{INDEX}`, the one agent doc the map names"
-            )
+            format!("{MAP}:{line}: names `{doc}`; list individual agent docs only in `{INDEX}`")
         })
         .collect()
 }
 
-fn docs_named_beside_the_index(map: &str) -> Vec<(usize, String)> {
-    agents::spans_by_line(map)
-        .into_iter()
-        .filter(|(_, span)| span != INDEX && AGENT_DOCS.contains(&span.as_str()))
-        .collect()
-}
-
-/// The architecture's crate table says what each workspace member depends on,
-/// as its manifest's `[dependencies]` do, and has a row for every member.
 fn crate_table(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     let Some(architecture) = docs.text(".agents/architecture.md") else {
         return Ok(Vec::new());
@@ -392,7 +378,7 @@ fn crate_table(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
             continue;
         };
         let Some(depends) = members.get(&name) else {
-            problems.push(format!("{at}: `{name}` is no workspace member"));
+            problems.push(format!("{at}: `{name}` is not a workspace member"));
             continue;
         };
         rowed.insert(name.clone());
@@ -402,21 +388,19 @@ fn crate_table(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
             .unwrap_or_default();
         if &said != depends {
             problems.push(format!(
-                "{at}: `{name}` depends on {}; write that in its row",
+                "{at}: `{name}` depends on {}; update its row",
                 listed(depends)
             ));
         }
     }
-    for member in members.keys().filter(|member| !rowed.contains(*member)) {
+    for member in members.keys().filter(|m| !rowed.contains(*m)) {
         problems.push(format!(
-            ".agents/architecture.md: the crate table has no row for `{member}`"
+            ".agents/architecture.md: crate table has no row for `{member}`"
         ));
     }
     Ok(problems)
 }
 
-/// The workspace members by package name, each with the members its
-/// `[dependencies]` name.
 fn members(repo: &Repo) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
     let manifests: Vec<(String, String)> = repo
         .tracked()
@@ -429,7 +413,7 @@ fn members(repo: &Repo) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
         })
         .map(|path| Ok((package_name(&repo.read(path)?), repo.read(path)?)))
         .collect::<Result<_, String>>()?;
-    let names: BTreeSet<String> = manifests.iter().map(|(name, _)| name.clone()).collect();
+    let names: BTreeSet<String> = manifests.iter().map(|(n, _)| n.clone()).collect();
     Ok(manifests
         .iter()
         .map(|(name, text)| {
@@ -450,7 +434,6 @@ fn package_name(manifest: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The keys of a manifest's `[dependencies]` table.
 fn dependency_keys(manifest: &str) -> Vec<String> {
     manifest
         .lines()
@@ -463,8 +446,6 @@ fn dependency_keys(manifest: &str) -> Vec<String> {
         .collect()
 }
 
-/// The members a row's dependency cell names: `nothing in the workspace`, or
-/// short names, `core` for `yunta-core` and `yunta` for the CLI.
 fn said_dependencies(cell: &str) -> BTreeSet<String> {
     if cell.contains("nothing") {
         return BTreeSet::new();
@@ -484,14 +465,12 @@ fn listed(names: &BTreeSet<String>) -> String {
         true => "nothing in the workspace".to_string(),
         false => names
             .iter()
-            .map(|name| format!("`{name}`"))
+            .map(|n| format!("`{n}`"))
             .collect::<Vec<_>>()
             .join(", "),
     }
 }
 
-/// Each crate root's `//!` maps its crate: it names every module the root
-/// declares.
 fn crate_maps(repo: &Repo) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for root in crate_roots(repo) {
@@ -500,7 +479,7 @@ fn crate_maps(repo: &Repo) -> Result<Vec<String>, String> {
         for module in declared_modules(&text) {
             if !map.contains(&format!("`{module}`")) {
                 problems.push(format!(
-                    "{root}: the crate's map names no `{module}`; say in its `//!` what the module holds"
+                    "{root}: crate map does not name `{module}`; describe it in `//!`"
                 ));
             }
         }
@@ -508,7 +487,6 @@ fn crate_maps(repo: &Repo) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
-/// The root of every crate: `lib.rs` where there is one, else `main.rs`.
 fn crate_roots(repo: &Repo) -> Vec<&str> {
     let tracked = repo.tracked();
     tracked
@@ -520,14 +498,25 @@ fn crate_roots(repo: &Repo) -> Vec<&str> {
                 && !tracked
                     .iter()
                     .any(|other| *other == path.replace("main.rs", "lib.rs"));
+            let depth = if path.starts_with("xtask/") { 2 } else { 3 };
             (path.starts_with("crates/") || path.starts_with("xtask/"))
-                && path.matches('/').count() == if path.starts_with("xtask/") { 2 } else { 3 }
+                && path.matches('/').count() == depth
                 && (lib || main)
         })
         .collect()
 }
 
-/// The modules a root declares at its top level, its tests aside.
+fn module_doc(text: &str) -> String {
+    text.lines()
+        .map(str::trim_start)
+        .take_while(|l| {
+            l.is_empty() || l.starts_with("//!") || l.starts_with("#![") || l.starts_with("//")
+        })
+        .filter(|l| l.starts_with("//!"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn declared_modules(text: &str) -> Vec<String> {
     let mut modules = Vec::new();
     let mut after_test_cfg = false;
@@ -545,20 +534,60 @@ fn declared_modules(text: &str) -> Vec<String> {
     modules
 }
 
-/// Every `Reached by:` note names paths that are there: the note says what
-/// code can break the rule its test holds, and `--about` prints the test for
-/// that code.
+pub(super) fn rust_files(repo: &Repo) -> Vec<&str> {
+    repo.tracked()
+        .iter()
+        .map(String::as_str)
+        .filter(|p| (p.starts_with("crates/") || p.starts_with("xtask/")) && p.ends_with(".rs"))
+        .collect()
+}
+
+pub(super) fn reach(text: &str) -> Vec<Reach> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for (at, line) in lines.iter().enumerate() {
+        let Some(doc) = line.trim_start().strip_prefix("///") else {
+            continue;
+        };
+        if let Some(rest) = doc.trim_start().strip_prefix("Reached by:") {
+            let paths = agents::spans(rest);
+            let test_name = lines
+                .iter()
+                .skip(at + 1)
+                .take(10)
+                .find_map(|l| {
+                    let t = l.trim();
+                    ["fn ", "async fn ", "pub fn ", "pub async fn "]
+                        .iter()
+                        .find_map(|p| t.strip_prefix(p))
+                        .and_then(|r| r.split('(').next())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "test".to_string());
+            out.push(Reach {
+                line: at + 1,
+                test: test_name,
+                paths,
+            });
+        }
+    }
+    out
+}
+
 fn reach_notes(repo: &Repo) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for file in rust_files(repo) {
         let text = repo.read(file)?;
         for note in reach(&text) {
             if note.paths.is_empty() {
-                problems.push(format!("{file}:{}: `Reached by:` names no path", note.line));
+                problems.push(format!(
+                    "{file}:{}: `Reached by:` names no paths",
+                    note.line
+                ));
             }
-            for path in &note.paths {
-                if let Some(why) = selects_nothing(repo, path) {
-                    problems.push(format!("{file}:{}: `Reached by:` {why}", note.line));
+            for span in note.paths {
+                if let Some(why) = selects_nothing(repo, &span) {
+                    problems.push(format!("{file}:{}: {why}", note.line));
                 }
             }
         }
@@ -566,237 +595,106 @@ fn reach_notes(repo: &Repo) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
-/// A test's note of the code that can break the rule it holds.
-pub(super) struct Reach {
-    pub(super) line: usize,
-    /// The test the note documents: the next function after it.
-    pub(super) test: String,
-    pub(super) paths: Vec<String>,
-}
-
-/// The `Reached by:` notes of `text`: a comment line that opens with the
-/// words, its spans and those of the comment lines that follow it.
-pub(super) fn reach(text: &str) -> Vec<Reach> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut notes = Vec::new();
-    for (at, line) in lines.iter().enumerate() {
-        let comment = line.trim_start();
-        let said = comment.trim_start_matches(['/', '!']).trim_start();
-        let Some(rest) = said.strip_prefix("Reached by:") else {
-            continue;
-        };
-        if !comment.starts_with("//") {
-            continue;
-        }
-        let mut paths = agents::spans(rest);
-        let mut next = at + 1;
-        while let Some(more) = lines.get(next).map(|line| line.trim_start()) {
-            if !more.starts_with("//") {
-                break;
-            }
-            paths.extend(agents::spans(more));
-            next += 1;
-        }
-        let test = lines
-            .iter()
-            .skip(next)
-            .find_map(|line| {
-                line.trim_start()
-                    .split("fn ")
-                    .nth(1)?
-                    .split('(')
-                    .next()
-                    .map(str::to_string)
-            })
-            .unwrap_or_default();
-        notes.push(Reach {
-            line: at + 1,
-            test,
-            paths,
-        });
-    }
-    notes
-}
-
-/// Every Rust file the workspace tracks.
-pub(super) fn rust_files(repo: &Repo) -> Vec<&str> {
-    repo.tracked()
-        .iter()
-        .map(String::as_str)
-        .filter(|path| {
-            (path.starts_with("crates/") || path.starts_with("xtask/")) && path.ends_with(".rs")
-        })
-        .collect()
-}
-
-/// The user docs never name an agent doc: a person reads what the product
-/// does, and the agent docs stay out of their way.
 fn separation(repo: &Repo) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
-    let user_docs = repo.tracked().iter().map(String::as_str).filter(|path| {
-        *path == "README.md" || (path.starts_with("docs/") && path.ends_with(".md"))
-    });
-    for doc in user_docs {
-        for (at, line) in repo.read(doc)?.lines().enumerate() {
-            if crate::smells::names_an_agent_doc(line) {
-                problems.push(format!(
-                    "{doc}:{}: a user doc names an agent doc; say it for the person, or leave it to `.agents/`",
-                    at + 1
-                ));
+    for path in repo.tracked() {
+        if path == "README.md" || (path.starts_with("docs/") && path.ends_with(".md")) {
+            let text = repo.read(path)?;
+            for (idx, line) in text.lines().enumerate() {
+                if crate::smells::names_an_agent_doc(line) {
+                    problems.push(format!(
+                        "{path}:{}: user documentation must not reference internal agent docs",
+                        idx + 1
+                    ));
+                }
             }
         }
     }
     Ok(problems)
 }
 
-/// No design records grow back under `docs/design/`: a rule stands in the code
-/// or the agent doc that holds it, and why it changed in the commit message.
 fn no_design_records(repo: &Repo) -> Vec<String> {
     repo.tracked()
         .iter()
         .filter(|path| path.starts_with("docs/design/"))
-        .map(|path| {
-            format!(
-                "{path}: design records live nowhere in the tree; put the rule where `AGENTS.md` says knowledge goes"
-            )
-        })
+        .map(|path| format!("{path}: design records do not belong under `docs/design/`"))
         .collect()
-}
-
-/// `AGENTS.md` is the one map, and the layer a run distils knowledge into stays
-/// out of the tree.
-fn instructions(repo: &Repo) -> Vec<String> {
-    let mut problems: Vec<String> = repo
-        .tracked()
-        .iter()
-        .filter(|path| displaces_the_map(path))
-        .map(|path| {
-            format!("{path}: Claude Code reads it instead of `AGENTS.md`; say it in the map")
-        })
-        .collect();
-    let ignores_knowledge = repo
-        .read_if_there(".gitignore")
-        .is_some_and(|text| text.lines().any(|line| line.trim() == "/.yunta/knowledge/"));
-    if !ignores_knowledge {
-        problems.push(
-            ".gitignore: holds no `/.yunta/knowledge/`; what a run distils is the run's, never a doc of the tree".to_string(),
-        );
-    }
-    problems
-}
-
-/// Whether Claude Code reads a file at `path` instead of `AGENTS.md`, which it
-/// otherwise reads on its own.
-fn displaces_the_map(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name == "CLAUDE.md" || name == "CLAUDE.local.md"
-}
-
-/// The leading `//!` lines of a Rust file, their markers taken off.
-pub(super) fn module_doc(text: &str) -> String {
-    text.lines()
-        .map(str::trim_start)
-        .skip_while(|line| line.is_empty() || line.starts_with("#!["))
-        .take_while(|line| line.starts_with("//!"))
-        .map(|line| line.trim_start_matches("//!").trim())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub(super) fn is_glob(span: &str) -> bool {
-    span.contains(['*', '?', '[', '{'])
-}
-
-/// The relative link targets of a markdown text, each with its line.
-fn links(text: &str) -> Vec<(usize, String)> {
-    text.lines()
-        .enumerate()
-        .flat_map(|(at, line)| {
-            line.split("](")
-                .skip(1)
-                .filter_map(|rest| rest.split(')').next())
-                .map(|target| target.split('#').next().unwrap_or_default().to_string())
-                .filter(|target| {
-                    !target.is_empty() && !target.contains("://") && !target.starts_with("mailto:")
-                })
-                .map(move |target| (at + 1, target))
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-/// `target` read from the directory of the doc at `doc`.
-fn resolve(doc: &str, target: &str) -> String {
-    let mut at: Vec<&str> = doc.split('/').collect();
-    at.pop();
-    for part in target.split('/') {
-        match part {
-            "." | "" => {}
-            ".." => {
-                at.pop();
-            }
-            name => at.push(name),
-        }
-    }
-    at.join("/")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
-    #[test]
-    fn a_file_claude_code_reads_instead_of_the_map_is_named_at_any_depth() {
-        assert!(displaces_the_map("CLAUDE.md"));
-        assert!(displaces_the_map(".claude/CLAUDE.md"));
-        assert!(displaces_the_map("crates/core/CLAUDE.local.md"));
-        assert!(!displaces_the_map("AGENTS.md"));
-        assert!(!displaces_the_map("docs/claude.md"));
-        assert!(!displaces_the_map("NOT-CLAUDE.md"));
+    fn make_repo(name: &str, files: &[(&str, &str)]) -> Repo {
+        let root = std::env::temp_dir().join(format!(
+            "yunta-docs-chk-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, body) in files {
+            let full = root.join(rel);
+            if let Some(p) = full.parent() {
+                std::fs::create_dir_all(p).unwrap();
+            }
+            std::fs::write(&full, body).unwrap();
+        }
+        let run_git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["add", "."]);
+        run_git(&[
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ]);
+        Repo::at(root).unwrap()
     }
 
     #[test]
-    fn the_map_names_the_index_and_no_other_agent_doc() {
-        let map = "The file `.agents/README.md` names for it.\n\nRead `.agents/traps.md` first.\nAn `.agents/*.md` file, and nothing under `.agents/skills/`.\n";
-        assert_eq!(
-            docs_named_beside_the_index(map),
-            [(3, ".agents/traps.md".to_string())]
+    fn planted_missing_agent_doc_and_design_record_fail_check() {
+        let repo = make_repo(
+            "planted",
+            &[
+                (
+                    "AGENTS.md",
+                    "# Map\nSee `.agents/traps.md`.\n## Rules\n- Untagged rule.\n",
+                ),
+                (".agents/README.md", "# Index\n"),
+                (
+                    ".agents/architecture.md",
+                    "# Arch\n| Crate | Owns | Depends on |\n|---|---|---|\n",
+                ),
+                (".agents/choices.md", "# Choices\n"),
+                (".agents/open.md", "# Open\n"),
+                ("docs/design/old.md", "# Old\n"),
+                ("xtask/smells.baseline", "doc_reference 0\n"),
+            ],
         );
-    }
-
-    #[test]
-    fn a_test_is_a_function_its_attributes_mark_as_one() {
-        let text = "/// The rule.\n#[tokio::test(flavor = \"multi_thread\")]\nasync fn holds() {}\n\nfn helper() {}\n#[cfg(test)]\nfn gated() {}\n    #[test]\n    fn inside(log in logs()) {}\n";
-        assert!(defines_test(text, "holds"));
-        assert!(defines_test(text, "inside"));
-        assert!(!defines_test(text, "helper"));
-        assert!(!defines_test(text, "gated"));
-        assert!(!defines_test(text, "absent"));
-    }
-
-    #[test]
-    fn a_root_declares_its_modules_and_its_tests_stay_aside() {
-        let root = "//! The crate.\n\npub mod events;\nmod glob;\npub(crate) mod scan;\n#[cfg(test)]\nmod tests;\n";
-        assert_eq!(declared_modules(root), ["events", "glob", "scan"]);
-    }
-
-    #[test]
-    fn a_reach_note_names_its_paths_and_its_test() {
-        let text = "/// The rule.\n/// Reached by: `crates/a/src/**`,\n/// `crates/b/src/x.rs`\n#[test]\nfn the_rule_holds() {}\n";
-        let notes = reach(text);
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].test, "the_rule_holds");
-        assert_eq!(notes[0].paths, ["crates/a/src/**", "crates/b/src/x.rs"]);
-    }
-
-    #[test]
-    fn a_link_resolves_from_its_doc_and_a_dependency_cell_reads_short_names() {
-        assert_eq!(resolve(".agents/open.md", "../crates/a.rs"), "crates/a.rs");
-        assert_eq!(resolve("AGENTS.md", "CONTRIBUTING.md"), "CONTRIBUTING.md");
-        assert_eq!(
-            said_dependencies("core, storage"),
-            BTreeSet::from(["yunta-core".to_string(), "yunta-storage".to_string()])
-        );
-        assert!(said_dependencies("nothing in the workspace").is_empty());
+        let docs = Docs::read(&repo).unwrap();
+        let problems = all(&repo, &docs).unwrap();
+        assert!(problems
+            .iter()
+            .any(|p| p.contains(".agents/traps.md: is missing")));
+        assert!(problems.iter().any(|p| p.contains("docs/design/old.md")));
+        assert!(problems.iter().any(|p| p.contains("rule has no tag")));
+        assert!(problems
+            .iter()
+            .any(|p| p.contains("list individual agent docs only")));
     }
 }

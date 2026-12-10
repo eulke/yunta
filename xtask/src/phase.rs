@@ -1,0 +1,96 @@
+//! `cargo xtask phase <stage>`: stage-scoped verification suites without wiping build caches.
+//!
+//! Each stage runs the exact unit checks and repository invariants for that layer
+//! using the existing warm build directory and shared compiler cache.
+
+use std::process::Command;
+
+use crate::{deps, docs, schema, smells, workspace_root};
+
+/// Available verification stages.
+const STAGES: &[&str] = &["base", "all"];
+
+/// Runs the requested verification stage without cleaning `target/`.
+pub fn run(stage: &str) -> Result<(), String> {
+    if !STAGES.contains(&stage) {
+        return Err(format!(
+            "unknown stage `{stage}`; available stages: {}",
+            STAGES.join(", ")
+        ));
+    }
+
+    let root = workspace_root()?;
+    run_cargo(&root, &["fmt", "--all", "--", "--check"], "fmt")?;
+    deps::check()?;
+    smells::check()?;
+    docs::check()?;
+    schema::run(crate::Mode::Check)?;
+
+    run_cargo(
+        &root,
+        &[
+            "clippy",
+            "--all-targets",
+            "--locked",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        "clippy",
+    )?;
+    run_tests(&root)?;
+
+    if stage == "all" {
+        let mut doc_cmd = Command::new("cargo");
+        doc_cmd
+            .current_dir(&root)
+            .env("RUSTDOCFLAGS", "-D warnings")
+            .args(["doc", "--no-deps", "--document-private-items", "--locked"]);
+        let status = doc_cmd
+            .status()
+            .map_err(|error| format!("cannot run cargo doc: {error}"))?;
+        if !status.success() {
+            return Err(format!("cargo doc failed with status {status}"));
+        }
+    }
+
+    println!("phase `{stage}`: passed");
+    Ok(())
+}
+
+fn run_tests(root: &std::path::Path) -> Result<(), String> {
+    let use_nextest = Command::new("cargo")
+        .args(["nextest", "--version"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if use_nextest {
+        run_cargo(root, &["nextest", "run", "--locked"], "nextest")
+    } else {
+        run_cargo(root, &["test", "--locked"], "test")
+    }
+}
+
+fn run_cargo(root: &std::path::Path, args: &[&str], label: &str) -> Result<(), String> {
+    let status = Command::new("cargo")
+        .current_dir(root)
+        .args(args)
+        .status()
+        .map_err(|error| format!("cannot run cargo {label}: {error}"))?;
+    if !status.success() {
+        return Err(format!("cargo {label} failed with status {status}"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_stage_lists_available_stages() {
+        let err = run("nonexistent").unwrap_err();
+        assert!(err.contains("unknown stage `nonexistent`"));
+        assert!(err.contains("base"));
+        assert!(err.contains("all"));
+    }
+}

@@ -1,21 +1,8 @@
-# Agent docs
+# Agent Knowledge Index
 
-What the code cannot say about itself, for an agent that changes Yunta. `AGENTS.md` at the root sends a session
-here. A person using Yunta reads `docs/` and the README; nothing here is for them.
+Each file under `.agents/` holds one kind of cross-cutting knowledge that no single type, module `//!`, or test can own alone. Keep entries concise, present-tense, and rewritten in place when behavior changes.
 
-- `architecture.md`: how the crates fit, each product rule in one line tagged with what holds it (with `Paths:`
-  when only review does), and the guarantees no single module owns. Read it before you plan or review a change,
-  change what a session is told, or add a pause, a gate, per-run work, text for a person, an adapter feature or
-  a crate edge.
-- `choices.md`: what Yunta does not do, and why. Read it before you propose a mechanism, a config key or a
-  command.
-- `open.md`: work not done yet and questions not answered, by the paths they touch. Read it before you take on
-  a gap. The change that does an entry deletes it.
-- `traps.md`: mistakes that cost a cycle and that no check and no single line can hold, by the paths where they
-  bite. Read it before you write a test. The change that adds a trap's check deletes it.
-
-`cargo xtask docs --about <files>` prints what these files and the tests record about the paths you name. Where
-it cannot build (a run's planner, spec writer or reviewer; plan mode), read `traps.md` and the product rules
-whole, and run `git grep -n 'Reached by:' -- crates xtask`.
-
-`cargo xtask docs --check` holds the tree to these five files and each to its budget and shape.
+- `.agents/architecture.md`: Workspace crate map, dependency direction, and tagged product and cross-cutting rules.
+- `.agents/choices.md`: Durable design choices, rejected alternatives, and explicit non-goals.
+- `.agents/open.md`: Active engineering gaps and deferred improvements tied to concrete paths.
+- `.agents/traps.md`: Non-obvious repository traps that are not yet enforced by an automated check (maximum 8 entries).

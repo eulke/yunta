@@ -1,45 +1,10 @@
-# How CI runs the suite: `cargo nextest run --profile ci`. The default
-# profile, for a person at a terminal, is nextest's own.
+# How CI runs the suite: `cargo nextest run --profile ci`.
 
 [profile.ci]
-# Every test runs, so one run reports everything a change broke.
 fail-fast = false
-# A test that fails once fails the run: a flaky test is fixed, not retried
-# until it passes.
 retries = 0
-# A failure's output prints when it happens and again at the end of the
-# run, where a long log is read first.
 failure-output = "immediate-final"
-# A test is reported slow after each minute and killed after five. Outside
-# the walks and the screen test below, the slowest test took 38 seconds on
-# the Linux runner and 73 on the macOS one, with the suite's tests side by
-# side; five minutes leaves room above both and still ends a hang.
 slow-timeout = { period = "60s", terminate-after = 5 }
 
-# Every test's result and duration, readable by a machine, written to
-# `target/nextest/ci/junit.xml`, where each CI leg uploads it.
 [profile.ci.junit]
 path = "junit.xml"
-
-# The walks of every state the terminal application reaches: one test per
-# binary, each spreading its states over every core, at 400, 372 and 87
-# seconds on the Linux runner run one at a time. A walk takes every core
-# nextest counts, so nothing runs beside it: sharing the runner with each
-# other and the rest of the suite, the two longest passed twenty minutes
-# and were killed. CI gives the walks legs of their own. They are killed
-# after twenty minutes, three times the slowest of them alone.
-[[profile.ci.overrides]]
-filter = "package(yunta-tui) & binary(/^walk_/)"
-threads-required = "num-cpus"
-slow-timeout = { period = "5m", terminate-after = 4 }
-
-# The screen test draws its targets on every core at once, a thread to a
-# core, so beside other tests it waits for cores rather than working: with
-# the suite's tests side by side it took 110 to 118 seconds on the Linux
-# runner and 210 to 271 on the macOS one, and was killed at five minutes in
-# one macOS run. It is not long but crowded, so it takes every core nextest
-# counts and runs with nothing beside it, under the five minutes every test
-# gets.
-[[profile.ci.overrides]]
-filter = "binary_id(yunta-tui::suite) & test(=screens::a_landed_screen_equals_its_target_at_every_size)"
-threads-required = "num-cpus"

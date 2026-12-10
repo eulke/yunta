@@ -1,1 +1,0 @@
-quick · ▸ **standard** · full

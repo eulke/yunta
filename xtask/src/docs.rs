@@ -1,17 +1,5 @@
-//! `cargo xtask docs --check | --about [<paths>]` — the agent docs and the map
-//! that routes a session to them.
-//!
-//! `AGENTS.md` maps where knowledge lives.
-//! `.agents/` holds the five files that say what the code cannot: `README.md`,
-//! the index, and `architecture.md`, `choices.md`, `open.md` and `traps.md`.
-//! `--check` holds them to their shapes ([`checks`]): the exact tree, the
-//! byte budgets, the paths and globs they name, each rule's tags, the index
-//! as the one agent doc the map names, the crate table against the
-//! manifests, each crate root's map of its modules, the `Reached by:` notes
-//! of the tests, the separation from the user docs, and that no design
-//! records grow back under `docs/design/`. `--about` prints, for the files
-//! named or for the diff, the module chain and the rules, traps, open work
-//! and tests that reach those paths ([`about`](mod@about)).
+//! `cargo xtask docs --check | --about [<paths>]`: agent docs verification and
+//! per-path digests.
 
 mod about;
 mod agents;
@@ -20,8 +8,8 @@ mod repo;
 
 use repo::Repo;
 
-/// `cargo xtask docs --check`: every problem the docs hold, or that they
-/// hold. What they record about a file is `--about`'s to print.
+/// `cargo xtask docs --check`: verifies `.agents/` docs, crate table, module
+/// maps, `Reached by:` notes, user docs separation, and living manual skeletons.
 pub fn check() -> Result<(), String> {
     let repo = Repo::open()?;
     let docs = agents::Docs::read(&repo)?;
@@ -36,12 +24,11 @@ pub fn check() -> Result<(), String> {
                 .join("\n")
         ));
     }
-    emit("docs: the agent docs hold\n")
+    emit("docs: the agent docs and manual structure hold\n")
 }
 
-/// `cargo xtask docs --about [<paths>]`: the digest of `paths`, each read from
-/// where the command runs, or of the diff when none is named. With neither,
-/// it asks for the files.
+/// `cargo xtask docs --about [<paths>]`: prints the module chain and recorded
+/// rules, traps, open work, and `Reached by:` tests for `paths` or the diff.
 pub fn about(paths: &[String]) -> Result<(), String> {
     let repo = Repo::open()?;
     let docs = agents::Docs::read(&repo)?;
@@ -53,15 +40,14 @@ pub fn about(paths: &[String]) -> Result<(), String> {
             .collect::<Result<Vec<_>, _>>()?,
     };
     if named.is_empty() {
-        return Err("nothing changed yet: name the files you will change, \
-             `cargo xtask docs --about <files>`"
-            .to_string());
+        return Err(
+            "nothing changed yet: name the files you will edit, `cargo xtask docs --about <files>`"
+                .to_string(),
+        );
     }
     emit(&about::digest(&repo, &docs, &named)?)
 }
 
-/// Writes `text` to stdout. A reader that stops early, as `| head` does, has
-/// what it asked for, so a closed pipe is no failure.
 fn emit(text: &str) -> Result<(), String> {
     use std::io::Write;
     match std::io::stdout().lock().write_all(text.as_bytes()) {
