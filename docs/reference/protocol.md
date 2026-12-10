@@ -1,0 +1,36 @@
+# Protocol Reference
+
+Every Yunta interface (CLI, control MCP, and interactive hosts) talks to the daemon over the same versioned JSON-RPC 2.0 protocol (`protocol_version: 1`). The machine-readable method catalog lives in [methods.json](../../crates/protocol/schemas/methods.json) and is kept synchronized by `cargo xtask schema --check`.
+
+## Handshake and surfaces
+
+Connections open with `initialize`, supplying `protocol_version`, `client_name`, `client_version`, and `surface` (`cli`, `tui`, `mcp`, `web`, `desktop`, `bridge`). Incompatible protocol versions fail immediately with `incompatible`.
+
+Every event recorded by the daemon carries the originating `surface` in `actor.via`. Running the same workflow sequence through CLI and through MCP yields identical event logs apart from `actor.via`.
+
+## Method groups
+
+| Group | Methods |
+|---|---|
+| Transport (internal) | `initialize`, `subscribe`, `unsubscribe` |
+| Project | `project.init`, `project.list`, `project.add`, `project.remove`, `project.get` |
+| Workflows & Schemas | `workflow.list`, `workflow.get`, `workflow.check`, `workflow.graph`, `workflow.save`, `document.shape` |
+| Runs | `run.preflight`, `run.start`, `run.get`, `run.list`, `run.stop`, `run.resume`, `run.close`, `run.grant`, `run.sync`, `run.events`, `run.receipt`, `run.stats`, `run.verify` |
+| Decisions & Notes | `decision.list`, `decision.get`, `decision.note`, `decision.resolve` |
+| Sessions | `session.steer`, `session.interrupt` |
+| Packs | `pack.add`, `pack.update`, `pack.remove`, `pack.list`, `pack.audit`, `pack.new` |
+| Providers & Config | `provider.list`, `provider.models`, `provider.status`, `config.get`, `config.check`, `config.save` |
+| Daemon & Sandbox | `daemon.status`, `daemon.restart`, `daemon.stop`, `daemon.gc`, `daemon.rebuild`, `box.run` |
+
+## Structured errors
+
+Errors never carry free-form prose from the daemon; `yunta-render` turns structured `ProtocolError` values (`code`, `rule`, `data`, `fix`) into human-readable output across every surface.
+
+Closed error codes: `invalid`, `not_found`, `conflict`, `refused`, `forbidden`, `unauthenticated`, `incompatible`, `unavailable`, `internal`.
+
+## Control MCP parity
+
+`yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`). Each call returns:
+
+- `structuredContent` — the exact protocol JSON view.
+- `content` — Markdown prose rendered from the same `yunta-render` `Doc` via `surco-markdown`.

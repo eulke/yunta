@@ -1,38 +1,46 @@
 # Architecture
 
-Yunta separates pure workflow semantics, operating-system confinement, provider protocol drivers, daemon state and replay, and Surco-rendered interfaces across distinct crates with checked dependency boundaries.
+Yunta separates pure workflow semantics, OS confinement, provider drivers, daemon replay, and Surco interfaces across crates with checked dependency boundaries.
 
 ## Workspace crates
 
 | Crate | Owns | Depends on |
 |---|---|---|
-| `yunta-domain` | Validated identifiers, documents, span-preserving `saphyr` YAML loader, closed typed expression language, config layers, workflow AST, static `check`, walk simulator, events, failures, pure `fold`, and deterministic `next` scheduler | nothing in the workspace |
-| `yunta-contract` | Session rules table, structured refusals, per-node run tool catalog, immutable-to-volatile contract compiler, and document schema publisher | `domain` |
-| `yunta-store` | `EventStore` and `BlobStore` traits, WAL-mode SQLite log and transactional projections, content-addressed local objects, outbox, cursors, backups, and forward migrations | `domain` |
-| `yunta-sandbox` | Declarative `Confinement`, macOS Seatbelt and Linux `bubblewrap` backends, startup probe, hardlink alias audit, authenticated egress proxy, fresh env builder, secret redactor, process-group cleanup, and Linux `sandbox-helper` | `domain` |
-| `yunta-providers` | Declarative provider profiles (`claude`, `codex`, `antigravity`), skill materialization, symlink-safe write policy broker, error classification, and persistent bidirectional protocol drivers (`ClaudeControlDriver`, `CodexAppServerDriver`, `AcpDriver`) | `domain`, `contract`, `sandbox` |
-| `yunta-testkit` | Compiled Rust protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), Unix-socket MCP `TestToolServer`, and `DriverContract` suite | `domain`, `contract`, `sandbox`, `providers` |
-| `yunta` | CLI binary with internal `session-bridge` and `sandbox-helper` subcommands (`yunta-sandbox` gated behind `cfg(unix)`) | `domain` |
-| `xtask` | Dependency boundary checks, smell ratchet, agent and living doc checks, schema sync, diff-aware `quick` runner, stage checks, live `canary` probe, and `.github/workflows/ci.yml` generation | `domain`, `sandbox`, `providers`, `testkit` |
+| `yunta-domain` | Identifiers, documents, YAML loader, expressions, config layers, workflow AST, static `check`, walk simulator, events, failures, pure `fold`, and `next` scheduler (`wasm32`-ready) | nothing in the workspace |
+| `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and document schema publisher | `domain` |
+| `yunta-store` | `EventStore`/`BlobStore` traits, WAL SQLite log, transactional projections, local blobs, outbox, cursors, and backups | `domain` |
+| `yunta-sandbox` | `Confinement`, macOS Seatbelt and Linux `bwrap`, probe, hardlink audit, egress proxy, env builder, redactor, process cleanup, and `sandbox-helper` | `domain` |
+| `yunta-providers` | Provider profiles (`claude`, `codex`, `antigravity`), skills, symlink-safe policy broker, error classifier, and persistent drivers | `domain`, `contract`, `sandbox` |
+| `yunta-workspace` | Hermetic git wrapper, worktree lease table, run/task/judgment trees, `--with-changes`, and `gc` | `domain`, `sandbox` |
+| `yunta-exec` | Output distillation, confined commands, 4-phase criterion judging, and immutable-to-volatile prompt compilation | `domain`, `contract`, `sandbox`, `providers`, `workspace` |
+| `yunta-forge` | Pure `ForgePort` trait, PR state records, and in-memory double (no subprocess spawning) | `domain` |
+| `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 52 methods, roles, snapshot views, and `methods.json` (`wasm32`-ready) | `domain` |
+| `yunta-engine` | Run engine over SQLite/blobs, gate notes routing and diffing, CAS `WorkflowStore`, `PackManager`, `RunToolServer`, projections, and receipts | `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
+| `yunta-server` | Local `0600` Unix-socket daemon, dispatcher, subscriptions, and `VoiceRing` | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
+| `yunta-client` | Transport-free `ClientCore` (`wasm32`-ready) and Unix-socket client (`socket` feature) | `protocol` |
+| `yunta-render` | Single prose glossary, Yunta Surco pieces, proof-file folding, `Stories`, and `Doc` builders (`wasm32`-ready) | `domain`, `protocol` |
+| `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `client`, `render` |
+| `yunta-testkit` | Compiled protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), `TestToolServer`, and `DriverContract` | `domain`, `contract`, `sandbox`, `providers` |
+| `yunta` | CLI binary, daemon auto-start, `mcp`, and `session-bridge`/`sandbox-helper` (daemon/sandbox under `cfg(unix)`) | `domain`, `protocol`, `client`, `render`, `mcp` |
+| `xtask` | `deps`, `smells`, `docs`, `schema`, `packs`, `quick`, `phase`, `canary`, and `.github/workflows/ci.yml` generator | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries
 
-- Pure domain logic (`yunta-domain`) holds workflow parsing, static checking, expression evaluation, event log types, `fold`, and the `next` scheduler with zero async runtime or I/O dependencies, compiling cleanly for `wasm32-unknown-unknown`.
-- Execution primitives (`yunta-exec`, `yunta-sandbox`, `yunta-providers`, `yunta-workspace`) isolate OS confinement, egress proxy, provider CLI drivers, and hermetic git worktrees behind typed contracts.
-- Presentation crates (`yunta-render`, `yunta-ui`, `yunta-tui`, `yunta-web`, `yunta-desktop`, `yunta-mcp`, and bridges) read protocol views through `yunta-client` and `yunta-protocol` rather than internal engine or domain run state.
-- Surco owns terminal, web, and desktop drawing; Yunta presentation crates build Surco views and never shadow Surco primitive types or depend directly on terminal/window/browser runtimes.
-- Heavy UI hosts (`yunta-desktop`, `yunta-web`) stay out of `[workspace].default-members` so routine builds and `cargo xtask quick` stay fast.
+- `yunta-domain` holds workflow parsing, checking, expressions, events, `fold`, and `next` with zero async or I/O dependencies, compiling for `wasm32-unknown-unknown`.
+- Presentation crates (`yunta-render`, `yunta-ui`, `yunta-tui`, `yunta-web`, `yunta-desktop`, `yunta-mcp`, bridges) read protocol views via `yunta-client`/`yunta-protocol` rather than engine internals.
+- Surco owns drawing; Yunta presentation crates build Surco pieces/views and never shadow Surco types or depend on terminal/window/browser runtimes directly.
+- Heavy UI hosts stay out of `[workspace].default-members` so routine builds stay fast.
 
 ## Product rules
 
-- Every run is confined by an operating-system sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) or explicit machine-level `sandbox: external`; Yunta never silently falls back to an unconfined session. [deps]
-- Every workspace boundary rule between core, worker, presentation, browser, Windows client, and Surco crates holds under `cargo xtask deps --check`. [deps]
-- User-facing documentation stays free of internal agent doc links and maintains the required living manual files. [test xtask/docs]
-- The committed `.github/workflows/ci.yml` matches the single job table in `xtask/src/ci.rs` byte for byte. [test xtask/ci::committed_ci_workflow_matches_generated_table]
+- Every run uses OS confinement (`sandbox-exec` on macOS, `bwrap` on Linux) or explicit machine-level `sandbox: external`; no silent fallback. [deps]
+- All workspace boundary rules hold under `cargo xtask deps --check`. [deps]
+- User docs avoid internal agent links and keep required living manual pages. [test xtask/docs]
+- Committed `.github/workflows/ci.yml` matches `xtask/src/ci.rs` byte for byte. [test xtask/ci::committed_ci_workflow_matches_generated_table]
 
 ## Cross-cutting
 
-- Production code forbids `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `exit`, and `dbg_macro`; unit tests exempt the five assertion helpers via `clippy.toml`. [smell let_underscore_in_prod]
-- `yunta-ui` never references internal domain `RunState`, `RunEvent`, `fold`, or `next`, and presentation crates never shadow Surco primitive names (`Doc`, `Screen`, `Piece`, `Element`, `Line`, `Span`, `Cells`). [smell ui_names_run_state] [smell surco_shadow_type]
-- Fold reducers handle every event variant explicitly with zero wildcard `_ =>` arms. [smell wildcard_in_fold]
-- Smell counters never rise above `xtask/smells.baseline` or the `origin/main` merge base. [smell version_words]
+- Production code forbids `unsafe`, `unwrap`, `expect`, `panic`, `todo`, `unimplemented`, `indexing_slicing`, `exit`, and `dbg_macro`. [smell let_underscore_in_prod]
+- `yunta-ui` never names internal `RunState`/`RunEvent`/`fold`/`next`; presentation crates never shadow Surco primitive names. [smell ui_names_run_state] [smell surco_shadow_type]
+- Fold reducers handle every event variant explicitly without `_ =>`. [smell wildcard_in_fold]
+- Smell counters never rise above `xtask/smells.baseline` or `origin/main`. [smell version_words]

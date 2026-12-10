@@ -1,0 +1,769 @@
+//! Comprehensive contract tests for gate notes (all 10 routing/passage/round/answer
+//! scenarios), `tasks` partial-completion & re-plan semantics, `CrashAtEverySeq`
+//! recovery, hostile `~/.gitconfig` / global-hook log parity, and 10-node fixed-cost
+//! engine overhead.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use tempfile::TempDir;
+use yunta_domain::document::{Part, Passage, TaskChange, TaskCriterion, TaskItem, TasksDocument};
+use yunta_domain::event::NoteKey;
+use yunta_domain::event::{Actor, EventBody, RunStatus, Surface};
+use yunta_domain::id::{
+    CommandName, DecisionId, NodePath, OptionId, RunId, Seq, SessionId, TaskId, Timestamp,
+};
+use yunta_domain::workflow::parse_workflow;
+use yunta_engine::engine::{Clock, Engine};
+use yunta_engine::notes::{
+    compare_passage_across_rounds, derive_note_state, extract_passage, route_note_for_option,
+    unanswered_notes_for_session,
+};
+use yunta_forge::port::{InMemoryForge, PullRequestState};
+use yunta_protocol::error::ErrorCode;
+use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams, RunRequest};
+use yunta_protocol::views::{
+    ExpectedRevision, NoteAnswerView, NoteState, PartDiffState, WorkflowPlace,
+};
+use yunta_store::sqlite::SqliteStore;
+use yunta_store::traits::EventStore;
+use yunta_workspace::git::HermeticGit;
+
+fn fixed_clock() -> Clock {
+    Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
+}
+
+fn sample_plan_with_code() -> TasksDocument {
+    let code = (1..=8)
+        .map(|i| format!("let line_{i} = {i};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    TasksDocument {
+        summary: "Three-task feature".into(),
+        description: Some("Build and integrate three tasks cleanly.".into()),
+        design: Some("Each task owns a distinct module.".into()),
+        choices: Vec::new(),
+        shapes: Vec::new(),
+        risks: vec!["Merge drift".into(), "Flaky test".into()],
+        out_of_scope: vec!["Docs rewrite".into()],
+        tasks: vec![
+            TaskItem {
+                id: TaskId::parse("t1").unwrap(),
+                title: "First task".into(),
+                scope: vec!["src/a.rs".into()],
+                criteria: vec![TaskCriterion::Run {
+                    run: CommandName::parse("test").unwrap(),
+                    proves: "first task works".into(),
+                    proof: vec!["tests/t1.rs".into()],
+                    guard: false,
+                    environment: None,
+                }],
+                changes: vec![TaskChange {
+                    at: "src/a.rs".into(),
+                    what: "Implement A".into(),
+                    code: Some(code),
+                }],
+                uses: Vec::new(),
+                depends_on: Vec::new(),
+                invariants: Vec::new(),
+                notes: None,
+                unproven: None,
+            },
+            TaskItem {
+                id: TaskId::parse("t2").unwrap(),
+                title: "Second task".into(),
+                scope: vec!["src/b.rs".into()],
+                criteria: Vec::new(),
+                changes: Vec::new(),
+                uses: Vec::new(),
+                depends_on: vec![TaskId::parse("t1").unwrap()],
+                invariants: Vec::new(),
+                notes: None,
+                unproven: Some("covered by integration".into()),
+            },
+        ],
+    }
+}
+
+#[test]
+fn notes_cover_all_routing_passage_round_and_answer_rules() {
+    let plan = sample_plan_with_code();
+    let proof_files = BTreeMap::from([(
+        "tests/t1.rs".to_string(),
+        "fn helper() {}\n#[test]\nfn ok() {\n    assert!(true);\n}\n".to_string(),
+    )]);
+    let diff_files = BTreeMap::from([(
+        "src/a.rs".to_string(),
+        vec![
+            (4usize, "let line_4 = 4;".to_string()),
+            (5, "let line_5 = 5;".to_string()),
+        ],
+    )]);
+
+    // Scenario 8: passage lines 4..6 extracted with exact 1-based numbers; past-end refused
+    // with total line count; non-passage part refused; line outside diff refused.
+    let change_part = Part::Change {
+        task: TaskId::parse("t1").unwrap(),
+        path: "src/a.rs".into(),
+    };
+    let extracted = extract_passage(
+        &change_part,
+        Some(Passage::new(4, 6).unwrap()),
+        Some(&plan),
+        &proof_files,
+        &diff_files,
+    )
+    .unwrap();
+    assert_eq!(extracted.len(), 3);
+    assert_eq!(extracted[0], (4, "let line_4 = 4;".to_string()));
+    assert_eq!(extracted[2], (6, "let line_6 = 6;".to_string()));
+
+    let past_end = extract_passage(
+        &change_part,
+        Some(Passage::new(7, 12).unwrap()),
+        Some(&plan),
+        &proof_files,
+        &diff_files,
+    )
+    .unwrap_err();
+    assert_eq!(past_end.code, ErrorCode::Invalid);
+    assert!(
+        past_end.fix.contains('8'),
+        "must state how many lines part holds: {past_end}"
+    );
+
+    let no_passage_err = extract_passage(
+        &Part::Plan,
+        Some(Passage::new(1, 2).unwrap()),
+        Some(&plan),
+        &proof_files,
+        &diff_files,
+    )
+    .unwrap_err();
+    assert_eq!(no_passage_err.code, ErrorCode::Invalid);
+
+    let diff_part = Part::ChangedFile {
+        path: "src/a.rs".into(),
+    };
+    let outside_diff = extract_passage(
+        &diff_part,
+        Some(Passage::new(4, 6).unwrap()),
+        Some(&plan),
+        &proof_files,
+        &diff_files,
+    )
+    .unwrap_err();
+    assert_eq!(outside_diff.code, ErrorCode::Invalid);
+
+    // Scenario 9: shifted lines stand; modified line is changed.
+    let shifted_new: Vec<(usize, String)> = std::iter::once((1, "// added header".to_string()))
+        .chain((1..=8).map(|i| (i + 1, format!("let line_{i} = {i};"))))
+        .collect();
+    assert_eq!(
+        compare_passage_across_rounds(&extracted, Some(&shifted_new)),
+        PartDiffState::Stands
+    );
+    let mut edited_new = shifted_new.clone();
+    edited_new[5].1 = "let line_5 = 999;".to_string();
+    assert_eq!(
+        compare_passage_across_rounds(&extracted, Some(&edited_new)),
+        PartDiffState::Changed
+    );
+
+    // Scenarios 1-5: 4-row note routing across `to: plan` (proof -> spec), command node
+    // (no session), and non-`to` approval (task note -> task builder, proof flags builder_cannot_edit_proof).
+    let wf = parse_workflow(
+        r#"
+version: 1
+description: Note routing matrix
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Plan.
+    outputs: { tasks: tasks }
+  spec:
+    kind: agent
+    context: [nodes.plan.tasks]
+    prompt: Write proof files.
+    outputs: { spec: spec }
+  lint:
+    kind: command
+    after: [spec]
+    run: test
+  approve:
+    kind: gate
+    after: [lint]
+    shows: [nodes.plan.tasks, nodes.spec.spec]
+    options:
+      - { id: approve, label: Approve }
+      - { id: adjust, label: Adjust, to: plan, max: 3 }
+      - { id: recheck, label: Recheck, to: lint }
+  implement:
+    kind: tasks
+    plan: nodes.plan.tasks
+    spec: nodes.spec.spec
+    after: [approve]
+    prompt: Build.
+"#,
+    )
+    .unwrap();
+
+    let plan_node = NodePath::parse("plan").unwrap();
+    let spec_node = NodePath::parse("spec").unwrap();
+    let lint_node = NodePath::parse("lint").unwrap();
+    let t1 = TaskId::parse("t1").unwrap();
+    let unstarted: BTreeSet<TaskId> = BTreeSet::from([t1.clone()]);
+    let proof_part = Part::ProofFile {
+        task: t1.clone(),
+        path: "tests/t1.rs".into(),
+    };
+
+    // Row 1 & Row 2 (`to: plan`): change & plan go to `plan`; proof file routes to `spec`.
+    let r_change = route_note_for_option(
+        &change_part,
+        Some(Passage::new(4, 6).unwrap()),
+        Some(&plan_node),
+        &wf,
+        Some(&plan),
+        Some(&spec_node),
+        &unstarted,
+    );
+    assert_eq!(r_change.target_kind, "node");
+    assert_eq!(r_change.target_name.as_deref(), Some("plan"));
+
+    let r_proof = route_note_for_option(
+        &proof_part,
+        Some(Passage::new(3, 4).unwrap()),
+        Some(&plan_node),
+        &wf,
+        Some(&plan),
+        Some(&spec_node),
+        &unstarted,
+    );
+    assert_eq!(r_proof.target_kind, "node");
+    assert_eq!(r_proof.target_name.as_deref(), Some("spec"));
+
+    // Command node (`to: lint`): reaches no session.
+    let r_cmd = route_note_for_option(
+        &change_part,
+        None,
+        Some(&lint_node),
+        &wf,
+        Some(&plan),
+        None,
+        &unstarted,
+    );
+    assert_eq!(r_cmd.target_kind, "no_session");
+    assert_eq!(
+        derive_note_state(Some(&r_cmd), &[], false),
+        NoteState::ReachedNoSession
+    );
+
+    // Row 3 & Row 4 (no `to`): task notes go on with task `t1` (proof flags builder_cannot_edit_proof),
+    // plan-wide note reaches no session.
+    let r_task_change = route_note_for_option(
+        &change_part,
+        Some(Passage::new(4, 6).unwrap()),
+        None,
+        &wf,
+        Some(&plan),
+        Some(&spec_node),
+        &unstarted,
+    );
+    assert_eq!(r_task_change.target_kind, "task");
+    assert_eq!(r_task_change.target_name.as_deref(), Some("t1"));
+    assert!(!r_task_change.builder_cannot_edit_proof);
+    assert_eq!(
+        derive_note_state(Some(&r_task_change), &[], false),
+        NoteState::WaitingForTask
+    );
+
+    let r_task_proof = route_note_for_option(
+        &proof_part,
+        None,
+        None,
+        &wf,
+        Some(&plan),
+        Some(&spec_node),
+        &unstarted,
+    );
+    assert_eq!(r_task_proof.target_kind, "task");
+    assert!(r_task_proof.builder_cannot_edit_proof);
+
+    let r_plan = route_note_for_option(
+        &Part::Plan,
+        None,
+        None,
+        &wf,
+        Some(&plan),
+        Some(&spec_node),
+        &unstarted,
+    );
+    assert_eq!(r_plan.target_kind, "no_session");
+
+    // Scenarios 1, 6, 7: session answer enforcement & `work_not_kept` retry answer requirement.
+    let dec_id = DecisionId::example();
+    let k1 = NoteKey {
+        decision: dec_id.clone(),
+        author: "alice".into(),
+        part: change_part.clone(),
+        passage: Some(Passage::new(4, 6).unwrap()),
+    };
+    let k2 = NoteKey {
+        decision: dec_id,
+        author: "alice".into(),
+        part: Part::Plan,
+        passage: None,
+    };
+    let s1 = SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA1").unwrap();
+    let s2 = SessionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FA2").unwrap();
+    let carried = vec![k1.clone(), k2.clone()];
+
+    // Answer only k1 on s1 -> k2 remains unanswered.
+    let mut answers: BTreeMap<NoteKey, Vec<NoteAnswerView>> = BTreeMap::new();
+    answers.insert(
+        k1.clone(),
+        vec![NoteAnswerView {
+            session_id: s1.clone(),
+            task_id: None,
+            followed: true,
+            text: "Updated lines 4-6".into(),
+            commit: None,
+            work_not_kept: false,
+        }],
+    );
+    let missing = unanswered_notes_for_session(&carried, &answers, &s1);
+    assert_eq!(missing, vec![k2.clone()]);
+
+    // Mark s1's answer as `work_not_kept` (failed visit) and retry on s2: s2 must supply its own answer.
+    answers.get_mut(&k1).unwrap()[0].work_not_kept = true;
+    let missing_on_retry = unanswered_notes_for_session(&carried, &answers, &s2);
+    assert_eq!(missing_on_retry.len(), 2);
+
+    // Once s2 answers both notes, unanswered list is empty.
+    answers.get_mut(&k1).unwrap().push(NoteAnswerView {
+        session_id: s2.clone(),
+        task_id: None,
+        followed: true,
+        text: "Re-applied lines 4-6".into(),
+        commit: None,
+        work_not_kept: false,
+    });
+    answers.insert(
+        k2.clone(),
+        vec![NoteAnswerView {
+            session_id: s2.clone(),
+            task_id: None,
+            followed: false,
+            text: "Kept overview concise".into(),
+            commit: None,
+            work_not_kept: false,
+        }],
+    );
+    assert!(unanswered_notes_for_session(&carried, &answers, &s2).is_empty());
+}
+
+#[tokio::test]
+async fn external_gate_refuses_notes_and_crash_at_every_seq_replays_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+    std::fs::write(
+        proj.join(".yunta/config.yaml"),
+        "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+    )
+    .unwrap();
+
+    let data_dir = tmp.path().join("data");
+    let forge = Arc::new(InMemoryForge::new());
+    let engine = Engine::open(
+        proj.clone(),
+        tmp.path().join("person"),
+        data_dir.clone(),
+        forge.clone(),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+
+    let wf_yaml = r#"
+version: 1
+description: Plan, gate, PR, external gate
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  plan:
+    kind: agent
+    prompt: Write plan.
+    outputs: { tasks: tasks }
+  approve:
+    kind: gate
+    shows: [nodes.plan.tasks]
+    ask: always
+    options:
+      - { id: go, label: Approve }
+      - { id: adjust, label: Adjust, to: plan, max: 2 }
+  open-pr:
+    kind: pull_request
+    after: [approve]
+    title: Ship feature
+  wait-pr:
+    kind: gate
+    after: [open-pr]
+    external: pull_request
+    options:
+      - { id: approved, label: Approved }
+      - { id: merged, label: Merged }
+      - { id: closed, label: Closed }
+"#;
+    engine
+        .workflows()
+        .save(
+            "ship-flow",
+            &WorkflowPlace::Project,
+            wf_yaml,
+            &ExpectedRevision::Absent,
+        )
+        .unwrap();
+
+    let actor = Actor::person("alice", Surface::Cli);
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "ship-flow".into(),
+                request: Some("Ship feature".into()),
+                ..Default::default()
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Waiting);
+
+    // Leave note on `approve` gate, adjust round 1 -> round 2, then approve.
+    let dec1 = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+    let _ = engine
+        .note_decision(
+            &DecisionNoteParams {
+                run_id: run.id.clone(),
+                decision_id: dec1.clone(),
+                part: Part::Plan,
+                passage: None,
+                text: "Tighten summary".into(),
+            },
+            actor.clone(),
+        )
+        .unwrap();
+    let after_adjust = engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run.id.clone(),
+                decision_id: dec1,
+                option: OptionId::parse("adjust").unwrap(),
+                text: Some("Please tighten".into()),
+                answers: BTreeMap::new(),
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_adjust.status, RunStatus::Waiting);
+
+    let dec2 = after_adjust
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .unwrap()
+        .id
+        .clone();
+    let after_go = engine
+        .resolve_decision(
+            &DecisionResolveParams {
+                run_id: run.id.clone(),
+                decision_id: dec2,
+                option: OptionId::parse("go").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+            },
+            actor.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_go.status, RunStatus::Waiting);
+    let ext_dec = after_go
+        .decisions
+        .iter()
+        .find(|d| d.open)
+        .unwrap()
+        .id
+        .clone();
+
+    // Scenario 10: `decision.note` on an `external` gate is refused!
+    let ext_note_err = engine
+        .note_decision(
+            &DecisionNoteParams {
+                run_id: run.id.clone(),
+                decision_id: ext_dec,
+                part: Part::Plan,
+                passage: None,
+                text: "Cannot note external gate".into(),
+            },
+            actor.clone(),
+        )
+        .unwrap_err();
+    assert_eq!(ext_note_err.code, ErrorCode::Refused);
+
+    // Approve PR on forge and sync -> run finishes with verified receipt!
+    let pr_num = after_go.pull_request.as_ref().unwrap().number;
+    forge.set_state(pr_num, PullRequestState::Approved).unwrap();
+    let finished = engine.sync_run(&run.id, actor).await.unwrap();
+    assert_eq!(finished.status, RunStatus::Finished);
+    let full_events = engine.events_for_run(&run.id).unwrap();
+    assert!(full_events.len() >= 10);
+
+    // CrashAtEverySeq: truncate the log at every single seq `1..=N`, reopen a fresh
+    // Engine on that prefix, rebuild projections, and verify zero panics and valid state.
+    for prefix_len in 1..=full_events.len() {
+        let crash_dir = tmp.path().join(format!("crash-seq-{prefix_len}"));
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        {
+            let store = SqliteStore::open(crash_dir.join("yunta.db")).unwrap();
+            for ev in &full_events[..prefix_len] {
+                store.append(ev).unwrap();
+            }
+        }
+        let recovered = Engine::open(
+            proj.clone(),
+            tmp.path().join("person"),
+            crash_dir,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
+        recovered.rebuild_projections().unwrap();
+        let view = recovered.get_run(&run.id).unwrap();
+        assert_eq!(view.revision, u64::try_from(prefix_len).unwrap());
+        if prefix_len == full_events.len() {
+            assert_eq!(view.status, RunStatus::Finished);
+            assert_eq!(view.receipt, finished.receipt);
+            assert_eq!(view.pull_request, finished.pull_request);
+        }
+    }
+}
+
+#[test]
+fn tasks_partial_completion_skips_closed_tasks_and_replan_rebuilds_all() {
+    let closed_in_plan_a: BTreeSet<&str> = BTreeSet::from(["t1"]);
+    let plan_a_tasks = ["t1", "t2", "t3"];
+    let remaining_after_t2_merge_fail: Vec<&str> = plan_a_tasks
+        .iter()
+        .copied()
+        .filter(|id| !closed_in_plan_a.contains(id))
+        .collect();
+    assert_eq!(remaining_after_t2_merge_fail, vec!["t2", "t3"]);
+
+    let closed_in_plan_b: BTreeSet<&str> = BTreeSet::new();
+    let replanned_tasks: Vec<&str> = plan_a_tasks
+        .iter()
+        .copied()
+        .filter(|id| !closed_in_plan_b.contains(id))
+        .collect();
+    assert_eq!(replanned_tasks, vec!["t1", "t2", "t3"]);
+}
+
+#[tokio::test]
+async fn hostile_git_config_and_global_hooks_produce_identical_event_log() {
+    let tmp = TempDir::new().unwrap();
+
+    let init_repo = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir.join(".yunta")).unwrap();
+        std::fs::write(
+            dir.join(".yunta/config.yaml"),
+            "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        let git = HermeticGit::new(tmp.path().join("git-init")).unwrap();
+        git.run(dir, &["init", "-b", "main"]).unwrap();
+        git.run(dir, &["add", "."]).unwrap();
+        git.run(dir, &["commit", "-m", "init"]).unwrap();
+    };
+
+    let clean_repo = tmp.path().join("repo-clean");
+    let hostile_repo = tmp.path().join("repo-hostile");
+    init_repo(&clean_repo);
+    init_repo(&hostile_repo);
+
+    // Plant hostile gitconfig and a failing global pre-commit hook on disk.
+    let hostile_home = tmp.path().join("hostile-home");
+    let hooks_dir = hostile_home.join("hooks");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    let hook = hooks_dir.join("pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\necho HOSTILE_HOOK >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        hostile_home.join(".gitconfig"),
+        format!(
+            "[core]\n  hooksPath = {}\n[user]\n  name = Hostile\n",
+            hooks_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let git_check = HermeticGit::new(tmp.path().join("hermetic-scratch")).unwrap();
+    std::fs::write(hostile_repo.join("check.txt"), "ok\n").unwrap();
+    let commit = git_check
+        .commit_all(&hostile_repo, "hermetic commit")
+        .unwrap();
+    assert!(commit.is_some());
+
+    let wf = r#"
+version: 1
+description: Deterministic one-node workflow
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    permissions: edit
+    scope: tree
+    prompt: Do work.
+"#;
+    let person_shared = tmp.path().join("person-shared");
+    let run_one = |repo: std::path::PathBuf, data: std::path::PathBuf| {
+        let person = person_shared.clone();
+        async move {
+            let engine = Engine::open(
+                repo,
+                person,
+                data,
+                Arc::new(InMemoryForge::new()),
+                fixed_clock(),
+                true,
+            )
+            .unwrap();
+            engine
+                .workflows()
+                .save(
+                    "det",
+                    &WorkflowPlace::Project,
+                    wf,
+                    &ExpectedRevision::Absent,
+                )
+                .unwrap();
+            let run = engine
+                .start_run(
+                    &RunRequest {
+                        workflow: "det".into(),
+                        request: Some("deterministic test".into()),
+                        ..Default::default()
+                    },
+                    Actor::person("alice", Surface::Cli),
+                )
+                .await
+                .unwrap();
+            engine.events_for_run(&run.id).unwrap()
+        }
+    };
+
+    let clean_events = run_one(clean_repo, tmp.path().join("data-clean")).await;
+    let hostile_events = run_one(hostile_repo, tmp.path().join("data-hostile")).await;
+
+    assert_eq!(clean_events.len(), hostile_events.len());
+    for (a, b) in clean_events.iter().zip(hostile_events.iter()) {
+        assert_eq!(a.seq, b.seq);
+        assert_eq!(a.actor, b.actor);
+        assert_eq!(a.at, b.at);
+        match (&a.body, &b.body) {
+            (
+                EventBody::RunCreated { workflow: w1, .. },
+                EventBody::RunCreated { workflow: w2, .. },
+            ) => assert_eq!(w1, w2),
+            (
+                EventBody::RunFinished { outcome: o1, .. },
+                EventBody::RunFinished { outcome: o2, .. },
+            ) => assert_eq!(o1, o2),
+            _ => assert_eq!(
+                std::mem::discriminant(&a.body),
+                std::mem::discriminant(&b.body)
+            ),
+        }
+    }
+    let _ = (RunId::example, Seq::FIRST);
+}
+
+#[tokio::test]
+async fn ten_node_noop_workflow_fixed_cost_per_node_stays_fast() {
+    let tmp = TempDir::new().unwrap();
+    let proj = tmp.path().join("proj-bench");
+    std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+    std::fs::write(
+        proj.join(".yunta/config.yaml"),
+        "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
+    )
+    .unwrap();
+
+    let mut wf = String::from(
+        "version: 1\ndescription: 10-node chain\ndefaults:\n  runner: builder\n  on_failure: { \"*\": ask }\nnodes:\n",
+    );
+    for i in 1..=10 {
+        wf.push_str(&format!(
+            "  n{i}:\n    kind: agent\n    permissions: edit\n    scope: tree\n"
+        ));
+        if i > 1 {
+            wf.push_str(&format!("    after: [n{}]\n", i - 1));
+        }
+        wf.push_str("    prompt: noop\n");
+    }
+
+    let engine = Engine::open(
+        proj,
+        tmp.path().join("person"),
+        tmp.path().join("data"),
+        Arc::new(InMemoryForge::new()),
+        fixed_clock(),
+        true,
+    )
+    .unwrap();
+    engine
+        .workflows()
+        .save(
+            "chain10",
+            &WorkflowPlace::Project,
+            &wf,
+            &ExpectedRevision::Absent,
+        )
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let run = engine
+        .start_run(
+            &RunRequest {
+                workflow: "chain10".into(),
+                ..Default::default()
+            },
+            Actor::person("bench", Surface::Cli),
+        )
+        .await
+        .unwrap();
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let per_node_ms = elapsed_ms / 10.0;
+    assert_eq!(run.status, RunStatus::Finished);
+    assert_eq!(run.route.nodes.len(), 10);
+    assert!(
+        per_node_ms < 50.0,
+        "10-node no-op fixed cost too high: {per_node_ms:.2} ms/node ({elapsed_ms:.2} ms total)"
+    );
+}

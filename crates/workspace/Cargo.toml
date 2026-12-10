@@ -1,0 +1,21 @@
+[package]
+name = "yunta-workspace"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Hermetic git operations, readers-writer worktree leases, warm and judgment trees, change auditing, engine commits, and workspace GC."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+yunta-domain.workspace = true
+yunta-sandbox.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

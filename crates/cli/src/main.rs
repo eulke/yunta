@@ -1,11 +1,11 @@
-//! Yunta command-line binary and internal helper subcommands.
-//!
-//! Hidden subcommands invoked inside confined sessions:
-//! - `yunta session-bridge --socket <path>`: bridges stdio MCP JSON-RPC frames over the per-session Unix domain socket.
-//! - `yunta sandbox-helper --proxy-socket <path> --proxy-token <tok> -- <cmd> [args...]`: bridges the Linux `--unshare-net` loopback proxy port to the host Unix socket before spawning `<cmd>`.
+//! Yunta command-line binary, local daemon launcher, control MCP server, and
+//! internal confined session helpers (`session-bridge`, `sandbox-helper`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+use yunta::commands::{daemon_install_manifest, run_cli_with_transport, strip_global_flags};
+use yunta::{default_data_dir, default_person_dir, default_socket_path};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -17,15 +17,154 @@ async fn main() -> ExitCode {
         }
         Some("session-bridge") => run_session_bridge_cmd(args.get(1..).unwrap_or(&[])).await,
         Some("sandbox-helper") => run_sandbox_helper_cmd(args.get(1..).unwrap_or(&[])).await,
-        Some("--help" | "-h" | "help") | None => {
-            println!("yunta {}", env!("CARGO_PKG_VERSION"));
-            println!("Usage: yunta [--version]");
-            ExitCode::SUCCESS
+        Some("daemon") if args.get(1).map(String::as_str) == Some("start") => {
+            run_daemon_start(args.get(2..).unwrap_or(&[])).await
         }
-        Some(other) => {
-            eprintln!("yunta: unknown command `{other}`");
-            ExitCode::from(2)
+        Some("daemon") if args.get(1).map(String::as_str) == Some("install") => {
+            run_daemon_install(args.get(2..).unwrap_or(&[]))
         }
+        Some("mcp") => run_mcp_stdio(args.get(1..).unwrap_or(&[])).await,
+        _ => run_client_command(&args).await,
+    }
+}
+
+async fn run_client_command(args: &[String]) -> ExitCode {
+    let (flags, _rest) = strip_global_flags(args);
+    let socket = flags
+        .socket
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    #[cfg(unix)]
+    {
+        let transport =
+            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, true);
+        let out = run_cli_with_transport(args, &transport).await;
+        if !out.stdout.is_empty() {
+            print!("{}", out.stdout);
+        }
+        if !out.stderr.is_empty() {
+            eprint!("{}", out.stderr);
+        }
+        ExitCode::from(out.exit_code)
+    }
+
+    #[cfg(not(unix))]
+    {
+        drop(socket);
+        eprintln!("yunta: specify `--server <url>` to connect from Windows");
+        ExitCode::from(1)
+    }
+}
+
+async fn run_mcp_stdio(args: &[String]) -> ExitCode {
+    let (flags, _) = strip_global_flags(args);
+    let socket = flags
+        .socket
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    #[cfg(unix)]
+    {
+        let transport =
+            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Mcp, true);
+        let server = yunta_mcp::McpServer::new(transport);
+        match server.serve_stdio().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("yunta mcp: {err}");
+                ExitCode::from(1)
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        drop(socket);
+        eprintln!("yunta mcp: specify `--server <url>` to connect from Windows");
+        ExitCode::from(1)
+    }
+}
+
+fn run_daemon_install(args: &[String]) -> ExitCode {
+    let (flags, _) = strip_global_flags(args);
+    let socket = flags
+        .socket
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+    let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yunta"));
+    print!("{}", daemon_install_manifest(&bin, &socket));
+    ExitCode::SUCCESS
+}
+
+async fn run_daemon_start(args: &[String]) -> ExitCode {
+    let (flags, _) = strip_global_flags(args);
+    let socket = flags
+        .socket
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    #[cfg(unix)]
+    {
+        use std::sync::Arc;
+        use yunta_domain::id::Timestamp;
+
+        let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let person_dir = default_person_dir();
+        let data_dir = default_data_dir();
+        let forge = Arc::new(yunta_forge::port::InMemoryForge::new());
+        let clock: yunta_engine::engine::Clock = Arc::new(|| {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+                .unwrap_or(0);
+            Timestamp::from_millis(ms)
+        });
+        let engine = match yunta_engine::engine::Engine::open(
+            project_root,
+            person_dir,
+            data_dir,
+            forge,
+            clock,
+            true,
+        ) {
+            Ok(e) => Arc::new(e),
+            Err(err) => {
+                eprintln!("yunta daemon start: failed to open engine: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
+        let dispatcher = Arc::new(yunta_server::dispatch::Dispatcher::new(
+            engine,
+            socket.clone(),
+            actor_id,
+        ));
+        let mut shutdown_rx = dispatcher.subscribe_shutdown();
+        let daemon = match yunta_server::socket::LocalDaemon::bind(socket, dispatcher).await {
+            Ok(d) => d,
+            Err(err) => {
+                eprintln!("yunta daemon start: cannot bind socket: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        tokio::select! {
+            _ = shutdown_rx.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        daemon.stop().await;
+        ExitCode::SUCCESS
+    }
+
+    #[cfg(not(unix))]
+    {
+        drop(socket);
+        eprintln!("yunta daemon start is only supported on Unix hosts");
+        ExitCode::from(1)
     }
 }
 

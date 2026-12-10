@@ -2,18 +2,26 @@
 
 This manual documents Yunta from product overview down to technical guarantees. It evolves in lockstep with the codebase so every page reflects current behavior.
 
-## 1. Product overview
+## 1. Product overview and tutorial
 
 - [Core Concepts](concepts.md) — workflows, runs, gates, evidence, operating-system confinement, hermetic workspaces, and deployment profiles.
+- [Tutorial](tutorial.md) — hands-on walkthrough from `yunta init` through plan review notes, forge sync, receipt verification, and `yunta mcp`.
 - [Public Roadmap](roadmap.md) — live capability status (`Available`, `In progress`, `Planned`).
 
-## 2. Security and operation
+## 2. Guides
+
+- [Writing Workflows](guides/writing-workflows.md) — workflow YAML structure, static check rules, and revision-checked compare-and-swap saves.
+- [Writing and Auditing Packs](guides/writing-packs.md) — pack manifests, lockfiles, auditing, and bundled `starter` and `fragua` packs.
+- [Recovery and Workspace Cleanup](guides/recovery.md) — daemon lifecycle, event-log projection rebuilds, resuming stopped runs, and garbage collection.
+
+## 3. Security and operation
 
 - [Security Model](../SECURITY.md) — threat model, macOS Seatbelt and Linux bubblewrap confinement, egress proxy policy, honest credential-reachability tables, and security disclosure.
 - [Confinement and Provider Sessions](explanation/security-and-sessions.md) — OS sandbox architecture, authenticated egress proxy, session MCP bridge, persistent Claude Code, Codex, and Antigravity drivers, and canary verification.
 - [Contributing](../CONTRIBUTING.md) — local toolchain, compiler cache setup, tiered verification commands (`quick`, `phase`, `ci`), and code quality standards.
 
-## 3. Technical reference
+## 4. Technical reference
 
 - [Workflow Language, Contracts, and Event Store](reference/language.md) — workflow YAML structure, node kinds, typed expressions, static check rules, bundled packs (`starter`, `fragua`), event fold, and SQLite store.
-- Public JSON Schemas live under `schemas/` (`event`, `public-event`, `failure`, `tasks-document`, `spec-document`, `pack-manifest`, `packs-lock`, `receipt`, `rejudgment-receipt`).
+- [Protocol Reference](reference/protocol.md) — JSON-RPC 2.0 handshake, method groups, structured errors, and CLI/MCP parity.
+- Public JSON Schemas live under `schemas/` and protocol method schemas live at `crates/protocol/schemas/methods.json`.

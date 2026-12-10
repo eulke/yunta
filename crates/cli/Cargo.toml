@@ -5,16 +5,30 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Yunta command-line binary and internal session-bridge and sandbox-helper subcommands."
+description = "Yunta command-line client, local daemon launcher, control MCP server, and internal session helpers."
 
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+surco-cli.workspace = true
+surco-core.workspace = true
+surco-markdown.workspace = true
 tokio.workspace = true
+yunta-client.workspace = true
 yunta-domain.workspace = true
+yunta-mcp.workspace = true
+yunta-protocol.workspace = true
+yunta-render.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+yunta-client = { workspace = true, features = ["socket"] }
+yunta-engine.workspace = true
+yunta-forge.workspace = true
 yunta-sandbox.workspace = true
+yunta-server.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

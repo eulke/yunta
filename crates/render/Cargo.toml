@@ -1,0 +1,23 @@
+[package]
+name = "yunta-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Yunta presentation glossary, product Surco pieces, and semantic Doc builders."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+surco-core.workspace = true
+surco-tokens.workspace = true
+yunta-domain.workspace = true
+yunta-protocol.workspace = true
+
+[dev-dependencies]
+surco-cli.workspace = true
+surco-markdown.workspace = true
+
+[lints]
+workspace = true

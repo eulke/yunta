@@ -6,6 +6,7 @@
 //! - `ci`: single job table, `.github/workflows/ci.yml` generator, and local CI runner.
 //! - `deps`: workspace dependency boundary rules checked against `cargo metadata`.
 //! - `docs`: agent documentation shape checks (`--check`) and per-path digests (`--about`).
+//! - `packs`: bundled pack manifest, audit, and workflow verification.
 //! - `phase`: milestone-scoped verification suites without wiping build caches.
 //! - `quick`: diff-aware verification over the affected crate subgraph.
 //! - `schema`: JSON Schema emission and freshness verification for public types.
@@ -15,6 +16,7 @@ mod canary;
 mod ci;
 mod deps;
 mod docs;
+mod packs;
 mod phase;
 mod quick;
 mod schema;
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
         ["smells", "--check"] => smells::check(),
         ["deps", "--check"] => deps::check(),
         ["docs", "--check"] => docs::check(),
+        ["packs"] => packs::run(),
         ["docs", "--about", paths @ ..] => docs::about(
             &paths
                 .iter()
@@ -46,7 +49,7 @@ fn main() -> ExitCode {
         _ => Err(
             "usage: cargo xtask <canary --provider <name> [--bench <N>] | \
              schema [--check] | smells [--check] | deps --check | \
-             docs <--check|--about [<paths>]> | quick | phase <id> | \
+             docs <--check|--about [<paths>]> | packs | quick | phase <id> | \
              ci [--job <name>] [--write-workflow] [--clean]>"
                 .to_string(),
         ),

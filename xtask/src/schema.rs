@@ -11,7 +11,7 @@ use crate::{workspace_root, Mode};
 /// Generates or checks committed JSON Schemas.
 pub fn run(mode: Mode) -> Result<(), String> {
     let root = workspace_root()?;
-    let owned: Vec<(String, String)> = yunta_domain::event::public_schemas()
+    let mut owned: Vec<(String, String)> = yunta_domain::event::public_schemas()
         .into_iter()
         .map(|(file, val)| {
             let rendered = serde_json::to_string_pretty(&val)
@@ -20,6 +20,13 @@ pub fn run(mode: Mode) -> Result<(), String> {
             (format!("schemas/{file}"), rendered)
         })
         .collect();
+    let methods_json = serde_json::to_string_pretty(&yunta_protocol::methods::methods_document())
+        .map(|s| format!("{s}\n"))
+        .unwrap_or_else(|_| "{}\n".to_string());
+    owned.push((
+        "crates/protocol/schemas/methods.json".to_string(),
+        methods_json,
+    ));
     let borrowed: Vec<(&str, String)> = owned
         .iter()
         .map(|(p, body)| (p.as_str(), body.clone()))

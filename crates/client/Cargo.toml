@@ -1,0 +1,21 @@
+[package]
+name = "yunta-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Transport-free Yunta protocol client core with optional Unix-socket transport."
+
+[features]
+default = []
+socket = ["dep:serde", "dep:serde_json", "dep:tokio"]
+
+[dependencies]
+yunta-protocol.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[lints]
+workspace = true

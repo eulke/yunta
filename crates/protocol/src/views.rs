@@ -1,0 +1,490 @@
+//! Snapshot views, decision menus, notes views, and subscription payloads.
+//!
+//! Every client reads these folded snapshots from the daemon instead of folding
+//! raw events itself.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use yunta_domain::document::{
+    FindingSeverity, PackManifest, Part, Passage, Receipt, TasksDocument, TokenTotals,
+};
+use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
+
+pub use yunta_domain::event::Surface as RunViewSurface;
+
+/// Paged list response carrying an opaque continuation cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Complete folded snapshot of one run returned by `run.get` and `run:<id>` attach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunView {
+    pub id: RunId,
+    pub revision: u64,
+    pub workflow: String,
+    pub status: RunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<StopReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RunOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    pub base_sha: String,
+    pub head_commit: String,
+    pub route: RouteView,
+    pub tasks: Vec<TaskView>,
+    pub decisions: Vec<DecisionSummaryView>,
+    pub findings: Vec<FindingView>,
+    pub sessions: Vec<SessionView>,
+    pub usage: UsageView,
+    pub trees: Vec<TreeView>,
+    pub delivery: Vec<DeliveryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<PullRequestView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Digest>,
+}
+
+/// Derived walk graph of a run so interfaces render maps without evaluating expressions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RouteView {
+    pub nodes: Vec<NodeRouteView>,
+}
+
+/// Status of one node in the run's route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeRouteView {
+    pub path: NodePath,
+    pub kind: String,
+    pub in_walk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded_reason: Option<String>,
+    pub status: String,
+    pub visits: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_by: Option<DecisionId>,
+}
+
+/// Folded state of one task within a `tasks` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskView {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub carried_notes: Vec<NoteView>,
+}
+
+/// Lightweight decision metadata embedded in [`RunView`] (full documents load via `decision.get`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionSummaryView {
+    pub id: DecisionId,
+    pub kind: DecisionKind,
+    pub node: NodePath,
+    pub open: bool,
+    pub note_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_option: Option<OptionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Full hydrated view of a decision returned by `decision.get`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionView {
+    pub id: DecisionId,
+    pub run: RunId,
+    pub kind: DecisionKind,
+    pub node: NodePath,
+    pub open: bool,
+    pub question: String,
+    pub menu: Vec<DecisionMenuEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<RecommendationView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<TasksDocument>,
+    #[serde(default)]
+    pub document_deliverers: BTreeMap<String, DocumentDelivererView>,
+    #[serde(default)]
+    pub base_criteria: Vec<BaseCriterionView>,
+    #[serde(default)]
+    pub proof_files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub findings: Vec<FindingView>,
+    #[serde(default)]
+    pub notes: Vec<NoteView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_round: Option<RoundComparisonView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_option: Option<OptionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_text: Option<String>,
+}
+
+/// Recommendation banner on a decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RecommendationView {
+    pub by: String,
+    pub option: OptionId,
+    pub reason: String,
+}
+
+/// Session attribution for a document shown on a gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DocumentDelivererView {
+    pub node: NodePath,
+    pub visit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Base judgment result for one criterion shown on a plan review gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BaseCriterionView {
+    pub task_id: String,
+    pub criterion_id: String,
+    pub proves: String,
+    pub command: String,
+    pub is_guard: bool,
+    pub base_status: String,
+    #[serde(default)]
+    pub proof_files: Vec<String>,
+}
+
+/// One option in a decision menu carrying everything taking it would do, as data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DecisionMenuEntry {
+    pub option: OptionId,
+    pub offered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_offered_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_node: Option<NodePath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds: Option<u32>,
+    #[serde(default)]
+    pub next_nodes: Vec<NodePath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_task_count: Option<usize>,
+    #[serde(default)]
+    pub settles_findings: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub note_routing: Vec<NoteDestination>,
+    pub recommended: bool,
+}
+
+/// Where one person note goes if a given menu option is picked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NoteDestination {
+    pub part: Part,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<Passage>,
+    pub target_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    pub builder_cannot_edit_proof: bool,
+}
+
+/// Derived delivery state of a person's note after a gate is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteState {
+    Pending,
+    WaitingForTask,
+    Carried,
+    ReachedNoSession,
+}
+
+/// One session's answer to a carried person note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NoteAnswerView {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub followed: bool,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub work_not_kept: bool,
+}
+
+/// One person note attached to a gate decision, hydrated with lines and answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NoteView {
+    pub index: usize,
+    pub author: String,
+    pub part: Part,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<Passage>,
+    #[serde(default)]
+    pub quoted_lines: Vec<(usize, String)>,
+    pub text: String,
+    pub state: NoteState,
+    #[serde(default)]
+    pub answers: Vec<NoteAnswerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage_status: Option<PartDiffState>,
+}
+
+/// Status of a part or passage when comparing two rounds of the same gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PartDiffState {
+    New,
+    Stands,
+    Changed,
+    Gone,
+    Settled,
+}
+
+/// Comparison between the current gate round and the round before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RoundComparisonView {
+    pub option_taken: OptionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_text: Option<String>,
+    pub notes: Vec<NoteView>,
+    pub part_changes: BTreeMap<String, PartDiffState>,
+}
+
+/// Reviewer finding shown in run views and plan review gates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingView {
+    pub id: String,
+    pub severity: FindingSeverity,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_criterion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+/// Summary of one provider session inside a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionView {
+    pub id: SessionId,
+    pub node: NodePath,
+    pub visit: u32,
+    pub runner: String,
+    pub provider: String,
+    pub model: String,
+    pub active: bool,
+    pub parked: bool,
+    pub backend: String,
+}
+
+/// Token and cost usage summary including cost-weighted normalized total and KV hit rate.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageView {
+    pub tokens: TokenTotals,
+    pub weighted_tokens: u64,
+    pub cap: u64,
+    pub cache_hit_rate: f64,
+}
+
+/// Active worktree lease summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TreeView {
+    pub path: String,
+    pub holder: String,
+    pub mode: String,
+}
+
+/// Independent delivery judgment summary per judged commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryView {
+    pub commit: String,
+    pub passed: bool,
+    pub passed_checks: usize,
+    pub failed_checks: usize,
+    pub clone_ms: u64,
+    pub command_ms: u64,
+}
+
+/// Pull request summary attached to a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PullRequestView {
+    pub number: u64,
+    pub url: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub state: String,
+}
+
+/// Incremental change emitted on `run:<id>` subscriptions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RunChange {
+    pub run_id: RunId,
+    pub revision: u64,
+    pub snapshot: RunView,
+}
+
+/// Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VoiceMessage {
+    pub run_id: RunId,
+    pub session_id: SessionId,
+    pub seq: u64,
+    pub kind: String,
+    pub text: String,
+}
+
+/// Where a workflow file is read from or saved to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkflowPlace {
+    Project,
+    OtherProject { project: String },
+    Person,
+}
+
+/// Compare-and-swap precondition for `workflow.save` and `config.save`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExpectedRevision {
+    Absent,
+    Revision { sha256: String },
+}
+
+/// Summary of one discoverable workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowSummaryView {
+    pub name: String,
+    pub place: WorkflowPlace,
+    pub description: String,
+    pub node_count: usize,
+}
+
+/// Detailed workflow inspection including exact source text and revision hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowSourceView {
+    pub name: String,
+    pub place: WorkflowPlace,
+    pub source: String,
+    pub revision: String,
+    pub inputs: Vec<String>,
+    pub gates: BTreeMap<String, Vec<String>>,
+}
+
+/// Static workflow check report returned by `workflow.check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowCheckView {
+    pub ok: bool,
+    pub diagnostics: Vec<WorkflowDiagnosticView>,
+}
+
+/// One diagnostic from `workflow.check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowDiagnosticView {
+    pub rule: String,
+    pub message: String,
+    pub fix: String,
+}
+
+/// Graph representation of a workflow for CLI/TUI/Web rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkflowGraphView {
+    pub workflow: String,
+    pub nodes: Vec<GraphNodeView>,
+    pub edges: Vec<GraphEdgeView>,
+}
+
+/// One node in [`WorkflowGraphView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphNodeView {
+    pub id: String,
+    pub kind: String,
+    pub standby: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+/// One directed edge in [`WorkflowGraphView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GraphEdgeView {
+    pub from: String,
+    pub to: String,
+    pub kind: String,
+    pub label: String,
+}
+
+/// Health and sandbox probe status returned by `daemon.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonStatusView {
+    pub version: String,
+    pub uptime_secs: u64,
+    pub sandbox_backend: String,
+    pub live_runs: usize,
+    pub waiting_runs: usize,
+    pub socket_path: String,
+}
+
+/// Installed pack summary returned by `pack.list` / `pack.audit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PackSummary {
+    pub name: String,
+    pub publisher: String,
+    pub version: String,
+    pub source: String,
+    pub manifest: PackManifest,
+}
+
+/// Status of one configured provider CLI returned by `provider.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProviderStatusView {
+    pub id: String,
+    pub binary: String,
+    pub available: bool,
+    pub hosts: Vec<String>,
+    pub loopback_ipc: bool,
+}
+
+/// Result of `run.preflight` validating workflow, inputs, config, and disk/slot budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreflightReport {
+    pub ok: bool,
+    pub workflow: String,
+    pub base_sha: String,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Result of `run.verify` validating receipt integrity and delivery verdicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct VerifyReport {
+    pub run_id: RunId,
+    pub ok: bool,
+    pub receipt_digest: Option<Digest>,
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Receipt>,
+}
+
+/// Aggregated token, session, and wall-clock statistics returned by `run.stats`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StatsView {
+    pub runs: usize,
+    pub sessions: usize,
+    pub tokens: TokenTotals,
+    pub weighted_tokens: u64,
+    pub cache_hit_rate: f64,
+    pub wall_ms: u64,
+}
