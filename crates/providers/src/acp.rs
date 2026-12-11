@@ -7,20 +7,24 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::ConfinedChild;
+use yunta_sandbox::process::{
+    spawn_watchdog, ActivityTracker, ConfinedChild, WATCHDOG_SAMPLE_INTERVAL_MS,
+};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
 use crate::port::{
-    classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker, ProviderError,
-    ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
-    SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, watchdog_violation_to_cause, BoxFuture,
+    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
 
@@ -52,14 +56,27 @@ impl ProviderRuntime for AcpDriver {
 /// Shared table of outstanding JSON-RPC requests awaiting a response by id.
 type PendingRpc = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
 
+/// Tracks cumulative ACP usage counters so partial `usage_update` frames that omit
+/// `outputTokens` never re-add prior `thoughtTokens` onto `prev.output`.
+#[derive(Default)]
+struct AcpUsageState {
+    prev: Usage,
+    last_output_base: u64,
+    last_thought: u64,
+}
+
 struct AcpControl {
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
     child: Arc<AsyncMutex<Option<ConfinedChild>>>,
     session_id: Arc<Mutex<Option<String>>>,
     pending_rpc: PendingRpc,
     next_rpc_id: Arc<Mutex<u64>>,
-    events_tx: mpsc::Sender<SessionEvent>,
+    events_tx: mpsc::WeakSender<SessionEvent>,
     turn_text: Arc<Mutex<String>>,
+    prev_usage: Arc<Mutex<AcpUsageState>>,
+    first_turn_prefix: Arc<Mutex<Option<String>>>,
+    terminal_emitted: Arc<AtomicBool>,
+    activity: ActivityTracker,
     redactor: yunta_sandbox::env::SecretRedactor,
     closed: Arc<Mutex<bool>>,
 }
@@ -67,6 +84,7 @@ struct AcpControl {
 impl SessionControl for AcpControl {
     fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
+            self.activity.touch();
             let sid = self
                 .session_id
                 .lock()
@@ -80,6 +98,18 @@ impl SessionControl for AcpControl {
                 buf.clear();
             }
 
+            let prompt_text = {
+                let prefix = self
+                    .first_turn_prefix
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                match prefix {
+                    Some(p) if !p.trim().is_empty() => format!("{p}\n\n{}", turn.prompt),
+                    _ => turn.prompt,
+                }
+            };
+
             let id = next_rpc(&self.next_rpc_id);
             let (tx, rx) = oneshot::channel();
             if let Ok(mut map) = self.pending_rpc.lock() {
@@ -92,7 +122,7 @@ impl SessionControl for AcpControl {
                 "method": "session/prompt",
                 "params": {
                     "sessionId": sid,
-                    "prompt": [{ "type": "text", "text": turn.prompt }],
+                    "prompt": [{ "type": "text", "text": prompt_text }],
                 }
             });
             write_ndjson(&self.stdin, &req).await?;
@@ -100,11 +130,16 @@ impl SessionControl for AcpControl {
             // Spawn a waiter so `send()` returns immediately while turn completion streams on `events`.
             let events_tx = self.events_tx.clone();
             let turn_text_arc = Arc::clone(&self.turn_text);
+            let prev_usage_arc = Arc::clone(&self.prev_usage);
+            let terminal_arc = Arc::clone(&self.terminal_emitted);
             let redactor = self.redactor.clone();
             let turn_id = turn.id;
             tokio::spawn(async move {
                 match rx.await {
                     Ok(Ok(res)) => {
+                        let Some(events_tx) = events_tx.upgrade() else {
+                            return;
+                        };
                         let stop = res
                             .get("stopReason")
                             .and_then(Value::as_str)
@@ -114,6 +149,14 @@ impl SessionControl for AcpControl {
                             "max_tokens" => StopReason::MaxTokens,
                             _ => StopReason::EndTurn,
                         };
+                        let turn_usage = res.get("usage").and_then(|u| {
+                            let mut guard = prev_usage_arc.lock().ok()?;
+                            parse_acp_usage_delta(u, &mut guard)
+                        });
+                        if let Some(delta) = turn_usage {
+                            // best-effort: emit remaining turn-end usage delta.
+                            let _ = events_tx.send(SessionEvent::Usage(delta)).await;
+                        }
                         let text = turn_text_arc
                             .lock()
                             .map(|mut g| std::mem::take(&mut *g))
@@ -123,12 +166,15 @@ impl SessionControl for AcpControl {
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
                                 stop_reason,
-                                usage: None,
+                                usage: turn_usage,
                                 response_text: text,
                             })
                             .await;
                     }
                     Ok(Err(err_val)) => {
+                        let Some(events_tx) = events_tx.upgrade() else {
+                            return;
+                        };
                         let msg = err_val
                             .get("message")
                             .and_then(Value::as_str)
@@ -155,8 +201,9 @@ impl SessionControl for AcpControl {
                             SessionFailureCause::QuotaExhausted { .. }
                                 | SessionFailureCause::Limit { .. }
                                 | SessionFailureCause::RefusedAuthentication { .. }
-                        ) {
-                            // best-effort: emit terminal failure cause.
+                        ) && !terminal_arc.swap(true, Ordering::SeqCst)
+                        {
+                            // best-effort: emit terminal failure cause at most once.
                             let _ = events_tx
                                 .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
                                 .await;
@@ -228,7 +275,9 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let mut args = spec.provider.default_args.clone();
     if spec.provider.id == "antigravity" || spec.provider.binary == "agy" {
-        args.push("--include-default-customizations=false".to_string());
+        if !spec.load_person_config {
+            args.push("--include-default-customizations=false".to_string());
+        }
         if let Some(skills_root) = &materialized.root_dir {
             args.push("--add-dir".to_string());
             args.push(skills_root.to_string_lossy().into_owned());
@@ -266,9 +315,44 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let pending_rpc_arc: PendingRpc = Arc::new(Mutex::new(HashMap::new()));
     let next_rpc_id_arc = Arc::new(Mutex::new(1u64));
     let turn_text_arc = Arc::new(Mutex::new(String::new()));
+    let prev_usage_arc = Arc::new(Mutex::new(AcpUsageState::default()));
     let closed_arc = Arc::new(Mutex::new(false));
+    let terminal_emitted_arc = Arc::new(AtomicBool::new(false));
+    let activity = ActivityTracker::new();
 
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+
+    let (mut wd_handle, wd_rx) = spawn_watchdog(
+        spec.session_id.clone(),
+        spec.confinement.limits.clone(),
+        activity.clone(),
+        Duration::from_millis(WATCHDOG_SAMPLE_INTERVAL_MS),
+    );
+    let child_wd = Arc::clone(&child_arc);
+    let stdin_wd = Arc::clone(&stdin_arc);
+    let term_wd = Arc::clone(&terminal_emitted_arc);
+    let tx_wd = tx.clone();
+    tokio::spawn(async move {
+        if let Ok(violation) = wd_rx.await {
+            let cause = watchdog_violation_to_cause(violation);
+            if !term_wd.swap(true, Ordering::SeqCst) {
+                {
+                    let mut stdin_guard = stdin_wd.lock().await;
+                    stdin_guard.take();
+                }
+                {
+                    let mut child_guard = child_wd.lock().await;
+                    if let Some(mut c) = child_guard.take() {
+                        c.terminate_and_sweep().await;
+                    }
+                }
+                // best-effort: emit watchdog termination failure.
+                let _ = tx_wd
+                    .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                    .await;
+            }
+        }
+    });
 
     let stderr_handle = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -287,7 +371,10 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let child_bg = Arc::clone(&child_arc);
     let pending_rpc_bg = Arc::clone(&pending_rpc_arc);
     let turn_text_bg = Arc::clone(&turn_text_arc);
+    let prev_usage_bg = Arc::clone(&prev_usage_arc);
     let closed_bg = Arc::clone(&closed_arc);
+    let terminal_bg = Arc::clone(&terminal_emitted_arc);
+    let activity_bg = activity.clone();
     let policy = Arc::clone(&spec.policy);
     let redactor = spec.redactor.clone();
     let tx_bg = tx.clone();
@@ -297,6 +384,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut pending_writes: HashMap<String, PathBuf> = HashMap::new();
 
         while let Ok(Some(line)) = lines.next_line().await {
+            activity_bg.touch();
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -352,12 +440,15 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                     &policy,
                     &mut pending_writes,
                     &turn_text_bg,
+                    &prev_usage_bg,
                     &redactor,
                     &tx_bg,
                 )
                 .await;
             }
         }
+
+        wd_handle.stop();
 
         let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
         if let Ok(mut map) = pending_rpc_bg.lock() {
@@ -380,17 +471,16 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
                 None
             }
         };
-        let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
-        let end = if was_closed || exit_code == Some(0) {
-            SessionEnd::Clean
-        } else {
-            SessionEnd::Failed(SessionFailureCause::Died {
-                exit_code,
-                stderr_tail,
-            })
-        };
-        // best-effort: emit terminal end event.
-        let _ = tx_bg.send(SessionEvent::Ended(end)).await;
+        if !terminal_bg.swap(true, Ordering::SeqCst) {
+            let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
+            let end = if was_closed || exit_code == Some(0) {
+                SessionEnd::Clean
+            } else {
+                SessionEnd::Failed(classify_exit_failure(exit_code, stderr_tail))
+            };
+            // best-effort: emit terminal end event at most once.
+            let _ = tx_bg.send(SessionEvent::Ended(end)).await;
+        }
     });
 
     // 1. Initialize with zero fs/terminal client capabilities.
@@ -430,30 +520,50 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         }));
     }
 
-    // 3. Open or resume ACP session.
+    let mut combined_system_prompt = spec.system_prompt.clone().unwrap_or_default();
+    if let Some(extra) = &materialized.prompt_appendix {
+        combined_system_prompt.push_str(extra);
+    }
+
+    let supports_system_prompt = init_res
+        .get("agentCapabilities")
+        .and_then(|c| c.get("systemPrompt"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // 3. Open or resume ACP session, forwarding model and (when natively supported) system prompt.
     let sess_resp = if let Some(handle) = &spec.resume_handle {
+        let mut map = serde_json::Map::new();
+        map.insert("sessionId".to_string(), json!(handle));
+        map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+        map.insert("mcpServers".to_string(), json!(mcp_servers));
+        if let Some(model) = &spec.model {
+            map.insert("model".to_string(), json!(model));
+        }
         rpc_call(
             &stdin_arc,
             &pending_rpc_arc,
             &next_rpc_id_arc,
             "session/load",
-            json!({
-                "sessionId": handle,
-                "cwd": spec.tree.to_string_lossy(),
-                "mcpServers": mcp_servers,
-            }),
+            Value::Object(map),
         )
         .await?
     } else {
+        let mut map = serde_json::Map::new();
+        map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+        map.insert("mcpServers".to_string(), json!(mcp_servers));
+        if let Some(model) = &spec.model {
+            map.insert("model".to_string(), json!(model));
+        }
+        if supports_system_prompt && !combined_system_prompt.is_empty() {
+            map.insert("systemPrompt".to_string(), json!(combined_system_prompt));
+        }
         rpc_call(
             &stdin_arc,
             &pending_rpc_arc,
             &next_rpc_id_arc,
             "session/new",
-            json!({
-                "cwd": spec.tree.to_string_lossy(),
-                "mcpServers": mcp_servers,
-            }),
+            Value::Object(map),
         )
         .await?
     };
@@ -465,9 +575,31 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         .or_else(|| spec.resume_handle.clone())
         .ok_or_else(|| ProviderError::Protocol("ACP session/new missing sessionId".to_string()))?;
 
+    // If the ACP agent exposes `session/set_model`, apply runner model as a session option too.
+    if let Some(model) = &spec.model {
+        // best-effort: apply optional model override on ACP agents supporting `session/set_model`.
+        let _ = rpc_call(
+            &stdin_arc,
+            &pending_rpc_arc,
+            &next_rpc_id_arc,
+            "session/set_model",
+            json!({ "sessionId": session_id, "modelId": model }),
+        )
+        .await;
+    }
+
     if let Ok(mut guard) = session_id_arc.lock() {
         *guard = Some(session_id);
     }
+
+    let first_turn_prefix = if !supports_system_prompt
+        && !combined_system_prompt.is_empty()
+        && spec.resume_handle.is_none()
+    {
+        Some(combined_system_prompt)
+    } else {
+        None
+    };
 
     let control = Arc::new(AcpControl {
         stdin: stdin_arc,
@@ -475,8 +607,12 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         session_id: session_id_arc,
         pending_rpc: pending_rpc_arc,
         next_rpc_id: next_rpc_id_arc,
-        events_tx: tx,
+        events_tx: tx.downgrade(),
         turn_text: turn_text_arc,
+        prev_usage: prev_usage_arc,
+        first_turn_prefix: Arc::new(Mutex::new(first_turn_prefix)),
+        terminal_emitted: terminal_emitted_arc,
+        activity,
         redactor: spec.redactor.clone(),
         closed: closed_arc,
     });
@@ -642,6 +778,7 @@ async fn handle_acp_update(
     policy: &Arc<dyn PolicyBroker>,
     pending_writes: &mut HashMap<String, PathBuf>,
     turn_text: &Arc<Mutex<String>>,
+    prev_usage: &Arc<Mutex<AcpUsageState>>,
     redactor: &yunta_sandbox::env::SecretRedactor,
     tx: &mpsc::Sender<SessionEvent>,
 ) {
@@ -713,24 +850,14 @@ async fn handle_acp_update(
             }
         }
         "usage_update" => {
-            let usage = Usage {
-                input_tokens: update
-                    .get("inputTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                output_tokens: update
-                    .get("outputTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                cache_read_tokens: update
-                    .get("cachedInputTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                cache_write_tokens: 0,
-                cost_usd: update.get("costUsd").and_then(Value::as_f64),
-            };
-            // best-effort: emit usage update.
-            let _ = tx.send(SessionEvent::Usage(usage)).await;
+            let delta = prev_usage
+                .lock()
+                .ok()
+                .and_then(|mut prev| parse_acp_usage_delta(update, &mut prev));
+            if let Some(usage) = delta {
+                // best-effort: emit monotonic usage delta.
+                let _ = tx.send(SessionEvent::Usage(usage)).await;
+            }
         }
         "notice" => {
             let msg = update
@@ -747,6 +874,56 @@ async fn handle_acp_update(
         }
         _ => {}
     }
+}
+
+fn parse_acp_usage_delta(update: &Value, state: &mut AcpUsageState) -> Option<Usage> {
+    let total_input = update
+        .get("inputTokens")
+        .or_else(|| update.get("input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(
+            state
+                .prev
+                .uncached_input
+                .saturating_add(state.prev.cache_read)
+                .saturating_add(state.prev.cache_write),
+        );
+    let output_base = update
+        .get("outputTokens")
+        .or_else(|| update.get("output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(state.last_output_base);
+    let thought = update
+        .get("thoughtTokens")
+        .or_else(|| update.get("thought_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(state.last_thought);
+    state.last_output_base = output_base;
+    state.last_thought = thought;
+    let cache_read = update
+        .get("cachedReadTokens")
+        .or_else(|| update.get("cachedInputTokens"))
+        .or_else(|| update.get("cache_read_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(state.prev.cache_read);
+    let cache_write = update
+        .get("cachedWriteTokens")
+        .or_else(|| update.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(state.prev.cache_write);
+    let cost_usd = update.get("costUsd").and_then(Value::as_f64);
+    let uncached_input = total_input
+        .saturating_sub(cache_read)
+        .saturating_sub(cache_write);
+    let snapshot = Usage::from_counters(
+        uncached_input,
+        cache_write,
+        cache_read,
+        output_base.saturating_add(thought),
+        cost_usd,
+    );
+    let delta = snapshot.delta_from(&mut state.prev);
+    (!delta.is_zero()).then_some(delta)
 }
 
 async fn rpc_call(

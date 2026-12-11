@@ -11,11 +11,13 @@
 //! - `merge_queue`: PR-only merge queue coordinator, `RejudgmentReceipt` persistence/verification, and guarded `merge_repair`.
 //! - `cluster`: Active-Passive leader election and Kubernetes ephemeral environment controller.
 //! - `tools`: Per-session Unix-socket MCP run-tool server (`session-bridge` endpoint).
+//! - `exec_loop`: Real run execution loop (confinement, proxy, workspace leasing, 4-phase delivery judgment, live provider sessions, fallback handover, and parallel task integration).
 //! - `projection`: Pure event-log folding into [`yunta_protocol::views::RunView`], [`yunta_protocol::views::DecisionView`], stats, and receipt verification.
 //! - `engine`: [`engine::Engine`] orchestrating runs, decisions, notes, forge sync, and recovery.
 
 pub mod cluster;
 pub mod engine;
+pub mod exec_loop;
 pub mod knowledge;
 pub mod merge_queue;
 pub mod notes;

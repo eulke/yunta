@@ -16,7 +16,7 @@ nodes:
     kind: agent
     permissions: read
     network: none
-    prompt: Inspect the conflict or integration guard failure against ${inputs.guard-baseline-sha} on ${inputs.branch-name}.
+    prompt: { file: prompts/diagnose.md }
     outputs:
       summary: text
   repair:
@@ -24,7 +24,7 @@ nodes:
     after: [diagnose]
     permissions: edit
     scope: tree
-    prompt: Apply the minimal repair on ${inputs.branch-name} while preserving inherited criteria and keeping all guards green.
+    prompt: { file: prompts/repair.md }
   approve-repair:
     kind: gate
     after: [repair]

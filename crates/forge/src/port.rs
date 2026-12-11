@@ -124,6 +124,76 @@ pub trait ForgePort: Send + Sync {
     }
 }
 
+/// Production fallback [`ForgePort`] used when no forge credentials or repository are configured.
+///
+/// Refuses forge operations with an explicit remediation message instead of faking pull requests
+/// in memory.
+#[derive(Debug, Default, Clone)]
+pub struct UnconfiguredForge {
+    reason: String,
+}
+
+impl UnconfiguredForge {
+    /// Creates an [`UnconfiguredForge`] with an actionable remediation message.
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+
+    fn err(&self) -> ForgeError {
+        ForgeError::Transport(self.reason.clone())
+    }
+}
+
+impl ForgePort for UnconfiguredForge {
+    fn open_pull_request(
+        &self,
+        _spec: &PullRequestSpec,
+        _head_sha: &str,
+    ) -> Result<PullRequestRecord, ForgeError> {
+        Err(self.err())
+    }
+
+    fn update_pull_request(
+        &self,
+        _number: u64,
+        _title: Option<&str>,
+        _body: Option<&str>,
+        _head_sha: Option<&str>,
+    ) -> Result<PullRequestRecord, ForgeError> {
+        Err(self.err())
+    }
+
+    fn get_pull_request(&self, _number: u64) -> Result<PullRequestRecord, ForgeError> {
+        Err(self.err())
+    }
+
+    fn post_comment(&self, _number: u64, _body: &str) -> Result<(), ForgeError> {
+        Err(self.err())
+    }
+
+    fn publish_commit_check(
+        &self,
+        _number: u64,
+        _spec: &CommitCheckSpec,
+    ) -> Result<(), ForgeError> {
+        Err(self.err())
+    }
+
+    fn sync_pr_branch(&self, _number: u64, _target_branch: &str) -> Result<String, ForgeError> {
+        Err(self.err())
+    }
+
+    fn merge_pull_request_strict(
+        &self,
+        _number: u64,
+        _expected_head_sha: &str,
+    ) -> Result<String, ForgeError> {
+        Err(self.err())
+    }
+}
+
 /// In-memory [`ForgePort`] double for deterministic engine, external-gate, and parity tests.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryForge {
@@ -285,7 +355,15 @@ impl ForgePort for InMemoryForge {
         if !guard.prs.contains_key(&number) {
             return Err(ForgeError::NotFound { number });
         }
-        guard.checks.entry(number).or_default().push(spec.clone());
+        let entries = guard.checks.entry(number).or_default();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|c| c.sha == spec.sha && c.context == spec.context)
+        {
+            *existing = spec.clone();
+        } else {
+            entries.push(spec.clone());
+        }
         Ok(())
     }
 

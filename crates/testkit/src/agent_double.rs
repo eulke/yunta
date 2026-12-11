@@ -1,0 +1,610 @@
+//! In-process protocol-speaking [`ProviderRuntime`] test double that genuinely
+//! connects to the engine's live `RunToolServer` Unix socket (`tools/list`, `submit`,
+//! `answer_note`) so integration tests traverse the real engine execution loop,
+//! tool validation, delivery judgment, and receipt verification without spawning
+//! external cloud LLMs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, Notify};
+use yunta_domain::document::{
+    GateRecommendation, RecommendationDocument, SpecDocument, TaskChange, TaskCriterion, TaskItem,
+    TasksDocument,
+};
+use yunta_domain::id::{GateId, OptionId, TaskId};
+use yunta_providers::declaration::{CapabilitySet, ProviderKind};
+use yunta_providers::port::{
+    BoxFuture, ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
+    SessionFailureCause, SessionSpec, StopReason, Turn, Usage,
+};
+use yunta_sandbox::confinement::SandboxBackend;
+
+/// Capacity of the session event channel for test double sessions.
+const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+/// Capacity of the incoming turn channel for test double sessions.
+const TURN_CHANNEL_CAPACITY: usize = 16;
+
+/// Synthetic uncached input token count reported per completed turn.
+const TEST_UNCACHED_INPUT_TOKENS: u64 = 120;
+
+/// Synthetic cache read token count reported per completed turn.
+const TEST_CACHE_READ_TOKENS: u64 = 40;
+
+/// Synthetic output token count reported per completed turn.
+const TEST_OUTPUT_TOKENS: u64 = 60;
+
+/// Behavioral mode for [`ProtocolTestProvider`].
+#[derive(Debug, Clone)]
+pub enum ProtocolTestMode {
+    /// Fulfill declared outputs and carried notes via the real `RunToolServer` socket.
+    AutoFulfill,
+    /// Fail the first `fail_count` opened sessions with [`SessionFailureCause::QuotaExhausted`],
+    /// then fulfill subsequent sessions cleanly (for testing cross-provider fallback handover).
+    QuotaExhaustedFirst { fail_count: usize },
+    /// Fail every session with [`SessionFailureCause::QuotaExhausted`] (for testing exhausted fallback stop).
+    AlwaysQuotaExhausted,
+    /// Emit only `TurnEnded { stop_reason: StopReason::Error { message } }` (without a
+    /// follow-up `Ended` event) for the first `fail_count` opened sessions, then fulfill
+    /// subsequent sessions cleanly.
+    TurnErrorOnly { message: String, fail_count: usize },
+    /// Exit cleanly (`Ended(SessionEnd::Clean)`) immediately on turn 1 without emitting `TurnEnded`.
+    PrematureCleanExit,
+    /// Emit `TurnEnded { stop_reason: StopReason::MaxTokens }` on every turn (testing truncation handling).
+    MaxTokensTruncated,
+    /// Report weighted token usage ONLY on `TurnEnded { usage: Some(...) }` without emitting
+    /// mid-turn `SessionEvent::Usage` frames.
+    TurnEndedUsageOnly { input: u64, output: u64 },
+    /// Block on turn 1 until [`SessionControl::send`] delivers a steer message or [`SessionControl::interrupt`] fires.
+    WaitForSteerOrInterrupt,
+}
+
+/// Shared observer recording every prompt and steer turn delivered to [`ProtocolTestProvider`].
+#[derive(Debug, Default)]
+pub struct TestProviderTrace {
+    pub opened_providers: Mutex<Vec<String>>,
+    pub received_prompts: Mutex<Vec<String>>,
+    pub interrupted: AtomicBool,
+    pub open_count: AtomicUsize,
+}
+
+impl TestProviderTrace {
+    /// Creates an empty shared trace.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+}
+
+/// Protocol-speaking test double implementing [`ProviderRuntime`] over the real `RunToolServer` socket.
+pub struct ProtocolTestProvider {
+    kind: ProviderKind,
+    mode: ProtocolTestMode,
+    trace: Arc<TestProviderTrace>,
+}
+
+impl ProtocolTestProvider {
+    /// Creates a provider double with the given kind, mode, and trace recorder.
+    pub fn new(kind: ProviderKind, mode: ProtocolTestMode, trace: Arc<TestProviderTrace>) -> Self {
+        Self { kind, mode, trace }
+    }
+
+    /// Returns a factory closure suitable for `Engine::set_provider_factory` that fulfills
+    /// all declared outputs and carried notes over the live `RunToolServer` Unix socket.
+    pub fn auto_fulfill_factory(
+    ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
+        let trace = TestProviderTrace::new();
+        Self::factory(ProtocolTestMode::AutoFulfill, trace)
+    }
+
+    /// Returns a factory closure sharing a single [`TestProviderTrace`] across all provider kinds.
+    pub fn factory(
+        mode: ProtocolTestMode,
+        trace: Arc<TestProviderTrace>,
+    ) -> Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> + Send + Sync> {
+        Arc::new(move |kind| Box::new(Self::new(kind, mode.clone(), Arc::clone(&trace))))
+    }
+}
+
+struct DoubleControl {
+    turns_tx: mpsc::Sender<Turn>,
+    interrupted: Arc<AtomicBool>,
+    interrupt_notify: Arc<Notify>,
+    trace: Arc<TestProviderTrace>,
+    handle: String,
+}
+
+impl SessionControl for DoubleControl {
+    fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
+        let tx = self.turns_tx.clone();
+        Box::pin(async move {
+            tx.send(turn)
+                .await
+                .map_err(|e| ProviderError::Protocol(format!("test provider closed: {e}")))
+        })
+    }
+
+    fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        self.interrupted.store(true, Ordering::SeqCst);
+        self.trace.interrupted.store(true, Ordering::SeqCst);
+        self.interrupt_notify.notify_waiters();
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume_handle(&self) -> Option<String> {
+        Some(self.handle.clone())
+    }
+}
+
+impl ProviderRuntime for ProtocolTestProvider {
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn open<'a>(&'a self, spec: SessionSpec) -> BoxFuture<'a, Result<Session, ProviderError>> {
+        let mode = self.mode.clone();
+        let trace = Arc::clone(&self.trace);
+        Box::pin(async move {
+            let ordinal = trace.open_count.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut guard) = trace.opened_providers.lock() {
+                guard.push(spec.provider.id.clone());
+            }
+
+            let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+            let (turns_tx, mut turns_rx) = mpsc::channel::<Turn>(TURN_CHANNEL_CAPACITY);
+            let interrupted = Arc::new(AtomicBool::new(false));
+            let interrupt_notify = Arc::new(Notify::new());
+            let ctrl = Arc::new(DoubleControl {
+                turns_tx,
+                interrupted: Arc::clone(&interrupted),
+                interrupt_notify: Arc::clone(&interrupt_notify),
+                trace: Arc::clone(&trace),
+                handle: format!("test-handle-{}", spec.session_id),
+            });
+
+            tokio::spawn(async move {
+                let mut turn_num = 0usize;
+                let mut initial_prompt = String::new();
+                while let Some(turn) = turns_rx.recv().await {
+                    turn_num += 1;
+                    if turn_num == 1 {
+                        initial_prompt = turn.prompt.clone();
+                    }
+                    if let Ok(mut guard) = trace.received_prompts.lock() {
+                        guard.push(turn.prompt.clone());
+                    }
+
+                    match &mode {
+                        ProtocolTestMode::AlwaysQuotaExhausted => {
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::Ended(SessionEnd::Failed(
+                                    SessionFailureCause::QuotaExhausted {
+                                        message: "account quota exhausted".to_string(),
+                                    },
+                                )))
+                                .await;
+                            return;
+                        }
+                        ProtocolTestMode::QuotaExhaustedFirst { fail_count }
+                            if ordinal < *fail_count =>
+                        {
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::Ended(SessionEnd::Failed(
+                                    SessionFailureCause::QuotaExhausted {
+                                        message: format!(
+                                            "quota exhausted on attempt {}",
+                                            ordinal + 1
+                                        ),
+                                    },
+                                )))
+                                .await;
+                            return;
+                        }
+                        ProtocolTestMode::TurnErrorOnly {
+                            message,
+                            fail_count,
+                        } if ordinal < *fail_count => {
+                            // best-effort: emit only `TurnEnded(Error)` without `Ended`.
+                            let _ = events_tx
+                                .send(SessionEvent::TurnEnded {
+                                    turn_id: turn.id.clone(),
+                                    stop_reason: StopReason::Error {
+                                        message: message.clone(),
+                                    },
+                                    usage: None,
+                                    response_text: String::new(),
+                                })
+                                .await;
+                            return;
+                        }
+                        ProtocolTestMode::PrematureCleanExit => {
+                            // best-effort: notify receiver of premature clean exit without `TurnEnded`.
+                            let _ = events_tx.send(SessionEvent::Ended(SessionEnd::Clean)).await;
+                            return;
+                        }
+                        ProtocolTestMode::MaxTokensTruncated => {
+                            // best-effort: emit truncated `TurnEnded(MaxTokens)`.
+                            let _ = events_tx
+                                .send(SessionEvent::TurnEnded {
+                                    turn_id: turn.id.clone(),
+                                    stop_reason: StopReason::MaxTokens,
+                                    usage: None,
+                                    response_text: "truncated output".to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        ProtocolTestMode::TurnEndedUsageOnly { input, output } => {
+                            let u = Usage::from_counters(*input, 0, 0, *output, None);
+                            // best-effort: report usage exclusively on `TurnEnded`.
+                            let _ = events_tx
+                                .send(SessionEvent::TurnEnded {
+                                    turn_id: turn.id.clone(),
+                                    stop_reason: StopReason::EndTurn,
+                                    usage: Some(u),
+                                    response_text: "completed with turn-end usage".to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        ProtocolTestMode::WaitForSteerOrInterrupt if turn_num == 1 => {
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::Voice {
+                                    delta: "waiting for steer or interrupt\n".to_string(),
+                                })
+                                .await;
+                            while !interrupted.swap(false, Ordering::SeqCst) {
+                                interrupt_notify.notified().await;
+                            }
+                            // Emit Interrupted cleanly and stay open so the engine delivers the
+                            // queued steering message on turn 2 without overlapping turns.
+                            // best-effort: notify receiver if test session is still open.
+                            let _ = events_tx
+                                .send(SessionEvent::TurnEnded {
+                                    turn_id: turn.id.clone(),
+                                    stop_reason: StopReason::Interrupted,
+                                    usage: None,
+                                    response_text: "interrupted".to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    // best-effort: notify receiver if test session is still open.
+                    let _ = events_tx
+                        .send(SessionEvent::Voice {
+                            delta: format!("executing turn {}\n", turn.id),
+                        })
+                        .await;
+
+                    let contract_prompt = if turn.prompt.contains("### Declared Outputs")
+                        || turn.prompt.contains("### Carried Person Notes")
+                    {
+                        &turn.prompt
+                    } else {
+                        &initial_prompt
+                    };
+                    if let Err(err) = fulfill_via_socket(&spec, contract_prompt).await {
+                        // best-effort: notify receiver if test session is still open.
+                        let _ = events_tx
+                            .send(SessionEvent::Notice {
+                                severity: "warn".to_string(),
+                                message: err,
+                            })
+                            .await;
+                    }
+
+                    let usage = Usage::from_counters(
+                        TEST_UNCACHED_INPUT_TOKENS,
+                        0,
+                        TEST_CACHE_READ_TOKENS,
+                        TEST_OUTPUT_TOKENS,
+                        None,
+                    );
+                    // best-effort: notify receiver if test session is still open.
+                    let _ = events_tx.send(SessionEvent::Usage(usage)).await;
+                    // best-effort: notify receiver if test session is still open.
+                    let _ = events_tx
+                        .send(SessionEvent::TurnEnded {
+                            turn_id: turn.id,
+                            stop_reason: StopReason::EndTurn,
+                            usage: None,
+                            response_text: "completed".to_string(),
+                        })
+                        .await;
+                }
+                // best-effort: notify receiver if test session is still open.
+                let _ = events_tx.send(SessionEvent::Ended(SessionEnd::Clean)).await;
+            });
+
+            Ok(Session {
+                control: ctrl,
+                events: events_rx,
+                backend: SandboxBackend::External,
+                capabilities: CapabilitySet::default(),
+            })
+        })
+    }
+}
+
+#[cfg(unix)]
+async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), String> {
+    let Some(sock) = &spec.mcp_socket else {
+        return Ok(());
+    };
+    let stream = tokio::net::UnixStream::connect(sock)
+        .await
+        .map_err(|e| format!("connect tool socket: {e}"))?;
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    let mut rpc_id = 1u64;
+
+    let list_resp = rpc_roundtrip(&mut reader, &mut wr, rpc_id, "tools/list", json!({})).await?;
+    rpc_id += 1;
+    let offered: BTreeSet<String> = list_resp
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Answer any carried notes listed in the visit prompt.
+    if offered.contains("answer_note") {
+        for idx in parse_carried_note_indices(prompt) {
+            let _resp = rpc_roundtrip(
+                &mut reader,
+                &mut wr,
+                rpc_id,
+                "tools/call",
+                json!({
+                    "name": "answer_note",
+                    "arguments": {
+                        "note": idx,
+                        "followed": true,
+                        "answer": "Addressed reviewer note in updated output."
+                    }
+                }),
+            )
+            .await?;
+            rpc_id += 1;
+        }
+    }
+
+    // 2. Submit every declared output requested by the visit contract.
+    if offered.contains("submit") {
+        let outputs = parse_declared_outputs(prompt);
+        let gate_menus = parse_gate_menus(prompt);
+        for (name, ty) in outputs {
+            let value = build_output_value(&ty, &spec.tree, &gate_menus);
+            let _resp = rpc_roundtrip(
+                &mut reader,
+                &mut wr,
+                rpc_id,
+                "tools/call",
+                json!({
+                    "name": "submit",
+                    "arguments": {
+                        "output": name,
+                        "value": value
+                    }
+                }),
+            )
+            .await?;
+            rpc_id += 1;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn fulfill_via_socket(_spec: &SessionSpec, _prompt: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn rpc_roundtrip(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    wr: &mut tokio::net::unix::OwnedWriteHalf,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params
+    });
+    let line = format!("{req}\n");
+    wr.write_all(line.as_bytes())
+        .await
+        .map_err(|e| format!("write tool rpc: {e}"))?;
+    wr.flush()
+        .await
+        .map_err(|e| format!("flush tool rpc: {e}"))?;
+    let mut resp_line = String::new();
+    let n = reader
+        .read_line(&mut resp_line)
+        .await
+        .map_err(|e| format!("read tool rpc: {e}"))?;
+    if n == 0 {
+        return Err("EOF from tool server".to_string());
+    }
+    serde_json::from_str(&resp_line).map_err(|e| format!("parse tool rpc response: {e}"))
+}
+
+fn parse_carried_note_indices(prompt: &str) -> Vec<usize> {
+    let mut indices = Vec::new();
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- Note #") {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                if n > 0 && !indices.contains(&n) {
+                    indices.push(n);
+                }
+            }
+        }
+    }
+    indices
+}
+
+fn parse_declared_outputs(prompt: &str) -> Vec<(String, String)> {
+    let mut in_section = false;
+    let mut out = Vec::new();
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("### Declared Outputs") {
+            in_section = true;
+            continue;
+        }
+        if in_section && trimmed.starts_with('#') {
+            break;
+        }
+        if in_section {
+            if let Some(rest) = trimmed.strip_prefix("- `") {
+                if let Some((name, ty_raw)) = rest.split_once("`: ") {
+                    out.push((name.trim().to_string(), ty_raw.trim().to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_gate_menus(prompt: &str) -> BTreeMap<String, Vec<String>> {
+    let mut in_section = false;
+    let mut menus = BTreeMap::new();
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("### Gate Menus for Recommendation") {
+            in_section = true;
+            continue;
+        }
+        if in_section && trimmed.starts_with('#') {
+            break;
+        }
+        if in_section {
+            if let Some(rest) = trimmed.strip_prefix("- `") {
+                if let Some((gate, opts_raw)) = rest.split_once("`: [") {
+                    let inner = opts_raw.trim_end_matches(']');
+                    let opts: Vec<String> = inner
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    menus.insert(gate.trim().to_string(), opts);
+                }
+            }
+        }
+    }
+    menus
+}
+
+fn build_output_value(ty: &str, tree: &Path, gate_menus: &BTreeMap<String, Vec<String>>) -> Value {
+    match ty {
+        "tasks" => {
+            let task_id = TaskId::parse("implement-change").unwrap_or_else(|_| TaskId::example());
+            let doc = TasksDocument {
+                summary: "Implement requested change cleanly.".to_string(),
+                description: Some(
+                    "Prepared plan with explicit scope and verification.".to_string(),
+                ),
+                design: Some("Keep edits minimal and verify all guards.".to_string()),
+                choices: Vec::new(),
+                shapes: Vec::new(),
+                risks: vec!["Verify edge cases cleanly.".to_string()],
+                out_of_scope: vec!["Unrelated refactors.".to_string()],
+                tasks: vec![TaskItem {
+                    id: task_id,
+                    title: "Apply requested change".to_string(),
+                    scope: vec!["**".to_string()],
+                    criteria: vec![TaskCriterion::Cmd {
+                        cmd: "true".to_string(),
+                        proves: "Baseline guard remains green".to_string(),
+                        proof: Vec::new(),
+                        guard: true,
+                        environment: None,
+                    }],
+                    changes: vec![TaskChange {
+                        at: first_existing_file(tree),
+                        what: "Update target file".to_string(),
+                        code: Some("// updated".to_string()),
+                    }],
+                    uses: Vec::new(),
+                    depends_on: Vec::new(),
+                    invariants: Vec::new(),
+                    notes: None,
+                    unproven: Some("verified by protocol integration double".to_string()),
+                }],
+            };
+            serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
+        }
+        "spec" => {
+            let doc = SpecDocument {
+                tasks: BTreeMap::new(),
+            };
+            serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
+        }
+        "recommendation" => {
+            let evidence = first_existing_file(tree);
+            let mut gates = BTreeMap::new();
+            for (gate_s, opts) in gate_menus {
+                if let (Ok(gid), Some(opt_s)) = (GateId::parse(gate_s), opts.first()) {
+                    if let Ok(oid) = OptionId::parse(opt_s) {
+                        gates.insert(
+                            gid,
+                            GateRecommendation {
+                                option: oid,
+                                why: "Recommended by repository inspection.".to_string(),
+                                evidence: vec![evidence.clone()],
+                            },
+                        );
+                    }
+                }
+            }
+            let doc = RecommendationDocument { gates };
+            serde_json::to_value(doc).unwrap_or_else(|_| json!({}))
+        }
+        "int" => json!(1),
+        "bool" => json!(true),
+        "paths" => json!([first_existing_file(tree)]),
+        _ => json!("Completed workflow step."),
+    }
+}
+
+fn first_existing_file(tree: &Path) -> String {
+    if let Ok(entries) = std::fs::read_dir(tree) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if !name.starts_with('.') {
+                        return name.to_string();
+                    }
+                }
+            }
+        }
+    }
+    if tree.join(".yunta/config.yaml").is_file() {
+        return ".yunta/config.yaml".to_string();
+    }
+    "README.md".to_string()
+}

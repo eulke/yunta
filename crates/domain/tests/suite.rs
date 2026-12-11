@@ -767,6 +767,51 @@ fn check_rules_corpus_rejects_every_rule_violation() {
         .unwrap_err()
         .iter()
         .any(|d| d.rule == CheckRule::BoundedRoutes));
+
+    // `fits-reads-on-route` soundness: `present(x?) || x <= 2` and `!present(x?) && x <= 2` are NOT sound guards!
+    let bad_or_guard = parse_workflow(
+        "version: 1\ndefaults: { runner: builder, on_failure: { '*': ask } }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: fast, fits: 'present(nodes.late.n?) || nodes.late.n <= 2' }\n      - { id: slow }\n  late:\n    kind: agent\n    when: 'gates.g == \"slow\"'\n    prompt: 'hi'\n    outputs: { n: int }\n",
+    )
+    .unwrap();
+    assert!(check_workflow(bad_or_guard, &cfg, &CheckContext::default())
+        .unwrap_err()
+        .iter()
+        .any(|d| d.rule == CheckRule::FitsReadsOnRoute));
+
+    let bad_and_guard = parse_workflow(
+        "version: 1\ndefaults: { runner: builder, on_failure: { '*': ask } }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: fast, fits: '!present(nodes.late.n?) && nodes.late.n <= 2' }\n      - { id: slow }\n  late:\n    kind: agent\n    when: 'gates.g == \"slow\"'\n    prompt: 'hi'\n    outputs: { n: int }\n",
+    )
+    .unwrap();
+    assert!(
+        check_workflow(bad_and_guard, &cfg, &CheckContext::default())
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::FitsReadsOnRoute)
+    );
+
+    // AST `open()` check: string literal `"open(major)"` must NOT bypass `findings-are-settled`!
+    let fake_open_str = parse_workflow(
+        "version: 1\ninputs: { req: { type: text } }\ndefaults: { runner: reviewer, on_failure: { '*': ask } }\nnodes:\n  rev:\n    kind: agent\n    prompt: 'review'\n    criteria:\n      - { expect: 'inputs.req == \"open(major)\"', proves: fake }\n",
+    )
+    .unwrap();
+    assert!(
+        check_workflow(fake_open_str, &cfg, &CheckContext::default())
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::FindingsAreSettled)
+    );
+
+    // `when-reads-earlier`: reading a downstream node or standby node in `when` fails specifically with `when-reads-earlier`.
+    let when_downstream = parse_workflow(
+        "version: 1\ndefaults: { runner: builder, on_failure: { '*': ask } }\nnodes:\n  first:\n    kind: agent\n    when: 'nodes.second.ok == true'\n    prompt: 'first'\n  second:\n    kind: agent\n    after: [first]\n    prompt: 'second'\n    outputs: { ok: bool }\n",
+    )
+    .unwrap();
+    assert!(
+        check_workflow(when_downstream, &cfg, &CheckContext::default())
+            .unwrap_err()
+            .iter()
+            .any(|d| d.rule == CheckRule::WhenReadsEarlier)
+    );
 }
 
 #[test]

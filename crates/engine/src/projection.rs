@@ -3,19 +3,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use yunta_domain::document::{DocumentKind, Receipt, TasksDocument};
+use yunta_domain::document::{
+    DocumentKind, Receipt, RecommendationDocument, SpecDocument, TasksDocument,
+};
 use yunta_domain::event::{
-    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey,
+    CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey, RunOutcome,
 };
 use yunta_domain::fold::{fold, RunState};
-use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, TaskId};
+use yunta_domain::id::{DecisionId, Digest, GateId, NodePath, OptionId, RunId, SessionId, TaskId};
 use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::{
     BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DeliveryView,
     DocumentDelivererView, FindingView, NodeRouteView, NoteAnswerView, NoteView, PullRequestView,
-    RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView, TreeView, UsageView,
-    VerifyReport,
+    RecommendationView, RoundComparisonView, RouteView, RunView, SessionView, StatsView, TaskView,
+    TreeView, UsageView, VerifyReport,
 };
 use yunta_store::traits::BlobStore;
 
@@ -23,6 +25,7 @@ use crate::notes::{
     compare_passage_across_rounds, derive_note_state, extract_passage, part_lines,
     route_note_for_option,
 };
+use crate::workflows::sha256_hex;
 
 /// Folds `events` into a [`RunView`] snapshot using optional `workflow` metadata.
 pub fn project_run_view(
@@ -351,6 +354,11 @@ pub fn project_decision_view<B: BlobStore>(
 
     let mut latest_plan_digest: Option<Digest> = None;
     let mut prev_round_plan_digest: Option<Digest> = None;
+    let mut latest_spec_digest: Option<Digest> = None;
+    let mut spec_writer_node: Option<NodePath> = None;
+    let mut latest_recommendation_digest: Option<Digest> = None;
+    let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
+    let mut target_diff_digest: Option<Digest> = None;
     let mut document_deliverers: BTreeMap<String, DocumentDelivererView> = BTreeMap::new();
     let mut base_criteria: Vec<BaseCriterionView> = Vec::new();
     let mut notes_by_decision: BTreeMap<DecisionId, BTreeMap<NoteKey, Digest>> = BTreeMap::new();
@@ -394,6 +402,13 @@ pub fn project_decision_view<B: BlobStore>(
                     }
                 }
             }
+            EventBody::NodeStarted {
+                node,
+                run_changed_digest: Some(d),
+                ..
+            } => {
+                node_diff_digests.insert(node.clone(), d.clone());
+            }
             EventBody::DocumentAccepted {
                 node,
                 visit,
@@ -404,6 +419,11 @@ pub fn project_decision_view<B: BlobStore>(
             } => {
                 if *doc_kind == DocumentKind::Tasks {
                     prev_round_plan_digest = latest_plan_digest.replace(digest.clone());
+                } else if *doc_kind == DocumentKind::Spec {
+                    latest_spec_digest = Some(digest.clone());
+                    spec_writer_node = Some(node.clone());
+                } else if *doc_kind == DocumentKind::Recommendation {
+                    latest_recommendation_digest = Some(digest.clone());
                 }
                 let info = sessions_by_node_visit.get(&(node.clone(), *visit));
                 document_deliverers.insert(
@@ -472,6 +492,7 @@ pub fn project_decision_view<B: BlobStore>(
                     target_kind = Some(*decision_kind);
                     target_node = Some(node.clone());
                     raw_menu = menu.clone();
+                    target_diff_digest = node_diff_digests.get(node).cloned();
                     open = true;
                 }
             }
@@ -556,8 +577,48 @@ pub fn project_decision_view<B: BlobStore>(
             .and_then(|b| serde_json::from_slice(&b).ok())
     });
 
-    let proof_files = BTreeMap::new();
-    let diff_files = BTreeMap::new();
+    let mut proof_files: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(spec_digest) = &latest_spec_digest {
+        if let Ok(bytes) = blobs.get(spec_digest) {
+            if let Ok(spec) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                for task_spec in spec.tasks.values() {
+                    for file in &task_spec.files {
+                        proof_files.insert(file.path.clone(), file.content.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let diff_files: BTreeMap<String, Vec<(usize, String)>> = target_diff_digest
+        .as_ref()
+        .and_then(|d| blobs.get(d).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    let recommendation_doc: Option<RecommendationDocument> = latest_recommendation_digest
+        .as_ref()
+        .and_then(|d| blobs.get(d).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let gate_rec = GateId::parse(node.as_str())
+        .ok()
+        .and_then(|gid| recommendation_doc.as_ref().and_then(|r| r.gates.get(&gid)));
+    let rec_by = workflow
+        .and_then(|w| {
+            yunta_domain::id::NodeId::parse(node.as_str())
+                .ok()
+                .and_then(|nid| w.nodes.get(&nid))
+        })
+        .and_then(|n| match &n.kind {
+            NodeKind::Gate(g) => g.recommended_by.as_ref().map(|(_, id)| id.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "recommender".to_string());
+    let recommendation = gate_rec.map(|r| RecommendationView {
+        by: rec_by,
+        option: r.option.clone(),
+        reason: r.why.clone(),
+    });
 
     let unstarted_tasks: BTreeSet<TaskId> = plan
         .as_ref()
@@ -587,7 +648,7 @@ pub fn project_decision_view<B: BlobStore>(
                         opt.to.as_ref(),
                         wf,
                         plan.as_ref(),
-                        None,
+                        spec_writer_node.as_ref(),
                         &unstarted_tasks,
                     )
                 })
@@ -607,7 +668,7 @@ pub fn project_decision_view<B: BlobStore>(
             next_task_count: plan.as_ref().map(|p| p.tasks.len()),
             settles_findings: BTreeMap::new(),
             note_routing: routing,
-            recommended: false,
+            recommended: gate_rec.is_some_and(|r| r.option == opt.id),
         });
     }
 
@@ -703,7 +764,7 @@ pub fn project_decision_view<B: BlobStore>(
         open,
         question: format!("Decision on `{node}`"),
         menu: menu_entries,
-        recommendation: None,
+        recommendation,
         plan,
         document_deliverers,
         base_criteria,
@@ -716,19 +777,50 @@ pub fn project_decision_view<B: BlobStore>(
     })
 }
 
-/// Verifies a run's receipt digest, integrity, and non-guard delivery evidence.
+/// Decodes the stored per-file diff lines captured when `decision_id`'s gate opened.
+pub fn decision_diff_files<B: BlobStore>(
+    decision_id: &DecisionId,
+    events: &[Event],
+    blobs: &B,
+) -> BTreeMap<String, Vec<(usize, String)>> {
+    let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
+    let mut target_digest: Option<Digest> = None;
+    for ev in events {
+        match &ev.body {
+            EventBody::NodeStarted {
+                node,
+                run_changed_digest: Some(d),
+                ..
+            } => {
+                node_diff_digests.insert(node.clone(), d.clone());
+            }
+            EventBody::DecisionOpened { decision, node, .. } if decision == decision_id => {
+                target_digest = node_diff_digests.get(node).cloned();
+            }
+            _ => {}
+        }
+    }
+    target_digest
+        .as_ref()
+        .and_then(|d| blobs.get(d).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Verifies a run's receipt digest, recomputed `log_digest` through `receipt.through`,
+/// cited object digests in [`BlobStore`], and delivery judgment verdicts.
 pub fn verify_run_receipt<B: BlobStore>(
     run_id: &RunId,
     events: &[Event],
     blobs: &B,
 ) -> VerifyReport {
-    let mut receipt_digest = None;
+    let mut finished_info: Option<(u64, RunOutcome, Digest)> = None;
     for ev in events {
-        if let EventBody::RunFinished { receipt, .. } = &ev.body {
-            receipt_digest = Some(receipt.clone());
+        if let EventBody::RunFinished { outcome, receipt } = &ev.body {
+            finished_info = Some((ev.seq.get(), *outcome, receipt.clone()));
         }
     }
-    let Some(digest) = receipt_digest else {
+    let Some((finished_seq, outcome, digest)) = finished_info else {
         return VerifyReport {
             run_id: run_id.clone(),
             ok: false,
@@ -761,6 +853,85 @@ pub fn verify_run_receipt<B: BlobStore>(
     if receipt.run != *run_id {
         reasons.push("receipt run id does not match queried run".to_string());
     }
+    if receipt.through.get() >= finished_seq {
+        reasons.push(format!(
+            "receipt `through` seq ({}) must precede `run_finished` seq ({finished_seq})",
+            receipt.through.get()
+        ));
+    }
+
+    // Recompute canonical SHA-256 over events `1..=receipt.through` and verify exact match.
+    let prefix: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.seq.get() <= receipt.through.get())
+        .collect();
+    if prefix.is_empty() {
+        reasons.push("receipt covers zero events".to_string());
+    } else {
+        let log_json = serde_json::to_vec(&prefix).unwrap_or_default();
+        let expected_digest = format!("sha256:{}", sha256_hex(&log_json));
+        if receipt.log_digest.as_str() != expected_digest {
+            reasons.push(format!(
+                "receipt `log_digest` mismatch: recorded `{}`, recomputed `{expected_digest}`",
+                receipt.log_digest
+            ));
+        }
+    }
+
+    // Verify every cited object digest exists in BlobStore and matches its SHA-256 hash.
+    for cited in &receipt.cited_objects {
+        if let Err(err) = blobs.get(cited) {
+            reasons.push(format!("cited object `{cited}` failed verification: {err}"));
+        }
+    }
+
+    // Verify the latest delivery judgment recorded for `delivered_commit` passed on delivery.
+    if outcome == RunOutcome::Delivered {
+        match &receipt.delivered_commit {
+            None => {
+                reasons.push("delivered run receipt is missing `delivered_commit`".to_string());
+            }
+            Some(delivered) => {
+                let latest_delivery = prefix.iter().rev().find_map(|ev| match &ev.body {
+                    EventBody::DeliveryJudged {
+                        commit, results, ..
+                    } if commit == delivered => Some(results),
+                    _ => None,
+                });
+                if let Some(results) = latest_delivery {
+                    for r in results {
+                        if !matches!(
+                            r.verdict,
+                            CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
+                        ) {
+                            reasons.push(format!(
+                                "delivery judgment `{}` for commit `{delivered}` was not green",
+                                r.name
+                            ));
+                        }
+                        if let Some(out_digest) = &r.output {
+                            if let Err(err) = blobs.get(out_digest) {
+                                reasons.push(format!(
+                                    "delivery evidence blob `{out_digest}` failed verification: {err}"
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let base_sha = prefix.iter().find_map(|e| match &e.body {
+                        EventBody::RunCreated { base_sha, .. } => Some(base_sha.as_str()),
+                        _ => None,
+                    });
+                    if base_sha.is_some_and(|b| b != delivered.as_str()) {
+                        reasons.push(format!(
+                            "delivered commit `{delivered}` lacks a `delivery_judged` event"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     VerifyReport {
         run_id: run_id.clone(),
         ok: reasons.is_empty(),

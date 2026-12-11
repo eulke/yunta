@@ -73,7 +73,7 @@ fn main() -> ExitCode {
 
         let mut interrupted = false;
         let mut failed_msg: Option<String> = None;
-        let mut last_usage = json!({"input_tokens": 10, "output_tokens": 5});
+        let mut last_usage: Option<Value> = None;
 
         for action in actions {
             match action {
@@ -90,6 +90,48 @@ fn main() -> ExitCode {
                         }),
                     );
                 }
+                TurnAction::StreamedVoice { chunks } => {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "stream_event",
+                            "session_id": session_id,
+                            "event": { "type": "message_start" }
+                        }),
+                    );
+                    let mut full = String::new();
+                    for chunk in chunks {
+                        full.push_str(&chunk);
+                        emit(
+                            &mut stdout,
+                            &json!({
+                                "type": "stream_event",
+                                "session_id": session_id,
+                                "event": {
+                                    "type": "content_block_delta",
+                                    "delta": { "type": "text_delta", "text": chunk }
+                                }
+                            }),
+                        );
+                    }
+                    // Real Claude CLI with `--include-partial-messages` also emits the full
+                    // `assistant` message frame after the stream deltas; the driver must deduplicate it.
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "type": "assistant",
+                            "session_id": session_id,
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": full }]
+                            }
+                        }),
+                    );
+                }
+                TurnAction::HangSilent => {
+                    for _ in lines.by_ref() {}
+                    return ExitCode::SUCCESS;
+                }
                 TurnAction::Notice { message } => {
                     emit(
                         &mut stdout,
@@ -104,11 +146,12 @@ fn main() -> ExitCode {
                     output,
                     cached,
                 } => {
-                    last_usage = json!({
+                    let u = json!({
                         "input_tokens": input,
                         "output_tokens": output,
                         "cache_read_input_tokens": cached,
                     });
+                    last_usage = Some(u.clone());
                     emit(
                         &mut stdout,
                         &json!({
@@ -117,7 +160,7 @@ fn main() -> ExitCode {
                             "message": {
                                 "role": "assistant",
                                 "content": [],
-                                "usage": last_usage,
+                                "usage": u,
                             }
                         }),
                     );
@@ -343,6 +386,8 @@ fn main() -> ExitCode {
             }
         }
 
+        let result_usage =
+            last_usage.unwrap_or_else(|| json!({"input_tokens": 0, "output_tokens": 0}));
         if let Some(err_msg) = failed_msg {
             emit(
                 &mut stdout,
@@ -352,7 +397,7 @@ fn main() -> ExitCode {
                     "is_error": true,
                     "session_id": session_id,
                     "result": err_msg,
-                    "usage": last_usage,
+                    "usage": result_usage,
                 }),
             );
         } else {
@@ -364,7 +409,7 @@ fn main() -> ExitCode {
                     "is_error": false,
                     "session_id": session_id,
                     "result": "",
-                    "usage": last_usage,
+                    "usage": result_usage,
                 }),
             );
         }

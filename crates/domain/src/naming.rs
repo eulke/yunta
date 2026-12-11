@@ -7,11 +7,18 @@
 //! normalization pipeline, enforces collision fallback strategies, and prevents
 //! worktree path traversal. Compiles cleanly for `wasm32-unknown-unknown`.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use crate::expr::slugify;
+use crate::expr::{
+    eval_expr as eval_domain_expr, extract_template_spans, parse_expr, Expr, ExprValue, RefPath,
+    ValueEnv,
+};
 
 /// Default maximum branch name length after normalization.
 pub const DEFAULT_MAX_BRANCH_LEN: usize = 120;
@@ -161,6 +168,8 @@ pub struct ResolvedWorkspaceNames {
 pub enum NamingError {
     #[error("required template variable `{0}` is absent")]
     MissingVariable(String),
+    #[error("invalid template expression: {0}")]
+    InvalidTemplate(String),
     #[error("branch `{0}` is not a valid git branch ref")]
     InvalidBranchRef(String),
     #[error("branch `{0}` matches a protected branch pattern")]
@@ -523,151 +532,77 @@ pub fn validate_worktree_rel_path(rel: &str) -> Result<(), NamingError> {
     Ok(())
 }
 
-/// Renders a `${...}` template string against `env`.
+/// Renders a `${...}` template string against `env` using [`crate::expr`].
 pub fn render_template(
     template: &str,
     env: &BTreeMap<String, String>,
 ) -> Result<String, NamingError> {
+    let spans = extract_template_spans(template)
+        .map_err(|e| NamingError::InvalidTemplate(e.to_string()))?;
     let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find("${") {
-        out.push_str(rest.get(..open).unwrap_or(""));
-        let after = rest.get(open + 2..).unwrap_or("");
-        let Some(close) = find_matching_brace(after) else {
-            out.push_str("${");
-            out.push_str(after);
-            return Ok(out);
-        };
-        let expr = after.get(..close).unwrap_or("").trim();
-        let val = eval_expr(expr, env)?;
+    let mut cursor = 0usize;
+    for (open, close, expr) in spans {
+        out.push_str(template.get(cursor..open).unwrap_or(""));
+        let val = eval_parsed_expr(&expr, env)?;
         out.push_str(&val);
-        rest = after.get(close + 1..).unwrap_or("");
+        cursor = close;
     }
-    out.push_str(rest);
+    out.push_str(template.get(cursor..).unwrap_or(""));
     Ok(out)
 }
 
-fn find_matching_brace(s: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_quotes = false;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            '{' if !in_quotes => depth += 1,
-            '}' if !in_quotes => {
-                if depth == 0 {
-                    return Some(idx);
-                }
-                depth -= 1;
+struct NamingValueEnv<'a> {
+    env: &'a BTreeMap<String, String>,
+    missing: RefCell<Option<String>>,
+}
+
+impl ValueEnv for NamingValueEnv<'_> {
+    fn get_ref(&self, path: &RefPath) -> Option<ExprValue> {
+        let full = path.to_string();
+        let key = full.strip_suffix('?').unwrap_or(&full);
+        if let Some(val) = self.env.get(key) {
+            if !val.trim().is_empty() {
+                return Some(ExprValue::Text(val.clone()));
             }
-            _ => {}
         }
+        if path.optional {
+            return Some(ExprValue::Absent);
+        }
+        let mut slot = self.missing.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(key.to_string());
+        }
+        None
     }
-    None
+
+    fn open_findings(&self, _min_severity: crate::document::FindingSeverity) -> i64 {
+        0
+    }
 }
 
 fn eval_expr(expr: &str, env: &BTreeMap<String, String>) -> Result<String, NamingError> {
-    let expr = expr.trim();
-    if expr.starts_with('"') && expr.ends_with('"') && expr.len() >= 2 {
-        return Ok(expr.get(1..expr.len() - 1).unwrap_or("").to_string());
-    }
-    if let Some(open) = expr.find('(') {
-        if expr.ends_with(')') {
-            let func = expr.get(..open).unwrap_or("").trim();
-            let inner = expr.get(open + 1..expr.len() - 1).unwrap_or("");
-            let args = split_args(inner);
-            return eval_helper(func, &args, env);
-        }
-    }
-    Ok(lookup_var(expr, env)?.unwrap_or_default())
+    let parsed = parse_expr(expr).map_err(|e| NamingError::InvalidTemplate(e.to_string()))?;
+    eval_parsed_expr(&parsed, env)
 }
 
-fn eval_helper(
-    func: &str,
-    args: &[String],
-    env: &BTreeMap<String, String>,
-) -> Result<String, NamingError> {
-    match func {
-        "slug" => {
-            let input = args
-                .first()
-                .map(|a| eval_expr(a, env))
-                .transpose()?
-                .unwrap_or_default();
-            let max_len = args
-                .get(1)
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(40);
-            Ok(slugify(&input, max_len))
-        }
-        "lower" => Ok(args
-            .first()
-            .map(|a| eval_expr(a, env))
-            .transpose()?
-            .unwrap_or_default()
-            .to_ascii_lowercase()),
-        "upper" => Ok(args
-            .first()
-            .map(|a| eval_expr(a, env))
-            .transpose()?
-            .unwrap_or_default()
-            .to_ascii_uppercase()),
-        "trim" => Ok(args
-            .first()
-            .map(|a| eval_expr(a, env))
-            .transpose()?
-            .unwrap_or_default()
-            .trim()
-            .to_string()),
-        "truncate" => {
-            let input = args
-                .first()
-                .map(|a| eval_expr(a, env))
-                .transpose()?
-                .unwrap_or_default();
-            let max_len = args
-                .get(1)
-                .and_then(|s| s.trim().parse::<usize>().ok())
-                .unwrap_or(40);
-            Ok(input.chars().take(max_len).collect())
-        }
-        "replace" => {
-            let input = args
-                .first()
-                .map(|a| eval_expr(a, env))
-                .transpose()?
-                .unwrap_or_default();
-            let from = args
-                .get(1)
-                .map(|a| eval_expr(a, env))
-                .transpose()?
-                .unwrap_or_default();
-            let to = args
-                .get(2)
-                .map(|a| eval_expr(a, env))
-                .transpose()?
-                .unwrap_or_default();
-            Ok(input.replace(&from, &to))
-        }
-        "coalesce" => {
-            for arg in args {
-                let v = eval_expr(arg, env)?;
-                if !v.trim().is_empty() {
-                    return Ok(v);
-                }
-            }
-            Ok(String::new())
-        }
-        "present" => {
-            let v = args
-                .first()
-                .map(|a| eval_expr(a, env))
-                .transpose()?
-                .unwrap_or_default();
-            Ok(if v.trim().is_empty() { "false" } else { "true" }.to_string())
-        }
-        _ => Ok(String::new()),
+fn eval_parsed_expr(expr: &Expr, env: &BTreeMap<String, String>) -> Result<String, NamingError> {
+    let value_env = NamingValueEnv {
+        env,
+        missing: RefCell::new(None),
+    };
+    let res = eval_domain_expr(expr, &value_env)
+        .map_err(|e| NamingError::InvalidTemplate(e.to_string()))?;
+    if let Some(missing) = value_env.missing.into_inner() {
+        return Err(NamingError::MissingVariable(missing));
     }
+    Ok(match res {
+        Some(ExprValue::Text(s)) => s,
+        Some(ExprValue::Bool(b)) => b.to_string(),
+        Some(ExprValue::Int(i)) => i.to_string(),
+        Some(ExprValue::Paths(v) | ExprValue::ListText(v)) => v.join(","),
+        Some(ExprValue::DocumentCount(n)) => n.to_string(),
+        None | Some(ExprValue::Absent) => String::new(),
+    })
 }
 
 fn lookup_var(raw: &str, env: &BTreeMap<String, String>) -> Result<Option<String>, NamingError> {
@@ -685,58 +620,6 @@ fn lookup_var(raw: &str, env: &BTreeMap<String, String>) -> Result<Option<String
     } else {
         Err(NamingError::MissingVariable(key.to_string()))
     }
-}
-
-fn split_args(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut curr = String::new();
-    let mut depth = 0usize;
-    let mut in_quotes = false;
-    for ch in s.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
-                curr.push(ch);
-            }
-            '(' if !in_quotes => {
-                depth += 1;
-                curr.push(ch);
-            }
-            ')' if !in_quotes => {
-                depth = depth.saturating_sub(1);
-                curr.push(ch);
-            }
-            ',' if !in_quotes && depth == 0 => {
-                out.push(curr.trim().to_string());
-                curr.clear();
-            }
-            _ => curr.push(ch),
-        }
-    }
-    if !curr.trim().is_empty() {
-        out.push(curr.trim().to_string());
-    }
-    out
-}
-
-/// Converts arbitrary text into a lowercase ASCII hyphen-delimited slug capped at `max_len`.
-#[must_use]
-pub fn slugify(input: &str, max_len: usize) -> String {
-    let mut out = String::new();
-    let mut last_dash = false;
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !out.is_empty() {
-            out.push('-');
-            last_dash = true;
-        }
-        if out.len() >= max_len {
-            break;
-        }
-    }
-    out.trim_matches('-').to_string()
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ yunta-workspace.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 yunta-client = { workspace = true, features = ["socket", "https"] }
+yunta-testkit.workspace = true
 yunta-worker.workspace = true
 
 [lints]

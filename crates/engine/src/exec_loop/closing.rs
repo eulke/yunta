@@ -1,0 +1,1563 @@
+//! Live closing judgment, synchronous criterion evaluation (`red-at-base`,
+//! `spec-red`, `finding-fails-now`), live `check` execution, and findings projection.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use yunta_contract::tools::SessionNodeKind;
+use yunta_domain::config::Config;
+use yunta_domain::document::{
+    FindingSeverity, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
+};
+use yunta_domain::event::{
+    Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, EventBody, Failure, NoteKey,
+};
+use yunta_domain::expr::{eval_expr, expr_calls_open, ExprValue};
+use yunta_domain::fold::{fold, RunState};
+use yunta_domain::id::{NodePath, RunId, SessionId, StepId, StepKind};
+use yunta_domain::scheduler::value_env_from_state;
+use yunta_domain::workflow::{NodeCriterion, PermissionsMode};
+use yunta_exec::command::{run_confined_command, ExecError};
+use yunta_exec::judge::{judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_store::traits::BlobStore;
+
+use crate::engine::Engine;
+use crate::exec_loop::confinement::{
+    build_command_confinement, unconditional_protected_patterns, CommandConfinementInput,
+};
+use crate::exec_loop::judge::evaluate_gone_criterion;
+use crate::exec_loop::prompt::collect_note_answers_from_log;
+use crate::exec_loop::session::SessionInvocation;
+use crate::exec_loop::{
+    collect_accepted_contested_criteria, effective_inline_limit, is_non_contestable_criterion,
+    next_temp_nonce, short_run_id, EngineRuntimeHandle, DEFAULT_CMD_TIMEOUT_SECS,
+    MAX_STORED_OUTPUT_BYTES,
+};
+use crate::notes::unanswered_notes_for_session;
+use crate::tools::session_handler::{CommandEvalOutcome, CommandEvalTarget, SessionToolState};
+use crate::tools::validate::{
+    detect_added_silencers, is_hard_protected_path, path_in_scope_list, path_matches_pattern_list,
+};
+
+pub(crate) enum ClosingVerdict {
+    Passed,
+    Retryable { feedback: String, failure: Failure },
+    Terminal(Failure),
+}
+
+/// Computes the effective write scope for closing judgment and live `check`, preserving
+/// prior `ScopeDecided` grants and mid-session `request_scope` grants even when `plan: self`
+/// narrows its initial `["**"]` wildcard to the accepted plan's task scopes.
+pub(crate) fn effective_session_scope(
+    plan_self: bool,
+    scope_patterns: &[String],
+    granted_scope: &[String],
+    accepted_plan_self: Option<&TasksDocument>,
+    extra_scope: &[String],
+) -> Vec<String> {
+    let mut effective_scope = if plan_self {
+        if let Some(plan) = accepted_plan_self {
+            plan.tasks.iter().flat_map(|t| t.scope.clone()).collect()
+        } else {
+            scope_patterns.to_vec()
+        }
+    } else {
+        scope_patterns.to_vec()
+    };
+    effective_scope.extend(granted_scope.iter().cloned());
+    effective_scope.extend(extra_scope.iter().cloned());
+    effective_scope
+}
+
+pub(crate) async fn evaluate_closing_judgment(
+    engine: &Engine,
+    inv: &SessionInvocation,
+    session_id: &SessionId,
+    attempt: u32,
+    tool_state: &Arc<Mutex<SessionToolState>>,
+    last_green: &mut Vec<String>,
+    last_red: &mut Vec<String>,
+) -> Result<ClosingVerdict, ProtocolError> {
+    // 1. Check carried person notes (`RuleId::NotesOwed`).
+    if !inv.carried_notes.is_empty() {
+        let carried_keys: Vec<NoteKey> = inv.carried_notes.iter().map(|n| n.key.clone()).collect();
+        let answers = collect_note_answers_from_log(engine, &inv.run_id);
+        let unanswered = unanswered_notes_for_session(&carried_keys, &answers, session_id);
+        if !unanswered.is_empty() {
+            let list = inv
+                .carried_notes
+                .iter()
+                .filter(|n| unanswered.contains(&n.key))
+                .map(|n| format!("- Note #{} on `{}`: {}", n.index, n.part, n.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Ok(ClosingVerdict::Retryable {
+                feedback: format!(
+                    "Closing judgment refused (`notes-owed`): answer every carried person note via `answer_note` before ending your turn:\n{list}"
+                ),
+                failure: Failure::Notes { unanswered },
+            });
+        }
+    }
+
+    // 2. Check all declared outputs were submitted.
+    let accepted_outputs = tool_state
+        .lock()
+        .map(|g| g.accepted_outputs.clone())
+        .unwrap_or_default();
+    let mut missing_outputs = Vec::new();
+    for out_name in inv.declared_outputs.keys() {
+        if !accepted_outputs.contains_key(out_name) {
+            missing_outputs.push(out_name.clone());
+        }
+    }
+    if let Some(first_missing) = missing_outputs.first() {
+        let names = missing_outputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Ok(ClosingVerdict::Retryable {
+            feedback: format!(
+                "Closing judgment refused (`shape`): you did not call `submit` for declared outputs: {names}. Submit each output now."
+            ),
+            failure: Failure::Document {
+                output: first_missing.clone(),
+                problems: vec![format!("declared output `{first_missing}` was not submitted")],
+            },
+        });
+    }
+
+    // 3. For writer nodes: audit worktree changes against scope, protected paths, and silencers.
+    let writes_tree =
+        inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
+    if writes_tree {
+        let (extra_scope, accepted_plan_self) = tool_state
+            .lock()
+            .map(|g| (g.granted_extra_scope.clone(), g.accepted_tasks.clone()))
+            .unwrap_or_default();
+        let effective_scope = effective_session_scope(
+            inv.plan_self,
+            &inv.scope_patterns,
+            &inv.granted_scope,
+            accepted_plan_self.as_ref(),
+            &extra_scope,
+        );
+
+        if let Some(audited) = audit_tree_against_policy(
+            engine.workspace(),
+            &inv.tree,
+            &inv.base_commit,
+            &inv.state.config,
+            &effective_scope,
+            inv.current_task.as_ref(),
+            inv.accepted_spec.as_ref(),
+            &inv.spec_protected_files,
+            &inv.approved_judge_paths,
+        )
+        .await
+        {
+            let AuditedTree {
+                changed,
+                out_of_scope,
+                touched_protected,
+                silencers,
+            } = audited;
+
+            engine.append_next_event(
+                &inv.run_id,
+                Actor::engine(),
+                EventBody::TreeAudited {
+                    node: inv.node.clone(),
+                    changed_paths: changed,
+                    out_of_scope: out_of_scope.clone(),
+                    silencers: silencers.clone(),
+                },
+            )?;
+
+            if !touched_protected.is_empty() {
+                return Ok(ClosingVerdict::Retryable {
+                    feedback: format!(
+                        "Closing judgment refused (`protected-paths`): revert modifications to protected paths: {}",
+                        touched_protected.join(", ")
+                    ),
+                    failure: Failure::Protected {
+                        paths: touched_protected
+                            .into_iter()
+                            .map(|p| (p, "protected path".to_string()))
+                            .collect(),
+                    },
+                });
+            }
+            if !out_of_scope.is_empty() {
+                return Ok(ClosingVerdict::Retryable {
+                    feedback: format!(
+                        "Closing judgment refused (`scope-allowed`): edits outside scope: {}. Revert them or call `request_scope`.",
+                        out_of_scope.join(", ")
+                    ),
+                    failure: Failure::Scope {
+                        paths: out_of_scope,
+                    },
+                });
+            }
+            if !silencers.is_empty() {
+                return Ok(ClosingVerdict::Retryable {
+                    feedback: format!(
+                        "Closing judgment refused (`silencers-forbidden`): remove disallowed silencers: {}",
+                        silencers.join("; ")
+                    ),
+                    failure: Failure::Silenced { lines: silencers },
+                });
+            }
+        }
+    }
+
+    // 4. Evaluate command criteria (task criteria, plan: self submitted tasks, node criteria,
+    //    previously closed tasks as guards, and project guards), respecting accepted contested
+    //    deviations (`ContestResolved { accepted_criterion: Some(..) }`).
+    let accepted_contested = collect_accepted_contested_criteria(
+        &engine.events_for_run(&inv.run_id).unwrap_or_default(),
+    );
+    let mut specs = Vec::new();
+    let mut gone_checks = Vec::new();
+    let mut guard_gone_checks = Vec::new();
+    let mut proof_checks: Vec<(CheckSpec, Vec<String>)> = Vec::new();
+    if let Some(task) = &inv.current_task {
+        specs.extend(task_check_specs(
+            task,
+            &inv.state.config,
+            inv.accepted_spec.as_ref(),
+        ));
+        gone_checks.extend(task_gone_specs(task));
+        proof_checks.extend(task_proof_specs(
+            task,
+            &inv.state.config,
+            inv.accepted_spec.as_ref(),
+        ));
+    } else if inv.plan_self {
+        if let Some(plan) = tool_state
+            .lock()
+            .ok()
+            .and_then(|g| g.accepted_tasks.clone())
+        {
+            for t in &plan.tasks {
+                specs.extend(task_check_specs(
+                    t,
+                    &inv.state.config,
+                    inv.accepted_spec.as_ref(),
+                ));
+                gone_checks.extend(task_gone_specs(t));
+                proof_checks.extend(task_proof_specs(
+                    t,
+                    &inv.state.config,
+                    inv.accepted_spec.as_ref(),
+                ));
+            }
+        }
+    }
+    for (idx, nc) in inv.node_criteria.iter().enumerate() {
+        match nc {
+            NodeCriterion::Cmd { cmd, proves, .. } => specs.push(CheckSpec {
+                id: format!("{}:c{}", inv.node, idx + 1),
+                proves: proves.clone(),
+                command: cmd.clone(),
+                is_guard: false,
+                is_compile_fast_fail: false,
+                has_proof_files: false,
+            }),
+            NodeCriterion::Run { run, proves, .. } => {
+                if let Some(def) = inv.state.config.commands.get(run) {
+                    specs.push(CheckSpec {
+                        id: format!("{}:c{}", inv.node, idx + 1),
+                        proves: proves.clone(),
+                        command: def.cmd.clone(),
+                        is_guard: false,
+                        is_compile_fast_fail: false,
+                        has_proof_files: false,
+                    });
+                }
+            }
+            NodeCriterion::Expect { .. } => {}
+        }
+    }
+    if writes_tree {
+        for closed_task in &inv.closed_task_guards {
+            for mut spec in
+                task_check_specs(closed_task, &inv.state.config, inv.accepted_spec.as_ref())
+            {
+                if !is_non_contestable_criterion(&spec.id, spec.is_guard)
+                    && accepted_contested.contains(&spec.id)
+                {
+                    continue;
+                }
+                spec.is_guard = true;
+                specs.push(spec);
+            }
+            for g in task_gone_specs(closed_task) {
+                if !accepted_contested.contains(&g.0) {
+                    guard_gone_checks.push(g);
+                }
+            }
+        }
+        for g in &inv.state.config.guards {
+            if let Some(def) = inv.state.config.commands.get(g) {
+                specs.push(CheckSpec {
+                    id: format!("guard:{g}"),
+                    proves: format!("Guard `{g}` passes"),
+                    command: def.cmd.clone(),
+                    is_guard: true,
+                    is_compile_fast_fail: g.as_str().contains("check")
+                        || g.as_str().contains("compile"),
+                    has_proof_files: false,
+                });
+            }
+        }
+    }
+
+    // 4a. Run `proof` phase (`JudgmentPhase::Proof`) for task criteria before closing:
+    //     non-guard criteria with `proof` files must give `red` on `base` + only those proof files,
+    //     while `proof: []` and `gone` criteria record `Skipped` explicitly.
+    if !proof_checks.is_empty() || !gone_checks.is_empty() {
+        let proof_step = StepId::derive(
+            &inv.node,
+            inv.visit,
+            inv.current_task.as_ref().map(|t| &t.id),
+            StepKind::Judge,
+            attempt.saturating_mul(2).saturating_sub(1),
+        );
+        engine.append_next_event(
+            &inv.run_id,
+            Actor::engine(),
+            EventBody::JudgmentStarted {
+                step: proof_step.clone(),
+                node: inv.node.clone(),
+                task: inv.current_task.as_ref().map(|t| t.id.clone()),
+                phase: CriterionPhase::Proof,
+            },
+        )?;
+
+        let mut proof_results = Vec::new();
+        let mut proof_failures = Vec::new();
+        let mut proof_feedback = Vec::new();
+        let short_run = short_run_id(&inv.run_id);
+        let has_git = inv.tree.join(".git").exists() && !inv.base_commit.is_empty();
+
+        for (spec, proof_files) in proof_checks {
+            if !is_non_contestable_criterion(&spec.id, spec.is_guard)
+                && accepted_contested.contains(&spec.id)
+            {
+                proof_results.push(CriterionJudgment {
+                    name: spec.id,
+                    verdict: CriterionVerdict::Skipped {
+                        reason: "accepted contested deviation".to_string(),
+                    },
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Proof,
+                    red_on_base: false,
+                });
+                continue;
+            }
+            if proof_files.is_empty() {
+                proof_results.push(CriterionJudgment {
+                    name: spec.id,
+                    verdict: CriterionVerdict::Skipped {
+                        reason: "proof: [] (self-contained criterion)".to_string(),
+                    },
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Proof,
+                    red_on_base: true,
+                });
+                continue;
+            }
+            if !has_git {
+                proof_results.push(CriterionJudgment {
+                    name: spec.id,
+                    verdict: CriterionVerdict::Skipped {
+                        reason: "proof phase requires a git repository".to_string(),
+                    },
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Proof,
+                    red_on_base: true,
+                });
+                continue;
+            }
+
+            let nonce = next_temp_nonce();
+            let jt = engine
+                .workspace()
+                .prepare_proof_tree(
+                    &format!("proof-{short_run}-{nonce}"),
+                    &inv.base_commit,
+                    None,
+                    Some(&inv.tree),
+                    &proof_files,
+                    &[],
+                    &inv.state.config.workspace.warm,
+                )
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+                })?;
+
+            let sess_dir = engine
+                .data_dir()
+                .join("r")
+                .join(short_run)
+                .join(format!("proof-judge-{}-{nonce}", inv.visit));
+            let conf_res = build_command_confinement(&CommandConfinementInput {
+                tree: &jt.path,
+                project_root: engine.project_root(),
+                data_dir: engine.data_dir(),
+                session_dir: &sess_dir,
+                session_mark: &format!("pf-{short_run}-{nonce}"),
+                step_id: Some(proof_step.as_str()),
+                writable_tree: true,
+                config: &inv.state.config,
+                secrets: &BTreeMap::new(),
+                proxy: None,
+                external_sandbox: engine.is_external_sandbox(),
+                helper_binary: std::env::current_exe().ok(),
+            });
+            let redactor = yunta_sandbox::env::SecretRedactor::default();
+            let judge_res = match conf_res {
+                Ok(conf) => judge_phase(
+                    JudgmentPhase::Proof,
+                    std::slice::from_ref(&spec),
+                    &conf,
+                    &JudgeOptions {
+                        session_mark: &format!("pf-{short_run}-{nonce}"),
+                        timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                        inline_limit: effective_inline_limit(&inv.state.config),
+                        redactor: &redactor,
+                        clone_ms: u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
+                    },
+                )
+                .await
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string())),
+                Err(e) => Err(ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("sandbox"),
+                    e.to_string(),
+                )),
+            };
+
+            // best-effort: always remove temporary proof judgment tree.
+            let _ = engine.workspace().remove_tree(&jt.path);
+            let report = judge_res?;
+
+            for v in report.verdicts {
+                let out_digest = if v.full_output.is_empty() {
+                    None
+                } else {
+                    engine
+                        .blobs()
+                        .put(v.full_output.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                        .ok()
+                };
+                match v.status {
+                    CheckStatus::Red => {
+                        proof_results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::Red {
+                                exit_code: v.exit_code.unwrap_or(1),
+                            },
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Proof,
+                            red_on_base: true,
+                        });
+                    }
+                    CheckStatus::Green => {
+                        proof_failures.push(v.id.clone());
+                        proof_feedback.push(format!(
+                            "- PROOF FAILED `{}` ({}): criterion passed on base with only its proof files applied (proof files alone must fail on base)",
+                            v.id, v.proves
+                        ));
+                        proof_results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::Green,
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Proof,
+                            red_on_base: false,
+                        });
+                    }
+                    CheckStatus::NoResult => {
+                        let cause = v.cause.unwrap_or_else(|| v.distilled_output.clone());
+                        proof_failures.push(v.id.clone());
+                        proof_feedback.push(format!(
+                            "- PROOF NO_RESULT `{}` ({}): {cause}",
+                            v.id, v.proves
+                        ));
+                        proof_results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::NoResult { cause },
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Proof,
+                            red_on_base: false,
+                        });
+                    }
+                    CheckStatus::Skipped => {
+                        proof_results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::Skipped {
+                                reason: v.distilled_output,
+                            },
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Proof,
+                            red_on_base: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (id, _, _, _) in &gone_checks {
+            proof_results.push(CriterionJudgment {
+                name: id.clone(),
+                verdict: CriterionVerdict::Skipped {
+                    reason: "gone criterion".to_string(),
+                },
+                output: None,
+                duration_ms: 0,
+                reused: false,
+                phase: CriterionPhase::Proof,
+                red_on_base: true,
+            });
+        }
+
+        engine.append_next_event(
+            &inv.run_id,
+            Actor::engine(),
+            EventBody::CriteriaJudged {
+                step: proof_step,
+                node: inv.node.clone(),
+                task: inv.current_task.as_ref().map(|t| t.id.clone()),
+                results: proof_results,
+            },
+        )?;
+
+        if !proof_failures.is_empty() {
+            return Ok(ClosingVerdict::Retryable {
+                feedback: format!(
+                    "Closing judgment refused (`proof`): proof files alone must fail on the base commit:\n{}",
+                    proof_feedback.join("\n")
+                ),
+                failure: Failure::Criteria {
+                    red: proof_failures,
+                },
+            });
+        }
+    }
+
+    last_green.clear();
+    last_red.clear();
+    if !specs.is_empty() || !gone_checks.is_empty() || !guard_gone_checks.is_empty() {
+        let step = StepId::derive(
+            &inv.node,
+            inv.visit,
+            inv.current_task.as_ref().map(|t| &t.id),
+            StepKind::Judge,
+            attempt.saturating_mul(2),
+        );
+        engine.append_next_event(
+            &inv.run_id,
+            Actor::engine(),
+            EventBody::JudgmentStarted {
+                step: step.clone(),
+                node: inv.node.clone(),
+                task: inv.current_task.as_ref().map(|t| t.id.clone()),
+                phase: CriterionPhase::Head,
+            },
+        )?;
+
+        let mut results = Vec::new();
+        let mut red_criteria = Vec::new();
+        let mut red_guards = Vec::new();
+        let mut feedback_lines = Vec::new();
+
+        let mut runnable_specs = Vec::new();
+        for spec in specs {
+            if !is_non_contestable_criterion(&spec.id, spec.is_guard)
+                && accepted_contested.contains(&spec.id)
+            {
+                results.push(CriterionJudgment {
+                    name: spec.id,
+                    verdict: CriterionVerdict::Skipped {
+                        reason: "accepted contested deviation".to_string(),
+                    },
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Head,
+                    red_on_base: false,
+                });
+            } else {
+                runnable_specs.push(spec);
+            }
+        }
+
+        if !runnable_specs.is_empty() {
+            let nonce = next_temp_nonce();
+            let sess_dir = engine
+                .data_dir()
+                .join("r")
+                .join(short_run_id(&inv.run_id))
+                .join(format!("close-judge-{}-{nonce}", inv.visit));
+            let conf = build_command_confinement(&CommandConfinementInput {
+                tree: &inv.tree,
+                project_root: engine.project_root(),
+                data_dir: engine.data_dir(),
+                session_dir: &sess_dir,
+                session_mark: &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
+                step_id: Some(step.as_str()),
+                writable_tree: true,
+                config: &inv.state.config,
+                secrets: &BTreeMap::new(),
+                proxy: None,
+                external_sandbox: engine.is_external_sandbox(),
+                helper_binary: std::env::current_exe().ok(),
+            })
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+
+            let redactor = yunta_sandbox::env::SecretRedactor::default();
+            let report = judge_phase(
+                JudgmentPhase::Work,
+                &runnable_specs,
+                &conf,
+                &JudgeOptions {
+                    session_mark: &format!("cj-{}-{}-{nonce}", inv.run_id, inv.visit),
+                    timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                    inline_limit: effective_inline_limit(&inv.state.config),
+                    redactor: &redactor,
+                    clone_ms: 0,
+                },
+            )
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string()))?;
+
+            for v in report.verdicts {
+                let out_digest = if v.full_output.is_empty() {
+                    None
+                } else {
+                    engine
+                        .blobs()
+                        .put(v.full_output.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                        .ok()
+                };
+                match v.status {
+                    CheckStatus::Green => {
+                        last_green.push(format!("{}: {}", v.id, v.proves));
+                        results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::Green,
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Head,
+                            red_on_base: !v.is_guard,
+                        });
+                    }
+                    CheckStatus::Red => {
+                        last_red.push(format!("{}: {}", v.id, v.proves));
+                        feedback_lines.push(format!(
+                            "- RED `{}` ({}): {}",
+                            v.id, v.proves, v.distilled_output
+                        ));
+                        if v.is_guard {
+                            red_guards.push(v.id.clone());
+                        } else {
+                            red_criteria.push(v.id.clone());
+                        }
+                        results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::Red {
+                                exit_code: v.exit_code.unwrap_or(1),
+                            },
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Head,
+                            red_on_base: !v.is_guard,
+                        });
+                    }
+                    CheckStatus::NoResult => {
+                        let cause = v.cause.unwrap_or_else(|| v.distilled_output.clone());
+                        last_red.push(format!("{}: {} ({cause})", v.id, v.proves));
+                        feedback_lines
+                            .push(format!("- NO_RESULT `{}` ({}): {cause}", v.id, v.proves));
+                        if v.is_guard {
+                            red_guards.push(v.id.clone());
+                        } else {
+                            red_criteria.push(v.id.clone());
+                        }
+                        results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::NoResult { cause },
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Head,
+                            red_on_base: !v.is_guard,
+                        });
+                    }
+                    CheckStatus::Skipped => {
+                        results.push(CriterionJudgment {
+                            name: v.id,
+                            verdict: CriterionVerdict::Skipped {
+                                reason: v.distilled_output,
+                            },
+                            output: out_digest,
+                            duration_ms: v.duration_ms,
+                            reused: false,
+                            phase: CriterionPhase::Head,
+                            red_on_base: !v.is_guard,
+                        });
+                    }
+                }
+            }
+        }
+
+        for (id, needle, glob_pat, proves) in gone_checks {
+            if accepted_contested.contains(&id) {
+                results.push(CriterionJudgment {
+                    name: id,
+                    verdict: CriterionVerdict::Skipped {
+                        reason: "accepted contested deviation".to_string(),
+                    },
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Head,
+                    red_on_base: false,
+                });
+                continue;
+            }
+            if evaluate_gone_criterion(&inv.tree, &needle, &glob_pat) {
+                last_red.push(format!("{id}: {proves}"));
+                red_criteria.push(id.clone());
+                feedback_lines.push(format!(
+                    "- RED `{id}`: `{needle}` still present in `{glob_pat}`"
+                ));
+                results.push(CriterionJudgment {
+                    name: id,
+                    verdict: CriterionVerdict::Red { exit_code: 1 },
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Head,
+                    red_on_base: true,
+                });
+            } else {
+                last_green.push(format!("{id}: {proves}"));
+                results.push(CriterionJudgment {
+                    name: id,
+                    verdict: CriterionVerdict::Green,
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Head,
+                    red_on_base: true,
+                });
+            }
+        }
+        for (id, needle, glob_pat, proves) in guard_gone_checks {
+            if evaluate_gone_criterion(&inv.tree, &needle, &glob_pat) {
+                last_red.push(format!("{id}: {proves}"));
+                red_guards.push(id.clone());
+                feedback_lines.push(format!(
+                    "- RED GUARD `{id}`: `{needle}` reintroduced in `{glob_pat}`"
+                ));
+                results.push(CriterionJudgment {
+                    name: id,
+                    verdict: CriterionVerdict::Red { exit_code: 1 },
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Head,
+                    red_on_base: false,
+                });
+            } else {
+                last_green.push(format!("{id}: {proves}"));
+                results.push(CriterionJudgment {
+                    name: id,
+                    verdict: CriterionVerdict::Green,
+                    output: None,
+                    duration_ms: 0,
+                    reused: false,
+                    phase: CriterionPhase::Head,
+                    red_on_base: false,
+                });
+            }
+        }
+
+        engine.append_next_event(
+            &inv.run_id,
+            Actor::engine(),
+            EventBody::CriteriaJudged {
+                step,
+                node: inv.node.clone(),
+                task: inv.current_task.as_ref().map(|t| t.id.clone()),
+                results,
+            },
+        )?;
+
+        if !red_guards.is_empty() {
+            return Ok(ClosingVerdict::Retryable {
+                feedback: format!(
+                    "Closing judgment failed (`guards`). Fix the failing guards and end your turn:\n{}",
+                    feedback_lines.join("\n")
+                ),
+                failure: Failure::Guards { red: red_guards },
+            });
+        }
+        if !red_criteria.is_empty() {
+            return Ok(ClosingVerdict::Retryable {
+                feedback: format!(
+                    "Closing judgment failed (`criteria`). Fix the failing criteria and end your turn:\n{}",
+                    feedback_lines.join("\n")
+                ),
+                failure: Failure::Criteria { red: red_criteria },
+            });
+        }
+    }
+
+    // 5. Evaluate `expect` criteria (such as `open("major") == 0` on review nodes) against live folded state.
+    let fresh_events = engine.events_for_run(&inv.run_id)?;
+    let mut fresh_state = RunState::default();
+    for ev in &fresh_events {
+        fresh_state = fold(fresh_state, ev);
+    }
+    let env = value_env_from_state(&fresh_state, &inv.checked);
+    for nc in &inv.node_criteria {
+        if let NodeCriterion::Expect { expr, raw, .. } = nc {
+            let passed = matches!(eval_expr(expr, &env), Ok(Some(ExprValue::Bool(true))));
+            if !passed {
+                if expr_calls_open(expr) {
+                    let sev = if fresh_state
+                        .open_findings
+                        .values()
+                        .any(|s| *s == FindingSeverity::Blocking)
+                    {
+                        FindingSeverity::Blocking
+                    } else {
+                        FindingSeverity::Major
+                    };
+                    let open_count = u32::try_from(fresh_state.open_findings.len()).unwrap_or(1);
+                    return Ok(ClosingVerdict::Terminal(Failure::Findings {
+                        severity: sev,
+                        open_count,
+                    }));
+                }
+                return Ok(ClosingVerdict::Retryable {
+                    feedback: format!("Expect criterion `{raw}` evaluated false."),
+                    failure: Failure::Criteria {
+                        red: vec![raw.clone()],
+                    },
+                });
+            }
+        }
+    }
+
+    Ok(ClosingVerdict::Passed)
+}
+
+pub(crate) async fn eval_criterion_command(
+    engine: &EngineRuntimeHandle,
+    run_id: &RunId,
+    config: &Config,
+    current_tree: &Path,
+    base_sha: &str,
+    cmd: &str,
+    target: CommandEvalTarget,
+) -> Result<CommandEvalOutcome, String> {
+    let short_run = short_run_id(run_id);
+    let nonce = next_temp_nonce();
+    let has_git = engine.project_root.join(".git").exists();
+    let (eval_tree, temp_judgment_tree) = match target {
+        CommandEvalTarget::CurrentTree => (current_tree.to_path_buf(), None),
+        CommandEvalTarget::Base if !has_git => (current_tree.to_path_buf(), None),
+        CommandEvalTarget::Base => {
+            // Never link build caches from an untrusted session worktree into a base judgment tree.
+            let jt = engine
+                .workspace
+                .prepare_judgment_tree_with_warm(
+                    &format!("base-{short_run}-{nonce}"),
+                    base_sha,
+                    &config.workspace.warm,
+                    None,
+                )
+                .map_err(|e| format!("cannot prepare base judgment tree: {e}"))?;
+            let p = jt.path.clone();
+            (p, Some(jt.path))
+        }
+        CommandEvalTarget::ProofOverBase { files } if !has_git => {
+            let dir = engine
+                .data_dir
+                .join("r")
+                .join(short_run)
+                .join(format!("proof-fallback-{nonce}"));
+            tokio::fs::create_dir_all(&dir)
+                .await
+                .map_err(|e| format!("cannot create proof directory: {e}"))?;
+            for (rel, content) in &files {
+                let dst = dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    tokio::fs::create_dir_all(parent)
+                        .await
+                        .map_err(|e| format!("cannot create proof parent directory: {e}"))?;
+                }
+                tokio::fs::write(&dst, content)
+                    .await
+                    .map_err(|e| format!("cannot write proof file `{rel}`: {e}"))?;
+            }
+            (dir.clone(), Some(dir))
+        }
+        CommandEvalTarget::ProofOverBase { files } => {
+            let jt = engine
+                .workspace
+                .prepare_proof_tree(
+                    &format!("proof-{short_run}-{nonce}"),
+                    base_sha,
+                    None,
+                    None,
+                    &[],
+                    &files,
+                    &config.workspace.warm,
+                )
+                .map_err(|e| format!("cannot prepare proof judgment tree: {e}"))?;
+            let p = jt.path.clone();
+            (p, Some(jt.path))
+        }
+    };
+
+    let sess_dir = engine
+        .data_dir
+        .join("r")
+        .join(short_run)
+        .join(format!("tool-eval-{nonce}"));
+    let conf = build_command_confinement(&CommandConfinementInput {
+        tree: &eval_tree,
+        project_root: &engine.project_root,
+        data_dir: &engine.data_dir,
+        session_dir: &sess_dir,
+        session_mark: &format!("eval-{short_run}-{nonce}"),
+        step_id: Some("tool-eval"),
+        writable_tree: true,
+        config,
+        secrets: &BTreeMap::new(),
+        proxy: None,
+        external_sandbox: engine.external_sandbox,
+        helper_binary: std::env::current_exe().ok(),
+    })
+    .map_err(|e| format!("cannot build confinement: {e}"))?;
+
+    let redactor = yunta_sandbox::env::SecretRedactor::default();
+    let res = run_confined_command(
+        &conf,
+        cmd,
+        &format!("eval-{short_run}-{nonce}"),
+        Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+        effective_inline_limit(config),
+        &redactor,
+    )
+    .await;
+
+    if let Some(tmp_path) = temp_judgment_tree {
+        // best-effort: clean up temporary judgment tree after criterion evaluation.
+        let _ = engine.workspace.remove_tree(&tmp_path);
+    }
+
+    match res {
+        Ok(outcome) => {
+            let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+            let put_res = engine
+                .blobs
+                .put(combined.as_bytes(), MAX_STORED_OUTPUT_BYTES);
+            let output_digest = put_res.ok();
+            Ok(CommandEvalOutcome {
+                passed: outcome.passed,
+                exit_code: outcome.exit_code,
+                distilled: outcome.distilled,
+                output_digest,
+            })
+        }
+        Err(ExecError::TimedOut { secs }) => Ok(CommandEvalOutcome {
+            passed: false,
+            exit_code: None,
+            distilled: format!("command timed out after {secs}s"),
+            output_digest: None,
+        }),
+        Err(ExecError::Sandbox(err)) => Ok(CommandEvalOutcome {
+            passed: false,
+            exit_code: None,
+            distilled: format!("sandbox refused command: {err}"),
+            output_digest: None,
+        }),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+struct AuditedTree {
+    changed: Vec<String>,
+    out_of_scope: Vec<String>,
+    touched_protected: Vec<String>,
+    silencers: Vec<String>,
+}
+
+/// Shared tree-audit helper used by both closing judgment and the live `check` tool.
+#[allow(clippy::too_many_arguments)]
+async fn audit_tree_against_policy(
+    workspace: &yunta_workspace::manager::WorkspaceManager,
+    tree: &Path,
+    base_commit: &str,
+    config: &Config,
+    scope: &[String],
+    current_task: Option<&TaskItem>,
+    accepted_spec: Option<&SpecDocument>,
+    spec_protected_files: &[PathBuf],
+    approved_judge_paths: &BTreeSet<String>,
+) -> Option<AuditedTree> {
+    let (unchanged_spec_files, tampered_spec_files) =
+        classify_spec_files(tree, current_task, accepted_spec).await;
+
+    let mut uncond_patterns = unconditional_protected_patterns(config);
+    for sp in spec_protected_files {
+        if let Ok(rel) = sp.strip_prefix(tree) {
+            uncond_patterns.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    if spec_protected_files.is_empty() {
+        if let (Some(task), Some(spec)) = (current_task, accepted_spec) {
+            if let Some(ts) = spec.tasks.get(&task.id) {
+                for f in &ts.files {
+                    uncond_patterns.push(f.path.clone());
+                }
+            }
+        }
+    }
+    let mut audit_patterns = uncond_patterns.clone();
+    audit_patterns.extend(config.judges.iter().cloned());
+    let approved_list: Vec<String> = approved_judge_paths.iter().cloned().collect();
+    let audit = workspace
+        .audit_tree(tree, base_commit, &audit_patterns)
+        .ok()?;
+
+    let mut touched_protected: Vec<String> = audit
+        .touched_protected
+        .into_iter()
+        .filter(|p| {
+            if unchanged_spec_files.contains(p) {
+                return false;
+            }
+            let is_unconditional =
+                is_hard_protected_path(p) || path_matches_pattern_list(p, &uncond_patterns);
+            if is_unconditional {
+                return true;
+            }
+            !path_matches_pattern_list(p, &approved_list)
+        })
+        .collect();
+    for tampered in tampered_spec_files {
+        if !touched_protected.contains(&tampered) {
+            touched_protected.push(tampered);
+        }
+    }
+    let changed: Vec<String> = audit
+        .modified_files
+        .iter()
+        .chain(audit.untracked_files.iter())
+        .cloned()
+        .collect();
+    let out_of_scope: Vec<String> = changed
+        .iter()
+        .filter(|p| !unchanged_spec_files.contains(p.as_str()) && !path_in_scope_list(p, scope))
+        .cloned()
+        .collect();
+
+    let mut diff_text = workspace
+        .git()
+        .diff_unified(tree, base_commit, None)
+        .unwrap_or_default();
+    // Untracked newly created files are omitted by `git diff`, so synthesize added lines
+    // for every new text file (excluding unchanged engine-materialized spec proofs).
+    for rel in &audit.untracked_files {
+        if unchanged_spec_files.contains(rel.as_str()) {
+            continue;
+        }
+        if let Ok(text) = tokio::fs::read_to_string(tree.join(rel)).await {
+            diff_text.push_str(&format!("\n+++ b/{rel}\n"));
+            for line in text.lines() {
+                diff_text.push('+');
+                diff_text.push_str(line);
+                diff_text.push('\n');
+            }
+        }
+    }
+    let silencers = detect_added_silencers(&diff_text, &config.silencers);
+
+    Some(AuditedTree {
+        changed,
+        out_of_scope,
+        touched_protected,
+        silencers,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_live_check(
+    engine: &EngineRuntimeHandle,
+    run_id: &RunId,
+    node: &NodePath,
+    config: &Config,
+    tree: &Path,
+    base_commit: &str,
+    scope: &[String],
+    writes_tree: bool,
+    current_task: Option<&TaskItem>,
+    plan_self_tasks: Option<&TasksDocument>,
+    accepted_spec: Option<&SpecDocument>,
+    closed_task_guards: &[TaskItem],
+    spec_protected_files: &[PathBuf],
+    node_criteria: &[NodeCriterion],
+    approved_judge_paths: &BTreeSet<String>,
+    filter: Option<&str>,
+) -> Result<Value, String> {
+    let accepted_contested =
+        collect_accepted_contested_criteria(&engine.events_for_run(run_id).unwrap_or_default());
+    let mut specs = Vec::new();
+    let mut gone_checks = Vec::new();
+    if let Some(t) = current_task {
+        specs.extend(task_check_specs(t, config, accepted_spec));
+        gone_checks.extend(task_gone_specs(t));
+    } else if let Some(plan) = plan_self_tasks {
+        for t in &plan.tasks {
+            specs.extend(task_check_specs(t, config, accepted_spec));
+            gone_checks.extend(task_gone_specs(t));
+        }
+    }
+    for (idx, nc) in node_criteria.iter().enumerate() {
+        match nc {
+            NodeCriterion::Cmd { cmd, proves, .. } => specs.push(CheckSpec {
+                id: format!("{node}:c{}", idx + 1),
+                proves: proves.clone(),
+                command: cmd.clone(),
+                is_guard: false,
+                is_compile_fast_fail: false,
+                has_proof_files: false,
+            }),
+            NodeCriterion::Run { run, proves, .. } => {
+                if let Some(def) = config.commands.get(run) {
+                    specs.push(CheckSpec {
+                        id: format!("{node}:c{}", idx + 1),
+                        proves: proves.clone(),
+                        command: def.cmd.clone(),
+                        is_guard: false,
+                        is_compile_fast_fail: false,
+                        has_proof_files: false,
+                    });
+                }
+            }
+            NodeCriterion::Expect { .. } => {}
+        }
+    }
+    if writes_tree {
+        for closed_task in closed_task_guards {
+            for mut spec in task_check_specs(closed_task, config, accepted_spec) {
+                if !is_non_contestable_criterion(&spec.id, spec.is_guard)
+                    && accepted_contested.contains(&spec.id)
+                {
+                    continue;
+                }
+                spec.is_guard = true;
+                specs.push(spec);
+            }
+            for g in task_gone_specs(closed_task) {
+                if !accepted_contested.contains(&g.0) {
+                    gone_checks.push(g);
+                }
+            }
+        }
+        for g in &config.guards {
+            if let Some(def) = config.commands.get(g) {
+                specs.push(CheckSpec {
+                    id: format!("guard:{g}"),
+                    proves: format!("Guard `{g}` passes"),
+                    command: def.cmd.clone(),
+                    is_guard: true,
+                    is_compile_fast_fail: g.as_str().contains("check")
+                        || g.as_str().contains("compile"),
+                    has_proof_files: false,
+                });
+            }
+        }
+    }
+    specs.retain(|s| {
+        is_non_contestable_criterion(&s.id, s.is_guard) || !accepted_contested.contains(&s.id)
+    });
+    gone_checks.retain(|(id, _, _, _)| !accepted_contested.contains(id));
+    if let Some(f) = filter {
+        specs.retain(|s| s.id == f || s.proves.contains(f));
+        gone_checks.retain(|(id, _, _, proves)| id == f || proves.contains(f));
+    }
+
+    let AuditedTree {
+        out_of_scope,
+        touched_protected,
+        silencers,
+        ..
+    } = if writes_tree {
+        audit_tree_against_policy(
+            &engine.workspace,
+            tree,
+            base_commit,
+            config,
+            scope,
+            current_task,
+            accepted_spec,
+            spec_protected_files,
+            approved_judge_paths,
+        )
+        .await
+        .unwrap_or(AuditedTree {
+            changed: Vec::new(),
+            out_of_scope: Vec::new(),
+            touched_protected: Vec::new(),
+            silencers: Vec::new(),
+        })
+    } else {
+        AuditedTree {
+            changed: Vec::new(),
+            out_of_scope: Vec::new(),
+            touched_protected: Vec::new(),
+            silencers: Vec::new(),
+        }
+    };
+
+    let mut verdicts = Vec::new();
+    let mut passed =
+        out_of_scope.is_empty() && touched_protected.is_empty() && silencers.is_empty();
+    if !specs.is_empty() {
+        let short_run = short_run_id(run_id);
+        let nonce = next_temp_nonce();
+        let sess_dir = engine
+            .data_dir
+            .join("r")
+            .join(short_run)
+            .join(format!("live-check-{nonce}"));
+        let conf = build_command_confinement(&CommandConfinementInput {
+            tree,
+            project_root: &engine.project_root,
+            data_dir: &engine.data_dir,
+            session_dir: &sess_dir,
+            session_mark: &format!("chk-{short_run}-{nonce}"),
+            step_id: Some("check"),
+            writable_tree: true,
+            config,
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            external_sandbox: engine.external_sandbox,
+            helper_binary: std::env::current_exe().ok(),
+        })
+        .map_err(|e| e.to_string())?;
+        let redactor = yunta_sandbox::env::SecretRedactor::default();
+        let report = judge_phase(
+            JudgmentPhase::Work,
+            &specs,
+            &conf,
+            &JudgeOptions {
+                session_mark: &format!("chk-{short_run}-{nonce}"),
+                timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                inline_limit: effective_inline_limit(config),
+                redactor: &redactor,
+                clone_ms: 0,
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        passed = passed && report.passed;
+        for v in report.verdicts {
+            verdicts.push(json!({
+                "id": v.id,
+                "proves": v.proves,
+                "status": v.status,
+                "output": v.distilled_output,
+            }));
+        }
+    }
+    for (id, needle, glob_pat, proves) in gone_checks {
+        if evaluate_gone_criterion(tree, &needle, &glob_pat) {
+            passed = false;
+            verdicts.push(json!({
+                "id": id,
+                "proves": proves,
+                "status": CheckStatus::Red,
+                "output": format!("`{needle}` still present in `{glob_pat}`"),
+            }));
+        } else {
+            verdicts.push(json!({
+                "id": id,
+                "proves": proves,
+                "status": CheckStatus::Green,
+                "output": "",
+            }));
+        }
+    }
+
+    Ok(json!({
+        "passed": passed,
+        "verdicts": verdicts,
+        "out_of_scope": out_of_scope,
+        "touched_protected": touched_protected,
+        "silencers": silencers,
+    }))
+}
+
+pub(crate) fn task_check_specs(
+    task: &TaskItem,
+    config: &Config,
+    accepted_spec: Option<&SpecDocument>,
+) -> Vec<CheckSpec> {
+    let mut specs = Vec::new();
+    for (idx, c) in task.criteria.iter().enumerate() {
+        match c {
+            TaskCriterion::Cmd {
+                cmd,
+                proves,
+                proof,
+                guard,
+                ..
+            } => specs.push(CheckSpec {
+                id: format!("task:{}:c{}", task.id, idx + 1),
+                proves: proves.clone(),
+                command: cmd.clone(),
+                is_guard: *guard,
+                is_compile_fast_fail: false,
+                has_proof_files: !proof.is_empty(),
+            }),
+            TaskCriterion::Run {
+                run,
+                proves,
+                proof,
+                guard,
+                ..
+            } => {
+                if let Some(def) = config.commands.get(run) {
+                    specs.push(CheckSpec {
+                        id: format!("task:{}:c{}", task.id, idx + 1),
+                        proves: proves.clone(),
+                        command: def.cmd.clone(),
+                        is_guard: *guard,
+                        is_compile_fast_fail: false,
+                        has_proof_files: !proof.is_empty(),
+                    });
+                }
+            }
+            TaskCriterion::Gone { .. } => {}
+        }
+    }
+    if let Some(spec) = accepted_spec {
+        if let Some(tspec) = spec.tasks.get(&task.id) {
+            for (idx, t) in tspec.tests.iter().enumerate() {
+                specs.push(CheckSpec {
+                    id: format!("spec:{}:t{}", task.id, idx + 1),
+                    proves: t.proves.clone(),
+                    command: t.cmd.clone(),
+                    is_guard: false,
+                    is_compile_fast_fail: false,
+                    has_proof_files: !tspec.files.is_empty(),
+                });
+            }
+        }
+    }
+    specs
+}
+
+/// Classifies engine-materialized `spec` proof files for `current_task` into unchanged files
+/// (matching the accepted [`SpecDocument`] byte-for-byte, exempt from self-blocking protected/scope
+/// audits) and tampered or missing files (which must fail with `Failure::Protected`).
+async fn classify_spec_files(
+    tree: &Path,
+    current_task: Option<&TaskItem>,
+    accepted_spec: Option<&SpecDocument>,
+) -> (BTreeSet<String>, Vec<String>) {
+    let mut unchanged = BTreeSet::new();
+    let mut tampered = Vec::new();
+    if let (Some(task), Some(spec)) = (current_task, accepted_spec) {
+        if let Some(tspec) = spec.tasks.get(&task.id) {
+            for f in &tspec.files {
+                let rel = f.path.trim().trim_start_matches("./").replace('\\', "/");
+                match tokio::fs::read_to_string(tree.join(&rel)).await {
+                    Ok(actual) if actual == f.content => {
+                        unchanged.insert(rel);
+                    }
+                    _ => {
+                        tampered.push(rel);
+                    }
+                }
+            }
+        }
+    }
+    (unchanged, tampered)
+}
+
+fn task_proof_specs(
+    task: &TaskItem,
+    config: &Config,
+    accepted_spec: Option<&SpecDocument>,
+) -> Vec<(CheckSpec, Vec<String>)> {
+    let mut out = Vec::new();
+    for (idx, c) in task.criteria.iter().enumerate() {
+        match c {
+            TaskCriterion::Cmd {
+                cmd,
+                proves,
+                proof,
+                guard,
+                ..
+            } if !*guard => out.push((
+                CheckSpec {
+                    id: format!("task:{}:c{}", task.id, idx + 1),
+                    proves: proves.clone(),
+                    command: cmd.clone(),
+                    is_guard: false,
+                    is_compile_fast_fail: false,
+                    has_proof_files: !proof.is_empty(),
+                },
+                proof.clone(),
+            )),
+            TaskCriterion::Run {
+                run,
+                proves,
+                proof,
+                guard,
+                ..
+            } if !*guard => {
+                if let Some(def) = config.commands.get(run) {
+                    out.push((
+                        CheckSpec {
+                            id: format!("task:{}:c{}", task.id, idx + 1),
+                            proves: proves.clone(),
+                            command: def.cmd.clone(),
+                            is_guard: false,
+                            is_compile_fast_fail: false,
+                            has_proof_files: !proof.is_empty(),
+                        },
+                        proof.clone(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(spec) = accepted_spec {
+        if let Some(tspec) = spec.tasks.get(&task.id) {
+            let files: Vec<String> = tspec.files.iter().map(|f| f.path.clone()).collect();
+            for (idx, t) in tspec.tests.iter().enumerate() {
+                out.push((
+                    CheckSpec {
+                        id: format!("spec:{}:t{}", task.id, idx + 1),
+                        proves: t.proves.clone(),
+                        command: t.cmd.clone(),
+                        is_guard: false,
+                        is_compile_fast_fail: false,
+                        has_proof_files: !files.is_empty(),
+                    },
+                    files.clone(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn task_gone_specs(task: &TaskItem) -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    for (idx, c) in task.criteria.iter().enumerate() {
+        if let TaskCriterion::Gone {
+            gone,
+            in_glob,
+            proves,
+        } = c
+        {
+            out.push((
+                format!("task:{}:gone{}", task.id, idx + 1),
+                gone.clone(),
+                in_glob.clone(),
+                proves.clone(),
+            ));
+        }
+    }
+    out
+}
+
+pub(crate) fn collect_findings_json(
+    engine: &EngineRuntimeHandle,
+    run_id: &RunId,
+    include_closed: bool,
+) -> Vec<Value> {
+    let Ok(events) = engine.events_for_run(run_id) else {
+        return Vec::new();
+    };
+    let mut map: BTreeMap<String, Value> = BTreeMap::new();
+    for ev in &events {
+        match &ev.body {
+            EventBody::FindingPosted {
+                id,
+                node,
+                severity,
+                title,
+                location,
+            } => {
+                map.insert(
+                    id.to_string(),
+                    json!({
+                        "id": id.as_str(),
+                        "node": node.as_str(),
+                        "severity": severity,
+                        "title": title,
+                        "location": location,
+                        "detail": "",
+                        "status": "open",
+                    }),
+                );
+            }
+            EventBody::FindingUpdated { id, detail } => {
+                if let Some(entry) = map.get_mut(id.as_str()) {
+                    entry["detail"] = json!(detail);
+                }
+            }
+            EventBody::FindingWithdrawn { id, reason } => {
+                if let Some(entry) = map.get_mut(id.as_str()) {
+                    entry["status"] = json!("withdrawn");
+                    entry["reason"] = json!(reason);
+                }
+            }
+            EventBody::FindingSettled { id, how } => {
+                if let Some(entry) = map.get_mut(id.as_str()) {
+                    entry["status"] = json!("settled");
+                    entry["how"] = json!(how);
+                }
+            }
+            _ => {}
+        }
+    }
+    map.into_values()
+        .filter(|v| include_closed || v.get("status").and_then(Value::as_str) == Some("open"))
+        .collect()
+}

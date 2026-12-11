@@ -1,0 +1,1524 @@
+//! Real `Step::RunAgent` execution loop and core confined session driver:
+//! per-session proxy & 17-tool Unix server, live provider streaming, token cap
+//! enforcement, cross-provider `quota_exhausted` handover, and closing judgment.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use yunta_contract::rules::{refusal, RuleId};
+use yunta_contract::tools::{tools_for_session, RunTool, SessionNodeKind, SessionToolContext};
+use yunta_domain::check::CheckedWorkflow;
+use yunta_domain::config::LoadsPolicy;
+use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
+use yunta_domain::event::{
+    Actor, Event, EventBody, Failure, SessionFailureCause as DomainSessionFailureCause,
+    StopReason as RunStopReason,
+};
+use yunta_domain::fold::RunState;
+use yunta_domain::id::{
+    Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, SessionId, StepId, StepKind,
+};
+use yunta_domain::workflow::{NodeCriterion, NodeKind, OutputType, PermissionsMode};
+use yunta_exec::prompt::HandoverDigest;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::KnowledgeResolveParams;
+use yunta_protocol::views::VoiceMessage;
+use yunta_providers::port::{
+    DefaultPolicyBroker, PolicyBroker, Session, SessionEnd, SessionEvent, SessionFailureCause,
+    SessionSpec, StopReason as ProviderStopReason, Turn, Usage,
+};
+use yunta_providers::skills::SkillSpec;
+use yunta_sandbox::hardlink::verify_no_hardlink_aliases;
+use yunta_sandbox::proxy::EgressProxy;
+
+use crate::engine::Engine;
+use crate::exec_loop::closing::{
+    collect_findings_json, effective_session_scope, eval_criterion_command,
+    evaluate_closing_judgment, run_live_check, ClosingVerdict,
+};
+use crate::exec_loop::confinement::{
+    bind_session_proxy, build_session_confinement, expand_protected_paths_with_judges,
+    resolve_declared_secrets, unconditional_protected_patterns, SessionConfinementInput,
+};
+use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
+use crate::exec_loop::prompt::{
+    build_compiled_visit_prompt, build_handover_digest, build_system_rules, collect_carried_notes,
+    collect_recommended_gate_menus, collect_resolved_parked_context, latest_plan_and_spec,
+    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
+    resolve_scope_patterns, ResolvedRunner,
+};
+use crate::exec_loop::{
+    collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
+    join_all_concurrent, next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
+};
+use crate::tools::session_handler::{
+    CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
+};
+use crate::tools::RunToolServer;
+
+/// Maximum extra steering turns honored inside a single session visit before capping.
+const MAX_STEERING_TURNS: u32 = 16;
+
+/// Safe upper bound on Unix domain socket path bytes (staying below macOS `SUN_LEN` = 104).
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
+
+/// Milliseconds per second used when parsing relative `retry-after` hints.
+const MS_PER_SECOND: i64 = 1_000;
+/// Milliseconds per minute used when parsing relative `retry-after` hints.
+const MS_PER_MINUTE: i64 = 60_000;
+/// Milliseconds per hour used when parsing relative `retry-after` hints.
+const MS_PER_HOUR: i64 = 3_600_000;
+/// Threshold above which a bare integer `come_back_at` value is treated as epoch milliseconds
+/// rather than a relative duration in seconds.
+const EPOCH_MS_THRESHOLD: i64 = 1_000_000_000_000;
+
+fn parse_retry_after_timestamp(
+    raw: &str,
+    now: yunta_domain::id::Timestamp,
+) -> yunta_domain::id::Timestamp {
+    let trimmed = raw.trim();
+    if let Some(secs) = trimmed
+        .strip_suffix('s')
+        .or_else(|| trimmed.strip_suffix('S'))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        return yunta_domain::id::Timestamp::from_millis(
+            now.as_millis()
+                .saturating_add(secs.max(0).saturating_mul(MS_PER_SECOND)),
+        );
+    }
+    if let Some(mins) = trimmed
+        .strip_suffix('m')
+        .or_else(|| trimmed.strip_suffix('M'))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        return yunta_domain::id::Timestamp::from_millis(
+            now.as_millis()
+                .saturating_add(mins.max(0).saturating_mul(MS_PER_MINUTE)),
+        );
+    }
+    if let Some(hours) = trimmed
+        .strip_suffix('h')
+        .or_else(|| trimmed.strip_suffix('H'))
+        .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        return yunta_domain::id::Timestamp::from_millis(
+            now.as_millis()
+                .saturating_add(hours.max(0).saturating_mul(MS_PER_HOUR)),
+        );
+    }
+    if let Ok(num) = trimmed.parse::<i64>() {
+        if num >= EPOCH_MS_THRESHOLD {
+            return yunta_domain::id::Timestamp::from_millis(num);
+        }
+        return yunta_domain::id::Timestamp::from_millis(
+            now.as_millis()
+                .saturating_add(num.max(0).saturating_mul(MS_PER_SECOND)),
+        );
+    }
+    now
+}
+
+/// Executes `Step::RunAgent` with confined session(s), voice streaming, fallback handover,
+/// context reads, skill delivery, notes enforcement, and closing judgment.
+pub async fn execute_run_agent(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+    node: NodePath,
+    visit: u32,
+) -> Result<bool, ProtocolError> {
+    let wf_node = NodeId::parse(node.as_str())
+        .ok()
+        .and_then(|nid| checked.workflow.nodes.get(&nid))
+        .ok_or_else(|| ProtocolError::not_found("node", node.as_str()))?;
+    let NodeKind::Agent(agent_node) = &wf_node.kind else {
+        return Err(ProtocolError::invalid(
+            "node_kind",
+            format!("node `{node}` is not an agent node"),
+        ));
+    };
+
+    let base_commit = state.head_commit.clone();
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::NodeStarted {
+            node: node.clone(),
+            visit,
+            base_commit: base_commit.clone(),
+            reads: Vec::new(),
+            owed_by_route: None,
+            run_changed_digest: None,
+        },
+    )?;
+
+    let writes_tree = agent_node.permissions == PermissionsMode::Edit;
+    ensure_run_tree_leased(engine, run_id, state, &node, writes_tree)?;
+    let tree = engine.resolve_tree_for_run(run_id);
+
+    let prompt_body = load_and_render_prompt(
+        engine,
+        run_id,
+        state,
+        checked,
+        agent_node.prompt.as_ref(),
+        None,
+    );
+    let run_changed = compute_run_changed_paths(engine, &tree, &state.base_sha);
+    let scope_patterns = resolve_scope_patterns(
+        agent_node.scope.as_ref().map(|(_, s)| s),
+        &state.config,
+        &run_changed,
+    );
+    let (granted_scope, decision_resolutions) =
+        collect_resolved_parked_context(engine, events, &node);
+    let recommended_gate_menus = collect_recommended_gate_menus(&checked.workflow, node.as_str());
+    let carried_notes = collect_carried_notes(engine, events, &node, None);
+    let (accepted_plan, accepted_spec) = latest_plan_and_spec(engine, events);
+    let context_sections = resolve_context_reads(
+        engine,
+        run_id,
+        state,
+        events,
+        checked,
+        &tree,
+        &agent_node.context,
+        None,
+    )
+    .await;
+    let skills = load_node_skills(engine, state, checked, &agent_node.skills, None);
+    let load_person_config = agent_node
+        .loads
+        .or(checked.workflow.defaults.loads)
+        .unwrap_or(state.config.default_loads)
+        == LoadsPolicy::Person;
+    let mcp_hosts: Vec<String> = agent_node
+        .mcp
+        .iter()
+        .filter_map(|m| state.config.mcp.get(m))
+        .flat_map(|cfg| cfg.hosts.iter().cloned())
+        .collect();
+    let mut secrets = agent_node.secrets.clone();
+    for m in &agent_node.mcp {
+        if let Some(mcfg) = state.config.mcp.get(m) {
+            secrets.extend(mcfg.secrets.iter().cloned());
+        }
+    }
+    let closed_task_guards = collect_closed_tasks_from_events(events, accepted_plan.as_ref());
+    // Agent nodes (including `scope: tree` nodes such as `fix-findings`) never receive write
+    // exemptions for `config.judges`; only planners inspect `run_approved_judge_paths` for `submit`.
+    let run_approved_judge_paths = collect_approved_judge_paths(events);
+    let declared_outputs: BTreeMap<OutputName, OutputType> =
+        wf_node.declared_outputs().into_iter().collect();
+
+    // Multi-runner read-only agent node (`runners: [a, b, ...]`) launches one confined
+    // session per declared runner concurrently over the shared read-only tree.
+    if agent_node.runners.len() > 1 {
+        let futs: Vec<_> = agent_node
+            .runners
+            .iter()
+            .map(|runner_name| {
+                let chain = resolve_runner_chain(state, events, Some(runner_name));
+                run_confined_session(
+                    engine,
+                    SessionInvocation {
+                        run_id: run_id.clone(),
+                        state: state.clone(),
+                        checked: checked.clone(),
+                        node: node.clone(),
+                        visit,
+                        node_kind: SessionNodeKind::Agent,
+                        permissions: agent_node.permissions,
+                        scope_patterns: scope_patterns.clone(),
+                        granted_scope: granted_scope.clone(),
+                        tree: tree.clone(),
+                        base_commit: base_commit.clone(),
+                        runners: chain,
+                        prompt_body: prompt_body.clone(),
+                        context_sections: context_sections.clone(),
+                        decision_resolutions: decision_resolutions.clone(),
+                        declared_outputs: declared_outputs.clone(),
+                        plan_self: false,
+                        current_task: None,
+                        accepted_plan: accepted_plan.clone(),
+                        accepted_spec: accepted_spec.clone(),
+                        recommended_gate_menus: recommended_gate_menus.clone(),
+                        node_criteria: agent_node.criteria.clone(),
+                        carried_notes: carried_notes.clone(),
+                        max_attempts: agent_node.attempts.max(1),
+                        network: agent_node.network.clone(),
+                        secrets: secrets.clone(),
+                        mcp_hosts: mcp_hosts.clone(),
+                        skills: skills.clone(),
+                        load_person_config,
+                        max_weighted_tokens: agent_node.max_weighted_tokens,
+                        spec_protected_files: Vec::new(),
+                        closed_task_guards: Vec::new(),
+                        approved_judge_paths: BTreeSet::new(),
+                        run_approved_judge_paths: run_approved_judge_paths.clone(),
+                        keep_open_for_integration: false,
+                    },
+                )
+            })
+            .collect();
+        let outcomes = join_all_concurrent(futs).await;
+        let mut merged_outputs = BTreeMap::new();
+        for res in outcomes {
+            match res? {
+                VisitOutcome::Finished { outputs, .. } => {
+                    merged_outputs.extend(outputs);
+                }
+                VisitOutcome::Parked => return Ok(true),
+                VisitOutcome::Stopped(reason) => {
+                    emit_run_stopped(engine, run_id, reason)?;
+                    return Ok(true);
+                }
+                VisitOutcome::Failed(failure) => {
+                    engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure,
+                            retry_at: None,
+                        },
+                    )?;
+                    return Ok(false);
+                }
+            }
+        }
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::NodeFinished {
+                node,
+                visit,
+                outputs: merged_outputs,
+            },
+        )?;
+        return Ok(false);
+    }
+
+    let runners = resolve_runner_chain(
+        state,
+        events,
+        agent_node
+            .runner
+            .as_ref()
+            .or_else(|| agent_node.runners.first())
+            .or(checked.workflow.defaults.runner.as_ref()),
+    );
+
+    let outcome = run_confined_session(
+        engine,
+        SessionInvocation {
+            run_id: run_id.clone(),
+            state: state.clone(),
+            checked: checked.clone(),
+            node: node.clone(),
+            visit,
+            node_kind: SessionNodeKind::Agent,
+            permissions: agent_node.permissions,
+            scope_patterns,
+            granted_scope,
+            tree: tree.clone(),
+            base_commit: base_commit.clone(),
+            runners,
+            prompt_body,
+            context_sections,
+            decision_resolutions,
+            declared_outputs,
+            plan_self: false,
+            current_task: None,
+            accepted_plan,
+            accepted_spec,
+            recommended_gate_menus,
+            node_criteria: agent_node.criteria.clone(),
+            carried_notes,
+            max_attempts: agent_node.attempts.max(1),
+            network: agent_node.network.clone(),
+            secrets,
+            mcp_hosts,
+            skills,
+            load_person_config,
+            max_weighted_tokens: agent_node.max_weighted_tokens,
+            spec_protected_files: Vec::new(),
+            closed_task_guards,
+            approved_judge_paths: BTreeSet::new(),
+            run_approved_judge_paths,
+            keep_open_for_integration: false,
+        },
+    )
+    .await?;
+
+    match outcome {
+        VisitOutcome::Finished {
+            outputs,
+            commit_sha,
+            live_session,
+        } => {
+            if let Some(open) = live_session {
+                open.close(engine).await?;
+            }
+            if let Some(sha) = commit_sha {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::CommitRecorded {
+                        sha,
+                        node: node.clone(),
+                        task: None,
+                        step: StepId::derive(&node, visit, None, StepKind::Commit, 1),
+                    },
+                )?;
+            }
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFinished {
+                    node,
+                    visit,
+                    outputs,
+                },
+            )?;
+            Ok(false)
+        }
+        VisitOutcome::Parked => Ok(true),
+        VisitOutcome::Stopped(reason) => {
+            emit_run_stopped(engine, run_id, reason)?;
+            Ok(true)
+        }
+        VisitOutcome::Failed(failure) => {
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node,
+                    visit,
+                    failure,
+                    retry_at: None,
+                },
+            )?;
+            Ok(false)
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionInvocation {
+    pub(crate) run_id: RunId,
+    pub(crate) state: RunState,
+    pub(crate) checked: CheckedWorkflow,
+    pub(crate) node: NodePath,
+    pub(crate) visit: u32,
+    pub(crate) node_kind: SessionNodeKind,
+    pub(crate) permissions: PermissionsMode,
+    pub(crate) scope_patterns: Vec<String>,
+    /// Prior `ScopeDecided` grants carried across retries/visits, preserved even under `plan: self`.
+    pub(crate) granted_scope: Vec<String>,
+    pub(crate) tree: PathBuf,
+    pub(crate) base_commit: String,
+    pub(crate) runners: Vec<ResolvedRunner>,
+    pub(crate) prompt_body: String,
+    pub(crate) context_sections: String,
+    pub(crate) decision_resolutions: Vec<String>,
+    pub(crate) declared_outputs: BTreeMap<OutputName, OutputType>,
+    pub(crate) plan_self: bool,
+    pub(crate) current_task: Option<TaskItem>,
+    pub(crate) accepted_plan: Option<TasksDocument>,
+    pub(crate) accepted_spec: Option<SpecDocument>,
+    pub(crate) recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
+    pub(crate) node_criteria: Vec<NodeCriterion>,
+    pub(crate) carried_notes: Vec<CarriedNoteInfo>,
+    pub(crate) max_attempts: u32,
+    pub(crate) network: Option<yunta_domain::workflow::NetworkSpec>,
+    pub(crate) secrets: Vec<yunta_domain::id::SecretName>,
+    pub(crate) mcp_hosts: Vec<String>,
+    pub(crate) skills: Vec<SkillSpec>,
+    pub(crate) load_person_config: bool,
+    pub(crate) max_weighted_tokens: Option<u64>,
+    pub(crate) spec_protected_files: Vec<PathBuf>,
+    pub(crate) closed_task_guards: Vec<TaskItem>,
+    /// Exact judge paths permitted for writes during this session (empty for non-task agent nodes).
+    pub(crate) approved_judge_paths: BTreeSet<String>,
+    /// Run-level judge paths already approved via `JudgeChange` (used by planners during `submit`).
+    pub(crate) run_approved_judge_paths: BTreeSet<String>,
+    pub(crate) keep_open_for_integration: bool,
+}
+
+fn collect_closed_tasks_from_events(
+    events: &[Event],
+    plan: Option<&TasksDocument>,
+) -> Vec<TaskItem> {
+    let Some(plan) = plan else {
+        return Vec::new();
+    };
+    let mut closed_ids: BTreeSet<String> = BTreeSet::new();
+    for ev in events {
+        match &ev.body {
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks,
+                ..
+            } => {
+                closed_ids.clear();
+            }
+            EventBody::TaskClosed {
+                task, passed: true, ..
+            } => {
+                closed_ids.insert(task.to_string());
+            }
+            _ => {}
+        }
+    }
+    plan.tasks
+        .iter()
+        .filter(|t| closed_ids.contains(t.id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Live confined task session kept open across cherry-pick and integration judgment so
+/// merge conflicts or integration regressions can be repaired in-session with warm context.
+pub(crate) struct OpenTaskSession {
+    pub(crate) inv: SessionInvocation,
+    session_id: SessionId,
+    runner_name: String,
+    writes_tree: bool,
+    session: Session,
+    proxy: Option<EgressProxy>,
+    _tool_server: RunToolServer,
+    tool_state: Arc<Mutex<SessionToolState>>,
+    steer_inbox: Arc<Mutex<VecDeque<(String, Digest, bool)>>>,
+    turn_ordinal: u32,
+    attempt: u32,
+    steering_turns: u32,
+    session_usage: Usage,
+    run_token_cap: u64,
+    session_token_cap: u64,
+    voice_seq: u64,
+    last_response_text: String,
+    last_green_criteria: Vec<String>,
+    last_red_criteria: Vec<String>,
+}
+
+fn live_run_weighted_tokens(engine: &Engine, run_id: &RunId, fallback: u64) -> u64 {
+    engine
+        .events_for_run(run_id)
+        .map(|evs| {
+            evs.iter().fold(0u64, |acc, ev| match &ev.body {
+                EventBody::TurnFinished { usage, .. } => acc.saturating_add(usage.weighted_tokens),
+                _ => acc,
+            })
+        })
+        .unwrap_or(fallback)
+}
+
+impl OpenTaskSession {
+    fn check_token_caps(
+        &self,
+        engine: &Engine,
+        in_flight_turn_weighted: u64,
+    ) -> Option<SessionFailureCause> {
+        let sess_used = self.session_usage.weighted_tokens;
+        if self.session_token_cap > 0 && sess_used > self.session_token_cap {
+            return Some(SessionFailureCause::CapExceeded {
+                cap: "tokens".to_string(),
+                used: sess_used,
+                limit: self.session_token_cap,
+            });
+        }
+        let persisted_run_used = live_run_weighted_tokens(
+            engine,
+            &self.inv.run_id,
+            self.inv.state.tokens.weighted_tokens,
+        );
+        let run_used = persisted_run_used.saturating_add(in_flight_turn_weighted);
+        if self.run_token_cap > 0 && run_used > self.run_token_cap {
+            return Some(SessionFailureCause::CapExceeded {
+                cap: "tokens".to_string(),
+                used: run_used,
+                limit: self.run_token_cap,
+            });
+        }
+        None
+    }
+
+    /// Drives provider turns starting from `initial_prompt` until closing judgment passes,
+    /// the session parks, attempts exhaust, or a fallback-eligible failure occurs.
+    pub(crate) async fn drive_turns(
+        &mut self,
+        engine: &Engine,
+        initial_prompt: String,
+        max_closing_attempts: u32,
+    ) -> Result<(Option<SessionFailureCause>, Option<VisitOutcome>), ProtocolError> {
+        let mut next_turn_prompt = initial_prompt;
+        let mut local_attempts = 0u32;
+
+        loop {
+            self.turn_ordinal = self.turn_ordinal.saturating_add(1);
+            let drained_steers: Vec<(String, Digest)> = self
+                .steer_inbox
+                .lock()
+                .map(|mut q| {
+                    q.drain(..)
+                        .filter(|(m, _, _)| !m.trim().is_empty())
+                        .map(|(m, d, _)| (m, d))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut turn_prompt = next_turn_prompt.clone();
+            let mut carried_digests = Vec::with_capacity(drained_steers.len());
+            if !drained_steers.is_empty() {
+                turn_prompt.push_str("\n\n### Person Steering Messages\n");
+                for (m, d) in drained_steers {
+                    turn_prompt.push_str("- ");
+                    turn_prompt.push_str(&m);
+                    turn_prompt.push('\n');
+                    carried_digests.push(d);
+                }
+            }
+            let step = StepId::derive(
+                &self.inv.node,
+                self.inv.visit,
+                self.inv.current_task.as_ref().map(|t| &t.id),
+                StepKind::Turn,
+                self.turn_ordinal,
+            );
+            engine.append_next_event(
+                &self.inv.run_id,
+                Actor::engine(),
+                EventBody::TurnStarted {
+                    session: self.session_id.clone(),
+                    step,
+                    carried_messages: carried_digests,
+                },
+            )?;
+
+            if let Err(err) = self
+                .session
+                .control
+                .send(Turn {
+                    id: format!("turn-{}", self.turn_ordinal),
+                    prompt: turn_prompt,
+                })
+                .await
+            {
+                return Ok((
+                    None,
+                    Some(VisitOutcome::Failed(Failure::Session {
+                        cause: DomainSessionFailureCause::RefusedFinal {
+                            detail: format!("cannot send turn to `{}`: {err}", self.runner_name),
+                        },
+                    })),
+                ));
+            }
+
+            let mut turn_usage = Usage::default();
+            let mut turn_stop: Option<ProviderStopReason> = None;
+            let mut terminal_fail: Option<SessionFailureCause> = None;
+
+            while let Some(ev) = self.session.events.recv().await {
+                match ev {
+                    SessionEvent::Voice { delta } => {
+                        self.voice_seq = self.voice_seq.saturating_add(1);
+                        engine.emit_voice(VoiceMessage {
+                            run_id: self.inv.run_id.clone(),
+                            session_id: self.session_id.clone(),
+                            seq: self.voice_seq,
+                            kind: "voice".to_string(),
+                            text: delta,
+                        });
+                    }
+                    SessionEvent::ToolActivity {
+                        tool,
+                        phase,
+                        detail,
+                        ..
+                    } => {
+                        self.voice_seq = self.voice_seq.saturating_add(1);
+                        let phase_label = match phase {
+                            yunta_providers::port::ToolPhase::Started => "started",
+                            yunta_providers::port::ToolPhase::Finished { is_error: true } => {
+                                "error"
+                            }
+                            yunta_providers::port::ToolPhase::Finished { is_error: false } => {
+                                "finished"
+                            }
+                        };
+                        let txt = format!(
+                            "{tool} ({phase_label}){}",
+                            detail.map(|d| format!(": {d}")).unwrap_or_default()
+                        );
+                        engine.emit_voice(VoiceMessage {
+                            run_id: self.inv.run_id.clone(),
+                            session_id: self.session_id.clone(),
+                            seq: self.voice_seq,
+                            kind: "tool".to_string(),
+                            text: txt,
+                        });
+                    }
+                    SessionEvent::Usage(u) => {
+                        turn_usage.saturating_add_assign(u);
+                        self.session_usage.saturating_add_assign(u);
+                        if terminal_fail.is_none() {
+                            if let Some(cap_fail) =
+                                self.check_token_caps(engine, turn_usage.weighted_tokens)
+                            {
+                                // best-effort: signal interrupt to provider when token cap is reached.
+                                let _ = self.session.control.interrupt().await;
+                                terminal_fail = Some(cap_fail);
+                            }
+                        }
+                    }
+                    SessionEvent::CapabilityDegraded(deg) => {
+                        // best-effort: record advisory capability degradation event.
+                        let _ = engine.append_next_event(
+                            &self.inv.run_id,
+                            Actor::engine(),
+                            EventBody::CapabilityDegraded {
+                                session: self.session_id.clone(),
+                                capability: deg.capability,
+                                why: deg.reason,
+                            },
+                        );
+                    }
+                    SessionEvent::Notice { .. } | SessionEvent::Permission { .. } => {}
+                    SessionEvent::TurnEnded {
+                        stop_reason,
+                        usage,
+                        response_text,
+                        ..
+                    } => {
+                        if let Some(u) = usage {
+                            if turn_usage.is_zero() {
+                                turn_usage.saturating_add_assign(u);
+                                self.session_usage.saturating_add_assign(u);
+                            }
+                        }
+                        if terminal_fail.is_none() {
+                            if let Some(cap_fail) =
+                                self.check_token_caps(engine, turn_usage.weighted_tokens)
+                            {
+                                terminal_fail = Some(cap_fail);
+                            }
+                        }
+                        self.last_response_text = response_text;
+                        turn_stop = Some(stop_reason);
+                        break;
+                    }
+                    SessionEvent::Ended(end) => {
+                        if let SessionEnd::Failed(cause) = end {
+                            if terminal_fail.is_none() {
+                                terminal_fail = Some(cause);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let stop_str = match &turn_stop {
+                Some(ProviderStopReason::EndTurn) => "end_turn".to_string(),
+                Some(ProviderStopReason::Interrupted) => "interrupted".to_string(),
+                Some(ProviderStopReason::MaxTokens) => "max_tokens".to_string(),
+                Some(ProviderStopReason::Error { message }) => format!("error: {message}"),
+                None => "ended".to_string(),
+            };
+            engine.append_next_event(
+                &self.inv.run_id,
+                Actor::engine(),
+                EventBody::TurnFinished {
+                    session: self.session_id.clone(),
+                    usage: turn_usage.to_token_totals(),
+                    stop_reason: stop_str,
+                },
+            )?;
+
+            if terminal_fail.is_none() {
+                while let Ok(buffered) = self.session.events.try_recv() {
+                    if let SessionEvent::Ended(SessionEnd::Failed(cause)) = buffered {
+                        terminal_fail = Some(cause);
+                        break;
+                    }
+                }
+            }
+            if terminal_fail.is_none() {
+                if let Some(ProviderStopReason::Error { message }) = &turn_stop {
+                    terminal_fail = Some(yunta_providers::port::classify_provider_error(message));
+                } else if turn_stop.is_none() {
+                    terminal_fail = Some(SessionFailureCause::Died {
+                        exit_code: None,
+                        stderr_tail: "provider session ended before completing turn".to_string(),
+                    });
+                }
+            }
+
+            if let Some(cause) = terminal_fail {
+                match cause {
+                    SessionFailureCause::QuotaExhausted { .. }
+                    | SessionFailureCause::RefusedAuthentication { .. } => {
+                        return Ok((Some(cause), None));
+                    }
+                    SessionFailureCause::Limit { come_back_at, .. } => {
+                        let now = engine.now();
+                        let ts = come_back_at
+                            .as_deref()
+                            .map(|s| parse_retry_after_timestamp(s, now))
+                            .unwrap_or(now);
+                        return Ok((
+                            None,
+                            Some(VisitOutcome::Stopped(RunStopReason::ProviderLimit {
+                                come_back_at: ts,
+                            })),
+                        ));
+                    }
+                    SessionFailureCause::CapExceeded { cap, used, limit } => {
+                        let kind = match cap.as_str() {
+                            "wall_time" => yunta_domain::event::CapKind::WallTime,
+                            "memory" => yunta_domain::event::CapKind::Memory,
+                            "processes" => yunta_domain::event::CapKind::Processes,
+                            "disk" => yunta_domain::event::CapKind::Disk,
+                            "visits" => yunta_domain::event::CapKind::Visits,
+                            "depth" => yunta_domain::event::CapKind::Depth,
+                            _ => yunta_domain::event::CapKind::Tokens,
+                        };
+                        return Ok((
+                            None,
+                            Some(VisitOutcome::Failed(Failure::Cap {
+                                cap: kind,
+                                used,
+                                allowed: limit,
+                            })),
+                        ));
+                    }
+                    other => {
+                        let domain_cause = match other {
+                            SessionFailureCause::Silent => DomainSessionFailureCause::Silent,
+                            SessionFailureCause::Died {
+                                exit_code,
+                                stderr_tail,
+                            } => {
+                                if stderr_tail.is_empty() {
+                                    DomainSessionFailureCause::Died
+                                } else {
+                                    let code_str = exit_code
+                                        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+                                    DomainSessionFailureCause::RefusedFinal {
+                                        detail: format!(
+                                            "process exited (code {code_str}): {stderr_tail}"
+                                        ),
+                                    }
+                                }
+                            }
+                            SessionFailureCause::ProtocolError { message } => {
+                                DomainSessionFailureCause::RefusedFinal { detail: message }
+                            }
+                            _ => DomainSessionFailureCause::Died,
+                        };
+                        return Ok((
+                            None,
+                            Some(VisitOutcome::Failed(Failure::Session {
+                                cause: domain_cause,
+                            })),
+                        ));
+                    }
+                }
+            }
+
+            if self
+                .tool_state
+                .lock()
+                .ok()
+                .and_then(|g| g.parked_decision.clone())
+                .is_some()
+            {
+                return Ok((None, Some(VisitOutcome::Parked)));
+            }
+
+            let has_queued_steer = self
+                .steer_inbox
+                .lock()
+                .map(|q| !q.is_empty())
+                .unwrap_or(false);
+            if (matches!(turn_stop, Some(ProviderStopReason::Interrupted)) || has_queued_steer)
+                && self.steering_turns < MAX_STEERING_TURNS
+            {
+                self.steering_turns = self.steering_turns.saturating_add(1);
+                if has_queued_steer {
+                    next_turn_prompt =
+                        "Continue based on the person steering messages below.".to_string();
+                    continue;
+                }
+                if matches!(turn_stop, Some(ProviderStopReason::Interrupted)) {
+                    next_turn_prompt =
+                        "Your previous turn was interrupted. Wait for or follow updated instructions and complete the visit."
+                            .to_string();
+                    continue;
+                }
+            }
+            if matches!(turn_stop, Some(ProviderStopReason::MaxTokens)) {
+                self.attempt = self.attempt.saturating_add(1);
+                local_attempts = local_attempts.saturating_add(1);
+                if local_attempts < max_closing_attempts {
+                    next_turn_prompt = "Your previous turn was truncated at `max_tokens`. Continue and finish the remaining work before ending your turn.".to_string();
+                    continue;
+                }
+                return Ok((
+                    None,
+                    Some(VisitOutcome::Failed(Failure::Session {
+                        cause: DomainSessionFailureCause::RefusedFinal {
+                            detail:
+                                "provider turn truncated at `max_tokens` limit before completing work"
+                                    .to_string(),
+                        },
+                    })),
+                ));
+            }
+
+            self.attempt = self.attempt.saturating_add(1);
+            local_attempts = local_attempts.saturating_add(1);
+            let closing = evaluate_closing_judgment(
+                engine,
+                &self.inv,
+                &self.session_id,
+                self.attempt,
+                &self.tool_state,
+                &mut self.last_green_criteria,
+                &mut self.last_red_criteria,
+            )
+            .await?;
+
+            match closing {
+                ClosingVerdict::Passed => {
+                    let commit_sha = if self.writes_tree && self.inv.tree.join(".git").exists() {
+                        engine
+                            .workspace()
+                            .engine_commit(
+                                &self.inv.tree,
+                                self.inv.run_id.as_str(),
+                                self.inv.node.as_str(),
+                                &format!("yunta: complete {}", self.inv.node.as_str()),
+                            )
+                            .map_err(|e| {
+                                ProtocolError::new(
+                                    ErrorCode::Internal,
+                                    Some("workspace"),
+                                    e.to_string(),
+                                )
+                            })?
+                    } else {
+                        None
+                    };
+                    let outputs = self
+                        .tool_state
+                        .lock()
+                        .map(|g| g.accepted_outputs.clone())
+                        .unwrap_or_default();
+                    return Ok((
+                        None,
+                        Some(VisitOutcome::Finished {
+                            outputs,
+                            commit_sha,
+                            live_session: None,
+                        }),
+                    ));
+                }
+                ClosingVerdict::Retryable { feedback, failure } => {
+                    if local_attempts < max_closing_attempts {
+                        next_turn_prompt = feedback;
+                        continue;
+                    }
+                    return Ok((None, Some(VisitOutcome::Failed(failure))));
+                }
+                ClosingVerdict::Terminal(failure) => {
+                    return Ok((None, Some(VisitOutcome::Failed(failure))));
+                }
+            }
+        }
+    }
+
+    /// Cleanly terminates the live provider session, proxy, and tool socket and records
+    /// `EventBody::SessionClosed`.
+    pub(crate) async fn close(mut self, engine: &Engine) -> Result<(), ProtocolError> {
+        engine.unregister_live_session(&self.session_id);
+        // best-effort: close provider session process during cleanup.
+        let _ = self.session.control.close().await;
+        let hosts_used: Vec<String> = if let Some(p) = self.proxy.take() {
+            let stats = p.stats();
+            p.close().await;
+            stats.bytes_by_host.into_keys().collect()
+        } else {
+            Vec::new()
+        };
+        drop(self._tool_server);
+        engine.append_next_event(
+            &self.inv.run_id,
+            Actor::engine(),
+            EventBody::SessionClosed {
+                session: self.session_id,
+                reason: "completed".to_string(),
+                hosts_used,
+            },
+        )
+    }
+
+    /// Terminates a lost provider session cleanly and records `EventBody::SessionLost`.
+    async fn close_lost(
+        mut self,
+        engine: &Engine,
+        cause_label: String,
+    ) -> Result<(), ProtocolError> {
+        engine.unregister_live_session(&self.session_id);
+        // best-effort: close provider session process during fallback handover.
+        let _ = self.session.control.close().await;
+        if let Some(p) = self.proxy.take() {
+            p.close().await;
+        }
+        drop(self._tool_server);
+        engine.append_next_event(
+            &self.inv.run_id,
+            Actor::engine(),
+            EventBody::SessionLost {
+                session: self.session_id,
+                cause: cause_label,
+            },
+        )
+    }
+}
+
+pub(crate) enum VisitOutcome {
+    Finished {
+        outputs: BTreeMap<OutputName, Value>,
+        commit_sha: Option<String>,
+        live_session: Option<Box<OpenTaskSession>>,
+    },
+    Parked,
+    Stopped(RunStopReason),
+    Failed(Failure),
+}
+
+pub(crate) async fn run_confined_session(
+    engine: &Engine,
+    inv: SessionInvocation,
+) -> Result<VisitOutcome, ProtocolError> {
+    let mut handover: Option<HandoverDigest> = None;
+    let mut last_stop_reason = RunStopReason::QuotaExhausted;
+
+    // Materialize authorized project/org knowledge once into `runs/<run>/ro/knowledge.md`.
+    let knowledge_ro_dir = engine
+        .data_dir()
+        .join("runs")
+        .join(inv.run_id.as_str())
+        .join("ro");
+    let project_id = inv
+        .state
+        .project
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "default".to_string());
+    let kb_res = engine.knowledge().materialize_for_run(
+        &knowledge_ro_dir,
+        &KnowledgeResolveParams {
+            project_id: Some(project_id.clone()),
+            actor_groups: Vec::new(),
+            attributes: BTreeMap::new(),
+            budget_bytes: None,
+        },
+        Some(engine.workspace().git()),
+    );
+    let materialized_knowledge = kb_res.ok();
+    let has_on_demand_knowledge = engine
+        .knowledge()
+        .sources()
+        .is_ok_and(|sources| !sources.is_empty());
+
+    for (runner_idx, runner) in inv.runners.iter().enumerate() {
+        let mut all_secret_names = inv.secrets.clone();
+        all_secret_names.extend(runner.provider_secrets.iter().cloned());
+        let (resolved_secrets, redactor) =
+            resolve_declared_secrets(&inv.state.config, &all_secret_names);
+
+        let session_id = engine.next_session_id();
+        let short_run = short_run_id(&inv.run_id);
+        let sess_nonce = next_temp_nonce();
+        let sess_dir = engine
+            .data_dir()
+            .join("r")
+            .join(short_run)
+            .join("s")
+            .join(format!("{sess_nonce}"));
+        tokio::fs::create_dir_all(&sess_dir)
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+
+        // Build the authorized run-tool list from the node's session context.
+        let tool_ctx = SessionToolContext {
+            node_kind: inv.node_kind,
+            permissions: inv.permissions,
+            has_outputs: !inv.declared_outputs.is_empty(),
+            plan_self: inv.plan_self,
+            has_criteria: !inv.node_criteria.is_empty()
+                || inv
+                    .current_task
+                    .as_ref()
+                    .is_some_and(|t| !t.criteria.is_empty()),
+            carries_notes: !inv.carried_notes.is_empty(),
+            has_on_demand_knowledge,
+            is_planner: inv
+                .declared_outputs
+                .values()
+                .any(|t| *t == OutputType::Document(DocumentKind::Tasks))
+                || inv.plan_self,
+            is_spec_writer: inv
+                .declared_outputs
+                .values()
+                .any(|t| *t == OutputType::Document(DocumentKind::Spec)),
+            is_recommender: inv
+                .declared_outputs
+                .values()
+                .any(|t| *t == OutputType::Document(DocumentKind::Recommendation)),
+        };
+        let offered_specs = tools_for_session(&tool_ctx);
+        let allowed_tools: Vec<RunTool> = offered_specs.iter().map(|s| s.tool).collect();
+
+        // Build live policy broker: unconditional protected roots + `paths_deny` + `spec` files
+        // are never exempt; `config.judges` exempts ONLY the exact task-scoped `approved_judge_paths`.
+        let mut uncond_patterns = unconditional_protected_patterns(&inv.state.config);
+        let mut spec_rel_paths = Vec::new();
+        for sp in &inv.spec_protected_files {
+            if let Ok(rel) = sp.strip_prefix(&inv.tree) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                uncond_patterns.push(rel_s.clone());
+                spec_rel_paths.push(rel_s);
+            }
+        }
+        let mut protected_paths = expand_protected_paths_with_judges(
+            &inv.tree,
+            &inv.state.config,
+            &inv.approved_judge_paths,
+        );
+        for sp in &inv.spec_protected_files {
+            protected_paths.push(sp.clone());
+        }
+        verify_no_hardlink_aliases(&protected_paths)
+            .map_err(|err| ProtocolError::refused("protected_hardlink_alias", err.to_string()))?;
+
+        let writes_tree =
+            inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
+        let broker_patterns = if writes_tree {
+            let mut pats = inv.scope_patterns.clone();
+            pats.extend(inv.granted_scope.iter().cloned());
+            pats
+        } else {
+            Vec::new()
+        };
+        let approved_judge_list: Vec<String> = inv.approved_judge_paths.iter().cloned().collect();
+        let policy = Arc::new(
+            DefaultPolicyBroker::new(inv.tree.clone(), &broker_patterns, protected_paths, true)
+                .and_then(|b| b.with_protected_patterns(&uncond_patterns))
+                .and_then(|b| b.with_judge_patterns(&inv.state.config.judges, &approved_judge_list))
+                .map(|b| {
+                    b.with_command_policy(
+                        &inv.state.config.permissions.commands_allow,
+                        &inv.state.config.permissions.commands_deny,
+                    )
+                })
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("policy"), e.to_string())
+                })?,
+        );
+
+        let tool_state = Arc::new(Mutex::new(SessionToolState::default()));
+        let rt_handle = tokio::runtime::Handle::current();
+
+        // Wire callbacks for all 17 run tools against live engine state.
+        let engine_ref = engine.runtime_handle();
+        let run_id_ev = inv.run_id.clone();
+        let append_event = Arc::new(move |body: EventBody| {
+            engine_ref
+                .append_next_event(&run_id_ev, Actor::engine(), body)
+                .map_err(|e| e.to_string())
+        });
+
+        let engine_dec = engine.runtime_handle();
+        let next_decision_id = Arc::new(move || engine_dec.next_decision_id());
+
+        let engine_fid = engine.runtime_handle();
+        let next_finding_id = Arc::new(move || engine_fid.next_finding_id());
+
+        let engine_find = engine.runtime_handle();
+        let run_id_find = inv.run_id.clone();
+        let list_findings = Arc::new(move |include_closed: bool| {
+            collect_findings_json(&engine_find, &run_id_find, include_closed)
+        });
+
+        let policy_expand = Arc::clone(&policy);
+        let expand_scope = Arc::new(move |extra: &[String]| {
+            policy_expand
+                .add_writable_patterns(extra)
+                .map_err(|e| e.to_string())
+        });
+
+        // Synchronous confined command evaluator for `red-at-base`, `spec-red`, `finding-fails-now`.
+        let engine_cmd = engine.runtime_handle();
+        let rt_cmd = rt_handle.clone();
+        let run_id_cmd = inv.run_id.clone();
+        let tree_cmd = inv.tree.clone();
+        let base_sha_cmd = inv.state.base_sha.clone();
+        let cfg_cmd = inv.state.config.clone();
+        let eval_command = Arc::new(move |cmd: &str, target: CommandEvalTarget| {
+            let cmd_owned = cmd.to_string();
+            let engine_c = engine_cmd.clone();
+            let run_id_c = run_id_cmd.clone();
+            let tree_c = tree_cmd.clone();
+            let base_c = base_sha_cmd.clone();
+            let cfg_c = cfg_cmd.clone();
+            rt_cmd.block_on(async move {
+                eval_criterion_command(
+                    &engine_c, &run_id_c, &cfg_c, &tree_c, &base_c, &cmd_owned, target,
+                )
+                .await
+            })
+        });
+
+        // Synchronous `check` callback running live closing judgment.
+        let engine_chk = engine.runtime_handle();
+        let rt_chk = rt_handle.clone();
+        let run_id_chk = inv.run_id.clone();
+        let node_chk = inv.node.clone();
+        let tree_chk = inv.tree.clone();
+        let base_commit_chk = inv.base_commit.clone();
+        let cfg_chk = inv.state.config.clone();
+        let scope_chk = inv.scope_patterns.clone();
+        let granted_scope_chk = inv.granted_scope.clone();
+        let writes_chk = writes_tree;
+        let task_chk = inv.current_task.clone();
+        let spec_chk = inv.accepted_spec.clone();
+        let closed_guards_chk = inv.closed_task_guards.clone();
+        let spec_prot_chk = inv.spec_protected_files.clone();
+        let node_criteria_chk = inv.node_criteria.clone();
+        let plan_self_chk = inv.plan_self;
+        let approved_judges_chk = inv.approved_judge_paths.clone();
+        let state_chk = Arc::clone(&tool_state);
+        let live_check = Arc::new(move |filter: Option<&str>| {
+            let filter_owned = filter.map(String::from);
+            let engine_c = engine_chk.clone();
+            let run_id_c = run_id_chk.clone();
+            let node_c = node_chk.clone();
+            let tree_c = tree_chk.clone();
+            let base_c = base_commit_chk.clone();
+            let cfg_c = cfg_chk.clone();
+            let scope_c = scope_chk.clone();
+            let granted_c = granted_scope_chk.clone();
+            let task_c = task_chk.clone();
+            let spec_c = spec_chk.clone();
+            let closed_guards_c = closed_guards_chk.clone();
+            let spec_prot_c = spec_prot_chk.clone();
+            let ncrit_c = node_criteria_chk.clone();
+            let approved_j_c = approved_judges_chk.clone();
+            let st_c = Arc::clone(&state_chk);
+            rt_chk.block_on(async move {
+                let extra_scope = st_c
+                    .lock()
+                    .map(|g| g.granted_extra_scope.clone())
+                    .unwrap_or_default();
+                let plan_self_tasks = st_c.lock().ok().and_then(|g| g.accepted_tasks.clone());
+                let full_scope = effective_session_scope(
+                    plan_self_chk,
+                    &scope_c,
+                    &granted_c,
+                    plan_self_tasks.as_ref(),
+                    &extra_scope,
+                );
+                let res = run_live_check(
+                    &engine_c,
+                    &run_id_c,
+                    &node_c,
+                    &cfg_c,
+                    &tree_c,
+                    &base_c,
+                    &full_scope,
+                    writes_chk,
+                    task_c.as_ref(),
+                    plan_self_tasks.as_ref(),
+                    spec_c.as_ref(),
+                    &closed_guards_c,
+                    &spec_prot_c,
+                    &ncrit_c,
+                    &approved_j_c,
+                    filter_owned.as_deref(),
+                )
+                .await
+                .map_err(|e| refusal(RuleId::Shape, Some(&e)))?;
+                Ok(res)
+            })
+        });
+
+        let knowledge_handler = has_on_demand_knowledge.then(|| {
+            SessionRunToolHandler::<yunta_store::blobs::LocalBlobStore>::knowledge_handler(
+                Arc::clone(engine.knowledge()),
+                project_id.clone(),
+                Vec::new(),
+            )
+        });
+
+        let max_object_bytes = if inv.state.config.limits.object_size.0 == 0 {
+            MAX_STORED_OUTPUT_BYTES
+        } else {
+            inv.state.config.limits.object_size.0
+        };
+
+        let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
+            session_id: session_id.clone(),
+            node: inv.node.clone(),
+            visit: inv.visit,
+            tree: inv.tree.clone(),
+            config: inv.state.config.clone(),
+            max_object_bytes,
+            declared_outputs: inv.declared_outputs.clone(),
+            plan_self: inv.plan_self,
+            current_task: inv.current_task.clone(),
+            accepted_plan: inv.accepted_plan.clone(),
+            accepted_spec: inv.accepted_spec.clone(),
+            recommended_gate_menus: inv.recommended_gate_menus.clone(),
+            carried_notes: inv.carried_notes.clone(),
+            spec_protected_files: spec_rel_paths,
+            approved_judge_paths: inv.run_approved_judge_paths.clone(),
+            blobs: Arc::clone(engine.blobs()),
+            knowledge: knowledge_handler,
+            append_event,
+            next_decision_id,
+            next_finding_id,
+            eval_command,
+            live_check,
+            list_findings,
+            expand_scope,
+            state: Arc::clone(&tool_state),
+        }));
+
+        // Bind per-session tool server on a short socket path (< 104 bytes on macOS `SUN_LEN`).
+        let candidate_sock = sess_dir.join("t.sock");
+        let tool_sock = if candidate_sock.as_os_str().len() < MAX_UNIX_SOCKET_PATH_BYTES {
+            candidate_sock
+        } else {
+            PathBuf::from(format!(
+                "/tmp/yunta-t-{}-{sess_nonce}.sock",
+                std::process::id()
+            ))
+        };
+        let tool_server = RunToolServer::bind_with_inline_limit(
+            &tool_sock,
+            allowed_tools,
+            handler,
+            Arc::clone(engine.blobs()),
+            max_object_bytes,
+            effective_inline_limit(&inv.state.config),
+        )
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("tools"), e.to_string()))?;
+
+        // Bind per-session egress proxy.
+        let proxy = bind_session_proxy(
+            &sess_dir,
+            format!("px-{}-{runner_idx}", session_id.as_str()),
+            Some(&runner.declaration),
+            inv.network.as_ref(),
+            &inv.state.config,
+            &inv.mcp_hosts,
+        )
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+        let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+
+        let helper_bin = std::env::current_exe().ok();
+        let confinement = build_session_confinement(&SessionConfinementInput {
+            tree: &inv.tree,
+            project_root: engine.project_root(),
+            data_dir: engine.data_dir(),
+            session_dir: &sess_dir,
+            knowledge_ro_dir: &knowledge_ro_dir,
+            session_mark: session_id.as_str(),
+            step_id: Some(&format!("{}@{}", inv.node, inv.visit)),
+            writable_tree: writes_tree,
+            approved_judge_paths: &inv.approved_judge_paths,
+            spec_protected_files: &inv.spec_protected_files,
+            declaration: &runner.declaration,
+            config: &inv.state.config,
+            provider_env: &runner.provider_env,
+            secrets: &resolved_secrets,
+            proxy: proxy_ep.as_ref(),
+            mcp_socket: Some(tool_server.socket_path()),
+            external_sandbox: engine.is_external_sandbox(),
+            helper_binary: helper_bin.clone(),
+            program_override: runner.program_override.as_deref(),
+            load_person_config: inv.load_person_config,
+        })
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+
+        // Build immutable-first KV-cache-ordered prompt (system rules are sent once via
+        // `SessionSpec.system_prompt` below).
+        let compiled_prompt = build_compiled_visit_prompt(
+            &inv,
+            materialized_knowledge
+                .as_ref()
+                .map(|k| k.compiled.markdown.as_str())
+                .unwrap_or(""),
+            handover.as_ref(),
+        );
+
+        let driver = (engine.provider_factory())(runner.kind);
+        let session_spec = SessionSpec {
+            session_id: session_id.to_string(),
+            step_id: Some(format!("{}@{}", inv.node, inv.visit)),
+            provider: runner.declaration.clone(),
+            program_override: runner.program_override.clone(),
+            extra_args: runner.extra_args.clone(),
+            model: runner.model.clone(),
+            system_prompt: Some(build_system_rules(&offered_specs)),
+            tree: inv.tree.clone(),
+            session_dir: sess_dir.clone(),
+            confinement,
+            mcp_socket: Some(tool_server.socket_path().to_path_buf()),
+            yunta_binary: helper_bin,
+            skills: inv.skills.clone(),
+            load_person_config: inv.load_person_config,
+            resume_handle: None,
+            policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
+            redactor: redactor.clone(),
+        };
+
+        let session = match driver.open(session_spec).await {
+            Ok(s) => s,
+            Err(err) => {
+                if let Some(p) = proxy {
+                    p.close().await;
+                }
+                drop(tool_server);
+                return Ok(VisitOutcome::Failed(Failure::Session {
+                    cause: DomainSessionFailureCause::RefusedFinal {
+                        detail: format!("failed to open `{}` session: {err}", runner.name),
+                    },
+                }));
+            }
+        };
+
+        engine.append_next_event(
+            &inv.run_id,
+            Actor::engine(),
+            EventBody::SessionOpened {
+                session: session_id.clone(),
+                node: inv.node.clone(),
+                visit: inv.visit,
+                provider: runner.provider_id.clone(),
+                model: runner
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string()),
+                resume_handle: session.control.resume_handle(),
+            },
+        )?;
+        let steer_inbox = Arc::new(Mutex::new(VecDeque::<(String, Digest, bool)>::new()));
+        engine.register_live_session(
+            session_id.clone(),
+            LiveSessionHandle {
+                control: Arc::clone(&session.control),
+                steer_inbox: Arc::clone(&steer_inbox),
+            },
+        );
+
+        let run_token_cap = inv.state.effective_token_cap();
+        let cfg_sess_cap = inv.state.config.limits.weighted_tokens_per_session;
+        let session_token_cap = match (cfg_sess_cap, inv.max_weighted_tokens) {
+            (0, Some(node_cap)) => node_cap,
+            (sess_cap, Some(node_cap)) if node_cap > 0 => sess_cap.min(node_cap),
+            (sess_cap, _) => sess_cap,
+        };
+        let mut open = OpenTaskSession {
+            inv: inv.clone(),
+            session_id,
+            runner_name: runner.name.clone(),
+            writes_tree,
+            session,
+            proxy,
+            _tool_server: tool_server,
+            tool_state,
+            steer_inbox,
+            turn_ordinal: 0,
+            attempt: 0,
+            steering_turns: 0,
+            session_usage: Usage::default(),
+            run_token_cap,
+            session_token_cap,
+            voice_seq: 0,
+            last_response_text: String::new(),
+            last_green_criteria: Vec::new(),
+            last_red_criteria: Vec::new(),
+        };
+
+        let (fallback_cause, session_result) = open
+            .drive_turns(engine, compiled_prompt, inv.max_attempts)
+            .await?;
+
+        if let Some(cause) = fallback_cause {
+            let cause_label = match &cause {
+                SessionFailureCause::QuotaExhausted { message } => {
+                    last_stop_reason = RunStopReason::QuotaExhausted;
+                    format!("quota_exhausted: {message}")
+                }
+                SessionFailureCause::RefusedAuthentication { message } => {
+                    last_stop_reason = RunStopReason::Authentication;
+                    format!("authentication: {message}")
+                }
+                SessionFailureCause::Limit { message, .. } => format!("limit: {message}"),
+                SessionFailureCause::ProtocolError { message } => {
+                    format!("protocol_error: {message}")
+                }
+                SessionFailureCause::Died { stderr_tail, .. } => format!("died: {stderr_tail}"),
+                SessionFailureCause::Silent => "silent".to_string(),
+                SessionFailureCause::CapExceeded { cap, .. } => format!("cap_exceeded: {cap}"),
+            };
+            // Build deterministic HandoverDigest over the intact worktree for the next fallback runner.
+            handover = Some(build_handover_digest(
+                engine,
+                &open.inv,
+                &runner.name,
+                &cause_label,
+                &open.last_green_criteria,
+                &open.last_red_criteria,
+                &open.last_response_text,
+            ));
+            open.close_lost(engine, cause_label).await?;
+            continue;
+        }
+
+        if open.inv.keep_open_for_integration {
+            if let Some(VisitOutcome::Finished {
+                outputs,
+                commit_sha,
+                ..
+            }) = session_result
+            {
+                return Ok(VisitOutcome::Finished {
+                    outputs,
+                    commit_sha,
+                    live_session: Some(Box::new(open)),
+                });
+            }
+        }
+
+        open.close(engine).await?;
+
+        if let Some(res) = session_result {
+            return Ok(res);
+        }
+    }
+
+    // All runners in the fallback chain exhausted with quota/auth errors: keep worktree intact.
+    Ok(VisitOutcome::Stopped(last_stop_reason))
+}

@@ -90,6 +90,9 @@ fn setup_repo() -> (TempDir, Arc<Dispatcher>) {
     let forge = Arc::new(InMemoryForge::new());
     let engine =
         Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    engine.set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
     let disp = Arc::new(Dispatcher::new(
         engine,
         data.join("daemon.sock"),

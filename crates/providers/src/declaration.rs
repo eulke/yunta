@@ -174,9 +174,13 @@ pub fn antigravity_declaration() -> ProviderDeclaration {
             ".cache/antigravity".to_string(),
             ".antigravity".to_string(),
             ".gemini/antigravity".to_string(),
+            ".gemini/antigravity-cli".to_string(),
         ],
         readable,
-        protected: Vec::new(),
+        protected: vec![
+            ".gemini/antigravity-cli/settings.json".to_string(),
+            ".gemini/antigravity-cli/skills".to_string(),
+        ],
         skills: SkillDelivery::AcpAddDir,
         loopback_ipc: true,
         terminal: false,
@@ -202,18 +206,28 @@ pub fn declaration_for(id: &str) -> Option<ProviderDeclaration> {
     }
 }
 
+/// Expands one `$HOME`-relative entry (or leading `~/` / `~` path) against `home`,
+/// preserving already-absolute paths.
+pub fn expand_home_path(home: &Path, entry: &str) -> PathBuf {
+    if let Some(rest) = entry.strip_prefix("~/") {
+        home.join(rest)
+    } else if entry == "~" {
+        home.to_path_buf()
+    } else {
+        let p = Path::new(entry);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            home.join(p)
+        }
+    }
+}
+
 /// Expands relative `$HOME` paths from a [`ProviderDeclaration`] against `home`.
 pub fn expand_home_paths(home: &Path, entries: &[String]) -> Vec<PathBuf> {
     entries
         .iter()
-        .map(|entry| {
-            let p = Path::new(entry);
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                home.join(p)
-            }
-        })
+        .map(|entry| expand_home_path(home, entry))
         .collect()
 }
 

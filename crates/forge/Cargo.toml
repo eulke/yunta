@@ -8,10 +8,11 @@ publish = false
 description = "Forge port abstraction for pull requests, external gate polling, comments, and in-memory test doubles."
 
 [dependencies]
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-yunta-domain.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

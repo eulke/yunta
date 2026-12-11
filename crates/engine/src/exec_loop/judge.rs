@@ -1,0 +1,1482 @@
+//! Real step executors for tree leasing/release, confined commands, 4-phase delivery
+//! judgment, gate opening with diff snapshots, pull requests, and verifiable receipts.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use globset::GlobBuilder;
+use yunta_domain::check::CheckedWorkflow;
+use yunta_domain::config::ReadMode;
+use yunta_domain::document::{
+    AcceptedDeviation, DocumentKind, Receipt, ReceiptSession, SpecDocument, TasksDocument,
+};
+use yunta_domain::event::{
+    Actor, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind, DecisionOption,
+    DecisionResolutionHow, Event, EventBody, Failure, RunOutcome, StopReason,
+};
+use yunta_domain::fold::RunState;
+use yunta_domain::id::{
+    Digest, NodeId, NodePath, OptionId, RunId, Seq, SessionId, StepId, StepKind,
+};
+use yunta_domain::naming::{
+    resolve_workspace_names, BranchNamingConfig, NamingContext, WorkspaceNamingConfig,
+    WorktreeNamingConfig,
+};
+use yunta_domain::workflow::{NetworkSpec, NodeKind};
+use yunta_exec::command::run_confined_command;
+use yunta_exec::judge::{judge_phase, CheckSpec, CheckStatus, JudgeOptions, JudgmentPhase};
+use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_store::traits::BlobStore;
+use yunta_workspace::lease::LeaseKind;
+
+use crate::engine::Engine;
+use crate::exec_loop::closing::{task_check_specs, task_gone_specs};
+use crate::exec_loop::confinement::{
+    bind_session_proxy, build_command_confinement, resolve_declared_secrets,
+    unconditional_protected_patterns, CommandConfinementInput,
+};
+use crate::exec_loop::prompt::resolve_scope_patterns;
+use crate::exec_loop::{
+    collect_accepted_contested_criteria, compute_run_changed_paths, effective_inline_limit,
+    is_non_contestable_criterion, next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
+    MAX_STORED_OUTPUT_BYTES,
+};
+use crate::notes::parse_unified_diff_lines;
+use crate::tools::validate::path_in_scope_list;
+use crate::workflows::sha256_hex;
+
+/// Ensures a run has an active leased worktree (creating one under `worktrees_root` when
+/// the project is a git repository) before an agent, tasks, or command node runs.
+///
+/// When `writable` is `true` and only a `Shared` read lease is currently held, upgrades
+/// cleanly by releasing the shared lease(s) before acquiring an `Exclusive` writer lease.
+pub fn ensure_run_tree_leased(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    node: &NodePath,
+    writable: bool,
+) -> Result<(), ProtocolError> {
+    if engine.run_worktree_path(run_id).is_some() && !state.active_leases.is_empty() {
+        let has_live_lease = if writable {
+            engine.has_exclusive_lease(run_id)
+        } else {
+            engine.has_active_lease(run_id)
+        };
+        if has_live_lease {
+            return Ok(());
+        }
+        execute_release_tree(engine, run_id, state)?;
+    }
+    if !engine.project_root().join(".git").exists() {
+        return Ok(());
+    }
+    execute_lease_tree(engine, run_id, state, node, writable)
+}
+
+/// Executes `Step::LeaseTree`: prepares a real named worktree (and branch) under
+/// `worktrees_root`, acquires the lease in [`yunta_workspace::manager::WorkspaceManager::leases`],
+/// and appends `TreeLeased` + `BranchBound`.
+pub fn execute_lease_tree(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    node: &NodePath,
+    writable: bool,
+) -> Result<(), ProtocolError> {
+    let lid = engine.next_lease_id();
+    let existing_tree = engine.run_worktree_path(run_id);
+
+    let (tree_path, newly_bound_branch) = if let Some(path) = existing_tree.filter(|p| p.is_dir()) {
+        (path, None)
+    } else {
+        let project_slug = engine
+            .project_root()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        let workflow_name = state
+            .workflow
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "run".to_string());
+        let short_id = short_run_id(run_id);
+        let naming_cfg = WorkspaceNamingConfig {
+            vars: BTreeMap::new(),
+            branch: BranchNamingConfig {
+                template: state.config.workspace.branch_template.clone(),
+                edit_template: Some(state.config.workspace.edit_branch_template.clone()),
+                ..BranchNamingConfig::default()
+            },
+            worktree: WorktreeNamingConfig {
+                rel_path: format!("r/{short_id}"),
+                ..WorktreeNamingConfig::default()
+            },
+        };
+        let naming_ctx = NamingContext {
+            project_slug,
+            workflow_name,
+            run_id: run_id.to_string(),
+            edit_id: None,
+            work_item_key: None,
+            work_item_title: state.inputs.get("request").cloned(),
+            work_item_issue_type: None,
+        };
+        let local_branches: BTreeSet<String> = engine
+            .workspace()
+            .local_branches()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let resolved =
+            resolve_workspace_names(&naming_cfg, &naming_ctx, &local_branches, &BTreeSet::new())
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("naming"), e.to_string())
+                })?;
+
+        let commit = if state.head_commit.is_empty() {
+            state.base_sha.as_str()
+        } else {
+            state.head_commit.as_str()
+        };
+        let (prepared, bound_branch) = if engine.project_root().join(".git").exists() {
+            let p = engine
+                .workspace()
+                .prepare_named_run_tree(
+                    &resolved.worktree_rel_path,
+                    commit,
+                    Some(&resolved.branch_name),
+                )
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+                })?;
+            engine.register_run_worktree(run_id, p.clone(), resolved.branch_name.clone());
+            (p, Some(resolved.branch_name))
+        } else {
+            let p = engine.project_root().to_path_buf();
+            engine.register_run_worktree(run_id, p.clone(), resolved.branch_name.clone());
+            (p, Some(resolved.branch_name))
+        };
+        (prepared, bound_branch)
+    };
+
+    let lease_kind = if writable {
+        LeaseKind::Exclusive
+    } else {
+        LeaseKind::Shared
+    };
+    let lease_guard = engine
+        .workspace()
+        .leases()
+        .acquire(
+            tree_path.clone(),
+            lid.clone(),
+            format!("{run_id}:{}", node.as_str()),
+            lease_kind,
+        )
+        .map_err(|e| ProtocolError::new(ErrorCode::Conflict, Some("lease"), e.to_string()))?;
+    engine.store_active_lease(run_id, lid.clone(), lease_guard, writable);
+
+    if let Some(branch_name) = newly_bound_branch {
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::BranchBound {
+                branch_name,
+                remote: state.config.forge.remote.clone(),
+            },
+        )?;
+    }
+
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::TreeLeased {
+            lease_id: lid,
+            tree: tree_path.to_string_lossy().into_owned(),
+            commit: state.head_commit.clone(),
+            writable,
+            warm: !state.config.workspace.warm.is_empty(),
+        },
+    )
+}
+
+/// Executes `Step::ReleaseTree`: drops active [`yunta_workspace::lease::TreeLease`] guards
+/// and emits `TreeReleased`.
+pub fn execute_release_tree(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+) -> Result<(), ProtocolError> {
+    let tree_label = engine
+        .run_worktree_path(run_id)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("run-{run_id}"));
+    for lid in state.active_leases.clone() {
+        engine.release_active_lease(run_id, &lid);
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::TreeReleased {
+                lease_id: lid,
+                tree: tree_label.clone(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Executes `Step::RunCommand` inside real OS confinement with `.git`/`.yunta`/`$HOME`
+/// isolation and records exact exit code and stored output digest on failure.
+pub async fn execute_run_command(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    checked: &CheckedWorkflow,
+    node: NodePath,
+    visit: u32,
+) -> Result<(), ProtocolError> {
+    let base_commit = state.head_commit.clone();
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::NodeStarted {
+            node: node.clone(),
+            visit,
+            base_commit,
+            reads: Vec::new(),
+            owed_by_route: None,
+            run_changed_digest: None,
+        },
+    )?;
+
+    let wf_node = NodeId::parse(node.as_str())
+        .ok()
+        .and_then(|nid| checked.workflow.nodes.get(&nid));
+    let cmd_node = wf_node.and_then(|n| match &n.kind {
+        NodeKind::Command(c) => Some(c),
+        _ => None,
+    });
+
+    let cmd_def = cmd_node
+        .and_then(|c| c.run.as_ref())
+        .and_then(|(_, cmd_name)| state.config.commands.get(cmd_name));
+    let cmd_str = cmd_node
+        .and_then(|c| {
+            if let Some((_, script)) = &c.script {
+                Some(script.clone())
+            } else {
+                cmd_def.map(|def| def.cmd.clone())
+            }
+        })
+        .unwrap_or_else(|| "true".to_string());
+
+    let writable =
+        cmd_node.is_some_and(|c| c.permissions == yunta_domain::workflow::PermissionsMode::Edit);
+    ensure_run_tree_leased(engine, run_id, state, &node, writable)?;
+    let merged_network = match (
+        cmd_node.and_then(|c| c.network.as_ref()),
+        cmd_def.map(|d| d.network.as_slice()).unwrap_or(&[]),
+    ) {
+        (Some(NetworkSpec::None), _) => Some(NetworkSpec::None),
+        (Some(NetworkSpec::Open), _) => Some(NetworkSpec::Open),
+        (Some(NetworkSpec::Hosts(node_hosts)), def_hosts) => {
+            let mut combined = node_hosts.clone();
+            for h in def_hosts {
+                if !combined.contains(h) {
+                    combined.push(h.clone());
+                }
+            }
+            Some(NetworkSpec::Hosts(combined))
+        }
+        (None, def_hosts) if !def_hosts.is_empty() => Some(NetworkSpec::Hosts(def_hosts.to_vec())),
+        (None, _) => None,
+    };
+    let mut merged_secrets = cmd_node.map(|c| c.secrets.clone()).unwrap_or_default();
+    if let Some(def) = cmd_def {
+        for s in &def.secrets {
+            if !merged_secrets.contains(s) {
+                merged_secrets.push(s.clone());
+            }
+        }
+    }
+    let (secrets, redactor) = resolve_declared_secrets(&state.config, &merged_secrets);
+
+    let timeout = wf_node
+        .and_then(|n| n.common.timeout)
+        .map(|d| Duration::from_secs(d.0.max(1)))
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS));
+
+    let sess_dir = engine
+        .data_dir()
+        .join("r")
+        .join(short_run_id(run_id))
+        .join(format!("cmd-{}-{visit}", node.as_str()));
+    tokio::fs::create_dir_all(&sess_dir)
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+
+    let proxy = bind_session_proxy(
+        &sess_dir,
+        format!("cmd-{run_id}-{visit}"),
+        None,
+        merged_network.as_ref(),
+        &state.config,
+        &[],
+    )
+    .await
+    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+    let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+
+    let tree = engine.resolve_tree_for_run(run_id);
+    let run_changed_before = compute_run_changed_paths(engine, &tree, &state.base_sha);
+    let helper = std::env::current_exe().ok();
+    let conf = build_command_confinement(&CommandConfinementInput {
+        tree: &tree,
+        project_root: engine.project_root(),
+        data_dir: engine.data_dir(),
+        session_dir: &sess_dir,
+        session_mark: &format!("cmd-{run_id}-{visit}"),
+        step_id: Some(node.as_str()),
+        writable_tree: writable,
+        config: &state.config,
+        secrets: &secrets,
+        proxy: proxy_ep.as_ref(),
+        external_sandbox: engine.is_external_sandbox(),
+        helper_binary: helper,
+    })
+    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+
+    let outcome = run_confined_command(
+        &conf,
+        &cmd_str,
+        &format!("cmd-{run_id}-{visit}"),
+        timeout,
+        effective_inline_limit(&state.config),
+        &redactor,
+    )
+    .await
+    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("exec"), e.to_string()))?;
+
+    if let Some(p) = proxy {
+        p.close().await;
+    }
+
+    let combined = format!("{}\n{}", outcome.stdout, outcome.stderr);
+    let put_res = engine
+        .blobs()
+        .put(combined.as_bytes(), MAX_STORED_OUTPUT_BYTES);
+    let output_digest = put_res.ok();
+
+    if outcome.passed {
+        if writable && tree.join(".git").exists() {
+            let scope_patterns = resolve_scope_patterns(
+                cmd_node.and_then(|c| c.scope.as_ref().map(|(_, s)| s)),
+                &state.config,
+                &run_changed_before,
+            );
+            let mut protected_patterns = unconditional_protected_patterns(&state.config);
+            protected_patterns.extend(state.config.judges.iter().cloned());
+            if let Ok(audit) =
+                engine
+                    .workspace()
+                    .audit_tree(&tree, &state.head_commit, &protected_patterns)
+            {
+                let changed: Vec<String> = audit
+                    .modified_files
+                    .iter()
+                    .chain(audit.untracked_files.iter())
+                    .cloned()
+                    .collect();
+                let out_of_scope: Vec<String> = changed
+                    .iter()
+                    .filter(|p| !path_in_scope_list(p, &scope_patterns))
+                    .cloned()
+                    .collect();
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::TreeAudited {
+                        node: node.clone(),
+                        changed_paths: changed,
+                        out_of_scope: out_of_scope.clone(),
+                        silencers: Vec::new(),
+                    },
+                )?;
+                if !audit.touched_protected.is_empty() {
+                    return engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Protected {
+                                paths: audit
+                                    .touched_protected
+                                    .into_iter()
+                                    .map(|p| (p, "protected path".to_string()))
+                                    .collect(),
+                            },
+                            retry_at: None,
+                        },
+                    );
+                }
+                if !out_of_scope.is_empty() {
+                    return engine.append_next_event(
+                        run_id,
+                        Actor::engine(),
+                        EventBody::NodeFailed {
+                            node,
+                            visit,
+                            failure: Failure::Scope {
+                                paths: out_of_scope,
+                            },
+                            retry_at: None,
+                        },
+                    );
+                }
+            }
+            if let Some(sha) = engine
+                .workspace()
+                .engine_commit(
+                    &tree,
+                    run_id.as_str(),
+                    node.as_str(),
+                    &format!("yunta: command {}", node.as_str()),
+                )
+                .map_err(|e| {
+                    ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+                })?
+            {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::CommitRecorded {
+                        sha,
+                        node: node.clone(),
+                        task: None,
+                        step: StepId::derive(&node, visit, None, StepKind::Commit, 1),
+                    },
+                )?;
+            }
+        }
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::NodeFinished {
+                node,
+                visit,
+                outputs: BTreeMap::new(),
+            },
+        )
+    } else {
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::NodeFailed {
+                node,
+                visit,
+                failure: Failure::Command {
+                    exit_code: outcome.exit_code,
+                    rule: None,
+                    output: output_digest,
+                },
+                retry_at: None,
+            },
+        )
+    }
+}
+
+/// Parameters for [`execute_open_gate`].
+pub struct OpenGateRequest<'a> {
+    pub run_id: &'a RunId,
+    pub state: &'a RunState,
+    pub actor: &'a Actor,
+    pub node: NodePath,
+    pub visit: u32,
+    pub menu: Vec<DecisionOption>,
+    pub auto_answer: Option<(OptionId, DecisionResolutionHow)>,
+    pub discarded_auto: Option<String>,
+}
+
+/// Executes `Step::OpenGate`, capturing and storing the unified diff snapshot for
+/// `changes:<path>` line notes before opening the gate decision.
+pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bool, ProtocolError> {
+    let OpenGateRequest {
+        run_id,
+        state,
+        actor,
+        node,
+        visit,
+        menu,
+        auto_answer,
+        discarded_auto,
+    } = req;
+    let base_commit = state.head_commit.clone();
+    let tree = engine.resolve_tree_for_run(run_id);
+    let diff_digest = if (state.has_changes() || engine.run_worktree_path(run_id).is_some())
+        && tree.is_dir()
+        && tree.join(".git").exists()
+        && !state.base_sha.is_empty()
+    {
+        engine
+            .workspace()
+            .git()
+            .diff_unified(&tree, &state.base_sha, None)
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+            .and_then(|unified| {
+                let parsed = parse_unified_diff_lines(&unified);
+                let raw = serde_json::to_vec(&parsed).ok()?;
+                engine.blobs().put(&raw, MAX_STORED_OUTPUT_BYTES).ok()
+            })
+    } else {
+        None
+    };
+
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::NodeStarted {
+            node: node.clone(),
+            visit,
+            base_commit: base_commit.clone(),
+            reads: Vec::new(),
+            owed_by_route: None,
+            run_changed_digest: diff_digest,
+        },
+    )?;
+
+    let dec_id = engine.next_decision_id();
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::DecisionOpened {
+            decision: dec_id.clone(),
+            decision_kind: DecisionKind::Gate,
+            node: node.clone(),
+            menu,
+            commit: Some(base_commit),
+            expires_at: None,
+            parked_session: None,
+            discarded_auto,
+        },
+    )?;
+
+    if let Some((opt, how)) = auto_answer {
+        engine.append_next_event(
+            run_id,
+            actor.clone(),
+            EventBody::DecisionResolved {
+                decision: dec_id,
+                option: opt,
+                text: None,
+                how,
+            },
+        )?;
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::NodeFinished {
+                node,
+                visit,
+                outputs: BTreeMap::new(),
+            },
+        )?;
+        Ok(false)
+    } else {
+        Ok(true)
+    }
+}
+
+/// Parameters for [`execute_delivery_judge`].
+pub struct DeliveryJudgeRequest<'a> {
+    pub run_id: &'a RunId,
+    pub state: &'a RunState,
+    pub events: &'a [Event],
+    pub checked: &'a CheckedWorkflow,
+    pub step: StepId,
+    pub commit: String,
+    pub delivery_point: String,
+}
+
+/// Executes `Step::DeliveryJudge` in a clean judgment tree checked out at `commit`,
+/// running real workflow invariants, project guards, and closed task/spec criteria
+/// inside real OS confinement (never faking green).
+pub async fn execute_delivery_judge(
+    engine: &Engine,
+    req: DeliveryJudgeRequest<'_>,
+) -> Result<bool, ProtocolError> {
+    let DeliveryJudgeRequest {
+        run_id,
+        state,
+        events,
+        checked,
+        step,
+        commit,
+        delivery_point,
+    } = req;
+    let (specs, gone_criteria) = collect_delivery_checks(engine, state, events, checked);
+    let accepted_contested = collect_accepted_contested_criteria(events);
+
+    let nonce = next_temp_nonce();
+    // Prepare clean judgment tree at `commit` (linking warm caches ONLY from trusted base repo,
+    // never from an untrusted session worktree) when inside a git repo.
+    let (judge_tree_path, clone_ms, cleanup_tree) = if engine.project_root().join(".git").exists() {
+        let label = format!("{}-{delivery_point}-{nonce}", short_run_id(run_id));
+        let jt = engine
+            .workspace()
+            .prepare_judgment_tree_with_warm(&label, &commit, &state.config.workspace.warm, None)
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())
+            })?;
+        (
+            jt.path,
+            u64::try_from(jt.clone_duration.as_millis()).unwrap_or(0),
+            true,
+        )
+    } else {
+        (engine.resolve_tree_for_run(run_id), 0, false)
+    };
+
+    let mut results = Vec::new();
+    let mut all_passed = true;
+
+    let prior_red_on_base: BTreeSet<String> = events
+        .iter()
+        .filter_map(|ev| match &ev.body {
+            EventBody::CriteriaJudged { results, .. } => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .filter(|r| r.red_on_base)
+        .map(|r| r.name.clone())
+        .collect();
+
+    let mut runnable_specs = Vec::new();
+    for spec in specs {
+        if !is_non_contestable_criterion(&spec.id, spec.is_guard)
+            && accepted_contested.contains(&spec.id)
+        {
+            results.push(CriterionJudgment {
+                name: spec.id,
+                verdict: CriterionVerdict::Skipped {
+                    reason: "accepted contested deviation".to_string(),
+                },
+                output: None,
+                duration_ms: 0,
+                reused: false,
+                phase: CriterionPhase::Delivered,
+                red_on_base: false,
+            });
+        } else {
+            runnable_specs.push(spec);
+        }
+    }
+
+    if !runnable_specs.is_empty() {
+        let sess_dir = engine
+            .data_dir()
+            .join("r")
+            .join(short_run_id(run_id))
+            .join(format!("judge-{delivery_point}-{nonce}"));
+        let helper = std::env::current_exe().ok();
+        let conf = build_command_confinement(&CommandConfinementInput {
+            tree: &judge_tree_path,
+            project_root: engine.project_root(),
+            data_dir: engine.data_dir(),
+            session_dir: &sess_dir,
+            session_mark: &format!("judge-{run_id}-{delivery_point}-{nonce}"),
+            step_id: Some(step.as_str()),
+            writable_tree: true,
+            config: &state.config,
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            external_sandbox: engine.is_external_sandbox(),
+            helper_binary: helper,
+        })
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+
+        let redactor = yunta_sandbox::env::SecretRedactor::default();
+        let report = judge_phase(
+            JudgmentPhase::Delivery,
+            &runnable_specs,
+            &conf,
+            &JudgeOptions {
+                session_mark: &format!("judge-{run_id}-{delivery_point}-{nonce}"),
+                timeout: Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                inline_limit: effective_inline_limit(&state.config),
+                redactor: &redactor,
+                clone_ms,
+            },
+        )
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("judge"), e.to_string()))?;
+
+        all_passed = all_passed && report.passed;
+        for v in report.verdicts {
+            let out_digest = if v.full_output.is_empty() {
+                None
+            } else {
+                engine
+                    .blobs()
+                    .put(v.full_output.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                    .ok()
+            };
+            let verdict = match v.status {
+                CheckStatus::Green => CriterionVerdict::Green,
+                CheckStatus::Red => CriterionVerdict::Red {
+                    exit_code: v.exit_code.unwrap_or(1),
+                },
+                CheckStatus::NoResult => CriterionVerdict::NoResult {
+                    cause: v.cause.unwrap_or_else(|| v.distilled_output.clone()),
+                },
+                CheckStatus::Skipped => CriterionVerdict::Skipped {
+                    reason: v.distilled_output.clone(),
+                },
+            };
+            let red_on_base =
+                !v.is_guard && (prior_red_on_base.is_empty() || prior_red_on_base.contains(&v.id));
+            results.push(CriterionJudgment {
+                name: v.id,
+                verdict,
+                output: out_digest,
+                duration_ms: v.duration_ms,
+                reused: false,
+                phase: CriterionPhase::Delivered,
+                red_on_base,
+            });
+        }
+    }
+
+    // Evaluate `gone` criteria cleanly on the delivered tree, skipping accepted contested deviations.
+    for (id, needle, glob_pat) in gone_criteria {
+        if accepted_contested.contains(&id) {
+            results.push(CriterionJudgment {
+                name: id,
+                verdict: CriterionVerdict::Skipped {
+                    reason: "accepted contested deviation".to_string(),
+                },
+                output: None,
+                duration_ms: 0,
+                reused: false,
+                phase: CriterionPhase::Delivered,
+                red_on_base: false,
+            });
+            continue;
+        }
+        let still_present = evaluate_gone_criterion(&judge_tree_path, &needle, &glob_pat);
+        let verdict = if still_present {
+            all_passed = false;
+            CriterionVerdict::Red { exit_code: 1 }
+        } else {
+            CriterionVerdict::Green
+        };
+        results.push(CriterionJudgment {
+            name: id,
+            verdict,
+            output: None,
+            duration_ms: 0,
+            reused: false,
+            phase: CriterionPhase::Delivered,
+            red_on_base: true,
+        });
+    }
+
+    // Clean up temporary judgment tree.
+    if cleanup_tree {
+        // best-effort: remove temporary delivery judgment tree after verdicts are recorded.
+        let _ = engine.workspace().remove_tree(&judge_tree_path);
+    }
+
+    // Record real verdicts in the append-only event log.
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::DeliveryJudged {
+            step,
+            commit,
+            delivery_point: delivery_point.clone(),
+            results,
+        },
+    )?;
+
+    if !all_passed {
+        // Stop the run cleanly with an explicit decision so red delivery never ships.
+        let dec_id = engine.next_decision_id();
+        let dp_node = NodePath::parse(&delivery_point).unwrap_or_else(|_| {
+            NodePath::parse("delivery").unwrap_or_else(|_| NodePath::example())
+        });
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::DecisionOpened {
+                decision: dec_id,
+                decision_kind: DecisionKind::Failure,
+                node: dp_node,
+                menu: vec![
+                    DecisionOption {
+                        id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
+                        label: "Retry delivery judgment".to_string(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    },
+                    DecisionOption {
+                        id: OptionId::parse("stop").unwrap_or_else(|_| OptionId::example()),
+                        label: "Stop run".to_string(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    },
+                ],
+                commit: Some(state.head_commit.clone()),
+                expires_at: None,
+                parked_session: None,
+                discarded_auto: None,
+            },
+        )?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+/// Executes `Step::OpenPullRequest`: checks that changes exist, detects branch rebinds,
+/// pushes the real bound branch to the configured remote when present, renders the canonical
+/// [`Receipt`] into the PR body, opens/updates the PR via `ForgePort` inside `spawn_blocking`,
+/// and publishes the `yunta/verified` check run.
+pub async fn execute_open_pull_request(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    checked: &CheckedWorkflow,
+    node: NodePath,
+    visit: u32,
+) -> Result<(), ProtocolError> {
+    let head_commit = state.head_commit.clone();
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::NodeStarted {
+            node: node.clone(),
+            visit,
+            base_commit: head_commit.clone(),
+            reads: Vec::new(),
+            owed_by_route: None,
+            run_changed_digest: None,
+        },
+    )?;
+
+    if !state.has_changes() {
+        engine.append_next_event(
+            run_id,
+            Actor::engine(),
+            EventBody::NodeFailed {
+                node,
+                visit,
+                failure: Failure::Forge {
+                    action: "open_pull_request".to_string(),
+                    response: "run has no committed changes to open a pull request".to_string(),
+                    no_changes: true,
+                },
+                retry_at: None,
+            },
+        )?;
+        return Ok(());
+    }
+
+    let mut head_branch = state
+        .bound_branch
+        .clone()
+        .or_else(|| engine.run_branch_name(run_id))
+        .unwrap_or_else(|| format!("yunta/{}", run_id.as_str()));
+
+    if let Some(tree) = engine.run_worktree_path(run_id) {
+        if let Ok(Some(rebound)) = engine.workspace().detect_branch_rebind(&tree, &head_branch) {
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::BranchRebound {
+                    old_branch: head_branch,
+                    new_branch: rebound.clone(),
+                },
+            )?;
+            head_branch = rebound;
+        }
+        // Push bound branch if the configured git remote exists in this repo.
+        let remote = &state.config.forge.remote;
+        if engine
+            .workspace()
+            .git()
+            .run(&tree, &["remote", "get-url", remote])
+            .is_ok()
+        {
+            if let Err(err) = engine
+                .workspace()
+                .git()
+                .push_branch(&tree, remote, &head_branch)
+            {
+                engine.append_next_event(
+                    run_id,
+                    Actor::engine(),
+                    EventBody::NodeFailed {
+                        node,
+                        visit,
+                        failure: Failure::Forge {
+                            action: format!("push `{head_branch}` to `{remote}`"),
+                            response: err.to_string(),
+                            no_changes: false,
+                        },
+                        retry_at: None,
+                    },
+                )?;
+                return Ok(());
+            }
+        }
+    }
+
+    let pr_node = NodeId::parse(node.as_str())
+        .ok()
+        .and_then(|nid| checked.workflow.nodes.get(&nid))
+        .and_then(|n| match &n.kind {
+            NodeKind::PullRequest(pr) => Some(pr),
+            _ => None,
+        });
+
+    let base_branch = pr_node
+        .and_then(|p| p.base.clone())
+        .unwrap_or_else(|| state.config.project_base.clone());
+    let draft = pr_node.is_some_and(|p| p.draft);
+    let raw_title = pr_node
+        .and_then(|p| p.title.clone())
+        .or_else(|| state.inputs.get("request").cloned())
+        .unwrap_or_else(|| format!("Yunta run {}", run_id.as_str()));
+    let title = crate::exec_loop::prompt::render_prompt_templates(&raw_title, state, checked, None);
+
+    let wf_name = state
+        .workflow
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "workflow".to_string());
+
+    // Build canonical Receipt before `PullRequestOpened` so `through` covers every prior event
+    // and the PR body renders the canonical receipt directly.
+    let fresh_events = engine.events_for_run(run_id)?;
+    let (pr_receipt, receipt_obj) =
+        build_and_store_receipt(engine, run_id, state, &fresh_events, true)?;
+    let body = render_receipt_markdown(&receipt_obj, &pr_receipt, &wf_name, &fresh_events);
+
+    let existing_pr = engine.existing_pr_for_run(run_id);
+    let forge = engine.forge_arc();
+    let head_commit_for_pr = head_commit.clone();
+    let title_for_pr = title.clone();
+    let body_for_pr = body.clone();
+    let action_label = if existing_pr.is_some() {
+        "update_pull_request"
+    } else {
+        "open_pull_request"
+    };
+    let pr_res = tokio::task::spawn_blocking(move || {
+        if let Some(num) = existing_pr {
+            forge.update_pull_request(
+                num,
+                Some(&title_for_pr),
+                Some(&body_for_pr),
+                Some(&head_commit_for_pr),
+            )
+        } else {
+            forge.open_pull_request(
+                &PullRequestSpec {
+                    head_branch,
+                    base_branch,
+                    title: title_for_pr,
+                    body: body_for_pr,
+                    draft,
+                },
+                &head_commit_for_pr,
+            )
+        }
+    })
+    .await
+    .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("forge"), e.to_string()))?;
+
+    let pr = match pr_res {
+        Ok(pr) => pr,
+        Err(err) => {
+            engine.append_next_event(
+                run_id,
+                Actor::engine(),
+                EventBody::NodeFailed {
+                    node,
+                    visit,
+                    failure: Failure::Forge {
+                        action: action_label.to_string(),
+                        response: err.to_string(),
+                        no_changes: false,
+                    },
+                    retry_at: None,
+                },
+            )?;
+            return Ok(());
+        }
+    };
+
+    engine.record_run_pr(run_id, pr.number);
+
+    let wf_digest = state
+        .workflow_digest
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let forge_chk = engine.forge_arc();
+    let pr_num = pr.number;
+    let check_spec = CommitCheckSpec {
+        sha: head_commit,
+        context: "yunta/verified".to_string(),
+        state: "success".to_string(),
+        description: format!("Verified by Yunta workflow `{wf_name}`"),
+        workflow_digest: wf_digest,
+        receipt_digest: pr_receipt.to_string(),
+    };
+    // best-effort: publish `yunta/verified` check on the delivered head SHA off Tokio workers.
+    let _ =
+        tokio::task::spawn_blocking(move || forge_chk.publish_commit_check(pr_num, &check_spec))
+            .await;
+
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::PullRequestOpened {
+            url: pr.url.clone(),
+            number: pr.number,
+            receipt: pr_receipt,
+        },
+    )?;
+
+    let mut outputs = BTreeMap::new();
+    if let Ok(k) = yunta_domain::id::OutputName::parse("url") {
+        outputs.insert(k, serde_json::json!(pr.url));
+    }
+    if let Ok(k) = yunta_domain::id::OutputName::parse("number") {
+        outputs.insert(k, serde_json::json!(pr.number));
+    }
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::NodeFinished {
+            node,
+            visit,
+            outputs,
+        },
+    )
+}
+
+fn render_receipt_markdown(
+    receipt: &Receipt,
+    receipt_digest: &Digest,
+    wf_name: &str,
+    events: &[Event],
+) -> String {
+    let mut out = String::new();
+    if !receipt.accepted_without_evidence.is_empty() {
+        out.push_str("### Accepted Without Evidence\n");
+        for dev in &receipt.accepted_without_evidence {
+            out.push_str(&format!(
+                "- `{}` on `{}` (accepted by `{}`): {}\n",
+                dev.criterion, dev.node, dev.accepted_by, dev.reason
+            ));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "## Yunta Delivery Receipt\n\n- Run: `{}`\n- Workflow: `{wf_name}`\n- Delivered commit: `{}`\n- Receipt digest: `{receipt_digest}`\n- Log digest (through seq `{}`): `{}`\n",
+        receipt.run.as_str(),
+        receipt.delivered_commit.as_deref().unwrap_or("none"),
+        receipt.through.get(),
+        receipt.log_digest,
+    ));
+
+    out.push_str("\n### Delivery Verification\n");
+    let latest_delivery = events.iter().rev().find_map(|e| match &e.body {
+        EventBody::DeliveryJudged { results, .. } => Some(results),
+        _ => None,
+    });
+    match latest_delivery {
+        Some(results) if !results.is_empty() => {
+            for r in results {
+                let status = match &r.verdict {
+                    CriterionVerdict::Green => "green",
+                    CriterionVerdict::Red { .. } => "red",
+                    CriterionVerdict::Skipped { .. } => "skipped",
+                    CriterionVerdict::NoResult { .. } => "no_result",
+                };
+                out.push_str(&format!("- `{}`: {status}\n", r.name));
+            }
+        }
+        _ => out.push_str("- No delivery criteria declared.\n"),
+    }
+
+    if !receipt.sessions.is_empty() {
+        out.push_str("\n### Sessions\n");
+        for s in &receipt.sessions {
+            out.push_str(&format!(
+                "- `{}` / `{}` (sandbox: `{}`)\n",
+                s.provider, s.model, s.sandbox
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\n### Usage\n- Weighted tokens: {} (uncached: {}, cache_write: {}, cache_read: {}, output: {})\n",
+        receipt.tokens.weighted_tokens,
+        receipt.tokens.uncached_input,
+        receipt.tokens.cache_write,
+        receipt.tokens.cache_read,
+        receipt.tokens.output,
+    ));
+    out
+}
+
+/// Builds a canonical verifiable [`Receipt`] covering `1..=through`, all opened
+/// sessions, cited object digests, `unproven` tasks, and accepted deviations, and stores
+/// it in the blob store.
+fn build_and_store_receipt(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    events: &[Event],
+    delivered: bool,
+) -> Result<(Digest, Receipt), ProtocolError> {
+    let through_seq = events.last().map(|e| e.seq).unwrap_or(Seq::FIRST);
+    let prefix: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.seq.get() <= through_seq.get())
+        .collect();
+    let log_json = serde_json::to_vec(&prefix).unwrap_or_default();
+    let log_digest = Digest::parse(format!("sha256:{}", sha256_hex(&log_json)))
+        .unwrap_or_else(|_| Digest::example());
+
+    let base_sandbox_label = yunta_sandbox::probe::probe_sandbox(engine.is_external_sandbox())
+        .map(|report| report.backend.as_str())
+        .unwrap_or("unavailable");
+    let sandbox_label = if state.config.permissions.read_mode == ReadMode::Open {
+        format!("{base_sandbox_label} (read.mode=open)")
+    } else {
+        base_sandbox_label.to_string()
+    };
+    let mut seen_sessions: BTreeSet<SessionId> = BTreeSet::new();
+    let mut sessions: Vec<ReceiptSession> = Vec::new();
+    let mut cited_set: BTreeSet<Digest> = BTreeSet::new();
+    let mut accepted_without_evidence: Vec<AcceptedDeviation> = Vec::new();
+    let mut contested_by_criterion: BTreeMap<
+        String,
+        (NodePath, Option<yunta_domain::id::TaskId>, String),
+    > = BTreeMap::new();
+
+    for ev in &prefix {
+        match &ev.body {
+            EventBody::RunCreated {
+                workflow_digest, ..
+            } => {
+                cited_set.insert(workflow_digest.clone());
+            }
+            EventBody::SessionOpened {
+                session,
+                provider,
+                model,
+                ..
+            } => {
+                if seen_sessions.insert(session.clone()) {
+                    sessions.push(ReceiptSession {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        sandbox: sandbox_label.clone(),
+                    });
+                }
+            }
+            EventBody::DocumentAccepted {
+                node,
+                doc_kind,
+                digest,
+                ..
+            } => {
+                cited_set.insert(digest.clone());
+                if *doc_kind == DocumentKind::Tasks {
+                    if let Ok(bytes) = engine.blobs().get(digest) {
+                        if let Ok(plan) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                            for task in plan.tasks {
+                                if let Some(reason) = task.unproven {
+                                    if !reason.trim().is_empty() {
+                                        accepted_without_evidence.push(AcceptedDeviation {
+                                            node: node.clone(),
+                                            task: Some(task.id),
+                                            criterion: "unproven_task".to_string(),
+                                            reason,
+                                            accepted_by: ev.actor.id.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            EventBody::CriterionContested {
+                node,
+                task,
+                criterion,
+                reason,
+            } => {
+                contested_by_criterion.insert(
+                    criterion.clone(),
+                    (node.clone(), task.clone(), reason.clone()),
+                );
+            }
+            EventBody::ContestResolved {
+                accepted_criterion: Some(crit),
+                ..
+            } => {
+                let (node, task, reason) = contested_by_criterion
+                    .get(crit)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        (
+                            NodePath::example(),
+                            None,
+                            "accepted contested deviation".to_string(),
+                        )
+                    });
+                accepted_without_evidence.push(AcceptedDeviation {
+                    node,
+                    task,
+                    criterion: crit.clone(),
+                    reason,
+                    accepted_by: ev.actor.id.clone(),
+                });
+            }
+            EventBody::DeliveryJudged { results, .. }
+            | EventBody::CriteriaJudged { results, .. } => {
+                for r in results {
+                    if let Some(d) = &r.output {
+                        cited_set.insert(d.clone());
+                    }
+                }
+            }
+            EventBody::PullRequestOpened { receipt, .. } => {
+                cited_set.insert(receipt.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let knowledge_pins = engine.knowledge().current_pins().unwrap_or_default();
+    let receipt = Receipt {
+        run: run_id.clone(),
+        through: through_seq,
+        log_digest,
+        delivered_commit: delivered.then(|| state.head_commit.clone()),
+        accepted_without_evidence,
+        sessions,
+        tokens: state.tokens,
+        cited_objects: cited_set.into_iter().collect(),
+        knowledge_pins,
+        created_at: engine.now(),
+    };
+    let raw = serde_json::to_vec_pretty(&receipt).unwrap_or_default();
+    let digest = engine
+        .blobs()
+        .put(&raw, MAX_STORED_OUTPUT_BYTES)
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+    Ok((digest, receipt))
+}
+
+/// Executes `Step::Finish`, computing a canonical verifiable [`Receipt`] covering
+/// `1..=through`, all opened sessions, cited object digests, and accepted deviations.
+pub fn execute_finish_run(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    outcome: RunOutcome,
+) -> Result<(), ProtocolError> {
+    execute_release_tree(engine, run_id, state)?;
+    let fresh_events = engine.events_for_run(run_id)?;
+    let (digest, _) = build_and_store_receipt(
+        engine,
+        run_id,
+        state,
+        &fresh_events,
+        outcome == RunOutcome::Delivered,
+    )?;
+    engine.append_next_event(
+        run_id,
+        Actor::engine(),
+        EventBody::RunFinished {
+            outcome,
+            receipt: digest,
+        },
+    )
+}
+
+/// Checks whether `needle` still exists inside any file matching `in_glob` under `tree`.
+/// Returns `true` if `needle` is STILL FOUND (criterion is red), `false` if gone (green).
+pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool {
+    let matcher = GlobBuilder::new(in_glob)
+        .literal_separator(true)
+        .build()
+        .ok()
+        .map(|g| g.compile_matcher());
+
+    fn walk(root: &Path, dir: &Path, needle: &str, matcher: Option<&globset::GlobMatcher>) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".git" || name == ".yunta" {
+                continue;
+            }
+            if path.is_dir() {
+                if walk(root, &path, needle, matcher) {
+                    return true;
+                }
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let matches = matcher.is_none_or(|m| m.is_match(&rel));
+                if matches {
+                    if let Ok(content) = std::fs::read_to_string(&path) {
+                        if content.contains(needle) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    walk(tree, tree, needle, matcher.as_ref())
+}
+
+fn collect_delivery_checks(
+    engine: &Engine,
+    state: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+) -> (Vec<CheckSpec>, Vec<(String, String, String)>) {
+    let mut specs = Vec::new();
+    let mut gone = Vec::new();
+
+    // 1. Workflow invariants (`command` nodes with `invariant: true`).
+    for inv_id in &checked.invariants {
+        if let Some(node) = checked.workflow.nodes.get(inv_id) {
+            if let NodeKind::Command(c) = &node.kind {
+                let cmd = if let Some((_, s)) = &c.script {
+                    Some(s.clone())
+                } else if let Some((_, name)) = &c.run {
+                    state.config.commands.get(name).map(|d| d.cmd.clone())
+                } else {
+                    None
+                };
+                if let Some(command) = cmd {
+                    specs.push(CheckSpec {
+                        id: format!("invariant:{inv_id}"),
+                        proves: node
+                            .common
+                            .description
+                            .clone()
+                            .unwrap_or_else(|| format!("Invariant `{inv_id}` holds")),
+                        command,
+                        is_guard: true,
+                        is_compile_fast_fail: false,
+                        has_proof_files: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Project guards from `.yunta/config.yaml`.
+    for guard_name in &state.config.guards {
+        if let Some(cmd_def) = state.config.commands.get(guard_name) {
+            specs.push(CheckSpec {
+                id: format!("guard:{guard_name}"),
+                proves: format!("Project guard `{guard_name}` passes"),
+                command: cmd_def.cmd.clone(),
+                is_guard: true,
+                is_compile_fast_fail: guard_name.as_str().contains("check")
+                    || guard_name.as_str().contains("compile"),
+                has_proof_files: false,
+            });
+        }
+    }
+
+    // 3. Criteria from closed tasks in the latest accepted `TasksDocument` + `SpecDocument`.
+    let mut closed_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut latest_tasks: Option<TasksDocument> = None;
+    let mut latest_spec: Option<SpecDocument> = None;
+    for ev in events {
+        match &ev.body {
+            EventBody::TaskClosed {
+                task, passed: true, ..
+            } => {
+                closed_tasks.insert(task.to_string());
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Tasks,
+                digest,
+                ..
+            } => {
+                closed_tasks.clear();
+                if let Ok(bytes) = engine.blobs().get(digest) {
+                    if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                        latest_tasks = Some(doc);
+                    }
+                }
+            }
+            EventBody::DocumentAccepted {
+                doc_kind: DocumentKind::Spec,
+                digest,
+                ..
+            } => {
+                if let Ok(bytes) = engine.blobs().get(digest) {
+                    if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                        latest_spec = Some(doc);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(plan) = latest_tasks {
+        for task in &plan.tasks {
+            if !closed_tasks.contains(task.id.as_str()) {
+                continue;
+            }
+            specs.extend(task_check_specs(task, &state.config, latest_spec.as_ref()));
+            for (id, needle, in_glob, _proves) in task_gone_specs(task) {
+                gone.push((id, needle, in_glob));
+            }
+        }
+    }
+
+    (specs, gone)
+}
+
+/// Helper to emit `RunStopped` cleanly on terminal session stops (`QuotaExhausted`, `Authentication`, `ProviderLimit`),
+/// releasing any in-memory tree lease lock while leaving the worktree intact on disk for `resume`.
+pub fn emit_run_stopped(
+    engine: &Engine,
+    run_id: &RunId,
+    reason: StopReason,
+) -> Result<(), ProtocolError> {
+    engine.release_all_leases_for_run(run_id);
+    engine.append_next_event(run_id, Actor::engine(), EventBody::RunStopped { reason })
+}

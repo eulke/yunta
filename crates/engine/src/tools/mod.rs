@@ -1,21 +1,42 @@
 //! Per-session Unix-domain-socket MCP run-tool server (`session-bridge` endpoint).
 //!
 //! Exposes only the [`yunta_contract::tools::RunTool`] subset authorized for the
-//! active node visit, stores every tool output in [`BlobStore`] before returning,
-//! returns structured [`ToolRefusal`] results (never transport errors) on rule
-//! violations, and supports `read` with bounded line slicing.
+//! active node visit with full JSON schemas (`tools/list`), stores every tool
+//! output in [`BlobStore`] before returning, returns structured [`ToolRefusal`]
+//! results (including [`RuleId::ToolNotOffered`], never transport errors) on
+//! rule violations, and supports `read` with bounded 1-based line slicing.
 
+pub mod schemas;
+pub mod session_handler;
+pub mod validate;
+
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
-use yunta_contract::rules::{RuleId, ToolRefusal};
+use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
 pub use yunta_contract::tools::RunTool;
+#[cfg(unix)]
 use yunta_domain::id::Digest;
+#[cfg(unix)]
 use yunta_exec::distill::{slice_text, DEFAULT_TOOL_OUTPUT_INLINE_BYTES};
 use yunta_store::traits::BlobStore;
 
 use crate::knowledge::KnowledgeRegistry;
+#[cfg(unix)]
+use crate::tools::schemas::tool_descriptor;
+
+/// Default line count returned by `read` when `max_lines` is omitted.
+#[cfg(unix)]
+const DEFAULT_READ_MAX_LINES: usize = 120;
+
+/// Line preview length emitted when a tool output exceeds the inline ceiling.
+#[cfg(unix)]
+const TRUNCATED_PREVIEW_LINES: usize = 80;
 
 /// Callback trait handled by the engine for stateful run-tool invocations.
 pub trait RunToolHandler: Send + Sync {
@@ -129,14 +150,13 @@ impl RunToolHandler for KnowledgeRunToolHandler {
                     remedy: "retry with valid line range".to_string(),
                 })
             }
-            other => Err(ToolRefusal {
-                rule: RuleId::Shape,
-                why: format!(
+            other => Err(refusal(
+                RuleId::ToolNotOffered,
+                Some(&format!(
                     "tool `{}` is not handled by KnowledgeRunToolHandler",
                     other.as_str()
-                ),
-                remedy: "use search_knowledge or read_knowledge".to_string(),
-            }),
+                )),
+            )),
         }
     }
 }
@@ -145,11 +165,11 @@ impl RunToolHandler for KnowledgeRunToolHandler {
 pub struct RunToolServer {
     socket_path: PathBuf,
     task: Option<tokio::task::JoinHandle<()>>,
-    calls_handled: Arc<Mutex<usize>>,
 }
 
 impl RunToolServer {
-    /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools`.
+    /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools` with the default
+    /// inline response ceiling.
     #[cfg(unix)]
     pub async fn bind<B: BlobStore + Send + Sync + 'static>(
         socket_path: &Path,
@@ -157,6 +177,28 @@ impl RunToolServer {
         handler: Arc<dyn RunToolHandler>,
         blobs: Arc<B>,
         max_object_bytes: u64,
+    ) -> Result<Self, std::io::Error> {
+        Self::bind_with_inline_limit(
+            socket_path,
+            allowed_tools,
+            handler,
+            blobs,
+            max_object_bytes,
+            DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
+        )
+        .await
+    }
+
+    /// Binds a Unix-socket MCP tool server offering strictly `allowed_tools` with a configured
+    /// `inline_limit_bytes` ceiling (`limits.tool_output_inline`).
+    #[cfg(unix)]
+    pub async fn bind_with_inline_limit<B: BlobStore + Send + Sync + 'static>(
+        socket_path: &Path,
+        allowed_tools: Vec<RunTool>,
+        handler: Arc<dyn RunToolHandler>,
+        blobs: Arc<B>,
+        max_object_bytes: u64,
+        inline_limit_bytes: usize,
     ) -> Result<Self, std::io::Error> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
@@ -169,8 +211,8 @@ impl RunToolServer {
         }
 
         let listener = UnixListener::bind(socket_path)?;
-        let calls_handled = Arc::new(Mutex::new(0usize));
-        let calls_bg = Arc::clone(&calls_handled);
+        let perms = Permissions::from_mode(0o600);
+        tokio::fs::set_permissions(socket_path, perms).await?;
 
         let task = tokio::spawn(async move {
             loop {
@@ -180,7 +222,6 @@ impl RunToolServer {
                 let tools_c = allowed_tools.clone();
                 let handler_c = Arc::clone(&handler);
                 let blobs_c = Arc::clone(&blobs);
-                let calls_c = Arc::clone(&calls_bg);
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut lines = BufReader::new(read_half).lines();
@@ -211,11 +252,12 @@ impl RunToolServer {
                             "tools/list" => {
                                 let tool_defs: Vec<Value> = tools_c
                                     .iter()
-                                    .map(|t| {
+                                    .map(|&t| {
+                                        let (desc, schema) = tool_descriptor(t);
                                         json!({
                                             "name": t.as_str(),
-                                            "description": format!("Yunta run tool `{}`", t.as_str()),
-                                            "inputSchema": { "type": "object" }
+                                            "description": desc,
+                                            "inputSchema": schema
                                         })
                                     })
                                     .collect();
@@ -226,26 +268,43 @@ impl RunToolServer {
                                 })
                             }
                             "tools/call" => {
-                                if let Ok(mut c) = calls_c.lock() {
-                                    *c = c.saturating_add(1);
-                                }
                                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                                 let arguments = params
                                     .get("arguments")
                                     .cloned()
                                     .unwrap_or_else(|| json!({}));
-                                let payload = dispatch_tool_call(
-                                    name,
-                                    arguments,
-                                    &tools_c,
-                                    &handler_c,
-                                    blobs_c.as_ref(),
-                                    max_object_bytes,
-                                );
+                                let tools_dispatch = tools_c.clone();
+                                let handler_dispatch = Arc::clone(&handler_c);
+                                let blobs_dispatch = Arc::clone(&blobs_c);
+                                let name_owned = name.to_string();
+                                // Run handler on blocking thread pool so synchronous command/git checks never block Tokio workers.
+                                let payload = tokio::task::spawn_blocking(move || {
+                                    dispatch_tool_call(
+                                        &name_owned,
+                                        arguments,
+                                        &tools_dispatch,
+                                        &handler_dispatch,
+                                        blobs_dispatch.as_ref(),
+                                        max_object_bytes,
+                                        inline_limit_bytes,
+                                    )
+                                })
+                                .await
+                                .unwrap_or_else(|e| {
+                                    serde_json::to_string(&json!({
+                                        "refused": refusal(RuleId::Shape, Some(&e.to_string()))
+                                    }))
+                                    .unwrap_or_default()
+                                });
+                                let structured: Value =
+                                    serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+                                let is_error = structured.get("refused").is_some();
                                 json!({
                                     "jsonrpc": "2.0",
                                     "id": id,
                                     "result": {
+                                        "isError": is_error,
+                                        "structuredContent": structured,
                                         "content": [{ "type": "text", "text": payload }]
                                     }
                                 })
@@ -273,18 +332,48 @@ impl RunToolServer {
         Ok(Self {
             socket_path: socket_path.to_path_buf(),
             task: Some(task),
-            calls_handled,
         })
+    }
+
+    /// Fallback on platforms without Unix domain sockets.
+    #[cfg(not(unix))]
+    pub async fn bind<B: BlobStore + Send + Sync + 'static>(
+        socket_path: &Path,
+        allowed_tools: Vec<RunTool>,
+        handler: Arc<dyn RunToolHandler>,
+        blobs: Arc<B>,
+        max_object_bytes: u64,
+    ) -> Result<Self, std::io::Error> {
+        Self::bind_with_inline_limit(
+            socket_path,
+            allowed_tools,
+            handler,
+            blobs,
+            max_object_bytes,
+            0,
+        )
+        .await
+    }
+
+    /// Fallback on platforms without Unix domain sockets.
+    #[cfg(not(unix))]
+    pub async fn bind_with_inline_limit<B: BlobStore + Send + Sync + 'static>(
+        _socket_path: &Path,
+        _allowed_tools: Vec<RunTool>,
+        _handler: Arc<dyn RunToolHandler>,
+        _blobs: Arc<B>,
+        _max_object_bytes: u64,
+        _inline_limit_bytes: usize,
+    ) -> Result<Self, std::io::Error> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Unix domain sockets are required for session tool servers",
+        ))
     }
 
     /// Returns the Unix domain socket path where this server listens.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
-    }
-
-    /// Returns total `tools/call` requests handled by this server.
-    pub fn calls_handled(&self) -> usize {
-        self.calls_handled.lock().map(|g| *g).unwrap_or(0)
     }
 }
 
@@ -293,12 +382,12 @@ impl Drop for RunToolServer {
         if let Some(h) = self.task.take() {
             h.abort();
         }
-        // best-effort: clean up session socket on drop.
         // best-effort: remove temporary tool socket file on drop.
         let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 
+#[cfg(unix)]
 fn dispatch_tool_call<B: BlobStore>(
     name: &str,
     arguments: Value,
@@ -306,18 +395,23 @@ fn dispatch_tool_call<B: BlobStore>(
     handler: &Arc<dyn RunToolHandler>,
     blobs: &B,
     max_object_bytes: u64,
+    inline_limit_bytes: usize,
 ) -> String {
+    let inline_limit = if inline_limit_bytes == 0 {
+        DEFAULT_TOOL_OUTPUT_INLINE_BYTES
+    } else {
+        inline_limit_bytes
+    };
     let Some(tool) = allowed.iter().copied().find(|t| t.as_str() == name) else {
-        let refusal = ToolRefusal {
-            rule: RuleId::Shape,
-            why: format!("tool `{name}` is not offered for this node visit"),
-            remedy: "call only tools listed in your session contract".to_string(),
-        };
-        return serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default();
+        let r = refusal(
+            RuleId::ToolNotOffered,
+            Some(&format!("tool `{name}` is not offered for this node visit")),
+        );
+        return serde_json::to_string(&json!({ "refused": r })).unwrap_or_default();
     };
 
     if tool == RunTool::Read {
-        return handle_read_tool(&arguments, blobs);
+        return handle_read_tool(&arguments, blobs, inline_limit);
     }
 
     match handler.handle(tool, arguments) {
@@ -328,7 +422,7 @@ fn dispatch_tool_call<B: BlobStore>(
                 .put(serialized.as_bytes(), max_object_bytes)
                 .ok()
                 .map(|d| d.to_string());
-            if serialized.len() <= DEFAULT_TOOL_OUTPUT_INLINE_BYTES {
+            if serialized.len() <= inline_limit {
                 serde_json::to_string(&json!({
                     "ok": true,
                     "digest": digest,
@@ -337,7 +431,7 @@ fn dispatch_tool_call<B: BlobStore>(
                 .unwrap_or_default()
             } else {
                 let preview =
-                    slice_text(&serialized, 1, 80, None, DEFAULT_TOOL_OUTPUT_INLINE_BYTES);
+                    slice_text(&serialized, 1, TRUNCATED_PREVIEW_LINES, None, inline_limit);
                 serde_json::to_string(&json!({
                     "ok": true,
                     "digest": digest,
@@ -347,30 +441,31 @@ fn dispatch_tool_call<B: BlobStore>(
                 .unwrap_or_default()
             }
         }
-        Err(refusal) => serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default(),
+        Err(r) => serde_json::to_string(&json!({ "refused": r })).unwrap_or_default(),
     }
 }
 
-fn handle_read_tool<B: BlobStore>(arguments: &Value, blobs: &B) -> String {
+#[cfg(unix)]
+fn handle_read_tool<B: BlobStore>(arguments: &Value, blobs: &B, inline_limit: usize) -> String {
     let digest_str = arguments
         .get("digest")
         .and_then(Value::as_str)
         .unwrap_or("");
     let Ok(digest) = Digest::parse(digest_str) else {
-        let refusal = ToolRefusal {
+        let r = ToolRefusal {
             rule: RuleId::Shape,
             why: format!("`{digest_str}` is not a valid sha256 digest"),
             remedy: "pass a `sha256:...` digest returned by an earlier tool call".to_string(),
         };
-        return serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default();
+        return serde_json::to_string(&json!({ "refused": r })).unwrap_or_default();
     };
     let Ok(bytes) = blobs.get(&digest) else {
-        let refusal = ToolRefusal {
+        let r = ToolRefusal {
             rule: RuleId::Shape,
             why: format!("object `{digest}` was not found"),
             remedy: "verify the digest came from this run".to_string(),
         };
-        return serde_json::to_string(&json!({ "refused": refusal })).unwrap_or_default();
+        return serde_json::to_string(&json!({ "refused": r })).unwrap_or_default();
     };
     let text = String::from_utf8_lossy(&bytes);
     let start = arguments
@@ -382,15 +477,9 @@ fn handle_read_tool<B: BlobStore>(arguments: &Value, blobs: &B) -> String {
         .get("max_lines")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(120);
+        .unwrap_or(DEFAULT_READ_MAX_LINES);
     let grep = arguments.get("grep").and_then(Value::as_str);
-    let sliced = slice_text(
-        &text,
-        start,
-        max_lines,
-        grep,
-        DEFAULT_TOOL_OUTPUT_INLINE_BYTES,
-    );
+    let sliced = slice_text(&text, start, max_lines, grep, inline_limit);
     serde_json::to_string(&json!({
         "ok": true,
         "digest": digest.as_str(),

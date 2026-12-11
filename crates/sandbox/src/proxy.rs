@@ -23,12 +23,19 @@ pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Default port for plain HTTP proxy forwarding when omitted from a URL.
 const DEFAULT_HTTP_PORT: u16 = 80;
 
+/// Default port for HTTPS `CONNECT` tunneling permitted for public hosts.
+const DEFAULT_HTTPS_PORT: u16 = 443;
+
 /// Configuration for one per-session [`EgressProxy`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProxyConfig {
     pub token: String,
     pub allowed_hosts: BTreeSet<String>,
-    /// Hosts explicitly marked `private: true` allowed to resolve to loopback/RFC1918 addresses.
+    /// When `true` (`network: open`), permits any public host on standard ports `80`/`443`
+    /// while still denying private, loopback, and link-local destinations.
+    pub allow_open_public: bool,
+    /// Hosts explicitly marked `private: true` allowed to resolve to loopback/RFC1918 addresses
+    /// and non-standard ports (for local gateways or tests).
     pub private_hosts: BTreeSet<String>,
     /// Optional local test override mapping `host -> SocketAddr` so unit tests need zero external DNS.
     pub host_overrides: BTreeMap<String, SocketAddr>,
@@ -120,10 +127,6 @@ pub fn parse_proxy_request(buf: &[u8]) -> Result<Option<ParsedProxyRequest>, &'s
         }
         (authority.to_string(), DEFAULT_HTTP_PORT)
     };
-    if port != DEFAULT_HTTP_PORT {
-        // Plain HTTP outside port 80 is allowed only if target host is explicitly marked private.
-        // We carry the port forward and check policy in `validate_target`.
-    }
     Ok(Some(ParsedProxyRequest {
         is_connect: false,
         host: host.to_ascii_lowercase(),
@@ -401,7 +404,7 @@ where
         return;
     }
 
-    if !cfg.allowed_hosts.contains(&parsed.host) {
+    if !cfg.allow_open_public && !cfg.allowed_hosts.contains(&parsed.host) {
         record_denied(&stats);
         // best-effort: write 403 allowlist denial before closing.
         let _ = client
@@ -411,6 +414,14 @@ where
     }
 
     let allow_private = cfg.private_hosts.contains(&parsed.host);
+    if !validate_port_policy(parsed.is_connect, parsed.port, allow_private) {
+        record_denied(&stats);
+        // best-effort: write 403 port denial before closing.
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\nport not permitted by proxy policy\n")
+            .await;
+        return;
+    }
     let target_addr = match resolve_target(&parsed.host, parsed.port, allow_private, &cfg).await {
         Ok(addr) => addr,
         Err(resp) => {
@@ -502,6 +513,20 @@ async fn resolve_target(
         }
     }
     chosen.ok_or("HTTP/1.1 502 Bad Gateway\r\n\r\nno DNS addresses\n")
+}
+
+/// Validates that `port` conforms to the egress proxy port policy:
+/// public hosts permit only `CONNECT` on port 443 and plain HTTP on port 80;
+/// explicitly marked `private` hosts may use non-standard ports.
+pub fn validate_port_policy(is_connect: bool, port: u16, allow_private: bool) -> bool {
+    if allow_private {
+        return true;
+    }
+    if is_connect {
+        port == DEFAULT_HTTPS_PORT
+    } else {
+        port == DEFAULT_HTTP_PORT
+    }
 }
 
 fn record_denied(stats: &Arc<Mutex<ProxyStats>>) {

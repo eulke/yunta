@@ -22,12 +22,13 @@ path = "src/bin/fake_acp.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-tempfile.workspace = true
 tokio.workspace = true
-yunta-contract.workspace = true
 yunta-domain.workspace = true
 yunta-providers.workspace = true
 yunta-sandbox.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

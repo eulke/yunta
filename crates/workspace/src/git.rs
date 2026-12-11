@@ -195,6 +195,18 @@ impl HermeticGit {
         Ok(out.stdout)
     }
 
+    /// Returns paths changed between `base` and the current working tree (`HEAD` plus staged/unstaged edits).
+    pub fn diff_name_only(&self, tree: &Path, base: &str) -> Result<Vec<String>, WorkspaceError> {
+        let out = self.run(tree, &["diff", "--name-only", base])?;
+        Ok(out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(ToString::to_string)
+            .collect())
+    }
+
     /// Adds a detached worktree at `target` checked out to `commit`.
     pub fn add_worktree(
         &self,
@@ -254,6 +266,31 @@ impl HermeticGit {
         }
     }
 
+    /// Applies `commit` onto `tree` without committing (`--no-commit`). On conflict, aborts cleanly
+    /// and returns `Ok(false)` so the caller can feed the conflict into a repair turn on the clean tree.
+    pub fn cherry_pick_no_commit(&self, tree: &Path, commit: &str) -> Result<bool, WorkspaceError> {
+        match self.run(tree, &["cherry-pick", "--no-commit", commit]) {
+            Ok(_) => Ok(true),
+            Err(WorkspaceError::GitFailed { .. }) => {
+                // best-effort: clear partial cherry-pick index state on conflict.
+                let _ = self.run(tree, &["cherry-pick", "--abort"]);
+                // best-effort: ensure working tree stays clean at HEAD after abort.
+                let _ = self.run(tree, &["reset", "--hard", "HEAD"]);
+                Ok(false)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Resets `tree` hard back to `commit` and removes untracked files created by a rolled-back
+    /// integration attempt.
+    pub fn reset_hard(&self, tree: &Path, commit: &str) -> Result<(), WorkspaceError> {
+        self.run(tree, &["reset", "--hard", commit])?;
+        // best-effort: clear untracked files left behind by a rejected merge/cherry-pick.
+        let _ = self.run(tree, &["clean", "-fd"]);
+        Ok(())
+    }
+
     /// Lists all local branch names (`refs/heads/*`) sorted lexicographically.
     pub fn list_local_branches(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
         let out = self.run(
@@ -307,6 +344,102 @@ impl HermeticGit {
         Ok(())
     }
 
+    /// Returns `true` when `tree` has modified, staged, or untracked files.
+    pub fn is_dirty(&self, tree: &Path) -> Result<bool, WorkspaceError> {
+        let (modified, untracked) = self.status_paths(tree)?;
+        Ok(!modified.is_empty() || !untracked.is_empty())
+    }
+
+    /// Pushes `branch` to `remote` from `repo` using hermetic git.
+    pub fn push_branch(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> Result<(), WorkspaceError> {
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        self.run(repo, &["push", "--set-upstream", remote, &refspec])?;
+        Ok(())
+    }
+
+    /// Returns per-file `(path, unified_diff)` entries between `base` and `to_rev` (or working tree).
+    pub fn diff_files(
+        &self,
+        tree: &Path,
+        base: &str,
+        to_rev: Option<&str>,
+    ) -> Result<Vec<(String, String)>, WorkspaceError> {
+        let unified = self.diff_unified(tree, base, to_rev)?;
+        let mut out = Vec::new();
+        let mut current_path: Option<String> = None;
+        let mut current_buf = String::new();
+
+        for line in unified.lines() {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                if let Some(path) = current_path.take() {
+                    out.push((path, std::mem::take(&mut current_buf)));
+                }
+                let path = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .map(|p| p.strip_prefix("b/").unwrap_or(p))
+                    .unwrap_or("")
+                    .to_string();
+                if !path.is_empty() {
+                    current_path = Some(path);
+                }
+            }
+            if current_path.is_some() {
+                current_buf.push_str(line);
+                current_buf.push('\n');
+            }
+        }
+        if let Some(path) = current_path {
+            out.push((path, current_buf));
+        }
+        Ok(out)
+    }
+
+    /// Clones or copies a warm cache directory or file from `src` to `dst` using CoW/reflinks when supported.
+    pub fn link_warm_cache(src: &Path, dst: &Path) -> Result<usize, WorkspaceError> {
+        if !src.exists() {
+            return Ok(0);
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if dst.exists() {
+            if dst.is_dir() {
+                // best-effort: replace existing destination directory before linking warm cache.
+                let _ = std::fs::remove_dir_all(dst);
+            } else {
+                // best-effort: replace existing destination file before linking warm cache.
+                let _ = std::fs::remove_file(dst);
+            }
+        }
+
+        // Prefer OS CoW clone (`cp -cR` on macOS APFS, `cp -a --reflink=auto` on Linux) for fast warm caches.
+        let cow_ok = {
+            #[cfg(target_os = "macos")]
+            let status = Command::new("cp").arg("-cR").arg(src).arg(dst).status();
+            #[cfg(target_os = "linux")]
+            let status = Command::new("cp")
+                .args(["-a", "--reflink=auto"])
+                .arg(src)
+                .arg(dst)
+                .status();
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let status: std::io::Result<std::process::ExitStatus> =
+                Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+            status.is_ok_and(|s| s.success())
+        };
+
+        if !cow_ok {
+            copy_path_recursive(src, dst)?;
+        }
+        Ok(count_files(dst))
+    }
+
     /// Clones or updates a local Git mirror for a federated knowledge source and returns
     /// the resolved 40-character commit SHA pinned at `git_ref` (or remote HEAD).
     pub fn sync_knowledge_mirror(
@@ -348,4 +481,30 @@ impl HermeticGit {
 
         self.rev_parse(mirror_dir, "HEAD")
     }
+}
+
+fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else if src.is_file() {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn count_files(path: &Path) -> usize {
+    if path.is_file() {
+        return 1;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries.flatten().map(|e| count_files(&e.path())).sum()
 }

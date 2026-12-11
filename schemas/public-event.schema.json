@@ -90,7 +90,7 @@
       "type": "string"
     },
     "OptionId": {
-      "description": "Identifier of a gate option.",
+      "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
       "type": "string"
     },
     "RunOutcome": {

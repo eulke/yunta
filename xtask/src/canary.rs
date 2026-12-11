@@ -312,6 +312,7 @@ async fn prepare_canary_session(
         allowed_hosts,
         private_hosts: BTreeSet::new(),
         host_overrides: BTreeMap::new(),
+        allow_open_public: false,
     };
     #[cfg(target_os = "macos")]
     let proxy = EgressProxy::bind_tcp(proxy_cfg)
@@ -404,6 +405,7 @@ async fn prepare_canary_session(
             content: "Be concise during canary verification.".to_string(),
             loads: SkillLoadMode::Run,
         }],
+        load_person_config: false,
         resume_handle: None,
         policy,
         redactor: SecretRedactor::default(),

@@ -36,7 +36,16 @@ pub fn wrap(
         reason: "`bwrap` was not found on PATH".to_string(),
         remediation: "install the `bubblewrap` package from your distribution".to_string(),
     })?;
+    wrap_with_bin(confinement, program, args, mode, bwrap_bin)
+}
 
+fn wrap_with_bin(
+    confinement: &Confinement,
+    program: &Path,
+    args: &[String],
+    mode: DevProcMode,
+    bwrap_bin: PathBuf,
+) -> Result<WrappedCommand, SandboxError> {
     let mut bwrap_args: Vec<String> = vec![
         "--unshare-user".to_string(),
         "--unshare-pid".to_string(),
@@ -68,8 +77,10 @@ pub fn wrap(
         }
     }
 
-    // Cover unreadable roots: use `--tmpfs` when a `readable` or `writable` path sits inside
-    // so children can mount cleanly on top; otherwise mount an empty tmpfs/file cover.
+    // Cover broad unreadable roots first, then mount `tree`, `readable`, and `writable`,
+    // and finally overlay nested `unreadable` paths (sorted shallowest-first) so deeper
+    // `read.deny` / `loads: run` denies always shadow enclosing mounts.
+    let canon_tree = canonicalize_best_effort(&confinement.tree);
     let canon_readable: Vec<PathBuf> = confinement
         .readable
         .iter()
@@ -80,23 +91,33 @@ pub fn wrap(
         .iter()
         .map(|p| canonicalize_best_effort(p))
         .collect();
+    let canon_unreadable: Vec<PathBuf> = confinement
+        .unreadable
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+    let is_nested_in_allowed = |u: &Path| {
+        u.starts_with(&canon_tree)
+            || canon_readable.iter().any(|a| u.starts_with(a))
+            || canon_writable.iter().any(|a| u.starts_with(a))
+    };
 
-    for u in &confinement.unreadable {
-        let canon = canonicalize_best_effort(u);
-        if canon.is_dir() {
-            bwrap_args.extend(["--tmpfs".to_string(), path_str(&canon)]);
-        } else if canon.is_file() {
-            bwrap_args.extend([
-                "--ro-bind".to_string(),
-                "/dev/null".to_string(),
-                path_str(&canon),
-            ]);
+    for canon in &canon_unreadable {
+        if !is_nested_in_allowed(canon) {
+            if canon.is_dir() {
+                bwrap_args.extend(["--tmpfs".to_string(), path_str(canon)]);
+            } else if canon.is_file() {
+                bwrap_args.extend([
+                    "--ro-bind".to_string(),
+                    "/dev/null".to_string(),
+                    path_str(canon),
+                ]);
+            }
         }
     }
 
     // Mount `tree` read-only first so read-only steps can always read the checkout even if it
     // lives under `/tmp` or `$HOME`, then mount explicitly readable paths on top.
-    let canon_tree = canonicalize_best_effort(&confinement.tree);
     if canon_tree.exists() {
         bwrap_args.extend([
             "--ro-bind".to_string(),
@@ -152,6 +173,26 @@ pub fn wrap(
                 cleanup_markers.push(canon.clone());
                 bwrap_args.extend(["--ro-bind".to_string(), path_str(&canon), path_str(&canon)]);
             }
+        }
+    }
+
+    // Re-apply nested unreadable paths LAST (after readable, writable, pinned ancestors, and
+    // protected `--ro-bind` mounts) so deeper `read.deny` / `loads: run` denies always shadow
+    // enclosing and overlapping protected mounts.
+    let mut nested_unreadable: Vec<&PathBuf> = canon_unreadable
+        .iter()
+        .filter(|u| is_nested_in_allowed(u))
+        .collect();
+    nested_unreadable.sort_by_key(|p| p.components().count());
+    for canon in nested_unreadable {
+        if canon.is_dir() {
+            bwrap_args.extend(["--tmpfs".to_string(), path_str(canon)]);
+        } else if canon.is_file() {
+            bwrap_args.extend([
+                "--ro-bind".to_string(),
+                "/dev/null".to_string(),
+                path_str(canon),
+            ]);
         }
     }
 
@@ -255,4 +296,84 @@ fn create_zero_mode_marker(path: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn create_zero_mode_marker(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::confinement::ResourceLimits;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn nested_unreadable_mounts_follow_overlapping_protected_mounts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tree = tmp.path().join("tree");
+        let codex = tmp.path().join("home/.codex");
+        let skills = codex.join("skills");
+        let cfg = codex.join("config.toml");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&skills).expect("skills");
+        std::fs::write(&cfg, "secret").expect("cfg");
+
+        let conf = Confinement {
+            tree: tree.clone(),
+            writable: vec![tree.clone(), codex.clone()],
+            protected: vec![cfg.clone(), skills.clone()],
+            unreadable: vec![tmp.path().join("home"), cfg.clone(), skills.clone()],
+            readable: vec![codex.clone()],
+            network: Network::None,
+            sockets: Vec::new(),
+            env_endpoints: Vec::new(),
+            env: BTreeMap::new(),
+            limits: ResourceLimits::default(),
+            loopback_ipc: false,
+            external: false,
+            helper_binary: None,
+        };
+
+        // Call `wrap_with_bwrap_path` via direct arg builder when `bwrap` isn't installed on macOS.
+        let bwrap_bin = PathBuf::from("/usr/bin/bwrap");
+        let wrapped = wrap_with_bin(
+            &conf,
+            Path::new("/bin/sh"),
+            &[],
+            DevProcMode::FreshDevProc,
+            bwrap_bin,
+        )
+        .expect("wrap");
+        let canon_cfg = path_str(&canonicalize_best_effort(&cfg));
+        let canon_skills = path_str(&canonicalize_best_effort(&skills));
+
+        let prot_cfg_pos = wrapped
+            .args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == canon_cfg && w[2] == canon_cfg)
+            .expect("protected cfg ro-bind");
+        let hide_cfg_pos = wrapped
+            .args
+            .windows(3)
+            .rposition(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == canon_cfg)
+            .expect("nested unreadable cfg /dev/null bind");
+        assert!(
+            hide_cfg_pos > prot_cfg_pos,
+            "nested unreadable /dev/null mount must follow protected ro-bind: {:?}",
+            wrapped.args
+        );
+
+        let prot_skills_pos = wrapped
+            .args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1] == canon_skills && w[2] == canon_skills)
+            .expect("protected skills ro-bind");
+        let hide_skills_pos = wrapped
+            .args
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == canon_skills)
+            .expect("nested unreadable skills tmpfs");
+        assert!(
+            hide_skills_pos > prot_skills_pos,
+            "nested unreadable tmpfs mount must follow protected ro-bind: {:?}",
+            wrapped.args
+        );
+    }
 }

@@ -97,6 +97,56 @@ fn validate_kebab_id(kind: &'static str, raw: &str, allow_reserved: bool) -> Res
     Ok(())
 }
 
+fn validate_option_id(raw: &str) -> Result<(), IdError> {
+    if raw.is_empty() {
+        return Err(IdError::Invalid {
+            kind: "OptionId",
+            value: raw.to_string(),
+            reason: "must not be empty",
+        });
+    }
+    if raw.len() > MAX_KEBAB_ID_LEN {
+        return Err(IdError::Invalid {
+            kind: "OptionId",
+            value: raw.to_string(),
+            reason: "must be at most 48 characters",
+        });
+    }
+    if RESERVED_IDS.contains(&raw) {
+        return Err(IdError::Invalid {
+            kind: "OptionId",
+            value: raw.to_string(),
+            reason: "`start` and `end` are reserved",
+        });
+    }
+    let bytes = raw.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return Err(IdError::Invalid {
+            kind: "OptionId",
+            value: raw.to_string(),
+            reason: "must not be empty",
+        });
+    };
+    if !first.is_ascii_lowercase() {
+        return Err(IdError::Invalid {
+            kind: "OptionId",
+            value: raw.to_string(),
+            reason: "must start with a lowercase ASCII letter",
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+    {
+        return Err(IdError::Invalid {
+            kind: "OptionId",
+            value: raw.to_string(),
+            reason: "must match `[a-z][a-z0-9_-]*`",
+        });
+    }
+    Ok(())
+}
+
 fn validate_ulid(kind: &'static str, raw: &str) -> Result<(), IdError> {
     if raw.len() != ULID_LEN {
         return Err(IdError::Invalid {
@@ -414,7 +464,57 @@ define_kebab_id!(
     "plan"
 );
 define_kebab_id!(GateId, "Identifier of a gate node.", false, "depth");
-define_kebab_id!(OptionId, "Identifier of a gate option.", true, "approve");
+
+/// Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, JsonSchema)]
+#[schemars(transparent)]
+pub struct OptionId(String);
+
+impl OptionId {
+    /// Parses and validates a gate option identifier (`[a-z][a-z0-9_-]*`, max 48 chars).
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, IdError> {
+        let s = raw.as_ref();
+        validate_option_id(s)?;
+        Ok(Self(s.to_string()))
+    }
+
+    /// Returns the identifier as a string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns a deterministic valid example for schemas and tests.
+    pub fn example() -> Self {
+        Self("approve".to_string())
+    }
+}
+
+impl fmt::Display for OptionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl FromStr for OptionId {
+    type Err = IdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for OptionId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for OptionId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 define_kebab_id!(
     TaskId,
     "Identifier of a task inside a tasks document or choice inside a plan.",
@@ -1210,6 +1310,11 @@ mod tests {
         assert!(NodeId::parse("end").is_err());
         assert!(NodeId::parse("BadCase").is_err());
         assert!(NodeId::parse("a".repeat(49)).is_err());
+
+        assert!(OptionId::parse("approve").is_ok());
+        assert!(OptionId::parse("changes_requested").is_ok());
+        assert!(OptionId::parse("start").is_err());
+        assert!(OptionId::parse("end").is_err());
 
         let path = NodePath::parse("build/plan").unwrap();
         assert_eq!(path.depth(), 2);

@@ -29,11 +29,11 @@ Conditions (`when`, `requires`, `fits`, skill/read conditions, and `criteria.exp
 
 `check` validates workflows before any session runs, enumerating up to 10,000 gate combinations and enforcing:
 
-- `forward-acyclic`, `when-reads-earlier`, `reads-resolve`, `known-names`, `writers-have-scope`
+- `forward-acyclic`, `when-reads-earlier`, `reads-resolve`, `known-names`, `writers-have-scope`, `expr-type`
 - `invariant-standalone`, `route-target-valid`, `route-target-builds`, `standby-ready`, `bounded-routes`
 - `failure-routed` (derived directly from each `FailureKind`'s routing owner), `findings-are-settled`
 - `fits-reads-on-route`, `fits-has-ceiling`, `external-options`, `expiry-option-exists`, `recommender-matches`, `menu-can-hold`
-- `caps-declared`, `pack-contents-listed`, and `--profile untrusted-safe` (`untrusted-safe`)
+- `caps-declared`, `gate-combinations`, `pack-contents-listed`, and `--profile untrusted-safe` (`untrusted-safe`)
 
 Try it directly on the bundled `fragua` pack:
 

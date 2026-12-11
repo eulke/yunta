@@ -8,6 +8,7 @@ publish = false
 description = "Hermetic git operations, readers-writer worktree leases, warm and judgment trees, change auditing, engine commits, and workspace GC."
 
 [dependencies]
+globset.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

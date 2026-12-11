@@ -29,6 +29,9 @@ fn main() -> ExitCode {
     let mut bridge_cfg: Option<(PathBuf, PathBuf)> = None;
     let mut turn_idx = 0usize;
     let mut server_req_id = 2000u64;
+    let mut cum_input = 0u64;
+    let mut cum_output = 0u64;
+    let mut cum_cached = 0u64;
 
     while let Some(Ok(line)) = lines.next() {
         let trimmed = line.trim();
@@ -131,6 +134,28 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
+                        TurnAction::StreamedVoice { chunks } => {
+                            for chunk in chunks {
+                                emit(
+                                    &mut stdout,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": session_id,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": chunk }
+                                            }
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        TurnAction::HangSilent => {
+                            for _ in lines.by_ref() {}
+                            return ExitCode::SUCCESS;
+                        }
                         TurnAction::Notice { message } => {
                             emit(
                                 &mut stdout,
@@ -152,6 +177,9 @@ fn main() -> ExitCode {
                             output,
                             cached,
                         } => {
+                            cum_input = cum_input.saturating_add(input);
+                            cum_output = cum_output.saturating_add(output);
+                            cum_cached = cum_cached.saturating_add(cached);
                             emit(
                                 &mut stdout,
                                 &json!({
@@ -161,9 +189,9 @@ fn main() -> ExitCode {
                                         "sessionId": session_id,
                                         "update": {
                                             "sessionUpdate": "usage_update",
-                                            "inputTokens": input,
-                                            "outputTokens": output,
-                                            "cachedInputTokens": cached,
+                                            "inputTokens": cum_input.saturating_add(cum_cached),
+                                            "outputTokens": cum_output,
+                                            "cachedReadTokens": cum_cached,
                                         }
                                     }
                                 }),
@@ -432,6 +460,18 @@ fn main() -> ExitCode {
                             }),
                         );
                     }
+                }
+            }
+            "session/set_model" => {
+                if let Some(req_id) = id {
+                    emit(
+                        &mut stdout,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": { "ok": true }
+                        }),
+                    );
                 }
             }
             "session/cancel" => {}

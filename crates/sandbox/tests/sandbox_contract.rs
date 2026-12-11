@@ -350,6 +350,7 @@ mod unix_contract {
         let proxy = EgressProxy::bind_tcp(ProxyConfig {
             token: token.clone(),
             allowed_hosts,
+            allow_open_public: false,
             private_hosts,
             host_overrides,
         })
@@ -401,6 +402,30 @@ mod unix_contract {
         )
         .await;
         assert!(resp.starts_with("HTTP/1.1 403"), "expected 403, got {resp}");
+
+        // 4b. Allowed non-private host on non-standard port (CONNECT :8443 and plain HTTP :8080) -> 403.
+        let resp = send_proxy_req(
+            port,
+            &format!(
+                "CONNECT private-blocked.example:8443 HTTP/1.1\r\nHost: private-blocked.example:8443\r\nProxy-Authorization: Basic {valid_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "expected 403 on CONNECT :8443, got {resp}"
+        );
+        let resp = send_proxy_req(
+            port,
+            &format!(
+                "GET http://private-blocked.example:8080/health HTTP/1.1\r\nHost: private-blocked.example:8080\r\nProxy-Authorization: Basic {valid_auth}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "expected 403 on plain HTTP :8080, got {resp}"
+        );
 
         // 5. Allowed host with `private: true` and valid auth -> 200 tunnel + byte counter.
         let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -643,5 +668,108 @@ mod unix_contract {
         assert!(!out.contains("GITHUB_TOKEN"));
         assert!(!out.contains("AWS_SECRET_ACCESS_KEY"));
         assert!(!out.contains("NO_PROXY"));
+    }
+
+    #[tokio::test]
+    async fn nested_unreadable_overrides_enclosing_readable_and_writable() {
+        let root = TempDir::new().unwrap();
+        let tree = root.path().join("tree");
+        let sess = root.path().join("sess");
+        let fake_home = root.path().join("home");
+        let cargo_dir = fake_home.join(".cargo");
+        let codex_dir = fake_home.join(".codex");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+
+        let allowed_cargo = cargo_dir.join("config.toml");
+        let denied_creds = cargo_dir.join("credentials.toml");
+        let allowed_auth = codex_dir.join("auth.json");
+        let denied_codex_cfg = codex_dir.join("config.toml");
+        let denied_codex_skills = codex_dir.join("skills");
+        let denied_skill_file = denied_codex_skills.join("personal.md");
+        std::fs::create_dir_all(&denied_codex_skills).unwrap();
+        std::fs::write(&allowed_cargo, "CARGO_PUBLIC_OK\n").unwrap();
+        std::fs::write(&denied_creds, "CARGO_SECRET_MUST_STAY_HIDDEN\n").unwrap();
+        std::fs::write(&allowed_auth, "CODEX_AUTH_OK\n").unwrap();
+        std::fs::write(&denied_codex_cfg, "CODEX_PERSON_CFG_HIDDEN\n").unwrap();
+        std::fs::write(&denied_skill_file, "CODEX_PERSON_SKILL_HIDDEN\n").unwrap();
+
+        let conf = base_confinement(
+            &tree,
+            vec![tree.clone(), sess.clone(), codex_dir.clone()],
+            // Overlap `protected` with `unreadable` (exact shape of Codex `loads: run`).
+            vec![denied_codex_cfg.clone(), denied_codex_skills.clone()],
+            vec![
+                fake_home.clone(),
+                denied_creds.clone(),
+                denied_codex_cfg.clone(),
+                denied_codex_skills.clone(),
+            ],
+            vec![cargo_dir.clone(), codex_dir.clone()],
+            Network::None,
+            Vec::new(),
+            "contract-nested-deny",
+            &sess,
+        );
+
+        // Allowed sibling files inside `readable` (`~/.cargo`) and `writable` (`~/.codex`) are readable.
+        let (ok_pub, out_pub, err_pub) = run_sh(
+            &conf,
+            &format!("cat '{}'", allowed_cargo.display()),
+            "contract-nested-deny",
+        )
+        .await;
+        assert!(
+            ok_pub && out_pub.contains("CARGO_PUBLIC_OK"),
+            "err={err_pub}"
+        );
+
+        let (ok_auth, out_auth, err_auth) = run_sh(
+            &conf,
+            &format!("cat '{}'", allowed_auth.display()),
+            "contract-nested-deny",
+        )
+        .await;
+        assert!(
+            ok_auth && out_auth.contains("CODEX_AUTH_OK"),
+            "err={err_auth}"
+        );
+
+        // Nested unreadable files inside enclosing `readable`/`writable` roots (including paths
+        // simultaneously marked `protected`) MUST NOT leak content.
+        let (ok_creds, out_creds, _) = run_sh(
+            &conf,
+            &format!("cat '{}'", denied_creds.display()),
+            "contract-nested-deny",
+        )
+        .await;
+        assert!(
+            !out_creds.contains("CARGO_SECRET_MUST_STAY_HIDDEN"),
+            "nested unreadable inside readable must be hidden (ok={ok_creds}, out={out_creds:?})"
+        );
+
+        let (ok_cfg, out_cfg, _) = run_sh(
+            &conf,
+            &format!("cat '{}'", denied_codex_cfg.display()),
+            "contract-nested-deny",
+        )
+        .await;
+        assert!(
+            !out_cfg.contains("CODEX_PERSON_CFG_HIDDEN"),
+            "nested unreadable overlapping protected must be hidden (ok={ok_cfg}, out={out_cfg:?})"
+        );
+
+        let (ok_skill, out_skill, _) = run_sh(
+            &conf,
+            &format!("cat '{}'", denied_skill_file.display()),
+            "contract-nested-deny",
+        )
+        .await;
+        assert!(
+            !out_skill.contains("CODEX_PERSON_SKILL_HIDDEN"),
+            "nested unreadable dir overlapping protected must be hidden (ok={ok_skill}, out={out_skill:?})"
+        );
     }
 }

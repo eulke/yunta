@@ -8,20 +8,24 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::ConfinedChild;
+use yunta_sandbox::process::{
+    spawn_watchdog, ActivityTracker, ConfinedChild, WATCHDOG_SAMPLE_INTERVAL_MS,
+};
 
-use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind};
+use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
 use crate::port::{
-    classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker, ProviderError,
-    ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
-    SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, watchdog_violation_to_cause, BoxFuture,
+    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
 
@@ -64,12 +68,14 @@ struct CodexControl {
     turn_state: Arc<Mutex<CodexTurnState>>,
     pending_rpc: PendingRpc,
     next_rpc_id: Arc<Mutex<u64>>,
+    activity: ActivityTracker,
     closed: Arc<Mutex<bool>>,
 }
 
 impl SessionControl for CodexControl {
     fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
+            self.activity.touch();
             let tid = self
                 .thread_id
                 .lock()
@@ -191,6 +197,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     let materialized = materialize_skills(&spec.session_dir, spec.provider.skills, &spec.skills)?;
 
+    // Note: `codex app-server --stdio` has no standalone CLI flag to disable user-profile config
+    // loading (`spec.load_person_config == false`); instead, the session confinement marks
+    // `~/.codex/{config.toml,skills,hooks.json,packages}` unreadable inside the OS box.
     let mut args = vec![
         "app-server".to_string(),
         "--stdio".to_string(),
@@ -244,8 +253,42 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     let pending_rpc_arc: PendingRpc = Arc::new(Mutex::new(HashMap::new()));
     let next_rpc_id_arc = Arc::new(Mutex::new(1u64));
     let closed_arc = Arc::new(Mutex::new(false));
+    let terminal_emitted_arc = Arc::new(AtomicBool::new(false));
+    let activity = ActivityTracker::new();
 
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+
+    let (mut wd_handle, wd_rx) = spawn_watchdog(
+        spec.session_id.clone(),
+        spec.confinement.limits.clone(),
+        activity.clone(),
+        Duration::from_millis(WATCHDOG_SAMPLE_INTERVAL_MS),
+    );
+    let child_wd = Arc::clone(&child_arc);
+    let stdin_wd = Arc::clone(&stdin_arc);
+    let term_wd = Arc::clone(&terminal_emitted_arc);
+    let tx_wd = tx.clone();
+    tokio::spawn(async move {
+        if let Ok(violation) = wd_rx.await {
+            let cause = watchdog_violation_to_cause(violation);
+            if !term_wd.swap(true, Ordering::SeqCst) {
+                {
+                    let mut stdin_guard = stdin_wd.lock().await;
+                    stdin_guard.take();
+                }
+                {
+                    let mut child_guard = child_wd.lock().await;
+                    if let Some(mut c) = child_guard.take() {
+                        c.terminate_and_sweep().await;
+                    }
+                }
+                // best-effort: emit watchdog termination failure.
+                let _ = tx_wd
+                    .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                    .await;
+            }
+        }
+    });
 
     let stderr_handle = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -266,6 +309,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     let turn_state_bg = Arc::clone(&turn_state_arc);
     let pending_rpc_bg = Arc::clone(&pending_rpc_arc);
     let closed_bg = Arc::clone(&closed_arc);
+    let terminal_bg = Arc::clone(&terminal_emitted_arc);
+    let activity_bg = activity.clone();
     let policy = Arc::clone(&spec.policy);
     let redactor = spec.redactor.clone();
     let tx_bg = tx.clone();
@@ -275,9 +320,9 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut turn_text = String::new();
         let mut prev_usage = Usage::default();
         let mut pending_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
-        let mut terminal_emitted = false;
 
         while let Ok(Some(line)) = lines.next_line().await {
+            activity_bg.touch();
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -476,8 +521,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 SessionFailureCause::QuotaExhausted { .. }
                                     | SessionFailureCause::Limit { .. }
                                     | SessionFailureCause::RefusedAuthentication { .. }
-                            ) {
-                                terminal_emitted = true;
+                            ) && !terminal_bg.swap(true, Ordering::SeqCst)
+                            {
                                 // best-effort: emit terminal failure classification.
                                 let _ = tx_bg
                                     .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
@@ -500,6 +545,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 _ => {}
             }
         }
+
+        wd_handle.stop();
 
         // Fail any outstanding RPC waiters if stdout closed unexpectedly.
         let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
@@ -524,15 +571,12 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             }
         };
 
-        if !terminal_emitted {
+        if !terminal_bg.swap(true, Ordering::SeqCst) {
             let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
             let end = if was_closed || exit_code == Some(0) {
                 SessionEnd::Clean
             } else {
-                SessionEnd::Failed(SessionFailureCause::Died {
-                    exit_code,
-                    stderr_tail,
-                })
+                SessionEnd::Failed(classify_exit_failure(exit_code, stderr_tail))
             };
             // best-effort: emit terminal end event.
             let _ = tx_bg.send(SessionEvent::Ended(end)).await;
@@ -554,6 +598,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     rpc_notify(&stdin_arc, "initialized", json!({})).await?;
 
     let mut native_skills = true;
+    let mut prompt_appendix = materialized.prompt_appendix.clone();
     if let Some(skills_root) = &materialized.root_dir {
         let res = rpc_call(
             &stdin_arc,
@@ -565,6 +610,13 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         .await;
         if let Err(err) = res {
             native_skills = false;
+            if let Ok(fallback) = materialize_skills(
+                &spec.session_dir,
+                SkillDelivery::PromptFallback,
+                &spec.skills,
+            ) {
+                prompt_appendix = fallback.prompt_appendix;
+            }
             // best-effort: report degraded native skill root support.
             let _ = tx
                 .send(SessionEvent::CapabilityDegraded(DegradedCapability {
@@ -573,6 +625,11 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
                 }))
                 .await;
         }
+    }
+
+    let mut base_instructions = spec.system_prompt.clone().unwrap_or_default();
+    if let Some(extra) = &prompt_appendix {
+        base_instructions.push_str(extra);
     }
 
     // Start or resume thread.
@@ -595,8 +652,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         if let Some(model) = &spec.model {
             map.insert("model".to_string(), json!(model));
         }
-        if let Some(prompt) = &spec.system_prompt {
-            map.insert("baseInstructions".to_string(), json!(prompt));
+        if !base_instructions.is_empty() {
+            map.insert("baseInstructions".to_string(), json!(base_instructions));
         }
         let params = Value::Object(map);
         rpc_call(
@@ -630,6 +687,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         turn_state: turn_state_arc,
         pending_rpc: pending_rpc_arc,
         next_rpc_id: next_rpc_id_arc,
+        activity,
         closed: closed_arc,
     });
 
@@ -818,33 +876,38 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
         .get("tokenUsage")
         .and_then(|u| u.get("total"))
         .or_else(|| params.get("total"))?;
-    let input = total
+    let total_input = total
         .get("inputTokens")
         .or_else(|| total.get("input_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(prev.input_tokens);
+        .unwrap_or(
+            prev.uncached_input
+                .saturating_add(prev.cache_read)
+                .saturating_add(prev.cache_write),
+        );
     let output = total
         .get("outputTokens")
         .or_else(|| total.get("output_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(prev.output_tokens);
-    let cached = total
+        .unwrap_or(prev.output);
+    let cache_read = total
         .get("cachedInputTokens")
         .or_else(|| total.get("cache_read_tokens"))
         .and_then(Value::as_u64)
-        .unwrap_or(prev.cache_read_tokens);
-
-    let delta = Usage {
-        input_tokens: input.saturating_sub(prev.input_tokens),
-        output_tokens: output.saturating_sub(prev.output_tokens),
-        cache_read_tokens: cached.saturating_sub(prev.cache_read_tokens),
-        cache_write_tokens: 0,
-        cost_usd: None,
-    };
-    prev.input_tokens = prev.input_tokens.max(input);
-    prev.output_tokens = prev.output_tokens.max(output);
-    prev.cache_read_tokens = prev.cache_read_tokens.max(cached);
-    Some(delta)
+        .unwrap_or(prev.cache_read);
+    let cache_write = total
+        .get("cacheWriteTokens")
+        .or_else(|| total.get("cache_write_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(prev.cache_write);
+    // OpenAI/Codex `inputTokens` includes cached input tokens; subtract cache counters
+    // so cached reads are never double-counted as uncached input.
+    let uncached_input = total_input
+        .saturating_sub(cache_read)
+        .saturating_sub(cache_write);
+    let snapshot = Usage::from_counters(uncached_input, cache_write, cache_read, output, None);
+    let delta = snapshot.delta_from(prev);
+    (!delta.is_zero()).then_some(delta)
 }
 
 async fn rpc_call(
@@ -927,23 +990,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn usage_deltas_stay_monotonic_even_if_provider_counter_dips() {
+    fn usage_deltas_stay_monotonic_and_avoid_double_counting_cached_input() {
         let mut prev = Usage::default();
         let d1 = parse_codex_usage_delta(
-            &json!({"tokenUsage": {"total": {"inputTokens": 100, "outputTokens": 40, "cachedInputTokens": 20}}}),
+            &json!({"tokenUsage": {"total": {"inputTokens": 120, "outputTokens": 40, "cachedInputTokens": 20}}}),
             &mut prev,
         )
         .unwrap();
-        assert_eq!(d1.input_tokens, 100);
-        assert_eq!(d1.output_tokens, 40);
+        assert_eq!(d1.uncached_input, 100);
+        assert_eq!(d1.cache_read, 20);
+        assert_eq!(d1.output, 40);
 
         let d2 = parse_codex_usage_delta(
-            &json!({"tokenUsage": {"total": {"inputTokens": 150, "outputTokens": 30, "cachedInputTokens": 25}}}),
+            &json!({"tokenUsage": {"total": {"inputTokens": 175, "outputTokens": 30, "cachedInputTokens": 25}}}),
             &mut prev,
         )
         .unwrap();
-        assert_eq!(d2.input_tokens, 50);
-        assert_eq!(d2.output_tokens, 0);
-        assert_eq!(d2.cache_read_tokens, 5);
+        assert_eq!(d2.uncached_input, 50);
+        assert_eq!(d2.output, 0);
+        assert_eq!(d2.cache_read, 5);
     }
 }

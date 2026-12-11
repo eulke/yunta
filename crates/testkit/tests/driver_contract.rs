@@ -206,6 +206,7 @@ mod unix_driver_contract {
                     content: "Follow contract rules.".to_string(),
                     loads: SkillLoadMode::Run,
                 }],
+                load_person_config: false,
                 resume_handle,
                 policy: Arc::clone(&self.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
                 redactor: SecretRedactor::new(secrets.iter().map(|s| (*s).to_string())),
@@ -343,10 +344,36 @@ mod unix_driver_contract {
                 "driver {} must emit Notice without closing",
                 kind.as_str()
             );
-            assert!(
+            let total_usage =
                 ev1.iter()
-                    .any(|e| matches!(e, SessionEvent::Usage(u) if u.input_tokens >= 120)),
-                "driver {} must emit Usage",
+                    .fold(yunta_providers::port::Usage::default(), |mut acc, e| {
+                        if let SessionEvent::Usage(u) = e {
+                            acc.saturating_add_assign(*u);
+                        }
+                        acc
+                    });
+            assert_eq!(
+                total_usage.uncached_input,
+                120,
+                "driver {} must report exact uncached_input without double-counting",
+                kind.as_str()
+            );
+            assert_eq!(
+                total_usage.cache_read,
+                10,
+                "driver {} must report exact cache_read",
+                kind.as_str()
+            );
+            assert_eq!(
+                total_usage.output,
+                45,
+                "driver {} must report exact output without double-counting",
+                kind.as_str()
+            );
+            assert_eq!(
+                total_usage.weighted_tokens,
+                346,
+                "driver {} must compute exact weighted_tokens (120 + 1 + 225)",
                 kind.as_str()
             );
             assert_eq!(
@@ -769,6 +796,195 @@ mod unix_driver_contract {
             );
             assert!(!hostile_env.contains("GITHUB_TOKEN"));
             assert!(!hostile_env.contains("AWS_SECRET_ACCESS_KEY"));
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_stream_events_deduplicate_final_assistant_text() {
+        let h = Harness::new().await;
+        let script = DoubleScript {
+            session_id: "claude-stream-dedup".to_string(),
+            supports_load_session: true,
+            expect_resume_id: None,
+            turns: vec![vec![TurnAction::StreamedVoice {
+                chunks: vec!["hello ".to_string(), "world".to_string()],
+            }]],
+        };
+        let mut s = h
+            .open_with_script(ProviderKind::Claude, &script, "dc-dedup", None, &[])
+            .await;
+        s.control
+            .send(Turn {
+                id: "t1".into(),
+                prompt: "stream".into(),
+            })
+            .await
+            .unwrap();
+        let (evs, stop, txt) = collect_until_turn_end(&mut s.events).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        assert_eq!(txt, "hello world");
+        let combined_voice: String = evs
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Voice { delta } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            combined_voice, "hello world",
+            "stream_event deltas must not be duplicated by the subsequent assistant frame"
+        );
+        s.control.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stderr_auth_failure_and_single_ended_across_all_drivers() {
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let auth_script = DoubleScript {
+                session_id: format!("auth-{}", kind.as_str()),
+                supports_load_session: true,
+                expect_resume_id: None,
+                turns: vec![vec![TurnAction::ExitWithCode {
+                    code: 1,
+                    stderr: "HTTP 401 unauthorized: invalid api key".to_string(),
+                }]],
+            };
+            let mut s = h
+                .open_with_script(kind, &auth_script, "dc-auth", None, &[])
+                .await;
+            s.control
+                .send(Turn {
+                    id: "a1".into(),
+                    prompt: "go".into(),
+                })
+                .await
+                .unwrap();
+            let mut ended = Vec::new();
+            while let Some(ev) = s.events.recv().await {
+                if let SessionEvent::Ended(end) = ev {
+                    ended.push(end);
+                }
+            }
+            assert_eq!(
+                ended.len(),
+                1,
+                "driver {} must emit SessionEvent::Ended exactly once",
+                kind.as_str()
+            );
+            assert!(
+                matches!(
+                    ended.first(),
+                    Some(SessionEnd::Failed(
+                        SessionFailureCause::RefusedAuthentication { .. }
+                    ))
+                ),
+                "driver {} must classify 401 stderr exit as RefusedAuthentication, got {:?}",
+                kind.as_str(),
+                ended
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_watchdog_emits_silent_across_all_drivers() {
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: format!("idle-{}", kind.as_str()),
+                supports_load_session: true,
+                expect_resume_id: None,
+                turns: vec![vec![TurnAction::HangSilent]],
+            };
+            let script_path = h
+                .sess_dir
+                .join(format!("script-idle-{}.json", kind.as_str()));
+            std::fs::write(&script_path, serde_json::to_string_pretty(&script).unwrap()).unwrap();
+            let gitconfig = write_session_git_config(&h.sess_dir).unwrap();
+            let mark = format!("dc-idle-{}-{}", kind.as_str(), std::process::id());
+            let env = build_session_env(&SessionEnvSpec {
+                home: &h.sess_dir,
+                tmpdir: &h.sess_dir,
+                git_config_global: &gitconfig,
+                path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+                user: "yunta-test",
+                shell: "/bin/sh",
+                session_mark: &mark,
+                step_id: Some("driver-contract"),
+                pass_vars: &BTreeMap::new(),
+                provider_env: &BTreeMap::new(),
+                secrets: &BTreeMap::new(),
+                proxy: None,
+            });
+            let yunta_bin = yunta_binary();
+            let double_bin = double_binary(kind);
+            let mut decl = declaration_for_kind(kind);
+            decl.default_args.clear();
+            let limits = ResourceLimits {
+                idle: Some(yunta_domain::id::DurationSpec(1)),
+                ..ResourceLimits::default()
+            };
+            let conf = Confinement {
+                tree: h.tree.clone(),
+                writable: vec![h.tree.clone(), h.sess_dir.clone()],
+                protected: vec![h.tree.join(".yunta")],
+                unreadable: Vec::new(),
+                readable: vec![yunta_bin.clone(), double_bin.clone()],
+                network: Network::None,
+                sockets: vec![h.server.socket_path().to_path_buf()],
+                env_endpoints: Vec::new(),
+                env,
+                limits,
+                loopback_ipc: false,
+                external: false,
+                helper_binary: Some(yunta_bin.clone()),
+            };
+            let spec = SessionSpec {
+                session_id: mark.clone(),
+                step_id: Some("driver-contract".to_string()),
+                provider: decl,
+                program_override: Some(double_bin),
+                extra_args: vec![
+                    "--script".to_string(),
+                    script_path.to_string_lossy().into_owned(),
+                ],
+                model: Some("test-model".to_string()),
+                system_prompt: Some("Be concise.".to_string()),
+                tree: h.tree.clone(),
+                session_dir: h.sess_dir.clone(),
+                confinement: conf,
+                mcp_socket: Some(h.server.socket_path().to_path_buf()),
+                yunta_binary: Some(yunta_bin),
+                skills: Vec::new(),
+                load_person_config: false,
+                resume_handle: None,
+                policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
+                redactor: SecretRedactor::new(std::iter::empty::<String>()),
+            };
+            let mut s = driver_for_kind(kind).open(spec).await.unwrap();
+            s.control
+                .send(Turn {
+                    id: "idle-1".into(),
+                    prompt: "hang".into(),
+                })
+                .await
+                .unwrap();
+            let mut saw_silent = false;
+            while let Some(ev) = s.events.recv().await {
+                if matches!(
+                    ev,
+                    SessionEvent::Ended(SessionEnd::Failed(SessionFailureCause::Silent))
+                ) {
+                    saw_silent = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_silent,
+                "driver {} must emit Silent when idle timeout expires",
+                kind.as_str()
+            );
+            assert_eq!(sample_marked_processes(&mark).process_count, 0);
         }
     }
 }

@@ -1,0 +1,1429 @@
+//! Stateful live-session [`RunToolHandler`] implementing all 17 Yunta run tools.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
+use yunta_contract::tools::RunTool;
+use yunta_domain::config::{Config, ScopeRequestMode};
+use yunta_domain::document::{
+    DocumentKind, FindingItem, FindingLocation, FindingsDocument, QuestionsDocument,
+    RecommendationDocument, SpecDocument, TaskCriterion, TaskItem, TasksDocument,
+};
+use yunta_domain::event::{DecisionKind, DecisionOption, EventBody, NoteKey};
+use yunta_domain::id::{
+    DecisionId, Digest, FindingId, GateId, NodePath, OptionId, OutputName, SessionId,
+};
+use yunta_domain::workflow::OutputType;
+use yunta_store::traits::BlobStore;
+
+use crate::knowledge::KnowledgeRegistry;
+use crate::tools::validate::{
+    apply_submission_patch, is_broad_or_leading_wildcard, is_hard_protected_path,
+    is_safe_tree_relative_path, path_matches_pattern_list, validate_recommendation,
+    validate_spec_against_plan, validate_tasks_static,
+};
+use crate::tools::{KnowledgeRunToolHandler, RunToolHandler};
+
+/// Callback supplied by the engine to run a confined base/proof/head/check command synchronously
+/// from inside a tool handler (such as `red-at-base`, `spec-red`, `finding-fails-now`, and `check`).
+pub type CommandCheckFn =
+    Arc<dyn Fn(&str, CommandEvalTarget) -> Result<CommandEvalOutcome, String> + Send + Sync>;
+
+/// Target tree on which a criterion or check command should run.
+#[derive(Debug, Clone)]
+pub enum CommandEvalTarget {
+    /// Clean tree at the run's base commit.
+    Base,
+    /// Clean tree at base commit with `files` overlaid for proof-phase checks.
+    ProofOverBase { files: Vec<(String, String)> },
+    /// Current live session worktree.
+    CurrentTree,
+}
+
+/// Outcome of a synchronous confined criterion check invoked by a run tool.
+#[derive(Debug, Clone)]
+pub struct CommandEvalOutcome {
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub distilled: String,
+    pub output_digest: Option<Digest>,
+}
+
+/// Callback supplied by the engine to append an event to the run log from inside a tool call.
+pub type AppendEventFn = Arc<dyn Fn(EventBody) -> Result<(), String> + Send + Sync>;
+
+/// Callback supplied by the engine to run live closing judgment when the agent calls `check`.
+pub type LiveCheckFn = Arc<dyn Fn(Option<&str>) -> Result<Value, ToolRefusal> + Send + Sync>;
+
+/// Callback supplied by the engine to allocate deterministic decision ids.
+pub type NextDecisionIdFn = Arc<dyn Fn() -> DecisionId + Send + Sync>;
+
+/// Callback supplied by the engine to allocate monotonic, restart-safe finding ids.
+pub type NextFindingIdFn = Arc<dyn Fn() -> FindingId + Send + Sync>;
+
+/// Callback supplied by the engine to read current open/all findings on the run.
+pub type ListFindingsFn = Arc<dyn Fn(bool) -> Vec<Value> + Send + Sync>;
+
+/// Callback supplied by the engine to expand live write policy when `request_scope` is granted immediately.
+pub type ExpandScopeFn = Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
+
+/// Carried person note presented to the session and tracked for `answer_note`.
+#[derive(Debug, Clone)]
+pub struct CarriedNoteInfo {
+    pub index: usize,
+    pub key: NoteKey,
+    pub part: String,
+    pub text: String,
+    pub excerpt: Option<String>,
+}
+
+/// Mutable per-session tool state shared between the live MCP tool server and the engine visit loop.
+#[derive(Debug, Default)]
+pub struct SessionToolState {
+    /// Accepted scalar or document outputs keyed by declared output name.
+    pub accepted_outputs: BTreeMap<OutputName, Value>,
+    /// Accepted `TasksDocument` (when planner or `plan: self` submits `tasks`).
+    pub accepted_tasks: Option<TasksDocument>,
+    /// Accepted `SpecDocument` (when spec writer submits `spec`).
+    pub accepted_spec: Option<SpecDocument>,
+    /// Last `(output_name, raw_value)` passed to `submit`, kept for `patch_submission`.
+    pub last_submission: Option<(String, Value)>,
+    /// Decision id currently parking this session (`ask`, `request_scope`, `contest`, `request_reopen`).
+    pub parked_decision: Option<DecisionId>,
+    /// Note keys already answered via `answer_note` during this visit.
+    pub answered_notes: BTreeSet<NoteKey>,
+    /// Finding ids posted during this session (eligible for `update_finding` / `withdraw_finding`).
+    pub posted_findings: BTreeSet<FindingId>,
+    /// Extra scope paths granted dynamically during this session.
+    pub granted_extra_scope: Vec<String>,
+}
+
+/// Canonical label prefix on `DecisionKind::JudgeChange` approve options carrying
+/// the exact comma-separated judge paths authorized by the person.
+pub(crate) const JUDGE_CHANGE_APPROVE_PREFIX: &str = "Approve judge changes: ";
+
+/// Immutable context describing the active node visit served by [`SessionRunToolHandler`].
+pub struct SessionToolRuntime<B: BlobStore + Send + Sync + 'static> {
+    pub session_id: SessionId,
+    pub node: NodePath,
+    pub visit: u32,
+    pub tree: PathBuf,
+    pub config: Config,
+    pub max_object_bytes: u64,
+    pub declared_outputs: BTreeMap<OutputName, OutputType>,
+    pub plan_self: bool,
+    pub current_task: Option<TaskItem>,
+    pub accepted_plan: Option<TasksDocument>,
+    pub accepted_spec: Option<SpecDocument>,
+    pub recommended_gate_menus: BTreeMap<GateId, BTreeSet<OptionId>>,
+    pub carried_notes: Vec<CarriedNoteInfo>,
+    pub spec_protected_files: Vec<String>,
+    pub approved_judge_paths: BTreeSet<String>,
+    pub blobs: Arc<B>,
+    pub knowledge: Option<KnowledgeRunToolHandler>,
+    pub append_event: AppendEventFn,
+    pub next_decision_id: NextDecisionIdFn,
+    pub next_finding_id: NextFindingIdFn,
+    pub eval_command: CommandCheckFn,
+    pub live_check: LiveCheckFn,
+    pub list_findings: ListFindingsFn,
+    pub expand_scope: ExpandScopeFn,
+    pub state: Arc<Mutex<SessionToolState>>,
+}
+
+/// Full 17-tool [`RunToolHandler`] wired into every real agent/tasks session.
+pub struct SessionRunToolHandler<B: BlobStore + Send + Sync + 'static> {
+    rt: SessionToolRuntime<B>,
+}
+
+impl<B: BlobStore + Send + Sync + 'static> SessionRunToolHandler<B> {
+    /// Creates a live [`SessionRunToolHandler`] from `rt`.
+    pub fn new(rt: SessionToolRuntime<B>) -> Self {
+        Self { rt }
+    }
+
+    /// Creates a [`KnowledgeRunToolHandler`] helper for wiring `rt.knowledge`.
+    pub fn knowledge_handler(
+        registry: Arc<KnowledgeRegistry>,
+        project_id: impl Into<String>,
+        actor_groups: Vec<String>,
+    ) -> KnowledgeRunToolHandler {
+        KnowledgeRunToolHandler::new(registry, project_id, actor_groups)
+    }
+
+    fn emit(&self, body: EventBody) -> Result<(), ToolRefusal> {
+        (self.rt.append_event)(body).map_err(|e| ToolRefusal {
+            rule: RuleId::Shape,
+            why: format!("engine could not record event: {e}"),
+            remedy: "retry the tool call".to_string(),
+        })
+    }
+
+    fn put_blob(&self, bytes: &[u8]) -> Result<Digest, ToolRefusal> {
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.rt.max_object_bytes {
+            return Err(refusal(
+                RuleId::ObjectSize,
+                Some(&format!(
+                    "{} bytes exceeds limit {} bytes",
+                    bytes.len(),
+                    self.rt.max_object_bytes
+                )),
+            ));
+        }
+        self.rt
+            .blobs
+            .put(bytes, self.rt.max_object_bytes)
+            .map_err(|e| refusal(RuleId::ObjectSize, Some(&e.to_string())))
+    }
+
+    fn handle_task(&self) -> Result<Value, ToolRefusal> {
+        let Some(task) = &self.rt.current_task else {
+            return Ok(json!({
+                "node": self.rt.node.as_str(),
+                "plan_self": self.rt.plan_self,
+                "message": "No task selected yet; submit your `tasks` plan using `submit`."
+            }));
+        };
+        let spec_files = self
+            .rt
+            .accepted_spec
+            .as_ref()
+            .and_then(|s| s.tasks.get(&task.id))
+            .map(|ts| {
+                ts.files
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect::<Vec<String>>()
+            })
+            .unwrap_or_default();
+        let notes: Vec<Value> = self
+            .rt
+            .carried_notes
+            .iter()
+            .map(|n| {
+                json!({
+                    "index": n.index,
+                    "part": n.part,
+                    "text": n.text,
+                    "excerpt": n.excerpt,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "task": task,
+            "spec_files": spec_files,
+            "carried_notes": notes,
+        }))
+    }
+
+    fn handle_check(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let criterion = args.get("criterion").and_then(Value::as_str);
+        (self.rt.live_check)(criterion)
+    }
+
+    fn handle_submit(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let output_raw = args
+            .get("output")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`submit` requires string `output`")))?;
+        let value = args
+            .get("value")
+            .or_else(|| args.get("document"))
+            .cloned()
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`submit` requires `value`")))?;
+        self.validate_and_accept_submission(output_raw, value)
+    }
+
+    fn handle_patch_submission(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let (last_output, last_val) = {
+            let guard = self
+                .rt
+                .state
+                .lock()
+                .map_err(|_| refusal(RuleId::Shape, Some("session state lock poisoned")))?;
+            guard.last_submission.clone().ok_or_else(|| {
+                refusal(
+                    RuleId::Shape,
+                    Some("no previous submission to patch; call `submit` first"),
+                )
+            })?
+        };
+        let output = args
+            .get("output")
+            .and_then(Value::as_str)
+            .unwrap_or(&last_output);
+        let path = args.get("path").and_then(Value::as_str);
+        let task_id = args.get("task_id").and_then(Value::as_str);
+        let replacement = args
+            .get("value")
+            .cloned()
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`patch_submission` requires `value`")))?;
+        let patched = apply_submission_patch(&last_val, path, task_id, replacement)?;
+        self.validate_and_accept_submission(output, patched)
+    }
+
+    fn validate_and_accept_submission(
+        &self,
+        output_raw: &str,
+        value: Value,
+    ) -> Result<Value, ToolRefusal> {
+        // Cache for `patch_submission` even if validation rejects this attempt.
+        if let Ok(mut st) = self.rt.state.lock() {
+            st.last_submission = Some((output_raw.to_string(), value.clone()));
+        }
+
+        let out_name = OutputName::parse(output_raw)
+            .map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
+
+        // Determine expected output type from declared outputs (or implicit `tasks` for `plan: self`).
+        let expected_type = self
+            .rt
+            .declared_outputs
+            .get(&out_name)
+            .cloned()
+            .or_else(|| {
+                (self.rt.plan_self && out_name.as_str() == "tasks")
+                    .then_some(OutputType::Document(DocumentKind::Tasks))
+            })
+            .ok_or_else(|| {
+                refusal(
+                    RuleId::Shape,
+                    Some(&format!(
+                        "output `{output_raw}` is not declared on node `{}`",
+                        self.rt.node
+                    )),
+                )
+            })?;
+
+        let raw_bytes =
+            serde_json::to_vec(&value).map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
+        if u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX) > self.rt.max_object_bytes {
+            return Err(refusal(
+                RuleId::ObjectSize,
+                Some(&format!(
+                    "submission size {} bytes exceeds `limits.object_size` ({} bytes)",
+                    raw_bytes.len(),
+                    self.rt.max_object_bytes
+                )),
+            ));
+        }
+
+        match expected_type {
+            OutputType::Document(DocumentKind::Tasks) => {
+                let doc: TasksDocument = serde_json::from_value(value.clone())
+                    .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `tasks`: {e}"))))?;
+                let static_res = validate_tasks_static(
+                    &doc,
+                    &value,
+                    &self.rt.config,
+                    self.rt.accepted_spec.as_ref(),
+                )?;
+                self.validate_tasks_at_base(&doc)?;
+
+                // If scope touches configured `judges` paths not yet approved by a person,
+                // park on `DecisionKind::JudgeChange` BEFORE emitting `DocumentAccepted` so a denied
+                // plan never enters the durable log and a revised plan touching a new judge path
+                // opens a fresh approval decision.
+                let unapproved_judges: Vec<String> = static_res
+                    .touched_judges
+                    .iter()
+                    .map(|p| p.trim().trim_start_matches("./").to_string())
+                    .filter(|p| !self.rt.approved_judge_paths.contains(p.as_str()))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                if !unapproved_judges.is_empty() {
+                    let dec_id = (self.rt.next_decision_id)();
+                    let menu = vec![
+                        DecisionOption {
+                            id: OptionId::parse("approve").unwrap_or_else(|_| OptionId::example()),
+                            label: format!(
+                                "{JUDGE_CHANGE_APPROVE_PREFIX}{}",
+                                unapproved_judges.join(", ")
+                            ),
+                            offered: true,
+                            withheld_reason: None,
+                            to: None,
+                        },
+                        DecisionOption {
+                            id: OptionId::parse("deny").unwrap_or_else(|_| OptionId::example()),
+                            label: "Deny".to_string(),
+                            offered: true,
+                            withheld_reason: None,
+                            to: None,
+                        },
+                    ];
+                    self.emit(EventBody::DecisionOpened {
+                        decision: dec_id.clone(),
+                        decision_kind: DecisionKind::JudgeChange,
+                        node: self.rt.node.clone(),
+                        menu,
+                        commit: None,
+                        expires_at: None,
+                        parked_session: Some(self.rt.session_id.clone()),
+                        discarded_auto: None,
+                    })?;
+                    if let Ok(mut st) = self.rt.state.lock() {
+                        st.parked_decision = Some(dec_id.clone());
+                    }
+                    return Ok(json!({
+                        "accepted": false,
+                        "output": output_raw,
+                        "waiting": dec_id.as_str(),
+                        "touched_judges": unapproved_judges,
+                        "instruction": "Plan scope touches configured judge files; end your turn now to await person approval."
+                    }));
+                }
+
+                let digest = self.put_blob(&raw_bytes)?;
+                self.emit(EventBody::DocumentAccepted {
+                    node: self.rt.node.clone(),
+                    visit: self.rt.visit,
+                    output: out_name.clone(),
+                    doc_kind: DocumentKind::Tasks,
+                    digest: digest.clone(),
+                    session: Some(self.rt.session_id.clone()),
+                })?;
+
+                let task_ids: Vec<&str> = doc.tasks.iter().map(|t| t.id.as_str()).collect();
+                let output_summary = json!({
+                    "digest": digest.as_str(),
+                    "tasks": task_ids,
+                });
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_tasks = Some(doc);
+                    st.accepted_outputs.insert(out_name, output_summary);
+                }
+                Ok(json!({
+                    "accepted": true,
+                    "output": output_raw,
+                    "digest": digest.as_str(),
+                    "waiting": Value::Null,
+                }))
+            }
+            OutputType::Document(DocumentKind::Spec) => {
+                let doc: SpecDocument = serde_json::from_value(value)
+                    .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `spec`: {e}"))))?;
+                let Some(plan) = &self.rt.accepted_plan else {
+                    return Err(refusal(
+                        RuleId::SpecCoversPlan,
+                        Some("no accepted `tasks` plan available to validate `spec` against"),
+                    ));
+                };
+                validate_spec_against_plan(&doc, plan)?;
+                self.validate_spec_red_at_base(&doc)?;
+
+                let digest = self.put_blob(&raw_bytes)?;
+                self.emit(EventBody::DocumentAccepted {
+                    node: self.rt.node.clone(),
+                    visit: self.rt.visit,
+                    output: out_name.clone(),
+                    doc_kind: DocumentKind::Spec,
+                    digest: digest.clone(),
+                    session: Some(self.rt.session_id.clone()),
+                })?;
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_spec = Some(doc);
+                    st.accepted_outputs.insert(out_name, json!(digest.as_str()));
+                }
+                Ok(json!({
+                    "accepted": true,
+                    "output": output_raw,
+                    "digest": digest.as_str(),
+                }))
+            }
+            OutputType::Document(DocumentKind::Recommendation) => {
+                let doc: RecommendationDocument = serde_json::from_value(value).map_err(|e| {
+                    refusal(
+                        RuleId::Shape,
+                        Some(&format!("invalid `recommendation`: {e}")),
+                    )
+                })?;
+                validate_recommendation(&doc, &self.rt.recommended_gate_menus, &self.rt.tree)?;
+                let digest = self.put_blob(&raw_bytes)?;
+                self.emit(EventBody::DocumentAccepted {
+                    node: self.rt.node.clone(),
+                    visit: self.rt.visit,
+                    output: out_name.clone(),
+                    doc_kind: DocumentKind::Recommendation,
+                    digest: digest.clone(),
+                    session: Some(self.rt.session_id.clone()),
+                })?;
+                if let Ok(mut st) = self.rt.state.lock() {
+                    let gates_map: BTreeMap<String, String> = doc
+                        .gates
+                        .iter()
+                        .map(|(g, r)| (g.as_str().to_string(), r.option.as_str().to_string()))
+                        .collect();
+                    st.accepted_outputs.insert(
+                        out_name,
+                        json!({
+                            "digest": digest.as_str(),
+                            "gates": gates_map,
+                        }),
+                    );
+                }
+                Ok(json!({
+                    "accepted": true,
+                    "output": output_raw,
+                    "digest": digest.as_str(),
+                }))
+            }
+            OutputType::Document(DocumentKind::Findings) => {
+                let doc: FindingsDocument = serde_json::from_value(value).map_err(|e| {
+                    refusal(RuleId::Shape, Some(&format!("invalid `findings`: {e}")))
+                })?;
+                for item in &doc.findings {
+                    if let Some(crit) = &item.proposed_criterion {
+                        self.validate_finding_criterion_fails_now(crit)?;
+                    }
+                }
+                let digest = self.put_blob(&raw_bytes)?;
+                self.emit(EventBody::DocumentAccepted {
+                    node: self.rt.node.clone(),
+                    visit: self.rt.visit,
+                    output: out_name.clone(),
+                    doc_kind: DocumentKind::Findings,
+                    digest: digest.clone(),
+                    session: Some(self.rt.session_id.clone()),
+                })?;
+                for item in &doc.findings {
+                    self.emit(EventBody::FindingPosted {
+                        id: item.id.clone(),
+                        node: self.rt.node.clone(),
+                        severity: item.severity,
+                        title: item.title.clone(),
+                        location: item.location.clone(),
+                    })?;
+                    if let Ok(mut st) = self.rt.state.lock() {
+                        st.posted_findings.insert(item.id.clone());
+                    }
+                }
+                let finding_ids: Vec<&str> = doc.findings.iter().map(|f| f.id.as_str()).collect();
+                let findings_summary = json!({
+                    "digest": digest.as_str(),
+                    "findings": finding_ids,
+                });
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_outputs.insert(out_name, findings_summary);
+                }
+                Ok(json!({
+                    "accepted": true,
+                    "output": output_raw,
+                    "digest": digest.as_str(),
+                }))
+            }
+            OutputType::Document(DocumentKind::Questions) => {
+                let _doc: QuestionsDocument = serde_json::from_value(value).map_err(|e| {
+                    refusal(RuleId::Shape, Some(&format!("invalid `questions`: {e}")))
+                })?;
+                let digest = self.put_blob(&raw_bytes)?;
+                self.emit(EventBody::DocumentAccepted {
+                    node: self.rt.node.clone(),
+                    visit: self.rt.visit,
+                    output: out_name.clone(),
+                    doc_kind: DocumentKind::Questions,
+                    digest: digest.clone(),
+                    session: Some(self.rt.session_id.clone()),
+                })?;
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_outputs.insert(out_name, json!(digest.as_str()));
+                }
+                Ok(json!({
+                    "accepted": true,
+                    "output": output_raw,
+                    "digest": digest.as_str(),
+                }))
+            }
+            OutputType::Document(DocumentKind::Text) => {
+                let text = value.as_str().ok_or_else(|| {
+                    refusal(
+                        RuleId::Shape,
+                        Some("`text` document value must be a string"),
+                    )
+                })?;
+                let digest = self.put_blob(text.as_bytes())?;
+                self.emit(EventBody::DocumentAccepted {
+                    node: self.rt.node.clone(),
+                    visit: self.rt.visit,
+                    output: out_name.clone(),
+                    doc_kind: DocumentKind::Text,
+                    digest: digest.clone(),
+                    session: Some(self.rt.session_id.clone()),
+                })?;
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_outputs.insert(out_name, json!(text));
+                }
+                Ok(json!({
+                    "accepted": true,
+                    "output": output_raw,
+                    "digest": digest.as_str(),
+                }))
+            }
+            OutputType::Text => {
+                if !value.is_string() {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!("output `{output_raw}` expects a string")),
+                    ));
+                }
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_outputs.insert(out_name, value);
+                }
+                Ok(json!({ "accepted": true, "output": output_raw }))
+            }
+            OutputType::Int => {
+                if !value.is_i64() && !value.is_u64() {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!("output `{output_raw}` expects an integer")),
+                    ));
+                }
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_outputs.insert(out_name, value);
+                }
+                Ok(json!({ "accepted": true, "output": output_raw }))
+            }
+            OutputType::Bool => {
+                if !value.is_boolean() {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!("output `{output_raw}` expects a boolean")),
+                    ));
+                }
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_outputs.insert(out_name, value);
+                }
+                Ok(json!({ "accepted": true, "output": output_raw }))
+            }
+            OutputType::Paths => {
+                let valid = value
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().all(Value::is_string));
+                if !valid {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!(
+                            "output `{output_raw}` expects an array of path strings"
+                        )),
+                    ));
+                }
+                if let Ok(mut st) = self.rt.state.lock() {
+                    st.accepted_outputs.insert(out_name, value);
+                }
+                Ok(json!({ "accepted": true, "output": output_raw }))
+            }
+        }
+    }
+
+    fn resolve_criterion_cmd(
+        &self,
+        crit: &TaskCriterion,
+    ) -> Result<Option<(String, bool)>, ToolRefusal> {
+        match crit {
+            TaskCriterion::Cmd { cmd, guard, .. } => Ok(Some((cmd.clone(), *guard))),
+            TaskCriterion::Run { run, guard, .. } => {
+                let Some(def) = self.rt.config.commands.get(run) else {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!("unknown configured command `{run}`")),
+                    ));
+                };
+                Ok(Some((def.cmd.clone(), *guard)))
+            }
+            TaskCriterion::Gone { .. } => Ok(None),
+        }
+    }
+
+    fn validate_tasks_at_base(&self, doc: &TasksDocument) -> Result<(), ToolRefusal> {
+        for task in &doc.tasks {
+            for crit in &task.criteria {
+                let Some((cmd, is_guard)) = self.resolve_criterion_cmd(crit)? else {
+                    continue;
+                };
+                let outcome =
+                    (self.rt.eval_command)(&cmd, CommandEvalTarget::Base).map_err(|e| {
+                        if is_guard {
+                            refusal(RuleId::GuardGreenAtBase, Some(&e))
+                        } else {
+                            refusal(RuleId::RedAtBase, Some(&e))
+                        }
+                    })?;
+                if is_guard && !outcome.passed {
+                    let exit_label = outcome
+                        .exit_code
+                        .map_or_else(|| "no_result".to_string(), |c| format!("exit {c}"));
+                    return Err(refusal(
+                        RuleId::GuardGreenAtBase,
+                        Some(&format!(
+                            "guard `{cmd}` failed on base ({exit_label}): {}",
+                            outcome.distilled
+                        )),
+                    ));
+                }
+                if !is_guard {
+                    if outcome.exit_code.is_none() {
+                        return Err(refusal(
+                            RuleId::RedAtBase,
+                            Some(&format!(
+                                "criterion `{cmd}` produced no_result on base (timeout, signal, or refusal is not red): {}",
+                                outcome.distilled
+                            )),
+                        ));
+                    }
+                    if outcome.passed {
+                        return Err(refusal(
+                            RuleId::RedAtBase,
+                            Some(&format!(
+                                "non-guard criterion `{cmd}` already passed on base; tighten it so it fails on base"
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_spec_red_at_base(&self, spec: &SpecDocument) -> Result<(), ToolRefusal> {
+        for (tid, tspec) in &spec.tasks {
+            let files: Vec<(String, String)> = tspec
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), f.content.clone()))
+                .collect();
+            for test in &tspec.tests {
+                let outcome = (self.rt.eval_command)(
+                    &test.cmd,
+                    CommandEvalTarget::ProofOverBase {
+                        files: files.clone(),
+                    },
+                )
+                .map_err(|e| refusal(RuleId::SpecRed, Some(&e)))?;
+                if outcome.exit_code.is_none() {
+                    return Err(refusal(
+                        RuleId::SpecRed,
+                        Some(&format!(
+                            "spec test `{}` for task `{tid}` produced no_result on base (timeout, signal, or refusal is not red): {}",
+                            test.cmd, outcome.distilled
+                        )),
+                    ));
+                }
+                if outcome.passed {
+                    return Err(refusal(
+                        RuleId::SpecRed,
+                        Some(&format!(
+                            "spec test `{}` for task `{tid}` already passed on base",
+                            test.cmd
+                        )),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_finding_criterion_fails_now(
+        &self,
+        crit: &TaskCriterion,
+    ) -> Result<(), ToolRefusal> {
+        let Some((cmd, _)) = self.resolve_criterion_cmd(crit)? else {
+            return Ok(());
+        };
+        let outcome = (self.rt.eval_command)(&cmd, CommandEvalTarget::CurrentTree)
+            .map_err(|e| refusal(RuleId::FindingFailsNow, Some(&e)))?;
+        if outcome.exit_code.is_none() {
+            return Err(refusal(
+                RuleId::FindingFailsNow,
+                Some(&format!(
+                    "proposed_criterion `{cmd}` produced no_result on the current commit (timeout, signal, or refusal is not red): {}",
+                    outcome.distilled
+                )),
+            ));
+        }
+        if outcome.passed {
+            return Err(refusal(
+                RuleId::FindingFailsNow,
+                Some(&format!(
+                    "proposed_criterion `{cmd}` already passed on the current commit"
+                )),
+            ));
+        }
+        Ok(())
+    }
+
+    fn handle_ask(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let doc: QuestionsDocument = serde_json::from_value(args.clone())
+            .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `ask` payload: {e}"))))?;
+        if doc.questions.is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("`ask` requires at least one question"),
+            ));
+        }
+        let raw = serde_json::to_vec(&doc).unwrap_or_default();
+        let digest = self.put_blob(&raw)?;
+        let dec_id = (self.rt.next_decision_id)();
+        self.emit(EventBody::DocumentAccepted {
+            node: self.rt.node.clone(),
+            visit: self.rt.visit,
+            output: OutputName::parse("questions").unwrap_or_else(|_| OutputName::example()),
+            doc_kind: DocumentKind::Questions,
+            digest,
+            session: Some(self.rt.session_id.clone()),
+        })?;
+        self.emit(EventBody::DecisionOpened {
+            decision: dec_id.clone(),
+            decision_kind: DecisionKind::Questions,
+            node: self.rt.node.clone(),
+            menu: vec![DecisionOption {
+                id: OptionId::parse("answer").unwrap_or_else(|_| OptionId::example()),
+                label: "Answer questions".to_string(),
+                offered: true,
+                withheld_reason: None,
+                to: None,
+            }],
+            commit: None,
+            expires_at: None,
+            parked_session: Some(self.rt.session_id.clone()),
+            discarded_auto: None,
+        })?;
+        if let Ok(mut st) = self.rt.state.lock() {
+            st.parked_decision = Some(dec_id.clone());
+        }
+        Ok(json!({
+            "waiting": dec_id.as_str(),
+            "instruction": "End your turn now; the person's answer will arrive on your next turn."
+        }))
+    }
+
+    fn handle_request_scope(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let paths: Vec<String> = args
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if paths.is_empty() || reason.is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("`request_scope` requires non-empty `paths` and `reason`"),
+            ));
+        }
+        let mut protected_hits = Vec::new();
+        for p in &paths {
+            let norm = p.trim().trim_start_matches("./");
+            let bad_path = !is_safe_tree_relative_path(norm);
+            let broad_wildcard = is_broad_or_leading_wildcard(norm);
+            let hit_protected = bad_path
+                || broad_wildcard
+                || is_hard_protected_path(norm)
+                || path_matches_pattern_list(norm, &self.rt.config.permissions.paths_deny)
+                || path_matches_pattern_list(norm, &self.rt.config.judges)
+                || path_matches_pattern_list(norm, &self.rt.spec_protected_files);
+            if hit_protected {
+                protected_hits.push(p.clone());
+            }
+        }
+        if !protected_hits.is_empty() {
+            return Err(refusal(
+                RuleId::ProtectedPaths,
+                Some(&format!(
+                    "requested scope includes protected paths that cannot be expanded: {}",
+                    protected_hits.join(", ")
+                )),
+            ));
+        }
+        self.emit(EventBody::ScopeRequested {
+            session: self.rt.session_id.clone(),
+            paths: paths.clone(),
+            reason,
+        })?;
+
+        match self.rt.config.permissions.scope_requests_mode {
+            ScopeRequestMode::Deny => {
+                self.emit(EventBody::ScopeDecided {
+                    session: self.rt.session_id.clone(),
+                    granted: false,
+                    by: "policy".to_string(),
+                })?;
+                Err(refusal(
+                    RuleId::ScopeAllowed,
+                    Some("scope expansion is disabled (`permissions.scope_requests.mode: deny`)"),
+                ))
+            }
+            ScopeRequestMode::Rules => {
+                let max_files =
+                    usize::try_from(self.rt.config.permissions.scope_requests_max_files)
+                        .unwrap_or(0);
+                let already_granted = self
+                    .rt
+                    .state
+                    .lock()
+                    .map(|st| st.granted_extra_scope.len())
+                    .unwrap_or(0);
+                let all_allowed = !self.rt.config.permissions.scope_requests_allow.is_empty()
+                    && already_granted.saturating_add(paths.len()) <= max_files
+                    && paths.iter().all(|p| {
+                        let norm = p.trim().trim_start_matches("./");
+                        !norm.contains('*')
+                            && !norm.contains('?')
+                            && !norm.contains('[')
+                            && !norm.contains('{')
+                            && !norm.contains('}')
+                            && path_matches_pattern_list(
+                                norm,
+                                &self.rt.config.permissions.scope_requests_allow,
+                            )
+                    });
+                if all_allowed {
+                    (self.rt.expand_scope)(&paths)
+                        .map_err(|e| refusal(RuleId::ScopeAllowed, Some(&e)))?;
+                    self.emit(EventBody::ScopeDecided {
+                        session: self.rt.session_id.clone(),
+                        granted: true,
+                        by: "rule".to_string(),
+                    })?;
+                    if let Ok(mut st) = self.rt.state.lock() {
+                        st.granted_extra_scope.extend(paths.clone());
+                    }
+                    Ok(json!({ "granted": true, "paths": paths }))
+                } else {
+                    self.open_scope_decision()
+                }
+            }
+            ScopeRequestMode::Ask => self.open_scope_decision(),
+        }
+    }
+
+    fn open_scope_decision(&self) -> Result<Value, ToolRefusal> {
+        let dec_id = (self.rt.next_decision_id)();
+        self.emit(EventBody::DecisionOpened {
+            decision: dec_id.clone(),
+            decision_kind: DecisionKind::Scope,
+            node: self.rt.node.clone(),
+            menu: approve_deny_menu(),
+            commit: None,
+            expires_at: None,
+            parked_session: Some(self.rt.session_id.clone()),
+            discarded_auto: None,
+        })?;
+        if let Ok(mut st) = self.rt.state.lock() {
+            st.parked_decision = Some(dec_id.clone());
+        }
+        Ok(json!({
+            "waiting": dec_id.as_str(),
+            "instruction": "End your turn now; wait for person scope approval."
+        }))
+    }
+
+    fn handle_contest(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let criterion = args
+            .get("criterion")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if criterion.is_empty() || reason.is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("`contest` requires non-empty `criterion` and `reason`"),
+            ));
+        }
+        // Guards, workflow invariants, and criteria already met by other tasks can never be contested.
+        if criterion.starts_with("guard:") || criterion.starts_with("invariant:") {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("project guards and workflow invariants cannot be contested"),
+            ));
+        }
+        if let Some(task) = &self.rt.current_task {
+            if let Some(rest) = criterion
+                .strip_prefix("task:")
+                .or_else(|| criterion.strip_prefix("spec:"))
+            {
+                if let Some((target_tid, _)) = rest.split_once(':') {
+                    if target_tid != task.id.as_str() {
+                        return Err(refusal(
+                            RuleId::Shape,
+                            Some("cannot contest a criterion belonging to another task"),
+                        ));
+                    }
+                }
+            }
+            for (idx, crit) in task.criteria.iter().enumerate() {
+                let is_guard = matches!(
+                    crit,
+                    TaskCriterion::Cmd { guard: true, .. } | TaskCriterion::Run { guard: true, .. }
+                );
+                if is_guard && criterion == format!("task:{}:c{}", task.id, idx + 1) {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some("guard criteria cannot be contested"),
+                    ));
+                }
+            }
+        } else if self.rt.plan_self {
+            if let Some(plan) = self
+                .rt
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| s.accepted_tasks.clone())
+            {
+                for task in &plan.tasks {
+                    for (idx, crit) in task.criteria.iter().enumerate() {
+                        let is_guard = matches!(
+                            crit,
+                            TaskCriterion::Cmd { guard: true, .. }
+                                | TaskCriterion::Run { guard: true, .. }
+                        );
+                        if is_guard && criterion == format!("task:{}:c{}", task.id, idx + 1) {
+                            return Err(refusal(
+                                RuleId::Shape,
+                                Some("guard criteria cannot be contested"),
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if criterion.starts_with("task:") || criterion.starts_with("spec:") {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("cannot contest a task or spec criterion outside that task session"),
+            ));
+        }
+        self.emit(EventBody::CriterionContested {
+            node: self.rt.node.clone(),
+            task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
+            criterion,
+            reason,
+        })?;
+        let dec_id = (self.rt.next_decision_id)();
+        self.emit(EventBody::DecisionOpened {
+            decision: dec_id.clone(),
+            decision_kind: DecisionKind::Contest,
+            node: self.rt.node.clone(),
+            menu: approve_deny_menu(),
+            commit: None,
+            expires_at: None,
+            parked_session: Some(self.rt.session_id.clone()),
+            discarded_auto: None,
+        })?;
+        if let Ok(mut st) = self.rt.state.lock() {
+            st.parked_decision = Some(dec_id.clone());
+        }
+        Ok(json!({
+            "waiting": dec_id.as_str(),
+            "instruction": "End your turn now; the person's decision on the contested criterion will arrive on your next turn."
+        }))
+    }
+
+    fn handle_request_reopen(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let gate = args
+            .get("gate")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let to = args
+            .get("to")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if gate.is_empty() || to.is_empty() || reason.is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("`request_reopen` requires non-empty `gate`, `to`, and `reason`"),
+            ));
+        }
+        let target_opt = OptionId::parse(&to)
+            .map_err(|e| refusal(RuleId::Shape, Some(&format!("invalid `to` option id: {e}"))))?;
+        let dec_id = (self.rt.next_decision_id)();
+        let gate_node = NodePath::parse(&gate).unwrap_or_else(|_| self.rt.node.clone());
+        self.emit(EventBody::DecisionOpened {
+            decision: dec_id.clone(),
+            decision_kind: DecisionKind::Reopen,
+            node: gate_node,
+            menu: vec![
+                DecisionOption {
+                    id: target_opt,
+                    label: format!("Reopen to `{to}`: {reason}"),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+                DecisionOption {
+                    id: OptionId::parse("keep").unwrap_or_else(|_| OptionId::example()),
+                    label: "Keep current option".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                },
+            ],
+            commit: None,
+            expires_at: None,
+            parked_session: Some(self.rt.session_id.clone()),
+            discarded_auto: None,
+        })?;
+        if let Ok(mut st) = self.rt.state.lock() {
+            st.parked_decision = Some(dec_id.clone());
+        }
+        Ok(json!({
+            "waiting": dec_id.as_str(),
+            "instruction": "End your turn now; wait for the person's reopen decision."
+        }))
+    }
+
+    fn handle_post_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let mut obj = args.clone();
+        if obj.get("id").is_none() {
+            let fid = (self.rt.next_finding_id)();
+            if let Some(m) = obj.as_object_mut() {
+                m.insert("id".to_string(), json!(fid.as_str()));
+            }
+        }
+        let item: FindingItem = serde_json::from_value(obj).map_err(|e| {
+            refusal(
+                RuleId::Shape,
+                Some(&format!("invalid `post_finding` payload: {e}")),
+            )
+        })?;
+        if let FindingLocation::Document { part, passage, .. } = &item.location {
+            let mut proof_files = BTreeMap::new();
+            let mut task_proof_paths: BTreeSet<(String, String)> = BTreeSet::new();
+            if let Some(spec) = &self.rt.accepted_spec {
+                for (tid, ts) in &spec.tasks {
+                    for f in &ts.files {
+                        proof_files.insert(f.path.clone(), f.content.clone());
+                        task_proof_paths.insert((tid.as_str().to_string(), f.path.clone()));
+                    }
+                }
+            }
+            let diff_files = BTreeMap::new();
+            if passage.is_some() {
+                crate::notes::extract_passage(
+                    part,
+                    *passage,
+                    self.rt.accepted_plan.as_ref(),
+                    &proof_files,
+                    &diff_files,
+                )
+                .map_err(|e| refusal(RuleId::Shape, Some(&e.fix)))?;
+            } else if let Some(plan) = self.rt.accepted_plan.as_ref() {
+                // Validate that named document parts exist in the accepted plan/spec.
+                let exists = match part {
+                    yunta_domain::document::Part::Task { task } => {
+                        plan.tasks.iter().any(|t| &t.id == task)
+                    }
+                    yunta_domain::document::Part::Change { task, path } => plan
+                        .tasks
+                        .iter()
+                        .find(|t| &t.id == task)
+                        .is_some_and(|t| t.changes.iter().any(|c| &c.at == path)),
+                    yunta_domain::document::Part::Shape { name } => {
+                        plan.shapes.iter().any(|s| &s.name == name)
+                    }
+                    yunta_domain::document::Part::Choice { id } => {
+                        plan.choices.iter().any(|c| &c.id == id)
+                    }
+                    yunta_domain::document::Part::Proof { task } => {
+                        plan.tasks.iter().any(|t| &t.id == task)
+                    }
+                    yunta_domain::document::Part::ProofFile { task, path } => {
+                        task_proof_paths.contains(&(task.as_str().to_string(), path.clone()))
+                    }
+                    _ => true,
+                };
+                if !exists {
+                    return Err(refusal(
+                        RuleId::Shape,
+                        Some(&format!(
+                            "document part `{part}` does not exist in the accepted document"
+                        )),
+                    ));
+                }
+            }
+        }
+        if let Some(crit) = &item.proposed_criterion {
+            self.validate_finding_criterion_fails_now(crit)?;
+        }
+        let raw = serde_json::to_vec(&item).unwrap_or_default();
+        self.put_blob(&raw)?;
+        self.emit(EventBody::FindingPosted {
+            id: item.id.clone(),
+            node: self.rt.node.clone(),
+            severity: item.severity,
+            title: item.title.clone(),
+            location: item.location.clone(),
+        })?;
+        if !item.detail.trim().is_empty() {
+            self.emit(EventBody::FindingUpdated {
+                id: item.id.clone(),
+                detail: item.detail.clone(),
+            })?;
+        }
+        if let Ok(mut st) = self.rt.state.lock() {
+            st.posted_findings.insert(item.id.clone());
+        }
+        Ok(json!({
+            "id": item.id.as_str(),
+            "severity": item.severity,
+            "posted": true,
+        }))
+    }
+
+    fn is_finding_owned_by_node(&self, fid: &FindingId) -> bool {
+        let posted_here = self
+            .rt
+            .state
+            .lock()
+            .map(|st| st.posted_findings.contains(fid))
+            .unwrap_or(false);
+        posted_here
+            || (self.rt.list_findings)(true).iter().any(|f| {
+                f.get("id").and_then(Value::as_str) == Some(fid.as_str())
+                    && f.get("node").and_then(Value::as_str) == Some(self.rt.node.as_str())
+            })
+    }
+
+    fn handle_update_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let id_str = args
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`update_finding` requires `id`")))?;
+        let detail = args
+            .get("detail")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`update_finding` requires `detail`")))?;
+        let fid =
+            FindingId::parse(id_str).map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
+        if !self.is_finding_owned_by_node(&fid) {
+            return Err(refusal(
+                RuleId::ToolNotOffered,
+                Some(&format!(
+                    "finding `{}` may only be updated by the posting session or another visit of its posting node",
+                    fid.as_str()
+                )),
+            ));
+        }
+        self.emit(EventBody::FindingUpdated {
+            id: fid.clone(),
+            detail: detail.to_string(),
+        })?;
+        Ok(json!({ "id": fid.as_str(), "updated": true }))
+    }
+
+    fn handle_withdraw_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let id_str = args
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`withdraw_finding` requires `id`")))?;
+        let reason = args
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if reason.is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("`withdraw_finding` requires non-empty `reason`"),
+            ));
+        }
+        let fid =
+            FindingId::parse(id_str).map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
+        if !self.is_finding_owned_by_node(&fid) {
+            return Err(refusal(
+                RuleId::ToolNotOffered,
+                Some(&format!(
+                    "finding `{}` may only be withdrawn by the posting session or another visit of its posting node",
+                    fid.as_str()
+                )),
+            ));
+        }
+        self.emit(EventBody::FindingWithdrawn {
+            id: fid.clone(),
+            reason,
+        })?;
+        Ok(json!({ "id": fid.as_str(), "withdrawn": true }))
+    }
+
+    fn handle_findings(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let include_closed = args
+            .get("include_closed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let items = (self.rt.list_findings)(include_closed);
+        Ok(json!({ "findings": items }))
+    }
+
+    fn handle_answer_finding(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let id_str = args
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`answer_finding` requires `id`")))?;
+        let answer = args
+            .get("answer")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if answer.is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("`answer_finding` requires non-empty `answer`"),
+            ));
+        }
+        let fid =
+            FindingId::parse(id_str).map_err(|e| refusal(RuleId::Shape, Some(&e.to_string())))?;
+        let digest = self.put_blob(answer.as_bytes())?;
+        self.emit(EventBody::FindingAnswered {
+            id: fid.clone(),
+            session: self.rt.session_id.clone(),
+            answer: digest,
+        })?;
+        Ok(json!({
+            "id": fid.as_str(),
+            "answered": true,
+        }))
+    }
+
+    fn handle_answer_note(&self, args: &Value) -> Result<Value, ToolRefusal> {
+        let answer = args
+            .get("answer")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if answer.is_empty() {
+            return Err(refusal(
+                RuleId::Shape,
+                Some("`answer_note` requires non-empty `answer`"),
+            ));
+        }
+        let followed = args
+            .get("followed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let note_ref = args
+            .get("note")
+            .ok_or_else(|| refusal(RuleId::Shape, Some("`answer_note` requires `note` index")))?;
+        let matched = if let Some(idx) = note_ref.as_u64() {
+            self.rt
+                .carried_notes
+                .iter()
+                .find(|n| u64::try_from(n.index).ok() == Some(idx))
+        } else if let Some(s) = note_ref.as_str() {
+            if let Ok(idx) = s.trim().parse::<usize>() {
+                self.rt.carried_notes.iter().find(|n| n.index == idx)
+            } else {
+                self.rt.carried_notes.iter().find(|n| n.part == s)
+            }
+        } else {
+            None
+        };
+        let Some(note) = matched else {
+            return Err(refusal(
+                RuleId::NotesOwed,
+                Some("note index does not match any note carried by this session"),
+            ));
+        };
+        let digest = self.put_blob(answer.as_bytes())?;
+        self.emit(EventBody::NoteAnswered {
+            note: note.key.clone(),
+            session: self.rt.session_id.clone(),
+            task: self.rt.current_task.as_ref().map(|t| t.id.clone()),
+            followed,
+            text: digest,
+        })?;
+        if let Ok(mut st) = self.rt.state.lock() {
+            st.answered_notes.insert(note.key.clone());
+        }
+        Ok(json!({
+            "note": note.index,
+            "part": note.part,
+            "followed": followed,
+            "answered": true,
+        }))
+    }
+}
+
+impl<B: BlobStore + Send + Sync + 'static> RunToolHandler for SessionRunToolHandler<B> {
+    fn handle(&self, tool: RunTool, arguments: Value) -> Result<Value, ToolRefusal> {
+        match tool {
+            RunTool::Task => self.handle_task(),
+            RunTool::Check => self.handle_check(&arguments),
+            RunTool::Submit => self.handle_submit(&arguments),
+            RunTool::PatchSubmission => self.handle_patch_submission(&arguments),
+            RunTool::Ask => self.handle_ask(&arguments),
+            RunTool::RequestScope => self.handle_request_scope(&arguments),
+            RunTool::Contest => self.handle_contest(&arguments),
+            RunTool::RequestReopen => self.handle_request_reopen(&arguments),
+            RunTool::PostFinding => self.handle_post_finding(&arguments),
+            RunTool::UpdateFinding => self.handle_update_finding(&arguments),
+            RunTool::WithdrawFinding => self.handle_withdraw_finding(&arguments),
+            RunTool::Findings => self.handle_findings(&arguments),
+            RunTool::AnswerFinding => self.handle_answer_finding(&arguments),
+            RunTool::AnswerNote => self.handle_answer_note(&arguments),
+            RunTool::SearchKnowledge | RunTool::ReadKnowledge => {
+                if let Some(kh) = &self.rt.knowledge {
+                    kh.handle(tool, arguments)
+                } else {
+                    Err(refusal(
+                        RuleId::ToolNotOffered,
+                        Some("no on-demand knowledge sources are enabled for this session"),
+                    ))
+                }
+            }
+            RunTool::Read => Err(refusal(
+                RuleId::Shape,
+                Some("`read` is handled directly by RunToolServer"),
+            )),
+        }
+    }
+}
+
+fn approve_deny_menu() -> Vec<DecisionOption> {
+    vec![
+        DecisionOption {
+            id: OptionId::parse("approve").unwrap_or_else(|_| OptionId::example()),
+            label: "Approve".to_string(),
+            offered: true,
+            withheld_reason: None,
+            to: None,
+        },
+        DecisionOption {
+            id: OptionId::parse("deny").unwrap_or_else(|_| OptionId::example()),
+            label: "Deny".to_string(),
+            offered: true,
+            withheld_reason: None,
+            to: None,
+        },
+    ]
+}

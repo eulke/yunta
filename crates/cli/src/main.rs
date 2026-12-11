@@ -6,13 +6,18 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use yunta::cli::{Cli, Command, DaemonAction};
+#[cfg(unix)]
+use yunta::cli::DaemonAction;
+use yunta::cli::{Cli, Command};
+#[cfg(unix)]
+use yunta::commands::daemon_install_manifest;
 use yunta::commands::{
-    completions_script, daemon_install_manifest, execute_parsed, prescan_color_when, GlobalFlags,
-    StreamContext,
+    completions_script, execute_parsed, prescan_color_when, GlobalFlags, StreamContext,
 };
 use yunta::help::parse_cli;
-use yunta::{default_data_dir, default_person_dir, default_socket_path, HttpRpcTransport};
+#[cfg(unix)]
+use yunta::{default_data_dir, default_person_dir};
+use yunta::{default_socket_path, HttpRpcTransport};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -365,7 +370,16 @@ async fn run_daemon_start(flags: &GlobalFlags, listen_addr: Option<String>) -> E
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let person_dir = default_person_dir();
     let data_dir = default_data_dir();
-    let forge = Arc::new(yunta_forge::port::InMemoryForge::new());
+    let effective_cfg = yunta_engine::engine::load_effective_config(&project_root, &person_dir);
+    let external_sandbox = effective_cfg.sandbox_external;
+
+    // Enforce "No box, no run": probe real OS confinement unless machine layer declared `sandbox: external`.
+    if let Err(err) = yunta_sandbox::probe::probe_sandbox(external_sandbox) {
+        eprintln!("yunta daemon start: {err}");
+        return ExitCode::from(1);
+    }
+
+    let forge = build_production_forge(&project_root, &effective_cfg);
     let clock: yunta_engine::engine::Clock = Arc::new(|| {
         let ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -379,7 +393,7 @@ async fn run_daemon_start(flags: &GlobalFlags, listen_addr: Option<String>) -> E
         data_dir,
         forge,
         clock,
-        true,
+        external_sandbox,
     ) {
         Ok(e) => Arc::new(e),
         Err(err) => {
@@ -429,6 +443,69 @@ async fn run_daemon_start(flags: &GlobalFlags, listen_addr: Option<String>) -> E
     }
     daemon.stop().await;
     ExitCode::SUCCESS
+}
+
+#[cfg(unix)]
+fn build_production_forge(
+    project_root: &std::path::Path,
+    cfg: &yunta_domain::config::Config,
+) -> std::sync::Arc<dyn yunta_forge::port::ForgePort> {
+    use std::sync::Arc;
+    use yunta_forge::github::{parse_github_owner_repo, GitHubForge, GitHubForgeConfig};
+    use yunta_forge::port::UnconfiguredForge;
+
+    if !cfg.forge.kind.eq_ignore_ascii_case("github") {
+        return Arc::new(UnconfiguredForge::new(format!(
+            "forge kind `{}` is not supported; configure `forge.kind: github`",
+            cfg.forge.kind
+        )));
+    }
+
+    let token = cfg
+        .forge
+        .token
+        .as_ref()
+        .and_then(|src| yunta_sandbox::env::resolve_secret_source(src).ok())
+        .or_else(|| {
+            std::env::var("GITHUB_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("GH_TOKEN")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+
+    let repo_slug =
+        cfg.forge.repo.clone().or_else(|| {
+            yunta_engine::engine::resolve_git_remote_url(project_root, &cfg.forge.remote)
+        });
+
+    let Some(token) = token else {
+        return Arc::new(UnconfiguredForge::new(
+            "forge token not configured; set `forge.token` in `.yunta/config.yaml` or export `GITHUB_TOKEN`",
+        ));
+    };
+    let Some((owner, repo)) = repo_slug.as_deref().and_then(parse_github_owner_repo) else {
+        return Arc::new(UnconfiguredForge::new(format!(
+            "cannot determine GitHub owner/repo from `forge.repo` or git remote `{}`; set `forge.repo: owner/repo` in `.yunta/config.yaml`",
+            cfg.forge.remote
+        )));
+    };
+
+    let mut gh_cfg = GitHubForgeConfig::new(owner, repo, token);
+    if let Ok(api_url) = std::env::var("YUNTA_GITHUB_API_URL") {
+        if !api_url.trim().is_empty() {
+            gh_cfg = gh_cfg.with_api_base_url(api_url);
+        }
+    }
+    match GitHubForge::new(gh_cfg) {
+        Ok(gh) => Arc::new(gh),
+        Err(err) => Arc::new(UnconfiguredForge::new(format!(
+            "cannot initialize GitHub forge client: {err}"
+        ))),
+    }
 }
 
 #[cfg(unix)]

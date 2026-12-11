@@ -77,6 +77,26 @@ pub fn run() -> Result<(), String> {
 
         let wf_dir = pack_dir.join("workflows");
         if wf_dir.is_dir() {
+            let mut prompt_files = std::collections::BTreeSet::new();
+            collect_pack_files(&pack_dir, &pack_dir, &mut prompt_files);
+            let mut known_workflows = std::collections::BTreeSet::new();
+            for wf_entry in std::fs::read_dir(&wf_dir)
+                .map_err(|e| format!("cannot read `{}`: {e}", wf_dir.display()))?
+                .flatten()
+            {
+                let wf_path = wf_entry.path();
+                if wf_path.extension().and_then(|s| s.to_str()) == Some("yaml") {
+                    if let Some(stem) = wf_path.file_stem().and_then(|s| s.to_str()) {
+                        known_workflows.insert(stem.to_string());
+                        known_workflows.insert(format!("{}/{stem}", summary.publisher));
+                    }
+                }
+            }
+            let ctx = CheckContext {
+                known_workflows,
+                known_prompt_files: Some(prompt_files),
+                ..CheckContext::default()
+            };
             for wf_entry in std::fs::read_dir(&wf_dir)
                 .map_err(|e| format!("cannot read `{}`: {e}", wf_dir.display()))?
                 .flatten()
@@ -89,7 +109,7 @@ pub fn run() -> Result<(), String> {
                     .map_err(|e| format!("cannot read `{}`: {e}", wf_path.display()))?;
                 let parsed = parse_workflow(&raw_wf)
                     .map_err(|e| format!("invalid workflow `{}`: {e}", wf_path.display()))?;
-                check_workflow(parsed, &cfg, &CheckContext::default()).map_err(|diags| {
+                check_workflow(parsed, &cfg, &ctx).map_err(|diags| {
                     let msg = diags
                         .iter()
                         .map(ToString::to_string)
@@ -108,4 +128,24 @@ pub fn run() -> Result<(), String> {
     }
     println!("packs: {checked_packs} bundled packs and {checked_workflows} workflows verified");
     Ok(())
+}
+
+fn collect_pack_files(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_pack_files(root, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
 }

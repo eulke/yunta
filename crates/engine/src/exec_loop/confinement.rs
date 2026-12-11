@@ -1,0 +1,1047 @@
+//! Confinement, secret resolution, hardlink safety, and per-session egress proxy setup.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use yunta_domain::config::{Config, ReadMode};
+use yunta_domain::workflow::NetworkSpec;
+use yunta_providers::declaration::{
+    expand_home_path as expand_provider_home_path, ProviderDeclaration, ProviderKind,
+};
+use yunta_sandbox::confinement::{Confinement, Network, ProxyEndpoint, ResourceLimits};
+use yunta_sandbox::env::{
+    build_session_env, resolve_secret_source, write_session_git_config, SecretRedactor,
+    SessionEnvSpec,
+};
+use yunta_sandbox::proxy::{EgressProxy, ProxyConfig};
+
+/// Built-in credential directories denied even under `permissions.read.mode: open`.
+const KNOWN_CREDENTIAL_DIRS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/gh",
+    ".config/gcloud",
+    ".docker",
+];
+
+/// Default host PATH fallback when `PATH` is absent from the daemon environment.
+const FALLBACK_PATH_VAR: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
+
+/// Resolves declared secret names from `config.secrets` (never including `forge.token`).
+pub fn resolve_declared_secrets(
+    config: &Config,
+    names: &[yunta_domain::id::SecretName],
+) -> (BTreeMap<String, String>, SecretRedactor) {
+    let mut resolved = BTreeMap::new();
+    for name in names {
+        if let Some(src) = config.secrets.get(name) {
+            if let Ok(val) = resolve_secret_source(src) {
+                resolved.insert(name.to_string(), val);
+            }
+        }
+    }
+    let redactor = SecretRedactor::new(resolved.values().cloned());
+    (resolved, redactor)
+}
+
+/// Collects non-secret `env.pass` values from the daemon environment.
+fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for var in &config.env_pass {
+        if let Ok(val) = std::env::var(var) {
+            out.insert(var.clone(), val);
+        }
+    }
+    out
+}
+
+/// Expands leading `~/` relative to the host's `$HOME`.
+pub fn expand_home_path(raw: &str, host_home: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        host_home.join(rest)
+    } else if raw == "~" {
+        host_home.to_path_buf()
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+/// Returns the unconditional repository-relative protected path patterns (`.git`, `.yunta`,
+/// `AGENTS.md`, `CLAUDE.md`, and `permissions.paths.deny`) that can never be exempted by
+/// `JudgeChange` approval.
+pub(crate) fn unconditional_protected_patterns(config: &Config) -> Vec<String> {
+    let mut patterns = vec![
+        ".git".to_string(),
+        ".yunta".to_string(),
+        "AGENTS.md".to_string(),
+        "CLAUDE.md".to_string(),
+    ];
+    patterns.extend(config.permissions.paths_deny.iter().cloned());
+    patterns
+}
+
+/// Expands unconditional protected paths plus `config.judges` inside `tree`, omitting only
+/// judge paths explicitly matched by `approved_judge_paths` (never exempting `.git`,
+/// `.yunta`, `AGENTS.md`, `CLAUDE.md`, or `permissions.paths.deny`).
+pub(crate) fn expand_protected_paths_with_judges(
+    tree: &Path,
+    config: &Config,
+    approved_judge_paths: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    let mut out: BTreeSet<PathBuf> =
+        expand_protected_paths(tree, &unconditional_protected_patterns(config))
+            .into_iter()
+            .collect();
+    if config.judges.is_empty() {
+        return out.into_iter().collect();
+    }
+    if approved_judge_paths.is_empty() {
+        out.extend(expand_protected_paths(tree, &config.judges));
+        return out.into_iter().collect();
+    }
+
+    let approved_list: Vec<String> = approved_judge_paths.iter().cloned().collect();
+    let mut glob_builder = globset::GlobSetBuilder::new();
+    let mut has_globs = false;
+
+    for raw in &config.judges {
+        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            continue;
+        }
+        if !trimmed.contains('*')
+            && !trimmed.contains('?')
+            && !trimmed.contains('[')
+            && !trimmed.contains('{')
+            && !trimmed.contains('}')
+        {
+            if !crate::tools::validate::path_matches_pattern_list(trimmed, &approved_list) {
+                out.insert(tree.join(trimmed));
+            }
+            continue;
+        }
+        let mut static_prefix = Vec::new();
+        for part in trimmed.split('/') {
+            if part.contains('*')
+                || part.contains('?')
+                || part.contains('[')
+                || part.contains('{')
+                || part.contains('}')
+            {
+                break;
+            }
+            static_prefix.push(part);
+        }
+        if !static_prefix.is_empty() {
+            let joined = static_prefix.join("/");
+            let prefix_slash = format!("{joined}/");
+            let exempt_inside_dir = approved_list.iter().any(|ap| {
+                let norm = ap.trim().trim_start_matches("./").trim_end_matches('/');
+                norm == joined || norm.starts_with(&prefix_slash)
+            });
+            if !exempt_inside_dir
+                && (trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*"))
+            {
+                out.insert(tree.join(&joined));
+            }
+        }
+        if let Ok(g) = globset::GlobBuilder::new(trimmed)
+            .literal_separator(true)
+            .build()
+        {
+            glob_builder.add(g);
+            has_globs = true;
+        }
+    }
+
+    if has_globs {
+        if let Ok(gs) = glob_builder.build() {
+            let mut matched = BTreeSet::new();
+            collect_matching_paths(tree, tree, &gs, &mut matched);
+            for path in matched {
+                if let Ok(rel) = path.strip_prefix(tree) {
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    let rel_slash = format!("{rel_s}/");
+                    let is_approved_ancestor = path.is_dir()
+                        && approved_list.iter().any(|ap| {
+                            let norm = ap.trim().trim_start_matches("./").trim_end_matches('/');
+                            norm == rel_s || norm.starts_with(&rel_slash)
+                        });
+                    if !is_approved_ancestor
+                        && !crate::tools::validate::path_matches_pattern_list(
+                            &rel_s,
+                            &approved_list,
+                        )
+                    {
+                        out.insert(path);
+                    }
+                }
+            }
+        }
+    }
+
+    out.into_iter().collect()
+}
+
+/// Resolves the host's `$HOME` directory.
+pub fn host_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+/// Expands repository-relative literal paths and glob patterns (`config.judges`,
+/// `permissions.paths.deny`) plus mandatory protected roots (`.git`, `.yunta`,
+/// `AGENTS.md`, `CLAUDE.md`) into concrete filesystem paths inside `tree` for OS confinement.
+pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> {
+    let mut out = BTreeSet::new();
+    for fixed in [".git", ".yunta", "AGENTS.md", "CLAUDE.md"] {
+        out.insert(tree.join(fixed));
+    }
+
+    let mut glob_builder = globset::GlobSetBuilder::new();
+    let mut has_globs = false;
+
+    for raw in patterns {
+        let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.contains("..") {
+            continue;
+        }
+        if !trimmed.contains('*')
+            && !trimmed.contains('?')
+            && !trimmed.contains('[')
+            && !trimmed.contains('{')
+            && !trimmed.contains('}')
+        {
+            out.insert(tree.join(trimmed));
+            continue;
+        }
+        let mut static_prefix = Vec::new();
+        for part in trimmed.split('/') {
+            if part.contains('*')
+                || part.contains('?')
+                || part.contains('[')
+                || part.contains('{')
+                || part.contains('}')
+            {
+                break;
+            }
+            static_prefix.push(part);
+        }
+        if !static_prefix.is_empty() {
+            let joined = static_prefix.join("/");
+            if trimmed == format!("{joined}/**") || trimmed == format!("{joined}/*") {
+                out.insert(tree.join(&joined));
+            }
+        }
+        if let Ok(g) = globset::GlobBuilder::new(trimmed)
+            .literal_separator(true)
+            .build()
+        {
+            glob_builder.add(g);
+            has_globs = true;
+        }
+    }
+
+    if has_globs {
+        if let Ok(gs) = glob_builder.build() {
+            collect_matching_paths(tree, tree, &gs, &mut out);
+        }
+    }
+
+    out.into_iter().collect()
+}
+
+fn collect_matching_paths(
+    root: &Path,
+    dir: &Path,
+    globs: &globset::GlobSet,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(root) {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if globs.is_match(&rel_s) {
+                out.insert(path.clone());
+            }
+        }
+        if path.is_dir() {
+            collect_matching_paths(root, &path, globs, out);
+        }
+    }
+}
+
+/// Binds a live per-session [`EgressProxy`] (loopback TCP on macOS, Unix socket on Linux)
+/// configured with the exact host allowlist computed for the node and provider.
+///
+/// Never auto-promotes arbitrary workflow `network:` hosts into `private_hosts`; private,
+/// loopback, and link-local/IMDS addresses remain blocked by the proxy's IP and port guards.
+pub async fn bind_session_proxy(
+    session_dir: &Path,
+    token: String,
+    declaration: Option<&ProviderDeclaration>,
+    network_spec: Option<&NetworkSpec>,
+    config: &Config,
+    mcp_hosts: &[String],
+) -> Result<Option<EgressProxy>, String> {
+    let mut allowed: BTreeSet<String> = BTreeSet::new();
+    let mut allow_open_public = false;
+
+    if let Some(decl) = declaration {
+        for h in &decl.hosts {
+            allowed.insert(h.to_ascii_lowercase());
+        }
+    }
+    for h in mcp_hosts {
+        allowed.insert(h.to_ascii_lowercase());
+    }
+
+    match network_spec {
+        Some(NetworkSpec::None) => {
+            // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
+            if declaration.is_none() && mcp_hosts.is_empty() {
+                return Ok(None);
+            }
+        }
+        Some(NetworkSpec::Open) => {
+            allow_open_public = true;
+            if declaration.is_some() {
+                for h in &config.network_hosts {
+                    allowed.insert(h.to_ascii_lowercase());
+                }
+            }
+        }
+        Some(NetworkSpec::Hosts(extra)) => {
+            if declaration.is_some() {
+                for h in &config.network_hosts {
+                    allowed.insert(h.to_ascii_lowercase());
+                }
+            }
+            for h in extra {
+                allowed.insert(h.to_ascii_lowercase());
+            }
+        }
+        None => {
+            if declaration.is_some() {
+                for h in &config.network_hosts {
+                    allowed.insert(h.to_ascii_lowercase());
+                }
+            } else {
+                // Commands and judgments with no `network:` key receive `Network::None`.
+                return Ok(None);
+            }
+        }
+    }
+
+    let proxy_cfg = ProxyConfig {
+        token,
+        allowed_hosts: allowed,
+        allow_open_public,
+        private_hosts: BTreeSet::new(),
+        host_overrides: BTreeMap::new(),
+    };
+
+    #[cfg(target_os = "linux")]
+    let proxy = EgressProxy::bind_unix(&session_dir.join("proxy.sock"), proxy_cfg)
+        .await
+        .map_err(|e| format!("cannot bind unix egress proxy: {e}"))?;
+
+    #[cfg(not(target_os = "linux"))]
+    let proxy = {
+        let _unused = session_dir;
+        EgressProxy::bind_tcp(proxy_cfg)
+            .await
+            .map_err(|e| format!("cannot bind loopback egress proxy: {e}"))?
+    };
+
+    Ok(Some(proxy))
+}
+
+/// Parameters for building a confined command or delivery-judgment [`Confinement`].
+pub struct CommandConfinementInput<'a> {
+    pub tree: &'a Path,
+    pub project_root: &'a Path,
+    pub data_dir: &'a Path,
+    pub session_dir: &'a Path,
+    pub session_mark: &'a str,
+    pub step_id: Option<&'a str>,
+    pub writable_tree: bool,
+    pub config: &'a Config,
+    pub secrets: &'a BTreeMap<String, String>,
+    pub proxy: Option<&'a ProxyEndpoint>,
+    pub external_sandbox: bool,
+    pub helper_binary: Option<PathBuf>,
+}
+
+/// Builds a full [`Confinement`] for a `command` node or `DeliveryJudge` evaluation,
+/// protecting `.git`, `.yunta/`, `judges`, and isolating `$HOME`/`data_dir`/`project_root`.
+pub fn build_command_confinement(
+    input: &CommandConfinementInput<'_>,
+) -> Result<Confinement, std::io::Error> {
+    std::fs::create_dir_all(input.session_dir)?;
+    let gitconfig = write_session_git_config(input.session_dir)?;
+    let path_var = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_PATH_VAR.to_string());
+    let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
+    let host_home = host_home_dir();
+    let pass_vars = collect_pass_vars(input.config);
+
+    let env = build_session_env(&SessionEnvSpec {
+        home: &host_home,
+        tmpdir: input.session_dir,
+        git_config_global: &gitconfig,
+        path_var: &path_var,
+        user: &user,
+        shell: "/bin/sh",
+        session_mark: input.session_mark,
+        step_id: input.step_id,
+        pass_vars: &pass_vars,
+        provider_env: &BTreeMap::new(),
+        secrets: input.secrets,
+        proxy: input.proxy,
+    });
+
+    let mut writable = vec![input.session_dir.to_path_buf()];
+    if input.writable_tree {
+        writable.push(input.tree.to_path_buf());
+    }
+
+    let protected = expand_protected_paths_with_judges(input.tree, input.config, &BTreeSet::new());
+
+    let (unreadable, mut readable) =
+        build_read_boundaries(input.config, &host_home, input.data_dir, input.project_root);
+    readable.push(input.tree.to_path_buf());
+    readable.push(input.session_dir.to_path_buf());
+    readable.push(input.project_root.join(".git"));
+    if let Some(helper) = &input.helper_binary {
+        readable.push(helper.clone());
+    }
+
+    let mut sockets = Vec::new();
+    let network = match input.proxy {
+        Some(ep) => {
+            if let ProxyEndpoint::UnixSocket { socket_path, .. } = ep {
+                sockets.push(socket_path.clone());
+            }
+            Network::Proxy(ep.clone())
+        }
+        None => Network::None,
+    };
+
+    Ok(Confinement {
+        tree: input.tree.to_path_buf(),
+        writable,
+        protected,
+        unreadable,
+        readable,
+        network,
+        sockets,
+        env_endpoints: Vec::new(),
+        env,
+        limits: ResourceLimits {
+            idle: Some(input.config.limits.session_idle),
+            wall: input.config.limits.session_wall,
+            memory: input.config.limits.session_memory,
+            processes: input.config.limits.session_processes,
+        },
+        loopback_ipc: false,
+        external: input.external_sandbox,
+        helper_binary: input.helper_binary.clone(),
+    })
+}
+
+/// Parameters for building a full live agent/task session [`Confinement`].
+pub struct SessionConfinementInput<'a> {
+    pub tree: &'a Path,
+    pub project_root: &'a Path,
+    pub data_dir: &'a Path,
+    pub session_dir: &'a Path,
+    pub knowledge_ro_dir: &'a Path,
+    pub session_mark: &'a str,
+    pub step_id: Option<&'a str>,
+    pub writable_tree: bool,
+    pub approved_judge_paths: &'a BTreeSet<String>,
+    pub spec_protected_files: &'a [PathBuf],
+    pub declaration: &'a ProviderDeclaration,
+    pub config: &'a Config,
+    pub provider_env: &'a BTreeMap<String, String>,
+    pub secrets: &'a BTreeMap<String, String>,
+    pub proxy: Option<&'a ProxyEndpoint>,
+    pub mcp_socket: Option<&'a Path>,
+    pub external_sandbox: bool,
+    pub helper_binary: Option<PathBuf>,
+    pub program_override: Option<&'a Path>,
+    /// When `false` (`loads: run`), hide provider personal config/skills/hooks (e.g. `~/.codex/config.toml`).
+    pub load_person_config: bool,
+}
+
+/// Builds a complete [`Confinement`] for an agent or task session including provider
+/// `home`/`credentials`/`state`/`protected`, read-only `knowledge.md`, read-only `spec`
+/// files, and per-session tool + proxy sockets.
+pub fn build_session_confinement(
+    input: &SessionConfinementInput<'_>,
+) -> Result<Confinement, std::io::Error> {
+    std::fs::create_dir_all(input.session_dir)?;
+    let gitconfig = write_session_git_config(input.session_dir)?;
+    let path_var = std::env::var("PATH").unwrap_or_else(|_| FALLBACK_PATH_VAR.to_string());
+    let user = std::env::var("USER").unwrap_or_else(|_| "yunta".to_string());
+    let host_home = host_home_dir();
+    let pass_vars = collect_pass_vars(input.config);
+
+    let env = build_session_env(&SessionEnvSpec {
+        home: &host_home,
+        tmpdir: input.session_dir,
+        git_config_global: &gitconfig,
+        path_var: &path_var,
+        user: &user,
+        shell: "/bin/sh",
+        session_mark: input.session_mark,
+        step_id: input.step_id,
+        pass_vars: &pass_vars,
+        provider_env: input.provider_env,
+        secrets: input.secrets,
+        proxy: input.proxy,
+    });
+
+    let mut writable = vec![input.session_dir.to_path_buf()];
+    if input.writable_tree {
+        writable.push(input.tree.to_path_buf());
+    }
+    for st in &input.declaration.state {
+        writable.push(expand_provider_home_path(&host_home, st));
+    }
+
+    let mut protected =
+        expand_protected_paths_with_judges(input.tree, input.config, input.approved_judge_paths);
+    for sp in input.spec_protected_files {
+        protected.push(sp.clone());
+    }
+    for prot in &input.declaration.protected {
+        protected.push(expand_provider_home_path(&host_home, prot));
+    }
+
+    let (mut unreadable, mut readable) =
+        build_read_boundaries(input.config, &host_home, input.data_dir, input.project_root);
+    readable.push(input.tree.to_path_buf());
+    readable.push(input.session_dir.to_path_buf());
+    readable.push(input.knowledge_ro_dir.to_path_buf());
+    readable.push(input.project_root.join(".git"));
+
+    for p in input
+        .declaration
+        .readable
+        .iter()
+        .chain(input.declaration.state.iter())
+    {
+        readable.push(expand_provider_home_path(&host_home, p));
+    }
+    // Under `loads: run` (`load_person_config == false`), hide personal config/skills/hooks
+    // inside provider state/readable directories via OS `unreadable` confinement.
+    if !input.load_person_config {
+        if input.declaration.kind == ProviderKind::Codex {
+            for prot in &input.declaration.protected {
+                unreadable.push(expand_provider_home_path(&host_home, prot));
+            }
+        } else if input.declaration.id == "antigravity" {
+            unreadable.push(expand_provider_home_path(
+                &host_home,
+                ".gemini/antigravity-cli/skills",
+            ));
+        }
+    }
+    if let Some(helper) = &input.helper_binary {
+        readable.push(helper.clone());
+    }
+    if let Some(prog) = input.program_override {
+        readable.push(prog.to_path_buf());
+    }
+
+    let mut sockets = Vec::new();
+    if let Some(mcp_sock) = input.mcp_socket {
+        sockets.push(mcp_sock.to_path_buf());
+    }
+    let network = match input.proxy {
+        Some(ep) => {
+            if let ProxyEndpoint::UnixSocket { socket_path, .. } = ep {
+                sockets.push(socket_path.clone());
+            }
+            Network::Proxy(ep.clone())
+        }
+        None => Network::None,
+    };
+
+    Ok(Confinement {
+        tree: input.tree.to_path_buf(),
+        writable,
+        protected,
+        unreadable,
+        readable,
+        network,
+        sockets,
+        env_endpoints: Vec::new(),
+        env,
+        limits: ResourceLimits {
+            idle: Some(input.config.limits.session_idle),
+            wall: input.config.limits.session_wall,
+            memory: input.config.limits.session_memory,
+            processes: input.config.limits.session_processes,
+        },
+        loopback_ipc: input.declaration.loopback_ipc,
+        external: input.external_sandbox,
+        helper_binary: input.helper_binary.clone(),
+    })
+}
+
+fn build_read_boundaries(
+    config: &Config,
+    host_home: &Path,
+    data_dir: &Path,
+    project_root: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut unreadable = vec![data_dir.to_path_buf()];
+    let mut readable = Vec::new();
+
+    match config.permissions.read_mode {
+        ReadMode::PrivateHome => {
+            unreadable.push(host_home.to_path_buf());
+            if !project_root.starts_with(host_home) {
+                unreadable.push(project_root.to_path_buf());
+            }
+            for allow in &config.permissions.read_allow {
+                if !allow.split(['/', '\\']).any(|seg| seg == "..") {
+                    readable.push(expand_home_path(allow, host_home));
+                }
+            }
+            for deny in &config.permissions.read_deny {
+                unreadable.push(expand_home_path(deny, host_home));
+            }
+        }
+        ReadMode::Open => {
+            for cred in KNOWN_CREDENTIAL_DIRS {
+                unreadable.push(host_home.join(cred));
+            }
+            for deny in &config.permissions.read_deny {
+                unreadable.push(expand_home_path(deny, host_home));
+            }
+        }
+        ReadMode::Allowlist => {
+            unreadable.push(host_home.to_path_buf());
+            if !project_root.starts_with(host_home) {
+                unreadable.push(project_root.to_path_buf());
+            }
+            for allow in &config.permissions.read_allow {
+                if !allow.split(['/', '\\']).any(|seg| seg == "..") {
+                    readable.push(expand_home_path(allow, host_home));
+                }
+            }
+            for deny in &config.permissions.read_deny {
+                unreadable.push(expand_home_path(deny, host_home));
+            }
+        }
+    }
+
+    (unreadable, readable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_providers::declaration::builtin_declarations;
+
+    #[test]
+    fn provider_declaration_paths_expand_under_host_home() {
+        let host_home = host_home_dir();
+        let td = tempfile::tempdir().expect("tempdir");
+        let tree = td.path().join("tree");
+        let data = td.path().join("data");
+        let sess = td.path().join("sess");
+        let kb = td.path().join("ro");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&kb).expect("kb");
+
+        let mut cfg = Config::default();
+        cfg.judges.push("judge.sh".to_string());
+        cfg.judges.push("tests/golden/**".to_string());
+        cfg.judges.push(".github/**".to_string());
+        cfg.permissions.paths_deny.push("secrets.env".to_string());
+        std::fs::create_dir_all(tree.join("tests/golden")).expect("golden");
+        std::fs::write(tree.join("tests/golden/a.snap"), "a").expect("a.snap");
+        std::fs::write(tree.join("tests/golden/b.snap"), "b").expect("b.snap");
+        std::fs::create_dir_all(tree.join(".github/workflows")).expect("workflows");
+        std::fs::write(tree.join(".github/workflows/ci.yml"), "name: ci").expect("ci.yml");
+
+        let empty_approved = BTreeSet::new();
+        for decl in builtin_declarations() {
+            let conf = build_session_confinement(&SessionConfinementInput {
+                tree: &tree,
+                project_root: &tree,
+                data_dir: &data,
+                session_dir: &sess,
+                knowledge_ro_dir: &kb,
+                session_mark: "test-mark",
+                step_id: Some("node@1"),
+                writable_tree: true,
+                approved_judge_paths: &empty_approved,
+                spec_protected_files: &[],
+                declaration: &decl,
+                config: &cfg,
+                provider_env: &BTreeMap::new(),
+                secrets: &BTreeMap::new(),
+                proxy: None,
+                mcp_socket: None,
+                external_sandbox: false,
+                helper_binary: None,
+                program_override: None,
+                load_person_config: false,
+            })
+            .expect("build confinement");
+
+            for st in &decl.state {
+                let expected = host_home.join(st);
+                assert!(
+                    conf.writable.contains(&expected),
+                    "provider `{}` writable missing `{}`",
+                    decl.id,
+                    expected.display()
+                );
+                assert!(
+                    conf.readable.contains(&expected),
+                    "provider `{}` readable missing state `{}`",
+                    decl.id,
+                    expected.display()
+                );
+            }
+            for rd in &decl.readable {
+                let expected = host_home.join(rd);
+                assert!(
+                    conf.readable.contains(&expected),
+                    "provider `{}` readable missing `{}`",
+                    decl.id,
+                    expected.display()
+                );
+            }
+            for pr in &decl.protected {
+                let expected = host_home.join(pr);
+                assert!(
+                    conf.protected.contains(&expected),
+                    "provider `{}` protected missing `{}`",
+                    decl.id,
+                    expected.display()
+                );
+            }
+            assert!(
+                conf.protected.contains(&tree.join("judge.sh")),
+                "judge file must be protected before JudgeChange approval"
+            );
+        }
+
+        // Scoped JudgeChange approval lifts ONLY the approved judge files (`judge.sh` and
+        // `tests/golden/a.snap`) while keeping unapproved sibling files (`tests/golden/b.snap`),
+        // unrelated judge globs (`.github`), `.git`, `.yunta`, and `paths_deny` protected.
+        let decl = yunta_providers::declaration::codex_declaration();
+        let partial_approved =
+            BTreeSet::from(["judge.sh".to_string(), "tests/golden/a.snap".to_string()]);
+        let approved = build_session_confinement(&SessionConfinementInput {
+            tree: &tree,
+            project_root: &tree,
+            data_dir: &data,
+            session_dir: &sess,
+            knowledge_ro_dir: &kb,
+            session_mark: "test-mark-approved",
+            step_id: Some("node@2"),
+            writable_tree: true,
+            approved_judge_paths: &partial_approved,
+            spec_protected_files: &[],
+            declaration: &decl,
+            config: &cfg,
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            mcp_socket: None,
+            external_sandbox: false,
+            helper_binary: None,
+            program_override: None,
+            load_person_config: false,
+        })
+        .expect("build approved confinement");
+        assert!(!approved.protected.contains(&tree.join("judge.sh")));
+        assert!(!approved
+            .protected
+            .contains(&tree.join("tests/golden/a.snap")));
+        assert!(approved
+            .protected
+            .contains(&tree.join("tests/golden/b.snap")));
+        assert!(approved.protected.contains(&tree.join(".github")));
+        assert!(approved.protected.contains(&tree.join("secrets.env")));
+        assert!(approved.protected.contains(&tree.join(".git")));
+        assert!(approved.protected.contains(&tree.join(".yunta")));
+
+        // Nested approved judge file inside a recursive `**` judge glob (`.github/workflows/ci.yml`
+        // under `.github/**`): intermediate `.github/workflows` dir and approved leaf are omitted
+        // from `protected`, while sibling files and sibling subdirs stay protected in both
+        // OS confinement and `DefaultPolicyBroker`.
+        std::fs::write(tree.join(".github/workflows/release.yml"), "name: release")
+            .expect("release.yml");
+        std::fs::create_dir_all(tree.join(".github/scripts")).expect("scripts");
+        std::fs::write(tree.join(".github/scripts/check.sh"), "#!/bin/sh\n").expect("check.sh");
+        let nested_approved = BTreeSet::from([".github/workflows/ci.yml".to_string()]);
+        let nested_conf = build_session_confinement(&SessionConfinementInput {
+            tree: &tree,
+            project_root: &tree,
+            data_dir: &data,
+            session_dir: &sess,
+            knowledge_ro_dir: &kb,
+            session_mark: "test-mark-nested",
+            step_id: Some("node@3"),
+            writable_tree: true,
+            approved_judge_paths: &nested_approved,
+            spec_protected_files: &[],
+            declaration: &decl,
+            config: &cfg,
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            mcp_socket: None,
+            external_sandbox: false,
+            helper_binary: None,
+            program_override: None,
+            load_person_config: false,
+        })
+        .expect("build nested approved confinement");
+        assert!(!nested_conf.protected.contains(&tree.join(".github")));
+        assert!(!nested_conf
+            .protected
+            .contains(&tree.join(".github/workflows")));
+        assert!(!nested_conf
+            .protected
+            .contains(&tree.join(".github/workflows/ci.yml")));
+        assert!(nested_conf
+            .protected
+            .contains(&tree.join(".github/workflows/release.yml")));
+        assert!(nested_conf
+            .protected
+            .contains(&tree.join(".github/scripts")));
+
+        let uncond = unconditional_protected_patterns(&cfg);
+        let broker_protected = expand_protected_paths_with_judges(&tree, &cfg, &nested_approved);
+        let approved_vec: Vec<String> = nested_approved.iter().cloned().collect();
+        let broker = yunta_providers::port::DefaultPolicyBroker::new(
+            tree.clone(),
+            &[".github/workflows/ci.yml".to_string()],
+            broker_protected,
+            true,
+        )
+        .and_then(|b| b.with_protected_patterns(&uncond))
+        .and_then(|b| b.with_judge_patterns(&cfg.judges, &approved_vec))
+        .expect("broker");
+        use yunta_providers::port::{PermissionDecision, PolicyBroker};
+        assert!(matches!(
+            broker.authorize_write(&tree.join(".github/workflows/ci.yml")),
+            PermissionDecision::Allow
+        ));
+        assert!(matches!(
+            broker.authorize_write(&tree.join(".github/workflows/release.yml")),
+            PermissionDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            broker.authorize_write(&tree.join(".github/workflows/new.yml")),
+            PermissionDecision::Deny { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_imds_and_loopback_and_codex_hides_person_config_under_loads_run() {
+        let host_home = host_home_dir();
+        let td = tempfile::tempdir().expect("tempdir");
+        let tree = td.path().join("tree");
+        let data = td.path().join("data");
+        let sess = td.path().join("sess");
+        let kb = td.path().join("ro");
+        std::fs::create_dir_all(&tree).expect("tree");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&sess).expect("sess");
+        std::fs::create_dir_all(&kb).expect("kb");
+
+        // 1. Codex `load_person_config == false` hides `~/.codex/{config.toml,skills,hooks.json,packages}`
+        // in `unreadable`; `load_person_config == true` keeps them readable.
+        // Also verifies `build_read_boundaries` drops `..` traversal entries in `read_allow`.
+        let mut cfg = Config::default();
+        cfg.permissions
+            .read_allow
+            .push("~/.cargo/../.ssh".to_string());
+        cfg.permissions
+            .read_allow
+            .push("~/.cargo/registry".to_string());
+        let decl = yunta_providers::declaration::codex_declaration();
+        let empty = BTreeSet::new();
+
+        let conf_run = build_session_confinement(&SessionConfinementInput {
+            tree: &tree,
+            project_root: &tree,
+            data_dir: &data,
+            session_dir: &sess,
+            knowledge_ro_dir: &kb,
+            session_mark: "codex-run",
+            step_id: Some("node@1"),
+            writable_tree: true,
+            approved_judge_paths: &empty,
+            spec_protected_files: &[],
+            declaration: &decl,
+            config: &cfg,
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            mcp_socket: None,
+            external_sandbox: false,
+            helper_binary: None,
+            program_override: None,
+            load_person_config: false,
+        })
+        .expect("conf_run");
+        assert!(conf_run
+            .unreadable
+            .contains(&host_home.join(".codex/config.toml")));
+        assert!(conf_run
+            .unreadable
+            .contains(&host_home.join(".codex/skills")));
+        assert!(conf_run
+            .readable
+            .contains(&host_home.join(".cargo/registry")));
+        assert!(!conf_run
+            .readable
+            .iter()
+            .any(|p| p.to_string_lossy().contains("..")));
+
+        let conf_person = build_session_confinement(&SessionConfinementInput {
+            tree: &tree,
+            project_root: &tree,
+            data_dir: &data,
+            session_dir: &sess,
+            knowledge_ro_dir: &kb,
+            session_mark: "codex-person",
+            step_id: Some("node@2"),
+            writable_tree: true,
+            approved_judge_paths: &empty,
+            spec_protected_files: &[],
+            declaration: &decl,
+            config: &cfg,
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            mcp_socket: None,
+            external_sandbox: false,
+            helper_binary: None,
+            program_override: None,
+            load_person_config: true,
+        })
+        .expect("conf_person");
+        assert!(!conf_person
+            .unreadable
+            .contains(&host_home.join(".codex/config.toml")));
+
+        // Antigravity under `loads: run` also hides `~/.gemini/antigravity-cli/skills`.
+        let agy_decl = yunta_providers::declaration::antigravity_declaration();
+        let conf_agy_run = build_session_confinement(&SessionConfinementInput {
+            tree: &tree,
+            project_root: &tree,
+            data_dir: &data,
+            session_dir: &sess,
+            knowledge_ro_dir: &kb,
+            session_mark: "agy-run",
+            step_id: Some("node@3"),
+            writable_tree: true,
+            approved_judge_paths: &empty,
+            spec_protected_files: &[],
+            declaration: &agy_decl,
+            config: &cfg,
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+            mcp_socket: None,
+            external_sandbox: false,
+            helper_binary: None,
+            program_override: None,
+            load_person_config: false,
+        })
+        .expect("conf_agy_run");
+        assert!(conf_agy_run
+            .unreadable
+            .contains(&host_home.join(".gemini/antigravity-cli/skills")));
+
+        // 2. Workflow `network: ["169.254.169.254", "metadata.google.internal", "127.0.0.1"]`
+        // MUST NEVER auto-promote into `private_hosts`; proxy must reject CONNECT with 403,
+        // and a command node (`declaration: None`) must NOT inherit `config.network_hosts`.
+        cfg.network_hosts.push("config-only.example".to_string());
+        let spec = NetworkSpec::Hosts(vec![
+            "169.254.169.254".to_string(),
+            "metadata.google.internal".to_string(),
+            "127.0.0.1".to_string(),
+        ]);
+        let proxy = bind_session_proxy(&sess, "tok123".to_string(), None, Some(&spec), &cfg, &[])
+            .await
+            .expect("bind proxy")
+            .expect("proxy present");
+
+        // `base64("yunta:tok123") == "eXVudGE6dG9rMTIz"`.
+        let auth = "eXVudGE6dG9rMTIz";
+        match proxy.endpoint() {
+            ProxyEndpoint::LoopbackTcp { port, .. } => {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                for target in [
+                    "169.254.169.254:443",
+                    "127.0.0.1:443",
+                    "config-only.example:443",
+                ] {
+                    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", *port))
+                        .await
+                        .expect("connect proxy");
+                    let req = format!(
+                        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+                    );
+                    stream.write_all(req.as_bytes()).await.expect("write");
+                    let mut buf = [0u8; 256];
+                    let n = stream.read(&mut buf).await.expect("read");
+                    let resp = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                    assert!(
+                        resp.starts_with("HTTP/1.1 403"),
+                        "proxy must reject private/IMDS target `{target}` with 403, got: {resp}"
+                    );
+                }
+            }
+            #[cfg(unix)]
+            ProxyEndpoint::UnixSocket { socket_path, .. } => {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                for target in ["169.254.169.254:443", "127.0.0.1:443"] {
+                    let mut stream = tokio::net::UnixStream::connect(socket_path)
+                        .await
+                        .expect("connect unix proxy");
+                    let req = format!(
+                        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+                    );
+                    stream.write_all(req.as_bytes()).await.expect("write");
+                    let mut buf = [0u8; 256];
+                    let n = stream.read(&mut buf).await.expect("read");
+                    let resp = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                    assert!(
+                        resp.starts_with("HTTP/1.1 403"),
+                        "unix proxy must reject private/IMDS target `{target}` with 403, got: {resp}"
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            ProxyEndpoint::UnixSocket { .. } => {}
+        }
+        proxy.close().await;
+    }
+}
