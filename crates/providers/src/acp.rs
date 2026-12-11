@@ -483,110 +483,145 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
         }
     });
 
-    // 1. Initialize with zero fs/terminal client capabilities.
-    let init_res = rpc_call(
-        &stdin_arc,
-        &pending_rpc_arc,
-        &next_rpc_id_arc,
-        "initialize",
-        acp_initialize_params(),
-    )
-    .await?;
+    // Run the post-spawn ACP handshake; on any error, close stdin and sweep the confined child
+    // immediately so failed resume/init attempts never leak live provider processes.
+    let handshake: Result<(String, bool, bool, String), ProviderError> = async {
+        // 1. Initialize with zero fs/terminal client capabilities.
+        let init_res = rpc_call(
+            &stdin_arc,
+            &pending_rpc_arc,
+            &next_rpc_id_arc,
+            "initialize",
+            acp_initialize_params(),
+        )
+        .await?;
 
-    let supports_resume = init_res
-        .get("agentCapabilities")
-        .and_then(|c| c.get("loadSession"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+        let supports_resume = init_res
+            .get("agentCapabilities")
+            .and_then(|c| c.get("loadSession"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
-    if !supports_resume {
-        // best-effort: emit typed degradation notice.
-        let _ = tx
-            .send(SessionEvent::CapabilityDegraded(DegradedCapability {
-                capability: "resume".to_string(),
-                reason: "ACP agent does not advertise `loadSession`".to_string(),
-            }))
+        if !supports_resume && spec.resume_handle.is_none() {
+            // best-effort: emit typed degradation notice.
+            let _ = tx
+                .send(SessionEvent::CapabilityDegraded(DegradedCapability {
+                    capability: "resume".to_string(),
+                    reason: "ACP agent does not advertise `loadSession`".to_string(),
+                }))
+                .await;
+        }
+
+        // 2. Build MCP server list pointing to `yunta session-bridge --socket <path>`.
+        let mut mcp_servers = Vec::new();
+        if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
+            mcp_servers.push(json!({
+                "name": "yunta",
+                "command": yunta_bin.to_string_lossy(),
+                "args": ["session-bridge", "--socket", sock.to_string_lossy()],
+                "env": []
+            }));
+        }
+
+        let mut combined_system_prompt = spec.system_prompt.clone().unwrap_or_default();
+        if let Some(extra) = &materialized.prompt_appendix {
+            combined_system_prompt.push_str(extra);
+        }
+
+        let supports_system_prompt = init_res
+            .get("agentCapabilities")
+            .and_then(|c| c.get("systemPrompt"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        // 3. Open or resume ACP session, forwarding model and (when natively supported) system prompt.
+        let sess_resp = if let Some(handle) = &spec.resume_handle {
+            if !supports_resume {
+                return Err(ProviderError::Unsupported(
+                    "ACP agent does not advertise `loadSession`".to_string(),
+                ));
+            }
+            let mut map = serde_json::Map::new();
+            map.insert("sessionId".to_string(), json!(handle));
+            map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+            map.insert("mcpServers".to_string(), json!(mcp_servers));
+            if let Some(model) = &spec.model {
+                map.insert("model".to_string(), json!(model));
+            }
+            rpc_call(
+                &stdin_arc,
+                &pending_rpc_arc,
+                &next_rpc_id_arc,
+                "session/load",
+                Value::Object(map),
+            )
+            .await?
+        } else {
+            let mut map = serde_json::Map::new();
+            map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+            map.insert("mcpServers".to_string(), json!(mcp_servers));
+            if let Some(model) = &spec.model {
+                map.insert("model".to_string(), json!(model));
+            }
+            if supports_system_prompt && !combined_system_prompt.is_empty() {
+                map.insert("systemPrompt".to_string(), json!(combined_system_prompt));
+            }
+            rpc_call(
+                &stdin_arc,
+                &pending_rpc_arc,
+                &next_rpc_id_arc,
+                "session/new",
+                Value::Object(map),
+            )
+            .await?
+        };
+
+        let session_id = sess_resp
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| spec.resume_handle.clone())
+            .ok_or_else(|| {
+                ProviderError::Protocol("ACP session/new missing sessionId".to_string())
+            })?;
+
+        // If the ACP agent exposes `session/set_model`, apply runner model as a session option too.
+        if let Some(model) = &spec.model {
+            // best-effort: apply optional model override on ACP agents supporting `session/set_model`.
+            let _ = rpc_call(
+                &stdin_arc,
+                &pending_rpc_arc,
+                &next_rpc_id_arc,
+                "session/set_model",
+                json!({ "sessionId": session_id, "modelId": model }),
+            )
             .await;
-    }
-
-    // 2. Build MCP server list pointing to `yunta session-bridge --socket <path>`.
-    let mut mcp_servers = Vec::new();
-    if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
-        mcp_servers.push(json!({
-            "name": "yunta",
-            "command": yunta_bin.to_string_lossy(),
-            "args": ["session-bridge", "--socket", sock.to_string_lossy()],
-            "env": []
-        }));
-    }
-
-    let mut combined_system_prompt = spec.system_prompt.clone().unwrap_or_default();
-    if let Some(extra) = &materialized.prompt_appendix {
-        combined_system_prompt.push_str(extra);
-    }
-
-    let supports_system_prompt = init_res
-        .get("agentCapabilities")
-        .and_then(|c| c.get("systemPrompt"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    // 3. Open or resume ACP session, forwarding model and (when natively supported) system prompt.
-    let sess_resp = if let Some(handle) = &spec.resume_handle {
-        let mut map = serde_json::Map::new();
-        map.insert("sessionId".to_string(), json!(handle));
-        map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
-        map.insert("mcpServers".to_string(), json!(mcp_servers));
-        if let Some(model) = &spec.model {
-            map.insert("model".to_string(), json!(model));
         }
-        rpc_call(
-            &stdin_arc,
-            &pending_rpc_arc,
-            &next_rpc_id_arc,
-            "session/load",
-            Value::Object(map),
-        )
-        .await?
-    } else {
-        let mut map = serde_json::Map::new();
-        map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
-        map.insert("mcpServers".to_string(), json!(mcp_servers));
-        if let Some(model) = &spec.model {
-            map.insert("model".to_string(), json!(model));
-        }
-        if supports_system_prompt && !combined_system_prompt.is_empty() {
-            map.insert("systemPrompt".to_string(), json!(combined_system_prompt));
-        }
-        rpc_call(
-            &stdin_arc,
-            &pending_rpc_arc,
-            &next_rpc_id_arc,
-            "session/new",
-            Value::Object(map),
-        )
-        .await?
-    };
 
-    let session_id = sess_resp
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| spec.resume_handle.clone())
-        .ok_or_else(|| ProviderError::Protocol("ACP session/new missing sessionId".to_string()))?;
-
-    // If the ACP agent exposes `session/set_model`, apply runner model as a session option too.
-    if let Some(model) = &spec.model {
-        // best-effort: apply optional model override on ACP agents supporting `session/set_model`.
-        let _ = rpc_call(
-            &stdin_arc,
-            &pending_rpc_arc,
-            &next_rpc_id_arc,
-            "session/set_model",
-            json!({ "sessionId": session_id, "modelId": model }),
-        )
-        .await;
+        Ok((
+            session_id,
+            supports_resume,
+            supports_system_prompt,
+            combined_system_prompt,
+        ))
     }
+    .await;
+
+    let (session_id, supports_resume, supports_system_prompt, combined_system_prompt) =
+        match handshake {
+            Ok(val) => val,
+            Err(err) => {
+                if let Ok(mut c) = closed_arc.lock() {
+                    *c = true;
+                }
+                stdin_arc.lock().await.take();
+                if let Some(mut c) = child_arc.lock().await.take() {
+                    // best-effort: sweep spawned confined child when handshake or resume fails.
+                    let _ = c.terminate_and_sweep().await;
+                }
+                return Err(err);
+            }
+        };
 
     if let Ok(mut guard) = session_id_arc.lock() {
         *guard = Some(session_id);

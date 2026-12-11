@@ -403,6 +403,161 @@ mod tests {
     }
 
     #[test]
+    fn plan_review_blocks_questions_confirm_until_required_answers_provided() {
+        let mut q_dec = yunta_render::stories::sample_plan_review_decision();
+        q_dec.kind = yunta_domain::event::DecisionKind::Questions;
+        q_dec.plan = None;
+        q_dec.questions = Some(yunta_domain::document::QuestionsDocument {
+            questions: vec![
+                yunta_domain::document::QuestionItem {
+                    id: yunta_domain::id::TaskId::parse("confirm-api").unwrap(),
+                    text: "Expose public helper?".into(),
+                    kind: yunta_domain::document::QuestionType::Bool,
+                    values: Vec::new(),
+                    required: true,
+                    assumes: None,
+                },
+                yunta_domain::document::QuestionItem {
+                    id: yunta_domain::id::TaskId::parse("speed").unwrap(),
+                    text: "Speed profile?".into(),
+                    kind: yunta_domain::document::QuestionType::Choice,
+                    values: vec!["fast".into(), "thorough".into()],
+                    required: true,
+                    assumes: Some("fast".into()),
+                },
+            ],
+        });
+        let mut pr = crate::plan_review::PlanReviewState::open(q_dec);
+        assert_eq!(pr.missing_required_questions(), vec!["confirm-api"]);
+
+        // Attempt to confirm option 1 without answering the required question without `assumes`.
+        assert!(matches!(
+            pr.handle_key(Stroke::Char('1')),
+            crate::plan_review::PlanAction::Handled
+        ));
+        assert!(matches!(
+            pr.handle_key(Stroke::Enter),
+            crate::plan_review::PlanAction::Handled
+        ));
+        assert!(
+            pr.validation_error
+                .as_deref()
+                .is_some_and(|e| e.contains("confirm-api")),
+            "expected inline validation error naming `confirm-api`, got {:?}",
+            pr.validation_error
+        );
+        let rendered = pr
+            .render_doc(true)
+            .cells(&Cells::unicode(160))
+            .iter()
+            .map(|l| l.text().trim().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            rendered.contains("Answer required question before confirming: confirm-api"),
+            "rendered PlanDesk footer must surface inline validation error:\n{rendered}"
+        );
+
+        // Exit confirm, answer `confirm-api`, then confirm -> resolves cleanly (even with `speed` using `assumes`).
+        assert!(matches!(
+            pr.handle_key(Stroke::Decline),
+            crate::plan_review::PlanAction::Handled
+        ));
+        assert!(pr.validation_error.is_none());
+        assert!(matches!(
+            pr.handle_key(Stroke::Char('a')),
+            crate::plan_review::PlanAction::Handled
+        ));
+        assert!(pr.missing_required_questions().is_empty());
+        assert!(matches!(
+            pr.handle_key(Stroke::Char('1')),
+            crate::plan_review::PlanAction::Handled
+        ));
+        match pr.handle_key(Stroke::Enter) {
+            crate::plan_review::PlanAction::Resolve(params) => {
+                assert_eq!(
+                    params.answers.get("confirm-api"),
+                    Some(&serde_json::Value::Bool(true))
+                );
+            }
+            other => panic!(
+                "expected PlanAction::Resolve after answering required question, got {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn plan_review_bool_assumes_yes_and_case_insensitive_not_inverted() {
+        let mut q_dec = yunta_render::stories::sample_plan_review_decision();
+        q_dec.kind = yunta_domain::event::DecisionKind::Questions;
+        q_dec.plan = None;
+        q_dec.questions = Some(yunta_domain::document::QuestionsDocument {
+            questions: vec![
+                yunta_domain::document::QuestionItem {
+                    id: yunta_domain::id::TaskId::parse("migrate").unwrap(),
+                    text: "Run migration?".into(),
+                    kind: yunta_domain::document::QuestionType::Bool,
+                    values: Vec::new(),
+                    required: true,
+                    assumes: Some("yes".into()),
+                },
+                yunta_domain::document::QuestionItem {
+                    id: yunta_domain::id::TaskId::parse("dry-run").unwrap(),
+                    text: "Dry run?".into(),
+                    kind: yunta_domain::document::QuestionType::Bool,
+                    values: Vec::new(),
+                    required: true,
+                    assumes: Some("TRUE".into()),
+                },
+            ],
+        });
+        let mut pr = crate::plan_review::PlanReviewState::open(q_dec);
+        assert!(pr.missing_required_questions().is_empty());
+
+        // Confirm directly without toggling: both `yes` and `TRUE` must resolve as `true`!
+        assert!(matches!(
+            pr.handle_key(Stroke::Char('1')),
+            crate::plan_review::PlanAction::Handled
+        ));
+        match pr.handle_key(Stroke::Enter) {
+            crate::plan_review::PlanAction::Resolve(params) => {
+                assert_eq!(
+                    params.answers.get("migrate"),
+                    Some(&serde_json::Value::Bool(true))
+                );
+                assert_eq!(
+                    params.answers.get("dry-run"),
+                    Some(&serde_json::Value::Bool(true))
+                );
+            }
+            other => panic!("expected Resolve with true booleans, got {other:?}"),
+        }
+
+        // Toggle `migrate` once with `a` -> must flip from `true` to `false` (not stay `true`)!
+        assert!(matches!(
+            pr.handle_key(Stroke::Char('a')),
+            crate::plan_review::PlanAction::Handled
+        ));
+        assert!(matches!(
+            pr.handle_key(Stroke::Char('1')),
+            crate::plan_review::PlanAction::Handled
+        ));
+        match pr.handle_key(Stroke::Enter) {
+            crate::plan_review::PlanAction::Resolve(params) => {
+                assert_eq!(
+                    params.answers.get("migrate"),
+                    Some(&serde_json::Value::Bool(false))
+                );
+                assert_eq!(
+                    params.answers.get("dry-run"),
+                    Some(&serde_json::Value::Bool(true))
+                );
+            }
+            other => panic!("expected Resolve with toggled migrate=false, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn initial_posture_emits_bootstrap_effects_and_runs_selection_moves_highlight() {
         let mut fresh = YuntaApp::new();
         let boot = fresh.update(Input::Posture(Posture::Terminal));

@@ -987,4 +987,183 @@ mod unix_driver_contract {
             assert_eq!(sample_marked_processes(&mark).process_count, 0);
         }
     }
+
+    #[tokio::test]
+    async fn acp_and_codex_sweep_child_processes_when_resume_handshake_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new().await;
+        let yunta_bin = yunta_binary();
+        let gitconfig = write_session_git_config(&h.sess_dir).unwrap();
+
+        // 1. Real ACP subprocess advertising `loadSession: false` and staying alive on stdin
+        //    must return `ProviderError::Unsupported` and leave ZERO live marked processes.
+        let acp_script = h.sess_dir.join("fake-acp-no-resume.sh");
+        std::fs::write(
+        &acp_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+        std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let acp_mark = format!("dc-acp-no-resume-{}", std::process::id());
+        let acp_env = build_session_env(&SessionEnvSpec {
+            home: &h.sess_dir,
+            tmpdir: &h.sess_dir,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            user: "yunta-test",
+            shell: "/bin/sh",
+            session_mark: &acp_mark,
+            step_id: Some("acp-resume-fail"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+        let mut acp_decl = declaration_for_kind(ProviderKind::Acp);
+        acp_decl.default_args.clear();
+        let acp_spec = SessionSpec {
+            session_id: acp_mark.clone(),
+            step_id: Some("acp-resume-fail".to_string()),
+            provider: acp_decl,
+            program_override: Some(acp_script.clone()),
+            extra_args: Vec::new(),
+            model: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
+            confinement: Confinement {
+                tree: h.tree.clone(),
+                writable: vec![h.tree.clone(), h.sess_dir.clone()],
+                protected: vec![h.tree.join(".yunta")],
+                unreadable: Vec::new(),
+                readable: vec![yunta_bin.clone(), acp_script.clone()],
+                network: Network::None,
+                sockets: vec![h.server.socket_path().to_path_buf()],
+                env_endpoints: Vec::new(),
+                env: acp_env,
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                external: true,
+                helper_binary: Some(yunta_bin.clone()),
+            },
+            mcp_socket: Some(h.server.socket_path().to_path_buf()),
+            yunta_binary: Some(yunta_bin.clone()),
+            skills: Vec::new(),
+            load_person_config: false,
+            resume_handle: Some("old-acp-session".to_string()),
+            policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
+            redactor: SecretRedactor::new(std::iter::empty::<String>()),
+        };
+        let acp_err = match driver_for_kind(ProviderKind::Acp).open(acp_spec).await {
+            Ok(_) => panic!("ACP without loadSession must fail native resume"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                acp_err,
+                yunta_providers::port::ProviderError::Unsupported(_)
+            ),
+            "expected ProviderError::Unsupported, got {acp_err:?}"
+        );
+        assert_eq!(
+            sample_marked_processes(&acp_mark).process_count,
+            0,
+            "failed ACP resume handshake must sweep its spawned child process"
+        );
+
+        // 2. Real Codex subprocess rejecting `thread/resume` and staying alive on stdin
+        //    must return `Err` and leave ZERO live marked processes.
+        let codex_script = h.sess_dir.join("fake-codex-resume-fail.sh");
+        std::fs::write(
+            &codex_script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"fake-codex"}}\n'
+      ;;
+    *'"thread/resume"'*)
+      printf '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"thread expired"}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let codex_mark = format!("dc-codex-resume-fail-{}", std::process::id());
+        let codex_env = build_session_env(&SessionEnvSpec {
+            home: &h.sess_dir,
+            tmpdir: &h.sess_dir,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            user: "yunta-test",
+            shell: "/bin/sh",
+            session_mark: &codex_mark,
+            step_id: Some("codex-resume-fail"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+        let mut codex_decl = declaration_for_kind(ProviderKind::Codex);
+        codex_decl.default_args.clear();
+        let codex_spec = SessionSpec {
+            session_id: codex_mark.clone(),
+            step_id: Some("codex-resume-fail".to_string()),
+            provider: codex_decl,
+            program_override: Some(codex_script.clone()),
+            extra_args: Vec::new(),
+            model: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
+            confinement: Confinement {
+                tree: h.tree.clone(),
+                writable: vec![h.tree.clone(), h.sess_dir.clone()],
+                protected: vec![h.tree.join(".yunta")],
+                unreadable: Vec::new(),
+                readable: vec![yunta_bin.clone(), codex_script.clone()],
+                network: Network::None,
+                sockets: vec![h.server.socket_path().to_path_buf()],
+                env_endpoints: Vec::new(),
+                env: codex_env,
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                external: true,
+                helper_binary: Some(yunta_bin),
+            },
+            mcp_socket: Some(h.server.socket_path().to_path_buf()),
+            yunta_binary: None,
+            skills: Vec::new(),
+            load_person_config: false,
+            resume_handle: Some("expired-thread-7".to_string()),
+            policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
+            redactor: SecretRedactor::new(std::iter::empty::<String>()),
+        };
+        let codex_err = match driver_for_kind(ProviderKind::Codex).open(codex_spec).await {
+            Ok(_) => panic!("Codex thread/resume error must fail open"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(codex_err, yunta_providers::port::ProviderError::Protocol(_)),
+            "expected ProviderError::Protocol, got {codex_err:?}"
+        );
+        assert_eq!(
+            sample_marked_processes(&codex_mark).process_count,
+            0,
+            "failed Codex resume handshake must sweep its spawned child process"
+        );
+    }
 }

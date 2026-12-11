@@ -583,98 +583,120 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         }
     });
 
-    // Perform JSON-RPC initialize / initialized handshake.
-    let _init_res = rpc_call(
-        &stdin_arc,
-        &pending_rpc_arc,
-        &next_rpc_id_arc,
-        "initialize",
-        json!({
-            "clientInfo": { "name": "yunta", "version": env!("CARGO_PKG_VERSION") },
-            "capabilities": { "experimentalApi": true }
-        }),
-    )
-    .await?;
-    rpc_notify(&stdin_arc, "initialized", json!({})).await?;
-
-    let mut native_skills = true;
-    let mut prompt_appendix = materialized.prompt_appendix.clone();
-    if let Some(skills_root) = &materialized.root_dir {
-        let res = rpc_call(
+    // Perform JSON-RPC initialize / initialized and thread/start or thread/resume handshake;
+    // on any error, close stdin and sweep the confined child so failed handshakes never leak processes.
+    let handshake: Result<(String, bool), ProviderError> = async {
+        let _init_res = rpc_call(
             &stdin_arc,
             &pending_rpc_arc,
             &next_rpc_id_arc,
-            "skills/extraRoots/set",
-            json!({ "roots": [skills_root.to_string_lossy()] }),
-        )
-        .await;
-        if let Err(err) = res {
-            native_skills = false;
-            if let Ok(fallback) = materialize_skills(
-                &spec.session_dir,
-                SkillDelivery::PromptFallback,
-                &spec.skills,
-            ) {
-                prompt_appendix = fallback.prompt_appendix;
-            }
-            // best-effort: report degraded native skill root support.
-            let _ = tx
-                .send(SessionEvent::CapabilityDegraded(DegradedCapability {
-                    capability: "native_skills".to_string(),
-                    reason: err.to_string(),
-                }))
-                .await;
-        }
-    }
-
-    let mut base_instructions = spec.system_prompt.clone().unwrap_or_default();
-    if let Some(extra) = &prompt_appendix {
-        base_instructions.push_str(extra);
-    }
-
-    // Start or resume thread.
-    let thread_resp = if let Some(handle) = &spec.resume_handle {
-        rpc_call(
-            &stdin_arc,
-            &pending_rpc_arc,
-            &next_rpc_id_arc,
-            "thread/resume",
+            "initialize",
             json!({
-                "threadId": handle,
-                "cwd": spec.tree.to_string_lossy(),
+                "clientInfo": { "name": "yunta", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true }
             }),
         )
-        .await?
-    } else {
-        let mut map = serde_json::Map::new();
-        map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
-        map.insert("approvalPolicy".to_string(), json!("on-request"));
-        if let Some(model) = &spec.model {
-            map.insert("model".to_string(), json!(model));
-        }
-        if !base_instructions.is_empty() {
-            map.insert("baseInstructions".to_string(), json!(base_instructions));
-        }
-        let params = Value::Object(map);
-        rpc_call(
-            &stdin_arc,
-            &pending_rpc_arc,
-            &next_rpc_id_arc,
-            "thread/start",
-            params,
-        )
-        .await?
-    };
+        .await?;
+        rpc_notify(&stdin_arc, "initialized", json!({})).await?;
 
-    let thread_id = thread_resp
-        .get("thread")
-        .and_then(|t| t.get("id"))
-        .or_else(|| thread_resp.get("threadId"))
-        .and_then(Value::as_str)
-        .map(String::from)
-        .ok_or_else(|| {
-            ProviderError::Protocol("codex thread/start missing thread.id".to_string())
-        })?;
+        let mut native_skills = true;
+        let mut prompt_appendix = materialized.prompt_appendix.clone();
+        if let Some(skills_root) = &materialized.root_dir {
+            let res = rpc_call(
+                &stdin_arc,
+                &pending_rpc_arc,
+                &next_rpc_id_arc,
+                "skills/extraRoots/set",
+                json!({ "roots": [skills_root.to_string_lossy()] }),
+            )
+            .await;
+            if let Err(err) = res {
+                native_skills = false;
+                if let Ok(fallback) = materialize_skills(
+                    &spec.session_dir,
+                    SkillDelivery::PromptFallback,
+                    &spec.skills,
+                ) {
+                    prompt_appendix = fallback.prompt_appendix;
+                }
+                // best-effort: report degraded native skill root support.
+                let _ = tx
+                    .send(SessionEvent::CapabilityDegraded(DegradedCapability {
+                        capability: "native_skills".to_string(),
+                        reason: err.to_string(),
+                    }))
+                    .await;
+            }
+        }
+
+        let mut base_instructions = spec.system_prompt.clone().unwrap_or_default();
+        if let Some(extra) = &prompt_appendix {
+            base_instructions.push_str(extra);
+        }
+
+        // Start or resume thread.
+        let thread_resp = if let Some(handle) = &spec.resume_handle {
+            rpc_call(
+                &stdin_arc,
+                &pending_rpc_arc,
+                &next_rpc_id_arc,
+                "thread/resume",
+                json!({
+                    "threadId": handle,
+                    "cwd": spec.tree.to_string_lossy(),
+                }),
+            )
+            .await?
+        } else {
+            let mut map = serde_json::Map::new();
+            map.insert("cwd".to_string(), json!(spec.tree.to_string_lossy()));
+            map.insert("approvalPolicy".to_string(), json!("on-request"));
+            if let Some(model) = &spec.model {
+                map.insert("model".to_string(), json!(model));
+            }
+            if !base_instructions.is_empty() {
+                map.insert("baseInstructions".to_string(), json!(base_instructions));
+            }
+            let params = Value::Object(map);
+            rpc_call(
+                &stdin_arc,
+                &pending_rpc_arc,
+                &next_rpc_id_arc,
+                "thread/start",
+                params,
+            )
+            .await?
+        };
+
+        let thread_id = thread_resp
+            .get("thread")
+            .and_then(|t| t.get("id"))
+            .or_else(|| thread_resp.get("threadId"))
+            .and_then(Value::as_str)
+            .map(String::from)
+            .or_else(|| spec.resume_handle.clone())
+            .ok_or_else(|| {
+                ProviderError::Protocol("codex thread/start missing thread.id".to_string())
+            })?;
+
+        Ok((thread_id, native_skills))
+    }
+    .await;
+
+    let (thread_id, native_skills) = match handshake {
+        Ok(val) => val,
+        Err(err) => {
+            if let Ok(mut c) = closed_arc.lock() {
+                *c = true;
+            }
+            stdin_arc.lock().await.take();
+            if let Some(mut c) = child_arc.lock().await.take() {
+                // best-effort: sweep spawned confined child when handshake or resume fails.
+                let _ = c.terminate_and_sweep().await;
+            }
+            return Err(err);
+        }
+    };
 
     if let Ok(mut guard) = thread_id_arc.lock() {
         *guard = Some(thread_id);

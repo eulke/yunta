@@ -14,7 +14,8 @@ use yunta_domain::event::{Event, EventBody, NoteKey};
 use yunta_domain::expr::{eval_expr, extract_template_spans, ExprValue, MapValueEnv};
 use yunta_domain::fold::RunState;
 use yunta_domain::id::{
-    GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName, TaskId,
+    DecisionId, GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName, SessionId,
+    TaskId,
 };
 use yunta_domain::scheduler::value_env_from_state;
 use yunta_domain::workflow::{
@@ -308,6 +309,344 @@ pub(crate) fn build_system_rules(offered: &[yunta_contract::tools::ToolSpec]) ->
         out.push_str(&format!("- `{}`: {}\n", t.name, t.description));
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParkedResumeCandidate {
+    pub(crate) session_id: SessionId,
+    pub(crate) provider: ProviderId,
+    pub(crate) model: String,
+    pub(crate) resume_handle: Option<String>,
+}
+
+/// Builds a concise follow-up turn prompt delivered into a natively resumed session
+/// after a parked decision resolves.
+pub(crate) fn build_parked_resume_turn_prompt(inv: &SessionInvocation) -> String {
+    let mut out = format!("## Resumed Visit `{}` (visit #{})\n", inv.node, inv.visit);
+    if !inv.decision_resolutions.is_empty() {
+        out.push_str("\n### Person Decision Responses\n");
+        for line in &inv.decision_resolutions {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !inv.carried_notes.is_empty() {
+        out.push_str("\n### Carried Person Notes (answer each via `answer_note`)\n");
+        for n in &inv.carried_notes {
+            out.push_str(&format!(
+                "- Note #{} on `{}`: {}\n",
+                n.index, n.part, n.text
+            ));
+            if let Some(ex) = &n.excerpt {
+                out.push_str(&format!("  ```\n{ex}\n  ```\n"));
+            }
+        }
+    }
+    out.push_str(
+        "\nContinue your visit using the person's decision response above and complete the work.\n",
+    );
+    out
+}
+
+/// Recovers the parked session metadata (provider, model, and durable `resume_handle`)
+/// for a node visit resuming after a resolved parked decision.
+pub(crate) fn find_parked_resume_candidate(
+    events: &[Event],
+    node: &NodePath,
+    task_id: Option<&TaskId>,
+) -> Option<ParkedResumeCandidate> {
+    struct SessionMeta {
+        node: NodePath,
+        task: Option<TaskId>,
+        provider: ProviderId,
+        model: String,
+        resume_handle: Option<String>,
+    }
+
+    let mut sessions: BTreeMap<SessionId, SessionMeta> = BTreeMap::new();
+    let mut active_tasks_by_node: BTreeMap<NodePath, BTreeSet<TaskId>> = BTreeMap::new();
+    let mut open_parked: BTreeMap<
+        DecisionId,
+        (yunta_domain::event::DecisionKind, NodePath, SessionId),
+    > = BTreeMap::new();
+    let mut candidate: Option<ParkedResumeCandidate> = None;
+
+    for ev in events {
+        match &ev.body {
+            EventBody::NodeStarted { node: snode, .. } => {
+                active_tasks_by_node.remove(snode);
+            }
+            EventBody::TaskStarted {
+                node: tnode, task, ..
+            } => {
+                active_tasks_by_node
+                    .entry(tnode.clone())
+                    .or_default()
+                    .insert(task.clone());
+            }
+            EventBody::TaskClosed {
+                node: tnode, task, ..
+            } => {
+                if let Some(set) = active_tasks_by_node.get_mut(tnode) {
+                    set.remove(task);
+                }
+                if tnode == node && task_id == Some(task) {
+                    candidate = None;
+                }
+            }
+            EventBody::NodeFinished { node: fnode, .. }
+            | EventBody::NodeFailed { node: fnode, .. } => {
+                active_tasks_by_node.remove(fnode);
+                if fnode == node {
+                    candidate = None;
+                }
+            }
+            EventBody::NodeRouted { .. } => {
+                candidate = None;
+            }
+            EventBody::SessionOpened {
+                session,
+                node: snode,
+                provider,
+                model,
+                resume_handle,
+                ..
+            } => {
+                let current_task = active_tasks_by_node
+                    .get(snode)
+                    .filter(|set| set.len() == 1)
+                    .and_then(|set| set.iter().next().cloned());
+                let clean_handle = resume_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_string);
+                sessions.insert(
+                    session.clone(),
+                    SessionMeta {
+                        node: snode.clone(),
+                        task: current_task.clone(),
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        resume_handle: clean_handle,
+                    },
+                );
+                if snode == node && (task_id.is_none() || current_task.as_ref() == task_id) {
+                    // A new session has already started for this node/task after any earlier resolution.
+                    candidate = None;
+                }
+            }
+            EventBody::SessionClosed {
+                session,
+                resume_handle: Some(handle),
+                ..
+            } => {
+                let trimmed = handle.trim();
+                if !trimmed.is_empty() {
+                    if let Some(meta) = sessions.get_mut(session) {
+                        meta.resume_handle = Some(trimmed.to_string());
+                    }
+                    if let Some(c) = candidate.as_mut() {
+                        if &c.session_id == session {
+                            c.resume_handle = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            EventBody::DecisionOpened {
+                decision,
+                decision_kind:
+                    kind @ (yunta_domain::event::DecisionKind::Questions
+                    | yunta_domain::event::DecisionKind::Scope
+                    | yunta_domain::event::DecisionKind::Contest
+                    | yunta_domain::event::DecisionKind::JudgeChange
+                    | yunta_domain::event::DecisionKind::Reopen),
+                node: dnode,
+                parked_session: Some(sess),
+                ..
+            } => {
+                open_parked.insert(decision.clone(), (*kind, dnode.clone(), sess.clone()));
+            }
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } => {
+                if let Some((kind, dnode, sess)) = open_parked.remove(decision) {
+                    if let Some(meta) = sessions.get(&sess) {
+                        let same_node = &dnode == node || &meta.node == node;
+                        let same_task = task_id.is_none() || meta.task.as_ref() == task_id;
+                        if same_node && same_task {
+                            if kind == yunta_domain::event::DecisionKind::Reopen
+                                && option.as_str() != "keep"
+                            {
+                                // Reopen routed back to an earlier gate/node; never resume pre-reopen session.
+                                candidate = None;
+                            } else {
+                                candidate = Some(ParkedResumeCandidate {
+                                    session_id: sess,
+                                    provider: meta.provider.clone(),
+                                    model: meta.model.clone(),
+                                    resume_handle: meta.resume_handle.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    candidate
+}
+
+/// Restores durable per-visit tool state (`accepted_outputs`, `accepted_tasks`, `accepted_spec`,
+/// `answered_notes`, and `posted_findings`) recorded before a visit parked so resumed closing
+/// judgment does not reject outputs or `plan: self` plans already accepted earlier in the visit.
+pub(crate) fn hydrate_parked_tool_state<B: yunta_store::traits::BlobStore>(
+    blobs: &B,
+    events: &[Event],
+    node: &NodePath,
+    task_id: Option<&TaskId>,
+    declared_outputs: &BTreeMap<yunta_domain::id::OutputName, OutputType>,
+    plan_self: bool,
+) -> crate::tools::session_handler::SessionToolState {
+    use serde_json::json;
+    use yunta_domain::document::{
+        DocumentKind, FindingsDocument, RecommendationDocument, SpecDocument, TasksDocument,
+    };
+
+    let mut state = crate::tools::session_handler::SessionToolState::default();
+    let mut start_idx = 0usize;
+    for (idx, ev) in events.iter().enumerate() {
+        match &ev.body {
+            EventBody::NodeFinished { node: ev_node, .. }
+            | EventBody::NodeFailed { node: ev_node, .. }
+                if ev_node == node =>
+            {
+                start_idx = idx + 1;
+            }
+            EventBody::NodeRouted { .. } => {
+                start_idx = idx + 1;
+            }
+            EventBody::TaskClosed {
+                node: ev_node,
+                task,
+                ..
+            } if ev_node == node && task_id == Some(task) => {
+                start_idx = idx + 1;
+            }
+            _ => {}
+        }
+    }
+
+    for ev in events.get(start_idx..).unwrap_or(&[]) {
+        match &ev.body {
+            EventBody::DocumentAccepted {
+                node: ev_node,
+                output,
+                doc_kind,
+                digest,
+                ..
+            } if ev_node == node => match doc_kind {
+                DocumentKind::Tasks => {
+                    if let Ok(bytes) = blobs.get(digest) {
+                        if let Ok(doc) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                            let task_ids: Vec<&str> =
+                                doc.tasks.iter().map(|t| t.id.as_str()).collect();
+                            let summary = json!({
+                                "digest": digest.as_str(),
+                                "tasks": task_ids,
+                            });
+                            state.accepted_tasks = Some(doc);
+                            if declared_outputs.contains_key(output) || plan_self {
+                                state.accepted_outputs.insert(output.clone(), summary);
+                            }
+                        }
+                    }
+                }
+                DocumentKind::Spec => {
+                    if let Ok(bytes) = blobs.get(digest) {
+                        if let Ok(doc) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                            state.accepted_spec = Some(doc);
+                        }
+                    }
+                    if declared_outputs.contains_key(output) {
+                        state
+                            .accepted_outputs
+                            .insert(output.clone(), json!(digest.as_str()));
+                    }
+                }
+                DocumentKind::Recommendation => {
+                    if declared_outputs.contains_key(output) {
+                        if let Ok(bytes) = blobs.get(digest) {
+                            if let Ok(doc) =
+                                serde_json::from_slice::<RecommendationDocument>(&bytes)
+                            {
+                                let gates_map: BTreeMap<String, String> = doc
+                                    .gates
+                                    .iter()
+                                    .map(|(g, r)| {
+                                        (g.as_str().to_string(), r.option.as_str().to_string())
+                                    })
+                                    .collect();
+                                state.accepted_outputs.insert(
+                                    output.clone(),
+                                    json!({
+                                        "digest": digest.as_str(),
+                                        "gates": gates_map,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+                DocumentKind::Findings => {
+                    if declared_outputs.contains_key(output) {
+                        if let Ok(bytes) = blobs.get(digest) {
+                            if let Ok(doc) = serde_json::from_slice::<FindingsDocument>(&bytes) {
+                                let finding_ids: Vec<&str> =
+                                    doc.findings.iter().map(|f| f.id.as_str()).collect();
+                                state.accepted_outputs.insert(
+                                    output.clone(),
+                                    json!({
+                                        "digest": digest.as_str(),
+                                        "findings": finding_ids,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+                DocumentKind::Text => {
+                    if declared_outputs.contains_key(output) {
+                        if let Ok(bytes) = blobs.get(digest) {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                state.accepted_outputs.insert(output.clone(), json!(text));
+                            }
+                        }
+                    }
+                }
+                DocumentKind::Questions => {
+                    if declared_outputs.contains_key(output) {
+                        state
+                            .accepted_outputs
+                            .insert(output.clone(), json!(digest.as_str()));
+                    }
+                }
+            },
+            EventBody::NoteAnswered { note, .. } => {
+                state.answered_notes.insert(note.clone());
+            }
+            EventBody::FindingPosted {
+                id, node: ev_node, ..
+            } if ev_node == node => {
+                state.posted_findings.insert(id.clone());
+            }
+            EventBody::FindingWithdrawn { id, .. } => {
+                state.posted_findings.remove(id);
+            }
+            _ => {}
+        }
+    }
+    state
 }
 
 pub(crate) fn build_compiled_visit_prompt(
@@ -991,6 +1330,10 @@ pub(crate) fn collect_resolved_parked_context(
                             yunta_domain::event::DecisionKind::Cap => "cap",
                         };
                         let summary = match txt {
+                            Some(t) if t.contains('\n') => format!(
+                                "Decision `{}` ({kind_label}) resolved as `{option}`:\n{t}",
+                                decision.as_str()
+                            ),
                             Some(t) => format!(
                                 "Decision `{}` ({kind_label}) resolved as `{option}`: {t}",
                                 decision.as_str()
@@ -1200,5 +1543,392 @@ mod tests {
         assert!(resolved.declaration.state.is_empty());
         assert!(resolved.declaration.protected.is_empty());
         assert!(!resolved.declaration.loopback_ipc);
+    }
+
+    #[test]
+    fn find_parked_resume_candidate_clears_on_reopen_routed_and_node_failed() {
+        use yunta_domain::event::{
+            Actor, DecisionKind, DecisionResolutionHow, Failure,
+            SessionFailureCause as DomainSessionFailureCause,
+        };
+        use yunta_domain::id::{Seq, Timestamp};
+
+        let run = RunId::example();
+        let node = NodePath::parse("implement").expect("node");
+        let t1 = TaskId::parse("t1").expect("t1");
+        let t2 = TaskId::parse("t2").expect("t2");
+        let s1 = SessionId::parse("01JABCDEFGHJKMNPQRSTVWXY01").expect("s1");
+        let s2 = SessionId::parse("01JABCDEFGHJKMNPQRSTVWXY02").expect("s2");
+        let d1 = DecisionId::parse("01JABCDEFGHJKMNPQRSTVWXY11").expect("d1");
+        let d2 = DecisionId::parse("01JABCDEFGHJKMNPQRSTVWXY12").expect("d2");
+        let pid = ProviderId::parse("claude").expect("pid");
+
+        let mk = |seq: u32, body: EventBody| Event {
+            run: run.clone(),
+            seq: Seq::new(u64::from(seq)).expect("seq"),
+            at: Timestamp::from_millis(1_760_000_000_000 + i64::from(seq)),
+            actor: Actor::engine(),
+            body,
+        };
+
+        // 1. Reopen resolved with non-`"keep"` option must NOT leave a stale resume candidate.
+        let reopen_events = vec![
+            mk(
+                1,
+                EventBody::SessionOpened {
+                    session: s1.clone(),
+                    node: node.clone(),
+                    visit: 1,
+                    provider: pid.clone(),
+                    model: "sonnet".into(),
+                    resume_handle: Some("handle-reopen".into()),
+                },
+            ),
+            mk(
+                2,
+                EventBody::DecisionOpened {
+                    decision: d1.clone(),
+                    decision_kind: DecisionKind::Reopen,
+                    node: node.clone(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: Some(s1.clone()),
+                    discarded_auto: None,
+                },
+            ),
+            mk(
+                3,
+                EventBody::DecisionResolved {
+                    decision: d1.clone(),
+                    option: OptionId::parse("reopen").expect("opt"),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+        ];
+        assert!(
+            find_parked_resume_candidate(&reopen_events, &node, None).is_none(),
+            "non-keep Reopen must clear resume candidate"
+        );
+
+        // 2. NodeRouted clears any earlier resolved parked candidate.
+        let routed_events = vec![
+            mk(
+                1,
+                EventBody::SessionOpened {
+                    session: s1.clone(),
+                    node: node.clone(),
+                    visit: 1,
+                    provider: pid.clone(),
+                    model: "sonnet".into(),
+                    resume_handle: Some("handle-q".into()),
+                },
+            ),
+            mk(
+                2,
+                EventBody::DecisionOpened {
+                    decision: d1.clone(),
+                    decision_kind: DecisionKind::Questions,
+                    node: node.clone(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: Some(s1.clone()),
+                    discarded_auto: None,
+                },
+            ),
+            mk(
+                3,
+                EventBody::DecisionResolved {
+                    decision: d1.clone(),
+                    option: OptionId::parse("answer").expect("opt"),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+            mk(
+                4,
+                EventBody::NodeRouted {
+                    from: node.clone(),
+                    to: NodePath::parse("plan").expect("plan"),
+                    round: 1,
+                    rule: "re-plan".into(),
+                },
+            ),
+        ];
+        assert!(
+            find_parked_resume_candidate(&routed_events, &node, None).is_none(),
+            "NodeRouted must clear stale resume candidate"
+        );
+
+        // 3. NodeFailed on t1 clears active_tasks_by_node so subsequent t2 parks and resumes cleanly!
+        let failed_then_t2 = vec![
+            mk(
+                1,
+                EventBody::NodeStarted {
+                    node: node.clone(),
+                    visit: 1,
+                    base_commit: "abc".into(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk(
+                2,
+                EventBody::TaskStarted {
+                    node: node.clone(),
+                    task: t1.clone(),
+                    attempt: 1,
+                    base_commit: "abc".into(),
+                },
+            ),
+            mk(
+                3,
+                EventBody::NodeFailed {
+                    node: node.clone(),
+                    visit: 1,
+                    failure: Failure::Session {
+                        cause: DomainSessionFailureCause::Died,
+                    },
+                    retry_at: None,
+                },
+            ),
+            mk(
+                4,
+                EventBody::NodeStarted {
+                    node: node.clone(),
+                    visit: 2,
+                    base_commit: "abc".into(),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk(
+                5,
+                EventBody::TaskStarted {
+                    node: node.clone(),
+                    task: t2.clone(),
+                    attempt: 2,
+                    base_commit: "abc".into(),
+                },
+            ),
+            mk(
+                6,
+                EventBody::SessionOpened {
+                    session: s2.clone(),
+                    node: node.clone(),
+                    visit: 2,
+                    provider: pid.clone(),
+                    model: "sonnet".into(),
+                    resume_handle: Some("handle-t2".into()),
+                },
+            ),
+            mk(
+                7,
+                EventBody::DecisionOpened {
+                    decision: d2.clone(),
+                    decision_kind: DecisionKind::Questions,
+                    node: node.clone(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: Some(s2.clone()),
+                    discarded_auto: None,
+                },
+            ),
+            mk(
+                8,
+                EventBody::DecisionResolved {
+                    decision: d2,
+                    option: OptionId::parse("answer").expect("opt"),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+        ];
+        let cand = find_parked_resume_candidate(&failed_then_t2, &node, Some(&t2))
+            .expect("t2 must still match resume candidate after earlier t1 NodeFailed");
+        assert_eq!(cand.session_id, s2);
+        assert_eq!(cand.resume_handle.as_deref(), Some("handle-t2"));
+        assert!(
+            find_parked_resume_candidate(&failed_then_t2, &node, Some(&t1)).is_none(),
+            "t1 must not receive t2's resume candidate"
+        );
+    }
+
+    #[test]
+    fn hydrate_parked_tool_state_preserves_document_shapes_and_scopes_findings_to_node() {
+        use tempfile::TempDir;
+        use yunta_domain::document::{
+            DocumentKind, FindingItem, FindingLocation, FindingSeverity, FindingsDocument,
+            GateRecommendation, RecommendationDocument,
+        };
+        use yunta_domain::event::Actor;
+        use yunta_domain::id::{FindingId, OutputName, Seq, Timestamp};
+        use yunta_store::blobs::LocalBlobStore;
+        use yunta_store::traits::BlobStore;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let blobs = LocalBlobStore::open(tmp.path().join("blobs")).expect("blobs");
+
+        let rec_doc = RecommendationDocument {
+            gates: BTreeMap::from([(
+                GateId::parse("approve-plan").expect("gate"),
+                GateRecommendation {
+                    option: OptionId::parse("approve").expect("opt"),
+                    why: "looks solid".into(),
+                    evidence: Vec::new(),
+                },
+            )]),
+        };
+        let rec_digest = blobs
+            .put(&serde_json::to_vec(&rec_doc).expect("rec json"), 1024 * 64)
+            .expect("put rec");
+
+        let f_node_a = FindingId::parse("01JABCDEFGHJKMNPQRSTVWXY31").expect("f1");
+        let f_node_b = FindingId::parse("01JABCDEFGHJKMNPQRSTVWXY32").expect("f2");
+        let loc_a = FindingLocation::Tree {
+            path: "src/a.rs".into(),
+            line: Some(1),
+        };
+        let loc_b = FindingLocation::Tree {
+            path: "src/b.rs".into(),
+            line: Some(2),
+        };
+        let findings_doc = FindingsDocument {
+            findings: vec![FindingItem {
+                id: f_node_b.clone(),
+                severity: FindingSeverity::Major,
+                title: "Node B finding".into(),
+                detail: "Detail".into(),
+                location: loc_b.clone(),
+                proposed_criterion: None,
+            }],
+        };
+        let findings_digest = blobs
+            .put(
+                &serde_json::to_vec(&findings_doc).expect("findings json"),
+                1024 * 64,
+            )
+            .expect("put findings");
+
+        let text_digest = blobs
+            .put(b"Human-readable summary body", 1024 * 64)
+            .expect("put text");
+
+        let run = RunId::example();
+        let node_a = NodePath::parse("review-a").expect("node a");
+        let node_b = NodePath::parse("review-b").expect("node b");
+        let mk = |seq: u32, body: EventBody| Event {
+            run: run.clone(),
+            seq: Seq::new(u64::from(seq)).expect("seq"),
+            at: Timestamp::from_millis(1_760_000_000_000 + i64::from(seq)),
+            actor: Actor::engine(),
+            body,
+        };
+
+        let out_rec = OutputName::parse("rec").expect("rec");
+        let out_find = OutputName::parse("issues").expect("issues");
+        let out_txt = OutputName::parse("notes").expect("notes");
+
+        let events = vec![
+            mk(
+                1,
+                EventBody::FindingPosted {
+                    id: f_node_a.clone(),
+                    node: node_a,
+                    severity: FindingSeverity::Minor,
+                    title: "Node A finding".into(),
+                    location: loc_a,
+                },
+            ),
+            mk(
+                2,
+                EventBody::DocumentAccepted {
+                    node: node_b.clone(),
+                    visit: 1,
+                    output: out_rec.clone(),
+                    doc_kind: DocumentKind::Recommendation,
+                    digest: rec_digest.clone(),
+                    session: Some(SessionId::example()),
+                },
+            ),
+            mk(
+                3,
+                EventBody::DocumentAccepted {
+                    node: node_b.clone(),
+                    visit: 1,
+                    output: out_find.clone(),
+                    doc_kind: DocumentKind::Findings,
+                    digest: findings_digest.clone(),
+                    session: Some(SessionId::example()),
+                },
+            ),
+            mk(
+                4,
+                EventBody::FindingPosted {
+                    id: f_node_b.clone(),
+                    node: node_b.clone(),
+                    severity: FindingSeverity::Major,
+                    title: "Node B finding".into(),
+                    location: loc_b,
+                },
+            ),
+            mk(
+                5,
+                EventBody::DocumentAccepted {
+                    node: node_b.clone(),
+                    visit: 1,
+                    output: out_txt.clone(),
+                    doc_kind: DocumentKind::Text,
+                    digest: text_digest,
+                    session: Some(SessionId::example()),
+                },
+            ),
+        ];
+
+        let declared_outputs = BTreeMap::from([
+            (
+                out_rec.clone(),
+                OutputType::Document(DocumentKind::Recommendation),
+            ),
+            (
+                out_find.clone(),
+                OutputType::Document(DocumentKind::Findings),
+            ),
+            (out_txt.clone(), OutputType::Document(DocumentKind::Text)),
+        ]);
+
+        let hydrated =
+            hydrate_parked_tool_state(&blobs, &events, &node_b, None, &declared_outputs, false);
+        assert_eq!(
+            hydrated.accepted_outputs.get(&out_rec),
+            Some(&serde_json::json!({
+                "digest": rec_digest.as_str(),
+                "gates": { "approve-plan": "approve" },
+            }))
+        );
+        assert_eq!(
+            hydrated.accepted_outputs.get(&out_find),
+            Some(&serde_json::json!({
+                "digest": findings_digest.as_str(),
+                "findings": [f_node_b.as_str()],
+            }))
+        );
+        assert_eq!(
+            hydrated.accepted_outputs.get(&out_txt),
+            Some(&serde_json::json!("Human-readable summary body"))
+        );
+        assert!(
+            hydrated.posted_findings.contains(&f_node_b),
+            "node B's own finding must be hydrated"
+        );
+        assert!(
+            !hydrated.posted_findings.contains(&f_node_a),
+            "node A's finding must NOT leak into node B's posted_findings"
+        );
     }
 }

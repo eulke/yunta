@@ -95,6 +95,7 @@ pub struct PlanReviewState {
     pub active_question: usize,
     pub typing_question: bool,
     pub prior_question_answer: Option<Option<String>>,
+    pub validation_error: Option<String>,
 }
 
 /// Result of handling one key stroke inside [`PlanReviewState`].
@@ -118,8 +119,23 @@ impl PlanReviewState {
         let mut question_answers = BTreeMap::new();
         if let Some(qdoc) = &decision.questions {
             for q in &qdoc.questions {
-                if let Some(assumed) = &q.assumes {
-                    question_answers.insert(q.id.to_string(), assumed.clone());
+                if let Some(assumed) = q
+                    .assumes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let normalized = match q.kind {
+                        QuestionType::Bool => {
+                            match yunta_domain::document::parse_bool_answer(assumed) {
+                                Some(true) => "true".to_string(),
+                                Some(false) => "false".to_string(),
+                                None => assumed.to_string(),
+                            }
+                        }
+                        QuestionType::Choice | QuestionType::Text => assumed.to_string(),
+                    };
+                    question_answers.insert(q.id.to_string(), normalized);
                 }
             }
         }
@@ -136,6 +152,7 @@ impl PlanReviewState {
             active_question: 0,
             typing_question: false,
             prior_question_answer: None,
+            validation_error: None,
         }
     }
 
@@ -373,6 +390,32 @@ impl PlanReviewState {
             .find(|n| n.part == target.part && n.passage == passage)
     }
 
+    /// Returns IDs of required questions (without `assumes` defaults) that are still unanswered.
+    #[must_use]
+    pub fn missing_required_questions(&self) -> Vec<String> {
+        let Some(qdoc) = &self.decision.questions else {
+            return Vec::new();
+        };
+        qdoc.questions
+            .iter()
+            .filter(|q| {
+                q.required
+                    && q.assumes
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+            })
+            .filter(|q| {
+                self.question_answers
+                    .get(q.id.as_str())
+                    .map(|s| s.trim())
+                    .unwrap_or("")
+                    .is_empty()
+            })
+            .map(|q| q.id.to_string())
+            .collect()
+    }
+
     /// Returns `true` when the active place displays structured questions.
     #[must_use]
     pub fn is_on_questions_place(&self) -> bool {
@@ -525,11 +568,16 @@ impl PlanReviewState {
         let key = q.id.to_string();
         match q.kind {
             QuestionType::Bool => {
-                let next = match self.question_answers.get(&key).map(String::as_str) {
-                    Some("true") => "false",
+                let next = match self
+                    .question_answers
+                    .get(&key)
+                    .and_then(|v| yunta_domain::document::parse_bool_answer(v))
+                {
+                    Some(true) => "false",
                     _ => "true",
                 };
                 self.question_answers.insert(key, next.to_string());
+                self.validation_error = None;
             }
             QuestionType::Choice => {
                 if !q.values.is_empty() {
@@ -540,15 +588,18 @@ impl PlanReviewState {
                     let next_idx = cur_idx.map_or(0, |i| (i + 1) % q.values.len());
                     if let Some(val) = q.values.get(next_idx) {
                         self.question_answers.insert(key, val.clone());
+                        self.validation_error = None;
                     }
                 } else {
                     self.prior_question_answer = Some(self.question_answers.get(&key).cloned());
                     self.typing_question = true;
+                    self.validation_error = None;
                 }
             }
             QuestionType::Text => {
                 self.prior_question_answer = Some(self.question_answers.get(&key).cloned());
                 self.typing_question = true;
+                self.validation_error = None;
             }
         }
     }
@@ -701,7 +752,12 @@ impl PlanReviewState {
                     continue;
                 }
                 let val = match q.kind {
-                    QuestionType::Bool => serde_json::Value::Bool(trimmed == "true"),
+                    QuestionType::Bool => {
+                        match yunta_domain::document::parse_bool_answer(trimmed) {
+                            Some(b) => serde_json::Value::Bool(b),
+                            None => serde_json::Value::String(trimmed.to_string()),
+                        }
+                    }
                     QuestionType::Choice | QuestionType::Text => {
                         serde_json::Value::String(trimmed.to_string())
                     }
@@ -713,28 +769,53 @@ impl PlanReviewState {
     }
 
     fn handle_confirm_key(&mut self, stroke: Stroke) -> PlanAction {
-        let Some(confirm) = self.confirm.as_mut() else {
+        if self.confirm.is_none() {
             return PlanAction::Ignored;
-        };
+        }
         match stroke {
             Stroke::Decline => {
                 self.confirm = None;
+                self.validation_error = None;
                 PlanAction::Handled
             }
             Stroke::Backspace => {
-                confirm.answer_text.pop();
+                if let Some(confirm) = self.confirm.as_mut() {
+                    confirm.answer_text.pop();
+                }
+                self.validation_error = None;
                 PlanAction::Handled
             }
             Stroke::Char(c) => {
-                confirm.answer_text.push(c);
+                if let Some(confirm) = self.confirm.as_mut() {
+                    confirm.answer_text.push(c);
+                }
+                self.validation_error = None;
                 PlanAction::Handled
             }
             Stroke::Enter => {
+                if self.decision.kind == yunta_domain::event::DecisionKind::Questions {
+                    let missing = self.missing_required_questions();
+                    if !missing.is_empty() {
+                        let noun = if missing.len() == 1 {
+                            "required question"
+                        } else {
+                            "required questions"
+                        };
+                        self.validation_error = Some(format!(
+                            "Answer {noun} before confirming: {}",
+                            missing.join(", ")
+                        ));
+                        return PlanAction::Handled;
+                    }
+                }
+                let Some(confirm) = self.confirm.take() else {
+                    return PlanAction::Handled;
+                };
+                self.validation_error = None;
                 let idx = confirm.option_index;
                 let text =
                     (!confirm.answer_text.trim().is_empty()).then(|| confirm.answer_text.clone());
                 let answers = self.encoded_question_answers();
-                self.confirm = None;
                 if let Some(entry) = self.decision.menu.get(idx) {
                     return PlanAction::Resolve(DecisionResolveParams {
                         run_id: self.decision.run.clone(),
@@ -875,8 +956,13 @@ impl PlanReviewState {
                     format!(" | answers: {answered}/{}", qdoc.questions.len())
                 })
                 .unwrap_or_default();
+            let err_suffix = self
+                .validation_error
+                .as_deref()
+                .map(|msg| format!(" | {msg}"))
+                .unwrap_or_default();
             format!(
-                "Confirm {opt_line} ({unopened_text}{q_summary}) | text: {} [enter confirm, esc back]",
+                "Confirm {opt_line} ({unopened_text}{q_summary}){err_suffix} | text: {} [enter confirm, esc back]",
                 confirm.answer_text
             )
         } else {

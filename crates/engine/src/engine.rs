@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use serde_json::Value;
+
 use yunta_domain::check::{check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{parse_config, resolve_layers, Config, ConfigScope};
 use yunta_domain::document::Receipt;
@@ -67,7 +69,8 @@ use crate::knowledge::KnowledgeRegistry;
 use crate::notes::extract_passage;
 use crate::packs::PackManager;
 use crate::projection::{
-    compute_stats, decision_diff_files, project_decision_view, project_run_view, verify_run_receipt,
+    compute_stats, decision_diff_files, load_questions_document_for_decision,
+    project_decision_view, project_run_view, verify_run_receipt,
 };
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::workflows::{sha256_hex, WorkflowStore};
@@ -2046,13 +2049,51 @@ impl Engine {
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
         let events = self.events_for_run(&params.run_id)?;
+        let mut opened_kind: Option<DecisionKind> = None;
         for ev in &events {
-            if let EventBody::DecisionResolved {
-                decision, option, ..
-            } = &ev.body
-            {
-                if decision == &params.decision_id {
-                    if option == &params.option {
+            match &ev.body {
+                EventBody::DecisionOpened {
+                    decision,
+                    decision_kind,
+                    ..
+                } if decision == &params.decision_id => {
+                    opened_kind = Some(*decision_kind);
+                }
+                EventBody::DecisionResolved {
+                    decision,
+                    option,
+                    text: existing_text,
+                    ..
+                } if decision == &params.decision_id => {
+                    let same_answer = if option != &params.option {
+                        false
+                    } else if opened_kind == Some(DecisionKind::Questions) {
+                        let candidate_answers = if let Some(qdoc) =
+                            load_questions_document_for_decision(
+                                self.blobs.as_ref(),
+                                &events,
+                                &params.decision_id,
+                            ) {
+                            resolve_question_answers(&qdoc, &params.answers).ok()
+                        } else {
+                            Some(params.answers.clone())
+                        };
+                        match candidate_answers {
+                            Some(answers) => {
+                                let candidate_digest = format_resolved_decision_payload(
+                                    &answers,
+                                    params.text.as_deref(),
+                                )
+                                .filter(|p| !p.is_empty())
+                                .map(|p| Digest::of_bytes(p.as_bytes()));
+                                candidate_digest == *existing_text
+                            }
+                            None => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if same_answer {
                         return self.get_run(&params.run_id);
                     }
                     return Err(ProtocolError::conflict(
@@ -2064,6 +2105,7 @@ impl Engine {
                         ),
                     ));
                 }
+                _ => {}
             }
         }
 
@@ -2098,10 +2140,26 @@ impl Engine {
             }
         }
 
-        let text_digest = match &params.text {
-            Some(t) if !t.is_empty() => Some(
+        let resolved_answers = if open_dec.kind == DecisionKind::Questions {
+            if let Some(qdoc) = load_questions_document_for_decision(
+                self.blobs.as_ref(),
+                &events,
+                &params.decision_id,
+            ) {
+                resolve_question_answers(&qdoc, &params.answers)?
+            } else {
+                params.answers.clone()
+            }
+        } else {
+            BTreeMap::new()
+        };
+
+        let resolved_payload =
+            format_resolved_decision_payload(&resolved_answers, params.text.as_deref());
+        let text_digest = match resolved_payload {
+            Some(payload) if !payload.is_empty() => Some(
                 self.blobs
-                    .put(t.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
+                    .put(payload.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
                     .map_err(store_err)?,
             ),
             _ => None,
@@ -3549,6 +3607,131 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn resolve_question_answers(
+    doc: &yunta_domain::document::QuestionsDocument,
+    provided: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, ProtocolError> {
+    let known_ids: BTreeSet<&str> = doc.questions.iter().map(|q| q.id.as_str()).collect();
+    for key in provided.keys() {
+        if !known_ids.contains(key.as_str()) {
+            return Err(ProtocolError::invalid(
+                "unknown_question",
+                format!("answer key `{key}` does not match any question in this decision"),
+            ));
+        }
+    }
+
+    let mut resolved = BTreeMap::new();
+    for q in &doc.questions {
+        let qid = q.id.as_str();
+        let raw = provided
+            .get(qid)
+            .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()));
+        let value = match raw {
+            Some(v) => validate_question_value(q, v)?,
+            None => match q
+                .assumes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(assumed) => validate_question_value(q, &Value::String(assumed.to_string()))?,
+                None if q.required => {
+                    return Err(ProtocolError::invalid(
+                        "missing_required_answer",
+                        format!("required question `{qid}` was not answered"),
+                    ));
+                }
+                None => continue,
+            },
+        };
+        resolved.insert(qid.to_string(), value);
+    }
+    Ok(resolved)
+}
+
+fn validate_question_value(
+    q: &yunta_domain::document::QuestionItem,
+    raw: &Value,
+) -> Result<Value, ProtocolError> {
+    use yunta_domain::document::QuestionType;
+    let qid = q.id.as_str();
+    match q.kind {
+        QuestionType::Bool => match raw {
+            Value::Bool(b) => Ok(Value::Bool(*b)),
+            Value::String(s) => match yunta_domain::document::parse_bool_answer(s) {
+                Some(b) => Ok(Value::Bool(b)),
+                None => Err(ProtocolError::invalid(
+                    "invalid_answer",
+                    format!("question `{qid}` expects a boolean (`true` or `false`), got `{s}`"),
+                )),
+            },
+            other => Err(ProtocolError::invalid(
+                "invalid_answer",
+                format!("question `{qid}` expects a boolean (`true` or `false`), got `{other}`"),
+            )),
+        },
+        QuestionType::Choice => {
+            let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(ProtocolError::invalid(
+                    "invalid_answer",
+                    format!("question `{qid}` expects one of [{}]", q.values.join(", ")),
+                ));
+            };
+            if !q.values.is_empty() && !q.values.iter().any(|v| v == s) {
+                return Err(ProtocolError::invalid(
+                    "invalid_answer",
+                    format!(
+                        "question `{qid}` must be one of [{}], got `{s}`",
+                        q.values.join(", ")
+                    ),
+                ));
+            }
+            Ok(Value::String(s.to_string()))
+        }
+        QuestionType::Text => match raw {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() && q.required {
+                    return Err(ProtocolError::invalid(
+                        "missing_required_answer",
+                        format!("required question `{qid}` cannot be empty"),
+                    ));
+                }
+                Ok(Value::String(trimmed.to_string()))
+            }
+            other => Err(ProtocolError::invalid(
+                "invalid_answer",
+                format!("question `{qid}` expects text, got `{other}`"),
+            )),
+        },
+    }
+}
+
+fn format_resolved_decision_payload(
+    answers: &BTreeMap<String, Value>,
+    freeform: Option<&str>,
+) -> Option<String> {
+    let trimmed_freeform = freeform.map(str::trim).filter(|s| !s.is_empty());
+    if answers.is_empty() {
+        return trimmed_freeform.map(str::to_string);
+    }
+    let mut lines = Vec::with_capacity(answers.len() + 2);
+    lines.push("Structured answers:".to_string());
+    for (k, v) in answers {
+        let rendered = match v {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            other => other.to_string(),
+        };
+        lines.push(format!("  - {k}: {rendered}"));
+    }
+    if let Some(note) = trimmed_freeform {
+        lines.push(format!("Additional comment: {note}"));
+    }
+    Some(lines.join("\n"))
 }
 
 fn lock_err() -> ProtocolError {

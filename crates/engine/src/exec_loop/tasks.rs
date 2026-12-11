@@ -22,9 +22,9 @@ use crate::exec_loop::closing::{eval_criterion_command, task_check_specs, task_g
 use crate::exec_loop::confinement::{build_command_confinement, CommandConfinementInput};
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased, evaluate_gone_criterion};
 use crate::exec_loop::prompt::{
-    collect_carried_notes, collect_resolved_parked_context, latest_plan_and_spec_for_ref,
-    load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
-    ResolvedRunner,
+    collect_carried_notes, collect_resolved_parked_context, find_parked_resume_candidate,
+    latest_plan_and_spec_for_ref, load_and_render_prompt, load_node_skills, resolve_context_reads,
+    resolve_runner_chain, ResolvedRunner,
 };
 use crate::exec_loop::session::{
     run_confined_session, OpenTaskSession, SessionInvocation, VisitOutcome,
@@ -174,6 +174,7 @@ pub async fn execute_run_tasks(
                     approved_judge_paths: session_approved_judge_paths(events, None, true),
                     run_approved_judge_paths: collect_approved_judge_paths(events),
                     keep_open_for_integration: false,
+                    parked_resume: find_parked_resume_candidate(events, &node, None),
                 },
             )
             .await?;
@@ -675,7 +676,9 @@ pub async fn execute_run_tasks(
                                                     Ok((None, Some(VisitOutcome::Parked))) => {
                                                         if let Some(open) = live_session.take() {
                                                             // best-effort: close parked repair session.
-                                                            let _ = open.close(engine).await;
+                                                            let _ = open
+                                                                .close_with_reason(engine, "parked")
+                                                                .await;
                                                         }
                                                         early_return = Some(Ok(true));
                                                         break;
@@ -1013,6 +1016,9 @@ async fn run_single_plan_task(
             approved_judge_paths: session_approved_judge_paths(&fresh_events, Some(task), false),
             run_approved_judge_paths: collect_approved_judge_paths(&fresh_events),
             keep_open_for_integration: isolated_tree,
+            parked_resume: (!isolated_tree)
+                .then(|| find_parked_resume_candidate(&fresh_events, node, Some(&task.id)))
+                .flatten(),
         },
     )
     .await?;
