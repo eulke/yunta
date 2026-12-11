@@ -1,8 +1,6 @@
 //! Unit tests for CLI parsing, method routing, Surco formatting, and flag semantics.
 
 use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -52,7 +50,7 @@ impl CliTransport for RecordingTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
         self.calls.lock().unwrap().push((method, params));
         let next = self
             .responses

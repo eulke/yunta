@@ -10,10 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -25,12 +25,12 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use ipnet::{Ipv4Net, Ipv6Net};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use url::Url;
+use yunta_domain::rag::is_non_global_ip;
 
 use crate::confinement::{ProxyEndpoint, SandboxError};
 
@@ -45,84 +45,6 @@ const DEFAULT_HTTP_PORT: u16 = 80;
 
 /// Default port for HTTPS `CONNECT` tunneling permitted for public hosts.
 const DEFAULT_HTTPS_PORT: u16 = 443;
-
-/// Complete IANA / RFC 6890 non-global IPv4 CIDR ranges blocked unless `private: true`.
-static FORBIDDEN_V4_NETS: LazyLock<Vec<Ipv4Net>> = LazyLock::new(|| {
-    [
-        // RFC 1122 "this network"
-        "0.0.0.0/8",
-        // RFC 1918 private
-        "10.0.0.0/8",
-        // RFC 6598 CGNAT / shared address space
-        "100.64.0.0/10",
-        // RFC 1122 loopback
-        "127.0.0.0/8",
-        // RFC 3927 link-local & cloud IMDS
-        "169.254.0.0/16",
-        // RFC 1918 private
-        "172.16.0.0/12",
-        // RFC 6890 IETF protocol assignments
-        "192.0.0.0/24",
-        // RFC 5737 TEST-NET-1
-        "192.0.2.0/24",
-        // RFC 7526 retired 6to4 relay anycast
-        "192.88.99.0/24",
-        // RFC 1918 private
-        "192.168.0.0/16",
-        // RFC 2544 benchmarking
-        "198.18.0.0/15",
-        // RFC 5737 TEST-NET-2
-        "198.51.100.0/24",
-        // RFC 5737 TEST-NET-3
-        "203.0.113.0/24",
-        // RFC 5771 multicast
-        "224.0.0.0/4",
-        // RFC 1112 reserved & limited broadcast 255.255.255.255/32
-        "240.0.0.0/4",
-    ]
-    .iter()
-    .filter_map(|cidr| cidr.parse().ok())
-    .collect()
-});
-
-/// Complete IANA / RFC 6890 non-global IPv6 CIDR ranges blocked unless `private: true`.
-static FORBIDDEN_V6_NETS: LazyLock<Vec<Ipv6Net>> = LazyLock::new(|| {
-    [
-        // RFC 4291 unspecified
-        "::/128",
-        // RFC 4291 loopback
-        "::1/128",
-        // RFC 4291 retired IPv4-compatible addresses
-        "::/96",
-        // RFC 4291 IPv4-mapped (also unwrapped to IPv4 check)
-        "::ffff:0:0/96",
-        // RFC 6890 IPv4-translated non-global prefix
-        "::ffff:0:0:0/96",
-        // RFC 6052 IPv4-IPv6 NAT64 well-known prefix
-        "64:ff9b::/96",
-        // RFC 8215 IPv4-IPv6 local-use NAT64
-        "64:ff9b:1::/48",
-        // RFC 6666 discard-only
-        "100::/64",
-        // RFC 3849 documentation
-        "2001:db8::/32",
-        // RFC 2928 IETF protocol assignments (incl. Teredo)
-        "2001::/23",
-        // RFC 3056 6to4 (can embed private IPv4)
-        "2002::/16",
-        // RFC 4193 Unique Local Addresses (ULA)
-        "fc00::/7",
-        // RFC 4291 link-local unicast
-        "fe80::/10",
-        // RFC 3879 retired site-local
-        "fec0::/10",
-        // RFC 4291 multicast
-        "ff00::/8",
-    ]
-    .iter()
-    .filter_map(|cidr| cidr.parse().ok())
-    .collect()
-});
 
 /// Hop-by-hop headers stripped before forwarding plain HTTP proxy requests upstream.
 const HOP_BY_HOP_HEADERS: &[&str] = &[
@@ -196,23 +118,9 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 
 /// Returns `true` if `ip` lies in any non-global, private, loopback, link-local,
 /// CGNAT, NAT64, IPv4-mapped, ULA, benchmarking, documentation, unspecified, or
-/// multicast CIDR range (`ipnet`).
+/// multicast CIDR range (delegates to [`yunta_domain::rag::is_non_global_ip`]).
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => is_forbidden_v6(v6),
-    }
-}
-
-fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
-    FORBIDDEN_V4_NETS.iter().any(|net| net.contains(&ip))
-}
-
-fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_forbidden_v4(v4);
-    }
-    FORBIDDEN_V6_NETS.iter().any(|net| net.contains(&ip))
+    is_non_global_ip(ip)
 }
 
 /// Validates that `port` conforms to the egress proxy port policy:

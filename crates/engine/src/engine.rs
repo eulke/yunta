@@ -722,7 +722,7 @@ impl Engine {
         let objects_src = self.data_dir.join("objects");
         let objects_dest = destination_dir.join("objects");
         if objects_src.exists() {
-            copy_dir_recursive(&objects_src, &objects_dest).map_err(io_err)?;
+            crate::packs::copy_dir_recursive(&objects_src, &objects_dest).map_err(io_err)?;
         }
         let signing_key_src = self.data_dir.join("signing.key");
         if signing_key_src.is_file() {
@@ -1063,17 +1063,9 @@ impl Engine {
                 skipped_cooldown += 1;
                 continue;
             }
-            let slug: String = cluster
-                .cluster_key
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
+            /// Maximum character length for generated learning rule filenames.
+            const MAX_LEARNING_SLUG_LEN: usize = 80;
+            let slug = yunta_domain::expr::slugify(&cluster.cluster_key, MAX_LEARNING_SLUG_LEN);
             let target_path = format!("rules/{slug}.md");
             let title = format!(
                 "Learning proposal: address {} ({})",
@@ -1637,15 +1629,10 @@ impl Engine {
 
     /// Lists provider status summaries for all built-in providers.
     pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
-        let path_env = std::env::var_os("PATH");
         yunta_providers::declaration::builtin_declarations()
             .into_iter()
             .map(|d| {
-                let available = path_env.as_ref().is_some_and(|paths| {
-                    std::env::split_paths(paths)
-                        .map(|dir| dir.join(&d.binary))
-                        .any(|p| p.is_file())
-                });
+                let available = which::which(&d.binary).is_ok();
                 ProviderStatusView {
                     id: d.id,
                     binary: d.binary,
@@ -4066,21 +4053,6 @@ fn enforce_ask_floor(
             }
         }
     }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else {
-            std::fs::copy(&path, &target)?;
-        }
-    }
-    Ok(())
 }
 
 fn resolve_question_answers(

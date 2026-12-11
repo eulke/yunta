@@ -235,19 +235,7 @@ fn sign_hex(key: &[u8], data: &[u8]) -> String {
     let mut outer = Sha256::new();
     outer.update(opad);
     outer.update(inner_hash);
-    let out = outer.finalize();
-
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(64);
-    for b in out {
-        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
-            s.push(char::from(hi));
-        }
-        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
-            s.push(char::from(lo));
-        }
-    }
-    s
+    const_hex::encode(outer.finalize())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

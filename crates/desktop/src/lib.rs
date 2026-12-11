@@ -7,12 +7,11 @@
 //! cross-platform HTTP on all platforms).
 
 use std::collections::BTreeSet;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use surco_core::{Key, Mailbox, Mark, Mods, Performs, Route, Stroke};
@@ -186,19 +185,11 @@ pub fn default_geometry_path() -> PathBuf {
             return PathBuf::from(data_dir).join("desktop-geometry.json");
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".yunta")
-                .join("desktop-geometry.json");
-        }
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return PathBuf::from(profile)
-                .join(".yunta")
-                .join("desktop-geometry.json");
-        }
+    if let Some(dirs) = directories::BaseDirs::new() {
+        return dirs
+            .home_dir()
+            .join(".yunta")
+            .join("desktop-geometry.json");
     }
     std::env::temp_dir().join("yunta-desktop-geometry.json")
 }
@@ -322,14 +313,14 @@ pub trait DesktopTransport: Send + Sync {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>>;
 
     /// Subscribes the underlying transport to live server push notifications on `topic`.
     fn subscribe<'a>(
         &'a self,
         _topic: &'a str,
         _since_revision: Option<u64>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -337,7 +328,7 @@ pub trait DesktopTransport: Send + Sync {
     fn unsubscribe<'a>(
         &'a self,
         _topic: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -350,7 +341,7 @@ pub trait DesktopTransport: Send + Sync {
     fn switch_target<'a>(
         &'a self,
         target_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<DesktopDaemonOption, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<DesktopDaemonOption, ProtocolError>> {
         let id = target_id.to_string();
         Box::pin(async move {
             Err(ProtocolError::not_found(
@@ -566,7 +557,7 @@ impl DesktopTransport for TargetDesktopTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move {
             let (expected_gen, target) = self.active_snapshot();
             match target {
@@ -638,7 +629,7 @@ impl DesktopTransport for TargetDesktopTransport {
         &'a self,
         topic: &'a str,
         since_revision: Option<u64>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
         let topic_s = topic.to_string();
         Box::pin(async move {
             let (expected_gen, target) = self.active_snapshot();
@@ -667,7 +658,7 @@ impl DesktopTransport for TargetDesktopTransport {
     fn unsubscribe<'a>(
         &'a self,
         topic: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
         let topic_s = topic.to_string();
         Box::pin(async move {
             let (expected_gen, _) = self.active_snapshot();
@@ -699,7 +690,7 @@ impl DesktopTransport for TargetDesktopTransport {
     fn switch_target<'a>(
         &'a self,
         target_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<DesktopDaemonOption, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<DesktopDaemonOption, ProtocolError>> {
         let wanted = target_id.to_string();
         Box::pin(async move {
             let next = self

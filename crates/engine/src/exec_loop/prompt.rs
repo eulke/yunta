@@ -146,7 +146,7 @@ fn resolve_single_runner(
                 kind: ProviderKind::Acp,
                 binary: String::new(),
                 default_args: Vec::new(),
-                versions: String::new(),
+                versions: semver::VersionReq::STAR,
                 hosts: Vec::new(),
                 state: Vec::new(),
                 readable: Vec::new(),
@@ -973,7 +973,7 @@ pub(crate) async fn resolve_context_reads(
                 };
                 let matcher = g.compile_matcher();
                 let mut matched = Vec::new();
-                collect_glob_files(tree, tree, &matcher, &mut matched);
+                collect_glob_files(tree, &matcher, &mut matched);
                 if matched.is_empty() {
                     continue;
                 }
@@ -1101,25 +1101,24 @@ pub(crate) async fn resolve_context_reads(
     out
 }
 
-fn collect_glob_files(
-    root: &Path,
-    dir: &Path,
-    matcher: &globset::GlobMatcher,
-    out: &mut Vec<String>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
+fn collect_glob_files(root: &Path, matcher: &globset::GlobMatcher, out: &mut Vec<String>) {
+    let mut it = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter();
+    while let Some(entry_res) = it.next() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
         let name = entry.file_name();
         if name == ".git" || name == ".yunta" || name == "target" || name == "node_modules" {
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
             continue;
         }
-        if path.is_dir() {
-            collect_glob_files(root, &path, matcher, out);
-        } else if path.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
+        if entry.file_type().is_file() {
+            if let Ok(rel) = entry.path().strip_prefix(root) {
                 let rel_s = rel.to_string_lossy().replace('\\', "/");
                 if matcher.is_match(&rel_s) {
                     out.push(rel_s);

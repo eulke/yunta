@@ -374,14 +374,30 @@ pub(super) async fn handle_events(ctx: &CommandCtx<'_>, args: EventsArgs) -> Cli
 
 pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliOutput {
     if let Some(server) = ctx.flags.server.as_deref() {
-        let base = if server.starts_with("http://") || server.starts_with("https://") {
-            server.trim_end_matches('/').to_string()
+        let candidate = if server.contains("://") {
+            server.trim().to_string()
         } else {
-            format!("https://{server}")
+            format!("https://{}", server.trim())
         };
-        let target = match run {
-            Some(id) => format!("{base}/runs/{}", percent_encode_path_segment(id)),
-            None => format!("{base}/today"),
+        let target = if let Ok(mut parsed) = url::Url::parse(&candidate) {
+            if let Ok(mut segs) = parsed.path_segments_mut() {
+                segs.pop_if_empty();
+                match run {
+                    Some(id) => {
+                        segs.push("runs").push(id);
+                    }
+                    None => {
+                        segs.push("today");
+                    }
+                }
+            }
+            parsed.to_string()
+        } else {
+            let base = candidate.trim_end_matches('/');
+            match run {
+                Some(id) => format!("{base}/runs/{id}"),
+                None => format!("{base}/today"),
+            }
         };
         let proto = ProtocolError::refused(
             "remote_web_uses_oidc",
@@ -413,10 +429,16 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
                 web_url.to_string()
             } else {
                 let tok = val.get("token").and_then(Value::as_str).unwrap_or("");
-                format!("http://127.0.0.1:8443/?t={tok}")
+                let mut parsed = url::Url::parse("http://127.0.0.1:8443/").ok();
+                if let Some(u) = parsed.as_mut() {
+                    u.query_pairs_mut().append_pair("t", tok);
+                    u.to_string()
+                } else {
+                    format!("http://127.0.0.1:8443/?t={tok}")
+                }
             };
             let url = match run {
-                Some(id) => format!("{base_url}&next=/runs/{}", percent_encode_path_segment(id)),
+                Some(id) => append_run_next_param(&base_url, id),
                 None => base_url,
             };
             if ctx.stream.stdout_tty && std::env::var_os("YUNTA_NO_BROWSER").is_none() {
@@ -428,23 +450,41 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
     }
 }
 
-fn percent_encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
+fn append_run_next_param(base_url: &str, run_id: &str) -> String {
+    let encoded_path = if let Ok(mut helper) = url::Url::parse("http://localhost/") {
+        if let Ok(mut segs) = helper.path_segments_mut() {
+            segs.push("runs").push(run_id);
         }
+        helper.path().to_string()
+    } else {
+        format!("/runs/{run_id}")
+    };
+    // Also percent-encode `&`, `#`, `=` if present inside the encoded path segment.
+    let safe_next = encoded_path
+        .replace('&', "%26")
+        .replace('#', "%23")
+        .replace('=', "%3D");
+    if let Ok(mut parsed) = url::Url::parse(base_url) {
+        let next_query = match parsed.query() {
+            Some(existing) if !existing.is_empty() => format!("{existing}&next={safe_next}"),
+            _ => format!("next={safe_next}"),
+        };
+        parsed.set_query(Some(&next_query));
+        return parsed.to_string();
     }
-    out
+    format!("{base_url}&next={safe_next}")
 }
 
 /// Best-effort launch of an `http://` or `https://` URL in the user's default system browser.
 pub fn open_in_system_browser(url: &str) {
     let trimmed = url.trim();
-    let valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
-    if !valid_scheme || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         return;
     }
     #[cfg(target_os = "macos")]

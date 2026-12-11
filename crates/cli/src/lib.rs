@@ -13,15 +13,14 @@ pub mod help;
 
 #[cfg(unix)]
 use std::collections::BTreeSet;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::sync::Mutex;
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use serde_json::Value;
 #[cfg(unix)]
 use tokio::sync::broadcast;
@@ -51,12 +50,6 @@ const DAEMON_START_POLL_MS: u64 = 50;
 #[cfg(unix)]
 const TRANSPORT_NOTIFICATION_CAPACITY: usize = 256;
 
-/// Seconds per minute for human duration parsing (`--idle-exit`).
-const SECS_PER_MINUTE: u64 = 60;
-
-/// Seconds per hour for human duration parsing (`--idle-exit`).
-const SECS_PER_HOUR: u64 = 3_600;
-
 /// Returns the canonicalized filesystem path string for `path`, falling back to `path` as-is.
 #[must_use]
 pub fn canonical_exe_path(path: &Path) -> String {
@@ -84,35 +77,19 @@ pub fn parse_idle_exit_duration(raw: &str) -> Result<Option<Duration>, String> {
     {
         return Ok(None);
     }
-    let dur = if let Some(ms) = trimmed.strip_suffix("ms") {
-        let n: u64 = ms
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid idle-exit duration `{raw}`"))?;
-        Duration::from_millis(n)
-    } else if let Some(secs) = trimmed.strip_suffix('s') {
-        let n: u64 = secs
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid idle-exit duration `{raw}`"))?;
-        Duration::from_secs(n)
-    } else if let Some(mins) = trimmed.strip_suffix('m') {
-        let n: u64 = mins
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid idle-exit duration `{raw}`"))?;
-        Duration::from_secs(n.saturating_mul(SECS_PER_MINUTE))
-    } else if let Some(hours) = trimmed.strip_suffix('h') {
-        let n: u64 = hours
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid idle-exit duration `{raw}`"))?;
-        Duration::from_secs(n.saturating_mul(SECS_PER_HOUR))
+    let dur = if let Ok(secs) = trimmed.parse::<u64>() {
+        Duration::from_secs(secs)
     } else {
-        let n: u64 = trimmed
+        let span: jiff::Span = trimmed
             .parse()
             .map_err(|_| format!("invalid idle-exit duration `{raw}`"))?;
-        Duration::from_secs(n)
+        if span.is_negative() {
+            return Err(format!("invalid idle-exit duration `{raw}`"));
+        }
+        let signed = span
+            .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+            .map_err(|_| format!("invalid idle-exit duration `{raw}`"))?;
+        Duration::try_from(signed).map_err(|_| format!("invalid idle-exit duration `{raw}`"))?
     };
     if dur.is_zero() {
         Ok(None)
@@ -142,11 +119,8 @@ pub fn default_socket_path() -> PathBuf {
 /// Default person configuration/workflow layer directory (`~/.yunta`).
 #[must_use]
 pub fn default_person_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".yunta");
-    }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile).join(".yunta");
+    if let Some(dirs) = directories::BaseDirs::new() {
+        return dirs.home_dir().join(".yunta");
     }
     std::env::temp_dir().join("yunta-person")
 }
@@ -194,7 +168,7 @@ impl commands::CliTransport for HttpRpcTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
     }
 }
@@ -204,7 +178,7 @@ impl yunta_mcp::McpTransport for HttpRpcTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
     }
 }
@@ -214,7 +188,7 @@ impl yunta_tui::TuiTransport for HttpRpcTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
     }
 }
@@ -525,7 +499,7 @@ impl commands::CliTransport for SocketRpcTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
     }
 }
@@ -536,7 +510,7 @@ impl yunta_mcp::McpTransport for SocketRpcTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
     }
 }
@@ -547,7 +521,7 @@ impl yunta_tui::TuiTransport for SocketRpcTransport {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
     }
 
@@ -555,14 +529,11 @@ impl yunta_tui::TuiTransport for SocketRpcTransport {
         &'a self,
         topic: &'a str,
         since_revision: Option<u64>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
         Box::pin(async move { self.subscribe_inner(topic, since_revision).await })
     }
 
-    fn unsubscribe<'a>(
-        &'a self,
-        topic: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    fn unsubscribe<'a>(&'a self, topic: &'a str) -> BoxFuture<'a, Result<(), ProtocolError>> {
         Box::pin(async move { self.unsubscribe_inner(topic).await })
     }
 

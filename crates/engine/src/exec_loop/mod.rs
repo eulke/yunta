@@ -211,39 +211,6 @@ pub(crate) struct LiveSessionHandle {
     pub(crate) steer_inbox: Arc<Mutex<VecDeque<(String, Digest, bool)>>>,
 }
 
-/// Drives a list of futures to completion concurrently while preserving original input order.
-pub(crate) async fn join_all_concurrent<F>(futs: Vec<F>) -> Vec<F::Output>
-where
-    F: std::future::Future,
-{
-    let mut slots: Vec<Option<std::pin::Pin<Box<F>>>> =
-        futs.into_iter().map(|f| Some(Box::pin(f))).collect();
-    let mut results: Vec<Option<F::Output>> = (0..slots.len()).map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut all_done = true;
-        for (slot, out) in slots.iter_mut().zip(results.iter_mut()) {
-            if let Some(fut) = slot.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    std::task::Poll::Ready(val) => {
-                        *out = Some(val);
-                        *slot = None;
-                    }
-                    std::task::Poll::Pending => {
-                        all_done = false;
-                    }
-                }
-            }
-        }
-        if all_done {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
-        }
-    })
-    .await;
-    results.into_iter().flatten().collect()
-}
-
 /// Factory opening a [`ProviderRuntime`] for a [`ProviderKind`].
 ///
 /// Defaults to [`yunta_providers::driver_for_kind`] in production. Tests that exercise

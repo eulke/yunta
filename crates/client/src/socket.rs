@@ -40,9 +40,9 @@ use crate::core::ClientCore;
 #[cfg(unix)]
 const CLIENT_NOTIFICATION_CAPACITY: usize = 256;
 
-/// Number of 50 ms socket-connect attempts while waiting for an auto-started local daemon (`2.5 s` total).
+/// Number of 50 ms socket-connect attempts while waiting for an auto-started local daemon (`5.0 s` total).
 #[cfg(unix)]
-const LOCAL_DAEMON_POLL_ATTEMPTS: usize = 50;
+const LOCAL_DAEMON_POLL_ATTEMPTS: usize = 100;
 
 /// Poll iteration at which auto-start retries spawning once if the first child raced a shutting-down daemon's lock (`400 ms`).
 #[cfg(unix)]
@@ -358,10 +358,8 @@ pub fn default_socket_path() -> PathBuf {
             return PathBuf::from(explicit);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".yunta").join("daemon.sock");
-        }
+    if let Some(dirs) = directories::BaseDirs::new() {
+        return dirs.home_dir().join(".yunta").join("daemon.sock");
     }
     std::env::temp_dir().join("yunta-daemon.sock")
 }

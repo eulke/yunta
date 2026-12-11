@@ -315,19 +315,24 @@ pub(crate) fn normalize_base_url(raw: &str) -> Result<String, ProtocolError> {
             "remote server endpoint cannot be empty",
         ));
     }
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        if scheme.eq_ignore_ascii_case("https") {
-            return Ok(format!("https://{rest}"));
-        }
-        if scheme.eq_ignore_ascii_case("http") {
-            return Ok(format!("http://{rest}"));
-        }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate).map_err(|err| {
+        ProtocolError::invalid(
+            "invalid_server_url",
+            format!("invalid server URL `{trimmed}`: {err}"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(ProtocolError::invalid(
             "unsupported_scheme",
             format!("unsupported server URL scheme `{trimmed}`; expected `https://` or `http://`"),
         ));
     }
-    Ok(format!("http://{trimmed}"))
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 const fn surface_wire_name(surface: RunViewSurface) -> &'static str {

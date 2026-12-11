@@ -150,10 +150,7 @@ fn resolve_remote_target(flags: &GlobalFlags) -> Option<(String, String)> {
 }
 
 fn current_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_millisecond()
 }
 
 async fn run_login_cmd(
@@ -473,19 +470,17 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
         return ExitCode::from(1);
     }
     let dest_db = data_dir.join("yunta.db");
-    let staging_db = data_dir.join(format!("yunta.db.restore.{}", std::process::id()));
-    if let Err(err) = copy_file_mode_0600_sync(&src_db, &staging_db) {
-        // best-effort: remove partial restore staging file on copy failure.
-        let _ = std::fs::remove_file(&staging_db);
-        eprintln!("yunta restore: cannot stage database restore: {err}");
-        return ExitCode::from(1);
-    }
-    if let Err(err) = yunta_engine::engine::verify_sqlite_database_file(&staging_db) {
-        // best-effort: remove invalid restore staging file without modifying live database.
-        let _ = std::fs::remove_file(&staging_db);
+    let staging_db = match stage_file_mode_0600_sync(&src_db, &data_dir, ".yunta.db.restore.") {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            eprintln!("yunta restore: cannot stage database restore: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = yunta_engine::engine::verify_sqlite_database_file(staging_db.path()) {
         eprintln!(
             "yunta restore: staged database `{}` failed integrity check: {err}",
-            staging_db.display()
+            staging_db.path().display()
         );
         return ExitCode::from(1);
     }
@@ -493,8 +488,6 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
         let sidecar_path = data_dir.join(sidecar);
         if sidecar_path.exists() {
             if let Err(err) = std::fs::remove_file(&sidecar_path) {
-                // best-effort: clean up staging database if stale WAL/SHM sidecar cannot be removed.
-                let _ = std::fs::remove_file(&staging_db);
                 eprintln!(
                     "yunta restore: cannot remove stale sidecar `{}`: {err}",
                     sidecar_path.display()
@@ -503,25 +496,25 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
             }
         }
     }
-    if let Err(err) = std::fs::rename(&staging_db, &dest_db) {
-        // best-effort: remove staging database if atomic replace fails.
-        let _ = std::fs::remove_file(&staging_db);
-        eprintln!("yunta restore: cannot install restored database: {err}");
+    if let Err(err) = staging_db.persist(&dest_db) {
+        eprintln!(
+            "yunta restore: cannot install restored database: {}",
+            err.error
+        );
         return ExitCode::from(1);
     }
     let src_signing_key = source.join("signing.key");
     if src_signing_key.is_file() {
-        let staging_key = data_dir.join(format!("signing.key.restore.{}", std::process::id()));
-        if let Err(err) = copy_file_mode_0600_sync(&src_signing_key, &staging_key) {
-            // best-effort: remove partial signing key staging file.
-            let _ = std::fs::remove_file(&staging_key);
-            eprintln!("yunta restore: cannot stage signing key: {err}");
-            return ExitCode::from(1);
-        }
-        if let Err(err) = std::fs::rename(&staging_key, data_dir.join("signing.key")) {
-            // best-effort: remove signing key staging file on rename error.
-            let _ = std::fs::remove_file(&staging_key);
-            eprintln!("yunta restore: cannot install signing key: {err}");
+        let staging_key =
+            match stage_file_mode_0600_sync(&src_signing_key, &data_dir, ".signing.key.restore.") {
+                Ok(tmp) => tmp,
+                Err(err) => {
+                    eprintln!("yunta restore: cannot stage signing key: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+        if let Err(err) = staging_key.persist(data_dir.join("signing.key")) {
+            eprintln!("yunta restore: cannot install signing key: {}", err.error);
             return ExitCode::from(1);
         }
     }
@@ -537,41 +530,49 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
 }
 
 #[cfg(unix)]
-fn copy_file_mode_0600_sync(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+fn stage_file_mode_0600_sync(
+    src: &std::path::Path,
+    dest_dir: &std::path::Path,
+    prefix: &str,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::os::unix::fs::PermissionsExt;
 
-    if dst.exists() {
-        std::fs::remove_file(dst)?;
-    }
     let mut reader = std::fs::File::open(src)?;
-    let mut writer = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dst)?;
-    std::io::copy(&mut reader, &mut writer)?;
-    writer.sync_all()?;
-    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    let mut tmp = tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(dest_dir)?;
+    std::io::copy(&mut reader, tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
 }
 
 #[cfg(unix)]
 fn copy_dir_sync(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_sync(&path, &target)?;
-        } else {
-            let staging = target.with_extension(format!("restore.{}", std::process::id()));
-            copy_file_mode_0600_sync(&path, &staging)?;
-            std::fs::rename(&staging, &target)?;
-            // best-effort: enforce owner-only permissions on restored object blobs.
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+    for entry in walkdir::WalkDir::new(src).follow_links(false) {
+        let entry = entry.map_err(|err| {
+            err.into_io_error()
+                .unwrap_or_else(|| std::io::Error::other("walkdir error"))
+        })?;
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(src)
+            .map_err(std::io::Error::other)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_file() {
+            let parent = target.parent().unwrap_or(dst);
+            std::fs::create_dir_all(parent)?;
+            let staging = stage_file_mode_0600_sync(entry.path(), parent, ".blob.restore.")?;
+            staging.persist(&target).map_err(|err| err.error)?;
         }
     }
     Ok(())
@@ -801,13 +802,8 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     };
 
     let forge = build_production_forge(&project_root, &effective_cfg);
-    let clock: yunta_engine::engine::Clock = Arc::new(|| {
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-            .unwrap_or(0);
-        Timestamp::from_millis(ms)
-    });
+    let clock: yunta_engine::engine::Clock =
+        Arc::new(|| Timestamp::from_millis(jiff::Timestamp::now().as_millisecond()));
     let engine = match yunta_engine::engine::Engine::open(
         project_root,
         person_dir,

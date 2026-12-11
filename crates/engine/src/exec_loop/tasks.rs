@@ -31,8 +31,8 @@ use crate::exec_loop::session::{
 };
 use crate::exec_loop::{
     collect_accepted_contested_criteria, collect_approved_judge_paths, effective_inline_limit,
-    is_non_contestable_criterion, join_all_concurrent, next_temp_nonce,
-    session_approved_judge_paths, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
+    is_non_contestable_criterion, next_temp_nonce, session_approved_judge_paths, short_run_id,
+    DEFAULT_CMD_TIMEOUT_SECS,
 };
 use crate::tools::session_handler::CommandEvalTarget;
 use crate::tools::validate::is_safe_tree_relative_path;
@@ -454,7 +454,7 @@ pub async fn execute_run_tasks(
                                 )
                             })
                             .collect();
-                        let results = join_all_concurrent(futs).await;
+                        let results = futures_util::future::join_all(futs).await;
                         // Partition results so every live task session stays open until integrated
                         // (allowing warm in-session repair on conflict/regression) and is always
                         // closed cleanly on every exit path.

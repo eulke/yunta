@@ -53,7 +53,7 @@ use crate::exec_loop::prompt::{
 };
 use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
-    join_all_concurrent, next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
+    next_temp_nonce, short_run_id, LiveSessionHandle, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::tools::session_handler::{
     CarriedNoteInfo, CommandEvalTarget, SessionRunToolHandler, SessionToolRuntime, SessionToolState,
@@ -66,12 +66,8 @@ const MAX_STEERING_TURNS: u32 = 16;
 /// Safe upper bound on Unix domain socket path bytes (staying below macOS `SUN_LEN` = 104).
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
 
-/// Milliseconds per second used when parsing relative `retry-after` hints.
+/// Milliseconds per second used when parsing bare-integer relative `retry-after` hints.
 const MS_PER_SECOND: i64 = 1_000;
-/// Milliseconds per minute used when parsing relative `retry-after` hints.
-const MS_PER_MINUTE: i64 = 60_000;
-/// Milliseconds per hour used when parsing relative `retry-after` hints.
-const MS_PER_HOUR: i64 = 3_600_000;
 /// Threshold above which a bare integer `come_back_at` value is treated as epoch milliseconds
 /// rather than a relative duration in seconds.
 const EPOCH_MS_THRESHOLD: i64 = 1_000_000_000_000;
@@ -81,35 +77,8 @@ fn parse_retry_after_timestamp(
     now: yunta_domain::id::Timestamp,
 ) -> yunta_domain::id::Timestamp {
     let trimmed = raw.trim();
-    if let Some(secs) = trimmed
-        .strip_suffix('s')
-        .or_else(|| trimmed.strip_suffix('S'))
-        .and_then(|v| v.trim().parse::<i64>().ok())
-    {
-        return yunta_domain::id::Timestamp::from_millis(
-            now.as_millis()
-                .saturating_add(secs.max(0).saturating_mul(MS_PER_SECOND)),
-        );
-    }
-    if let Some(mins) = trimmed
-        .strip_suffix('m')
-        .or_else(|| trimmed.strip_suffix('M'))
-        .and_then(|v| v.trim().parse::<i64>().ok())
-    {
-        return yunta_domain::id::Timestamp::from_millis(
-            now.as_millis()
-                .saturating_add(mins.max(0).saturating_mul(MS_PER_MINUTE)),
-        );
-    }
-    if let Some(hours) = trimmed
-        .strip_suffix('h')
-        .or_else(|| trimmed.strip_suffix('H'))
-        .and_then(|v| v.trim().parse::<i64>().ok())
-    {
-        return yunta_domain::id::Timestamp::from_millis(
-            now.as_millis()
-                .saturating_add(hours.max(0).saturating_mul(MS_PER_HOUR)),
-        );
+    if trimmed.is_empty() {
+        return now;
     }
     if let Ok(num) = trimmed.parse::<i64>() {
         if num >= EPOCH_MS_THRESHOLD {
@@ -119,6 +88,24 @@ fn parse_retry_after_timestamp(
             now.as_millis()
                 .saturating_add(num.max(0).saturating_mul(MS_PER_SECOND)),
         );
+    }
+    if let Ok(span) = trimmed.to_ascii_lowercase().parse::<jiff::Span>() {
+        if !span.is_negative() {
+            if let Ok(dur) = span.to_duration(jiff::SpanRelativeTo::days_are_24_hours()) {
+                let delta_ms = i64::try_from(dur.as_millis()).unwrap_or(i64::MAX);
+                return yunta_domain::id::Timestamp::from_millis(
+                    now.as_millis().saturating_add(delta_ms),
+                );
+            }
+        }
+    }
+    if let Ok(ts) = trimmed.parse::<jiff::Timestamp>() {
+        return yunta_domain::id::Timestamp::from_millis(ts.as_millisecond());
+    }
+    if let Ok(http_time) = httpdate::parse_http_date(trimmed) {
+        if let Ok(ts) = jiff::Timestamp::try_from(http_time) {
+            return yunta_domain::id::Timestamp::from_millis(ts.as_millisecond());
+        }
     }
     now
 }
@@ -270,7 +257,7 @@ pub async fn execute_run_agent(
                 )
             })
             .collect();
-        let outcomes = join_all_concurrent(futs).await;
+        let outcomes = futures_util::future::join_all(futs).await;
         let mut merged_outputs = BTreeMap::new();
         for res in outcomes {
             match res? {

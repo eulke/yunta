@@ -129,17 +129,7 @@ pub enum JiraWebhookOutcome {
 #[must_use]
 pub fn sign_jira_webhook(secret: &str, body: &[u8]) -> String {
     let mac = hmac_sha256(secret.as_bytes(), body);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut hex = String::with_capacity(64);
-    for byte in mac {
-        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
-            hex.push(char::from(hi));
-        }
-        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
-            hex.push(char::from(lo));
-        }
-    }
-    format!("sha256={hex}")
+    format!("sha256={}", const_hex::encode(mac))
 }
 
 /// Verifies a Jira `X-Hub-Signature` header in constant time.

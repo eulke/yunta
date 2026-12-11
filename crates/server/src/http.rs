@@ -761,7 +761,7 @@ async fn handle_fallback(
     let raw_tok = query_param(query, "t").or_else(|| query_param(query, "token"));
     if let Some(tok) = raw_tok {
         let auth = match state.disp.tokens().authenticate_web_login(
-            tok,
+            &tok,
             now_ms,
             state.mode == ServerMode::LocalWeb,
         ) {
@@ -785,9 +785,7 @@ async fn handle_fallback(
         };
         let fallback_next =
             (clean_path != "/" && clean_path != "/index.html").then(|| clean_path.to_string());
-        let decoded_next = query_param(query, "next")
-            .map(percent_decode)
-            .or(fallback_next);
+        let decoded_next = query_param(query, "next").or(fallback_next);
         let next_loc = sanitize_next_path(decoded_next.as_deref());
         let secure_attr = if is_tls { "; Secure" } else { "" };
         let cookie_val = format!(
@@ -992,16 +990,7 @@ fn validate_host_and_origin(
                 let Some(h) = host else {
                     return false;
                 };
-                let trimmed_origin = o.trim();
-                let stripped = if tls_enabled {
-                    trimmed_origin.strip_prefix("https://").unwrap_or("")
-                } else {
-                    trimmed_origin
-                        .strip_prefix("https://")
-                        .or_else(|| trimmed_origin.strip_prefix("http://"))
-                        .unwrap_or("")
-                };
-                !stripped.is_empty() && stripped.eq_ignore_ascii_case(h.trim())
+                origin_matches_host(o.trim(), h.trim(), tls_enabled)
             }
             None => !require_origin,
         }
@@ -1038,51 +1027,45 @@ fn not_found_response() -> Response {
     json_bytes_response(StatusCode::NOT_FOUND, b"{\"error\":\"not found\"}")
 }
 
-fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
-        }
+fn origin_matches_host(origin: &str, host: &str, tls_enabled: bool) -> bool {
+    let Ok(parsed_origin) = url::Url::parse(origin) else {
+        return false;
+    };
+    let scheme_ok = if tls_enabled {
+        parsed_origin.scheme() == "https"
+    } else {
+        matches!(parsed_origin.scheme(), "https" | "http")
+    };
+    if !scheme_ok
+        || !parsed_origin.username().is_empty()
+        || parsed_origin.password().is_some()
+        || parsed_origin.path() != "/"
+        || parsed_origin.query().is_some()
+        || parsed_origin.fragment().is_some()
+        || !origin.eq_ignore_ascii_case(&parsed_origin.origin().ascii_serialization())
+    {
+        return false;
     }
-    None
+    if host.contains('/') || host.contains('\\') {
+        return false;
+    }
+    let Ok(parsed_host) = url::Url::parse(&format!("{}://{host}", parsed_origin.scheme())) else {
+        return false;
+    };
+    parsed_host.username().is_empty()
+        && parsed_host.password().is_none()
+        && parsed_host.path() == "/"
+        && parsed_host.query().is_none()
+        && parsed_host.fragment().is_none()
+        && parsed_origin.origin() == parsed_host.origin()
 }
 
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes.get(i) == Some(&b'%') {
-            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
-                if let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo)) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        if let Some(&b) = bytes.get(i) {
-            out.push(b);
-        }
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+fn query_param(query: &str, key: &str) -> Option<String> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
 }
 
 fn current_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_millisecond()
 }

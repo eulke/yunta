@@ -2101,6 +2101,79 @@ pub fn config_span_zero() -> SourceSpan {
     }
 }
 
+/// Builds a shared protected-path [`globset::GlobSet`] matching literal entries,
+/// directory subtrees (`entry/**`), and glob expressions with `literal_separator(true)`
+/// so `*` never crosses `/`.
+pub fn compile_protected_globs(patterns: &[String]) -> Result<Option<globset::GlobSet>, String> {
+    let mut builder = globset::GlobSetBuilder::new();
+    let mut added = false;
+    for raw in patterns {
+        let trimmed = raw.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let glob = globset::GlobBuilder::new(trimmed)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| format!("invalid protected glob `{trimmed}`: {e}"))?;
+        builder.add(glob);
+        added = true;
+        if !trimmed.ends_with("/**") {
+            let sub = format!("{}/**", trimmed.trim_end_matches('/'));
+            if let Ok(g) = globset::GlobBuilder::new(&sub)
+                .literal_separator(true)
+                .build()
+            {
+                builder.add(g);
+            }
+        }
+    }
+    if !added {
+        return Ok(None);
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|e| format!("failed building protected globs: {e}"))
+}
+
+/// Best-effort variant of [`compile_protected_globs`] for post-turn diff audits where
+/// one unparseable glob entry (such as a literal filename containing `[` or `{`) must
+/// never silently disable all remaining valid protected globs.
+#[must_use]
+pub fn compile_protected_globs_best_effort(patterns: &[String]) -> Option<globset::GlobSet> {
+    let mut builder = globset::GlobSetBuilder::new();
+    let mut added = false;
+    for raw in patterns {
+        let trimmed = raw.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(g) = globset::GlobBuilder::new(trimmed)
+            .literal_separator(true)
+            .build()
+        {
+            builder.add(g);
+            added = true;
+        }
+        if !trimmed.ends_with("/**") {
+            let sub = format!("{}/**", trimmed.trim_end_matches('/'));
+            if let Ok(g) = globset::GlobBuilder::new(&sub)
+                .literal_separator(true)
+                .build()
+            {
+                builder.add(g);
+                added = true;
+            }
+        }
+    }
+    if added {
+        builder.build().ok()
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

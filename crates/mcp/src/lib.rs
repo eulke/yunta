@@ -7,9 +7,9 @@
 //! `yunta-render` and `surco-markdown`.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     JsonObject, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
@@ -27,7 +27,7 @@ pub trait McpTransport: Send + Sync {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>>;
 }
 
 /// Converts a protocol [`Method`] name (`run.start`) into its MCP tool name (`run_start`).
@@ -250,7 +250,7 @@ mod tests {
             &'a self,
             method: Method,
             params: Value,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
             Box::pin(async move {
                 Ok(json!({
                     "method": method.name(),
@@ -270,7 +270,7 @@ mod tests {
             &'a self,
             method: Method,
             params: Value,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
             let slow_entered = Arc::clone(&self.slow_entered);
             let release_slow = Arc::clone(&self.release_slow);
             Box::pin(async move {

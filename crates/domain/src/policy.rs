@@ -378,7 +378,7 @@ impl PolicyKeyPair {
     /// Returns lowercase hex encoding of the Ed25519 public key.
     #[must_use]
     pub fn public_key_hex(&self) -> String {
-        encode_hex(&self.public_key_bytes())
+        const_hex::encode(self.public_key_bytes())
     }
 
     /// Returns base64url (no padding) encoding of the Ed25519 public key for JWKS `x`.
@@ -391,7 +391,7 @@ impl PolicyKeyPair {
     #[must_use]
     pub fn sign_hex(&self, msg: &[u8]) -> String {
         let sig = self.pair.sk.sign(msg, None);
-        encode_hex(sig.as_ref())
+        const_hex::encode(sig.as_ref())
     }
 
     /// Signs `policy` with validity window `[issued_at_ms, expires_at_ms)`.
@@ -465,7 +465,8 @@ pub fn verify_ed25519_hex(
     signature_hex: &str,
     public_key_bytes: &[u8; 32],
 ) -> Result<bool, PolicyVerifyError> {
-    let sig_bytes = decode_hex(signature_hex).ok_or(PolicyVerifyError::InvalidEncoding)?;
+    let sig_bytes =
+        const_hex::decode(signature_hex).map_err(|_| PolicyVerifyError::InvalidEncoding)?;
     verify_ed25519_raw(message, &sig_bytes, public_key_bytes)
 }
 
@@ -475,9 +476,22 @@ fn canonical_bundle_payload(
     expires_at_ms: i64,
     key_id: &str,
 ) -> Vec<u8> {
-    let policy_json = serde_json::to_string(policy).unwrap_or_default();
-    format!("yunta-policy-bundle\n{key_id}\n{issued_at_ms}\n{expires_at_ms}\n{policy_json}")
-        .into_bytes()
+    #[derive(Serialize)]
+    struct CanonicalPolicyEnvelope<'a> {
+        domain: &'static str,
+        key_id: &'a str,
+        issued_at_ms: i64,
+        expires_at_ms: i64,
+        policy: &'a OrgPolicy,
+    }
+    let env = CanonicalPolicyEnvelope {
+        domain: "yunta-policy-bundle",
+        key_id,
+        issued_at_ms,
+        expires_at_ms,
+        policy,
+    };
+    serde_json_canonicalizer::to_vec(&env).unwrap_or_default()
 }
 
 fn intersect_allowlist(upper: &[String], lower: &[String]) -> Vec<String> {
@@ -516,39 +530,6 @@ fn min_opt_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
         (Some(x), Some(y)) => Some(x.min(y)),
         (Some(x), None) | (None, Some(x)) => Some(x),
         (None, None) => None,
-    }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let bytes = hex.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = from_hex_nibble(*bytes.get(i)?)?;
-        let lo = from_hex_nibble(*bytes.get(i + 1)?)?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Some(out)
-}
-
-fn from_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 

@@ -99,9 +99,9 @@ pub fn parse_github_owner_repo(input: &str) -> Option<(String, String)> {
     }
 
     // Handle `https://host/owner/repo(.git)` or `ssh://git@host/owner/repo(.git)`
-    if let Some((_, after_scheme)) = trimmed.split_once("://") {
-        let (_, path) = after_scheme.split_once('/')?;
-        return split_owner_repo(path);
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        return split_owner_repo(parsed.path());
     }
 
     // Bare `owner/repo`
@@ -981,18 +981,25 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
         if let Ok(secs) = raw.parse::<u64>() {
             return Some(secs.saturating_mul(1000));
         }
+        if let Ok(target) = httpdate::parse_http_date(raw) {
+            if let Ok(target_ts) = jiff::Timestamp::try_from(target) {
+                let delta_ms = target_ts
+                    .as_millisecond()
+                    .saturating_sub(jiff::Timestamp::now().as_millisecond());
+                let wait_ms = u64::try_from(delta_ms.max(0)).unwrap_or(0);
+                return Some(wait_ms.max(1000));
+            }
+        }
     }
     if let Some(raw) = headers
         .get("x-ratelimit-reset")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
     {
-        if let Ok(reset_epoch) = raw.parse::<u64>() {
-            let now_epoch = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let wait_secs = reset_epoch.saturating_sub(now_epoch).max(1);
+        if let Ok(reset_epoch) = raw.parse::<i64>() {
+            let now_epoch = jiff::Timestamp::now().as_second();
+            let wait_secs =
+                u64::try_from(reset_epoch.saturating_sub(now_epoch).max(1)).unwrap_or(1);
             return Some(wait_secs.saturating_mul(1000));
         }
     }
@@ -1079,5 +1086,22 @@ mod tests {
             derive_pr_state("closed", false, &[]),
             PullRequestState::Closed
         );
+    }
+
+    #[test]
+    fn parse_retry_after_supports_http_date_and_seconds() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("12"));
+        assert_eq!(parse_retry_after_ms(&headers), Some(12_000));
+
+        let future = std::time::SystemTime::now() + Duration::from_secs(30);
+        let http_date = httpdate::fmt_http_date(future);
+        let mut date_headers = HeaderMap::new();
+        date_headers.insert(
+            "retry-after",
+            HeaderValue::from_str(&http_date).expect("valid header"),
+        );
+        let wait_ms = parse_retry_after_ms(&date_headers).expect("parsed HTTP-date");
+        assert!((25_000..=35_000).contains(&wait_ms), "got {wait_ms}ms");
     }
 }

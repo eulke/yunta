@@ -10,6 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest as Sha2Digest, Sha256};
 use thiserror::Error;
+use ulid::Ulid;
 
 /// Maximum length in characters for workflow-authored kebab-case identifiers.
 const MAX_KEBAB_ID_LEN: usize = 48;
@@ -28,9 +29,6 @@ const SHA256_HEX_LEN: usize = 64;
 
 /// Reserved workflow node identifiers derived by the engine (`start` and `end`).
 const RESERVED_IDS: &[&str] = &["start", "end"];
-
-/// Crockford Base32 alphabet for ULID encoding and validation.
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// Error returned when parsing or validating a domain identifier or scalar.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -155,27 +153,16 @@ fn validate_ulid(kind: &'static str, raw: &str) -> Result<(), IdError> {
             reason: "must be a 26-character ULID",
         });
     }
-    let bytes = raw.as_bytes();
-    // First character of a valid 128-bit ULID is at most '7'.
-    let Some(&first) = bytes.first() else {
+    let parsed = Ulid::from_string(raw).map_err(|_| IdError::Invalid {
+        kind,
+        value: raw.to_string(),
+        reason: "must be a valid 26-character Crockford Base32 ULID",
+    })?;
+    if parsed.to_string() != raw {
         return Err(IdError::Invalid {
             kind,
             value: raw.to_string(),
-            reason: "must not be empty",
-        });
-    };
-    if !(b'0'..=b'7').contains(&first) {
-        return Err(IdError::Invalid {
-            kind,
-            value: raw.to_string(),
-            reason: "first ULID character must be in `0..=7`",
-        });
-    }
-    if !bytes.iter().all(|b| CROCKFORD.contains(b)) {
-        return Err(IdError::Invalid {
-            kind,
-            value: raw.to_string(),
-            reason: "must use uppercase Crockford Base32 characters",
+            reason: "must use canonical uppercase Crockford Base32 characters",
         });
     }
     Ok(())
@@ -183,27 +170,7 @@ fn validate_ulid(kind: &'static str, raw: &str) -> Result<(), IdError> {
 
 /// Encodes a 48-bit millisecond timestamp and 80-bit entropy into a 26-character ULID.
 pub fn encode_ulid(timestamp_ms: u64, random_low: u128) -> String {
-    /// Mask for the 48-bit ULID timestamp field.
-    const TS_MASK: u64 = (1u64 << 48) - 1;
-    /// Shift placing the 48-bit timestamp in the top bits of a 128-bit ULID.
-    const TS_SHIFT: u32 = 80;
-    /// Mask for the 80-bit ULID random component.
-    const RAND_MASK: u128 = (1u128 << 80) - 1;
-    /// Bits per Crockford Base32 character.
-    const BITS_PER_CHAR: u32 = 5;
-    /// Mask selecting one 5-bit Base32 digit.
-    const DIGIT_MASK: u128 = 0x1f;
-
-    let value: u128 = (u128::from(timestamp_ms & TS_MASK) << TS_SHIFT) | (random_low & RAND_MASK);
-    let mut chars = [b'0'; ULID_LEN];
-    for (idx, slot) in chars.iter_mut().enumerate() {
-        let shift = ((ULID_LEN - 1 - idx) as u32) * BITS_PER_CHAR;
-        let digit = ((value >> shift) & DIGIT_MASK) as usize;
-        if let Some(&ch) = CROCKFORD.get(digit) {
-            *slot = ch;
-        }
-    }
-    String::from_utf8_lossy(&chars).into_owned()
+    Ulid::from_parts(timestamp_ms, random_low).to_string()
 }
 
 fn validate_sha256_prefixed(kind: &'static str, raw: &str) -> Result<(), IdError> {
@@ -229,12 +196,7 @@ fn validate_sha256_prefixed(kind: &'static str, raw: &str) -> Result<(), IdError
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    let hash = Sha256::digest(bytes);
-    let mut out = String::with_capacity(SHA256_HEX_LEN);
-    for byte in hash {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    const_hex::encode(Sha256::digest(bytes))
 }
 
 macro_rules! define_ulid_id {
@@ -412,7 +374,11 @@ impl RunRef {
                 reason: "must be 4 to 26 Crockford Base32 characters",
             });
         }
-        if !s.bytes().all(|b| CROCKFORD.contains(&b)) {
+        let padded = format!("{s:0>ULID_LEN$}");
+        let valid = Ulid::from_string(&padded)
+            .ok()
+            .is_some_and(|u| u.to_string() == padded);
+        if !valid {
             return Err(IdError::Invalid {
                 kind: "RunRef",
                 value: raw.as_ref().to_string(),
@@ -1208,37 +1174,38 @@ impl Timestamp {
 pub struct DurationSpec(pub u64);
 
 impl DurationSpec {
-    /// Parses a duration string such as `30s`, `10m`, `2h`, or `7d`.
+    /// Parses a duration string such as `30s`, `10m`, `2h`, or `7d` using `jiff`.
     pub fn parse(raw: &str) -> Result<Self, IdError> {
-        /// Seconds per minute.
-        const SECS_PER_MIN: u64 = 60;
-        /// Seconds per hour.
-        const SECS_PER_HOUR: u64 = 3600;
-        /// Seconds per day.
-        const SECS_PER_DAY: u64 = 86_400;
-
         let s = raw.trim();
-        let Some((num_str, mult)) = s
-            .strip_suffix('s')
-            .map(|n| (n, 1u64))
-            .or_else(|| s.strip_suffix('m').map(|n| (n, SECS_PER_MIN)))
-            .or_else(|| s.strip_suffix('h').map(|n| (n, SECS_PER_HOUR)))
-            .or_else(|| s.strip_suffix('d').map(|n| (n, SECS_PER_DAY)))
-        else {
+        let span: jiff::Span = s.parse().map_err(|_| IdError::Invalid {
+            kind: "DurationSpec",
+            value: raw.to_string(),
+            reason: "must be a non-negative duration with unit suffix (`s`, `m`, `h`, `d`)",
+        })?;
+        if span.is_negative() {
             return Err(IdError::Invalid {
                 kind: "DurationSpec",
                 value: raw.to_string(),
-                reason: "must end with `s`, `m`, `h`, or `d`",
+                reason: "duration must be non-negative",
             });
-        };
-        let qty: u64 = num_str.parse().map_err(|_| IdError::Invalid {
-            kind: "DurationSpec",
-            value: raw.to_string(),
-            reason: "must start with a non-negative integer",
-        })?;
-        qty.checked_mul(mult)
+        }
+        let dur = span
+            .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+            .map_err(|_| IdError::Invalid {
+                kind: "DurationSpec",
+                value: raw.to_string(),
+                reason: "duration must use fixed-length units (`s`, `m`, `h`, `d`)",
+            })?;
+        if dur.subsec_nanos() != 0 {
+            return Err(IdError::Invalid {
+                kind: "DurationSpec",
+                value: raw.to_string(),
+                reason: "duration must specify whole seconds",
+            });
+        }
+        u64::try_from(dur.as_secs())
             .map(Self)
-            .ok_or_else(|| IdError::Invalid {
+            .map_err(|_| IdError::Invalid {
                 kind: "DurationSpec",
                 value: raw.to_string(),
                 reason: "duration overflows u64 seconds",
@@ -1259,37 +1226,41 @@ impl DurationSpec {
 pub struct ByteSize(pub u64);
 
 impl ByteSize {
-    /// Parses a byte size string or plain integer byte count.
+    /// Parses a byte size string or plain integer byte count using `bytesize`.
     pub fn parse(raw: &str) -> Result<Self, IdError> {
-        /// Bytes in one kibibyte.
-        const KIB: u64 = 1024;
-        /// Bytes in one mebibyte.
-        const MIB: u64 = 1024 * 1024;
-        /// Bytes in one gibibyte.
-        const GIB: u64 = 1024 * 1024 * 1024;
-
         let s = raw.trim();
-        let (num_str, mult) = if let Some(n) = s.strip_suffix("GiB") {
-            (n, GIB)
-        } else if let Some(n) = s.strip_suffix("MiB") {
-            (n, MIB)
-        } else if let Some(n) = s.strip_suffix("KiB") {
-            (n, KIB)
-        } else {
-            (s, 1u64)
-        };
-        let qty: u64 = num_str.parse().map_err(|_| IdError::Invalid {
+        if s.is_empty() || s.starts_with('-') {
+            return Err(IdError::Invalid {
+                kind: "ByteSize",
+                value: raw.to_string(),
+                reason:
+                    "must be a non-negative integer optionally suffixed with `KiB`, `MiB`, or `GiB`",
+            });
+        }
+        let parsed: bytesize::ByteSize = s.parse().map_err(|_| IdError::Invalid {
             kind: "ByteSize",
             value: raw.to_string(),
             reason: "must be an integer optionally suffixed with `KiB`, `MiB`, or `GiB`",
         })?;
-        qty.checked_mul(mult)
-            .map(Self)
-            .ok_or_else(|| IdError::Invalid {
-                kind: "ByteSize",
-                value: raw.to_string(),
-                reason: "byte size overflows u64",
-            })
+        let val = parsed.as_u64();
+        // `bytesize::ByteSize::from_str` saturates overflowing inputs to `u64::MAX`.
+        // Since `u64::MAX` is indivisible by 1000 and 1024, only an exact bare or
+        // `B`-suffixed `u64::MAX` string can legitimately produce it.
+        if val == u64::MAX {
+            let num_part = s
+                .strip_suffix('B')
+                .or_else(|| s.strip_suffix('b'))
+                .unwrap_or(s)
+                .trim();
+            if num_part.parse::<u64>().ok() != Some(u64::MAX) {
+                return Err(IdError::Invalid {
+                    kind: "ByteSize",
+                    value: raw.to_string(),
+                    reason: "byte size overflows u64",
+                });
+            }
+        }
+        Ok(Self(val))
     }
 
     /// Returns the size in bytes.
@@ -1336,6 +1307,17 @@ mod tests {
         assert!(SecretName::parse("lowercase").is_err());
 
         assert_eq!(DurationSpec::parse("10m").unwrap().as_secs(), 600);
+        assert!(DurationSpec::parse("-5s").is_err());
+        assert!(DurationSpec::parse("500ms").is_err());
+        assert!(DurationSpec::parse("1mo").is_err());
+
         assert_eq!(ByteSize::parse("4MiB").unwrap().as_bytes(), 4 * 1024 * 1024);
+        assert_eq!(ByteSize::parse("1024").unwrap().as_bytes(), 1024);
+        assert!(ByteSize::parse("-1MiB").is_err());
+        assert!(ByteSize::parse("9999999999999GiB").is_err());
+        assert!(ByteSize::parse("100000000000000000000B").is_err());
+
+        assert!(RunId::parse(run.as_str().to_ascii_lowercase()).is_err());
+        assert!(RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAIL").is_err());
     }
 }

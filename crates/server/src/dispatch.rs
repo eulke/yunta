@@ -107,7 +107,6 @@ pub struct Dispatcher {
     daemon_log: Mutex<Vec<String>>,
     secrets: Arc<Mutex<Vec<String>>>,
     config_write_lock: tokio::sync::Mutex<()>,
-    config_tmp_seq: AtomicU64,
     requests_total: AtomicU64,
     active_clients: Arc<AtomicUsize>,
     is_remote_server: AtomicBool,
@@ -258,7 +257,6 @@ impl Dispatcher {
             daemon_log: Mutex::new(Vec::new()),
             secrets,
             config_write_lock: tokio::sync::Mutex::new(()),
-            config_tmp_seq: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             active_clients: Arc::new(AtomicUsize::new(0)),
             is_remote_server: AtomicBool::new(false),
@@ -1557,21 +1555,16 @@ impl Dispatcher {
                         ));
                     }
                 }
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|e| {
-                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                    })?;
-                }
-                let seq = self.config_tmp_seq.fetch_add(1, Ordering::Relaxed);
-                let tmp = path.with_extension(format!("yaml.tmp.{}.{seq}", std::process::id()));
-                tokio::fs::write(&tmp, p.source.as_bytes())
+                let target = path.clone();
+                let source_bytes = p.source.into_bytes();
+                tokio::task::spawn_blocking(move || write_file_atomic(&target, &source_bytes))
                     .await
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                    })?
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
                     })?;
-                tokio::fs::rename(&tmp, &path).await.map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
-                })?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(path.display().to_string()),
@@ -2650,11 +2643,22 @@ fn broadcast_run_change(
     }
 }
 
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".config.yaml.tmp.")
+        .tempfile_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target).map_err(|err| err.error)?;
+    Ok(())
+}
+
 fn now_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {

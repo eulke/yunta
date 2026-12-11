@@ -6,7 +6,6 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use yunta_domain::id::Digest;
@@ -19,8 +18,6 @@ const SHARD_PREFIX_LEN: usize = 2;
 /// Restrictive POSIX file mode (`0600`) applied to stored content-addressed blobs at rest.
 #[cfg(unix)]
 const BLOB_FILE_MODE: u32 = 0o600;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Local filesystem implementation of [`BlobStore`].
 #[derive(Debug, Clone)]
@@ -65,22 +62,19 @@ impl BlobStore for LocalBlobStore {
         if target.is_file() {
             return Ok(digest);
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = target.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
+        let parent = target.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".blob.tmp.");
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(BLOB_FILE_MODE);
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(BLOB_FILE_MODE));
         }
-        let mut handle = opts.open(&tmp)?;
-        handle.write_all(bytes)?;
-        drop(handle);
-        fs::rename(&tmp, &target)?;
+        let mut tmp = builder.tempfile_in(parent)?;
+        tmp.write_all(bytes)?;
+        tmp.flush()?;
+        tmp.persist(&target).map_err(|err| err.error)?;
         Ok(digest)
     }
 

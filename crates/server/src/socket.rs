@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use yunta_domain::event::Surface;
@@ -51,10 +51,7 @@ impl DaemonLockMetadata {
     /// Captures lock metadata for the current process with optional build fingerprint and exe path.
     #[must_use]
     pub fn current(build_id: Option<String>, exe_path: Option<String>) -> Self {
-        let started_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-            .unwrap_or(0);
+        let started_at_ms = jiff::Timestamp::now().as_millisecond();
         Self {
             pid: std::process::id(),
             build_id,

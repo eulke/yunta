@@ -6,6 +6,8 @@
 
 use std::collections::BTreeSet;
 
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -78,84 +80,208 @@ pub enum FlakeDiagnosis {
     },
 }
 
-/// Parses a JUnit XML document (`<testsuites>` / `<testsuite>` / `<testcase>`) without
-/// external XML dependencies.
+/// Parses a JUnit XML document (`<testsuites>` / `<testsuite>` / `<testcase>`) using
+/// `quick-xml`, respecting element nesting (so `<error>` / `<failure>` inside `<system-out>`
+/// never trigger false failures) and decoding CDATA and XML entities.
 pub fn parse_junit_xml(xml: &str) -> Result<JunitReport, JunitParseError> {
     let trimmed = xml.trim();
     if trimmed.is_empty() {
         return Err(JunitParseError::Empty);
     }
-    if !trimmed.contains("<testsuite") && !trimmed.contains("<testcase") {
+
+    let mut reader = Reader::from_str(trimmed);
+    reader.config_mut().check_end_names = true;
+
+    let mut cases = Vec::new();
+    let mut failing_ids = BTreeSet::new();
+    let mut suite_stack: Vec<String> = Vec::new();
+    let mut saw_junit_root = false;
+    let mut depth: usize = 0;
+
+    struct ActiveTestCase {
+        case: JunitTestCase,
+        depth: usize,
+    }
+    let mut active_case: Option<ActiveTestCase> = None;
+    let mut capturing_failure_text = false;
+    let mut failure_text_buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let tag_name = e.name();
+                let tag = tag_name.as_ref();
+                if tag == "testsuites" && active_case.is_none() {
+                    saw_junit_root = true;
+                } else if tag == "testsuite" && active_case.is_none() {
+                    saw_junit_root = true;
+                    let suite_name = attr_value(&e, "name")?
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            suite_stack
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| "default".to_string())
+                        });
+                    suite_stack.push(suite_name);
+                } else if tag == "testcase" && active_case.is_none() {
+                    saw_junit_root = true;
+                    let current_suite = suite_stack
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    let classname =
+                        attr_value(&e, "classname")?.unwrap_or_else(|| current_suite.clone());
+                    let test_name = attr_value(&e, "name")?.ok_or_else(|| {
+                        JunitParseError::MalformedXml(
+                            "`<testcase>` missing `name` attribute".to_string(),
+                        )
+                    })?;
+                    active_case = Some(ActiveTestCase {
+                        case: JunitTestCase {
+                            suite: current_suite,
+                            classname,
+                            name: test_name,
+                            failed: false,
+                            failure_message: None,
+                        },
+                        depth,
+                    });
+                } else if (tag == "failure" || tag == "error")
+                    && active_case.as_ref().is_some_and(|ac| depth == ac.depth + 1)
+                {
+                    if let Some(ac) = active_case.as_mut() {
+                        ac.case.failed = true;
+                        if ac.case.failure_message.is_none() {
+                            if let Some(msg) =
+                                attr_value(&e, "message")?.filter(|s| !s.trim().is_empty())
+                            {
+                                ac.case.failure_message = Some(msg);
+                            } else {
+                                capturing_failure_text = true;
+                                failure_text_buf.clear();
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let tag_name = e.name();
+                let tag = tag_name.as_ref();
+                if (tag == "testsuites" || tag == "testsuite") && active_case.is_none() {
+                    saw_junit_root = true;
+                } else if tag == "testcase" && active_case.is_none() {
+                    saw_junit_root = true;
+                    let current_suite = suite_stack
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    let classname =
+                        attr_value(&e, "classname")?.unwrap_or_else(|| current_suite.clone());
+                    let test_name = attr_value(&e, "name")?.ok_or_else(|| {
+                        JunitParseError::MalformedXml(
+                            "`<testcase>` missing `name` attribute".to_string(),
+                        )
+                    })?;
+                    cases.push(JunitTestCase {
+                        suite: current_suite,
+                        classname,
+                        name: test_name,
+                        failed: false,
+                        failure_message: None,
+                    });
+                } else if (tag == "failure" || tag == "error")
+                    && active_case.as_ref().is_some_and(|ac| depth == ac.depth)
+                {
+                    if let Some(ac) = active_case.as_mut() {
+                        ac.case.failed = true;
+                        if ac.case.failure_message.is_none() {
+                            let msg = attr_value(&e, "message")?
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "test failure".to_string());
+                            ac.case.failure_message = Some(msg);
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if capturing_failure_text {
+                    failure_text_buf.push_str(t.as_ref());
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let resolved: std::borrow::Cow<'_, str> = if let Some(ch) =
+                    r.resolve_char_ref().map_err(|err| {
+                        JunitParseError::MalformedXml(format!("invalid character reference: {err}"))
+                    })? {
+                    std::borrow::Cow::Owned(ch.to_string())
+                } else if let Some(ent) = quick_xml::escape::resolve_xml_entity(r.as_ref()) {
+                    std::borrow::Cow::Borrowed(ent)
+                } else {
+                    return Err(JunitParseError::MalformedXml(format!(
+                        "unknown XML entity `&{};`",
+                        r.as_ref()
+                    )));
+                };
+                if capturing_failure_text {
+                    failure_text_buf.push_str(&resolved);
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if capturing_failure_text {
+                    failure_text_buf.push_str(c.as_ref());
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag_name = e.name();
+                let tag = tag_name.as_ref();
+                if capturing_failure_text && (tag == "failure" || tag == "error") {
+                    capturing_failure_text = false;
+                    if let Some(ac) = active_case.as_mut() {
+                        let text = failure_text_buf.trim();
+                        ac.case.failure_message = Some(if text.is_empty() {
+                            "test failure".to_string()
+                        } else {
+                            text.to_string()
+                        });
+                    }
+                    failure_text_buf.clear();
+                } else if tag == "testcase"
+                    && active_case.as_ref().is_some_and(|ac| ac.depth == depth)
+                {
+                    if let Some(mut ac) = active_case.take() {
+                        if ac.case.failed {
+                            if ac.case.failure_message.is_none() {
+                                ac.case.failure_message = Some("test failure".to_string());
+                            }
+                            failing_ids.insert(ac.case.canonical_id());
+                        }
+                        cases.push(ac.case);
+                    }
+                } else if tag == "testsuite" && active_case.is_none() {
+                    suite_stack.pop();
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => {
+                return Err(JunitParseError::MalformedXml(err.to_string()));
+            }
+        }
+    }
+
+    if depth != 0 || active_case.is_some() {
+        return Err(JunitParseError::MalformedXml(
+            "unclosed XML element".to_string(),
+        ));
+    }
+    if !saw_junit_root {
         return Err(JunitParseError::MalformedXml(
             "missing `<testsuite>` or `<testcase>` element".to_string(),
         ));
     }
-
-    let mut cases = Vec::new();
-    let mut failing_ids = BTreeSet::new();
-    let mut current_suite = "default".to_string();
-    let mut cursor = trimmed;
-
-    while let Some(open_idx) = cursor.find('<') {
-        cursor = cursor.get(open_idx..).unwrap_or("");
-        let Some(close_idx) = cursor.find('>') else {
-            return Err(JunitParseError::MalformedXml(
-                "unclosed tag `<`".to_string(),
-            ));
-        };
-        let tag = cursor.get(1..close_idx).unwrap_or("").trim();
-        cursor = cursor.get(close_idx + 1..).unwrap_or("");
-
-        if tag.starts_with('?') || tag.starts_with('!') || tag.starts_with('/') {
-            continue;
-        }
-        let self_closing = tag.ends_with('/');
-        let clean_tag = tag.trim_end_matches('/').trim();
-        let (name, attrs) = split_tag_name(clean_tag);
-
-        if name == "testsuite" {
-            if let Some(suite_name) = extract_attr(attrs, "name") {
-                if !suite_name.is_empty() {
-                    current_suite = suite_name;
-                }
-            }
-        } else if name == "testcase" {
-            let classname =
-                extract_attr(attrs, "classname").unwrap_or_else(|| current_suite.clone());
-            let test_name = extract_attr(attrs, "name").ok_or_else(|| {
-                JunitParseError::MalformedXml("`<testcase>` missing `name` attribute".to_string())
-            })?;
-            let (failed, failure_message) = if self_closing {
-                (false, None)
-            } else if let Some(end_idx) = cursor.find("</testcase>") {
-                let inner = cursor.get(..end_idx).unwrap_or("");
-                cursor = cursor.get(end_idx + "</testcase>".len()..).unwrap_or("");
-                let has_fail = inner.contains("<failure") || inner.contains("<error");
-                let msg = if has_fail {
-                    extract_failure_message(inner)
-                } else {
-                    None
-                };
-                (has_fail, msg)
-            } else {
-                return Err(JunitParseError::MalformedXml(
-                    "unclosed `<testcase>` element".to_string(),
-                ));
-            };
-            let tc = JunitTestCase {
-                suite: current_suite.clone(),
-                classname,
-                name: test_name,
-                failed,
-                failure_message,
-            };
-            if tc.failed {
-                failing_ids.insert(tc.canonical_id());
-            }
-            cases.push(tc);
-        }
-    }
-
     if cases.is_empty() {
         return Err(JunitParseError::ZeroTests);
     }
@@ -165,6 +291,19 @@ pub fn parse_junit_xml(xml: &str) -> Result<JunitReport, JunitParseError> {
         failing_ids,
         cases,
     })
+}
+
+fn attr_value(e: &BytesStart<'_>, key: &str) -> Result<Option<String>, JunitParseError> {
+    for attr in e.attributes() {
+        let attr = attr.map_err(|err| JunitParseError::MalformedXml(err.to_string()))?;
+        if attr.key.as_ref() == key {
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::default())
+                .map_err(|err| JunitParseError::MalformedXml(err.to_string()))?;
+            return Ok(Some(val.into_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// Classifies a red guard run against up to 3 fresh `base_sha` JUnit reports.
@@ -238,54 +377,6 @@ pub fn diagnose_stability_runs(pass_results: &[bool]) -> FlakeDiagnosis {
 /// the step must be pure or `repeatable: true`, and `attempt < max_attempts`.
 pub fn should_retry_infra_flake(repeatable: bool, attempt: u32, max_attempts: u32) -> bool {
     repeatable && attempt < max_attempts
-}
-
-fn split_tag_name(tag: &str) -> (&str, &str) {
-    match tag.find(char::is_whitespace) {
-        Some(idx) => (
-            tag.get(..idx).unwrap_or(tag),
-            tag.get(idx..).unwrap_or("").trim(),
-        ),
-        None => (tag, ""),
-    }
-}
-
-fn extract_attr(attrs: &str, key: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{key}={quote}");
-        let mut offset = 0;
-        while let Some(rel) = attrs.get(offset..)?.find(&needle) {
-            let start = offset + rel;
-            let boundary_ok = start == 0
-                || attrs
-                    .as_bytes()
-                    .get(start - 1)
-                    .is_some_and(u8::is_ascii_whitespace);
-            if boundary_ok {
-                let rest = attrs.get(start + needle.len()..)?;
-                if let Some(end) = rest.find(quote) {
-                    return Some(rest.get(..end)?.to_string());
-                }
-            }
-            offset = start + 1;
-        }
-    }
-    None
-}
-
-fn extract_failure_message(inner: &str) -> Option<String> {
-    for tag in ["<failure", "<error"] {
-        if let Some(idx) = inner.find(tag) {
-            let rest = inner.get(idx..)?;
-            let end = rest.find('>')?;
-            let attrs = rest.get(tag.len()..end)?;
-            if let Some(msg) = extract_attr(attrs, "message") {
-                return Some(msg);
-            }
-            return Some("test failure".to_string());
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -382,6 +473,63 @@ mod tests {
             false,
             0,
             DEFAULT_MAX_INFRA_RETRIES
+        ));
+    }
+
+    #[test]
+    fn quick_xml_handles_system_out_nested_error_tags_cdata_and_entities() {
+        let xml = r#"
+<testsuites>
+  <testsuite name="suite &amp; alpha">
+    <testcase classname="net::client" name="logs_error_tag_and_passes">
+      <system-out><![CDATA[harmless <error message="not a failure"/> and <failure>text</failure>]]></system-out>
+    </testcase>
+    <testcase classname="net::client" name="also_nested_element_in_stdout">
+      <system-out><error>printed xml</error></system-out>
+    </testcase>
+    <testcase classname="net::client" name="real_cdata_failure">
+      <failure><![CDATA[expected <ok> & got <err>]]></failure>
+    </testcase>
+    <testcase classname="net::client" name="entity_decoded_failure">
+      <failure message="">expected &lt;ok&gt; &amp; code &#x31;</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#;
+        let report = parse_junit_xml(xml).expect("valid junit xml");
+        assert_eq!(report.total_tests, 4);
+        assert_eq!(report.failing_ids.len(), 2);
+        assert!(report
+            .failing_ids
+            .contains("suite & alpha::net::client::real_cdata_failure"));
+        let failed_case = report
+            .cases
+            .iter()
+            .find(|c| c.name == "real_cdata_failure")
+            .unwrap();
+        assert_eq!(
+            failed_case.failure_message.as_deref(),
+            Some("expected <ok> & got <err>")
+        );
+        let entity_case = report
+            .cases
+            .iter()
+            .find(|c| c.name == "entity_decoded_failure")
+            .unwrap();
+        assert_eq!(
+            entity_case.failure_message.as_deref(),
+            Some("expected <ok> & code 1")
+        );
+
+        assert!(matches!(
+            parse_junit_xml("<testsuite><testcase name=\"x\"></testsuite>"),
+            Err(JunitParseError::MalformedXml(_))
+        ));
+        assert!(matches!(
+            parse_junit_xml(
+                "<testsuite><testcase name=\"x\"><failure>&bogus;</failure></testcase></testsuite>"
+            ),
+            Err(JunitParseError::MalformedXml(_))
         ));
     }
 }

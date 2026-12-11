@@ -725,14 +725,8 @@ fn build_gateway_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, Protoc
 
 fn build_upstream_url(endpoint: &str, path: &str) -> String {
     let trimmed = endpoint.trim().trim_end_matches('/');
-    let with_scheme = if let Some((scheme, rest)) = trimmed.split_once("://") {
-        if scheme.eq_ignore_ascii_case("https") {
-            format!("https://{rest}")
-        } else if scheme.eq_ignore_ascii_case("http") {
-            format!("http://{rest}")
-        } else {
-            trimmed.to_string()
-        }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
     } else {
         format!("http://{trimmed}")
     };
@@ -741,7 +735,24 @@ fn build_upstream_url(endpoint: &str, path: &str) -> String {
     } else {
         format!("/{path}")
     };
-    format!("{with_scheme}{norm_path}")
+    if let Ok(mut parsed) = url::Url::parse(&candidate) {
+        let base_path = parsed.path().trim_end_matches('/');
+        let (path_only, query) = match norm_path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (norm_path.as_str(), None),
+        };
+        let combined = if base_path.is_empty() {
+            path_only.to_string()
+        } else {
+            format!("{base_path}{path_only}")
+        };
+        parsed.set_path(&combined);
+        if let Some(q) = query {
+            parsed.set_query(Some(q));
+        }
+        return parsed.into();
+    }
+    format!("{candidate}{norm_path}")
 }
 
 fn extract_requested_max_tokens(

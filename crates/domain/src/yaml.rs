@@ -438,12 +438,12 @@ fn parse_scalar(text: &str, style: ScalarStyle) -> YamlValue {
     }
 }
 
-/// Parses a YAML string into a strongly typed document via `saphyr-parser` -> JSON -> `Deserialize`.
+/// Parses a YAML string into a strongly typed document via `serde-saphyr` after enforcing
+/// strict duplicate-key and alias validation.
 pub fn parse_typed_document<T: serde::de::DeserializeOwned>(src: &str) -> Result<T, YamlError> {
     let node = parse_yaml(src)?;
     let span = node.span;
-    let json = node.to_json();
-    serde_json::from_value(json).map_err(|err| {
+    serde_saphyr::from_str(src).map_err(|err| {
         YamlError::at(
             "shape",
             span,

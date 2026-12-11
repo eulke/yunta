@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_with::{serde_as, OneOrMany};
 use thiserror::Error;
 
 /// Minimum precedence reserved exclusively for organization-required sources.
@@ -285,118 +286,149 @@ pub fn compile_knowledge(
     })
 }
 
-/// Parses optional YAML frontmatter (`---\n...\n---\n`) from a Markdown document,
-/// returning `(metadata, body)`.
+/// Parses optional YAML frontmatter (`---\n...\n---\n` or CRLF) from a Markdown document
+/// using `serde-saphyr`, returning `(metadata, body)`. Malformed or unclosed frontmatter fails
+/// closed (`AllowedProjects` with empty `allowed_projects`) rather than widening visibility.
 #[must_use]
 pub fn parse_frontmatter(raw: &str) -> (KnowledgeMetadata, String) {
-    let Some(rest) = raw.strip_prefix("---\n") else {
-        return (KnowledgeMetadata::default(), raw.to_string());
-    };
-    let Some(end) = rest.find("\n---\n") else {
-        return (KnowledgeMetadata::default(), raw.to_string());
-    };
-    let header = rest.get(..end).unwrap_or("");
-    let body = rest.get(end + 5..).unwrap_or("");
-    let meta = parse_simple_meta(header);
-    (meta, body.to_string())
+    match parse_frontmatter_checked(raw) {
+        Ok(res) => res,
+        Err((meta, body)) => (meta, body),
+    }
 }
 
-/// Parses a pure `_index.yaml` metadata file (no `---` delimiters).
+/// Parses optional YAML frontmatter and distinguishes valid documents (`Ok`) from malformed or
+/// unclosed frontmatter (`Err((fail_closed_metadata, body))`).
+pub fn parse_frontmatter_checked(
+    raw: &str,
+) -> Result<(KnowledgeMetadata, String), (KnowledgeMetadata, String)> {
+    let Some(first_nl) = raw.find('\n') else {
+        return Ok((KnowledgeMetadata::default(), raw.to_string()));
+    };
+    let first_line = raw.get(..first_nl).unwrap_or("");
+    let first_trimmed = first_line
+        .strip_suffix('\r')
+        .unwrap_or(first_line)
+        .trim_end_matches([' ', '\t']);
+    if first_trimmed != "---" {
+        return Ok((KnowledgeMetadata::default(), raw.to_string()));
+    }
+
+    let header_start = first_nl + 1;
+    let mut cursor = header_start;
+    while cursor <= raw.len() {
+        let rest = raw.get(cursor..).unwrap_or("");
+        let (line_len, has_nl) = match rest.find('\n') {
+            Some(pos) => (pos, true),
+            None => (rest.len(), false),
+        };
+        let line = rest.get(..line_len).unwrap_or("");
+        let line_trimmed = line
+            .strip_suffix('\r')
+            .unwrap_or(line)
+            .trim_end_matches([' ', '\t']);
+        if line_trimmed == "---" {
+            let header = raw.get(header_start..cursor).unwrap_or("");
+            let body_start = if has_nl {
+                cursor + line_len + 1
+            } else {
+                raw.len()
+            };
+            let body = raw.get(body_start..).unwrap_or("").to_string();
+            return match parse_yaml_meta_checked(header) {
+                Ok(meta) => Ok((meta, body)),
+                Err(()) => Err((fail_closed_metadata(), body)),
+            };
+        }
+        if !has_nl {
+            break;
+        }
+        cursor += line_len + 1;
+    }
+
+    // Opening `---` without a closing delimiter fails closed rather than widening to AllAuthorized.
+    Err((fail_closed_metadata(), String::new()))
+}
+
+/// Parses a pure `_index.yaml` metadata file (no `---` delimiters) using `serde-saphyr`.
+/// Malformed YAML fails closed (`AllowedProjects` with empty `allowed_projects`).
 #[must_use]
 pub fn parse_index_yaml(raw: &str) -> KnowledgeMetadata {
-    parse_simple_meta(raw)
+    parse_yaml_meta(raw)
 }
 
-fn parse_simple_meta(raw: &str) -> KnowledgeMetadata {
-    let mut meta = KnowledgeMetadata::default();
-    let mut in_applies = false;
-    let mut in_allowed_projects = false;
-    let mut current_applies_key: Option<String> = None;
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-        if indent == 0 {
-            in_applies = trimmed == "applies_when:";
-            in_allowed_projects = trimmed == "allowed_projects:";
-            current_applies_key = None;
-            if in_applies || in_allowed_projects {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                let val = v.trim().trim_matches('"');
-                match k.trim() {
-                    "mode" => {
-                        meta.mode = match val {
-                            "inject" => Some(KnowledgeMode::Inject),
-                            "on_demand" => Some(KnowledgeMode::OnDemand),
-                            "both" => Some(KnowledgeMode::Both),
-                            _ => None,
-                        };
-                    }
-                    "visibility" if val == "allowed_projects" => {
-                        meta.visibility = KnowledgeVisibility::AllowedProjects;
-                    }
-                    "allowed_projects" => {
-                        meta.allowed_projects = parse_list_val(val);
-                    }
-                    "area" if !val.is_empty() => {
-                        meta.area = Some(val.to_string());
-                    }
-                    _ => {}
-                }
-            }
-        } else if in_allowed_projects {
-            if let Some(item) = trimmed.strip_prefix('-') {
-                let val = item.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() {
-                    meta.allowed_projects.push(val.to_string());
-                }
-            }
-        } else if in_applies {
-            if let Some(item) = trimmed.strip_prefix('-') {
-                if let Some(ref key) = current_applies_key {
-                    let val = item.trim().trim_matches('"').trim_matches('\'');
-                    if !val.is_empty() {
-                        meta.applies_when
-                            .entry(key.clone())
-                            .or_default()
-                            .push(val.to_string());
-                    }
-                }
-            } else if let Some((k, v)) = trimmed.split_once(':') {
-                let key = k.trim().to_string();
-                let vals = parse_list_val(v.trim());
-                current_applies_key = Some(key.clone());
-                meta.applies_when.insert(key, vals);
-            }
-        }
-    }
-    meta
+#[serde_as]
+#[derive(Debug, Default, Deserialize)]
+struct RawKnowledgeMetadata {
+    #[serde(default)]
+    mode: Option<KnowledgeMode>,
+    #[serde(default)]
+    visibility: Option<KnowledgeVisibility>,
+    #[serde(default)]
+    #[serde_as(as = "OneOrMany<_>")]
+    allowed_projects: Vec<String>,
+    #[serde(default)]
+    #[serde_as(as = "BTreeMap<_, OneOrMany<_>>")]
+    applies_when: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    area: Option<String>,
 }
 
-fn parse_list_val(raw: &str) -> Vec<String> {
-    let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        inner
-            .split(',')
-            .map(|item| item.trim().trim_matches('"').trim_matches('\'').to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        let single = trimmed.trim_matches('"').trim_matches('\'');
-        if single.is_empty() {
-            Vec::new()
-        } else {
-            vec![single.to_string()]
-        }
+fn fail_closed_metadata() -> KnowledgeMetadata {
+    KnowledgeMetadata {
+        mode: None,
+        visibility: KnowledgeVisibility::AllowedProjects,
+        allowed_projects: Vec::new(),
+        applies_when: BTreeMap::new(),
+        area: None,
     }
 }
 
-fn project_matches(pattern: &str, project_id: &str) -> bool {
+fn parse_yaml_meta(raw: &str) -> KnowledgeMetadata {
+    parse_yaml_meta_checked(raw).unwrap_or_else(|()| fail_closed_metadata())
+}
+
+fn parse_yaml_meta_checked(raw: &str) -> Result<KnowledgeMetadata, ()> {
+    let has_content = raw.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    if !has_content {
+        return Ok(KnowledgeMetadata::default());
+    }
+    let parsed = serde_saphyr::from_str::<RawKnowledgeMetadata>(raw).map_err(|_| ())?;
+    let area = parsed.area.filter(|s| !s.trim().is_empty());
+    let allowed_projects = parsed
+        .allowed_projects
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let applies_when = parsed
+        .applies_when
+        .into_iter()
+        .map(|(k, vals)| {
+            let cleaned: Vec<String> = vals
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (k, cleaned)
+        })
+        .collect();
+    Ok(KnowledgeMetadata {
+        mode: parsed.mode,
+        visibility: parsed.visibility.unwrap_or_default(),
+        allowed_projects,
+        applies_when,
+        area,
+    })
+}
+
+/// Returns `true` if `project_id` matches a knowledge `allowed_projects` pattern
+/// (`"*"`, `"org/*"`, or exact match).
+#[must_use]
+pub fn project_matches(pattern: &str, project_id: &str) -> bool {
     if let Some(prefix) = pattern.strip_suffix("/*") {
         project_id == prefix || project_id.starts_with(&format!("{prefix}/"))
     } else {
@@ -527,5 +559,31 @@ mod tests {
         assert_eq!(compiled.injected_docs, vec!["team:a-guide.md"]);
         assert_eq!(compiled.on_demand_docs, vec!["team:z-large.md"]);
         assert!(!compiled.markdown.contains("Restricted payments rules."));
+    }
+
+    #[test]
+    fn frontmatter_handles_mixed_eol_empty_trailing_spaces_and_fails_closed_on_unclosed() {
+        // LF frontmatter followed by CRLF divider in body must stop at first closing `---`.
+        let mixed = "---\nvisibility: allowed_projects\nallowed_projects: [acme/pay]\n---\nLine 1\r\n---\r\nLine 2\n";
+        let (meta, body) = parse_frontmatter(mixed);
+        assert_eq!(meta.visibility, KnowledgeVisibility::AllowedProjects);
+        assert_eq!(meta.allowed_projects, vec!["acme/pay"]);
+        assert_eq!(body, "Line 1\r\n---\r\nLine 2\n");
+
+        // Empty frontmatter with trailing spaces on closing delimiter.
+        let empty = "---\n---   \nBody text\n";
+        let (meta_empty, body_empty) = parse_frontmatter(empty);
+        assert_eq!(meta_empty.visibility, KnowledgeVisibility::AllAuthorized);
+        assert_eq!(body_empty, "Body text\n");
+
+        // Unclosed frontmatter fails closed (never AllAuthorized).
+        let unclosed = "---\nvisibility: allowed_projects\nallowed_projects: [acme/pay]\nno close";
+        let (meta_unclosed, body_unclosed) = parse_frontmatter(unclosed);
+        assert_eq!(
+            meta_unclosed.visibility,
+            KnowledgeVisibility::AllowedProjects
+        );
+        assert!(meta_unclosed.allowed_projects.is_empty());
+        assert!(body_unclosed.is_empty());
     }
 }

@@ -273,11 +273,7 @@ pub fn find_bwrap() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("bwrap"))
-            .find(|p| p.is_file())
-    })
+    which::which("bwrap").ok()
 }
 
 fn path_str(p: &Path) -> String {

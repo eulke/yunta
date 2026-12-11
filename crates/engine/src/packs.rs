@@ -8,7 +8,7 @@ use yunta_domain::document::{
     AcceptedCapabilities, LockedPack, PackManifest, PackOrigin, PacksLock,
 };
 use yunta_domain::id::Digest;
-use yunta_domain::yaml::{parse_yaml, YamlValue};
+use yunta_domain::yaml::parse_yaml;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::PackSummary;
 
@@ -128,7 +128,8 @@ impl PackManager {
                 )
             })?;
         }
-        copy_dir_recursive(source_dir, &dst)?;
+        copy_dir_recursive(source_dir, &dst)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
         let digest_hex = hash_directory(&dst)?;
         let digest = Digest::parse(format!("sha256:{digest_hex}"))
@@ -277,9 +278,30 @@ impl PackManager {
         }
         std::fs::create_dir_all(dst.join("workflows"))
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-        let manifest = format!(
-            "name: {name}\npublisher: local\nversion: 0.1.0\ndescription: Custom workflow pack\nlicense: Apache-2.0\ncontents:\n  workflows: []\n"
-        );
+        #[derive(serde::Serialize)]
+        struct ScaffoldContents {
+            workflows: Vec<String>,
+        }
+        #[derive(serde::Serialize)]
+        struct ScaffoldManifest<'a> {
+            name: &'a str,
+            publisher: &'a str,
+            version: &'a str,
+            description: &'a str,
+            license: &'a str,
+            contents: ScaffoldContents,
+        }
+        let manifest = serde_saphyr::to_string(&ScaffoldManifest {
+            name,
+            publisher: "local",
+            version: "0.1.0",
+            description: "Custom workflow pack",
+            license: "Apache-2.0",
+            contents: ScaffoldContents {
+                workflows: Vec::new(),
+            },
+        })
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
         std::fs::write(dst.join("pack.yaml"), manifest)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
         Ok(dst)
@@ -437,69 +459,63 @@ impl PackManager {
     }
 }
 
-fn yaml_to_json(node: &yunta_domain::yaml::YamlNode) -> serde_json::Value {
-    match &node.value {
-        YamlValue::Null => serde_json::Value::Null,
-        YamlValue::Bool(b) => serde_json::Value::Bool(*b),
-        YamlValue::Int(i) => serde_json::json!(i),
-        YamlValue::String(s) => serde_json::Value::String(s.clone()),
-        YamlValue::Sequence(items) => {
-            serde_json::Value::Array(items.iter().map(yaml_to_json).collect())
-        }
-        YamlValue::Mapping(entries) => {
-            let mut map = serde_json::Map::new();
-            for (k, (_, v)) in entries {
-                map.insert(k.clone(), yaml_to_json(v));
-            }
-            serde_json::Value::Object(map)
-        }
-    }
-}
-
 fn load_manifest(path: &Path) -> Result<PackManifest, ProtocolError> {
     let raw = std::fs::read_to_string(path)
         .map_err(|_| ProtocolError::not_found("pack.yaml", &path.display().to_string()))?;
-    let root =
-        parse_yaml(&raw).map_err(|e| ProtocolError::invalid("pack_manifest", e.to_string()))?;
-    let json = yaml_to_json(&root);
-    serde_json::from_value(json)
+    // Reject duplicate keys, anchors, and aliases uniformly across Yunta YAML documents.
+    parse_yaml(&raw).map_err(|e| ProtocolError::invalid("pack_manifest", e.to_string()))?;
+    serde_saphyr::from_str(&raw)
         .map_err(|e| ProtocolError::invalid("pack_manifest", format!("invalid pack.yaml: {e}")))
 }
 
 fn collect_relative_files(root: &Path) -> Result<Vec<String>, ProtocolError> {
     let mut out = Vec::new();
-    walk_rel(root, root, &mut out)?;
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
     out.sort();
     Ok(out)
 }
 
-fn walk_rel(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), ProtocolError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            walk_rel(root, &p, out)?;
-        } else if let Ok(rel) = p.strip_prefix(root) {
-            out.push(rel.to_string_lossy().replace('\\', "/"));
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in walkdir::WalkDir::new(src).follow_links(false) {
+        let entry = entry.map_err(|err| {
+            err.into_io_error()
+                .unwrap_or_else(|| std::io::Error::other("walkdir error"))
+        })?;
+        if entry.file_type().is_symlink() {
+            continue;
         }
-    }
-    Ok(())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), ProtocolError> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-    let entries = std::fs::read_dir(src)
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-    for entry in entries.flatten() {
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to)
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+        let rel = entry
+            .path()
+            .strip_prefix(src)
+            .map_err(std::io::Error::other)?;
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // `reflink_or_copy` fails with `AlreadyExists` when `target` is already present
+            // (for example on repeated `Engine::backup` into an existing directory).
+            match std::fs::remove_file(&target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            reflink_copy::reflink_or_copy(entry.path(), &target)?;
         }
     }
     Ok(())
@@ -517,4 +533,40 @@ fn hash_directory(root: &Path) -> Result<String, ProtocolError> {
         acc.push(0);
     }
     Ok(sha256_hex(&acc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_walkers_ignore_symlink_directory_loops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("pack");
+        let dst = tmp.path().join("copied");
+        std::fs::create_dir_all(src.join("workflows")).unwrap();
+        std::fs::write(
+            src.join("pack.yaml"),
+            "name: demo\npublisher: acme\nversion: 1.0.0\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("workflows/run.yaml"), "version: 1\n").unwrap();
+        std::os::unix::fs::symlink(&src, src.join("loop")).unwrap();
+
+        let files = collect_relative_files(&src).unwrap();
+        assert_eq!(files, vec!["pack.yaml", "workflows/run.yaml"]);
+
+        copy_dir_recursive(&src, &dst).unwrap();
+        assert!(dst.join("pack.yaml").is_file());
+        assert!(dst.join("workflows/run.yaml").is_file());
+        assert!(!dst.join("loop").exists());
+
+        // Repeated copy into an existing destination must overwrite cleanly (no AlreadyExists).
+        std::fs::write(src.join("workflows/run.yaml"), "version: 1\n# updated\n").unwrap();
+        copy_dir_recursive(&src, &dst).unwrap();
+        assert!(std::fs::read_to_string(dst.join("workflows/run.yaml"))
+            .unwrap()
+            .contains("# updated"));
+    }
 }

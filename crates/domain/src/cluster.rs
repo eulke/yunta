@@ -252,58 +252,180 @@ pub fn generate_k8s_environment_manifests(
     allowed_registries: &[String],
 ) -> Result<K8sEnvironmentManifests, EnvValidationError> {
     validate_environment_spec(spec, allowed_registries)?;
-    let safe_run: String = run_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .take(24)
-        .collect();
-    let safe_env: String = spec
-        .name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .take(24)
-        .collect();
+    /// Maximum length per DNS label segment for generated Kubernetes namespace names.
+    const MAX_K8S_LABEL_PART_LEN: usize = 24;
+    let safe_run = crate::expr::slugify(run_id, MAX_K8S_LABEL_PART_LEN);
+    let safe_env = crate::expr::slugify(&spec.name, MAX_K8S_LABEL_PART_LEN);
     let namespace = format!("yunta-env-{safe_run}-{safe_env}");
 
-    let namespace_yaml = format!(
-        "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: \"{namespace}\"\n  labels:\n    pod-security.kubernetes.io/enforce: \"restricted\"\n    com.yunta.run: \"{run_id}\"\n    com.yunta.env: \"{}\"\n",
-        spec.name
-    );
-
-    let network_policy_yaml = format!(
-        "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: yunta-default-deny-egress\n  namespace: \"{namespace}\"\nspec:\n  podSelector: {{}}\n  policyTypes:\n    - Egress\n  egress: []\n"
-    );
-
-    let mut pod_yaml = format!(
-        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: yunta-stack\n  namespace: \"{namespace}\"\n  labels:\n    com.yunta.run: \"{run_id}\"\n    com.yunta.env: \"{}\"\nspec:\n  automountServiceAccountToken: false\n  securityContext:\n    runAsNonRoot: true\n    seccompProfile:\n      type: RuntimeDefault\n  containers:\n",
-        spec.name
-    );
-    for (svc_name, svc) in &spec.services {
-        pod_yaml.push_str(&format!("    - name: {svc_name}\n"));
-        pod_yaml.push_str(&format!("      image: \"{}\"\n", svc.image));
-        pod_yaml.push_str("      securityContext:\n");
-        pod_yaml.push_str("        allowPrivilegeEscalation: false\n");
-        pod_yaml.push_str("        capabilities:\n");
-        pod_yaml.push_str("          drop: [\"ALL\"]\n");
-        pod_yaml.push_str("      ports:\n");
-        pod_yaml.push_str(&format!("        - containerPort: {}\n", svc.port));
-        pod_yaml.push_str("      resources:\n");
-        pod_yaml.push_str("        limits:\n");
-        pod_yaml.push_str(&format!("          cpu: \"{}\"\n", svc.resources.cpu));
-        pod_yaml.push_str(&format!("          memory: \"{}\"\n", svc.resources.memory));
+    #[derive(Serialize)]
+    struct K8sMetadata<'a> {
+        name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<&'a str>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        labels: BTreeMap<&'static str, &'a str>,
     }
+    #[derive(Serialize)]
+    struct K8sNamespace<'a> {
+        #[serde(rename = "apiVersion")]
+        api_version: &'static str,
+        kind: &'static str,
+        metadata: K8sMetadata<'a>,
+    }
+    #[derive(Serialize)]
+    struct K8sNetworkPolicySpec {
+        #[serde(rename = "podSelector")]
+        pod_selector: BTreeMap<String, String>,
+        #[serde(rename = "policyTypes")]
+        policy_types: Vec<&'static str>,
+        egress: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct K8sNetworkPolicy<'a> {
+        #[serde(rename = "apiVersion")]
+        api_version: &'static str,
+        kind: &'static str,
+        metadata: K8sMetadata<'a>,
+        spec: K8sNetworkPolicySpec,
+    }
+    #[derive(Serialize)]
+    struct K8sSeccompProfile {
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
+    #[derive(Serialize)]
+    struct K8sPodSecurityContext {
+        #[serde(rename = "runAsNonRoot")]
+        run_as_non_root: bool,
+        #[serde(rename = "seccompProfile")]
+        seccomp_profile: K8sSeccompProfile,
+    }
+    #[derive(Serialize)]
+    struct K8sCapabilities {
+        drop: Vec<&'static str>,
+    }
+    #[derive(Serialize)]
+    struct K8sContainerSecurityContext {
+        #[serde(rename = "allowPrivilegeEscalation")]
+        allow_privilege_escalation: bool,
+        capabilities: K8sCapabilities,
+    }
+    #[derive(Serialize)]
+    struct K8sContainerPort {
+        #[serde(rename = "containerPort")]
+        container_port: u16,
+    }
+    #[derive(Serialize)]
+    struct K8sResourceLimits<'a> {
+        cpu: &'a str,
+        memory: &'a str,
+    }
+    #[derive(Serialize)]
+    struct K8sResources<'a> {
+        limits: K8sResourceLimits<'a>,
+    }
+    #[derive(Serialize)]
+    struct K8sContainer<'a> {
+        name: &'a str,
+        image: &'a str,
+        #[serde(rename = "securityContext")]
+        security_context: K8sContainerSecurityContext,
+        ports: Vec<K8sContainerPort>,
+        resources: K8sResources<'a>,
+    }
+    #[derive(Serialize)]
+    struct K8sPodSpec<'a> {
+        #[serde(rename = "automountServiceAccountToken")]
+        automount_service_account_token: bool,
+        #[serde(rename = "securityContext")]
+        security_context: K8sPodSecurityContext,
+        containers: Vec<K8sContainer<'a>>,
+    }
+    #[derive(Serialize)]
+    struct K8sPod<'a> {
+        #[serde(rename = "apiVersion")]
+        api_version: &'static str,
+        kind: &'static str,
+        metadata: K8sMetadata<'a>,
+        spec: K8sPodSpec<'a>,
+    }
+
+    let mut ns_labels = BTreeMap::new();
+    ns_labels.insert("pod-security.kubernetes.io/enforce", "restricted");
+    ns_labels.insert("com.yunta.run", run_id);
+    ns_labels.insert("com.yunta.env", spec.name.as_str());
+    let namespace_yaml = serde_saphyr::to_string(&K8sNamespace {
+        api_version: "v1",
+        kind: "Namespace",
+        metadata: K8sMetadata {
+            name: &namespace,
+            namespace: None,
+            labels: ns_labels,
+        },
+    })
+    .unwrap_or_default();
+
+    let network_policy_yaml = serde_saphyr::to_string(&K8sNetworkPolicy {
+        api_version: "networking.k8s.io/v1",
+        kind: "NetworkPolicy",
+        metadata: K8sMetadata {
+            name: "yunta-default-deny-egress",
+            namespace: Some(&namespace),
+            labels: BTreeMap::new(),
+        },
+        spec: K8sNetworkPolicySpec {
+            pod_selector: BTreeMap::new(),
+            policy_types: vec!["Egress"],
+            egress: Vec::new(),
+        },
+    })
+    .unwrap_or_default();
+
+    let mut pod_labels = BTreeMap::new();
+    pod_labels.insert("com.yunta.run", run_id);
+    pod_labels.insert("com.yunta.env", spec.name.as_str());
+    let containers = spec
+        .services
+        .iter()
+        .map(|(svc_name, svc)| K8sContainer {
+            name: svc_name.as_str(),
+            image: svc.image.as_str(),
+            security_context: K8sContainerSecurityContext {
+                allow_privilege_escalation: false,
+                capabilities: K8sCapabilities { drop: vec!["ALL"] },
+            },
+            ports: vec![K8sContainerPort {
+                container_port: svc.port,
+            }],
+            resources: K8sResources {
+                limits: K8sResourceLimits {
+                    cpu: svc.resources.cpu.as_str(),
+                    memory: svc.resources.memory.as_str(),
+                },
+            },
+        })
+        .collect();
+    let pod_yaml = serde_saphyr::to_string(&K8sPod {
+        api_version: "v1",
+        kind: "Pod",
+        metadata: K8sMetadata {
+            name: "yunta-stack",
+            namespace: Some(&namespace),
+            labels: pod_labels,
+        },
+        spec: K8sPodSpec {
+            automount_service_account_token: false,
+            security_context: K8sPodSecurityContext {
+                run_as_non_root: true,
+                seccomp_profile: K8sSeccompProfile {
+                    kind: "RuntimeDefault",
+                },
+            },
+            containers,
+        },
+    })
+    .unwrap_or_default();
 
     Ok(K8sEnvironmentManifests {
         namespace,
@@ -417,10 +539,13 @@ mod tests {
             services,
         };
         let m = generate_k8s_environment_manifests("RUN1", &spec, &["ghcr.io".into()]).unwrap();
-        assert!(m
-            .namespace_yaml
-            .contains("pod-security.kubernetes.io/enforce: \"restricted\""));
-        assert!(m.network_policy_yaml.contains("egress: []"));
+        let ns_doc: serde_json::Value = serde_saphyr::from_str(&m.namespace_yaml).unwrap();
+        assert_eq!(
+            ns_doc["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],
+            "restricted"
+        );
+        let net_doc: serde_json::Value = serde_saphyr::from_str(&m.network_policy_yaml).unwrap();
+        assert_eq!(net_doc["spec"]["egress"], serde_json::json!([]));
         assert!(m.pod_yaml.contains("runAsNonRoot: true"));
         assert!(m.pod_yaml.contains("allowPrivilegeEscalation: false"));
         assert!(!m.pod_yaml.contains("docker.sock"));
