@@ -42,6 +42,10 @@ pub fn project_run_view(
     let mut deliveries: Vec<DeliveryView> = Vec::new();
     let mut trees_map: BTreeMap<String, TreeView> = BTreeMap::new();
     let mut pr_view: Option<PullRequestView> = None;
+    let mut lost_worker: Option<String> = None;
+    let mut resumed_worker: Option<String> = None;
+    let mut checkpoint_digest: Option<String> = None;
+    let mut interrupted_non_repeatable = false;
 
     for ev in events {
         state = fold(state, ev);
@@ -243,6 +247,22 @@ pub fn project_run_view(
                     pr.state = st.clone();
                 }
             }
+            EventBody::WorkerLost {
+                worker_id, cause, ..
+            } => {
+                lost_worker = Some(worker_id.to_string());
+                if cause.contains("non_repeatable") || cause.contains("external") {
+                    interrupted_non_repeatable = true;
+                }
+            }
+            EventBody::WorkerLeased { worker_id, .. } => {
+                if lost_worker.is_some() {
+                    resumed_worker = Some(worker_id.to_string());
+                }
+            }
+            EventBody::CheckpointSaved { digest } => {
+                checkpoint_digest = Some(digest.to_string());
+            }
             _ => {}
         }
     }
@@ -333,6 +353,12 @@ pub fn project_run_view(
         delivery: deliveries,
         pull_request: pr_view,
         receipt: state.receipt,
+        worker_recovery: lost_worker.map(|lost| yunta_protocol::views::WorkerRecoveryView {
+            lost_worker: lost,
+            resumed_worker: resumed_worker.unwrap_or_else(|| "pending".to_string()),
+            checkpoint_digest: checkpoint_digest.unwrap_or_else(|| "none".to_string()),
+            interrupted_non_repeatable,
+        }),
     }
 }
 

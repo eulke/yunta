@@ -373,13 +373,30 @@ pub(super) async fn handle_events(ctx: &CommandCtx<'_>, args: EventsArgs) -> Cli
 }
 
 pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliOutput {
-    let run_suffix = run.map(|id| format!("#/runs/{id}")).unwrap_or_default();
+    if let Some(server) = ctx.flags.server.as_deref() {
+        let base = if server.starts_with("http://") || server.starts_with("https://") {
+            server.trim_end_matches('/').to_string()
+        } else {
+            format!("https://{server}")
+        };
+        let target = match run {
+            Some(id) => format!("{base}/runs/{}", percent_encode_path_segment(id)),
+            None => format!("{base}/today"),
+        };
+        let proto = ProtocolError::refused(
+            "remote_web_uses_oidc",
+            format!(
+                "remote servers use browser OIDC login instead of local one-time web tokens; open {target} directly"
+            ),
+        );
+        return ctx.render_error(&proto);
+    }
     match ctx
         .invoke(
             Method::TokenCreate,
             json!({
                 "name": "web-open",
-                "role": "approver",
+                "role": "admin",
                 "purpose": "web",
             }),
         )
@@ -392,15 +409,64 @@ pub(super) async fn handle_open(ctx: &CommandCtx<'_>, run: Option<&str>) -> CliO
                     serde_json::to_string_pretty(&val).unwrap_or_default()
                 ));
             }
-            let tok = val.get("token").and_then(|v| v.as_str()).unwrap_or("");
-            let host = ctx.flags.server.as_deref().unwrap_or("127.0.0.1:8443");
-            let base = if host.starts_with("http://") || host.starts_with("https://") {
-                host.trim_end_matches('/').to_string()
+            let base_url = if let Some(web_url) = val.get("web_url").and_then(Value::as_str) {
+                web_url.to_string()
             } else {
-                format!("http://{host}")
+                let tok = val.get("token").and_then(Value::as_str).unwrap_or("");
+                format!("http://127.0.0.1:8443/?t={tok}")
             };
-            CliOutput::ok(format!("{base}/?token={tok}{run_suffix}\n"))
+            let url = match run {
+                Some(id) => format!("{base_url}&next=/runs/{}", percent_encode_path_segment(id)),
+                None => base_url,
+            };
+            if ctx.stream.stdout_tty && std::env::var_os("YUNTA_NO_BROWSER").is_none() {
+                open_in_system_browser(&url);
+            }
+            CliOutput::ok(format!("{url}\n"))
         }
         Err(err) => ctx.render_error(&err),
     }
+}
+
+fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn open_in_system_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // best-effort: launching the system browser is advisory; the URL is always printed.
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    drop(url);
 }

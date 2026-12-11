@@ -1,6 +1,7 @@
 //! Host-independent Surco interactive application for Yunta (`wasm32`-ready).
 //!
 //! Its map:
+//! - `controls`: Reusable interactive Surco pieces with stable [`surco_core::PartId`] addressing.
 //! - `intent`: Protocol-backed [`intent::Effect`] requests and incoming [`intent::News`] updates.
 //! - `plan_review`: Interactive Plan Review Desk state machine, note passage selection, and 2-step confirmation.
 //! - `editor`: Visual and keyboard workflow editor ([`editor::WorkflowEditorState`]) over span-preserving YAML edits.
@@ -10,6 +11,7 @@
 //! - `stories`: Seeded [`stories::ScreenStory`] catalog for guards, golden matrix checks, and frame benchmarks.
 
 pub mod app;
+pub mod controls;
 pub mod desktop_state;
 pub mod editor;
 pub mod intent;
@@ -103,6 +105,29 @@ mod tests {
                 scope: Some("project".into()),
             },
             Effect::ListKnowledgeSources,
+            Effect::GetMetricsSummary,
+            Effect::GetMetricsFlaky,
+            Effect::SearchKnowledge(yunta_protocol::methods::KnowledgeSearchParams {
+                query: "auth".into(),
+                ..Default::default()
+            }),
+            Effect::GetKnowledge(yunta_protocol::methods::KnowledgeGetParams {
+                source_id: "org".into(),
+                path: "README.md".into(),
+                start_line: None,
+                max_lines: None,
+                project_id: None,
+                actor_groups: Vec::new(),
+            }),
+            Effect::SyncKnowledge(Default::default()),
+            Effect::ListLearningProposals,
+            Effect::DismissLearningProposal(yunta_protocol::methods::LearningDismissParams {
+                proposal_id: "prop-1".into(),
+                cooldown_ms: None,
+            }),
+            Effect::GetMergeQueueStatus(Default::default()),
+            Effect::ListInitiatives,
+            Effect::ListProjects,
         ];
         for eff in sample_effects {
             let method = eff.method();
@@ -922,5 +947,791 @@ mod tests {
         assert_eq!(app.screen, ScreenId::Health);
         app.navigate_to_route("/health");
         assert_eq!(app.screen, ScreenId::Health);
+    }
+
+    fn collect_pick_parts(el: &surco_core::boxes::Element, out: &mut Vec<surco_core::PartId>) {
+        use surco_core::boxes::Element;
+        match el {
+            Element::Pick { part, content, .. } => {
+                out.push(part.clone());
+                collect_pick_parts(content, out);
+            }
+            Element::Stack { children, .. }
+            | Element::Grid { children, .. }
+            | Element::List {
+                items: children, ..
+            }
+            | Element::Stream { rows: children, .. } => {
+                for c in children {
+                    collect_pick_parts(c, out);
+                }
+            }
+            Element::Scroll { child, .. }
+            | Element::Panel { child, .. }
+            | Element::Group { child, .. }
+            | Element::Fold { body: child, .. } => {
+                collect_pick_parts(child, out);
+            }
+            Element::Memo { child, .. } => {
+                collect_pick_parts(child, out);
+            }
+            Element::Split {
+                primary, secondary, ..
+            } => {
+                collect_pick_parts(primary, out);
+                collect_pick_parts(secondary, out);
+            }
+            Element::SummaryStrip {
+                segments, table, ..
+            } => {
+                for s in segments {
+                    if let Some(p) = &s.part {
+                        out.push(p.clone());
+                    }
+                }
+                collect_pick_parts(table, out);
+            }
+            Element::Chart { table, .. } => {
+                collect_pick_parts(table, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_button_parts(el: &surco_core::boxes::Element, out: &mut Vec<surco_core::PartId>) {
+        use surco_core::boxes::Element;
+        match el {
+            Element::Button { part, .. } => out.push(part.clone()),
+            Element::Pick { content: child, .. }
+            | Element::Scroll { child, .. }
+            | Element::Panel { child, .. }
+            | Element::Group { child, .. }
+            | Element::Fold { body: child, .. } => {
+                collect_button_parts(child, out);
+            }
+            Element::Memo { child, .. } => {
+                collect_button_parts(child, out);
+            }
+            Element::Stack { children, .. }
+            | Element::Grid { children, .. }
+            | Element::List {
+                items: children, ..
+            }
+            | Element::Stream { rows: children, .. } => {
+                for c in children {
+                    collect_button_parts(c, out);
+                }
+            }
+            Element::Split {
+                primary, secondary, ..
+            } => {
+                collect_button_parts(primary, out);
+                collect_button_parts(secondary, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn find_pick_part(screen: &surco_core::Screen, leaf: &str) -> surco_core::PartId {
+        let sb = screen.boxes(&surco_core::Boxes::default());
+        let mut picks = Vec::new();
+        if let Some(c) = &sb.chrome {
+            collect_pick_parts(c, &mut picks);
+        }
+        collect_pick_parts(&sb.main, &mut picks);
+        if let Some(s) = &sb.side {
+            collect_pick_parts(s, &mut picks);
+        }
+        if let Some(o) = &sb.overlay {
+            collect_pick_parts(&o.body, &mut picks);
+        }
+        picks
+            .into_iter()
+            .find(|p| p.as_str().rsplit('/').next() == Some(leaf))
+            .unwrap_or_else(|| {
+                panic!("expected real Element::Pick with leaf `{leaf}` in Screen::boxes")
+            })
+    }
+
+    #[test]
+    fn workflow_editor_exercises_all_twelve_ops_edges_standby_cas_and_picker() {
+        use surco_core::diagram::{EdgeKind, EdgeRole, Lane};
+        use yunta_protocol::views::{ExpectedRevision, WorkflowPlace, WorkflowSourceView};
+
+        let yaml = "version: 1\ndescription: Editor coverage\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  plan:\n    kind: agent\n    prompt: plan work\n    outputs: { tasks: tasks }\n  build:\n    kind: tasks\n    plan: self\n    after: [plan]\n    context: [nodes.plan.tasks]\n    prompt: build tasks\n    on_failure:\n      criteria: { to: repair, max: 2 }\n  review:\n    kind: gate\n    after: [build]\n    shows: [nodes.plan.tasks]\n    options:\n      - id: approve\n        label: Approve\n      - id: rework\n        label: Rework\n        to: plan\n  repair:\n    kind: agent\n    standby: true\n    prompt: repair failures\n";
+        let web_view = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Web,
+            beside: true,
+        };
+        let mut app = YuntaApp::new_web();
+        app.workflow_editor = Some(crate::editor::WorkflowEditorState::open(
+            WorkflowSourceView {
+                name: "demo".into(),
+                place: WorkflowPlace::Project,
+                source: yaml.into(),
+                revision: "rev-orig-1".into(),
+                inputs: Vec::new(),
+                gates: Default::default(),
+            },
+        ));
+        app.screen = ScreenId::WorkflowEditor;
+
+        // Verify all 4 (EdgeKind, EdgeRole) mappings, Tasks/Gate reads, and standby Lane::Secondary.
+        let chart = app.workflow_editor.as_ref().unwrap().build_flowchart();
+        assert!(
+            chart
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Arrow && e.role == EdgeRole::Forward),
+            "ContextRead must emit (Arrow, Forward): {:?}",
+            chart.edges
+        );
+        assert!(
+            chart
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Open && e.role == EdgeRole::Forward),
+            "After must emit (Open, Forward): {:?}",
+            chart.edges
+        );
+        assert!(
+            chart
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Thick && e.role == EdgeRole::LoopBack),
+            "Backward GateRoute must emit (Thick, LoopBack): {:?}",
+            chart.edges
+        );
+        assert!(
+            chart
+                .edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Dotted && e.role == EdgeRole::SideLane),
+            "FailureRoute must emit (Dotted, SideLane): {:?}",
+            chart.edges
+        );
+        assert!(
+            chart.groups.iter().any(|g| g.lane == Lane::Secondary),
+            "standby node must be placed in Lane::Secondary group"
+        );
+        assert!(
+            app.workflow_editor
+                .as_ref()
+                .unwrap()
+                .rich_edges
+                .iter()
+                .any(|e| e.from == "plan"
+                    && e.to == "build"
+                    && e.kind == crate::editor::EditorEdgeKind::ContextRead),
+            "Tasks context read must be collected"
+        );
+        assert!(
+            app.workflow_editor
+                .as_ref()
+                .unwrap()
+                .rich_edges
+                .iter()
+                .any(|e| e.from == "plan"
+                    && e.to == "review"
+                    && e.kind == crate::editor::EditorEdgeKind::ContextRead),
+            "Gate shows read must be collected"
+        );
+
+        // Verify Canvas selection survives edits (set_chart in place).
+        assert!(
+            app.update(Input::Canvas(
+                "main/0/canvas".into(),
+                surco_core::canvas::CanvasInput::Pick(Some(surco_core::diagram::Chosen::Node(
+                    "plan".into()
+                ))),
+            ))
+            .handled
+        );
+        assert_eq!(
+            app.workflow_editor.as_ref().unwrap().canvas.chosen(),
+            Some(&surco_core::diagram::Chosen::Node("plan".into()))
+        );
+        let add_part = find_pick_part(&app.view(&web_view), "editor-add-node");
+        assert!(app.update(Input::Pick(add_part)).handled);
+        assert_eq!(
+            app.workflow_editor.as_ref().unwrap().canvas.chosen(),
+            Some(&surco_core::diagram::Chosen::Node("plan".into())),
+            "Canvas selection must survive reparse_and_check edits"
+        );
+
+        // Verify cross-place CAS expects Absent, and conflict overwrite sends server `found` revision.
+        assert_eq!(
+            app.workflow_editor
+                .as_ref()
+                .unwrap()
+                .save_params(false)
+                .expected,
+            ExpectedRevision::Revision {
+                sha256: "rev-orig-1".into()
+            }
+        );
+        let _ = app.update(Input::News(News::ProjectsLoaded(vec![
+            "default=/tmp/default".into(),
+            "payments=/tmp/payments".into(),
+        ])));
+        assert!(
+            app.update(Input::Select {
+                field: surco_core::PartId::from("main/0/editor-place"),
+                value: "other:payments".into(),
+            })
+            .handled
+        );
+        assert_eq!(
+            app.workflow_editor
+                .as_ref()
+                .unwrap()
+                .save_params(false)
+                .expected,
+            ExpectedRevision::Absent,
+            "cross-place save must expect Absent"
+        );
+        let conflict_err = yunta_protocol::error::ProtocolError::conflict(
+            "already_exists",
+            serde_json::json!({ "found": "sha-on-disk-99" }),
+            "exists on disk",
+        );
+        let _ = app.update(Input::News(News::Error(conflict_err)));
+        assert_eq!(
+            app.workflow_editor
+                .as_ref()
+                .unwrap()
+                .save_params(true)
+                .expected,
+            ExpectedRevision::Revision {
+                sha256: "sha-on-disk-99".into()
+            },
+            "Save over conflict must pass server-reported `found` sha256"
+        );
+
+        // Verify workflow picker switches workflows via Effect::GetWorkflow.
+        let switch_step = app.update(Input::Select {
+            field: surco_core::PartId::from("main/0/editor-workflow"),
+            value: "fragua".into(),
+        });
+        assert!(switch_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetWorkflow { name } if name == "fragua")));
+
+        // Verify MoveOption, SetRoute, RemoveRoute honor option_id_draft & failure_key_draft via real Element::Pick.
+        let added_id = app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .node_ids
+            .last()
+            .unwrap()
+            .clone();
+        assert!(
+            app.update(Input::Canvas(
+                "main/0/canvas".into(),
+                surco_core::canvas::CanvasInput::Connect {
+                    from: "review".into(),
+                    to: added_id.clone(),
+                },
+            ))
+            .handled
+        );
+        let edge_id = app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .rich_edges
+            .iter()
+            .find(|e| e.from == "review" && e.to == added_id)
+            .unwrap()
+            .id
+            .clone();
+        assert!(
+            app.update(Input::Canvas(
+                "main/0/canvas".into(),
+                surco_core::canvas::CanvasInput::Pick(Some(surco_core::diagram::Chosen::Edge(
+                    edge_id
+                ))),
+            ))
+            .handled
+        );
+        assert!(
+            app.update(Input::Canvas(
+                "main/0/canvas".into(),
+                surco_core::canvas::CanvasInput::Key(Stroke::Delete),
+            ))
+            .handled
+        );
+        assert!(!app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .rich_edges
+            .iter()
+            .any(|e| e.from == "review" && e.to == added_id));
+
+        // Select newly added node -> RenameNode -> SetKey -> RemoveKey -> non-gate failure route -> RemoveNode.
+        assert!(
+            app.update(Input::Canvas(
+                "main/0/canvas".into(),
+                surco_core::canvas::CanvasInput::Pick(Some(surco_core::diagram::Chosen::Node(
+                    added_id
+                ))),
+            ))
+            .handled
+        );
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-rename-input".into(),
+            value: "verify-step".into(),
+            selection: surco_core::Selection::collapsed(11),
+        });
+        let rename_part = find_pick_part(&app.view(&web_view), "editor-rename-apply");
+        assert!(app.update(Input::Pick(rename_part)).handled);
+        assert!(app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .node_ids
+            .iter()
+            .any(|n| n == "verify-step"));
+
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-key-name".into(),
+            value: "description".into(),
+            selection: surco_core::Selection::collapsed(11),
+        });
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-key-value".into(),
+            value: "Verify build".into(),
+            selection: surco_core::Selection::collapsed(12),
+        });
+        let set_key_part = find_pick_part(&app.view(&web_view), "editor-set-key");
+        assert!(app.update(Input::Pick(set_key_part)).handled);
+        assert!(app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .source
+            .contains("Verify build"));
+        let rm_key_part = find_pick_part(&app.view(&web_view), "editor-remove-key");
+        assert!(app.update(Input::Pick(rm_key_part)).handled);
+        assert!(!app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .source
+            .contains("Verify build"));
+
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-failure-key".into(),
+            value: "flaky".into(),
+            selection: surco_core::Selection::collapsed(5),
+        });
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-route-target".into(),
+            value: "repair".into(),
+            selection: surco_core::Selection::collapsed(6),
+        });
+        let set_fail_route = find_pick_part(&app.view(&web_view), "editor-set-route");
+        assert!(app.update(Input::Pick(set_fail_route)).handled);
+        assert!(
+            app.workflow_editor
+                .as_ref()
+                .unwrap()
+                .rich_edges
+                .iter()
+                .any(|e| e.from == "verify-step"
+                    && e.to == "repair"
+                    && e.kind
+                        == crate::editor::EditorEdgeKind::FailureRoute {
+                            failure_key: "flaky".into()
+                        }),
+            "non-gate failure route must honor editor-failure-key draft"
+        );
+        let rm_fail_route = find_pick_part(&app.view(&web_view), "editor-remove-route");
+        assert!(app.update(Input::Pick(rm_fail_route)).handled);
+        let rm_node_part = find_pick_part(&app.view(&web_view), "editor-remove-node");
+        assert!(app.update(Input::Pick(rm_node_part)).handled);
+        assert!(!app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .node_ids
+            .iter()
+            .any(|n| n == "verify-step"));
+
+        // Select gate `review` -> AddOption, MoveOption (by option_id_draft), SetRoute (on 2nd option), RemoveRoute, RemoveOption.
+        assert!(
+            app.update(Input::Canvas(
+                "main/0/canvas".into(),
+                surco_core::canvas::CanvasInput::Pick(Some(surco_core::diagram::Chosen::Node(
+                    "review".into()
+                ))),
+            ))
+            .handled
+        );
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-opt-id".into(),
+            value: "defer".into(),
+            selection: surco_core::Selection::collapsed(5),
+        });
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-opt-label".into(),
+            value: "Defer".into(),
+            selection: surco_core::Selection::collapsed(5),
+        });
+        let add_opt = find_pick_part(&app.view(&web_view), "editor-add-option");
+        assert!(app.update(Input::Pick(add_opt)).handled);
+        // Move `rework` (middle option, via option_id_draft) to index 0.
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-opt-id".into(),
+            value: "rework".into(),
+            selection: surco_core::Selection::collapsed(6),
+        });
+        let mv_opt = find_pick_part(&app.view(&web_view), "editor-move-option");
+        assert!(app.update(Input::Pick(mv_opt)).handled);
+        assert_eq!(
+            app.workflow_editor
+                .as_ref()
+                .unwrap()
+                .selected_gate_option_ids()
+                .first()
+                .map(String::as_str),
+            Some("rework")
+        );
+        // Set route on `defer` (not first option!) using option_id_draft.
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-opt-id".into(),
+            value: "defer".into(),
+            selection: surco_core::Selection::collapsed(5),
+        });
+        let _ = app.update(Input::Edit {
+            field: "main/0/editor-route-target".into(),
+            value: "plan".into(),
+            selection: surco_core::Selection::collapsed(4),
+        });
+        let set_route = find_pick_part(&app.view(&web_view), "editor-set-route");
+        assert!(app.update(Input::Pick(set_route)).handled);
+        assert!(app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .rich_edges
+            .iter()
+            .any(|e| e.kind
+                == crate::editor::EditorEdgeKind::GateRoute {
+                    option_id: "defer".into()
+                }));
+        let rm_route = find_pick_part(&app.view(&web_view), "editor-remove-route");
+        assert!(app.update(Input::Pick(rm_route)).handled);
+        let rm_opt = find_pick_part(&app.view(&web_view), "editor-remove-option");
+        assert!(app.update(Input::Pick(rm_opt)).handled);
+        assert!(!app
+            .workflow_editor
+            .as_ref()
+            .unwrap()
+            .selected_gate_option_ids()
+            .iter()
+            .any(|o| o == "defer"));
+    }
+
+    #[test]
+    fn web_workspace_real_pick_elements_focus_policy_settings_and_plan_review_flows() {
+        let mut app = seeded_app();
+        app.posture = Posture::Web;
+        app.screen = ScreenId::Today;
+        app.current_route = "/today".into();
+        let dec_id = DecisionId::example();
+        app.runs[0]
+            .decisions
+            .push(yunta_protocol::views::DecisionSummaryView {
+                id: dec_id.clone(),
+                node: yunta_domain::id::NodePath::parse("approve-plan").unwrap(),
+                kind: yunta_domain::event::DecisionKind::Gate,
+                open: true,
+                resolved_option: None,
+                note_count: 0,
+                expires_at: None,
+            });
+        app.runs[0].worker_recovery = Some(yunta_protocol::views::WorkerRecoveryView {
+            lost_worker: "worker-a".into(),
+            resumed_worker: "worker-b".into(),
+            checkpoint_digest: "sha256:chk123".into(),
+            interrupted_non_repeatable: false,
+        });
+
+        let web_view = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Web,
+            beside: true,
+        };
+
+        // 1. Verify chrome & main ActionBar emit REAL Element::Pick (zero Element::Button!) so surco-web dispatches Input::Pick.
+        let initial_screen = app.view(&web_view);
+        let initial_boxes = initial_screen.boxes(&surco_core::Boxes::default());
+        let mut chrome_buttons = Vec::new();
+        collect_button_parts(initial_boxes.chrome.as_ref().unwrap(), &mut chrome_buttons);
+        assert!(
+            chrome_buttons.is_empty(),
+            "chrome must emit Element::Pick, never Element::Button: {chrome_buttons:?}"
+        );
+        let trigger = find_pick_part(&initial_screen, "today-inspect-evidence");
+
+        // 2. Picking real "Inspect evidence" PartId opens OverlayKind::Drawer; closing restores exact PartId once (not sticky).
+        assert!(app.update(Input::Pick(trigger.clone())).handled);
+        let screen_open = app.view(&web_view);
+        assert_eq!(
+            screen_open.overlay.as_ref().map(|o| &o.kind),
+            Some(&surco_core::components::OverlayKind::Drawer)
+        );
+        let close_part = find_pick_part(&screen_open, "drawer-close");
+        assert!(app.update(Input::Pick(close_part)).handled);
+        let screen_closed = app.view(&web_view);
+        assert!(screen_closed.overlay.is_none());
+        assert_eq!(screen_closed.focus, Some(trigger));
+        // Input::Focus clears one-shot restoration so focus is never sticky.
+        let nav_work_part = find_pick_part(&screen_closed, "nav-work");
+        assert!(app.update(Input::Focus(nav_work_part.clone())).handled);
+        assert_eq!(app.view(&web_view).focus, None);
+
+        // 3. PlanReview in Web posture: clicking chrome `nav-today` navigates cleanly without picking decision option 1;
+        //    clicking `place-1` switches place; clicking `plan-option-0` stages 2-step confirm without resolving immediately.
+        let dec_part = find_pick_part(&app.view(&web_view), "today-decision-0");
+        let dec_step = app.update(Input::Pick(dec_part));
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(dec_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetDecision(p) if p.decision_id == dec_id)));
+        let pr_screen = app.view(&web_view);
+        let nav_today_on_pr = find_pick_part(&pr_screen, "nav-today");
+        let place_1_part = find_pick_part(&pr_screen, "place-1");
+        assert!(app.update(Input::Pick(place_1_part)).handled);
+        assert_eq!(app.plan_review.as_ref().unwrap().selected_place, 1);
+
+        let opt_0_part = find_pick_part(&app.view(&web_view), "plan-option-0");
+        let stage_step = app.update(Input::Pick(opt_0_part));
+        assert!(
+            stage_step.effects.is_empty(),
+            "first click on PlanReview option must stage 2-step confirm, never resolve immediately"
+        );
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_some());
+        let confirm_yes = find_pick_part(&app.view(&web_view), "plan-confirm-yes");
+        let resolve_step = app.update(Input::Pick(confirm_yes));
+        assert!(resolve_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::ResolveDecision(_))));
+
+        // Clicking chrome `nav-today` from PlanReview navigates to Today (never enters PlanReview digit keys).
+        let _ = app.update(Input::Pick(nav_today_on_pr));
+        assert_eq!(app.screen, ScreenId::Today);
+
+        // Browser Back/Forward (`Input::Navigate`) to `/decisions/<id>` sets active_run and opens PlanReview
+        // without emitting a `GetRun` that would kick the screen back to RunMap.
+        let nav_dec_step = app.update(Input::Navigate(surco_core::Route::replace(format!(
+            "/decisions/{dec_id}"
+        ))));
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(
+            !nav_dec_step
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::GetRun { .. })),
+            "navigating to /decisions/<id> must not emit GetRun that overwrites PlanReview"
+        );
+        assert!(nav_dec_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetDecision(p) if p.decision_id == dec_id)));
+        let loaded_dec = app.plan_review.as_ref().unwrap().decision.clone();
+        let _ = app.update(Input::News(News::DecisionLoaded(loaded_dec)));
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(app.plan_review.is_some());
+
+        // 4. Policy-gated metrics bootstrap: fresh web app does NOT emit metrics before policy loads,
+        //    and emits zero metrics when metrics_allowed == false (zero Mark::Failed banner).
+        let mut fresh_web = YuntaApp::new_web();
+        let boot_step = fresh_web.update(Input::Posture(Posture::Web));
+        assert!(!boot_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetMetricsSummary | Effect::GetMetricsFlaky)));
+        let denied_policy = yunta_protocol::methods::PolicyStatusView {
+            active: true,
+            policy: yunta_domain::policy::OrgPolicy {
+                metrics_allowed: false,
+                ..Default::default()
+            },
+            key_id: None,
+            public_key_hex: None,
+            expires_at_ms: None,
+            bundle: None,
+            gateway_enabled: false,
+        };
+        let policy_step = fresh_web.update(Input::News(News::PolicyStatusLoaded(Box::new(
+            denied_policy.clone(),
+        ))));
+        assert!(policy_step.effects.is_empty());
+        assert!(fresh_web.last_error.is_none());
+
+        // Health cohort pick routes to Work filtered by cohort status, and checkpoint recovery banner renders.
+        app.screen = ScreenId::Health;
+        app.current_route = "/health".into();
+        let cohort_pick = find_pick_part(&app.view(&web_view), "health-cohort-waiting");
+        let _ = app.update(Input::Pick(cohort_pick));
+        assert_eq!(app.screen, ScreenId::Work);
+        assert_eq!(app.work_filter, "waiting");
+        let work_dbg = format!("{:?}", app.view(&web_view).main);
+        assert!(work_dbg.contains("Worker Recovery"));
+        assert!(work_dbg.contains("sha256:chk123"));
+
+        // Work filter matches request text too.
+        let _ = app.update(Input::Edit {
+            field: "main/1/work-filter".into(),
+            value: "packs".into(),
+            selection: surco_core::Selection::collapsed(5),
+        });
+        let work_run_part = find_pick_part(&app.view(&web_view), "work-run-0");
+        let run_step = app.update(Input::Pick(work_run_part));
+        assert_eq!(app.screen, ScreenId::RunMap);
+        assert!(run_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetRun { .. })));
+        assert!(format!("{:?}", app.view(&web_view).main).contains("Worker Recovery"));
+
+        // Runs screen `run-0-0` pick opens RunMap directly.
+        app.screen = ScreenId::Runs;
+        let runs_pick = find_pick_part(&app.view(&web_view), "run-0-0");
+        let runs_step = app.update(Input::Pick(runs_pick));
+        assert_eq!(app.screen, ScreenId::RunMap);
+        assert!(runs_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetRun { .. })));
+
+        // Health respects policy.metrics_allowed: false (hides Health chrome item & shows disabled notice).
+        app.screen = ScreenId::Health;
+        app.current_route = "/health".into();
+        let _ = app.update(Input::News(News::PolicyStatusLoaded(Box::new(
+            denied_policy,
+        ))));
+        let health_disabled_screen = app.view(&web_view);
+        assert!(!format!("{:?}", health_disabled_screen.chrome).contains("nav-health"));
+        assert!(format!("{:?}", health_disabled_screen.main).contains("disabled by policy"));
+
+        // 5. Settings scope tabs switch directly (Person -> Organization) and textarea edit before ConfigLoaded
+        //    never marks loaded prematurely or gets clobbered by late ConfigLoaded.
+        app.screen = ScreenId::Settings;
+        app.current_route = "/settings".into();
+        app.person_config_loaded = false;
+        app.person_config_dirty = false;
+        app.person_config_source.clear();
+        app.person_config_revision = None;
+        app.settings_scope = crate::workspace_views::SettingsScope::Person;
+        let _ = app.update(Input::Edit {
+            field: "main/3/settings-yaml".into(),
+            value: "version: 1\n# unsaved edit\n".into(),
+            selection: surco_core::Selection::collapsed(26),
+        });
+        assert!(
+            !app.person_config_loaded,
+            "editing settings textarea must not mark config loaded before ConfigLoaded arrives"
+        );
+        let premature_save = app.update(Input::Pick(find_pick_part(
+            &app.view(&web_view),
+            "settings-save",
+        )));
+        assert!(!premature_save
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SaveConfig(_))));
+        let _ = app.update(Input::News(News::ConfigLoaded(
+            yunta_protocol::views::ConfigSourceView {
+                scope: "person".into(),
+                source: "version: 1\n# stale server text\n".into(),
+                revision: Some("rev-person-42".into()),
+            },
+        )));
+        assert!(app.person_config_loaded);
+        assert_eq!(app.person_config_revision.as_deref(), Some("rev-person-42"));
+        assert!(
+            app.person_config_source.contains("# unsaved edit"),
+            "late ConfigLoaded must not clobber dirty user edits"
+        );
+        let org_tab = find_pick_part(&app.view(&web_view), "settings-scope-org");
+        let _ = app.update(Input::Pick(org_tab));
+        assert_eq!(
+            app.settings_scope,
+            crate::workspace_views::SettingsScope::Organization
+        );
+
+        // 6. Knowledge: Search button still runs a second search when hits are non-empty, and
+        //    learning-dismiss-1 dismisses proposal #1 (not #0).
+        app.screen = ScreenId::Knowledge;
+        app.current_route = "/knowledge".into();
+        let _ = app.update(Input::News(News::KnowledgeSearchLoaded(vec![
+            yunta_protocol::methods::KnowledgeSearchHit {
+                source_id: "org-standards".into(),
+                path: "security/oauth.md".into(),
+                precedence: 900,
+                pinned_sha: None,
+                snippet: "Use PKCE".into(),
+                score: 10,
+            },
+        ])));
+        let _ = app.update(Input::Edit {
+            field: "main/1/knowledge-search".into(),
+            value: "tls".into(),
+            selection: surco_core::Selection::collapsed(3),
+        });
+        let search_part = find_pick_part(&app.view(&web_view), "knowledge-search-go");
+        let search_step = app.update(Input::Pick(search_part));
+        assert!(search_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SearchKnowledge(p) if p.query == "tls")));
+
+        let _ = app.update(Input::News(News::LearningProposalsLoaded(vec![
+            yunta_domain::learning::LearningProposal {
+                proposal_id: "prop-0".into(),
+                cluster_key: "test:a".into(),
+                target_source_id: "org".into(),
+                target_path: "a.md".into(),
+                title: "First".into(),
+                summary: "First".into(),
+                status: yunta_domain::learning::LearningProposalStatus::DraftPrOpen,
+                pr_number: Some(1),
+                pr_url: None,
+                cooldown_until_ms: None,
+                requires_human_judge_review: false,
+                created_at_ms: 1000,
+            },
+            yunta_domain::learning::LearningProposal {
+                proposal_id: "prop-1".into(),
+                cluster_key: "test:b".into(),
+                target_source_id: "org".into(),
+                target_path: "b.md".into(),
+                title: "Second".into(),
+                summary: "Second".into(),
+                status: yunta_domain::learning::LearningProposalStatus::DraftPrOpen,
+                pr_number: Some(2),
+                pr_url: None,
+                cooldown_until_ms: None,
+                requires_human_judge_review: false,
+                created_at_ms: 1001,
+            },
+        ])));
+        let dismiss_1 = find_pick_part(&app.view(&web_view), "learning-dismiss-1");
+        let dismiss_step = app.update(Input::Pick(dismiss_1));
+        assert!(dismiss_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::DismissLearningProposal(p) if p.proposal_id == "prop-1")));
     }
 }

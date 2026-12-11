@@ -370,7 +370,7 @@ impl YuntaApp {
                 screen = screen.side(Side::right(Region::new(Doc::new().with(glance))));
             }
         }
-        self.decorate_screen(screen)
+        screen
     }
 
     pub(super) fn build_start_form_screen(&self) -> Screen {
@@ -466,10 +466,9 @@ impl YuntaApp {
                 .key(Stroke::Char('q'), "quit")
         };
 
-        let screen = Screen::new(Region::new(doc))
+        Screen::new(Region::new(doc))
             .title("Yunta")
             .trail(["Runs", "Start"])
-            .legend(legend);
-        self.decorate_screen(screen)
+            .legend(legend)
     }
 }

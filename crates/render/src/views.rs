@@ -161,6 +161,32 @@ pub fn ordered_runs(runs: &[RunView]) -> Vec<&RunView> {
     out
 }
 
+/// Returns non-empty run groups in the exact `(group_idx, entry_idx)` order rendered by [`Runs`].
+#[must_use]
+pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
+    let mut needs_you = Vec::new();
+    let mut active = Vec::new();
+    let mut closed = Vec::new();
+    for run in ordered_runs(runs) {
+        match run.status {
+            RunStatus::Waiting => needs_you.push(run),
+            RunStatus::Running => active.push(run),
+            _ => closed.push(run),
+        }
+    }
+    let mut groups = Vec::new();
+    if !needs_you.is_empty() {
+        groups.push(needs_you);
+    }
+    if !active.is_empty() {
+        groups.push(active);
+    }
+    if !closed.is_empty() {
+        groups.push(closed);
+    }
+    groups
+}
+
 /// Renders a list of runs grouped by attention state using [`Runs`].
 #[must_use]
 pub fn render_run_list(runs: &[RunView]) -> Doc {

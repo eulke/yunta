@@ -2,11 +2,12 @@
 //! to [`yunta_engine::engine::Engine`], role-based authorization, persistent
 //! schedules, outward public events, and subscription broadcast.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -43,8 +44,9 @@ use yunta_protocol::views::{
 use yunta_sandbox::env::SecretRedactor;
 
 use crate::audit::AuditLog;
-use crate::auth::{AuthContext, TokenStore};
+use crate::auth::{AuthContext, TokenStore, WebSessionStore, WEB_TOKEN_TTL_MS};
 use crate::gateway::GatewayState;
+use crate::http::RemoteServer;
 use crate::outbox::OutboxHub;
 use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
@@ -59,7 +61,15 @@ const MAX_DIAGNOSE_LOG_LINES: usize = 200;
 /// Default Ed25519 signing seed byte used for deterministic server key initialization.
 const DEFAULT_POLICY_KEY_SEED_BYTE: u8 = 0x59;
 
+/// Poll interval in milliseconds for closing the on-demand loopback web listener once idle.
+const LOCAL_WEB_REAPER_POLL_MS: u64 = 250;
+
 type PublishedRunState = BTreeMap<RunId, (u64, Vec<DecisionId>)>;
+
+struct LocalWebSlot {
+    addr: SocketAddr,
+    server: RemoteServer,
+}
 
 /// RAII guard tracking one live connected client session (Unix socket or HTTP/WebSocket).
 pub struct ActiveClientGuard {
@@ -77,12 +87,17 @@ pub struct Dispatcher {
     engine: Arc<yunta_engine::engine::Engine>,
     voice: VoiceRing,
     tokens: Arc<TokenStore>,
+    web_sessions: Arc<WebSessionStore>,
+    self_weak: Mutex<Option<Weak<Self>>>,
+    local_web: tokio::sync::Mutex<Option<LocalWebSlot>>,
+    local_web_addr: Mutex<Option<SocketAddr>>,
     schedules: Arc<ScheduleStore>,
     outbox: Arc<OutboxHub>,
     policy: Arc<PolicyManager>,
     gateway: Arc<GatewayState>,
     audit: Arc<AuditLog>,
     projects: Mutex<BTreeMap<String, String>>,
+    other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
     draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
     run_starters: Mutex<BTreeMap<String, String>>,
     daemon_log: Mutex<Vec<String>>,
@@ -145,6 +160,10 @@ impl Dispatcher {
             engine,
             voice,
             tokens: Arc::new(TokenStore::new()),
+            web_sessions: Arc::new(WebSessionStore::default()),
+            self_weak: Mutex::new(None),
+            local_web: tokio::sync::Mutex::new(None),
+            local_web_addr: Mutex::new(None),
             schedules: Arc::new(ScheduleStore::open(&schedules_path)),
             outbox: Arc::new(OutboxHub::new()),
             policy: Arc::new(PolicyManager::new(
@@ -154,6 +173,7 @@ impl Dispatcher {
             gateway: Arc::new(GatewayState::new()),
             audit: Arc::new(AuditLog::new()),
             projects: Mutex::new(projects),
+            other_project_stores: Mutex::new(BTreeMap::new()),
             draft_prs: Mutex::new(BTreeMap::new()),
             run_starters: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
@@ -246,6 +266,125 @@ impl Dispatcher {
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Registers the owning `Arc<Dispatcher>` weak handle so on-demand subsystems
+    /// (such as the loopback web listener started by `yunta open`) can attach cleanly.
+    pub fn attach_self(&self, me: &Arc<Self>) {
+        if let Ok(mut g) = self.self_weak.lock() {
+            *g = Some(Arc::downgrade(me));
+        }
+    }
+
+    /// Returns the browser session cookie store used by local and remote web listeners.
+    #[must_use]
+    pub fn web_sessions(&self) -> &Arc<WebSessionStore> {
+        &self.web_sessions
+    }
+
+    /// Returns the currently bound on-demand loopback web listener address, if active.
+    #[must_use]
+    pub fn local_web_addr(&self) -> Option<SocketAddr> {
+        self.local_web_addr.lock().ok().and_then(|g| *g)
+    }
+
+    /// Returns `true` while any browser session or unredeemed single-use `web` token is active.
+    #[must_use]
+    pub fn has_active_web_sessions(&self) -> bool {
+        let now_ms = now_epoch_ms();
+        self.web_sessions.prune_and_count(now_ms) > 0 || self.tokens.has_pending_web_tokens(now_ms)
+    }
+
+    /// Starts (or reuses) the on-demand loopback HTTP/WebSocket web listener on `127.0.0.1:0`
+    /// and ensures a background reaper closes it once the last web session expires.
+    async fn ensure_local_web_listener(&self) -> Result<Option<SocketAddr>, ProtocolError> {
+        let mut slot = self.local_web.lock().await;
+        if self.is_shutting_down() {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("shutting_down"),
+                "daemon is shutting down; restart before opening the local web workspace",
+            ));
+        }
+        if let Some(existing) = slot.as_ref() {
+            return Ok(Some(existing.addr));
+        }
+        let Some(me) = self
+            .self_weak
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref()?.upgrade())
+        else {
+            return Ok(None);
+        };
+        let bind_addr: SocketAddr = "127.0.0.1:0".parse().map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("web_bind"),
+                format!("invalid loopback bind address: {e}"),
+            )
+        })?;
+        let server = RemoteServer::bind_local_web(bind_addr, Arc::clone(&me))
+            .await
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("web_bind"),
+                    format!("failed to bind loopback web listener: {e}"),
+                )
+            })?;
+        let addr = server.local_addr();
+        *slot = Some(LocalWebSlot { addr, server });
+        if let Ok(mut g) = self.local_web_addr.lock() {
+            *g = Some(addr);
+        }
+        drop(slot);
+
+        let disp_weak = Arc::downgrade(&me);
+        let mut shutdown_rx = me.subscribe_shutdown();
+        tokio::spawn(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_millis(LOCAL_WEB_REAPER_POLL_MS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.recv() => {
+                        if let Some(disp) = disp_weak.upgrade() {
+                            let taken = disp.local_web.lock().await.take();
+                            if let Ok(mut g) = disp.local_web_addr.lock() {
+                                *g = None;
+                            }
+                            if let Some(s) = taken {
+                                s.server.stop().await;
+                            }
+                        }
+                        break;
+                    }
+                    _ = interval.tick() => {
+                        let Some(disp) = disp_weak.upgrade() else {
+                            break;
+                        };
+                        if !disp.has_active_web_sessions() {
+                            let mut guard = disp.local_web.lock().await;
+                            if !disp.has_active_web_sessions() {
+                                let taken = guard.take();
+                                if let Ok(mut g) = disp.local_web_addr.lock() {
+                                    *g = None;
+                                }
+                                drop(guard);
+                                if let Some(s) = taken {
+                                    s.server.stop().await;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Some(addr))
     }
 
     /// Returns the shared engine reference.
@@ -451,6 +590,7 @@ impl Dispatcher {
                 let active_policy = self.policy.active_policy();
                 let mut capabilities = vec![
                     Capability::Remote,
+                    Capability::Web,
                     Capability::Schedules,
                     Capability::Webhooks,
                     Capability::Knowledge,
@@ -528,6 +668,9 @@ impl Dispatcher {
                 if let Ok(mut g) = self.projects.lock() {
                     g.insert(name.clone(), path.clone());
                 }
+                if let Ok(mut stores) = self.other_project_stores.lock() {
+                    stores.remove(&name);
+                }
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{name}={path}")),
@@ -539,6 +682,9 @@ impl Dispatcher {
                     ProtocolError::invalid("missing_name", "pass `name` to remove a project")
                 })?;
                 let removed = self.projects.lock().ok().and_then(|mut g| g.remove(&name));
+                if let Ok(mut stores) = self.other_project_stores.lock() {
+                    stores.remove(&name);
+                }
                 if removed.is_none() {
                     return Err(ProtocolError::not_found("project", &name));
                 }
@@ -570,7 +716,37 @@ impl Dispatcher {
             }
             "workflow.get" => {
                 let p: WorkflowGetParams = parse_params(params)?;
+                if auth.remote && matches!(p.place, Some(WorkflowPlace::Person)) {
+                    return Err(ProtocolError::refused(
+                        "remote_person_workflow_forbidden",
+                        "remote servers have no personal workflow layer",
+                    ));
+                }
+                if let Some(WorkflowPlace::OtherProject { ref project }) = p.place {
+                    if auth.remote {
+                        if let Some(scoped) = auth.project.as_deref() {
+                            if scoped != project.as_str() {
+                                return Err(ProtocolError::new(
+                                    ErrorCode::Forbidden,
+                                    Some("project_scope_denied"),
+                                    format!(
+                                        "actor is scoped to project `{scoped}` and cannot read workflows in `{project}`"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    let other_store = self.workflow_store_for_project(project)?;
+                    let (mut view, _) = other_store.get(&p.name, Some(WorkflowPlace::Project))?;
+                    view.place = WorkflowPlace::OtherProject {
+                        project: project.clone(),
+                    };
+                    return to_val(view);
+                }
                 let (view, _) = self.engine.workflows().get(&p.name, p.place)?;
+                if auth.remote && view.place == WorkflowPlace::Person {
+                    return Err(ProtocolError::not_found("workflow", &p.name));
+                }
                 to_val(view)
             }
             "workflow.check" => {
@@ -628,6 +804,32 @@ impl Dispatcher {
                             "remote servers have no personal workflow layer; save to `project` to open a draft pull request",
                         ));
                     }
+                    let pr_key = match &p.place {
+                        WorkflowPlace::Project => p.name.clone(),
+                        WorkflowPlace::OtherProject { project } => {
+                            let exists = self
+                                .projects
+                                .lock()
+                                .ok()
+                                .is_some_and(|g| g.contains_key(project));
+                            if !exists {
+                                return Err(ProtocolError::not_found("project", project));
+                            }
+                            if let Some(scoped) = auth.project.as_deref() {
+                                if scoped != project {
+                                    return Err(ProtocolError::new(
+                                        ErrorCode::Forbidden,
+                                        Some("project_scope_denied"),
+                                        format!(
+                                            "actor is scoped to project `{scoped}` and cannot save workflows in `{project}`"
+                                        ),
+                                    ));
+                                }
+                            }
+                            format!("{project}/{}", p.name)
+                        }
+                        WorkflowPlace::Person => unreachable!(),
+                    };
                     let cfg = self.engine.load_config();
                     let report = self.engine.workflows().check_source(&p.source, &cfg);
                     if !report.ok {
@@ -644,7 +846,21 @@ impl Dispatcher {
                             ),
                         ));
                     }
-                    let rev = self.open_or_update_workflow_draft_pr(&p.name, &p.source)?;
+                    let rev = self.open_or_update_workflow_draft_pr(&pr_key, &p.source)?;
+                    return to_val(WorkflowSaveResult {
+                        name: p.name,
+                        place: p.place,
+                        revision: rev,
+                    });
+                }
+                if let WorkflowPlace::OtherProject { ref project } = p.place {
+                    let other_store = self.workflow_store_for_project(project)?;
+                    let rev = other_store.save(
+                        &p.name,
+                        &WorkflowPlace::Project,
+                        &p.source,
+                        &p.expected,
+                    )?;
                     return to_val(WorkflowSaveResult {
                         name: p.name,
                         place: p.place,
@@ -1296,10 +1512,46 @@ impl Dispatcher {
                 to_val(res)
             }
             "token.create" => {
-                let p: TokenCreateParams = parse_params(params)?;
-                let created = self.tokens.create(&p)?;
-                self.register_secret(created.token.clone());
-                to_val(created)
+                let mut p: TokenCreateParams = parse_params(params)?;
+                if p.purpose == yunta_protocol::methods::TokenPurpose::Web {
+                    if auth.remote {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("local_only"),
+                            "single-use web login tokens can only be minted locally",
+                        ));
+                    }
+                    let now_ms = now_epoch_ms();
+                    let max_exp = now_ms.saturating_add(WEB_TOKEN_TTL_MS);
+                    if let Some(req_exp) = p.expires_at_ms {
+                        if req_exp > max_exp {
+                            return Err(ProtocolError::invalid(
+                                "web_token_ttl",
+                                "single-use web tokens cannot exceed the 60-second lifetime",
+                            ));
+                        }
+                    } else {
+                        p.expires_at_ms = Some(max_exp);
+                    }
+                    let mut created = self.tokens.create_with_locality(&p, true)?;
+                    self.register_secret(created.token.clone());
+                    match self.ensure_local_web_listener().await {
+                        Ok(Some(addr)) => {
+                            created.web_url = Some(format!("http://{addr}/?t={}", created.token));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            // best-effort: revoke unissued web token when loopback bind fails.
+                            let _ = self.tokens.revoke(&created.meta.id);
+                            return Err(err);
+                        }
+                    }
+                    to_val(created)
+                } else {
+                    let created = self.tokens.create(&p)?;
+                    self.register_secret(created.token.clone());
+                    to_val(created)
+                }
             }
             "token.list" => {
                 let items = self.tokens.list()?;
@@ -1620,6 +1872,31 @@ impl Dispatcher {
         }
     }
 
+    fn workflow_store_for_project(
+        &self,
+        project: &str,
+    ) -> Result<Arc<yunta_engine::workflows::WorkflowStore>, ProtocolError> {
+        let root = self
+            .projects
+            .lock()
+            .ok()
+            .and_then(|g| g.get(project).cloned())
+            .ok_or_else(|| ProtocolError::not_found("project", project))?;
+        if let Ok(mut cache) = self.other_project_stores.lock() {
+            let store = cache.entry(project.to_string()).or_insert_with(|| {
+                Arc::new(yunta_engine::workflows::WorkflowStore::new(
+                    PathBuf::from(&root),
+                    self.engine.person_root().to_path_buf(),
+                ))
+            });
+            return Ok(Arc::clone(store));
+        }
+        Ok(Arc::new(yunta_engine::workflows::WorkflowStore::new(
+            PathBuf::from(root),
+            self.engine.person_root().to_path_buf(),
+        )))
+    }
+
     fn maybe_publish_verified_check(&self, run: &yunta_protocol::views::RunView) {
         if run.status != RunStatus::Finished {
             return;
@@ -1835,6 +2112,76 @@ fn parse_params<T: DeserializeOwned>(val: Value) -> Result<T, ProtocolError> {
     let normalized = if val.is_null() { json!({}) } else { val };
     serde_json::from_value(normalized)
         .map_err(|e| ProtocolError::invalid("invalid_params", format!("invalid parameters: {e}")))
+}
+
+/// Builds initial snapshot notifications emitted right after a client subscribes
+/// to `run:<id>` or `run:<id>/voice` on either Unix sockets or WebSockets.
+pub(crate) fn build_initial_subscription_frames(
+    dispatcher: &Dispatcher,
+    sub: &SubscribeParams,
+) -> Vec<RpcNotification> {
+    let mut frames = Vec::new();
+    if let Some(raw_id) = sub
+        .topic
+        .strip_prefix("run:")
+        .and_then(|rest| rest.strip_suffix("/voice"))
+    {
+        if let Ok(run_id) = RunId::parse(raw_id) {
+            for msg in dispatcher.voice().snapshot(&run_id) {
+                frames.push(RpcNotification::new(
+                    sub.topic.clone(),
+                    serde_json::to_value(msg).unwrap_or_default(),
+                ));
+            }
+        }
+    } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
+        if !raw_id.contains('/') {
+            if let Ok(run_id) = RunId::parse(raw_id) {
+                if let Ok(run) = dispatcher.engine().get_run(&run_id) {
+                    if sub.since_revision.is_none_or(|since| run.revision > since) {
+                        let change = RunChange {
+                            run_id: run.id.clone(),
+                            revision: run.revision,
+                            snapshot: run,
+                        };
+                        frames.push(RpcNotification::new(
+                            "subscription.event",
+                            json!({
+                                "topic": sub.topic,
+                                "change": change,
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    frames
+}
+
+/// Returns `true` when `notif` matches one of the topics currently tracked in `subscribed`.
+pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNotification) -> bool {
+    if subscribed.is_empty() {
+        return false;
+    }
+    if notif.method == "subscription.event" {
+        let Some(topic) = notif
+            .params
+            .get("topic")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return false;
+        };
+        if subscribed.contains(topic) {
+            return true;
+        }
+        // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
+        if topic.starts_with("run:") && !topic.ends_with("/voice") && subscribed.contains("runs") {
+            return true;
+        }
+        return false;
+    }
+    subscribed.contains(&notif.method)
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {

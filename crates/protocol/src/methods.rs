@@ -1455,6 +1455,9 @@ pub struct TokenView {
 pub struct TokenCreatedView {
     pub token: String,
     pub meta: TokenView,
+    /// Optional loopback web URL returned when `purpose == web` starts the local web listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
 }
 
 /// Parameters for `token.revoke`.

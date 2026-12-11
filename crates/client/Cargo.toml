@@ -5,19 +5,28 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Transport-free Yunta protocol client core with optional Unix-socket and HTTP transports."
+description = "Transport-free Yunta protocol client core with optional Unix-socket, HTTP, and browser transports."
 
 [features]
 default = []
 socket = ["dep:serde", "dep:serde_json", "dep:tokio"]
 https = ["dep:serde", "dep:serde_json", "dep:tokio"]
-browser = ["dep:serde", "dep:serde_json"]
+browser = [
+    "dep:serde",
+    "dep:serde_json",
+    "dep:wasm-bindgen",
+    "dep:js-sys",
+    "dep:web-sys",
+]
 
 [dependencies]
 yunta-protocol.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true }
 
 [lints]
 workspace = true

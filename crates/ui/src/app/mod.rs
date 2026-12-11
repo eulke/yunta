@@ -17,23 +17,31 @@ mod workspace;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use surco_core::components::{Legend, Prose};
+use surco_core::components::{Legend, Overlay, Prose};
 use surco_core::{
-    App, Doc, Input, Leaving, Mark, Noted, Posture, Region, Screen, Step, Stroke, View,
+    App, Doc, Input, Leaving, Mark, Noted, PartId, Posture, Region, Screen, Step, Stroke, View,
 };
 use yunta_domain::id::RunId;
+use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
+use yunta_domain::learning::LearningProposal;
+use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{DecisionGetParams, PolicyStatusView};
+use yunta_protocol::methods::{
+    DecisionGetParams, KnowledgeSearchHit, MergeQueueStatusView, PolicyStatusView,
+};
 use yunta_protocol::views::{
     DaemonStatusView, ProviderStatusView, RunView, VoiceMessage, WorkflowSourceView,
     WorkflowSummaryView,
 };
 
+use crate::controls::{ActionBar, ActionButton, NamedField};
 use crate::editor::WorkflowEditorState;
 use crate::intent::{Effect, News};
 use crate::plan_review::{PlanAction, PlanReviewState};
-use crate::workspace_views::{EvidenceDrawerState, SettingsScope};
+use crate::workspace_views::{
+    render_evidence_drawer_doc, render_workspace_chrome, EvidenceDrawerState, SettingsScope,
+};
 
 pub use run_map::LiveSessionState;
 pub use runs::{StartFormFocus, StartFormState};
@@ -78,20 +86,35 @@ pub struct YuntaApp {
     pub daemon_status: Option<DaemonStatusView>,
     pub providers: Vec<ProviderStatusView>,
     pub policy_status: Option<PolicyStatusView>,
+    pub metrics_summary: Option<MetricsSummaryView>,
+    pub metrics_flaky: Vec<FlakyTestRecord>,
     pub knowledge_sources: Vec<KnowledgeSourceSpec>,
+    pub knowledge_query: String,
+    pub knowledge_hits: Vec<KnowledgeSearchHit>,
+    pub knowledge_selected: usize,
+    pub learning_proposals: Vec<LearningProposal>,
+    pub merge_queue: Option<MergeQueueStatusView>,
+    pub initiatives: Vec<InitiativeView>,
+    pub projects: Vec<String>,
+    pub today_selected: usize,
+    pub work_selected: usize,
     pub project_config_source: String,
     pub project_config_revision: Option<String>,
     pub project_config_loaded: bool,
+    pub project_config_dirty: bool,
     pub person_config_source: String,
     pub person_config_revision: Option<String>,
     pub person_config_loaded: bool,
+    pub person_config_dirty: bool,
     pub settings_editing: bool,
     pub settings_edit_line: String,
     pub work_filter: String,
     pub settings_scope: SettingsScope,
     pub workflow_editor: Option<WorkflowEditorState>,
+    pub pending_editor_workflow: Option<String>,
     pub drawer: Option<EvidenceDrawerState>,
     pub focused_part_id: Option<String>,
+    pub restore_focus_part: Option<String>,
     pub current_route: String,
     pub last_error: Option<ProtocolError>,
     pub notice: Option<String>,
@@ -125,20 +148,35 @@ impl YuntaApp {
             daemon_status: None,
             providers: Vec::new(),
             policy_status: None,
+            metrics_summary: None,
+            metrics_flaky: Vec::new(),
             knowledge_sources: Vec::new(),
+            knowledge_query: String::new(),
+            knowledge_hits: Vec::new(),
+            knowledge_selected: 0,
+            learning_proposals: Vec::new(),
+            merge_queue: None,
+            initiatives: Vec::new(),
+            projects: Vec::new(),
+            today_selected: 0,
+            work_selected: 0,
             project_config_source: String::new(),
             project_config_revision: None,
             project_config_loaded: false,
+            project_config_dirty: false,
             person_config_source: String::new(),
             person_config_revision: None,
             person_config_loaded: false,
+            person_config_dirty: false,
             settings_editing: false,
             settings_edit_line: String::new(),
             work_filter: String::new(),
             settings_scope: SettingsScope::Person,
             workflow_editor: None,
+            pending_editor_workflow: None,
             drawer: None,
             focused_part_id: None,
+            restore_focus_part: None,
             current_route: "/runs".to_string(),
             last_error: None,
             notice: None,
@@ -168,8 +206,18 @@ impl YuntaApp {
             "/health" => self.screen = ScreenId::Health,
             "/knowledge" => self.screen = ScreenId::Knowledge,
             "/settings" => self.screen = ScreenId::Settings,
-            "/editor" => self.screen = ScreenId::WorkflowEditor,
+            "/editor" => {
+                drop(self.open_workflow_editor());
+            }
             "/daemon" => self.screen = ScreenId::DaemonStatus,
+            r if r.starts_with("/runs/") => self.screen = ScreenId::RunMap,
+            r if r == "/decisions" || r.starts_with("/decisions/") => {
+                self.screen = if self.plan_review.is_some() {
+                    ScreenId::PlanReview
+                } else {
+                    ScreenId::Today
+                };
+            }
             _ => self.screen = ScreenId::Runs,
         }
     }
@@ -193,6 +241,7 @@ impl YuntaApp {
     /// Closes the active evidence drawer and restores focus to its exact triggering `PartId`.
     pub fn close_drawer(&mut self) {
         if let Some(d) = self.drawer.take() {
+            self.restore_focus_part = Some(d.origin_part_id.clone());
             self.focused_part_id = Some(d.origin_part_id);
         }
     }
@@ -255,13 +304,31 @@ impl YuntaApp {
                     self.start_form.workflow_index = 0;
                 }
                 self.workflows = wfs;
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    ed.set_available_workflows(&self.workflows);
+                }
                 if let Some(name) = target_name {
                     return Step::handled().with_effect(Effect::GetWorkflow { name });
                 }
                 Step::handled()
             }
             News::WorkflowLoaded(wf) => {
-                self.workflow_details.insert(wf.name.clone(), wf);
+                let wf_name = wf.name.clone();
+                self.workflow_details.insert(wf_name.clone(), wf.clone());
+                let requested = self.pending_editor_workflow.as_deref() == Some(wf_name.as_str());
+                let replacing_placeholder = self.screen == ScreenId::WorkflowEditor
+                    && self.workflow_editor.as_ref().is_some_and(|ed| {
+                        !ed.dirty && ed.workflow_name == "draft" && ed.revision == "initial"
+                    });
+                if requested || replacing_placeholder {
+                    let mut ed = WorkflowEditorState::open(wf);
+                    ed.set_available_projects(&self.projects);
+                    ed.set_available_workflows(&self.workflows);
+                    self.workflow_editor = Some(ed);
+                    if requested {
+                        self.pending_editor_workflow = None;
+                    }
+                }
                 Step::handled()
             }
             News::RunLoaded(run) | News::RunStarted(run) | News::DecisionResolved(run) => {
@@ -403,12 +470,16 @@ impl YuntaApp {
             News::ConfigLoaded(cfg) => {
                 match cfg.scope.as_str() {
                     "person" => {
-                        self.person_config_source = cfg.source;
+                        if !self.person_config_dirty {
+                            self.person_config_source = cfg.source;
+                        }
                         self.person_config_revision = cfg.revision;
                         self.person_config_loaded = true;
                     }
                     _ => {
-                        self.project_config_source = cfg.source;
+                        if !self.project_config_dirty {
+                            self.project_config_source = cfg.source;
+                        }
                         self.project_config_revision = cfg.revision;
                         self.project_config_loaded = true;
                     }
@@ -416,21 +487,95 @@ impl YuntaApp {
                 Step::handled()
             }
             News::ConfigSaved { scope } => {
+                match scope.as_str() {
+                    "person" => self.person_config_dirty = false,
+                    _ => self.project_config_dirty = false,
+                }
                 self.notice = Some(format!("Saved {scope} configuration."));
                 Step::handled().with_effect(Effect::GetConfig { scope: Some(scope) })
             }
             News::PolicyStatusLoaded(policy) => {
+                let allow_metrics = !policy.active || policy.policy.metrics_allowed;
                 self.policy_status = Some(*policy);
+                if self.posture != Posture::Terminal
+                    && allow_metrics
+                    && self.metrics_summary.is_none()
+                {
+                    return Step::handled()
+                        .with_effect(Effect::GetMetricsSummary)
+                        .with_effect(Effect::GetMetricsFlaky);
+                }
                 Step::handled()
             }
             News::KnowledgeSourcesLoaded(sources) => {
                 self.knowledge_sources = sources;
                 Step::handled()
             }
+            News::MetricsSummaryLoaded(summary) => {
+                self.metrics_summary = Some(summary);
+                Step::handled()
+            }
+            News::MetricsFlakyLoaded(tests) => {
+                self.metrics_flaky = tests;
+                Step::handled()
+            }
+            News::KnowledgeSearchLoaded(hits) => {
+                self.knowledge_hits = hits;
+                self.knowledge_selected = 0;
+                Step::handled()
+            }
+            News::KnowledgeDocLoaded(doc) => {
+                let title = format!("Knowledge: {}:{}", doc.source_id, doc.path);
+                let origin = self
+                    .focused_part_id
+                    .clone()
+                    .unwrap_or_else(|| format!("knowledge-hit-{}", self.knowledge_selected));
+                self.open_drawer(title, origin, doc.content);
+                Step::handled()
+            }
+            News::KnowledgeSynced(res) => {
+                self.notice = Some(format!("Synced {} knowledge sources.", res.synced.len()));
+                Step::handled().with_effect(Effect::ListKnowledgeSources)
+            }
+            News::LearningProposalsLoaded(proposals) => {
+                self.learning_proposals = proposals;
+                Step::handled()
+            }
+            News::LearningProposalDismissed(updated) => {
+                if let Some(slot) = self
+                    .learning_proposals
+                    .iter_mut()
+                    .find(|p| p.proposal_id == updated.proposal_id)
+                {
+                    *slot = updated.clone();
+                }
+                self.notice = Some(format!("Dismissed proposal `{}`.", updated.proposal_id));
+                Step::handled()
+            }
+            News::MergeQueueLoaded(mq) => {
+                self.merge_queue = Some(mq);
+                Step::handled()
+            }
+            News::InitiativesLoaded(inits) => {
+                self.initiatives = inits;
+                Step::handled()
+            }
+            News::ProjectsLoaded(projs) => {
+                self.projects = projs.clone();
+                if let Some(ed) = self.workflow_editor.as_mut() {
+                    ed.set_available_projects(&projs);
+                }
+                Step::handled()
+            }
             News::Error(err) => {
                 if err.code == yunta_protocol::error::ErrorCode::Conflict {
+                    let found = err
+                        .data
+                        .get("found")
+                        .and_then(serde_json::Value::as_str)
+                        .map(String::from);
                     if let Some(ed) = self.workflow_editor.as_mut() {
-                        ed.record_conflict(err.fix.clone());
+                        ed.record_conflict(err.fix.clone(), found);
                     }
                 }
                 self.last_error = Some(err);
@@ -522,7 +667,46 @@ impl YuntaApp {
     fn build_plan_review_screen(&self, on: &View) -> Screen {
         let (doc, legend) = match &self.plan_review {
             Some(pr) => {
-                let doc = pr.render_doc(on.beside);
+                let mut doc = pr.render_doc(on.beside);
+                if on.posture != Posture::Terminal {
+                    if let Some(confirm) = &pr.confirm {
+                        doc = doc
+                            .with(NamedField::new(
+                                "plan-confirm-text",
+                                "Optional comment",
+                                confirm.answer_text.clone(),
+                                "Add note or reason before confirming",
+                            ))
+                            .with(ActionBar::new([
+                                ActionButton::new(
+                                    "plan-confirm-yes",
+                                    "Confirm decision",
+                                    Stroke::Enter,
+                                )
+                                .primary(true),
+                                ActionButton::new("plan-confirm-cancel", "Cancel", Stroke::Decline),
+                            ]));
+                    } else if pr.note_draft.is_none() {
+                        let buttons: Vec<ActionButton> = pr
+                            .decision
+                            .menu
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, entry)| entry.offered)
+                            .map(|(idx, entry)| {
+                                ActionButton::new(
+                                    format!("plan-option-{idx}"),
+                                    format!("{}. {}", idx + 1, entry.option),
+                                    Stroke::Enter,
+                                )
+                                .primary(entry.recommended)
+                            })
+                            .collect();
+                        if !buttons.is_empty() {
+                            doc = doc.with(ActionBar::new(buttons));
+                        }
+                    }
+                }
                 let legend = if pr.note_draft.is_some() {
                     Legend::new()
                         .arrows("move mark")
@@ -562,14 +746,37 @@ impl YuntaApp {
             ),
         };
 
-        let screen = Screen::new(Region::new(doc))
+        Screen::new(Region::new(doc))
             .title("Yunta")
             .trail(["Runs", "Map", "Decision"])
-            .legend(legend);
-        self.decorate_screen(screen)
+            .legend(legend)
     }
 
-    pub(super) fn decorate_screen(&self, mut screen: Screen) -> Screen {
+    fn decorate_screen(&self, mut screen: Screen, posture: Posture) -> Screen {
+        if posture != Posture::Terminal {
+            let pending_decisions = self
+                .runs
+                .iter()
+                .filter(|r| r.decisions.iter().any(|d| d.open))
+                .count();
+            let metrics_allowed = self
+                .policy_status
+                .as_ref()
+                .is_none_or(|p| !p.active || p.policy.metrics_allowed);
+            screen = screen.chrome(render_workspace_chrome(
+                &self.current_route,
+                pending_decisions,
+                metrics_allowed,
+            ));
+        }
+        if let Some(drawer) = &self.drawer {
+            let drawer_doc = render_evidence_drawer_doc(drawer);
+            let overlay = Overlay::drawer(drawer.title.clone(), drawer_doc)
+                .legend(Legend::new().key(Stroke::Decline, "close"));
+            screen = screen.overlay(overlay);
+        } else if let Some(part) = &self.restore_focus_part {
+            screen = screen.focus(Some(PartId::from(part.as_str())));
+        }
         if let Some(err) = &self.last_error {
             screen = screen.noted(Noted::new(Mark::Failed, err.fix.clone()));
         } else if let Some(note) = &self.notice {
@@ -593,20 +800,57 @@ impl App for YuntaApp {
                     for eff in Self::initial_effects() {
                         step = step.with_effect(eff);
                     }
+                    if p != Posture::Terminal {
+                        step = step
+                            .with_effect(Effect::GetPolicyStatus)
+                            .with_effect(Effect::ListProjects)
+                            .with_effect(Effect::GetMergeQueueStatus(Default::default()))
+                            .with_effect(Effect::ListInitiatives)
+                            .with_effect(Effect::ListKnowledgeSources)
+                            .with_effect(Effect::ListLearningProposals);
+                    }
                     return step;
                 }
                 Step::handled()
             }
-            Input::Pulse(_) => Step::handled(),
+            Input::Fits(_) | Input::Pulse(_) | Input::Laid(_) => Step::handled(),
+            Input::Focus(part) => {
+                self.focused_part_id = Some(part.as_str().to_string());
+                self.restore_focus_part = None;
+                Step::handled()
+            }
             Input::News(news) => self.handle_news(news),
-            Input::Key(stroke) => self.handle_key(stroke),
+            Input::Key(stroke) => {
+                self.restore_focus_part = None;
+                self.handle_key(stroke)
+            }
+            Input::Navigate(route) => {
+                self.restore_focus_part = None;
+                self.handle_navigate(route)
+            }
+            Input::Pick(part) => {
+                self.restore_focus_part = None;
+                self.handle_pick(part)
+            }
+            Input::Edit { field, value, .. } => {
+                self.restore_focus_part = None;
+                self.handle_edit(field, value)
+            }
+            Input::Select { field, value } => {
+                self.restore_focus_part = None;
+                self.handle_select(field, value)
+            }
+            Input::Canvas(part, canvas_input) => {
+                self.restore_focus_part = None;
+                self.handle_canvas(part, canvas_input)
+            }
             Input::Closing(_) => Step::leave(Leaving::Interrupted),
             _ => Step::ignored(),
         }
     }
 
     fn view(&self, on: &View) -> Screen {
-        match self.screen {
+        let screen = match self.screen {
             ScreenId::Runs => self.build_runs_screen(on),
             ScreenId::StartForm => self.build_start_form_screen(),
             ScreenId::RunMap => self.build_run_map_screen(on),
@@ -619,6 +863,7 @@ impl App for YuntaApp {
             ScreenId::Knowledge => self.build_knowledge_screen(),
             ScreenId::Settings => self.build_settings_screen(),
             ScreenId::WorkflowEditor => self.build_workflow_editor_screen(),
-        }
+        };
+        self.decorate_screen(screen, on.posture)
     }
 }

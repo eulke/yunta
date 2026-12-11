@@ -17,15 +17,11 @@ use surco_core::{Leaving, Mailbox, Performs};
 use tokio::sync::broadcast;
 use yunta_client::core::ClientCore;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{Method, PolicyStatusView, WorkflowSaveResult};
+use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
-use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, Page,
-    ProviderStatusView, RunChange, RunView, RunViewSurface, VoiceMessage, WorkflowSourceView,
-    WorkflowSummaryView,
-};
+use yunta_protocol::views::{RunView, RunViewSurface};
 use yunta_ui::app::YuntaApp;
-use yunta_ui::intent::{Effect, News};
+use yunta_ui::intent::{decode_push_notification, Effect, News, PushOutcome};
 
 /// Async protocol transport consumed by [`DaemonPerformer`].
 pub trait TuiTransport: Send + Sync {
@@ -108,8 +104,7 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         if let Ok(val) = tx.invoke(Method::RunList, json!({ "all": true })).await {
-                            let news =
-                                decode_news::<Page<RunView>>(val, |p| News::RunsLoaded(p.items));
+                            let news = Effect::ListRuns { all: true }.decode_response(val);
                             // best-effort: mailbox may be closed during shutdown.
                             let _ = mail.send(news);
                         }
@@ -149,8 +144,8 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
     /// the resulting [`News`] into `mailbox`.
     pub fn dispatch_effect(&self, effect: Effect, mailbox: Mailbox<News>) {
         self.ensure_subscription_pump(&mailbox);
-        if let Some(run_id) = effect_run_id(&effect) {
-            self.watch_run_topics(run_id);
+        if let Some(run_id) = effect.target_run_id() {
+            self.watch_run_topics(run_id.as_str().to_string());
         }
         let tx = Arc::clone(&self.transport);
         let watched = Arc::clone(&self.watched_run);
@@ -192,84 +187,36 @@ impl<T: TuiTransport + 'static> Performs<YuntaApp> for DaemonPerformer<T> {
     }
 }
 
-fn effect_run_id(effect: &Effect) -> Option<String> {
-    match effect {
-        Effect::GetRun { run_id }
-        | Effect::StopRun { run_id }
-        | Effect::CloseRun { run_id }
-        | Effect::SyncRun { run_id } => Some(run_id.as_str().to_string()),
-        Effect::LeaveNote(p) => Some(p.run_id.as_str().to_string()),
-        Effect::ResolveDecision(p) => Some(p.run_id.as_str().to_string()),
-        Effect::SteerSession(p) | Effect::InterruptSession(p) => {
-            Some(p.run_id.as_str().to_string())
-        }
-        Effect::ResumeRun(p) => Some(p.run_id.as_str().to_string()),
-        Effect::GrantRun(p) => Some(p.run_id.as_str().to_string()),
-        _ => None,
-    }
-}
-
 async fn forward_notification(
     transport: &dyn TuiTransport,
     core: &mut ClientCore,
     mailbox: &Mailbox<News>,
     notif: RpcNotification,
 ) {
-    if notif.method == "subscription.event" {
-        let Some(topic) = notif.params.get("topic").and_then(Value::as_str) else {
-            return;
-        };
-        if topic.starts_with("run:") && !topic.ends_with("/voice") {
-            if let Some(change_val) = notif.params.get("change") {
-                if let Ok(change) = serde_json::from_value::<RunChange>(change_val.clone()) {
-                    let gap = core.record_revision(change.run_id.as_str(), change.revision);
-                    let run = if gap {
-                        match transport
-                            .invoke(Method::RunGet, json!({ "run_id": change.run_id }))
-                            .await
-                            .ok()
-                            .and_then(|v| serde_json::from_value::<RunView>(v).ok())
-                        {
-                            Some(fresh) => {
-                                // best-effort: refresh revision baseline after recovery snapshot.
-                                let _ = core.record_revision(fresh.id.as_str(), fresh.revision);
-                                fresh
-                            }
-                            None => change.snapshot,
-                        }
-                    } else {
-                        change.snapshot
-                    };
-                    // best-effort: mailbox may be closed during shutdown.
-                    let _ = mailbox.send(News::RunUpdated(run));
-                }
-            }
-        } else if topic == "decisions" {
-            let Some(run_id) = notif
-                .params
-                .get("run_id")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-            else {
-                return;
-            };
-            if let Some(decs) = notif
-                .params
-                .get("decisions")
-                .and_then(|v| serde_json::from_value::<Vec<DecisionSummaryView>>(v.clone()).ok())
-            {
-                if let Some(open) = decs.into_iter().find(|d| d.open) {
-                    // best-effort: notify UI that an open decision is available.
-                    let _ = mailbox.send(News::DecisionRequested {
-                        run_id,
-                        decision_id: open.id,
-                    });
-                }
-            }
+    let Some(outcome) = decode_push_notification(core, notif) else {
+        return;
+    };
+    match outcome {
+        PushOutcome::Deliver(news) => {
+            // best-effort: mailbox may be closed during shutdown.
+            let _ = mailbox.send(*news);
         }
-    } else if notif.method.starts_with("run:") && notif.method.ends_with("/voice") {
-        if let Ok(msg) = serde_json::from_value::<VoiceMessage>(notif.params) {
-            // best-effort: deliver live voice frame into UI mailbox.
-            let _ = mailbox.send(News::VoiceReceived(msg));
+        PushOutcome::RefreshRun { run_id, fallback } => {
+            let run = match transport
+                .invoke(Method::RunGet, json!({ "run_id": run_id }))
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<RunView>(v).ok())
+            {
+                Some(fresh) => {
+                    // best-effort: refresh revision baseline after recovery snapshot.
+                    let _ = core.record_revision(fresh.id.as_str(), fresh.revision);
+                    fresh
+                }
+                None => *fallback,
+            };
+            // best-effort: mailbox may be closed during shutdown.
+            let _ = mailbox.send(News::RunUpdated(run));
         }
     }
 }
@@ -278,165 +225,10 @@ async fn forward_notification(
 /// protocol response into [`News`].
 pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> News {
     let method = effect.method();
-    match effect {
-        Effect::ListRuns { all } => match transport.invoke(method, json!({ "all": all })).await {
-            Ok(val) => decode_news::<Page<RunView>>(val, |p| News::RunsLoaded(p.items)),
-            Err(e) => News::Error(e),
-        },
-        Effect::ListWorkflows => match transport.invoke(method, json!({})).await {
-            Ok(val) => {
-                decode_news::<Page<WorkflowSummaryView>>(val, |p| News::WorkflowsLoaded(p.items))
-            }
-            Err(e) => News::Error(e),
-        },
-        Effect::GetWorkflow { name } => match transport
-            .invoke(method, json!({ "name": name, "place": null }))
-            .await
-        {
-            Ok(val) => decode_news::<WorkflowSourceView>(val, News::WorkflowLoaded),
-            Err(e) => News::Error(e),
-        },
-        Effect::GetRun { run_id } => {
-            match transport.invoke(method, json!({ "run_id": run_id })).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::StartRun(req) => {
-            let params = serde_json::to_value(req).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunStarted),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GetDecision(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<DecisionView>(val, News::DecisionLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::LeaveNote(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<DecisionView>(val, News::NoteSaved),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::ResolveDecision(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::DecisionResolved),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::SteerSession(p) => {
-            let run_id = p.run_id.clone();
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(_) => News::SessionSteered {
-                    run_id,
-                    interrupted: false,
-                },
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::InterruptSession(p) => {
-            let run_id = p.run_id.clone();
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(_) => News::SessionSteered {
-                    run_id,
-                    interrupted: true,
-                },
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::StopRun { run_id } | Effect::CloseRun { run_id } | Effect::SyncRun { run_id } => {
-            match transport.invoke(method, json!({ "run_id": run_id })).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::ResumeRun(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GrantRun(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GetDaemonStatus => match transport.invoke(method, json!({})).await {
-            Ok(val) => decode_news::<DaemonStatusView>(val, News::DaemonStatusLoaded),
-            Err(e) => News::Error(e),
-        },
-        Effect::GetProviderStatus => match transport.invoke(method, json!({})).await {
-            Ok(val) => decode_news::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded),
-            Err(e) => News::Error(e),
-        },
-        Effect::GetConfig { scope } => {
-            let scope_name = scope.unwrap_or_else(|| "project".to_string());
-            match transport
-                .invoke(method, json!({ "scope": scope_name }))
-                .await
-            {
-                Ok(val) => decode_news::<ConfigSourceView>(val, News::ConfigLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::SaveWorkflow(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<WorkflowSaveResult>(val, News::WorkflowSaved),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::SaveConfig(p) => {
-            let scope = p.scope.clone();
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(_) => News::ConfigSaved { scope },
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GetPolicyStatus => match transport.invoke(method, json!({})).await {
-            Ok(val) => {
-                decode_news::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
-            }
-            Err(e) => News::Error(e),
-        },
-        Effect::SavePolicy(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => {
-                    decode_news::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
-                }
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::ListKnowledgeSources => match transport.invoke(method, json!({})).await {
-            Ok(val) => decode_news::<yunta_protocol::methods::KnowledgeSourcesResult>(val, |r| {
-                News::KnowledgeSourcesLoaded(r.sources)
-            }),
-            Err(e) => News::Error(e),
-        },
-    }
-}
-
-fn decode_news<T: serde::de::DeserializeOwned>(val: Value, wrap: impl FnOnce(T) -> News) -> News {
-    match serde_json::from_value::<T>(val) {
-        Ok(parsed) => wrap(parsed),
-        Err(err) => News::Error(ProtocolError::new(
-            yunta_protocol::error::ErrorCode::Internal,
-            Some("decode"),
-            err.to_string(),
-        )),
+    let params = effect.to_rpc_params();
+    match transport.invoke(method, params).await {
+        Ok(val) => effect.decode_response(val),
+        Err(e) => News::Error(e),
     }
 }
 

@@ -2,13 +2,23 @@
 //! and role-based access enforcement for remote server connections.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sha2::{Digest as Sha2Digest, Sha256};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     Method, Role, TokenCreateParams, TokenCreatedView, TokenPurpose, TokenView,
 };
+
+/// Single-use local `web` token lifetime in milliseconds (`60` seconds).
+pub const WEB_TOKEN_TTL_MS: i64 = 60_000;
+
+/// Web session inactivity timeout in milliseconds after the last browser connection closes (`10` minutes).
+pub const DEFAULT_WEB_SESSION_IDLE_MS: i64 = 10 * 60 * 1_000;
+
+/// HTTP cookie name carrying the browser session secret (`HttpOnly; SameSite=Strict`).
+pub const WEB_SESSION_COOKIE_NAME: &str = "yunta_session";
 
 /// Authenticated caller context attached to every RPC request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +64,7 @@ struct StoredToken {
     hash_hex: String,
     view: TokenView,
     used_once: bool,
+    local_person: bool,
 }
 
 /// In-memory SHA-256 hashed token registry with one-time `web` token support.
@@ -78,14 +89,33 @@ impl TokenStore {
     /// Creates a new bearer token, stores only its SHA-256 hash, and returns
     /// the plaintext token once alongside its public [`TokenView`].
     pub fn create(&self, params: &TokenCreateParams) -> Result<TokenCreatedView, ProtocolError> {
+        self.create_with_locality(params, false)
+    }
+
+    /// Creates a new bearer token, recording whether a `TokenPurpose::Web` token
+    /// represents the local Unix-socket person (`remote == false`, `Role::Admin`).
+    pub fn create_with_locality(
+        &self,
+        params: &TokenCreateParams,
+        local_person: bool,
+    ) -> Result<TokenCreatedView, ProtocolError> {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         guard.next_id = guard.next_id.saturating_add(1);
         let id = format!("tok-{}", guard.next_id);
+        let entropy = session_entropy_hex();
         let secret = format!(
             "ytk_{}_{}_{}",
             id,
             params.name.replace(' ', "_"),
-            sha256_hex(format!("{}:{}:{}", id, params.name, role_name(params.role)).as_bytes())
+            sha256_hex(
+                format!(
+                    "{}:{}:{}:{entropy}",
+                    id,
+                    params.name,
+                    role_name(params.role)
+                )
+                .as_bytes()
+            )
         );
         let hash_hex = sha256_hex(secret.as_bytes());
         let view = TokenView {
@@ -103,11 +133,27 @@ impl TokenStore {
                 hash_hex,
                 view: view.clone(),
                 used_once: false,
+                local_person,
             },
         );
         Ok(TokenCreatedView {
             token: secret,
             meta: view,
+            web_url: None,
+        })
+    }
+
+    /// Returns `true` when at least one unredeemed, non-revoked, unexpired `TokenPurpose::Web` token exists.
+    #[must_use]
+    pub fn has_pending_web_tokens(&self, now_ms: i64) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return true;
+        };
+        guard.tokens.values().any(|t| {
+            t.view.purpose == TokenPurpose::Web
+                && !t.view.revoked
+                && !t.used_once
+                && t.view.expires_at_ms.is_none_or(|exp| now_ms < exp)
         })
     }
 
@@ -127,43 +173,78 @@ impl TokenStore {
         Ok(())
     }
 
-    /// Authenticates a bearer token at `now_ms`, returning its [`AuthContext`].
-    /// Single-use `TokenPurpose::Web` tokens are consumed on first successful check.
+    /// Authenticates a bearer API token (`TokenPurpose::Service` or `GateLink`) at `now_ms`.
+    /// Rejects `TokenPurpose::Web` tokens so single-use web login tokens can only be
+    /// redeemed through the cookie-exchange endpoint (`GET /?t=<token>`).
     pub fn authenticate(&self, raw_token: &str, now_ms: i64) -> Result<AuthContext, ProtocolError> {
         let hash = sha256_hex(raw_token.as_bytes());
-        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        let Some(entry) = guard.tokens.values_mut().find(|t| t.hash_hex == hash) else {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(entry) = guard.tokens.values().find(|t| t.hash_hex == hash) else {
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("invalid_token"),
                 "provide a valid bearer token via `Authorization: Bearer <token>`",
             ));
         };
-        if entry.view.revoked {
+        if entry.view.purpose == TokenPurpose::Web {
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
-                Some("token_revoked"),
-                "token has been revoked; mint a new token with `yunta token create`",
+                Some("invalid_token_purpose"),
+                "single-use web tokens must be redeemed at `/?t=<token>`, not sent as Bearer tokens",
             ));
         }
-        if let Some(exp) = entry.view.expires_at_ms {
-            if now_ms >= exp {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unauthenticated,
-                    Some("token_expired"),
-                    "token has expired; renew login or mint a new service token",
-                ));
-            }
+        check_token_active(entry, now_ms)?;
+        Ok(AuthContext {
+            actor_id: entry.view.name.clone(),
+            role: entry.view.role,
+            project: entry.view.project.clone(),
+            remote: true,
+        })
+    }
+
+    /// Redeems a single-use `TokenPurpose::Web` token at `now_ms`, marking it spent atomically.
+    /// Rejects non-`Web` tokens (`service`, `gate_link`) and, when `require_local` is `true`,
+    /// rejects any token not minted by the local Unix-socket person.
+    pub fn authenticate_web_login(
+        &self,
+        raw_token: &str,
+        now_ms: i64,
+        require_local: bool,
+    ) -> Result<AuthContext, ProtocolError> {
+        let hash = sha256_hex(raw_token.as_bytes());
+        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(entry) = guard.tokens.values_mut().find(|t| t.hash_hex == hash) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("invalid_token"),
+                "invalid web login token; run `yunta open` to mint a new one",
+            ));
+        };
+        if entry.view.purpose != TokenPurpose::Web {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("invalid_token_purpose"),
+                "only single-use `web` tokens can start a browser session",
+            ));
         }
-        if entry.view.purpose == TokenPurpose::Web {
-            if entry.used_once {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unauthenticated,
-                    Some("token_spent"),
-                    "single-use web token was already redeemed",
-                ));
-            }
-            entry.used_once = true;
+        if require_local && !entry.local_person {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("local_only"),
+                "local web sessions require a token minted over the local daemon socket",
+            ));
+        }
+        check_token_active(entry, now_ms)?;
+        if entry.used_once {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("token_spent"),
+                "single-use web token was already redeemed",
+            ));
+        }
+        entry.used_once = true;
+        if entry.local_person {
+            return Ok(AuthContext::local_admin(entry.view.name.clone()));
         }
         Ok(AuthContext {
             actor_id: entry.view.name.clone(),
@@ -172,6 +253,210 @@ impl TokenStore {
             remote: true,
         })
     }
+}
+
+fn check_token_active(entry: &StoredToken, now_ms: i64) -> Result<(), ProtocolError> {
+    if entry.view.revoked {
+        return Err(ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("token_revoked"),
+            "token has been revoked; mint a new token with `yunta token create`",
+        ));
+    }
+    if let Some(exp) = entry.view.expires_at_ms {
+        if now_ms >= exp {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("token_expired"),
+                "token has expired; renew login or mint a new service token",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct StoredWebSession {
+    auth: AuthContext,
+    last_active_ms: i64,
+    active_ws: usize,
+}
+
+/// RAII guard tracking one active browser WebSocket connection on a web session.
+pub struct WebSocketSessionGuard {
+    store: Arc<WebSessionStore>,
+    session_hash: String,
+}
+
+impl Drop for WebSocketSessionGuard {
+    fn drop(&mut self) {
+        let now_ms = current_epoch_ms();
+        if let Ok(mut guard) = self.store.sessions.lock() {
+            if let Some(sess) = guard.get_mut(&self.session_hash) {
+                sess.active_ws = sess.active_ws.saturating_sub(1);
+                sess.last_active_ms = now_ms;
+            }
+        }
+    }
+}
+
+/// In-memory browser session store backing `HttpOnly; SameSite=Strict` cookies
+/// exchanged from single-use `web` tokens, with idle expiry after the last
+/// WebSocket/HTTP connection closes.
+pub struct WebSessionStore {
+    sessions: Mutex<BTreeMap<String, StoredWebSession>>,
+    idle_timeout_ms: AtomicU64,
+}
+
+impl Default for WebSessionStore {
+    fn default() -> Self {
+        Self::new(DEFAULT_WEB_SESSION_IDLE_MS)
+    }
+}
+
+impl WebSessionStore {
+    /// Creates a new web session store with `idle_timeout_ms` inactivity expiry.
+    #[must_use]
+    pub fn new(idle_timeout_ms: i64) -> Self {
+        let clamped = u64::try_from(idle_timeout_ms.max(1)).unwrap_or(600_000);
+        Self {
+            sessions: Mutex::new(BTreeMap::new()),
+            idle_timeout_ms: AtomicU64::new(clamped),
+        }
+    }
+
+    /// Overrides the inactivity timeout in milliseconds (primarily for integration tests).
+    pub fn set_idle_timeout_ms(&self, idle_timeout_ms: i64) {
+        let clamped = u64::try_from(idle_timeout_ms.max(1)).unwrap_or(1);
+        self.idle_timeout_ms.store(clamped, Ordering::Release);
+    }
+
+    /// Returns the configured inactivity timeout in milliseconds.
+    #[must_use]
+    pub fn idle_timeout_ms(&self) -> i64 {
+        i64::try_from(self.idle_timeout_ms.load(Ordering::Acquire))
+            .unwrap_or(DEFAULT_WEB_SESSION_IDLE_MS)
+    }
+
+    /// Creates a new browser session for `auth`, storing only its SHA-256 hash
+    /// and returning the plaintext cookie value once.
+    pub fn create_session(&self, auth: AuthContext, now_ms: i64) -> Result<String, ProtocolError> {
+        let secret = format!("yws_{}", session_entropy_hex());
+        let hash = sha256_hex(secret.as_bytes());
+        let mut guard = self.sessions.lock().map_err(|_| lock_err())?;
+        guard.insert(
+            hash,
+            StoredWebSession {
+                auth,
+                last_active_ms: now_ms,
+                active_ws: 0,
+            },
+        );
+        Ok(secret)
+    }
+
+    /// Validates a `Cookie` header containing `yunta_session=<sid>`, updates
+    /// activity timestamp, and returns `(session_hash, AuthContext)`.
+    pub fn authenticate_cookie_header(
+        &self,
+        cookie_header: &str,
+        now_ms: i64,
+    ) -> Result<(String, AuthContext), ProtocolError> {
+        let Some(raw_sid) = extract_cookie(cookie_header, WEB_SESSION_COOKIE_NAME) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("missing_web_session"),
+                "web session missing; run `yunta open` to authenticate",
+            ));
+        };
+        let hash = sha256_hex(raw_sid.as_bytes());
+        let timeout_ms = self.idle_timeout_ms();
+        let mut guard = self.sessions.lock().map_err(|_| lock_err())?;
+        let Some(sess) = guard.get_mut(&hash) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("session_expired"),
+                "web session expired; run `yunta open` again",
+            ));
+        };
+        if sess.active_ws == 0 && now_ms.saturating_sub(sess.last_active_ms) >= timeout_ms {
+            guard.remove(&hash);
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("session_expired"),
+                "web session expired; run `yunta open` again",
+            ));
+        }
+        sess.last_active_ms = now_ms;
+        Ok((hash, sess.auth.clone()))
+    }
+
+    /// Registers one live WebSocket connection on `session_hash` until the returned guard drops.
+    pub fn track_ws(self: &Arc<Self>, session_hash: String) -> Option<WebSocketSessionGuard> {
+        let mut guard = self.sessions.lock().ok()?;
+        let sess = guard.get_mut(&session_hash)?;
+        sess.active_ws = sess.active_ws.saturating_add(1);
+        sess.last_active_ms = current_epoch_ms();
+        Some(WebSocketSessionGuard {
+            store: Arc::clone(self),
+            session_hash,
+        })
+    }
+
+    /// Prunes expired sessions and returns the number of remaining active sessions.
+    #[must_use]
+    pub fn prune_and_count(&self, now_ms: i64) -> usize {
+        let timeout_ms = self.idle_timeout_ms();
+        let Ok(mut guard) = self.sessions.lock() else {
+            return 0;
+        };
+        guard
+            .retain(|_, s| s.active_ws > 0 || now_ms.saturating_sub(s.last_active_ms) < timeout_ms);
+        guard.len()
+    }
+}
+
+/// Extracts a named cookie value from an HTTP `Cookie` header string.
+#[must_use]
+pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn current_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn session_entropy_hex() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut seed = Vec::with_capacity(64);
+    seed.extend_from_slice(&current_epoch_ms().to_le_bytes());
+    seed.extend_from_slice(&seq.to_le_bytes());
+    seed.extend_from_slice(&std::process::id().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut rnd = [0u8; 32];
+            if f.read_exact(&mut rnd).is_ok() {
+                seed.extend_from_slice(&rnd);
+            }
+        }
+    }
+    sha256_hex(&seed)
 }
 
 /// Computes lowercase hex SHA-256 of `bytes`.

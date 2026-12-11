@@ -88,6 +88,7 @@ pub fn seeded_app() -> YuntaApp {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        worker_recovery: None,
     };
 
     app.runs = vec![run.clone()];
@@ -158,6 +159,34 @@ pub fn seeded_app() -> YuntaApp {
         hosts: vec!["api.openai.com".into()],
         loopback_ipc: false,
     }];
+    app.metrics_summary = Some(yunta_domain::metrics::MetricsSummaryView {
+        flow: Some(yunta_domain::metrics::FlowMetrics {
+            total_runs: 12,
+            running_runs: 2,
+            waiting_runs: 1,
+            finished_runs: 9,
+            delivered_runs: 8,
+            median_duration_ms: 42_000,
+        }),
+        quality_rework: Some(yunta_domain::metrics::QualityReworkMetrics {
+            total_reroutes: 2,
+            open_findings: 1,
+            quarantined_flaky_tests: 0,
+            clean_delivery_rate_bps: 8800,
+        }),
+        harness_health: Some(yunta_domain::metrics::HarnessHealthMetrics {
+            confined_runs: 12,
+            untrusted_gated_runs: 1,
+            policy_refusals: 0,
+            engine_faults: 0,
+        }),
+        economics: Some(yunta_domain::metrics::EconomicsMetrics {
+            total_weighted_tokens: 180_000,
+            total_cache_read_tokens: 640_000,
+            avg_weighted_tokens_per_run: 15_000,
+            estimated_cost_cents: 245,
+        }),
+    });
     app
 }
 

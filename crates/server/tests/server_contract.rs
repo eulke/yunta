@@ -199,7 +199,7 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
         .expect("revoked token must fail");
     assert_eq!(err.code, ErrorCode::Unauthenticated);
 
-    // Verify single-use web token works once and fails on second use.
+    // Verify single-use web token is rejected as Bearer on `/rpc`, and redeems strictly once via web login.
     let web_tok = disp
         .tokens()
         .create(&TokenCreateParams {
@@ -210,13 +210,22 @@ async fn authz_matrix_walks_every_method_and_role_over_http() {
             expires_at_ms: None,
         })
         .unwrap();
-    let _first = HttpClient::connect(&endpoint, &web_tok.token, "web", "0.1.0", Surface::Web)
-        .await
-        .expect("first web token use succeeds");
-    let second = HttpClient::connect(&endpoint, &web_tok.token, "web", "0.1.0", Surface::Web)
+    let bearer_err = HttpClient::connect(&endpoint, &web_tok.token, "web", "0.1.0", Surface::Web)
         .await
         .err()
-        .expect("second web token use must fail");
+        .expect("web token must be rejected as Bearer on /rpc");
+    assert_eq!(bearer_err.code, ErrorCode::Unauthenticated);
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+    disp.tokens()
+        .authenticate_web_login(&web_tok.token, now_ms, false)
+        .expect("first web login redemption succeeds");
+    let second = disp
+        .tokens()
+        .authenticate_web_login(&web_tok.token, now_ms, false)
+        .expect_err("second web login redemption must fail");
     assert_eq!(second.code, ErrorCode::Unauthenticated);
 
     server.stop().await;

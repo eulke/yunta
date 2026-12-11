@@ -111,6 +111,7 @@ fn sample_run_view(status: RunStatus) -> RunView {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        worker_recovery: None,
     }
 }
 
@@ -566,7 +567,63 @@ async fn open_prints_token_query_param_matching_server() {
     assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
     assert_eq!(
         out.stdout.trim(),
-        "http://127.0.0.1:8443/?token=web-tok-42#/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        "http://127.0.0.1:8443/?t=web-tok-42&next=/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    );
+
+    // When the local daemon returns an ephemeral loopback `web_url`, prefer it directly.
+    let tx_local = RecordingTransport::new(json!({
+        "token": "web-tok-99",
+        "web_url": "http://127.0.0.1:54321/?t=web-tok-99"
+    }));
+    let out_local = run_cli_with_context(
+        &argv(&["open", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+        &tx_local,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_local.exit_code, 0, "stderr: {}", out_local.stderr);
+    assert_eq!(
+        out_local.stdout.trim(),
+        "http://127.0.0.1:54321/?t=web-tok-99&next=/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    );
+
+    // Run IDs with reserved URL characters are percent-encoded inside `&next=`.
+    let out_encoded = run_cli_with_context(
+        &argv(&["open", "run with space&x=1"]),
+        &tx_local,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out_encoded.exit_code, 0, "stderr: {}", out_encoded.stderr);
+    assert_eq!(
+        out_encoded.stdout.trim(),
+        "http://127.0.0.1:54321/?t=web-tok-99&next=/runs/run%20with%20space%26x%3D1"
+    );
+
+    // Remote `--server` refuses local one-time token creation and points at browser OIDC login.
+    let tx_remote = RecordingTransport::new(json!({}));
+    let out_remote = run_cli_with_context(
+        &argv(&[
+            "--server",
+            "https://yunta.example.com",
+            "open",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ]),
+        &tx_remote,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_ne!(out_remote.exit_code, 0);
+    assert!(
+        tx_remote.recorded().is_empty(),
+        "remote `yunta open --server` must not mint a local web token"
+    );
+    assert!(
+        out_remote
+            .stderr
+            .contains("https://yunta.example.com/runs/01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        "expected OIDC login URL guidance, got: {}",
+        out_remote.stderr
     );
 }
 

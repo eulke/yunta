@@ -5,12 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "WebAssembly browser host mounting YuntaApp over surco-web with zero direct JS or DOM bindings."
+description = "WebAssembly browser host mounting YuntaApp over surco-web with live browser RPC and WebSocket push."
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+serde_json.workspace = true
 surco-core.workspace = true
 surco-web.workspace = true
 yunta-client = { workspace = true, features = ["browser"] }
