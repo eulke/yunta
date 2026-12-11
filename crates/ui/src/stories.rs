@@ -147,6 +147,9 @@ pub fn seeded_app() -> YuntaApp {
         live_runs: 0,
         waiting_runs: 1,
         socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        active_clients: 1,
     });
     app.providers = vec![ProviderStatusView {
         id: "codex".into(),

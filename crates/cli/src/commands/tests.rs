@@ -182,6 +182,9 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         live_runs: 0,
         waiting_runs: 1,
         socket_path: "/tmp/d.sock".into(),
+        build_id: None,
+        exe_path: None,
+        active_clients: 1,
     })
     .unwrap();
     assert!(
@@ -408,6 +411,9 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         live_runs: 0,
         waiting_runs: 0,
         socket_path: "/tmp/yunta.sock".into(),
+        build_id: None,
+        exe_path: None,
+        active_clients: 1,
     })
     .unwrap();
     let providers = serde_json::to_value(vec![ProviderStatusView {
@@ -633,6 +639,15 @@ async fn clap_rejects_contradictory_and_dangling_flags() {
         &["check", "--scope", "person"][..],
         &["check", "--config", "--profile", "untrusted-safe"][..],
         &["pack", "update", "dir-a", "--from", "dir-b"][..],
+        #[cfg(unix)]
+        &[
+            "daemon",
+            "start",
+            "--listen",
+            "127.0.0.1:8443",
+            "--idle-exit",
+            "5m",
+        ][..],
     ] {
         let out = run_cli_with_context(&argv(bad), &tx, StreamContext::non_tty()).await;
         assert_eq!(

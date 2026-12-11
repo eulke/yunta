@@ -236,6 +236,9 @@ pub enum DaemonAction {
         /// Optional HTTP bind address (`host:port`) for remote mode.
         #[arg(long, value_name = "ADDR")]
         listen: Option<String>,
+        /// Exit cleanly after this continuous idle window (for example `15m`, `2s`, or `0` to disable).
+        #[arg(long, value_name = "DURATION", conflicts_with = "listen")]
+        idle_exit: Option<String>,
     },
     /// Print launchd or systemd service definition.
     #[cfg(unix)]

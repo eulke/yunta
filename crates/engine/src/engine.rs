@@ -535,6 +535,14 @@ impl Engine {
         self.external_sandbox
     }
 
+    /// Flushes the SQLite WAL cleanly prior to daemon shutdown.
+    pub fn flush_storage(&self) {
+        if let Ok(store) = self.store.lock() {
+            // best-effort: checkpoint SQLite WAL on graceful daemon shutdown.
+            let _ = store.checkpoint_wal();
+        }
+    }
+
     /// Returns the project root path.
     pub fn project_root(&self) -> &Path {
         &self.project_root
@@ -3469,7 +3477,8 @@ impl Engine {
             .map_err(store_err)
     }
 
-    fn count_active_running_runs(&self) -> Result<usize, ProtocolError> {
+    /// Returns the number of runs currently in [`RunStatus::Running`] from the SQLite projection.
+    pub fn count_active_running_runs(&self) -> Result<usize, ProtocolError> {
         let runs = self
             .store
             .lock()

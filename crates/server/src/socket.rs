@@ -1,11 +1,16 @@
 //! Local Unix domain socket JSON-RPC 2.0 daemon (`0600` socket permissions)
-//! with bidirectional push notifications for subscribed topics (`runs`,
+//! with exclusive kernel lock ownership (`<socket>.lock`), socket-inode
+//! watchdog, optional idle-exit shutdown, safe inode-checked socket cleanup,
+//! and bidirectional push notifications for subscribed topics (`runs`,
 //! `run:<id>`, `run:<id>/voice`, `decisions`, and platform topics).
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use yunta_domain::event::Surface;
 use yunta_domain::id::RunId;
@@ -15,45 +20,338 @@ use yunta_protocol::views::RunChange;
 
 use crate::dispatch::Dispatcher;
 
+/// Default interval between socket-inode liveness checks (5 seconds detects deleted temp dirs promptly without overhead).
+pub const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Minimum polling interval for idle-exit evaluation (25 ms prevents busy-spinning in short test windows).
+const MIN_IDLE_POLL_MS: u64 = 25;
+
+/// Maximum polling interval for idle-exit evaluation (1000 ms bounds shutdown latency within 1 second).
+const MAX_IDLE_POLL_MS: u64 = 1_000;
+
+/// Divisor deriving the idle-exit polling cadence from the configured idle window (4 checks per window).
+const IDLE_POLL_WINDOW_DIVISOR: u32 = 4;
+
+/// Maximum poll iterations waiting for in-flight RPC responses to flush on graceful stop (20 * 10ms = 200ms).
+const STOP_DRAIN_ATTEMPTS: usize = 20;
+
+/// Milliseconds between active-client drain checks during graceful daemon shutdown.
+const STOP_DRAIN_POLL_MS: u64 = 10;
+
+/// Metadata recorded inside `<socket>.lock` while a local daemon holds the exclusive kernel lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonLockMetadata {
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+    pub started_at_ms: i64,
+}
+
+impl DaemonLockMetadata {
+    /// Captures lock metadata for the current process with optional build fingerprint and exe path.
+    #[must_use]
+    pub fn current(build_id: Option<String>, exe_path: Option<String>) -> Self {
+        let started_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+            .unwrap_or(0);
+        Self {
+            pid: std::process::id(),
+            build_id,
+            exe_path,
+            started_at_ms,
+        }
+    }
+}
+
+/// Typed error returned when acquiring a local daemon's exclusive kernel lock fails.
+#[derive(Debug)]
+pub enum DaemonBindError {
+    /// Another live daemon process already owns `<socket>.lock`.
+    AlreadyRunning(Option<DaemonLockMetadata>),
+    /// Underlying filesystem or socket I/O error.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for DaemonBindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning(Some(meta)) => {
+                write!(f, "daemon already running (pid {})", meta.pid)
+            }
+            Self::AlreadyRunning(None) => write!(f, "daemon already running"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for DaemonBindError {}
+
+impl From<std::io::Error> for DaemonBindError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Exclusive kernel file lock (`<socket>.lock`, mode `0600`) held for the entire lifetime
+/// of a local daemon process. The kernel releases the lock automatically on exit or `SIGKILL`.
+pub struct DaemonLock {
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl DaemonLock {
+    /// Derives `<socket>.lock` beside `socket_path`.
+    #[must_use]
+    pub fn lock_path_for(socket_path: &Path) -> PathBuf {
+        let mut os = socket_path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    /// Acquires a non-blocking exclusive kernel lock on `<socket>.lock` BEFORE touching
+    /// the socket file or opening SQLite, writing `meta` only after lock ownership is guaranteed.
+    #[cfg(unix)]
+    pub fn try_acquire(
+        socket_path: &Path,
+        meta: &DaemonLockMetadata,
+    ) -> Result<Self, DaemonBindError> {
+        use std::fs::OpenOptions;
+        use std::io::{Read, Seek, SeekFrom, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let lock_path = Self::lock_path_for(socket_path);
+        if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        // Open WITHOUT truncating so a live lock holder's metadata is never wiped on contention.
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let mut raw = String::new();
+                // best-effort: read existing holder metadata for diagnostics.
+                let _ = file.read_to_string(&mut raw);
+                let holder = serde_json::from_str::<DaemonLockMetadata>(raw.trim()).ok();
+                return Err(DaemonBindError::AlreadyRunning(holder));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(DaemonBindError::Io(err)),
+        }
+
+        // Enforce `0600` even if the lock file already existed with looser permissions.
+        // best-effort: tighten existing lock file permissions.
+        let _ = file.set_permissions(socket_mode_0600());
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        let payload = serde_json::to_string_pretty(meta).unwrap_or_default();
+        file.write_all(payload.as_bytes())?;
+        file.write_all(b"\n")?;
+        // best-effort: flush lock metadata for immediate diagnostic visibility.
+        let _ = file.sync_data();
+
+        Ok(Self {
+            _file: file,
+            path: lock_path,
+        })
+    }
+
+    /// Probes whether another process currently holds `<socket>.lock` without blocking.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn is_locked(socket_path: &Path) -> bool {
+        use std::fs::OpenOptions;
+
+        let lock_path = Self::lock_path_for(socket_path);
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
+
+    /// Reads the last persisted lock metadata from `<socket>.lock`, if readable.
+    #[must_use]
+    pub fn read_metadata(socket_path: &Path) -> Option<DaemonLockMetadata> {
+        let raw = std::fs::read_to_string(Self::lock_path_for(socket_path)).ok()?;
+        serde_json::from_str(raw.trim()).ok()
+    }
+
+    /// Returns the filesystem path of `<socket>.lock`.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Runtime lifecycle options for [`LocalDaemon`].
+#[derive(Debug, Clone, Copy)]
+pub struct LocalDaemonOptions {
+    /// Cadence for checking that the bound socket path still points to this daemon's `(dev, ino)`.
+    pub watchdog_interval: Duration,
+    /// Optional continuous idle window after which an auto-started daemon exits cleanly.
+    pub idle_exit: Option<Duration>,
+}
+
+impl Default for LocalDaemonOptions {
+    fn default() -> Self {
+        Self {
+            watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
+            idle_exit: None,
+        }
+    }
+}
+
 /// Running local Unix-socket daemon handle.
 pub struct LocalDaemon {
     socket_path: PathBuf,
+    #[cfg(unix)]
+    bound_inode: (u64, u64),
     dispatcher: Arc<Dispatcher>,
     task: Option<tokio::task::JoinHandle<()>>,
+    _lock: Option<DaemonLock>,
+    stopped: bool,
 }
 
 impl LocalDaemon {
-    /// Binds the local daemon Unix domain socket with mode `0600` and starts serving requests.
+    /// Acquires `<socket>.lock` exclusively, binds `socket_path` with mode `0600`, and starts serving.
     #[cfg(unix)]
     pub async fn bind(
         socket_path: PathBuf,
         dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, std::io::Error> {
+        Self::bind_with_options(socket_path, dispatcher, LocalDaemonOptions::default()).await
+    }
+
+    /// Acquires `<socket>.lock` exclusively and binds `socket_path` with custom lifecycle [`LocalDaemonOptions`].
+    #[cfg(unix)]
+    pub async fn bind_with_options(
+        socket_path: PathBuf,
+        dispatcher: Arc<Dispatcher>,
+        options: LocalDaemonOptions,
+    ) -> Result<Self, std::io::Error> {
+        let meta = DaemonLockMetadata::current(dispatcher.build_id(), dispatcher.exe_path());
+        let lock = DaemonLock::try_acquire(&socket_path, &meta).map_err(|err| match err {
+            DaemonBindError::AlreadyRunning(holder) => {
+                let detail = holder.map_or_else(
+                    || "daemon already running".to_string(),
+                    |m| format!("daemon already running (pid {})", m.pid),
+                );
+                std::io::Error::new(std::io::ErrorKind::AddrInUse, detail)
+            }
+            DaemonBindError::Io(io_err) => io_err,
+        })?;
+        Self::bind_with_lock(socket_path, lock, dispatcher, options).await
+    }
+
+    /// Binds `socket_path` using a pre-acquired exclusive [`DaemonLock`], starts the accept loop,
+    /// socket-inode watchdog, and optional idle-exit monitor.
+    #[cfg(unix)]
+    pub async fn bind_with_lock(
+        socket_path: PathBuf,
+        lock: DaemonLock,
+        dispatcher: Arc<Dispatcher>,
+        options: LocalDaemonOptions,
+    ) -> Result<Self, std::io::Error> {
+        use std::os::unix::fs::MetadataExt;
         use tokio::io::{AsyncBufReadExt, BufReader};
         use tokio::net::UnixListener;
         use tokio::sync::broadcast;
 
-        if let Some(parent) = socket_path.parent() {
+        if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
-        if tokio::fs::try_exists(&socket_path).await.unwrap_or(false) {
+        // Safe to remove a stale socket because we exclusively hold `<socket>.lock`.
+        if tokio::fs::symlink_metadata(&socket_path).await.is_ok() {
             tokio::fs::remove_file(&socket_path).await?;
         }
         let listener = UnixListener::bind(&socket_path)?;
         tokio::fs::set_permissions(&socket_path, socket_mode_0600()).await?;
+        let bound_meta = tokio::fs::symlink_metadata(&socket_path).await?;
+        let bound_inode = (bound_meta.dev(), bound_meta.ino());
 
         let disp = Arc::clone(&dispatcher);
         let mut shutdown_rx = disp.subscribe_shutdown();
         let sock_clone = socket_path.clone();
+        let watchdog_period = if options.watchdog_interval.is_zero() {
+            DEFAULT_WATCHDOG_INTERVAL
+        } else {
+            options.watchdog_interval
+        };
+        let idle_window = options.idle_exit.filter(|d| !d.is_zero());
 
         let task = tokio::spawn(async move {
+            let mut watchdog = tokio::time::interval(watchdog_period);
+            watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate zero-delay first tick.
+            watchdog.tick().await;
+
+            let idle_poll_period = idle_window.map_or(Duration::from_secs(3600), |win| {
+                let quarter_ms = u64::try_from(
+                    win.checked_div(IDLE_POLL_WINDOW_DIVISOR)
+                        .unwrap_or(Duration::from_millis(MIN_IDLE_POLL_MS))
+                        .as_millis(),
+                )
+                .unwrap_or(MAX_IDLE_POLL_MS);
+                Duration::from_millis(quarter_ms.clamp(MIN_IDLE_POLL_MS, MAX_IDLE_POLL_MS))
+            });
+            let mut idle_tick = tokio::time::interval(idle_poll_period);
+            idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            idle_tick.tick().await;
+            let mut idle_since: Option<Instant> = idle_window.map(|_| Instant::now());
+            let mut last_requests_total = disp.requests_total();
+
             loop {
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
+                    _ = watchdog.tick() => {
+                        let still_owned = tokio::fs::symlink_metadata(&sock_clone)
+                            .await
+                            .is_ok_and(|m| (m.dev(), m.ino()) == bound_inode);
+                        if !still_owned {
+                            disp.append_log("socket path missing or replaced; initiating graceful shutdown");
+                            disp.request_shutdown();
+                            break;
+                        }
+                    }
+                    _ = idle_tick.tick(), if idle_window.is_some() => {
+                        let reqs_now = disp.requests_total();
+                        let saw_rpc = reqs_now != last_requests_total;
+                        last_requests_total = reqs_now;
+
+                        let is_idle = !saw_rpc
+                            && disp.active_clients() == 0
+                            && disp.live_running_count() == 0
+                            && !disp.has_active_schedules();
+                        if is_idle {
+                            let since = *idle_since.get_or_insert_with(Instant::now);
+                            if let Some(window) = idle_window {
+                                if since.elapsed() >= window {
+                                    disp.append_log("idle-exit window elapsed with zero active runs, clients, or schedules; shutting down");
+                                    disp.request_shutdown();
+                                    break;
+                                }
+                            }
+                        } else {
+                            idle_since = None;
+                        }
+                    }
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break; };
                         let disp_conn = Arc::clone(&disp);
+                        let client_guard = disp_conn.track_client();
+                        idle_since = None;
                         tokio::spawn(async move {
+                            let _client_guard = client_guard;
+                            let mut conn_shutdown = disp_conn.subscribe_shutdown();
                             let (read_half, mut write_half) = stream.into_split();
                             let mut lines = BufReader::new(read_half).lines();
                             let mut notif_rx = disp_conn.subscribe_notifications();
@@ -61,8 +359,12 @@ impl LocalDaemon {
                             let mut surface = Surface::Cli;
 
                             loop {
+                                if disp_conn.is_shutting_down() {
+                                    break;
+                                }
                                 tokio::select! {
                                     biased;
+                                    _ = conn_shutdown.recv() => break,
                                     maybe_line = lines.next_line() => {
                                         let Ok(Some(line)) = maybe_line else { break; };
                                         let trimmed = line.trim();
@@ -151,14 +453,15 @@ impl LocalDaemon {
                     }
                 }
             }
-            // best-effort: clean up socket file when daemon exits.
-            let _ = tokio::fs::remove_file(&sock_clone).await;
         });
 
         Ok(Self {
             socket_path,
+            bound_inode,
             dispatcher,
             task: Some(task),
+            _lock: Some(lock),
+            stopped: false,
         })
     }
 
@@ -172,23 +475,61 @@ impl LocalDaemon {
         &self.dispatcher
     }
 
-    /// Stops the daemon accept loop and removes its Unix socket file.
+    /// Stops the daemon accept loop, drains brief in-flight replies, safely removes its
+    /// Unix socket if still owned, flushes SQLite WAL, and releases `<socket>.lock`.
     pub async fn stop(mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.dispatcher.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
+            // best-effort: wait for accept loop task cancellation before cleaning up.
+            let _ = h.await;
         }
-        // best-effort: remove Unix socket file on stop.
-        let _ = tokio::fs::remove_file(&self.socket_path).await;
+        // Allow brief in-flight responses (such as the `daemon.stop` ack) to flush cleanly.
+        for _ in 0..STOP_DRAIN_ATTEMPTS {
+            if self.dispatcher.active_clients() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(STOP_DRAIN_POLL_MS)).await;
+        }
+        #[cfg(unix)]
+        remove_socket_if_owned(&self.socket_path, self.bound_inode);
+        self.dispatcher.engine().flush_storage();
+        // Release kernel lock LAST after socket unlink and WAL flush complete.
+        drop(self._lock.take());
     }
 }
 
 impl Drop for LocalDaemon {
     fn drop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.dispatcher.request_shutdown();
         if let Some(h) = self.task.take() {
             h.abort();
         }
-        // best-effort: clean up socket file on drop.
-        let _ = std::fs::remove_file(&self.socket_path);
+        #[cfg(unix)]
+        remove_socket_if_owned(&self.socket_path, self.bound_inode);
+        self.dispatcher.engine().flush_storage();
+        drop(self._lock.take());
+    }
+}
+
+/// Unlinks `socket_path` ONLY when its filesystem `(dev, ino)` still matches this daemon's
+/// bound socket inode, preventing a dying daemon from unlinking a newer daemon's socket.
+#[cfg(unix)]
+fn remove_socket_if_owned(socket_path: &Path, bound_inode: (u64, u64)) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+        if (meta.dev(), meta.ino()) == bound_inode {
+            // best-effort: remove owned Unix socket file on shutdown.
+            let _ = std::fs::remove_file(socket_path);
+        }
     }
 }
 
