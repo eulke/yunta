@@ -106,6 +106,16 @@ impl Actor {
         }
     }
 
+    /// Schedule actor helper for cron-triggered workflow firings.
+    pub fn schedule(name: impl Into<String>) -> Self {
+        Self {
+            kind: ActorKind::Schedule,
+            id: format!("schedule:{}", name.into()),
+            via: Surface::Engine,
+            relayed_by: None,
+        }
+    }
+
     /// Person actor helper for tests and examples.
     pub fn person(id: impl Into<String>, via: Surface) -> Self {
         Self {

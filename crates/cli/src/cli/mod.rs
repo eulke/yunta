@@ -435,6 +435,15 @@ pub enum Command {
         /// OIDC client identifier.
         #[arg(long, value_name = "ID")]
         client_id: Option<String>,
+        /// Use OAuth 2.0 Device Authorization Grant instead of local browser callback.
+        #[arg(long)]
+        device: bool,
+        /// Print the authorization URL without launching the system browser.
+        #[arg(long)]
+        no_browser: bool,
+        /// Space-separated OIDC scopes to request.
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
     },
 
     /// Run a forge or chat bridge daemon.

@@ -95,6 +95,12 @@ pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<Strin
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Verifies that the SQLite database file at `path` passes `PRAGMA integrity_check`.
+pub fn verify_sqlite_database_file(path: &Path) -> Result<(), ProtocolError> {
+    yunta_store::server_state::verify_sqlite_database_file(path)
+        .map_err(|err| ProtocolError::invalid("corrupt_database", err.to_string()))
+}
+
 /// Loads and merges the machine (`/etc/yunta/config.yaml`), person
 /// (`<person_root>/config.yaml`), and project (`<project_root>/.yunta/config.yaml`)
 /// configuration layers in precedence order.
@@ -143,6 +149,25 @@ const DEFAULT_MAX_OBJECT_BYTES: u64 = MAX_STORED_OUTPUT_BYTES;
 /// Default confined command timeout in seconds for `command` nodes and `box.run`.
 const COMMAND_NODE_TIMEOUT_SECS: u64 = DEFAULT_CMD_TIMEOUT_SECS;
 
+/// Number of trailing events folded before persisting a fresh `run_snapshots` row
+/// so replay and failover stay bounded without writing on every single event.
+const RUN_SNAPSHOT_INTERVAL: usize = 16;
+
+/// Safety grace window in seconds preserving recently written unreferenced blobs when
+/// live runs are executing concurrently during [`Engine::gc`].
+const INFLIGHT_BLOB_GC_GRACE_SECS: u64 = 60;
+
+/// Callback invoked by the engine to record per-turn weighted tokens (`delta > 0`) and/or
+/// verify daily/monthly organization spend ceilings (`delta == 0`) for a project.
+pub type SpendHook = Arc<dyn Fn(&str, u64) -> Result<(), ProtocolError> + Send + Sync>;
+
+/// Summary of stale worktrees and unreferenced blobs reclaimed (or dry-run matched) by [`Engine::gc`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub removed_trees: Vec<PathBuf>,
+    pub removed_blobs: Vec<Digest>,
+}
+
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
 pub struct Engine {
     project_root: PathBuf,
@@ -150,6 +175,9 @@ pub struct Engine {
     data_dir: PathBuf,
     store: Arc<Mutex<SqliteStore>>,
     blobs: Arc<LocalBlobStore>,
+    gc_backup_lock: Mutex<()>,
+    active_policy: Arc<Mutex<Option<OrgPolicy>>>,
+    spend_hook: Mutex<Option<SpendHook>>,
     workspace: WorkspaceManager,
     workflows: WorkflowStore,
     packs: PackManager,
@@ -220,6 +248,9 @@ impl Engine {
             data_dir,
             store: Arc::new(Mutex::new(store)),
             blobs,
+            gc_backup_lock: Mutex::new(()),
+            active_policy: Arc::new(Mutex::new(None)),
+            spend_hook: Mutex::new(None),
             workspace,
             workflows,
             packs,
@@ -269,6 +300,67 @@ impl Engine {
         }
     }
 
+    /// Registers a spend accounting and ceiling enforcement hook evaluated around each provider turn.
+    pub fn set_spend_hook(&self, hook: SpendHook) {
+        if let Ok(mut guard) = self.spend_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    /// Resolves the persisted spend-accounting project key for `run_id`, falling back to `fallback`.
+    fn resolve_spend_project(&self, run_id: &RunId, fallback: &str) -> String {
+        if let Ok(store) = self.store.lock() {
+            if let Ok(Some(proj)) = store.get_run_project(run_id.as_str()) {
+                if !proj.trim().is_empty() {
+                    return proj;
+                }
+            }
+        }
+        fallback.to_string()
+    }
+
+    /// Checks whether organization spend ceilings currently block starting another turn for `run_id`.
+    pub(crate) fn check_turn_spend_ceiling(
+        &self,
+        run_id: &RunId,
+        fallback_project: &str,
+    ) -> Result<(), ProtocolError> {
+        let hook = self.spend_hook.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = hook {
+            let project_id = self.resolve_spend_project(run_id, fallback_project);
+            f(&project_id, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Records realized weighted token usage for one completed provider turn on `run_id`.
+    pub(crate) fn record_turn_spend(
+        &self,
+        run_id: &RunId,
+        fallback_project: &str,
+        weighted_tokens: u64,
+    ) {
+        if weighted_tokens == 0 {
+            return;
+        }
+        let hook = self.spend_hook.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = hook {
+            let project_id = self.resolve_spend_project(run_id, fallback_project);
+            // best-effort: record completed turn spend against durable UTC daily/monthly totals.
+            let _ = f(&project_id, weighted_tokens);
+        }
+    }
+
+    /// Builds a [`yunta_sandbox::env::SecretRedactor`] incorporating active organization redaction patterns.
+    #[must_use]
+    pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
+        let patterns = self
+            .active_policy()
+            .map(|p| p.redaction_patterns)
+            .unwrap_or_default();
+        yunta_sandbox::env::SecretRedactor::with_patterns(Vec::new(), &patterns)
+    }
+
     fn emit_run_event(&self, run_id: &RunId) {
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
@@ -299,6 +391,7 @@ impl Engine {
             data_dir: self.data_dir.clone(),
             store: Arc::clone(&self.store),
             blobs: Arc::clone(&self.blobs),
+            active_policy: Arc::clone(&self.active_policy),
             workspace: self.workspace.clone(),
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
@@ -592,19 +685,49 @@ impl Engine {
         std::fs::read_to_string(self.project_root.join(".yunta/config.yaml")).unwrap_or_default()
     }
 
+    /// Returns the shared SQLite event store handle for server-managed durable tables.
+    pub fn store_arc(&self) -> Arc<Mutex<SqliteStore>> {
+        Arc::clone(&self.store)
+    }
+
+    /// Updates the active in-memory organization policy enforced across config resolution,
+    /// preflight, run execution, confinement, and secret redaction.
+    pub fn set_active_policy(&self, policy: Option<OrgPolicy>) {
+        if let Ok(mut guard) = self.active_policy.lock() {
+            *guard = policy;
+        }
+    }
+
+    /// Returns a clone of the currently active organization policy, if installed.
+    pub fn active_policy(&self) -> Option<OrgPolicy> {
+        self.active_policy.lock().ok().and_then(|g| g.clone())
+    }
+
     /// Creates a consistent live SQLite backup (via `VACUUM INTO`) and copies the
-    /// content-addressed `objects/` tree into `destination_dir`.
+    /// content-addressed `objects/` tree into `destination_dir`, serialized with [`Self::gc`].
     pub fn backup(&self, destination_dir: &Path) -> Result<PathBuf, ProtocolError> {
+        let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
         std::fs::create_dir_all(destination_dir).map_err(io_err)?;
         let db_dest = destination_dir.join("yunta.db");
         {
             let store = self.store.lock().map_err(|_| lock_err())?;
             store.backup(&db_dest).map_err(store_err)?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // best-effort: restrict backed-up SQLite database permissions to owner read/write.
+            let _ = std::fs::set_permissions(&db_dest, std::fs::Permissions::from_mode(0o600));
+        }
         let objects_src = self.data_dir.join("objects");
         let objects_dest = destination_dir.join("objects");
         if objects_src.exists() {
             copy_dir_recursive(&objects_src, &objects_dest).map_err(io_err)?;
+        }
+        let signing_key_src = self.data_dir.join("signing.key");
+        if signing_key_src.is_file() {
+            let signing_key_dest = destination_dir.join("signing.key");
+            copy_file_mode_0600(&signing_key_src, &signing_key_dest).map_err(io_err)?;
         }
         Ok(destination_dir.to_path_buf())
     }
@@ -1315,9 +1438,15 @@ impl Engine {
             policy,
         )?;
 
-        // Resolve workflow source and validate untrusted-input rules before allocating an incident slot.
-        let (src_view, wf, wf_path) = self.workflows.get_with_path(wf_name_raw, None)?;
+        // Resolve workflow source and validate untrusted-input & organization policy rules
+        // before allocating an incident slot.
+        let (src_view, mut wf, wf_path) = self.workflows.get_with_path(wf_name_raw, None)?;
         let cfg = self.load_config();
+        if let Some(org) = policy.cloned().or_else(|| self.active_policy()) {
+            validate_policy_for_run(&wf, &cfg, self.external_sandbox, &org)?;
+            let mut no_gates = BTreeMap::new();
+            enforce_ask_floor(&mut wf, &mut no_gates, &org);
+        }
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
             let mode = policy.map_or(UntrustedMode::GateBeforeAnyAgent, |p| p.untrusted_mode);
@@ -1430,6 +1559,15 @@ impl Engine {
             },
         };
         self.append_event(&created)?;
+        if let Ok(store) = self.store.lock() {
+            // best-effort: persist starter actor and spend project before first turn executes.
+            let _ = store.record_run_starter(
+                candidate_run_id.as_str(),
+                &actor.id,
+                &project_id,
+                created.at.as_millis(),
+            );
+        }
         if let Some(req_txt) = request_text {
             if let Ok(mut map) = self.requests.lock() {
                 map.insert(candidate_run_id.clone(), req_txt);
@@ -1488,9 +1626,13 @@ impl Engine {
         })
     }
 
-    /// Returns the loaded project config (or default config if `.yunta/config.yaml` is absent).
+    /// Returns the loaded project config clamped by any active organization policy ceilings.
     pub fn load_config(&self) -> Config {
-        load_effective_config(&self.project_root, &self.person_root)
+        let mut cfg = load_effective_config(&self.project_root, &self.person_root);
+        if let Some(pol) = self.active_policy() {
+            apply_policy_to_config(&mut cfg, &pol);
+        }
+        cfg
     }
 
     /// Lists provider status summaries for all built-in providers.
@@ -1521,8 +1663,19 @@ impl Engine {
         let warnings = Vec::new();
 
         let cfg = self.load_config();
+        let active_policy = self.active_policy();
         match self.workflows.get(&req.workflow, None) {
-            Ok((src_view, _wf)) => {
+            Ok((src_view, wf)) => {
+                if let Some(pol) = active_policy.as_ref() {
+                    if let Err(err) = validate_policy_for_run(&wf, &cfg, self.external_sandbox, pol)
+                    {
+                        errors.push(format!(
+                            "[{}] {}",
+                            err.rule.as_deref().unwrap_or("policy"),
+                            err.fix
+                        ));
+                    }
+                }
                 let wf_path = self
                     .workflows
                     .resolve_path(&req.workflow, None)
@@ -1582,6 +1735,17 @@ impl Engine {
         req: &RunRequest,
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
+        self.start_run_for_project(req, None, actor).await
+    }
+
+    /// Starts a new run bound to an explicit spend-accounting `project_key` (defaulting to `"default"`),
+    /// persisting starter/project metadata before the first turn executes.
+    pub async fn start_run_for_project(
+        &self,
+        req: &RunRequest,
+        project_key: Option<&str>,
+        actor: Actor,
+    ) -> Result<RunView, ProtocolError> {
         if let Some(key) = &req.idempotency_key {
             if let Ok(map) = self.idempotency.lock() {
                 if let Some(existing_id) = map.get(key) {
@@ -1599,7 +1763,12 @@ impl Engine {
             ));
         }
 
-        let (src_view, wf, wf_path) = self.workflows.get_with_path(&req.workflow, None)?;
+        let (src_view, mut wf, wf_path) = self.workflows.get_with_path(&req.workflow, None)?;
+        let mut effective_gates = req.gates.clone();
+        if let Some(pol) = self.active_policy() {
+            validate_policy_for_run(&wf, &cfg, self.external_sandbox, &pol)?;
+            enforce_ask_floor(&mut wf, &mut effective_gates, &pol);
+        }
         let check_ctx =
             self.workflows
                 .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
@@ -1665,7 +1834,7 @@ impl Engine {
                 config: Box::new(cfg),
                 base_sha: effective_base,
                 inputs,
-                given_gates: req.gates.clone(),
+                given_gates: effective_gates,
                 work_item_fingerprint: None,
                 effective_level: None,
             },
@@ -1674,6 +1843,18 @@ impl Engine {
         if let Ok(store) = self.store.lock() {
             // best-effort: record workflow blob reachability for garbage collection.
             let _ = store.record_object_ref(ObjectRefOwner::Run, run_id.as_str(), &wf_digest);
+            let spend_project = project_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default");
+            store
+                .record_run_starter(
+                    run_id.as_str(),
+                    &actor.id,
+                    spend_project,
+                    created.at.as_millis(),
+                )
+                .map_err(store_err)?;
         }
 
         if let Some(key) = &req.idempotency_key {
@@ -1697,6 +1878,30 @@ impl Engine {
         self.get_run(&run_id)
     }
 
+    /// Folds the authoritative [`RunState`] for `run_id` incrementally from the latest
+    /// persisted `run_snapshots` row plus any trailing events, updating the snapshot at
+    /// interval milestones and on non-running status transitions.
+    pub fn fold_run_state(&self, run_id: &RunId) -> Result<RunState, ProtocolError> {
+        let store = self.store.lock().map_err(|_| lock_err())?;
+        let mut state = store
+            .load_run_snapshot(run_id)
+            .map_err(store_err)?
+            .unwrap_or_default();
+        let tail = store
+            .events_for_run_after(run_id, state.last_seq)
+            .map_err(store_err)?;
+        let tail_len = tail.len();
+        for ev in &tail {
+            state = fold(state, ev);
+        }
+        if tail_len >= RUN_SNAPSHOT_INTERVAL || (tail_len > 0 && state.status != RunStatus::Running)
+        {
+            // best-effort: persist snapshot to accelerate subsequent replay and failover.
+            let _ = store.save_run_snapshot(run_id, &state);
+        }
+        Ok(state)
+    }
+
     /// Drives a run forward through deterministic scheduler steps until it finishes,
     /// stops, or waits for a decision.
     pub async fn drive_run(&self, run_id: &RunId, actor: Actor) -> Result<(), ProtocolError> {
@@ -1705,11 +1910,7 @@ impl Engine {
         };
 
         for _ in 0..256 {
-            let events = self.events_for_run(run_id)?;
-            let mut state = RunState::default();
-            for ev in &events {
-                state = fold(state, ev);
-            }
+            let state = self.fold_run_state(run_id)?;
             if state.status != RunStatus::Running {
                 break;
             }
@@ -1737,6 +1938,7 @@ impl Engine {
                         .await?;
                     }
                     Step::RunAgent { node, visit, .. } => {
+                        let events = self.events_for_run(run_id)?;
                         if crate::exec_loop::session::execute_run_agent(
                             self, run_id, &state, &events, &checked, node, visit,
                         )
@@ -1746,6 +1948,7 @@ impl Engine {
                         }
                     }
                     Step::RunTasks { node, visit, .. } => {
+                        let events = self.events_for_run(run_id)?;
                         if crate::exec_loop::tasks::execute_run_tasks(
                             self, run_id, &state, &events, &checked, node, visit,
                         )
@@ -1873,6 +2076,7 @@ impl Engine {
                         commit,
                         delivery_point,
                     } => {
+                        let events = self.events_for_run(run_id)?;
                         if crate::exec_loop::judge::execute_delivery_judge(
                             self,
                             crate::exec_loop::judge::DeliveryJudgeRequest {
@@ -1909,6 +2113,8 @@ impl Engine {
                 break;
             }
         }
+        // best-effort: persist the settled folded RunState snapshot after driving completes.
+        let _ = self.fold_run_state(run_id);
         Ok(())
     }
 
@@ -1940,13 +2146,18 @@ impl Engine {
             },
         )
         .map_err(io_err)?;
+        let redaction_patterns = self
+            .active_policy()
+            .map(|p| p.redaction_patterns)
+            .unwrap_or_default();
+        let redactor = SecretRedactor::with_patterns(std::iter::empty(), &redaction_patterns);
         let out = run_confined_command(
             &conf,
             &shell_cmd,
             "box-run",
             Duration::from_secs(COMMAND_NODE_TIMEOUT_SECS),
             crate::exec_loop::effective_inline_limit(&cfg),
-            &SecretRedactor::default(),
+            &redactor,
         )
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("box_run"), e.to_string()))?;
@@ -2479,6 +2690,7 @@ impl Engine {
         actor: Actor,
     ) -> Result<RunView, ProtocolError> {
         if let Some(amount) = params.grant_tokens {
+            self.enforce_org_token_cap_for_grant(&params.run_id, amount)?;
             self.append_next(
                 &params.run_id,
                 actor.clone(),
@@ -2516,6 +2728,9 @@ impl Engine {
                 ));
             }
         };
+        if cap == CapKind::Tokens {
+            self.enforce_org_token_cap_for_grant(&params.run_id, params.amount)?;
+        }
         self.append_next(
             &params.run_id,
             actor,
@@ -2525,6 +2740,31 @@ impl Engine {
             },
         )?;
         self.get_run(&params.run_id)
+    }
+
+    fn enforce_org_token_cap_for_grant(
+        &self,
+        run_id: &RunId,
+        amount: u64,
+    ) -> Result<(), ProtocolError> {
+        if let Some(org_cap) = self
+            .active_policy()
+            .and_then(|p| p.max_tokens_per_run)
+            .filter(|&c| c > 0)
+        {
+            let state = self.fold_run_state(run_id)?;
+            let projected = state.effective_token_cap().saturating_add(amount);
+            if projected > org_cap {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_max_tokens_per_run"),
+                    format!(
+                        "token grant would raise run cap to {projected}, exceeding organization ceiling {org_cap}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Closes a run permanently without finishing.
@@ -2677,16 +2917,73 @@ impl Engine {
         Ok(compute_stats(&runs))
     }
 
-    /// Runs workspace garbage collection keeping worktrees for live runs.
-    pub fn gc(&self, dry_run: bool) -> Result<usize, ProtocolError> {
+    /// Runs workspace and blob garbage collection keeping worktrees for live runs
+    /// and every content-addressed object referenced in `object_refs`, serialized with [`Self::backup`].
+    ///
+    /// Lists blob candidates before reading `object_refs` so concurrent writers that
+    /// `put` a blob and commit its event cannot be raced, and skips young unreferenced
+    /// blobs when any run is actively executing.
+    pub fn gc(&self, dry_run: bool) -> Result<GcReport, ProtocolError> {
+        let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
         let runs = self.list_runs()?;
+        let has_active_running = runs.iter().any(|r| r.status == RunStatus::Running);
         let keep: BTreeSet<String> = runs
             .into_iter()
             .filter(|r| !r.status.is_final())
             .map(|r| r.id.to_string())
             .collect();
-        let report = self.workspace.gc(&keep, dry_run).map_err(ws_err)?;
-        Ok(report.removed_trees.len())
+        let ws_report = self.workspace.gc(&keep, dry_run).map_err(ws_err)?;
+
+        let stored = self.blobs.list().map_err(store_err)?;
+        let referenced: BTreeSet<Digest> = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store
+                .referenced_objects()
+                .map_err(store_err)?
+                .into_iter()
+                .collect()
+        };
+        let grace = Duration::from_secs(INFLIGHT_BLOB_GC_GRACE_SECS);
+        let mut removed_blobs = Vec::new();
+        for digest in stored {
+            if referenced.contains(&digest) {
+                continue;
+            }
+            if has_active_running
+                && self
+                    .blobs
+                    .modified_age(&digest)
+                    .is_none_or(|age| age < grace)
+            {
+                continue;
+            }
+            if !dry_run {
+                self.blobs.delete(&digest).map_err(store_err)?;
+            }
+            removed_blobs.push(digest);
+        }
+        Ok(GcReport {
+            removed_trees: ws_report.removed_trees,
+            removed_blobs,
+        })
+    }
+
+    /// Resumes any runs left in [`RunStatus::Running`] from a prior crash or restart,
+    /// returning the identifiers of runs successfully driven forward.
+    pub async fn resume_interrupted_runs(&self, actor: Actor) -> Vec<RunId> {
+        let Ok(runs) = self.list_runs() else {
+            return Vec::new();
+        };
+        let mut resumed = Vec::new();
+        for run in runs {
+            if run.status != RunStatus::Running {
+                continue;
+            }
+            if self.drive_run(&run.id, actor.clone()).await.is_ok() {
+                resumed.push(run.id);
+            }
+        }
+        resumed
     }
 
     /// Rebuilds all derived SQLite projections from the append-only event log.
@@ -3507,7 +3804,11 @@ impl Engine {
             {
                 let bytes = self.blobs.get(&workflow_digest).ok()?;
                 let src = String::from_utf8(bytes).ok()?;
-                let wf = parse_workflow(&src).ok()?;
+                let mut wf = parse_workflow(&src).ok()?;
+                if let Some(pol) = self.active_policy() {
+                    let mut dummy_gates = BTreeMap::new();
+                    enforce_ask_floor(&mut wf, &mut dummy_gates, &pol);
+                }
                 let wf_path = self.run_workflow_path(run_id);
                 let ctx = self.workflows.build_check_context(
                     &wf,
@@ -3600,6 +3901,163 @@ impl Engine {
     /// Computes SHA-256 hex digest of bytes.
     pub fn digest_hex(bytes: &[u8]) -> String {
         sha256_hex(bytes)
+    }
+}
+
+fn normalize_dns_host(host: &str) -> &str {
+    host.trim().trim_end_matches('.')
+}
+
+fn copy_file_mode_0600(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut writer = opts.open(dst)?;
+    std::io::copy(&mut reader, &mut writer)?;
+    writer.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {
+    use yunta_domain::policy::NetworkCeiling;
+
+    if policy.network_ceiling == NetworkCeiling::None {
+        cfg.network_hosts.clear();
+    } else if !policy.network_hosts_deny.is_empty() {
+        cfg.network_hosts.retain(|h| {
+            let norm_h = normalize_dns_host(h);
+            !policy
+                .network_hosts_deny
+                .iter()
+                .any(|d| normalize_dns_host(d).eq_ignore_ascii_case(norm_h))
+        });
+    }
+    for denied in &policy.permissions_paths_deny {
+        if !cfg.permissions.paths_deny.contains(denied) {
+            cfg.permissions.paths_deny.push(denied.clone());
+        }
+    }
+    if let Some(cap) = policy.max_tokens_per_run.filter(|&c| c > 0) {
+        cfg.limits.weighted_tokens_per_run = if cfg.limits.weighted_tokens_per_run == 0 {
+            cap
+        } else {
+            cfg.limits.weighted_tokens_per_run.min(cap)
+        };
+    }
+}
+
+fn validate_policy_for_run(
+    wf: &Workflow,
+    cfg: &Config,
+    external_sandbox: bool,
+    policy: &OrgPolicy,
+) -> Result<(), ProtocolError> {
+    use yunta_domain::policy::NetworkCeiling;
+    use yunta_domain::workflow::NetworkSpec;
+
+    if policy.sandbox_external_forbid && external_sandbox {
+        return Err(ProtocolError::new(
+            ErrorCode::Refused,
+            Some("policy_sandbox_external"),
+            "organization policy forbids running on a machine declaring `sandbox: external`",
+        ));
+    }
+
+    for req_guard in &policy.guards_required {
+        let in_guards = cfg.guards.iter().any(|g| g.as_str() == req_guard.as_str());
+        let in_cmds = cfg
+            .commands
+            .keys()
+            .any(|k| k.as_str() == req_guard.as_str());
+        if !in_guards || !in_cmds {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("policy_guards_required"),
+                format!(
+                    "organization policy requires guard `{req_guard}` to be declared in `guards:` and `commands:`"
+                ),
+            ));
+        }
+    }
+
+    for (node_id, node) in &wf.nodes {
+        let net = match &node.kind {
+            NodeKind::Agent(a) => a.network.as_ref(),
+            NodeKind::Tasks(t) => t.network.as_ref(),
+            NodeKind::Command(c) => c.network.as_ref(),
+            _ => None,
+        };
+        match net {
+            Some(NetworkSpec::Open) if policy.network_ceiling != NetworkCeiling::Open => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_network_ceiling"),
+                    format!(
+                        "node `{node_id}` declares `network: open`, which exceeds organization `network.ceiling`"
+                    ),
+                ));
+            }
+            Some(NetworkSpec::Hosts(hosts)) => {
+                if policy.network_ceiling == NetworkCeiling::None && !hosts.is_empty() {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("policy_network_ceiling"),
+                        format!(
+                            "node `{node_id}` declares extra network hosts, which exceeds organization `network.ceiling: none`"
+                        ),
+                    ));
+                }
+                for host in hosts {
+                    let norm_h = normalize_dns_host(host);
+                    if policy
+                        .network_hosts_deny
+                        .iter()
+                        .any(|d| normalize_dns_host(d).eq_ignore_ascii_case(norm_h))
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Refused,
+                            Some("policy_network_host_denied"),
+                            format!(
+                                "node `{node_id}` requests host `{host}`, which is denied by organization policy"
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn enforce_ask_floor(
+    wf: &mut Workflow,
+    given_gates: &mut BTreeMap<yunta_domain::id::GateId, OptionId>,
+    policy: &OrgPolicy,
+) {
+    use yunta_domain::config::AskPolicy;
+
+    for gate_name in &policy.ask_floor {
+        if let Ok(gate_id) = yunta_domain::id::GateId::parse(gate_name) {
+            given_gates.remove(&gate_id);
+        }
+        if let Ok(node_id) = NodeId::parse(gate_name) {
+            if let Some(node) = wf.nodes.get_mut(&node_id) {
+                if let NodeKind::Gate(gate) = &mut node.kind {
+                    gate.ask = Some(AskPolicy::Always);
+                }
+            }
+        }
     }
 }
 

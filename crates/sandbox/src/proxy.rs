@@ -31,6 +31,8 @@ const DEFAULT_HTTPS_PORT: u16 = 443;
 pub struct ProxyConfig {
     pub token: String,
     pub allowed_hosts: BTreeSet<String>,
+    /// Hostnames unconditionally denied by organization policy even under `network: open`.
+    pub denied_hosts: BTreeSet<String>,
     /// When `true` (`network: open`), permits any public host on standard ports `80`/`443`
     /// while still denying private, loopback, and link-local destinations.
     pub allow_open_public: bool,
@@ -404,7 +406,25 @@ where
         return;
     }
 
-    if !cfg.allow_open_public && !cfg.allowed_hosts.contains(&parsed.host) {
+    let normalized_host = parsed.host.trim_end_matches('.');
+    let is_denied = cfg.denied_hosts.iter().any(|d| {
+        d.trim_end_matches('.')
+            .eq_ignore_ascii_case(normalized_host)
+    });
+    if is_denied {
+        record_denied(&stats);
+        // best-effort: write 403 policy host denial before closing.
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\nhost denied by organization policy\n")
+            .await;
+        return;
+    }
+
+    let is_allowed = cfg.allowed_hosts.iter().any(|a| {
+        a.trim_end_matches('.')
+            .eq_ignore_ascii_case(normalized_host)
+    });
+    if !cfg.allow_open_public && !is_allowed {
         record_denied(&stats);
         // best-effort: write 403 allowlist denial before closing.
         let _ = client
@@ -413,7 +433,10 @@ where
         return;
     }
 
-    let allow_private = cfg.private_hosts.contains(&parsed.host);
+    let allow_private = cfg.private_hosts.iter().any(|p| {
+        p.trim_end_matches('.')
+            .eq_ignore_ascii_case(normalized_host)
+    });
     if !validate_port_policy(parsed.is_connect, parsed.port, allow_private) {
         record_denied(&stats);
         // best-effort: write 403 port denial before closing.

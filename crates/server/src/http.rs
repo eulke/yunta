@@ -37,6 +37,7 @@ use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
 use crate::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use crate::dispatch::Dispatcher;
 use crate::gateway::MAX_GATEWAY_BUFFERED_BODY_BYTES;
+use crate::oidc::{OidcDiscoveryView, OidcVerifier};
 use crate::web_assets::{
     build_web_csp, is_spa_route, load_index_html, load_static_asset, sanitize_next_path,
 };
@@ -152,6 +153,9 @@ impl RemoteServer {
         tls_acceptor: Option<TlsAcceptor>,
     ) -> Result<Self, std::io::Error> {
         dispatcher.attach_self(&dispatcher);
+        if mode == ServerMode::Remote {
+            dispatcher.set_remote_mode(true);
+        }
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let tls_enabled = tls_acceptor.is_some();
@@ -365,6 +369,7 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/healthz", get(handle_healthz))
         .route("/metrics", get(handle_metrics))
         .route("/.well-known/jwks.json", get(handle_jwks))
+        .route("/.well-known/yunta-oidc", get(handle_oidc_discovery))
         .route("/gateway/messages", post(handle_gateway_messages))
         .route("/rpc", post(handle_rpc))
         .route("/boot.js", get(handle_static_asset))
@@ -410,7 +415,7 @@ async fn handle_ws(
     }
 
     let now_ms = current_epoch_ms();
-    let (auth, ws_guard) = match authenticate_ws(&state.disp, bearer, &headers, now_ms) {
+    let (auth, ws_guard) = match authenticate_ws(&state.disp, bearer, &headers, now_ms).await {
         Ok(pair) => pair,
         Err(err) => {
             let payload = serde_json::to_vec(&err).unwrap_or_default();
@@ -506,6 +511,27 @@ async fn handle_jwks(State(state): State<HttpAppState>, uri: Uri, headers: Heade
     json_vec_response(
         StatusCode::OK,
         serde_json::to_vec(&jwks).unwrap_or_default(),
+    )
+}
+
+async fn handle_oidc_discovery(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let view = state
+        .disp
+        .oidc_verifier()
+        .map_or_else(OidcDiscoveryView::disabled, |v| v.config().discovery_view());
+    json_vec_response(
+        StatusCode::OK,
+        serde_json::to_vec(&view).unwrap_or_default(),
     )
 }
 
@@ -649,7 +675,7 @@ async fn handle_rpc(
                 serde_json::to_vec(&err_resp).unwrap_or_default(),
             );
         };
-        match state.disp.tokens().authenticate(raw_token, now_ms) {
+        match authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
             Ok(ctx) => (ctx, surface),
             Err(err) => {
                 let err_resp = RpcResponse::err(RpcId::Number(0), err);
@@ -835,14 +861,27 @@ fn effective_is_tls(state: &HttpAppState, headers: &HeaderMap) -> bool {
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
-fn authenticate_ws(
+async fn authenticate_remote_bearer(
+    disp: &Arc<Dispatcher>,
+    raw_token: &str,
+    now_ms: i64,
+) -> Result<AuthContext, ProtocolError> {
+    if !raw_token.starts_with("ytk_") && OidcVerifier::looks_like_jwt(raw_token) {
+        if let Some(oidc) = disp.oidc_verifier() {
+            return oidc.verify_bearer(raw_token, now_ms).await;
+        }
+    }
+    disp.tokens().authenticate(raw_token, now_ms)
+}
+
+async fn authenticate_ws(
     disp: &Arc<Dispatcher>,
     bearer: Option<&str>,
     headers: &HeaderMap,
     now_ms: i64,
 ) -> Result<(AuthContext, Option<crate::auth::WebSocketSessionGuard>), ProtocolError> {
     if let Some(raw_token) = bearer {
-        let auth = disp.tokens().authenticate(raw_token, now_ms)?;
+        let auth = authenticate_remote_bearer(disp, raw_token, now_ms).await?;
         return Ok((auth, None));
     }
     if let Some(cookie_hdr) = collect_cookie_header(headers) {

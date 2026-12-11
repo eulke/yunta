@@ -325,6 +325,11 @@ pub struct SignedPolicyBundle {
 pub enum PolicyVerifyError {
     #[error("policy bundle expired at {expires_at_ms} (now {now_ms})")]
     Expired { expires_at_ms: i64, now_ms: i64 },
+    #[error("policy bundle validity window is invalid (issued {issued_at_ms} >= expires {expires_at_ms})")]
+    InvalidWindow {
+        issued_at_ms: i64,
+        expires_at_ms: i64,
+    },
     #[error("invalid policy bundle signature encoding")]
     InvalidEncoding,
     #[error("policy bundle Ed25519 signature verification failed")]
@@ -409,18 +414,15 @@ impl PolicyKeyPair {
     }
 }
 
-/// Verifies the Ed25519 signature and expiration timestamp of `bundle`.
+/// Verifies the Ed25519 signature first, then checks the expiration timestamp of `bundle`.
+///
+/// Checking the cryptographic signature before expiry ensures a forged or tampered
+/// bundle with manipulated timestamps never short-circuits as `Expired`.
 pub fn verify_policy_bundle(
     bundle: &SignedPolicyBundle,
     public_key_bytes: &[u8; 32],
     now_ms: i64,
 ) -> Result<(), PolicyVerifyError> {
-    if now_ms >= bundle.expires_at_ms {
-        return Err(PolicyVerifyError::Expired {
-            expires_at_ms: bundle.expires_at_ms,
-            now_ms,
-        });
-    }
     let payload = canonical_bundle_payload(
         &bundle.policy,
         bundle.issued_at_ms,
@@ -429,6 +431,18 @@ pub fn verify_policy_bundle(
     );
     if !verify_ed25519_hex(&payload, &bundle.signature_hex, public_key_bytes)? {
         return Err(PolicyVerifyError::InvalidSignature);
+    }
+    if bundle.issued_at_ms >= bundle.expires_at_ms {
+        return Err(PolicyVerifyError::InvalidWindow {
+            issued_at_ms: bundle.issued_at_ms,
+            expires_at_ms: bundle.expires_at_ms,
+        });
+    }
+    if now_ms >= bundle.expires_at_ms {
+        return Err(PolicyVerifyError::Expired {
+            expires_at_ms: bundle.expires_at_ms,
+            now_ms,
+        });
     }
     Ok(())
 }

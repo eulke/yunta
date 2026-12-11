@@ -270,6 +270,7 @@ pub struct EngineRuntimeHandle {
     pub data_dir: PathBuf,
     pub store: Arc<Mutex<SqliteStore>>,
     pub blobs: Arc<LocalBlobStore>,
+    pub active_policy: Arc<Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
     pub workspace: WorkspaceManager,
     pub clock: Clock,
     pub id_counter: Arc<Mutex<u128>>,
@@ -278,6 +279,18 @@ pub struct EngineRuntimeHandle {
 }
 
 impl EngineRuntimeHandle {
+    /// Builds a [`yunta_sandbox::env::SecretRedactor`] carrying active organization redaction patterns.
+    #[must_use]
+    pub fn active_redactor(&self) -> yunta_sandbox::env::SecretRedactor {
+        let patterns = self
+            .active_policy
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| p.redaction_patterns.clone()))
+            .unwrap_or_default();
+        yunta_sandbox::env::SecretRedactor::with_patterns(Vec::new(), &patterns)
+    }
+
     /// Allocates the next monotonic decision identifier.
     pub fn next_decision_id(&self) -> DecisionId {
         let n = self.bump_id_counter();

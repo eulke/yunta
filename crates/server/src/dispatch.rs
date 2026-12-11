@@ -29,12 +29,13 @@ use yunta_protocol::methods::{
     LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
     PackParams, PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams,
-    RunRequest, RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult,
-    ScheduleNameParams, ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams,
-    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
-    WorkerAppendEventsParams, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
-    WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
-    WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
+    RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
+    ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
+    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
+    WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams, WorkflowGetParams,
+    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
+    PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -47,12 +48,17 @@ use crate::audit::AuditLog;
 use crate::auth::{
     AuthContext, TokenStore, WebSessionStore, GATE_LINK_TOKEN_TTL_MS, WEB_TOKEN_TTL_MS,
 };
+use crate::cron::{CronSchedule, MILLIS_PER_MINUTE};
 use crate::gateway::GatewayState;
 use crate::http::RemoteServer;
-use crate::outbox::OutboxHub;
+use crate::oidc::OidcVerifier;
+use crate::outbox::{OutboxHub, WebhookWorkerConfig};
 use crate::policy::PolicyManager;
 use crate::schedules::ScheduleStore;
 use crate::voice::VoiceRing;
+
+/// Default poll interval in seconds for the background cron scheduler worker.
+pub const DEFAULT_SCHEDULE_POLL_SECS: u64 = 15;
 
 /// Capacity of the broadcast channel pushing subscription notifications to connected clients.
 const BROADCAST_CAPACITY: usize = 256;
@@ -95,16 +101,16 @@ pub struct Dispatcher {
     policy: Arc<PolicyManager>,
     gateway: Arc<GatewayState>,
     audit: Arc<AuditLog>,
-    projects: Mutex<BTreeMap<String, String>>,
+    oidc: Mutex<Option<Arc<OidcVerifier>>>,
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
     draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
-    run_starters: Mutex<BTreeMap<String, String>>,
     daemon_log: Mutex<Vec<String>>,
-    secrets: Mutex<Vec<String>>,
+    secrets: Arc<Mutex<Vec<String>>>,
     config_write_lock: tokio::sync::Mutex<()>,
     config_tmp_seq: AtomicU64,
     requests_total: AtomicU64,
     active_clients: Arc<AtomicUsize>,
+    is_remote_server: AtomicBool,
     build_id: Mutex<Option<String>>,
     exe_path: Mutex<Option<String>>,
     started_at: Instant,
@@ -128,21 +134,83 @@ impl Dispatcher {
         actor_id: String,
     ) -> Result<Self, ProtocolError> {
         let policy = PolicyManager::load_or_create(engine.data_dir())?;
-        Ok(Self::with_policy_manager(
-            engine,
-            socket_path,
-            actor_id,
-            Arc::new(policy),
-        ))
+        Self::with_policy_manager(engine, socket_path, actor_id, Arc::new(policy))
     }
 
-    /// Creates a new [`Dispatcher`] with an explicitly loaded [`PolicyManager`].
+    /// Creates a new [`Dispatcher`] with an explicitly loaded [`PolicyManager`],
+    /// attaching SQLite persistence for tokens, audit logs, projects, schedules,
+    /// webhooks, public events, run starters, spend ceilings, and organization policy.
     pub fn with_policy_manager(
         engine: Arc<yunta_engine::engine::Engine>,
         socket_path: PathBuf,
         actor_id: String,
         policy: Arc<PolicyManager>,
-    ) -> Self {
+    ) -> Result<Self, ProtocolError> {
+        let store = engine.store_arc();
+        policy.attach_store(Arc::clone(&store))?;
+        engine.set_active_policy(policy.active_policy());
+
+        let tokens = Arc::new(TokenStore::with_store(Arc::clone(&store))?);
+        let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
+        let outbox = Arc::new(OutboxHub::with_store(Arc::clone(&store)));
+        let schedules = Arc::new(ScheduleStore::with_store(Arc::clone(&store)));
+
+        // Seed the `default` project entry in SQLite if not already present and reload
+        // persisted webhook signing secrets into the active redactor.
+        let mut initial_secrets = Vec::new();
+        {
+            let db = store.lock().map_err(|_| {
+                ProtocolError::new(ErrorCode::Internal, Some("lock"), "store mutex poisoned")
+            })?;
+            let has_default = db
+                .get_project("default")
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?
+                .is_some();
+            if !has_default {
+                db.upsert_project("default", &engine.project_root().display().to_string())
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+                    })?;
+            }
+            for wh in db.list_webhooks().map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+            })? {
+                if !wh.secret.is_empty() {
+                    initial_secrets.push(wh.secret);
+                }
+            }
+        }
+        schedules.load_project_schedules_yaml(engine.project_root())?;
+
+        let secrets = Arc::new(Mutex::new(initial_secrets));
+        {
+            let redactor_secrets = Arc::clone(&secrets);
+            let redactor_policy = Arc::clone(&policy);
+            outbox.set_redactor_fn(Arc::new(move || {
+                let vals = redactor_secrets
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let patterns = redactor_policy
+                    .active_policy()
+                    .map(|p| p.redaction_patterns)
+                    .unwrap_or_default();
+                SecretRedactor::with_patterns(vals, &patterns)
+            }));
+        }
+        {
+            let spend_policy = Arc::clone(&policy);
+            engine.set_spend_hook(Arc::new(move |project_id, delta_weighted_tokens| {
+                let bucket = canonical_spend_project(project_id);
+                let now = now_epoch_ms();
+                if delta_weighted_tokens > 0 {
+                    let cents = PolicyManager::estimate_spend_cents(delta_weighted_tokens);
+                    spend_policy.record_spend_cents_for_project(bucket, cents, now)?;
+                }
+                spend_policy.check_spend_ceiling_for_project(bucket, now)
+            }));
+        }
+
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (shutdown_tx, _) = broadcast::channel(8);
         let last_published_rev: Arc<Mutex<PublishedRunState>> =
@@ -156,7 +224,9 @@ impl Dispatcher {
         let engine_weak = Arc::downgrade(&engine);
         let run_events_tx = events_tx.clone();
         let run_rev_tracker = Arc::clone(&last_published_rev);
+        let outbox_cb = Arc::clone(&outbox);
         engine.set_run_event_sink(Arc::new(move |run_id| {
+            outbox_cb.notify_deliveries();
             if run_events_tx.receiver_count() == 0 {
                 return;
             }
@@ -166,38 +236,32 @@ impl Dispatcher {
                 }
             }
         }));
-        let schedules_path = engine.data_dir().join("schedules.json");
-        let mut projects = BTreeMap::new();
-        projects.insert(
-            "default".to_string(),
-            engine.project_root().display().to_string(),
-        );
         let default_exe = std::env::current_exe()
             .ok()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p).display().to_string());
-        Self {
+        Ok(Self {
             engine,
             voice,
-            tokens: Arc::new(TokenStore::new()),
+            tokens,
             web_sessions: Arc::new(WebSessionStore::default()),
             self_weak: Mutex::new(None),
             local_web: tokio::sync::Mutex::new(None),
             local_web_addr: Mutex::new(None),
-            schedules: Arc::new(ScheduleStore::open(&schedules_path)),
-            outbox: Arc::new(OutboxHub::new()),
+            schedules,
+            outbox,
             policy,
             gateway: Arc::new(GatewayState::new()),
-            audit: Arc::new(AuditLog::new()),
-            projects: Mutex::new(projects),
+            audit,
+            oidc: Mutex::new(None),
             other_project_stores: Mutex::new(BTreeMap::new()),
             draft_prs: Mutex::new(BTreeMap::new()),
-            run_starters: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
-            secrets: Mutex::new(Vec::new()),
+            secrets,
             config_write_lock: tokio::sync::Mutex::new(()),
             config_tmp_seq: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
             active_clients: Arc::new(AtomicUsize::new(0)),
+            is_remote_server: AtomicBool::new(false),
             build_id: Mutex::new(Some(env!("CARGO_PKG_VERSION").to_string())),
             exe_path: Mutex::new(default_exe),
             started_at: Instant::now(),
@@ -207,7 +271,47 @@ impl Dispatcher {
             events_tx,
             shutdown_tx,
             shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    /// Configures an external OIDC JWT verifier for remote bearer authentication.
+    pub fn set_oidc_verifier(&self, verifier: Arc<OidcVerifier>) {
+        if let Ok(mut guard) = self.oidc.lock() {
+            *guard = Some(verifier);
         }
+    }
+
+    /// Marks this dispatcher as serving a remote HTTP/HTTPS listener so background
+    /// schedules satisfy `execution: remote_only` organization policy checks.
+    pub fn set_remote_mode(&self, enabled: bool) {
+        self.is_remote_server.store(enabled, Ordering::Release);
+    }
+
+    /// Returns `true` when this dispatcher serves a remote HTTP/HTTPS listener.
+    #[must_use]
+    pub fn is_remote_mode(&self) -> bool {
+        self.is_remote_server.load(Ordering::Acquire)
+    }
+
+    /// Auto-resumes every run still marked `Running` after a daemon crash or remote
+    /// `daemon.restart`, waking webhook deliveries and broadcasting run updates.
+    pub async fn resume_interrupted_runs(&self) -> Vec<RunId> {
+        let resumed = self.engine.resume_interrupted_runs(Actor::engine()).await;
+        if !resumed.is_empty() {
+            self.outbox.notify_deliveries();
+            for run_id in &resumed {
+                if let Ok(run) = self.engine.get_run(run_id) {
+                    self.publish_run_change(&run);
+                }
+            }
+        }
+        resumed
+    }
+
+    /// Returns the configured external OIDC JWT verifier, if enabled.
+    #[must_use]
+    pub fn oidc_verifier(&self) -> Option<Arc<OidcVerifier>> {
+        self.oidc.lock().ok().and_then(|g| g.clone())
     }
 
     /// Configures the local daemon's compile-time build fingerprint and canonical executable path.
@@ -565,7 +669,7 @@ impl Dispatcher {
                 return RpcResponse::err(id, err);
             }
         }
-        match self.dispatch(&req.method, req.params, surface, auth).await {
+        match Box::pin(self.dispatch(&req.method, req.params, surface, auth)).await {
             Ok(val) => {
                 self.audit.record(
                     now_ms,
@@ -681,11 +785,14 @@ impl Dispatcher {
                 })
             }
             "project.list" => {
-                let items: Vec<String> = self
-                    .projects
+                let store = self.engine.store_arc();
+                let rows = store
                     .lock()
-                    .map(|g| g.iter().map(|(k, v)| format!("{k}={v}")).collect())
-                    .unwrap_or_default();
+                    .map_err(|_| lock_err())?
+                    .list_projects()
+                    .map_err(store_err)?;
+                let items: Vec<String> =
+                    rows.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
                 to_val(Page {
                     items,
                     next_cursor: None,
@@ -697,9 +804,12 @@ impl Dispatcher {
                 let path = p
                     .path
                     .unwrap_or_else(|| self.engine.project_root().display().to_string());
-                if let Ok(mut g) = self.projects.lock() {
-                    g.insert(name.clone(), path.clone());
-                }
+                self.engine
+                    .store_arc()
+                    .lock()
+                    .map_err(|_| lock_err())?
+                    .upsert_project(&name, &path)
+                    .map_err(store_err)?;
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
@@ -713,11 +823,17 @@ impl Dispatcher {
                 let name = p.name.ok_or_else(|| {
                     ProtocolError::invalid("missing_name", "pass `name` to remove a project")
                 })?;
-                let removed = self.projects.lock().ok().and_then(|mut g| g.remove(&name));
+                let removed = self
+                    .engine
+                    .store_arc()
+                    .lock()
+                    .map_err(|_| lock_err())?
+                    .remove_project(&name)
+                    .map_err(store_err)?;
                 if let Ok(mut stores) = self.other_project_stores.lock() {
                     stores.remove(&name);
                 }
-                if removed.is_none() {
+                if !removed {
                     return Err(ProtocolError::not_found("project", &name));
                 }
                 to_val(AckResult {
@@ -729,10 +845,12 @@ impl Dispatcher {
                 let p: ProjectParams = parse_params(params)?;
                 let name = p.name.unwrap_or_else(|| "default".to_string());
                 let found = self
-                    .projects
+                    .engine
+                    .store_arc()
                     .lock()
-                    .ok()
-                    .and_then(|g| g.get(&name).cloned())
+                    .map_err(|_| lock_err())?
+                    .get_project(&name)
+                    .map_err(store_err)?
                     .ok_or_else(|| ProtocolError::not_found("project", &name))?;
                 to_val(AckResult {
                     ok: true,
@@ -840,10 +958,13 @@ impl Dispatcher {
                         WorkflowPlace::Project => p.name.clone(),
                         WorkflowPlace::OtherProject { project } => {
                             let exists = self
-                                .projects
+                                .engine
+                                .store_arc()
                                 .lock()
-                                .ok()
-                                .is_some_and(|g| g.contains_key(project));
+                                .map_err(|_| lock_err())?
+                                .get_project(project)
+                                .map_err(store_err)?
+                                .is_some();
                             if !exists {
                                 return Err(ProtocolError::not_found("project", project));
                             }
@@ -934,16 +1055,24 @@ impl Dispatcher {
             "run.start" => {
                 let p: RunRequest = parse_params(params)?;
                 let cfg = self.engine.load_config();
-                self.policy
-                    .check_run_start(&cfg, auth.remote, now_epoch_ms())?;
-                let run = self.engine.start_run(&p, actor).await?;
-                if let Ok(mut starters) = self.run_starters.lock() {
-                    starters.insert(run.id.to_string(), auth.actor_id.clone());
-                }
+                let project_id = auth.project.as_deref().unwrap_or("default");
+                let runners = self.referenced_runners_for_workflow(&p.workflow, &p.runners, &cfg);
+                self.policy.check_run_start_for_project_with_runners(
+                    project_id,
+                    &cfg,
+                    runners.as_deref(),
+                    auth.remote,
+                    now_epoch_ms(),
+                )?;
+                let run = self
+                    .engine
+                    .start_run_for_project(&p, Some(project_id), actor)
+                    .await?;
+                self.record_run_starter(&run.id, &auth.actor_id, project_id);
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
                 }
-                self.record_run_public_events("run_started", &run);
+                self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -968,29 +1097,45 @@ impl Dispatcher {
             "run.stop" => {
                 let p: RunIdParams = parse_params(params)?;
                 let run = self.engine.stop_run(&p.run_id, actor)?;
-                self.outbox.record(
-                    "run_stopped",
-                    run.id.clone(),
-                    json!({ "workflow": run.workflow.as_str() }),
-                );
+                self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.resume" => {
                 let p: RunResumeParams = parse_params(params)?;
+                let cfg = self.engine.load_config();
+                let existing = self.engine.get_run(&p.run_id).ok();
+                let project_id = self
+                    .resolve_run_spend_project(&p.run_id)
+                    .or_else(|| auth.project.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                let runners = if let Some(ref ovr) = p.runner_override {
+                    Some(vec![ovr.as_str().to_string()])
+                } else {
+                    existing.as_ref().and_then(|r| {
+                        self.referenced_runners_for_workflow(
+                            r.workflow.as_str(),
+                            &BTreeMap::new(),
+                            &cfg,
+                        )
+                    })
+                };
+                self.policy.check_run_start_for_project_with_runners(
+                    &project_id,
+                    &cfg,
+                    runners.as_deref(),
+                    auth.remote,
+                    now_epoch_ms(),
+                )?;
                 let run = self.engine.resume_run(&p, actor).await?;
-                self.record_run_public_events("run_resumed", &run);
+                self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.close" => {
                 let p: RunIdParams = parse_params(params)?;
                 let run = self.engine.close_run(&p.run_id, actor)?;
-                self.outbox.record(
-                    "run_closed",
-                    run.id.clone(),
-                    json!({ "workflow": run.workflow.as_str() }),
-                );
+                self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -1006,7 +1151,7 @@ impl Dispatcher {
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
                 }
-                self.record_run_public_events("pull_request_changed", &run);
+                self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -1114,26 +1259,14 @@ impl Dispatcher {
                 } else {
                     (actor, auth.actor_id.clone())
                 };
-                let starter = self
-                    .run_starters
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.get(p.run_id.as_str()).cloned());
+                let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
                 let run = self.engine.resolve_decision(&p, effective_actor).await?;
                 if auth.remote {
                     self.maybe_publish_verified_check(&run);
                 }
-                self.outbox.record(
-                    "decision_resolved",
-                    run.id.clone(),
-                    json!({
-                        "decision_id": p.decision_id.as_str(),
-                        "option": p.option.as_str(),
-                    }),
-                );
-                self.record_run_public_events("decision_resolved", &run);
+                self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -1166,10 +1299,12 @@ impl Dispatcher {
                 let src = p.source.ok_or_else(|| {
                     ProtocolError::invalid("missing_source", "pass `source` path for pack")
                 })?;
-                let summary = self
-                    .engine
-                    .packs()
-                    .add_from_dir(Path::new(&src), p.global)?;
+                let active_policy = self.policy.active_policy();
+                let summary = self.engine.packs().add_from_dir_with_policy(
+                    Path::new(&src),
+                    p.global,
+                    active_policy.as_ref(),
+                )?;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("{}@{}", summary.name, summary.version)),
@@ -1471,14 +1606,17 @@ impl Dispatcher {
                     build_id,
                     exe_path,
                     active_clients: self.active_clients(),
+                    failed_deliveries: self.outbox.total_failed_deliveries(),
                 })
             }
             "daemon.gc" => {
                 let p: GcParams = parse_params(params)?;
-                let removed = self.engine.gc(p.dry_run)?;
+                let report = self.engine.gc(p.dry_run)?;
+                let trees = report.removed_trees.len();
+                let blobs = report.removed_blobs.len();
                 to_val(AckResult {
                     ok: true,
-                    detail: Some(format!("removed {removed} worktrees")),
+                    detail: Some(format!("removed {trees} worktrees and {blobs} blobs")),
                 })
             }
             "daemon.rebuild" => {
@@ -1527,9 +1665,17 @@ impl Dispatcher {
                     run_event_kinds,
                 })
             }
-            "daemon.stop" | "daemon.restart" => {
-                // best-effort: notify daemon accept loop to shut down cleanly.
-                let _ = self.shutdown_tx.send(());
+            "daemon.stop" => {
+                self.request_shutdown();
+                to_val(AckResult {
+                    ok: true,
+                    detail: Some(method.to_string()),
+                })
+            }
+            "daemon.restart" => {
+                // Leave active runs marked `Running` in SQLite so the restarted daemon
+                // automatically resumes them via `resume_interrupted_runs` on startup.
+                self.request_shutdown();
                 to_val(AckResult {
                     ok: true,
                     detail: Some(method.to_string()),
@@ -1673,49 +1819,10 @@ impl Dispatcher {
             "schedule.fire" => {
                 let p: ScheduleFireParams = parse_params(params)?;
                 let fire_at_ms = p.fire_at_ms.unwrap_or_else(now_epoch_ms);
-                let Some(entry) = self.schedules.claim_slot(&p.name, fire_at_ms)? else {
-                    return to_val(ScheduleFireResult {
-                        fired: false,
-                        skipped_reason: Some("already_fired".to_string()),
-                        run_id: None,
-                    });
-                };
-                if entry.overlap == ScheduleOverlap::Skip {
-                    let has_live = self
-                        .engine
-                        .list_runs()?
-                        .iter()
-                        .any(|r| r.workflow.as_str() == entry.workflow && !r.status.is_final());
-                    if has_live {
-                        return to_val(ScheduleFireResult {
-                            fired: false,
-                            skipped_reason: Some("overlap_skip".to_string()),
-                            run_id: None,
-                        });
-                    }
-                }
-                let req = RunRequest {
-                    workflow: entry.workflow.clone(),
-                    request: Some(format!(
-                        "scheduled firing of `{}` at {fire_at_ms}",
-                        entry.name
-                    )),
-                    inputs: BTreeMap::new(),
-                    gates: BTreeMap::new(),
-                    ask_always: false,
-                    base: None,
-                    with_changes: false,
-                    runners: BTreeMap::new(),
-                    idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
-                };
-                let run = self.engine.start_run(&req, actor).await?;
-                self.record_run_public_events("run_started", &run);
-                self.publish_run_change(&run);
-                to_val(ScheduleFireResult {
-                    fired: true,
-                    skipped_reason: None,
-                    run_id: Some(run.id),
-                })
+                let res = self
+                    .fire_schedule_slot(&p.name, fire_at_ms, actor, auth.remote)
+                    .await?;
+                to_val(res)
             }
             "events.since" => {
                 let p: EventsSinceParams = parse_params(params)?;
@@ -1738,8 +1845,10 @@ impl Dispatcher {
             }
             "webhook.set" => {
                 let p: WebhookSetParams = parse_params(params)?;
-                self.register_secret(p.secret.clone());
                 let entry = self.outbox.set_webhook(&p)?;
+                if !p.secret.is_empty() {
+                    self.register_secret(p.secret);
+                }
                 to_val(entry)
             }
             "webhook.remove" => {
@@ -1759,6 +1868,7 @@ impl Dispatcher {
                     p.ttl_ms,
                     self.gateway.is_enabled(),
                 )?;
+                self.engine.set_active_policy(self.policy.active_policy());
                 to_val(view)
             }
             "audit.export" => {
@@ -1791,6 +1901,25 @@ impl Dispatcher {
             }
             "ingestion.submit" => {
                 let p: IngestionSubmitParams = parse_params(params)?;
+                let cfg = self.engine.load_config();
+                let project_id = if p.envelope.target.project_id.trim().is_empty() {
+                    "default"
+                } else {
+                    p.envelope.target.project_id.as_str()
+                };
+                let wf_name = p.envelope.target.workflow.trim();
+                let runners = if wf_name.is_empty() {
+                    None
+                } else {
+                    self.referenced_runners_for_workflow(wf_name, &BTreeMap::new(), &cfg)
+                };
+                self.policy.check_run_start_for_project_with_runners(
+                    project_id,
+                    &cfg,
+                    runners.as_deref(),
+                    auth.remote,
+                    now_epoch_ms(),
+                )?;
                 let active_policy = self.policy.active_policy();
                 let res = self
                     .engine
@@ -1798,11 +1927,9 @@ impl Dispatcher {
                     .await?;
                 if res.accepted {
                     if let Some(ref rid) = res.run_id {
-                        if let Ok(mut starters) = self.run_starters.lock() {
-                            starters.insert(rid.as_str().to_string(), auth.actor_id.clone());
-                        }
+                        self.record_run_starter(rid, &auth.actor_id, project_id);
                         if let Ok(run) = self.engine.get_run(rid) {
-                            self.record_run_public_events("run_started", &run);
+                            self.outbox.notify_deliveries();
                             self.publish_run_change(&run);
                         }
                     }
@@ -1959,10 +2086,12 @@ impl Dispatcher {
         project: &str,
     ) -> Result<Arc<yunta_engine::workflows::WorkflowStore>, ProtocolError> {
         let root = self
-            .projects
+            .engine
+            .store_arc()
             .lock()
-            .ok()
-            .and_then(|g| g.get(project).cloned())
+            .map_err(|_| lock_err())?
+            .get_project(project)
+            .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("project", project))?;
         if let Ok(mut cache) = self.other_project_stores.lock() {
             let store = cache.entry(project.to_string()).or_insert_with(|| {
@@ -2072,48 +2201,383 @@ impl Dispatcher {
         Ok(format!("draft-pr#{}", pr.number))
     }
 
-    fn record_run_public_events(&self, trigger: &str, run: &yunta_protocol::views::RunView) {
-        if trigger == "run_started" {
-            self.outbox.record(
-                "run_started",
-                run.id.clone(),
-                json!({ "workflow": run.workflow.as_str() }),
-            );
+    /// Persists the actor and spend project that started `run_id` into SQLite `run_starters`.
+    fn record_run_starter(&self, run_id: &RunId, actor_id: &str, project_id: &str) {
+        if let Ok(db) = self.engine.store_arc().lock() {
+            // best-effort: persist run starter and spend project across restarts.
+            let _ = db.record_run_starter(run_id.as_str(), actor_id, project_id, now_epoch_ms());
         }
-        for dec in &run.decisions {
-            if dec.open {
-                self.outbox.record(
-                    "decision_opened",
-                    run.id.clone(),
-                    json!({
-                        "decision_id": dec.id.as_str(),
-                        "node": dec.node.as_str(),
-                    }),
-                );
+    }
+
+    /// Resolves who started `run_id` from durable SQLite `run_starters`, falling back
+    /// to `RunCreated.actor.id` in the event log when absent.
+    fn resolve_run_starter(&self, run_id: &RunId) -> Result<Option<String>, ProtocolError> {
+        let persisted = self
+            .engine
+            .store_arc()
+            .lock()
+            .map_err(|_| lock_err())?
+            .get_run_starter(run_id.as_str())
+            .map_err(store_err)?;
+        if persisted.is_some() {
+            return Ok(persisted);
+        }
+        let events = self.engine.events_for_run(run_id)?;
+        let from_log = events.into_iter().find_map(|ev| match ev.body {
+            EventBody::RunCreated { .. } => Some(ev.actor.id),
+            _ => None,
+        });
+        Ok(from_log)
+    }
+
+    /// Resolves the persisted spend-accounting project key for `run_id` from `run_starters`,
+    /// falling back to `RunCreated.project` when non-placeholder.
+    fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
+        if let Ok(db) = self.engine.store_arc().lock() {
+            if let Ok(Some(proj)) = db.get_run_project(run_id.as_str()) {
+                if !proj.trim().is_empty() {
+                    return Some(proj);
+                }
             }
         }
-        if let Some(pr) = &run.pull_request {
-            self.outbox.record(
-                "pull_request_opened",
-                run.id.clone(),
-                json!({ "number": pr.number, "url": pr.url }),
-            );
+        let events = self.engine.events_for_run(run_id).ok()?;
+        events.into_iter().find_map(|ev| match ev.body {
+            EventBody::RunCreated { project, .. } => {
+                let s = project.as_str();
+                (s != yunta_domain::id::ProjectId::example().as_str()).then(|| s.to_string())
+            }
+            _ => None,
+        })
+    }
+
+    /// Collects runner names referenced by `workflow_name` plus any explicit per-node overrides.
+    fn referenced_runners_for_workflow(
+        &self,
+        workflow_name: &str,
+        overrides: &BTreeMap<String, yunta_domain::id::RunnerName>,
+        cfg: &yunta_domain::config::Config,
+    ) -> Option<Vec<String>> {
+        use yunta_domain::workflow::NodeKind;
+
+        let (_, wf) = self.engine.workflows().get(workflow_name, None).ok()?;
+        let mut names: Vec<String> = Vec::new();
+        let default_runner = wf
+            .defaults
+            .runner
+            .as_ref()
+            .map(|r| r.as_str().to_string())
+            .or_else(|| cfg.runners.keys().next().map(|r| r.as_str().to_string()));
+
+        for (node_id, node) in &wf.nodes {
+            match &node.kind {
+                NodeKind::Agent(agent) => {
+                    if let Some(ovr) = overrides.get(node_id.as_str()) {
+                        names.push(ovr.as_str().to_string());
+                    } else if !agent.runners.is_empty() {
+                        for r in &agent.runners {
+                            names.push(r.as_str().to_string());
+                        }
+                    } else if let Some(ref r) = agent.runner {
+                        names.push(r.as_str().to_string());
+                    } else if let Some(ref def) = default_runner {
+                        names.push(def.clone());
+                    }
+                }
+                NodeKind::Tasks(tasks) => {
+                    if let Some(ovr) = overrides.get(node_id.as_str()) {
+                        names.push(ovr.as_str().to_string());
+                    } else if let Some(ref r) = tasks.runner {
+                        names.push(r.as_str().to_string());
+                    } else if let Some(ref def) = default_runner {
+                        names.push(def.clone());
+                    }
+                }
+                NodeKind::Command(_)
+                | NodeKind::Gate(_)
+                | NodeKind::Call(_)
+                | NodeKind::PullRequest(_) => {}
+            }
         }
-        if run.status == RunStatus::Finished {
-            self.outbox.record(
-                "run_finished",
-                run.id.clone(),
-                json!({
-                    "workflow": run.workflow.as_str(),
-                    "outcome": run.outcome,
-                }),
-            );
+        for ovr in overrides.values() {
+            names.push(ovr.as_str().to_string());
         }
+        names.sort();
+        names.dedup();
+        Some(names)
+    }
+
+    /// Claims `(name, fire_at_ms)` idempotently and executes or queues the scheduled run
+    /// honoring `ScheduleOverlap` (`skip`, `queue`, `allow`) and active organization policy.
+    pub async fn fire_schedule_slot(
+        &self,
+        name: &str,
+        fire_at_ms: i64,
+        actor: Actor,
+        remote: bool,
+    ) -> Result<ScheduleFireResult, ProtocolError> {
+        let Some(entry) = self.schedules.claim_slot(name, fire_at_ms)? else {
+            return Ok(ScheduleFireResult {
+                fired: false,
+                skipped_reason: Some("already_fired".to_string()),
+                run_id: None,
+            });
+        };
+        let has_live = self
+            .engine
+            .list_runs()?
+            .iter()
+            .any(|r| r.workflow.as_str() == entry.workflow && !r.status.is_final());
+        if has_live {
+            match entry.overlap {
+                ScheduleOverlap::Skip => {
+                    // best-effort: record skipped schedule slot outcome.
+                    let _ = self
+                        .schedules
+                        .record_firing_outcome(name, fire_at_ms, None, "skipped");
+                    return Ok(ScheduleFireResult {
+                        fired: false,
+                        skipped_reason: Some("overlap_skip".to_string()),
+                        run_id: None,
+                    });
+                }
+                ScheduleOverlap::Queue => {
+                    self.schedules
+                        .enqueue_slot(name, fire_at_ms, now_epoch_ms())?;
+                    // best-effort: record queued schedule slot outcome.
+                    let _ = self
+                        .schedules
+                        .record_firing_outcome(name, fire_at_ms, None, "queued");
+                    return Ok(ScheduleFireResult {
+                        fired: false,
+                        skipped_reason: Some("overlap_queued".to_string()),
+                        run_id: None,
+                    });
+                }
+                ScheduleOverlap::Allow => {}
+            }
+        }
+        self.start_scheduled_run(&entry, fire_at_ms, actor, remote)
+            .await
+    }
+
+    async fn start_scheduled_run(
+        &self,
+        entry: &yunta_protocol::methods::ScheduleEntry,
+        fire_at_ms: i64,
+        actor: Actor,
+        remote: bool,
+    ) -> Result<ScheduleFireResult, ProtocolError> {
+        let cfg = self.engine.load_config();
+        let runners = self.referenced_runners_for_workflow(&entry.workflow, &BTreeMap::new(), &cfg);
+        self.policy.check_run_start_for_project_with_runners(
+            "default",
+            &cfg,
+            runners.as_deref(),
+            remote,
+            now_epoch_ms(),
+        )?;
+        let req = RunRequest {
+            workflow: entry.workflow.clone(),
+            request: Some(format!(
+                "scheduled firing of `{}` at {fire_at_ms}",
+                entry.name
+            )),
+            inputs: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            ask_always: false,
+            base: None,
+            with_changes: false,
+            runners: BTreeMap::new(),
+            idempotency_key: Some(format!("schedule:{}@{fire_at_ms}", entry.name)),
+        };
+        let starter_id = actor.id.clone();
+        match self
+            .engine
+            .start_run_for_project(&req, Some("default"), actor)
+            .await
+        {
+            Ok(run) => {
+                self.record_run_starter(&run.id, &starter_id, "default");
+                // best-effort: record started run id against claimed schedule slot.
+                let _ = self.schedules.record_firing_outcome(
+                    &entry.name,
+                    fire_at_ms,
+                    Some(run.id.as_str()),
+                    "started",
+                );
+                self.outbox.notify_deliveries();
+                self.publish_run_change(&run);
+                Ok(ScheduleFireResult {
+                    fired: true,
+                    skipped_reason: None,
+                    run_id: Some(run.id),
+                })
+            }
+            Err(err) => {
+                // best-effort: record failed firing outcome against claimed schedule slot.
+                let _ =
+                    self.schedules
+                        .record_firing_outcome(&entry.name, fire_at_ms, None, "failed");
+                Err(err)
+            }
+        }
+    }
+
+    /// Evaluates queued overlap slots and due cron schedules at `now_ms`, starting runs
+    /// according to each schedule's `catchup` (`skip` or `once`) and `overlap` policy.
+    /// Returns the count of newly started scheduled runs.
+    pub async fn tick_schedules_at(&self, now_ms: i64) -> usize {
+        let mut started = 0usize;
+        let is_remote = self.is_remote_server.load(Ordering::Acquire);
+
+        // 1. Drain any deferred `overlap: queue` slots whose workflow is now idle.
+        if let Ok(queued) = self.schedules.list_queued_slots() {
+            for slot in queued {
+                let Ok(maybe_entry) = self.schedules.get(&slot.schedule_name) else {
+                    continue;
+                };
+                let Some(entry) = maybe_entry else {
+                    // best-effort: prune queued slot for removed schedule.
+                    let _ = self.schedules.delete_queued_slot(slot.id);
+                    continue;
+                };
+                let has_live = self
+                    .engine
+                    .list_runs()
+                    .map(|runs| {
+                        runs.iter()
+                            .any(|r| r.workflow.as_str() == entry.workflow && !r.status.is_final())
+                    })
+                    .unwrap_or(true);
+                if has_live {
+                    continue;
+                }
+                match self
+                    .start_scheduled_run(
+                        &entry,
+                        slot.fire_at_ms,
+                        Actor::schedule(&entry.name),
+                        is_remote,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        // best-effort: remove queued slot after starting its scheduled run.
+                        let _ = self.schedules.delete_queued_slot(slot.id);
+                        if res.fired {
+                            started += 1;
+                        }
+                    }
+                    Err(err) if err.code == ErrorCode::NotFound => {
+                        // best-effort: prune queued slot whose workflow no longer exists.
+                        let _ = self.schedules.delete_queued_slot(slot.id);
+                    }
+                    Err(_) => {
+                        // Retain queued slot so transient policy/capacity failures retry on a later tick.
+                    }
+                }
+            }
+        }
+
+        // 2. Evaluate all registered cron schedules at `now_ms`.
+        let Ok(entries) = self.schedules.list() else {
+            return started;
+        };
+        let current_minute_start = now_ms.div_euclid(MILLIS_PER_MINUTE) * MILLIS_PER_MINUTE;
+        let current_minute_before = current_minute_start.saturating_sub(1);
+        for entry in entries {
+            let Ok(cron) = CronSchedule::parse(&entry.cron) else {
+                continue;
+            };
+            let due_slot = match entry.catchup {
+                ScheduleCatchup::Skip => {
+                    let from_exclusive =
+                        entry.last_fired_ms.map_or(current_minute_before, |last| {
+                            last.max(current_minute_before)
+                        });
+                    cron.latest_slot_between(from_exclusive, now_ms)
+                }
+                ScheduleCatchup::Once => {
+                    let from_exclusive = entry.last_fired_ms.unwrap_or(current_minute_before);
+                    cron.latest_slot_between(from_exclusive, now_ms)
+                }
+            };
+            if let Some(slot_ms) = due_slot {
+                if let Ok(res) = self
+                    .fire_schedule_slot(
+                        &entry.name,
+                        slot_ms,
+                        Actor::schedule(&entry.name),
+                        is_remote,
+                    )
+                    .await
+                {
+                    if res.fired {
+                        started += 1;
+                    }
+                }
+            }
+        }
+
+        started
+    }
+
+    /// Spawns the daemon's background HTTP webhook delivery worker and cron scheduler loop,
+    /// both bound cleanly to [`Self::subscribe_shutdown`].
+    pub fn spawn_background_workers(
+        self: &Arc<Self>,
+        webhook_cfg: WebhookWorkerConfig,
+        schedule_poll: Duration,
+    ) -> Result<Vec<tokio::task::JoinHandle<()>>, ProtocolError> {
+        let mut handles = Vec::new();
+        let wh_handle = self
+            .outbox
+            .spawn_delivery_worker(webhook_cfg, self.subscribe_shutdown())?;
+        handles.push(wh_handle);
+
+        let disp = Arc::clone(self);
+        let mut shutdown_rx = self.subscribe_shutdown();
+        let poll = schedule_poll.max(Duration::from_millis(50));
+        let sched_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    _ = ticker.tick() => {
+                        disp.tick_schedules_at(now_epoch_ms()).await;
+                    }
+                }
+            }
+        });
+        handles.push(sched_handle);
+        Ok(handles)
     }
 
     fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
         broadcast_run_change(&self.events_tx, &self.last_published_rev, run);
     }
+}
+
+fn canonical_spend_project(project: &str) -> &str {
+    let trimmed = project.trim();
+    if trimmed.is_empty() || trimmed == yunta_domain::id::ProjectId::example().as_str() {
+        "default"
+    } else {
+        trimmed
+    }
+}
+
+fn lock_err() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::Internal,
+        Some("lock"),
+        "dispatcher mutex poisoned",
+    )
+}
+
+fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
+    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
 }
 
 fn publish_voice_frame(

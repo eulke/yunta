@@ -34,6 +34,16 @@ pub fn resolve_declared_secrets(
     config: &Config,
     names: &[yunta_domain::id::SecretName],
 ) -> (BTreeMap<String, String>, SecretRedactor) {
+    resolve_declared_secrets_with_patterns(config, names, &[])
+}
+
+/// Resolves declared secret names from `config.secrets` and attaches organization
+/// `redaction.patterns` regexes to the returned [`SecretRedactor`].
+pub fn resolve_declared_secrets_with_patterns(
+    config: &Config,
+    names: &[yunta_domain::id::SecretName],
+    redaction_patterns: &[String],
+) -> (BTreeMap<String, String>, SecretRedactor) {
     let mut resolved = BTreeMap::new();
     for name in names {
         if let Some(src) = config.secrets.get(name) {
@@ -42,7 +52,7 @@ pub fn resolve_declared_secrets(
             }
         }
     }
-    let redactor = SecretRedactor::new(resolved.values().cloned());
+    let redactor = SecretRedactor::with_patterns(resolved.values().cloned(), redaction_patterns);
     (resolved, redactor)
 }
 
@@ -337,8 +347,42 @@ pub async fn bind_session_proxy(
     mcp_hosts: &[String],
     external_sandbox: bool,
 ) -> Result<Option<EgressProxy>, String> {
+    bind_session_proxy_with_policy(
+        session_dir,
+        token,
+        declaration,
+        network_spec,
+        config,
+        mcp_hosts,
+        external_sandbox,
+        None,
+    )
+    .await
+}
+
+/// Binds a live per-session [`EgressProxy`] clamped by an optional [`yunta_domain::policy::OrgPolicy`].
+#[allow(clippy::too_many_arguments)]
+pub async fn bind_session_proxy_with_policy(
+    session_dir: &Path,
+    token: String,
+    declaration: Option<&ProviderDeclaration>,
+    network_spec: Option<&NetworkSpec>,
+    config: &Config,
+    mcp_hosts: &[String],
+    external_sandbox: bool,
+    policy: Option<&yunta_domain::policy::OrgPolicy>,
+) -> Result<Option<EgressProxy>, String> {
+    use yunta_domain::policy::NetworkCeiling;
+
     let mut allowed: BTreeSet<String> = BTreeSet::new();
+    let mut denied: BTreeSet<String> = BTreeSet::new();
     let mut allow_open_public = false;
+
+    if let Some(pol) = policy {
+        for h in &pol.network_hosts_deny {
+            denied.insert(h.to_ascii_lowercase());
+        }
+    }
 
     if let Some(decl) = declaration {
         for h in &decl.hosts {
@@ -349,6 +393,8 @@ pub async fn bind_session_proxy(
         allowed.insert(h.to_ascii_lowercase());
     }
 
+    let ceiling = policy.map_or(NetworkCeiling::Open, |p| p.network_ceiling);
+
     match network_spec {
         Some(NetworkSpec::None) => {
             // Agent sessions still reach provider + MCP hosts; commands have no provider so no proxy.
@@ -357,27 +403,33 @@ pub async fn bind_session_proxy(
             }
         }
         Some(NetworkSpec::Open) => {
-            allow_open_public = true;
-            if declaration.is_some() {
+            allow_open_public = ceiling == NetworkCeiling::Open;
+            if declaration.is_some() && ceiling != NetworkCeiling::None {
                 for h in &config.network_hosts {
                     allowed.insert(h.to_ascii_lowercase());
                 }
             }
         }
         Some(NetworkSpec::Hosts(extra)) => {
-            if declaration.is_some() {
-                for h in &config.network_hosts {
+            if ceiling != NetworkCeiling::None {
+                if declaration.is_some() {
+                    for h in &config.network_hosts {
+                        allowed.insert(h.to_ascii_lowercase());
+                    }
+                }
+                for h in extra {
                     allowed.insert(h.to_ascii_lowercase());
                 }
-            }
-            for h in extra {
-                allowed.insert(h.to_ascii_lowercase());
+            } else if declaration.is_none() && mcp_hosts.is_empty() {
+                return Ok(None);
             }
         }
         None => {
             if declaration.is_some() {
-                for h in &config.network_hosts {
-                    allowed.insert(h.to_ascii_lowercase());
+                if ceiling != NetworkCeiling::None {
+                    for h in &config.network_hosts {
+                        allowed.insert(h.to_ascii_lowercase());
+                    }
                 }
             } else {
                 // Commands and judgments with no `network:` key receive `Network::None`.
@@ -386,9 +438,12 @@ pub async fn bind_session_proxy(
         }
     }
 
+    allowed.retain(|h| !denied.contains(h));
+
     let proxy_cfg = ProxyConfig {
         token,
         allowed_hosts: allowed,
+        denied_hosts: denied,
         allow_open_public,
         private_hosts: BTreeSet::new(),
         host_overrides: BTreeMap::new(),

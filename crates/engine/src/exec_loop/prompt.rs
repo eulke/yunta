@@ -1066,7 +1066,7 @@ pub(crate) async fn resolve_context_reads(
                 }) else {
                     continue;
                 };
-                let redactor = yunta_sandbox::env::SecretRedactor::default();
+                let redactor = engine.active_redactor();
                 let Ok(outcome) = run_confined_command(
                     &conf,
                     &cmd_def.cmd,

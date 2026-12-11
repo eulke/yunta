@@ -91,10 +91,17 @@ async fn setup_jira_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String,
         no_self_approval: true,
         ..Default::default()
     };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
     dispatcher
         .policy()
-        .save_policy(policy, 1_700_000_000_000, None, false)
+        .save_policy(policy, now_ms, None, false)
         .unwrap();
+    dispatcher
+        .engine()
+        .set_active_policy(dispatcher.policy().active_policy());
 
     // Map external Jira account -> OIDC subject.
     dispatcher

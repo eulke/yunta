@@ -151,6 +151,7 @@ pub fn seeded_app() -> YuntaApp {
         build_id: None,
         exe_path: None,
         active_clients: 1,
+        failed_deliveries: 0,
     });
     app.providers = vec![ProviderStatusView {
         id: "codex".into(),

@@ -440,23 +440,31 @@ fn percent_encode_path_segment(raw: &str) -> String {
     out
 }
 
-fn open_in_system_browser(url: &str) {
+/// Best-effort launch of an `http://` or `https://` URL in the user's default system browser.
+pub fn open_in_system_browser(url: &str) {
+    let trimmed = url.trim();
+    let valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
+    if !valid_scheme || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("open");
-        c.arg(url);
+        c.arg(trimmed);
         c
     };
     #[cfg(target_os = "linux")]
     let mut cmd = {
         let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
+        c.arg(trimmed);
         c
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        // Use `rundll32 url.dll,FileProtocolHandler` directly rather than `cmd /C start`
+        // so `&` query parameters in OAuth2 redirect URLs are never parsed by `cmd.exe`.
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", trimmed]);
         c
     };
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -468,5 +476,5 @@ fn open_in_system_browser(url: &str) {
         let _ = cmd.spawn();
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    drop(url);
+    drop(trimmed);
 }

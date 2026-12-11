@@ -10,6 +10,8 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     Method, Role, TokenCreateParams, TokenCreatedView, TokenPurpose, TokenView,
 };
+use yunta_store::server_state::PersistedTokenRow;
+use yunta_store::sqlite::SqliteStore;
 
 /// Single-use local `web` token lifetime in milliseconds (`60` seconds).
 pub const WEB_TOKEN_TTL_MS: i64 = 60_000;
@@ -73,9 +75,11 @@ struct StoredToken {
     local_person: bool,
 }
 
-/// In-memory SHA-256 hashed token registry with one-time `web` token support.
+/// SHA-256 hashed token registry with one-time `web`/`gate_link` token support,
+/// backed durably by SQLite when constructed via [`Self::with_store`].
 #[derive(Default)]
 pub struct TokenStore {
+    store: Option<Arc<Mutex<SqliteStore>>>,
     inner: Mutex<TokenStoreInner>,
 }
 
@@ -86,10 +90,26 @@ struct TokenStoreInner {
 }
 
 impl TokenStore {
-    /// Creates an empty token store.
+    /// Creates an in-memory token store (primarily for unit tests).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a SQLite-backed token store seeded from persisted token sequence numbers.
+    pub fn with_store(store: Arc<Mutex<SqliteStore>>) -> Result<Self, ProtocolError> {
+        let max_seq = store
+            .lock()
+            .map_err(|_| lock_err())?
+            .max_token_seq()
+            .map_err(store_err)?;
+        Ok(Self {
+            store: Some(store),
+            inner: Mutex::new(TokenStoreInner {
+                next_id: max_seq,
+                tokens: BTreeMap::new(),
+            }),
+        })
     }
 
     /// Creates a new bearer token, stores only its SHA-256 hash, and returns
@@ -120,15 +140,34 @@ impl TokenStore {
             revoked: false,
             expires_at_ms: params.expires_at_ms,
         };
-        guard.tokens.insert(
-            id,
-            StoredToken {
+        if let Some(ref db) = self.store {
+            let row = PersistedTokenRow {
+                id: id.clone(),
+                name: params.name.clone(),
                 hash_hex,
-                view: view.clone(),
+                role: role_name(params.role).to_string(),
+                project: params.project.clone(),
+                purpose: purpose_name(params.purpose).to_string(),
+                revoked: false,
                 used_once: false,
                 local_person,
-            },
-        );
+                expires_at_ms: params.expires_at_ms,
+            };
+            db.lock()
+                .map_err(|_| lock_err())?
+                .insert_token(&row)
+                .map_err(store_err)?;
+        } else {
+            guard.tokens.insert(
+                id,
+                StoredToken {
+                    hash_hex,
+                    view: view.clone(),
+                    used_once: false,
+                    local_person,
+                },
+            );
+        }
         Ok(TokenCreatedView {
             token: secret,
             meta: view,
@@ -139,6 +178,20 @@ impl TokenStore {
     /// Returns `true` when at least one unredeemed, non-revoked, unexpired `TokenPurpose::Web` token exists.
     #[must_use]
     pub fn has_pending_web_tokens(&self, now_ms: i64) -> bool {
+        if let Some(ref db) = self.store {
+            let Ok(guard) = db.lock() else {
+                return true;
+            };
+            let Ok(rows) = guard.list_tokens() else {
+                return true;
+            };
+            return rows.iter().any(|r| {
+                parse_purpose_str(&r.purpose) == TokenPurpose::Web
+                    && !r.revoked
+                    && !r.used_once
+                    && r.expires_at_ms.is_none_or(|exp| now_ms < exp)
+            });
+        }
         let Ok(guard) = self.inner.lock() else {
             return true;
         };
@@ -152,12 +205,31 @@ impl TokenStore {
 
     /// Lists public token metadata (never includes raw secrets).
     pub fn list(&self) -> Result<Vec<TokenView>, ProtocolError> {
+        if let Some(ref db) = self.store {
+            let rows = db
+                .lock()
+                .map_err(|_| lock_err())?
+                .list_tokens()
+                .map_err(store_err)?;
+            return Ok(rows.into_iter().map(token_view_from_row).collect());
+        }
         let guard = self.inner.lock().map_err(|_| lock_err())?;
         Ok(guard.tokens.values().map(|t| t.view.clone()).collect())
     }
 
     /// Revokes a token by id.
     pub fn revoke(&self, id: &str) -> Result<(), ProtocolError> {
+        if let Some(ref db) = self.store {
+            let changed = db
+                .lock()
+                .map_err(|_| lock_err())?
+                .revoke_token(id)
+                .map_err(store_err)?;
+            if !changed {
+                return Err(ProtocolError::not_found("token", id));
+            }
+            return Ok(());
+        }
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(tok) = guard.tokens.get_mut(id) else {
             return Err(ProtocolError::not_found("token", id));
@@ -171,14 +243,13 @@ impl TokenStore {
     /// cannot be replayed as persistent API credentials.
     pub fn authenticate(&self, raw_token: &str, now_ms: i64) -> Result<AuthContext, ProtocolError> {
         let hash = sha256_hex(raw_token.as_bytes());
-        let guard = self.inner.lock().map_err(|_| lock_err())?;
-        let Some(entry) = guard.tokens.values().find(|t| t.hash_hex == hash) else {
-            return Err(ProtocolError::new(
+        let entry = self.lookup_by_hash(&hash)?.ok_or_else(|| {
+            ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("invalid_token"),
                 "provide a valid bearer token via `Authorization: Bearer <token>`",
-            ));
-        };
+            )
+        })?;
         match entry.view.purpose {
             TokenPurpose::Service => {}
             TokenPurpose::Web => {
@@ -196,7 +267,7 @@ impl TokenStore {
                 ));
             }
         }
-        check_token_active(entry, now_ms)?;
+        check_token_active(&entry, now_ms)?;
         Ok(AuthContext {
             actor_id: entry.view.name.clone(),
             role: entry.view.role,
@@ -212,6 +283,41 @@ impl TokenStore {
         now_ms: i64,
     ) -> Result<AuthContext, ProtocolError> {
         let hash = sha256_hex(raw_token.as_bytes());
+        if let Some(ref db) = self.store {
+            let db_guard = db.lock().map_err(|_| lock_err())?;
+            let Some(row) = db_guard.find_token_by_hash(&hash).map_err(store_err)? else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("invalid_token"),
+                    "invalid gate_link token",
+                ));
+            };
+            let entry = stored_token_from_row(row);
+            if entry.view.purpose != TokenPurpose::GateLink {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("invalid_token_purpose"),
+                    "expected a single-use `gate_link` token",
+                ));
+            }
+            check_token_active(&entry, now_ms)?;
+            if !db_guard
+                .mark_token_used_once(&entry.view.id)
+                .map_err(store_err)?
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("token_spent"),
+                    "single-use gate_link token was already redeemed",
+                ));
+            }
+            return Ok(AuthContext {
+                actor_id: entry.view.name,
+                role: entry.view.role,
+                project: entry.view.project,
+                remote: true,
+            });
+        }
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(entry) = guard.tokens.values_mut().find(|t| t.hash_hex == hash) else {
             return Err(ProtocolError::new(
@@ -254,6 +360,37 @@ impl TokenStore {
         require_local: bool,
     ) -> Result<AuthContext, ProtocolError> {
         let hash = sha256_hex(raw_token.as_bytes());
+        if let Some(ref db) = self.store {
+            let db_guard = db.lock().map_err(|_| lock_err())?;
+            let Some(row) = db_guard.find_token_by_hash(&hash).map_err(store_err)? else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("invalid_token"),
+                    "invalid web login token; run `yunta open` to mint a new one",
+                ));
+            };
+            let entry = stored_token_from_row(row);
+            validate_web_login_entry(&entry, now_ms, require_local)?;
+            if !db_guard
+                .mark_token_used_once(&entry.view.id)
+                .map_err(store_err)?
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("token_spent"),
+                    "single-use web token was already redeemed",
+                ));
+            }
+            if entry.local_person {
+                return Ok(AuthContext::local_admin(entry.view.name));
+            }
+            return Ok(AuthContext {
+                actor_id: entry.view.name,
+                role: entry.view.role,
+                project: entry.view.project,
+                remote: true,
+            });
+        }
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(entry) = guard.tokens.values_mut().find(|t| t.hash_hex == hash) else {
             return Err(ProtocolError::new(
@@ -262,28 +399,7 @@ impl TokenStore {
                 "invalid web login token; run `yunta open` to mint a new one",
             ));
         };
-        if entry.view.purpose != TokenPurpose::Web {
-            return Err(ProtocolError::new(
-                ErrorCode::Unauthenticated,
-                Some("invalid_token_purpose"),
-                "only single-use `web` tokens can start a browser session",
-            ));
-        }
-        if require_local && !entry.local_person {
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                Some("local_only"),
-                "local web sessions require a token minted over the local daemon socket",
-            ));
-        }
-        if !require_local && entry.local_person {
-            return Err(ProtocolError::new(
-                ErrorCode::Forbidden,
-                Some("local_only"),
-                "local web login tokens can only be redeemed on the local loopback web listener",
-            ));
-        }
-        check_token_active(entry, now_ms)?;
+        validate_web_login_entry(entry, now_ms, require_local)?;
         if entry.used_once {
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
@@ -302,6 +418,108 @@ impl TokenStore {
             remote: true,
         })
     }
+
+    fn lookup_by_hash(&self, hash_hex: &str) -> Result<Option<StoredToken>, ProtocolError> {
+        if let Some(ref db) = self.store {
+            let row = db
+                .lock()
+                .map_err(|_| lock_err())?
+                .find_token_by_hash(hash_hex)
+                .map_err(store_err)?;
+            return Ok(row.map(stored_token_from_row));
+        }
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        Ok(guard
+            .tokens
+            .values()
+            .find(|t| t.hash_hex == hash_hex)
+            .cloned())
+    }
+}
+
+fn validate_web_login_entry(
+    entry: &StoredToken,
+    now_ms: i64,
+    require_local: bool,
+) -> Result<(), ProtocolError> {
+    if entry.view.purpose != TokenPurpose::Web {
+        return Err(ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("invalid_token_purpose"),
+            "only single-use `web` tokens can start a browser session",
+        ));
+    }
+    if require_local && !entry.local_person {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("local_only"),
+            "local web sessions require a token minted over the local daemon socket",
+        ));
+    }
+    if !require_local && entry.local_person {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("local_only"),
+            "local web login tokens can only be redeemed on the local loopback web listener",
+        ));
+    }
+    check_token_active(entry, now_ms)
+}
+
+fn token_view_from_row(row: PersistedTokenRow) -> TokenView {
+    TokenView {
+        id: row.id,
+        name: row.name,
+        role: parse_role_str(&row.role),
+        project: row.project,
+        purpose: parse_purpose_str(&row.purpose),
+        revoked: row.revoked,
+        expires_at_ms: row.expires_at_ms,
+    }
+}
+
+fn stored_token_from_row(row: PersistedTokenRow) -> StoredToken {
+    let hash_hex = row.hash_hex.clone();
+    let used_once = row.used_once;
+    let local_person = row.local_person;
+    StoredToken {
+        hash_hex,
+        view: token_view_from_row(row),
+        used_once,
+        local_person,
+    }
+}
+
+const fn purpose_name(purpose: TokenPurpose) -> &'static str {
+    match purpose {
+        TokenPurpose::Service => "service",
+        TokenPurpose::Web => "web",
+        TokenPurpose::GateLink => "gate_link",
+    }
+}
+
+fn parse_purpose_str(raw: &str) -> TokenPurpose {
+    match raw {
+        "web" => TokenPurpose::Web,
+        "gate_link" => TokenPurpose::GateLink,
+        _ => TokenPurpose::Service,
+    }
+}
+
+fn parse_role_str(raw: &str) -> Role {
+    match raw {
+        "admin" => Role::Admin,
+        "approver" => Role::Approver,
+        "runner" => Role::Runner,
+        "worker" => Role::Worker,
+        "bridge_relay" => Role::BridgeRelay,
+        "deployer" => Role::Deployer,
+        _ => Role::Viewer,
+    }
+}
+
+fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
+    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
 }
 
 fn check_token_active(entry: &StoredToken, now_ms: i64) -> Result<(), ProtocolError> {

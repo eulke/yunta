@@ -186,6 +186,7 @@ fn typed_renderer_matches_real_views_and_rejects_mismatched_payloads() {
         build_id: None,
         exe_path: None,
         active_clients: 1,
+        failed_deliveries: 0,
     })
     .unwrap();
     assert!(
@@ -415,6 +416,7 @@ async fn doctor_checks_daemon_providers_and_config_together() {
         build_id: None,
         exe_path: None,
         active_clients: 1,
+        failed_deliveries: 0,
     })
     .unwrap();
     let providers = serde_json::to_value(vec![ProviderStatusView {

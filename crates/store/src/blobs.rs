@@ -4,8 +4,10 @@
 //! bytes twice returns the same [`Digest`] without corrupting concurrent readers.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use yunta_domain::id::Digest;
 
@@ -13,6 +15,10 @@ use crate::traits::{BlobStore, StoreError};
 
 /// Prefix shard length (`objects/<aa>/<sha256>`).
 const SHARD_PREFIX_LEN: usize = 2;
+
+/// Restrictive POSIX file mode (`0600`) applied to stored content-addressed blobs at rest.
+#[cfg(unix)]
+const BLOB_FILE_MODE: u32 = 0o600;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -35,6 +41,14 @@ impl LocalBlobStore {
         let shard = hex.get(..SHARD_PREFIX_LEN).unwrap_or("00");
         self.root.join(shard).join(hex)
     }
+
+    /// Returns the elapsed age since `digest` was last modified on disk, if readable.
+    #[must_use]
+    pub fn modified_age(&self, digest: &Digest) -> Option<Duration> {
+        let meta = fs::metadata(self.path_for(digest)).ok()?;
+        let modified = meta.modified().ok()?;
+        SystemTime::now().duration_since(modified).ok()
+    }
 }
 
 impl BlobStore for LocalBlobStore {
@@ -56,7 +70,16 @@ impl BlobStore for LocalBlobStore {
         }
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = target.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        fs::write(&tmp, bytes)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(BLOB_FILE_MODE);
+        }
+        let mut handle = opts.open(&tmp)?;
+        handle.write_all(bytes)?;
+        drop(handle);
         fs::rename(&tmp, &target)?;
         Ok(digest)
     }

@@ -17,12 +17,26 @@ The server exposes HTTP/HTTPS and WebSocket endpoints:
 
 - `POST /rpc` — authenticated JSON-RPC 2.0 endpoint (`Authorization: Bearer <token>`, `X-Yunta-Surface`).
 - `GET /ws` — authenticated WebSocket endpoint (`wss://` over TLS) for live `subscribe` push updates.
-- `GET /healthz` — JSON readiness check reporting server version and dead-lettered webhook deliveries.
+- `GET /healthz` — JSON readiness check reporting server version and dead-lettered webhook deliveries (`failed_webhooks`).
 - `GET /metrics` — OpenMetrics 0.0.4 telemetry covering RPC totals, active/waiting runs, and failed webhook deliveries.
 - `GET /.well-known/jwks.json` — RFC 8037 Ed25519 public key for verifying signed policy bundles and gateway run tokens.
+- `GET /.well-known/yunta-oidc` — public OIDC issuer and client discovery metadata for `yunta login`.
 - `POST /gateway/messages` — optional streaming model gateway endpoint (enabled with `--gateway-upstream` or `YUNTA_GATEWAY_UPSTREAM`).
 
-The daemon persists its Ed25519 signing seed at `<data_dir>/signing.key` (`0600`) on first startup unless overridden by `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE`.
+The daemon persists its Ed25519 signing seed at `<data_dir>/signing.key` (`0600`) on first startup unless overridden by `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE`. Operational state—hashed tokens, protocol audit logs, registered projects, schedules and firing history, webhook endpoints and delivery outbox, public events and reader cursors, run starters, signed policy bundles, and UTC spend buckets—persists in SQLite across daemon restarts.
+
+## OIDC authentication and `yunta login`
+
+Pass `--oidc-issuer <url>` (along with optional `--oidc-audience`, `--oidc-client-id`, `--oidc-groups-claim`, and `--oidc-role-map`, or the matching `YUNTA_OIDC_*` environment variables) with `--listen` to accept externally issued `RS256`, `ES256`, and `EdDSA` JWTs verified against the issuer's OIDC discovery document and JWKS. Group claims map to the highest configured Yunta role.
+
+Developers sign in from macOS, Linux, or Windows with `yunta login`:
+
+```bash
+yunta --server https://yunta.internal:8443 login
+yunta --server https://yunta.internal:8443 login --device
+```
+
+`yunta login` discovers the issuer from `/.well-known/yunta-oidc`, runs RFC 7636 PKCE Authorization Code Flow over a loopback callback (or RFC 8628 Device Authorization Grant with `--device`), and stores the short-lived bearer token in `~/.yunta/credentials.json` (`0600` on Unix). Subsequent commands targeting `--server` (or `YUNTA_SERVER`) use the stored credential automatically when `--token` and `YUNTA_TOKEN` are unset.
 
 ## Bearer tokens and role-based access control
 
@@ -50,9 +64,10 @@ yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" mcp
 
 Remote servers do not maintain a personal workflow layer. Saving a workflow to the `person` place over a remote connection fails with `refused`. Saving a valid workflow to `project` opens (or updates) a draft pull request through the configured forge rather than writing directly to the default branch.
 
-## Schedules, backups, restore, and diagnostics
+## Schedules, webhooks, backups, restore, and diagnostics
 
-- **Restart-idempotent schedules:** `yunta schedule set <name> <workflow> <cron>`, `schedule list`, `schedule fire <name>`, and `schedule remove <name>` persist claimed `(name, fire_at_ms)` slots so daemon restarts never double-fire a scheduled slot.
-- **Live backups and safe restore:** `yunta backup <dir>` runs SQLite `VACUUM INTO` and copies the content-addressed `objects/` tree while runs are active. `yunta restore <dir>` restores the database and objects on Unix hosts and refuses to run while a daemon holds the socket lock.
+- **Restart-idempotent cron schedules:** `yunta schedule set <name> <workflow> <cron>`, `schedule list`, `schedule fire <name>`, and `schedule remove <name>` (as well as `.yunta/schedules.yaml` loaded at startup) evaluate five-field UTC cron expressions in a background loop, persist claimed `(name, fire_at_ms)` slots in SQLite so restarts never double-fire a slot, and enforce `catchup` (`skip` or `once`) and `overlap` (`skip`, `queue`, or `allow`).
+- **Asynchronous signed webhooks:** `yunta webhook set <name> <url> <secret>` registers an HTTP/HTTPS receiver. Every outward public event atomically enqueues a pending delivery row in the same SQLite transaction as the event log; a background worker signs each request with HMAC-SHA256 (`X-Yunta-Timestamp` and `X-Yunta-Signature`), retries transient failures with exponential backoff, and marks exhausted rows as dead-lettered (`failed_deliveries` in `daemon.status` and `failed_webhooks` in `GET /healthz`).
+- **Live backups and safe restore:** `yunta backup <dir>` runs SQLite `VACUUM INTO` (`0600`) and copies the content-addressed `objects/` tree while runs are active (serialized with `yunta gc`). `yunta restore <dir>` verifies `PRAGMA integrity_check` on the backup before touching live storage, refuses to run while a daemon holds `<socket>.lock`, removes stale `yunta.db-wal` and `yunta.db-shm` sidecars, sets `0600` permissions, and re-verifies integrity after copying.
 - **Local daemon lifecycle:** `yunta daemon start` holds an exclusive kernel lock on `<socket>.lock` (`0600`), watches its bound socket inode, handles `SIGINT` and `SIGTERM` cleanly with SQLite WAL checkpointing, and accepts `--idle-exit <duration>` (used automatically with `15m` when CLI, TUI, or MCP auto-starts a local daemon, disabled for explicit foreground starts and service units, and rejected when combined with `--listen`). When a rebuilt binary connects to an idle local daemon at the same executable path with no other clients or active runs, it hands off automatically; otherwise it warns and leaves the running daemon untouched until `yunta daemon restart`.
 - **Redacted diagnostics:** `yunta diagnose [run-id]` collects daemon version, sandbox backend, redacted config, redacted daemon log tail, and run event kinds without leaking registered secrets.

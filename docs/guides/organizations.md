@@ -7,11 +7,11 @@ Organization governance in Yunta is completely inactive when no policy bundle ex
 An organization policy sits above project and person configuration layers and expresses ceilings only:
 
 - `providers_allow` and `models_allow` restrict which providers and models any project can invoke.
-- `network_ceiling` (`none` < `allowlist` < `open`) and `network_hosts_deny` limit egress reach.
-- `permissions_paths_deny` and `guards_required` enforce repository write denials and mandatory guard commands.
+- `network_ceiling` (`none` < `allowlist` < `open`) and `network_hosts_deny` limit egress reach at preflight, run start, and proxy bind time.
+- `permissions_paths_deny`, `guards_required`, `ask_floor`, `sandbox_external_forbid`, and `packs_publishers_allow` enforce repository write denials, mandatory guard commands, unbypassable approval gates, native confinement requirements, and permitted pack publishers.
 - `execution` (`local` or `remote_only`) forces sensitive repositories to execute exclusively on the team server.
-- `no_self_approval` prevents the actor who started a run from resolving its approval gates.
-- `max_tokens_per_run`, `daily_spend_ceiling_cents`, `monthly_spend_ceiling_cents`, and `rate_limit_per_minute` cap run cost and request bursts.
+- `no_self_approval` persists run starters in SQLite so the actor who started a run cannot resolve its approval gates even across daemon restarts.
+- `max_tokens_per_run`, `daily_spend_ceiling_cents`, `monthly_spend_ceiling_cents` (persisted in SQLite with automatic UTC midnight and month-boundary rollover), and `rate_limit_per_minute` cap run cost and request bursts.
 - `redaction_patterns` adds regular expressions to the secret filter across daemon logs, `daemon.diagnose`, and command outputs.
 - `metrics_allowed` and `learning_allowed` toggle aggregate metrics (`GET /metrics`) and learning independently.
 
@@ -26,7 +26,7 @@ yunta policy status
 yunta policy save org-policy.json
 ```
 
-The team server signs each policy bundle with Ed25519 and a short expiration window (`expires_at_ms`). Daemons verify the signature and expiry and keep the bundle strictly in memory (never written to disk), evaluating every rule locally without per-step network calls. Tampered or expired bundles are refused before starting new runs.
+The team server signs each policy bundle with Ed25519 and a short expiration window (`expires_at_ms`), persists the signed bundle in SQLite `policy_state`, and verifies its Ed25519 signature on reload. Every runtime check evaluates directly against the verified in-memory bundle without per-step network calls. Tampered or expired bundles are refused before starting new runs.
 
 ## Key-through-gateway and JWKS
 

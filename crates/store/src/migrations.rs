@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::traits::StoreError;
 
 /// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -263,6 +263,67 @@ CREATE TABLE IF NOT EXISTS adoption_clean_streak (
 );
 "#;
 
+const MIGRATION_4_SQL: &str = r#"
+ALTER TABLE tokens ADD COLUMN hash_hex TEXT NOT NULL DEFAULT '';
+ALTER TABLE tokens ADD COLUMN role TEXT NOT NULL DEFAULT 'viewer';
+ALTER TABLE tokens ADD COLUMN project_id TEXT;
+ALTER TABLE tokens ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tokens ADD COLUMN used_once INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tokens ADD COLUMN local_person INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_tokens_hash ON tokens(hash_hex);
+
+ALTER TABLE outbox ADD COLUMN webhook_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE outbox ADD COLUMN event_position INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN next_attempt_at_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE outbox ADD COLUMN last_error TEXT;
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox(status, next_attempt_at_ms, id);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    name TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    secret TEXT NOT NULL,
+    failed_deliveries INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS schedule_firings (
+    schedule_name TEXT NOT NULL,
+    fire_at_ms INTEGER NOT NULL,
+    run_id TEXT,
+    status TEXT NOT NULL DEFAULT 'fired',
+    PRIMARY KEY (schedule_name, fire_at_ms)
+);
+
+CREATE TABLE IF NOT EXISTS schedule_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schedule_name TEXT NOT NULL,
+    fire_at_ms INTEGER NOT NULL,
+    queued_at_ms INTEGER NOT NULL,
+    UNIQUE(schedule_name, fire_at_ms)
+);
+
+CREATE TABLE IF NOT EXISTS run_starters (
+    run_id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT 'default',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS policy_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    bundle_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spend_totals (
+    project_id TEXT NOT NULL,
+    bucket_kind TEXT NOT NULL,
+    bucket_key TEXT NOT NULL,
+    cents INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, bucket_kind, bucket_key)
+);
+"#;
+
 /// Applies pending forward migrations inside a transaction, taking a `VACUUM INTO`
 /// backup before upgrading an existing on-disk database.
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), StoreError> {
@@ -301,6 +362,9 @@ pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), Stor
     }
     if current < 3 {
         tx.execute_batch(MIGRATION_3_SQL)?;
+    }
+    if current < 4 {
+        tx.execute_batch(MIGRATION_4_SQL)?;
     }
     tx.execute(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
