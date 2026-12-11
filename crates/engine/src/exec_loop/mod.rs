@@ -243,6 +243,9 @@ pub type ProviderFactory = Arc<dyn Fn(ProviderKind) -> Box<dyn ProviderRuntime> 
 /// Callback receiving ephemeral live voice and tool-activity frames from running sessions.
 pub type VoiceSink = Arc<dyn Fn(VoiceMessage) + Send + Sync>;
 
+/// Callback notified whenever a durable run event is appended to the event log.
+pub type RunEventSink = Arc<dyn Fn(&RunId) + Send + Sync>;
+
 /// Production [`ProviderFactory`] returning the real protocol drivers (`ClaudeControlDriver`,
 /// `CodexAppServerDriver`, `AcpDriver`).
 pub fn default_provider_factory() -> ProviderFactory {
@@ -260,6 +263,7 @@ pub struct EngineRuntimeHandle {
     pub workspace: WorkspaceManager,
     pub clock: Clock,
     pub id_counter: Arc<Mutex<u128>>,
+    pub run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     pub external_sandbox: bool,
 }
 
@@ -307,24 +311,31 @@ impl EngineRuntimeHandle {
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
-        let store = self.store.lock().map_err(|_| {
-            ProtocolError::new(ErrorCode::Internal, Some("lock"), "store lock poisoned")
-        })?;
-        let existing = store
-            .events_for_run(run_id)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
-        let next_n = existing.last().map_or(1, |e| e.seq.get() + 1);
-        let seq = Seq::new(next_n)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("seq"), e.to_string()))?;
-        let ev = Event {
-            run: run_id.clone(),
-            seq,
-            at: (self.clock)(),
-            actor,
-            body,
-        };
-        store
-            .append(&ev)
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))
+        {
+            let store = self.store.lock().map_err(|_| {
+                ProtocolError::new(ErrorCode::Internal, Some("lock"), "store lock poisoned")
+            })?;
+            let existing = store.events_for_run(run_id).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+            })?;
+            let next_n = existing.last().map_or(1, |e| e.seq.get() + 1);
+            let seq = Seq::new(next_n)
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("seq"), e.to_string()))?;
+            let ev = Event {
+                run: run_id.clone(),
+                seq,
+                at: (self.clock)(),
+                actor,
+                body,
+            };
+            store.append(&ev).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+            })?;
+        }
+        let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = sink {
+            f(run_id);
+        }
+        Ok(())
     }
 }

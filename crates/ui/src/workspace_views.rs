@@ -1,7 +1,7 @@
 //! 3-layer calm workspace destinations (`Today`, `Work`, `Health`, `Knowledge`,
 //! and 3-scope `Settings`) shared across Web, Desktop, and Terminal postures.
 
-use surco_core::components::{Fields, Heading, Prose};
+use surco_core::components::{Code, Fields, Heading, Prose};
 use surco_core::Doc;
 use yunta_domain::event::RunStatus;
 use yunta_domain::knowledge::{KnowledgeSourceKind, KnowledgeSourceSpec};
@@ -214,17 +214,33 @@ pub fn render_knowledge_doc(
 pub fn render_settings_doc(
     scope: SettingsScope,
     config_source: &str,
+    config_revision: Option<&str>,
+    config_loaded: bool,
+    editing_line: Option<&str>,
     policy: Option<&PolicyStatusView>,
 ) -> Doc {
     let mut doc = Doc::new().with(Heading::new(format!("Settings - {}", scope.label())));
+    let revision_display = if !config_loaded {
+        "loading...".to_string()
+    } else if let Some(rev) = config_revision {
+        rev.get(..12).unwrap_or(rev).to_string()
+    } else {
+        "absent (new file)".to_string()
+    };
     match scope {
         SettingsScope::Person => {
-            doc = doc.with(
-                Fields::new()
-                    .push_if("Scope", "Person (~/.yunta/config.yaml)")
-                    .push_if("Appearance", "Follows host theme and reduced motion")
-                    .push_if("Workflows", "Personal layer available on local daemon"),
-            );
+            let mut fields = Fields::new()
+                .push_if("Scope", "Person (~/.yunta/config.yaml)")
+                .push_if("Revision", revision_display)
+                .push_if("Config lines", config_source.lines().count().to_string())
+                .push_if("Appearance", "Follows host theme and reduced motion");
+            if let Some(draft) = editing_line {
+                fields = fields.push_if("Append YAML line", format!("{draft}_"));
+            }
+            doc = doc.with(fields);
+            if config_loaded && !config_source.trim().is_empty() {
+                doc = doc.with(Code::whole("config.yaml", None, config_source));
+            }
         }
         SettingsScope::Project => {
             let ceiling_note = policy
@@ -237,12 +253,18 @@ pub fn render_settings_doc(
                     }
                 })
                 .unwrap_or_else(|| "no organization ceiling active".to_string());
-            doc = doc.with(
-                Fields::new()
-                    .push_if("Scope", "Project (.yunta/config.yaml via config.save)")
-                    .push_if("Organization ceiling", ceiling_note)
-                    .push_if("Config lines", config_source.lines().count().to_string()),
-            );
+            let mut fields = Fields::new()
+                .push_if("Scope", "Project (.yunta/config.yaml via config.save)")
+                .push_if("Revision", revision_display)
+                .push_if("Organization ceiling", ceiling_note)
+                .push_if("Config lines", config_source.lines().count().to_string());
+            if let Some(draft) = editing_line {
+                fields = fields.push_if("Append YAML line", format!("{draft}_"));
+            }
+            doc = doc.with(fields);
+            if config_loaded && !config_source.trim().is_empty() {
+                doc = doc.with(Code::whole(".yunta/config.yaml", None, config_source));
+            }
         }
         SettingsScope::Organization => {
             if let Some(p) = policy.filter(|s| s.active) {

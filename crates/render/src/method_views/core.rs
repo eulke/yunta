@@ -136,10 +136,11 @@ pub fn render_run_events(events: &[Event]) -> Doc {
 #[must_use]
 pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Doc {
     let tone = match node.status.as_str() {
-        "done" => Tone::Done,
+        "done" | "finished" => Tone::Done,
         "running" => Tone::Running,
         "failed" => Tone::Failed,
-        "waiting" | "parked" => Tone::Caution,
+        "waiting" => Tone::NeedsYou,
+        "parked" => Tone::Caution,
         _ => Tone::Muted,
     };
     let mut doc = Doc::new().with(Ribbon {

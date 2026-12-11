@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use yunta_domain::document::{
-    FindingSeverity, PackManifest, Part, Passage, Receipt, TasksDocument, TokenTotals,
+    FindingSeverity, PackManifest, Part, Passage, QuestionsDocument, Receipt, TasksDocument,
+    TokenTotals,
 };
 use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
 use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, Timestamp};
@@ -114,6 +115,8 @@ pub struct DecisionView {
     pub recommendation: Option<RecommendationView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<TasksDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<QuestionsDocument>,
     #[serde(default)]
     pub document_deliverers: BTreeMap<String, DocumentDelivererView>,
     #[serde(default)]
@@ -384,6 +387,15 @@ pub struct WorkflowSourceView {
     pub revision: String,
     pub inputs: Vec<String>,
     pub gates: BTreeMap<String, Vec<String>>,
+}
+
+/// Raw configuration layer file source and SHA-256 revision for scoped `config.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigSourceView {
+    pub scope: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// Static workflow check report returned by `workflow.check`.

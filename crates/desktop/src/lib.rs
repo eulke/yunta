@@ -20,8 +20,8 @@ use yunta_protocol::methods::{
     KnowledgeSourcesResult, Method, PolicyStatusView, WorkflowSaveResult,
 };
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionView, Page, ProviderStatusView, RunView, WorkflowSourceView,
-    WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionView, Page, ProviderStatusView, RunView,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 use yunta_ui::app::YuntaApp;
 use yunta_ui::desktop_state::DesktopContinuityState;
@@ -234,7 +234,7 @@ impl DesktopTransport for TargetDesktopTransport {
                 DaemonTarget::OfflinePreview => Ok(json!({ "items": [] })),
                 #[cfg(unix)]
                 DaemonTarget::LocalSocket { path, .. } => {
-                    let mut client = yunta_client::socket::UnixSocketClient::connect(
+                    let client = yunta_client::socket::UnixSocketClient::connect(
                         path,
                         "yunta-desktop",
                         env!("CARGO_PKG_VERSION"),
@@ -396,6 +396,16 @@ pub async fn execute_desktop_effect(transport: &dyn DesktopTransport, effect: Ef
             Ok(val) => decode_news::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded),
             Err(e) => News::Error(e),
         },
+        Effect::GetConfig { scope } => {
+            let scope_name = scope.unwrap_or_else(|| "project".to_string());
+            match transport
+                .invoke(method, json!({ "scope": scope_name }))
+                .await
+            {
+                Ok(val) => decode_news::<ConfigSourceView>(val, News::ConfigLoaded),
+                Err(e) => News::Error(e),
+            }
+        }
         Effect::SaveWorkflow(p) => {
             let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
             match transport.invoke(method, params).await {
@@ -404,9 +414,10 @@ pub async fn execute_desktop_effect(transport: &dyn DesktopTransport, effect: Ef
             }
         }
         Effect::SaveConfig(p) => {
+            let scope = p.scope.clone();
             let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
             match transport.invoke(method, params).await {
-                Ok(_) => News::ConfigSaved,
+                Ok(_) => News::ConfigSaved { scope },
                 Err(e) => News::Error(e),
             }
         }

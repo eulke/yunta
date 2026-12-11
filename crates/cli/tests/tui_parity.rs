@@ -233,7 +233,8 @@ nodes:
         for ch in "Ship parity".chars() {
             send_key(&mut app, &tui_tx, Stroke::Char(ch)).await;
         }
-        send_key(&mut app, &tui_tx, Stroke::Enter).await;
+        send_key(&mut app, &tui_tx, Stroke::Enter).await; // finish typing request
+        send_key(&mut app, &tui_tx, Stroke::Enter).await; // submit start form
 
         // Moment 1: open decision on RunMap matches `yunta status --json`!
         assert_eq!(app.screen, ScreenId::RunMap);

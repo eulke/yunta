@@ -14,30 +14,31 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use yunta_domain::check::CheckProfile;
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
+use yunta_domain::id::{DecisionId, RunId};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
-    BoxRunParams, Capability, ConfigCheckParams, ConfigSaveParams, DecisionGetParams,
-    DecisionListParams, DecisionNoteParams, DecisionResolveParams, DeploymentStatusParams,
-    DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams,
-    GcParams, IngestionSubmitParams, InitializeParams, InitializeResult, InitiativeDefineParams,
-    InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
-    KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
-    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
-    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, PackParams,
-    PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams, RunRequest,
-    RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams,
-    ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult,
-    TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
+    BoxRunParams, Capability, ConfigCheckParams, ConfigGetParams, ConfigSaveParams,
+    DecisionGetParams, DecisionListParams, DecisionNoteParams, DecisionResolveParams,
+    DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams,
+    EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams, InitializeResult,
+    InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams,
+    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
+    LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
+    MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
+    PackParams, PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams,
+    RunRequest, RunResumeParams, RunStatsParams, ScheduleFireParams, ScheduleFireResult,
+    ScheduleNameParams, ScheduleOverlap, ScheduleSetParams, SessionMessageParams, SubscribeParams,
+    SubscribeResult, TokenCreateParams, TokenRevokeParams, WebhookNameParams, WebhookSetParams,
     WorkerAppendEventsParams, WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams,
     WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams,
     WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
-    DaemonStatusView, ExpectedRevision, Page, RunChange, WorkflowCheckView, WorkflowDiagnosticView,
-    WorkflowPlace,
+    ConfigSourceView, DaemonStatusView, ExpectedRevision, Page, RunChange, VoiceMessage,
+    WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace,
 };
 use yunta_sandbox::env::SecretRedactor;
 
@@ -57,6 +58,8 @@ const MAX_DIAGNOSE_LOG_LINES: usize = 200;
 
 /// Default Ed25519 signing seed byte used for deterministic server key initialization.
 const DEFAULT_POLICY_KEY_SEED_BYTE: u8 = 0x59;
+
+type PublishedRunState = BTreeMap<RunId, (u64, Vec<DecisionId>)>;
 
 /// Stateless-per-request dispatcher backed by a shared [`yunta_engine::engine::Engine`].
 pub struct Dispatcher {
@@ -79,6 +82,7 @@ pub struct Dispatcher {
     started_at: Instant,
     socket_path: PathBuf,
     actor_id: String,
+    last_published_rev: Arc<Mutex<PublishedRunState>>,
     events_tx: broadcast::Sender<RpcNotification>,
     shutdown_tx: broadcast::Sender<()>,
 }
@@ -92,19 +96,26 @@ impl Dispatcher {
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (shutdown_tx, _) = broadcast::channel(8);
+        let last_published_rev: Arc<Mutex<PublishedRunState>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
         let voice = VoiceRing::new();
         let voice_cb = voice.clone();
         let events_cb = events_tx.clone();
         engine.set_voice_sink(Arc::new(move |msg| {
-            let topic = format!("run:{}/voice", msg.run_id);
-            let params = serde_json::to_value(&msg).unwrap_or_default();
-            voice_cb.push(msg);
-            // best-effort: broadcast live voice frame to any active subscribers.
-            let _ = events_cb.send(RpcNotification {
-                jsonrpc: "2.0".to_string(),
-                method: topic,
-                params,
-            });
+            publish_voice_frame(&voice_cb, &events_cb, msg);
+        }));
+        let engine_weak = Arc::downgrade(&engine);
+        let run_events_tx = events_tx.clone();
+        let run_rev_tracker = Arc::clone(&last_published_rev);
+        engine.set_run_event_sink(Arc::new(move |run_id| {
+            if run_events_tx.receiver_count() == 0 {
+                return;
+            }
+            if let Some(eng) = engine_weak.upgrade() {
+                if let Ok(run) = eng.get_run(run_id) {
+                    broadcast_run_change(&run_events_tx, &run_rev_tracker, &run);
+                }
+            }
         }));
         let schedules_path = engine.data_dir().join("schedules.json");
         let mut projects = BTreeMap::new();
@@ -135,6 +146,7 @@ impl Dispatcher {
             started_at: Instant::now(),
             socket_path,
             actor_id,
+            last_published_rev,
             events_tx,
             shutdown_tx,
         }
@@ -148,6 +160,12 @@ impl Dispatcher {
     /// Returns the ephemeral voice ring buffer.
     pub fn voice(&self) -> &VoiceRing {
         &self.voice
+    }
+
+    /// Stores an ephemeral voice frame in the ring buffer and broadcasts it to
+    /// active `run:<id>/voice` subscribers.
+    pub fn publish_voice(&self, msg: VoiceMessage) {
+        publish_voice_frame(&self.voice, &self.events_tx, msg);
     }
 
     /// Returns the SHA-256 hashed bearer token store.
@@ -865,8 +883,46 @@ impl Dispatcher {
                 to_val(models)
             }
             "config.get" => {
-                let cfg = self.engine.load_config();
-                to_val(cfg)
+                let p: ConfigGetParams = parse_params(params)?;
+                if let Some(scope_name) = p.scope {
+                    let path = match scope_name.as_str() {
+                        "person" => self.engine.person_root().join("config.yaml"),
+                        "project" => self.engine.project_root().join(".yunta/config.yaml"),
+                        other => {
+                            return Err(ProtocolError::invalid(
+                                "config_scope",
+                                format!("unsupported config scope `{other}`; expected `project` or `person`"),
+                            ));
+                        }
+                    };
+                    let (source, revision) = if tokio::fs::try_exists(&path).await.unwrap_or(false)
+                    {
+                        let bytes = tokio::fs::read(&path).await.map_err(|e| {
+                            ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string())
+                        })?;
+                        let rev = yunta_engine::workflows::sha256_hex(&bytes);
+                        let src = String::from_utf8(bytes).map_err(|e| {
+                            ProtocolError::invalid(
+                                "config_utf8",
+                                format!(
+                                    "configuration file `{}` is not UTF-8: {e}",
+                                    path.display()
+                                ),
+                            )
+                        })?;
+                        (src, Some(rev))
+                    } else {
+                        (String::new(), None)
+                    };
+                    to_val(ConfigSourceView {
+                        scope: scope_name,
+                        source,
+                        revision,
+                    })
+                } else {
+                    let cfg = self.engine.load_config();
+                    to_val(cfg)
+                }
             }
             "config.check" => {
                 let p: ConfigCheckParams = parse_params(params)?;
@@ -1586,20 +1642,74 @@ impl Dispatcher {
     }
 
     fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
-        let change = RunChange {
-            run_id: run.id.clone(),
-            revision: run.revision,
-            snapshot: run.clone(),
-        };
-        let notif = RpcNotification::new(
+        broadcast_run_change(&self.events_tx, &self.last_published_rev, run);
+    }
+}
+
+fn publish_voice_frame(
+    voice: &VoiceRing,
+    events_tx: &broadcast::Sender<RpcNotification>,
+    msg: VoiceMessage,
+) {
+    let topic = format!("run:{}/voice", msg.run_id);
+    let params = serde_json::to_value(&msg).unwrap_or_default();
+    voice.push(msg);
+    // best-effort: broadcast live voice frame to any active subscribers.
+    let _ = events_tx.send(RpcNotification {
+        jsonrpc: "2.0".to_string(),
+        method: topic,
+        params,
+    });
+}
+
+fn broadcast_run_change(
+    events_tx: &broadcast::Sender<RpcNotification>,
+    last_published_rev: &Mutex<PublishedRunState>,
+    run: &yunta_protocol::views::RunView,
+) {
+    let open_ids: Vec<DecisionId> = run
+        .decisions
+        .iter()
+        .filter(|d| d.open)
+        .map(|d| d.id.clone())
+        .collect();
+    let mut decisions_changed = !open_ids.is_empty();
+    if let Ok(mut tracker) = last_published_rev.lock() {
+        if let Some((prev_rev, prev_open)) = tracker.get(&run.id) {
+            if *prev_rev >= run.revision {
+                return;
+            }
+            decisions_changed = !open_ids.is_empty() && *prev_open != open_ids;
+        }
+        tracker.insert(run.id.clone(), (run.revision, open_ids));
+    }
+    let change = RunChange {
+        run_id: run.id.clone(),
+        revision: run.revision,
+        snapshot: run.clone(),
+    };
+    let notif = RpcNotification::new(
+        "subscription.event",
+        json!({
+            "topic": format!("run:{}", run.id),
+            "change": change,
+        }),
+    );
+    // best-effort: no subscribers may be attached.
+    let _ = events_tx.send(notif);
+
+    if decisions_changed {
+        let dec_notif = RpcNotification::new(
             "subscription.event",
             json!({
-                "topic": format!("run:{}", run.id),
-                "change": change,
+                "topic": "decisions",
+                "run_id": run.id.as_str(),
+                "revision": run.revision,
+                "decisions": &run.decisions,
             }),
         );
         // best-effort: no subscribers may be attached.
-        let _ = self.events_tx.send(notif);
+        let _ = events_tx.send(dec_notif);
     }
 }
 

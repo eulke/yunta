@@ -1,0 +1,580 @@
+//! Real end-to-end tests over `LocalDaemon` Unix domain sockets verifying:
+//! 1. Automatic initial bootstrap load (including globally installed packs) and
+//!    live push subscriptions (`runs`, `run:<id>`, `run:<id>/voice`) delivering
+//!    updates into `YuntaApp` without polling.
+//! 2. Scoped `config.get` + CAS `config.save` round-trip and stale-revision
+//!    conflict detection over a real daemon.
+//! 3. `McpServer` over persistent `SocketRpcTransport` returning real typed
+//!    `schemars` `inputSchema`s and reusing a single initialized daemon socket
+//!    across multiple consecutive tool calls.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+
+#[cfg(unix)]
+mod unix_live_subscriptions {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::{json, Value};
+    use surco_core::{App, Input, Mailbox, Performs, Posture, Stroke};
+    use tempfile::TempDir;
+    use tokio::sync::Notify;
+    use yunta::SocketRpcTransport;
+    use yunta_domain::event::Surface;
+    use yunta_domain::id::{SessionId, Timestamp};
+    use yunta_engine::engine::{Clock, Engine};
+    use yunta_forge::port::InMemoryForge;
+    use yunta_mcp::McpServer;
+    use yunta_protocol::methods::{Method, RunRequest};
+    use yunta_protocol::views::VoiceMessage;
+    use yunta_server::dispatch::Dispatcher;
+    use yunta_server::socket::LocalDaemon;
+    use yunta_tui::{DaemonPerformer, TuiTransport};
+    use yunta_ui::app::{ScreenId, YuntaApp};
+    use yunta_ui::intent::{Effect, News};
+    use yunta_ui::workspace_views::SettingsScope;
+
+    fn fixed_clock() -> Clock {
+        Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
+    }
+
+    const QUICK_WF: &str = r#"
+version: 1
+description: Quick command check
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  check:
+    kind: command
+    script: "true"
+"#;
+
+    const GATED_WF: &str = r#"
+version: 1
+description: Gated review workflow
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  approve:
+    kind: gate
+    ask: always
+    options:
+      - { id: go, label: Proceed }
+"#;
+
+    async fn setup_daemon_with_global_pack(
+        root: &std::path::Path,
+    ) -> (LocalDaemon, Arc<Engine>, std::path::PathBuf) {
+        let proj = root.join("proj");
+        let person = root.join("person");
+        let data = root.join("data");
+        let sock = root.join("daemon.sock");
+        std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+        std::fs::write(
+            proj.join(".yunta/config.yaml"),
+            "version: 1\nproject:\n  base: main\n",
+        )
+        .unwrap();
+        std::fs::write(proj.join("README.md"), "live subscription test\n").unwrap();
+
+        // Install a real global workflow pack into person layer (`person/packs/demo`).
+        let pack_dir = person.join("packs/demo");
+        std::fs::create_dir_all(pack_dir.join("workflows")).unwrap();
+        std::fs::write(
+            pack_dir.join("pack.yaml"),
+            "name: demo\nversion: 0.1.0\ndescription: Global demo pack\nworkflows:\n  - workflows/quick.yaml\n  - workflows/gated.yaml\n",
+        )
+        .unwrap();
+        std::fs::write(pack_dir.join("workflows/quick.yaml"), QUICK_WF).unwrap();
+        std::fs::write(pack_dir.join("workflows/gated.yaml"), GATED_WF).unwrap();
+
+        for git_args in [
+            &["init", "-b", "main"][..],
+            &["add", "."][..],
+            &["commit", "-m", "init"][..],
+        ] {
+            let st = std::process::Command::new("git")
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Yunta")
+                .env("GIT_AUTHOR_EMAIL", "yunta@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Yunta")
+                .env("GIT_COMMITTER_EMAIL", "yunta@example.invalid")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .args(git_args)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+
+        let forge = Arc::new(InMemoryForge::new());
+        let engine =
+            Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
+        let dispatcher = Arc::new(Dispatcher::new(
+            engine.clone(),
+            sock.clone(),
+            "alice".to_string(),
+        ));
+        let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
+        (daemon, engine, proj)
+    }
+
+    async fn drain_mailbox_until(
+        app: &mut YuntaApp,
+        performer: &mut DaemonPerformer<SocketRpcTransport>,
+        mailbox: &Mailbox<News>,
+        wake: &Notify,
+        mut pred: impl FnMut(&YuntaApp) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            for news in mailbox.drain() {
+                let step = app.update(Input::News(news));
+                for eff in step.effects {
+                    performer.perform(eff, mailbox);
+                }
+            }
+            if pred(app) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for expected YuntaApp state (last_error={:?}, notice={:?})",
+                app.last_error,
+                app.notice
+            );
+            let _ = tokio::time::timeout(remaining, wake.notified()).await;
+        }
+    }
+
+    fn notified_mailbox() -> (Mailbox<News>, Arc<Notify>) {
+        let wake = Arc::new(Notify::new());
+        let w = Arc::clone(&wake);
+        let mailbox = Mailbox::new(Some(Arc::new(move || w.notify_one())));
+        (mailbox, wake)
+    }
+
+    #[tokio::test]
+    async fn tui_boots_with_global_pack_and_receives_live_run_and_voice_pushes() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path()).await;
+
+        let tui_tx = Arc::new(SocketRpcTransport::new(
+            daemon.socket_path().to_path_buf(),
+            Surface::Tui,
+            false,
+        ));
+        let mut performer =
+            DaemonPerformer::new(Arc::clone(&tui_tx), tokio::runtime::Handle::current());
+        let (mailbox, wake) = notified_mailbox();
+        let mut app = YuntaApp::new();
+
+        // 1. Booting via Input::Posture automatically emits initial load effects (no `r` press!).
+        let boot = app.update(Input::Posture(Posture::Terminal));
+        assert!(!boot.effects.is_empty());
+        for eff in boot.effects {
+            performer.perform(eff, &mailbox);
+        }
+
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.workflows.iter().any(|w| w.name == "demo/quick") && a.daemon_status.is_some()
+        })
+        .await;
+        assert!(app.runs.is_empty());
+
+        // 2. Another client starts a run on the same daemon -> TUI receives live push WITHOUT polling!
+        let cli_tx =
+            SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let start_val = cli_tx
+            .invoke(
+                Method::RunStart,
+                serde_json::to_value(RunRequest {
+                    workflow: "demo/quick".into(),
+                    request: Some("Live push verification".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let started_id: yunta_domain::id::RunId =
+            serde_json::from_value(start_val["id"].clone()).unwrap();
+
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.runs.iter().any(|r| r.id == started_id)
+        })
+        .await;
+
+        // 3. Focus that run -> DaemonPerformer automatically subscribes to `run:<id>` and `run:<id>/voice`.
+        let open_step = app.update(Input::Key(Stroke::Enter));
+        for eff in open_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.active_run.as_ref().is_some_and(|r| r.id == started_id)
+        })
+        .await;
+
+        // Wait until the daemon has handled DaemonPerformer's automatic `subscribe` calls
+        // (`runs`, `decisions`, `run:<id>`, `run:<id>/voice`) before publishing live voice.
+        let sub_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sub_count = daemon
+                .dispatcher()
+                .audit()
+                .export(&yunta_protocol::methods::AuditExportParams::default())
+                .unwrap()
+                .records
+                .iter()
+                .filter(|r| r.method == "subscribe" && r.allowed)
+                .count();
+            if sub_count >= 4 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < sub_deadline,
+                "timed out waiting for DaemonPerformer automatic subscriptions (got {sub_count})"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        // Emit a live voice message via Dispatcher::publish_voice AFTER subscription is active
+        // (zero manual `subscribe` calls — proves pure live push delivery over Unix socket!).
+        let voice_msg = VoiceMessage {
+            run_id: started_id.clone(),
+            session_id: SessionId::example(),
+            seq: 1,
+            kind: "voice".into(),
+            text: "Checking repository status live".into(),
+        };
+        daemon.dispatcher().publish_voice(voice_msg);
+
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.voice
+                .iter()
+                .any(|v| v.text == "Checking repository status live")
+        })
+        .await;
+
+        drop(engine);
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn run_map_lifecycle_actions_execute_against_local_daemon() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, engine, _proj) = setup_daemon_with_global_pack(tmp.path()).await;
+
+        let tui_tx = Arc::new(SocketRpcTransport::new(
+            daemon.socket_path().to_path_buf(),
+            Surface::Tui,
+            false,
+        ));
+        let mut performer =
+            DaemonPerformer::new(Arc::clone(&tui_tx), tokio::runtime::Handle::current());
+        let (mailbox, wake) = notified_mailbox();
+        let mut app = YuntaApp::new();
+
+        let boot = app.update(Input::Posture(Posture::Terminal));
+        for eff in boot.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.workflows.iter().any(|w| w.name == "demo/quick")
+        })
+        .await;
+
+        // Start a gated run via CLI so it enters `Waiting` and exercises Grant, Sync, Stop, Resume, Close.
+        let cli_tx =
+            SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Cli, false);
+        let start_val = cli_tx
+            .invoke(
+                Method::RunStart,
+                serde_json::to_value(RunRequest {
+                    workflow: "demo/gated".into(),
+                    request: Some("Lifecycle action verification".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let run_id: yunta_domain::id::RunId =
+            serde_json::from_value(start_val["id"].clone()).unwrap();
+
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.runs.iter().any(|r| r.id == run_id)
+        })
+        .await;
+
+        // Open RunMap (`Enter`).
+        let open_step = app.update(Input::Key(Stroke::Enter));
+        for eff in open_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.screen == ScreenId::RunMap && a.active_run.as_ref().is_some_and(|r| r.id == run_id)
+        })
+        .await;
+        let initial_cap = app.active_run.as_ref().unwrap().usage.cap;
+        let rev_before_grant = app.active_run.as_ref().unwrap().revision;
+
+        // 1. Press `g` (GrantRun) -> real daemon persists GrantRecorded(CapKind::Tokens) and raises cap!
+        let grant_step = app.update(Input::Key(Stroke::Char('g')));
+        for eff in grant_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.last_error.is_some()
+                || a.active_run
+                    .as_ref()
+                    .is_some_and(|r| r.revision > rev_before_grant && r.usage.cap > initial_cap)
+        })
+        .await;
+        assert!(
+            app.last_error.is_none(),
+            "RunMap `g` grant failed against LocalDaemon: {:?}",
+            app.last_error
+        );
+        let events = engine.events_for_run(&run_id).unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e.body,
+                yunta_domain::event::EventBody::GrantRecorded {
+                    cap: yunta_domain::event::CapKind::Tokens,
+                    ..
+                }
+            )),
+            "GrantRun must persist CapKind::Tokens in EventLog"
+        );
+
+        // 2. Press `y` (SyncRun) -> succeeds cleanly with zero error.
+        let sync_step = app.update(Input::Key(Stroke::Char('y')));
+        for eff in sync_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let sync_done = daemon
+                .dispatcher()
+                .audit()
+                .export(&yunta_protocol::methods::AuditExportParams::default())
+                .unwrap()
+                .records
+                .iter()
+                .any(|r| r.method == "run.sync" && r.allowed);
+            if sync_done {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < sync_deadline);
+            tokio::task::yield_now().await;
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.active_run.as_ref().is_some_and(|r| r.id == run_id)
+        })
+        .await;
+        assert!(app.last_error.is_none());
+
+        // 3. Press `x` (StopRun) -> transitions persisted RunStatus to Stopped.
+        let stop_step = app.update(Input::Key(Stroke::Char('x')));
+        for eff in stop_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.last_error.is_some()
+                || a.active_run
+                    .as_ref()
+                    .is_some_and(|r| r.status == yunta_domain::event::RunStatus::Stopped)
+        })
+        .await;
+        assert!(
+            app.last_error.is_none(),
+            "RunMap `x` stop failed against LocalDaemon: {:?}",
+            app.last_error
+        );
+
+        // 4. Press `u` (ResumeRun) -> resumes stopped run cleanly without error.
+        let resume_step = app.update(Input::Key(Stroke::Char('u')));
+        for eff in resume_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.last_error.is_some()
+                || a.active_run
+                    .as_ref()
+                    .is_some_and(|r| r.status != yunta_domain::event::RunStatus::Stopped)
+        })
+        .await;
+        assert!(
+            app.last_error.is_none(),
+            "RunMap `u` resume failed against LocalDaemon: {:?}",
+            app.last_error
+        );
+
+        // 5. Press `c` (CloseRun) -> transitions persisted RunStatus to Closed!
+        let close_step = app.update(Input::Key(Stroke::Char('c')));
+        for eff in close_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.last_error.is_some()
+                || a.active_run
+                    .as_ref()
+                    .is_some_and(|r| r.status == yunta_domain::event::RunStatus::Closed)
+        })
+        .await;
+        assert!(
+            app.last_error.is_none(),
+            "RunMap `c` close failed against LocalDaemon: {:?}",
+            app.last_error
+        );
+        assert_eq!(
+            engine.get_run(&run_id).unwrap().status,
+            yunta_domain::event::RunStatus::Closed
+        );
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn settings_loads_real_config_and_enforces_cas_against_local_daemon() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, proj) = setup_daemon_with_global_pack(tmp.path()).await;
+
+        let tx = Arc::new(SocketRpcTransport::new(
+            daemon.socket_path().to_path_buf(),
+            Surface::Tui,
+            false,
+        ));
+        let mut performer = DaemonPerformer::new(tx, tokio::runtime::Handle::current());
+        let (mailbox, wake) = notified_mailbox();
+        let mut app = YuntaApp::new();
+        app.bootstrapped = true;
+        app.screen = ScreenId::Settings;
+        app.settings_scope = SettingsScope::Project;
+
+        // Pressing `w` before load fetches real `.yunta/config.yaml` first.
+        let step1 = app.update(Input::Key(Stroke::Char('w')));
+        assert_eq!(
+            step1.effects,
+            vec![Effect::GetConfig {
+                scope: Some("project".into())
+            }]
+        );
+        for eff in step1.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.project_config_loaded
+        })
+        .await;
+        assert!(app.project_config_source.contains("base: main"));
+        let rev1 = app.project_config_revision.clone().unwrap();
+
+        // Append a valid comment via interactive edit (`i`) and save (`w`) with exact CAS revision.
+        app.update(Input::Key(Stroke::Char('i')));
+        for ch in "# updated via tui".chars() {
+            app.update(Input::Key(Stroke::Char(ch)));
+        }
+        app.update(Input::Key(Stroke::Enter));
+        let save_step = app.update(Input::Key(Stroke::Char('w')));
+        for eff in save_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.project_config_revision.as_deref() != Some(rev1.as_str())
+        })
+        .await;
+
+        let disk_after = std::fs::read_to_string(proj.join(".yunta/config.yaml")).unwrap();
+        assert!(disk_after.contains("# updated via tui"));
+
+        // External concurrent edit invalidates cached revision -> CAS save fails cleanly with Conflict.
+        std::fs::write(
+            proj.join(".yunta/config.yaml"),
+            "version: 1\nproject:\n  base: develop\n",
+        )
+        .unwrap();
+        let conflict_step = app.update(Input::Key(Stroke::Char('w')));
+        for eff in conflict_step.effects {
+            performer.perform(eff, &mailbox);
+        }
+        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+            a.last_error.is_some()
+        })
+        .await;
+        assert_eq!(
+            app.last_error.as_ref().unwrap().code,
+            yunta_protocol::error::ErrorCode::Conflict
+        );
+        assert!(
+            std::fs::read_to_string(proj.join(".yunta/config.yaml"))
+                .unwrap()
+                .contains("base: develop"),
+            "stale CAS save must not overwrite concurrent disk changes"
+        );
+
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_server_returns_real_schemas_and_reuses_persistent_socket() {
+        let tmp = TempDir::new().unwrap();
+        let (daemon, _engine, _proj) = setup_daemon_with_global_pack(tmp.path()).await;
+
+        let transport =
+            SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Mcp, false);
+        let server = McpServer::new(transport);
+
+        // 1. tools/list returns real schemars schemas (properties/required, not blank stubs).
+        let list_raw = server
+            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+            .await
+            .unwrap();
+        let list_json: Value = serde_json::from_str(&list_raw).unwrap();
+        let tools = list_json["result"]["tools"].as_array().unwrap();
+        let run_start = tools.iter().find(|t| t["name"] == "run_start").unwrap();
+        assert!(run_start["inputSchema"]["properties"]
+            .get("workflow")
+            .is_some());
+        assert_ne!(
+            run_start["inputSchema"].get("additionalProperties"),
+            Some(&Value::Bool(true))
+        );
+
+        // 2. Three consecutive tools/call invocations reuse ONE initialized socket connection.
+        for (id, tool) in [
+            (2, "daemon_status"),
+            (3, "workflow_list"),
+            (4, "config_get"),
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            });
+            let resp_raw = server.handle_line(&req.to_string()).await.unwrap();
+            let resp: Value = serde_json::from_str(&resp_raw).unwrap();
+            assert_eq!(resp["result"]["isError"], Value::Bool(false));
+        }
+
+        let audit = daemon
+            .dispatcher()
+            .audit()
+            .export(&yunta_protocol::methods::AuditExportParams::default())
+            .unwrap();
+        let init_count = audit
+            .records
+            .iter()
+            .filter(|r| r.method == "initialize")
+            .count();
+        assert_eq!(
+            init_count, 1,
+            "persistent MCP transport must initialize the daemon socket exactly once across 3 tool calls"
+        );
+
+        daemon.stop().await;
+    }
+}

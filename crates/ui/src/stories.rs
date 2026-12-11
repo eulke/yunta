@@ -30,6 +30,11 @@ pub struct ScreenStory {
 #[must_use]
 pub fn seeded_app() -> YuntaApp {
     let mut app = YuntaApp::new();
+    app.bootstrapped = true;
+    app.project_config_source = "version: 1\n".into();
+    app.project_config_loaded = true;
+    app.person_config_source = "version: 1\n".into();
+    app.person_config_loaded = true;
     let run = RunView {
         id: RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap_or_else(|_| RunId::example()),
         revision: 4,
@@ -125,7 +130,9 @@ pub fn seeded_app() -> YuntaApp {
             gates,
         },
     );
-    app.plan_review = Some(PlanReviewState::open(sample_plan_review_decision()));
+    let mut sample_dec = sample_plan_review_decision();
+    sample_dec.run = run.id.clone();
+    app.plan_review = Some(PlanReviewState::open(sample_dec));
     app.voice.push_back(VoiceMessage {
         run_id: run.id,
         session_id: SessionId::example(),

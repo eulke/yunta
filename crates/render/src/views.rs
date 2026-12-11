@@ -11,6 +11,7 @@ use surco_core::diagram::Diagram;
 use surco_core::{Doc, Line, Mark, Tone};
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
+use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonStatusView, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
@@ -26,12 +27,19 @@ pub use crate::method_views::{render_doctor_report, render_method_result, render
 /// decisions, delivery verdicts, pull request, and usage facts.
 #[must_use]
 pub fn render_run_status(run: &RunView) -> Doc {
+    render_run_status_selected(run, None)
+}
+
+/// Renders a single [`RunView`] with an optional highlighted `selected_node`
+/// index in its route table.
+#[must_use]
+pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -> Doc {
     let status_tone = status_tone(run.status);
     let done_nodes = run
         .route
         .nodes
         .iter()
-        .filter(|n| n.status == "done")
+        .filter(|n| n.status == "done" || n.status == "finished")
         .count();
     let total_nodes = run.route.nodes.len();
     let mut doc = Doc::new().with(Ribbon {
@@ -82,7 +90,8 @@ pub fn render_run_status(run: &RunView) -> Doc {
             .route
             .nodes
             .iter()
-            .map(|n| {
+            .enumerate()
+            .map(|(idx, n)| {
                 let state = if !n.in_walk {
                     n.excluded_reason
                         .clone()
@@ -91,7 +100,7 @@ pub fn render_run_status(run: &RunView) -> Doc {
                     n.status.clone()
                 };
                 let tone = match n.status.as_str() {
-                    "done" => Tone::Done,
+                    "done" | "finished" => Tone::Done,
                     "running" => Tone::Running,
                     "failed" => Tone::Failed,
                     "waiting" | "parked" => Tone::Caution,
@@ -102,6 +111,7 @@ pub fn render_run_status(run: &RunView) -> Doc {
                     status: state,
                     tone,
                     elapsed: format!("visit {}", n.visits),
+                    pointed: selected_node == Some(idx),
                 }
             })
             .collect();
@@ -138,9 +148,29 @@ pub fn render_run_status(run: &RunView) -> Doc {
     doc
 }
 
+/// Returns `runs` in the canonical visual grouping order (`needs you`, `running`, `finished`).
+#[must_use]
+pub fn ordered_runs(runs: &[RunView]) -> Vec<&RunView> {
+    let mut out = Vec::with_capacity(runs.len());
+    out.extend(runs.iter().filter(|r| r.status == RunStatus::Waiting));
+    out.extend(runs.iter().filter(|r| r.status == RunStatus::Running));
+    out.extend(
+        runs.iter()
+            .filter(|r| !matches!(r.status, RunStatus::Waiting | RunStatus::Running)),
+    );
+    out
+}
+
 /// Renders a list of runs grouped by attention state using [`Runs`].
 #[must_use]
 pub fn render_run_list(runs: &[RunView]) -> Doc {
+    render_run_list_selected(runs, None)
+}
+
+/// Renders a list of runs grouped by attention state using [`Runs`], highlighting
+/// the entry matching `selected_id` when present.
+#[must_use]
+pub fn render_run_list_selected(runs: &[RunView], selected_id: Option<&RunId>) -> Doc {
     if runs.is_empty() {
         return Doc::new().with(Prose::new("No runs recorded."));
     }
@@ -148,7 +178,7 @@ pub fn render_run_list(runs: &[RunView]) -> Doc {
     let mut active = Vec::new();
     let mut closed = Vec::new();
 
-    for (idx, run) in runs.iter().enumerate() {
+    for run in ordered_runs(runs) {
         let entry = RunEntry {
             handle: run.id.as_str().to_string(),
             mode: run.workflow.clone(),
@@ -158,7 +188,7 @@ pub fn render_run_list(runs: &[RunView]) -> Doc {
                 .iter()
                 .map(|n| {
                     let mark = match n.status.as_str() {
-                        "done" => Mark::Done,
+                        "done" | "finished" => Mark::Done,
                         "running" => Mark::Running,
                         "waiting" => Mark::NeedsYou,
                         "failed" => Mark::Failed,
@@ -172,7 +202,7 @@ pub fn render_run_list(runs: &[RunView]) -> Doc {
                 .clone()
                 .unwrap_or_else(|| run_status_label(run.status).to_string()),
             age: format!("rev {}", run.revision),
-            pointed: idx == 0,
+            pointed: selected_id.is_some_and(|id| id == &run.id),
         };
         match run.status {
             RunStatus::Waiting => needs_you.push(entry),
@@ -513,7 +543,7 @@ fn status_tone(status: RunStatus) -> Tone {
     match status {
         RunStatus::Finished => Tone::Done,
         RunStatus::Running => Tone::Running,
-        RunStatus::Waiting => Tone::Caution,
+        RunStatus::Waiting => Tone::NeedsYou,
         RunStatus::Stopped | RunStatus::Closed => Tone::Failed,
     }
 }

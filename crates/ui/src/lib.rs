@@ -91,7 +91,7 @@ mod tests {
             },
             Effect::GrantRun(RunGrantParams {
                 run_id: RunId::example(),
-                cap: "weighted_tokens".into(),
+                cap: "tokens".into(),
                 amount: 100_000,
             }),
             Effect::SyncRun {
@@ -99,6 +99,9 @@ mod tests {
             },
             Effect::GetDaemonStatus,
             Effect::GetProviderStatus,
+            Effect::GetConfig {
+                scope: Some("project".into()),
+            },
             Effect::ListKnowledgeSources,
         ];
         for eff in sample_effects {
@@ -195,6 +198,9 @@ mod tests {
     fn plan_review_note_mark_and_tab_stretch_match_cli_passage_contract() {
         let mut app = seeded_app();
         app.screen = ScreenId::PlanReview;
+        let mut fresh_dec = yunta_render::stories::sample_plan_review_decision();
+        fresh_dec.notes.clear();
+        app.plan_review = Some(crate::plan_review::PlanReviewState::open(fresh_dec));
 
         // Move to Task 1 (`1. Support global pack flag`) via Tab.
         let step_tab = app.update(Input::Key(Stroke::Tab));
@@ -229,6 +235,452 @@ mod tests {
             }
             other => panic!("expected Effect::LeaveNote, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn plan_review_prefills_existing_note_and_warns_on_replace() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        // Move to Task 1, which holds an existing note on line 25 of `crates/cli/src/pack.rs`.
+        assert!(app.update(Input::Key(Stroke::Tab)).handled);
+        assert!(app.update(Input::Key(Stroke::Char('n'))).handled);
+
+        let pr = app.plan_review.as_ref().unwrap();
+        let draft = pr.note_draft.as_ref().unwrap();
+        assert_eq!(draft.text, "Use a named constant here.");
+
+        let view = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Terminal,
+            beside: true,
+        };
+        let rendered = app.view(&view).cells(&Cells::unicode(120), 30);
+        let text: String = rendered
+            .lines
+            .iter()
+            .map(surco_core::Line::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("(replaces existing note)"),
+            "note foot must warn when replacing an existing note: {text}"
+        );
+        // Stretching passage from line 25 to 25-26 no longer matches the single-line note on 25.
+        assert!(app.update(Input::Key(Stroke::Tab)).handled);
+        let stretched_text: String = app
+            .view(&view)
+            .cells(&Cells::unicode(120), 30)
+            .lines
+            .iter()
+            .map(surco_core::Line::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !stretched_text.contains("(replaces existing note)"),
+            "stretched passage must not falsely warn about replacing single-line note: {stretched_text}"
+        );
+        // `your notes (N)` rail entry must never duplicate its count (`your notes (1) (1)`).
+        assert!(
+            !text.contains("your notes (1) (1)"),
+            "rail must not duplicate note count on `your notes`: {text}"
+        );
+    }
+
+    #[test]
+    fn plan_review_switches_places_renders_rail_toggles_proof_preserves_tone_and_answers_questions()
+    {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+
+        let wide = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Terminal,
+            beside: true,
+        };
+
+        // Place 0 (`the change`) renders rail beside card and does NOT dump task code snippets.
+        let change_screen = app.view(&wide);
+        let change_cells = change_screen.cells(&Cells::unicode(120), 30);
+        let change_text: String = change_cells
+            .lines
+            .iter()
+            .map(surco_core::Line::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(change_text.contains("the change"));
+        assert!(
+            change_text.contains("│"),
+            "wide PlanDesk must render side rail divider: {change_text}"
+        );
+        assert!(
+            !change_text.contains("let step_1 = 1;"),
+            "the change card must not dump task change code snippets"
+        );
+        // Card body preserves Tone spans (not flattened to all-Plain strings).
+        let has_non_plain_tone = change_cells.lines.iter().any(|l| {
+            l.spans()
+                .iter()
+                .any(|s| matches!(s.tone, surco_core::Tone::Strong | surco_core::Tone::Caution))
+        });
+        assert!(has_non_plain_tone, "PlanDesk must preserve Tone styling");
+
+        // Tab to Task 1 -> shows change code and hides proof file until `p`.
+        assert!(app.update(Input::Key(Stroke::Tab)).handled);
+        let task_text: String = app
+            .view(&wide)
+            .cells(&Cells::unicode(120), 30)
+            .lines
+            .iter()
+            .map(surco_core::Line::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(task_text.contains("let step_1 = 1;"));
+        assert!(!task_text.contains("fn verifies_total()"));
+
+        // Press `p` -> switches card to proof criteria + folded proof file.
+        assert!(app.update(Input::Key(Stroke::Char('p'))).handled);
+        let proof_text: String = app
+            .view(&wide)
+            .cells(&Cells::unicode(120), 30)
+            .lines
+            .iter()
+            .map(surco_core::Line::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            proof_text.contains("fn verifies_total()"),
+            "proof toggle must render proof file: {proof_text}"
+        );
+        assert!(!proof_text.contains("let step_1 = 1;"));
+
+        // Structured Questions decision: answer Bool + Choice + Text and confirm!
+        let mut q_dec = yunta_render::stories::sample_plan_review_decision();
+        q_dec.kind = yunta_domain::event::DecisionKind::Questions;
+        q_dec.plan = None;
+        q_dec.questions = Some(yunta_domain::document::QuestionsDocument {
+            questions: vec![
+                yunta_domain::document::QuestionItem {
+                    id: yunta_domain::id::TaskId::parse("confirm-api").unwrap(),
+                    text: "Expose public helper?".into(),
+                    kind: yunta_domain::document::QuestionType::Bool,
+                    values: Vec::new(),
+                    required: true,
+                    assumes: None,
+                },
+                yunta_domain::document::QuestionItem {
+                    id: yunta_domain::id::TaskId::parse("format").unwrap(),
+                    text: "Output format?".into(),
+                    kind: yunta_domain::document::QuestionType::Choice,
+                    values: vec!["json".into(), "yaml".into()],
+                    required: true,
+                    assumes: None,
+                },
+            ],
+        });
+        app.plan_review = Some(crate::plan_review::PlanReviewState::open(q_dec));
+        // Answer q1 (Bool -> true), move down to q2, cycle Choice -> "json", pick option 1, confirm.
+        assert!(app.update(Input::Key(Stroke::Char('a'))).handled);
+        assert!(app.update(Input::Key(Stroke::Down)).handled);
+        assert!(app.update(Input::Key(Stroke::Char('a'))).handled);
+        assert!(app.update(Input::Key(Stroke::Char('1'))).handled);
+        let resolved = app.update(Input::Key(Stroke::Enter));
+        assert!(resolved.handled);
+        match resolved.effects.first() {
+            Some(Effect::ResolveDecision(params)) => {
+                assert_eq!(
+                    params.answers.get("confirm-api"),
+                    Some(&serde_json::Value::Bool(true))
+                );
+                assert_eq!(
+                    params.answers.get("format"),
+                    Some(&serde_json::Value::String("json".into()))
+                );
+            }
+            other => panic!("expected Effect::ResolveDecision with answers, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn initial_posture_emits_bootstrap_effects_and_runs_selection_moves_highlight() {
+        let mut fresh = YuntaApp::new();
+        let boot = fresh.update(Input::Posture(Posture::Terminal));
+        assert!(boot.handled);
+        assert_eq!(boot.effects.len(), YuntaApp::initial_effects().len());
+        // Subsequent posture resize does not re-trigger bootstrap load.
+        let second = fresh.update(Input::Posture(Posture::Terminal));
+        assert!(second.effects.is_empty());
+
+        // Runs cursor moves visual Fill::Selection across grouped runs in visual order.
+        let mut app = seeded_app();
+        let mut run2 = app.runs[0].clone();
+        run2.id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAW").unwrap();
+        run2.status = yunta_domain::event::RunStatus::Finished;
+        run2.request = Some("Second finished run".into());
+        app.runs.push(run2.clone());
+        app.screen = ScreenId::Runs;
+
+        let view = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Terminal,
+            beside: true,
+        };
+        let selected_text = |a: &YuntaApp| -> String {
+            a.view(&view)
+                .cells(&Cells::unicode(120), 20)
+                .lines
+                .into_iter()
+                .filter(|l| l.fill() == Some(surco_tokens::Fill::Selection))
+                .map(|l| l.text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(selected_text(&app).contains("01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert!(app.update(Input::Key(Stroke::Down)).handled);
+        assert!(selected_text(&app).contains("01ARZ3NDEKTSV4RRFFQ69G5FAW"));
+        let opened = app.update(Input::Key(Stroke::Enter));
+        assert_eq!(opened.effects, vec![Effect::GetRun { run_id: run2.id }]);
+    }
+
+    #[test]
+    fn start_form_picks_gates_and_inputs_and_run_map_emits_lifecycle_actions() {
+        let mut app = seeded_app();
+        app.workflow_details
+            .get_mut("fragua")
+            .unwrap()
+            .inputs
+            .push("ticket".into());
+        app.screen = ScreenId::StartForm;
+
+        // Cycle first gate (`depth`) via `g` -> selects first option (`quick`),
+        // then Tab to custom input `ticket`, press `i`, type `PROJ-42`, press Enter, then Enter to start.
+        assert!(app.update(Input::Key(Stroke::Char('g'))).handled);
+        assert!(app.update(Input::Key(Stroke::Tab)).handled); // Request
+        assert!(app.update(Input::Key(Stroke::Tab)).handled); // Gate 0 (depth)
+        assert!(app.update(Input::Key(Stroke::Tab)).handled); // Gate 1 (kind)
+        assert!(app.update(Input::Key(Stroke::Right)).handled); // kind = bug
+        assert!(app.update(Input::Key(Stroke::Tab)).handled); // Input 0 (ticket)
+        assert!(app.update(Input::Key(Stroke::Char('i'))).handled);
+        for ch in "PROJ-42".chars() {
+            assert!(app.update(Input::Key(Stroke::Char(ch))).handled);
+        }
+        assert!(app.update(Input::Key(Stroke::Enter)).handled); // finish input typing
+        let started = app.update(Input::Key(Stroke::Enter)); // submit form
+        match started.effects.first() {
+            Some(Effect::StartRun(req)) => {
+                assert_eq!(req.workflow, "fragua");
+                assert_eq!(
+                    req.gates
+                        .get(&yunta_domain::id::GateId::parse("depth").unwrap())
+                        .map(|o| o.as_str()),
+                    Some("quick")
+                );
+                assert_eq!(
+                    req.gates
+                        .get(&yunta_domain::id::GateId::parse("kind").unwrap())
+                        .map(|o| o.as_str()),
+                    Some("bug")
+                );
+                assert_eq!(
+                    req.inputs.get("ticket").map(String::as_str),
+                    Some("PROJ-42")
+                );
+            }
+            other => panic!("expected StartRun with gates and inputs, got {other:?}"),
+        }
+
+        // RunMap node cursor + Resume (with runner override) + Grant + Sync + Close + Stop.
+        app.screen = ScreenId::RunMap;
+        assert_eq!(app.selected_node, 0);
+        assert!(app.update(Input::Key(Stroke::Down)).handled);
+        assert_eq!(app.selected_node, 1);
+        assert!(app.update(Input::Key(Stroke::Char('o'))).handled);
+        let resumed = app.update(Input::Key(Stroke::Char('u')));
+        match resumed.effects.first() {
+            Some(Effect::ResumeRun(p)) => {
+                assert_eq!(
+                    p.runner_override.as_ref().map(|r| r.as_str()),
+                    Some("codex")
+                );
+            }
+            other => panic!("expected ResumeRun with runner_override, got {other:?}"),
+        }
+        match app.update(Input::Key(Stroke::Char('g'))).effects.first() {
+            Some(Effect::GrantRun(p)) => assert_eq!(p.cap, "tokens"),
+            other => panic!("expected GrantRun with cap `tokens`, got {other:?}"),
+        }
+        assert!(matches!(
+            app.update(Input::Key(Stroke::Char('y'))).effects.first(),
+            Some(Effect::SyncRun { .. })
+        ));
+        assert!(matches!(
+            app.update(Input::Key(Stroke::Char('c'))).effects.first(),
+            Some(Effect::CloseRun { .. })
+        ));
+        assert!(matches!(
+            app.update(Input::Key(Stroke::Char('x'))).effects.first(),
+            Some(Effect::StopRun { .. })
+        ));
+    }
+
+    #[test]
+    fn background_notifications_never_hijack_plan_review_or_regress_revisions() {
+        let mut app = seeded_app();
+        app.screen = ScreenId::PlanReview;
+        let active_run_id = app.active_run.as_ref().unwrap().id.clone();
+        let active_dec_id = app.plan_review.as_ref().unwrap().decision.id.clone();
+
+        // Start drafting a note on the active PlanReview.
+        assert!(app.update(Input::Key(Stroke::Char('n'))).handled);
+        for ch in "Keep this draft".chars() {
+            assert!(app.update(Input::Key(Stroke::Char(ch))).handled);
+        }
+
+        // 1. Background DecisionRequested for a DIFFERENT run must emit NO Effect::GetDecision.
+        let other_run = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAW").unwrap();
+        let other_dec = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB1").unwrap();
+        let bg = app.update(Input::News(News::DecisionRequested {
+            run_id: other_run.clone(),
+            decision_id: other_dec.clone(),
+        }));
+        assert!(bg.effects.is_empty());
+
+        // 2. Background DecisionLoaded for a DIFFERENT run must be ignored without wiping active PlanReview.
+        let mut other_view = yunta_render::stories::sample_plan_review_decision();
+        other_view.run = other_run.clone();
+        other_view.id = other_dec;
+        app.update(Input::News(News::DecisionLoaded(other_view)));
+        assert_eq!(app.plan_review.as_ref().unwrap().decision.id, active_dec_id);
+        assert!(app
+            .plan_review
+            .as_ref()
+            .unwrap()
+            .note_draft
+            .as_ref()
+            .is_some_and(|d| d.text.contains("Keep this draft")));
+
+        // 3. Same-decision DecisionLoaded refresh preserves active note_draft; NoteSaved clears it.
+        let same_view = app.plan_review.as_ref().unwrap().decision.clone();
+        app.update(Input::News(News::DecisionLoaded(same_view.clone())));
+        assert!(app.plan_review.as_ref().unwrap().note_draft.is_some());
+        app.update(Input::News(News::NoteSaved(same_view)));
+        assert!(app.plan_review.as_ref().unwrap().note_draft.is_none());
+
+        // 4. Stale RunUpdated revision cannot overwrite newer revision; foreign voice frames are ignored.
+        let mut newer = app.active_run.clone().unwrap();
+        newer.revision = 10;
+        newer.request = Some("Newer revision".into());
+        app.update(Input::News(News::RunUpdated(newer)));
+        let mut stale = app.active_run.clone().unwrap();
+        stale.revision = 4;
+        stale.request = Some("Stale revision".into());
+        app.update(Input::News(News::RunUpdated(stale)));
+        assert_eq!(app.active_run.as_ref().unwrap().revision, 10);
+        assert_eq!(
+            app.active_run.as_ref().unwrap().request.as_deref(),
+            Some("Newer revision")
+        );
+
+        app.voice.clear();
+        app.update(Input::News(News::VoiceReceived(
+            yunta_protocol::views::VoiceMessage {
+                run_id: other_run,
+                session_id: yunta_domain::id::SessionId::example(),
+                seq: 1,
+                kind: "voice".into(),
+                text: "Foreign voice must be dropped".into(),
+            },
+        )));
+        assert!(app.voice.is_empty());
+        app.update(Input::News(News::VoiceReceived(
+            yunta_protocol::views::VoiceMessage {
+                run_id: active_run_id,
+                session_id: yunta_domain::id::SessionId::example(),
+                seq: 2,
+                kind: "voice".into(),
+                text: "Active voice kept".into(),
+            },
+        )));
+        assert_eq!(app.voice.len(), 1);
+    }
+
+    #[test]
+    fn settings_loads_real_config_and_enforces_cas_revision() {
+        let mut app = YuntaApp::new();
+        app.bootstrapped = true;
+        app.screen = ScreenId::Settings;
+        app.settings_scope = crate::workspace_views::SettingsScope::Project;
+
+        // Before config.get completes, pressing `w` or `i` MUST fetch config instead of overwriting/editing!
+        let unloaded_edit = app.update(Input::Key(Stroke::Char('i')));
+        assert!(!app.settings_editing);
+        assert_eq!(
+            unloaded_edit.effects,
+            vec![Effect::GetConfig {
+                scope: Some("project".into())
+            }]
+        );
+        let unloaded = app.update(Input::Key(Stroke::Char('w')));
+        assert_eq!(
+            unloaded.effects,
+            vec![Effect::GetConfig {
+                scope: Some("project".into())
+            }]
+        );
+
+        // After News::ConfigLoaded delivers real source + revision, Settings renders the YAML and sends Revision CAS!
+        let _ = app.update(Input::News(News::ConfigLoaded(
+            yunta_protocol::views::ConfigSourceView {
+                scope: "project".into(),
+                source: "version: 1\nproject:\n  base: main\n".into(),
+                revision: Some("abc123deadbeef".into()),
+            },
+        )));
+        let rendered_settings: String = app
+            .view(&View {
+                glyphs: Glyphs::Unicode,
+                motion: Motion::Still,
+                posture: Posture::Terminal,
+                beside: true,
+            })
+            .cells(&Cells::unicode(100), 25)
+            .lines
+            .iter()
+            .map(surco_core::Line::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered_settings.contains("base: main"),
+            "Settings must render loaded YAML source: {rendered_settings}"
+        );
+        let saved = app.update(Input::Key(Stroke::Char('w')));
+        match saved.effects.first() {
+            Some(Effect::SaveConfig(p)) => {
+                assert_eq!(p.scope, "project");
+                assert_eq!(p.source, "version: 1\nproject:\n  base: main\n");
+                assert_eq!(
+                    p.expected,
+                    yunta_protocol::views::ExpectedRevision::Revision {
+                        sha256: "abc123deadbeef".into()
+                    }
+                );
+            }
+            other => panic!("expected SaveConfig with Revision CAS, got {other:?}"),
+        }
+
+        // Switching scope while SaveConfig is in flight still reloads the saved scope on ConfigSaved.
+        app.settings_scope = crate::workspace_views::SettingsScope::Person;
+        let reload = app.update(Input::News(News::ConfigSaved {
+            scope: "project".into(),
+        }));
+        assert_eq!(
+            reload.effects,
+            vec![Effect::GetConfig {
+                scope: Some("project".into())
+            }]
+        );
     }
 
     #[test]
