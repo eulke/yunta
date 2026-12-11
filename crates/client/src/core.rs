@@ -16,7 +16,7 @@ pub struct ClientCore {
     client_name: String,
     client_version: String,
     surface: yunta_protocol::methods::InitializeParams,
-    next_id: u64,
+    next_id: i64,
     last_seen_revisions: BTreeMap<String, u64>,
 }
 

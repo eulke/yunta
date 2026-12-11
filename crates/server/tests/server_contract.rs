@@ -705,3 +705,55 @@ async fn concurrent_http_rpc_p95_latency_stays_under_100ms() {
     );
     remote.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_lines_codec_rejects_oversized_frame_with_null_id_and_stays_alive() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+    use yunta_protocol::rpc::MAX_RPC_FRAME_BYTES;
+
+    let (tmp, _forge, disp) = setup_server_fixture();
+    let sock = tmp.path().join("bounded.sock");
+    let daemon = LocalDaemon::bind(sock.clone(), disp.clone())
+        .await
+        .expect("bind");
+
+    let mut stream = UnixStream::connect(&sock).await.expect("connect");
+    let (rd, mut wr) = stream.split();
+    let mut reader = BufReader::new(rd);
+
+    // Send a frame strictly larger than MAX_RPC_FRAME_BYTES without a newline.
+    let chunk = vec![b'a'; 64 * 1024];
+    let mut sent = 0usize;
+    while sent <= MAX_RPC_FRAME_BYTES {
+        if wr.write_all(&chunk).await.is_err() {
+            break;
+        }
+        sent += chunk.len();
+    }
+    let _ = wr.flush().await;
+
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await.unwrap_or(0);
+    assert!(n > 0, "expected frame_too_large JSON-RPC error reply");
+    let parsed: serde_json::Value = serde_json::from_str(resp_line.trim()).unwrap();
+    assert_eq!(parsed["id"], serde_json::Value::Null);
+    assert_eq!(parsed["error"]["data"]["rule"], "frame_too_large");
+
+    // Subsequent normal client connections must still succeed.
+    let client = UnixSocketClient::connect(
+        &sock,
+        "after-oversized",
+        "0.1.0",
+        yunta_protocol::views::RunViewSurface::Cli,
+    )
+    .await
+    .expect("daemon stays healthy after oversized frame");
+    let _: serde_json::Value = client
+        .call("daemon.status", &EmptyParams {})
+        .await
+        .expect("daemon.status");
+
+    daemon.stop().await;
+}

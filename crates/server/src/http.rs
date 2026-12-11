@@ -652,7 +652,7 @@ async fn handle_rpc(
         {
             Ok((_, ctx)) => (ctx, Surface::Web),
             Err(err) => {
-                let err_resp = RpcResponse::err(RpcId::Number(0), err);
+                let err_resp = RpcResponse::err(RpcId::Null, err);
                 return json_vec_response(
                     StatusCode::UNAUTHORIZED,
                     serde_json::to_vec(&err_resp).unwrap_or_default(),
@@ -663,7 +663,7 @@ async fn handle_rpc(
         let surface = parse_surface(header_str(&headers, "x-yunta-surface"));
         let Some(raw_token) = bearer else {
             let err_resp = RpcResponse::err(
-                RpcId::Number(0),
+                RpcId::Null,
                 ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("missing_token"),
@@ -678,7 +678,7 @@ async fn handle_rpc(
         match authenticate_remote_bearer(&state.disp, raw_token, now_ms).await {
             Ok(ctx) => (ctx, surface),
             Err(err) => {
-                let err_resp = RpcResponse::err(RpcId::Number(0), err);
+                let err_resp = RpcResponse::err(RpcId::Null, err);
                 return json_vec_response(
                     StatusCode::UNAUTHORIZED,
                     serde_json::to_vec(&err_resp).unwrap_or_default(),
@@ -690,10 +690,10 @@ async fn handle_rpc(
     let resp = match parse_frame(&body) {
         Ok(RpcFrame::Request(req)) => state.disp.handle_with_auth(req, surface, &auth).await,
         Ok(_) => RpcResponse::err(
-            RpcId::Number(0),
+            RpcId::Null,
             ProtocolError::invalid("expected_request", "POST /rpc expects a JSON-RPC request"),
         ),
-        Err(err) => RpcResponse::err(RpcId::Number(0), err),
+        Err(err) => RpcResponse::err(RpcId::Null, err),
     };
     json_vec_response(
         StatusCode::OK,

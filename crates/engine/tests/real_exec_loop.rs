@@ -83,6 +83,35 @@ async fn socket_rpc(
     serde_json::from_str(&line).expect("parse rpc json")
 }
 
+async fn connect_mcp_socket(
+    sock: &Path,
+) -> (
+    BufReader<tokio::net::unix::OwnedReadHalf>,
+    tokio::net::unix::OwnedWriteHalf,
+) {
+    let stream = UnixStream::connect(sock).await.unwrap();
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    let init_resp = socket_rpc(
+        &mut reader,
+        &mut wr,
+        0,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "real-exec-loop-test", "version": "0.1.0" }
+        }),
+    )
+    .await;
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
+    wr.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    wr.flush().await.unwrap();
+    (reader, wr)
+}
+
 #[tokio::test]
 async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submission_rules() {
     let tmp = TempDir::new().unwrap();
@@ -295,9 +324,7 @@ async fn run_tool_server_enforces_17_typed_schemas_tool_not_offered_and_submissi
         assert_eq!(mode, 0o600, "t.sock must be 0600");
     }
 
-    let stream = UnixStream::connect(server.socket_path()).await.unwrap();
-    let (rd, mut wr) = stream.into_split();
-    let mut reader = BufReader::new(rd);
+    let (mut reader, mut wr) = connect_mcp_socket(server.socket_path()).await;
 
     // 1. `tools/list` exposes real typed JSON schemas for every offered tool.
     let list_resp = socket_rpc(&mut reader, &mut wr, 1, "tools/list", json!({})).await;
@@ -1796,9 +1823,7 @@ async fn run_tasks_parallel_wave_proof_phase_and_regression_rollback() {
                             && turn.prompt.contains("`tasks`: tasks")
                         {
                             if let Some(sock) = &spec.mcp_socket {
-                                let stream = UnixStream::connect(sock).await.unwrap();
-                                let (rd, mut wr) = stream.into_split();
-                                let mut reader = BufReader::new(rd);
+                                let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                                 let resp = socket_rpc(
                                     &mut reader,
                                     &mut wr,
@@ -2542,9 +2567,7 @@ nodes:
                 tokio::spawn(async move {
                     while let Some(turn) = turns_rx.recv().await {
                         let sock = spec.mcp_socket.as_ref().unwrap();
-                        let stream = UnixStream::connect(sock).await.unwrap();
-                        let (rd, mut wr) = stream.into_split();
-                        let mut reader = BufReader::new(rd);
+                        let (mut reader, mut wr) = connect_mcp_socket(sock).await;
 
                         if turn.prompt.contains("`tasks`: tasks") {
                             let resp = socket_rpc(
@@ -2994,9 +3017,7 @@ nodes:
                     while let Some(turn) = turns_rx.recv().await {
                         if turn.prompt.contains("`tasks`: tasks") {
                             let sock = spec.mcp_socket.as_ref().unwrap();
-                            let stream = UnixStream::connect(sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -3370,9 +3391,7 @@ nodes:
                     while let Some(turn) = turns_rx.recv().await {
                         let step = phase.fetch_add(1, Ordering::SeqCst);
                         let sock = spec.mcp_socket.as_ref().unwrap();
-                        let stream = UnixStream::connect(sock).await.unwrap();
-                        let (rd, mut wr) = stream.into_split();
-                        let mut reader = BufReader::new(rd);
+                        let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                         match step {
                             0 => {
                                 // Request 1 (denied by person)
@@ -3680,9 +3699,7 @@ nodes:
                 tokio::spawn(async move {
                     while let Some(turn) = turns_rx.recv().await {
                         let sock = spec.mcp_socket.as_ref().unwrap();
-                        let stream = UnixStream::connect(sock).await.unwrap();
-                        let (rd, mut wr) = stream.into_split();
-                        let mut reader = BufReader::new(rd);
+                        let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                         if turn.prompt.contains("Plan tasks") {
                             let resp = socket_rpc(
                                 &mut reader,
@@ -4158,9 +4175,7 @@ nodes:
                     while let Some(turn) = turns_rx.recv().await {
                         if turn.prompt.contains("Plan judge update") {
                             let sock = spec.mcp_socket.as_ref().unwrap();
-                            let stream = UnixStream::connect(sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -4197,9 +4212,7 @@ nodes:
                             );
                             // `request_scope` must ALWAYS refuse judge paths even after JudgeChange!
                             let sock = spec.mcp_socket.as_ref().unwrap();
-                            let stream = UnixStream::connect(sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                             for bad in ["judge.sh", ".github/workflows/ci.yml"] {
                                 let rs = socket_rpc(
                                     &mut reader,
@@ -4472,9 +4485,7 @@ nodes:
                     while let Some(turn) = turns_rx.recv().await {
                         std::fs::write(spec.tree.join("src/file.txt"), "updated\n").unwrap();
                         let sock = spec.mcp_socket.as_ref().unwrap();
-                        let stream = UnixStream::connect(sock).await.unwrap();
-                        let (rd, mut wr) = stream.into_split();
-                        let mut reader = BufReader::new(rd);
+                        let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                         // 400-byte submission MUST be refused under configured `limits.object_size: 256`!
                         let oversized = "x".repeat(400);
                         let bad = socket_rpc(
@@ -5197,9 +5208,7 @@ nodes:
                     while let Some(turn) = turns_rx.recv().await {
                         if turn.prompt.contains("Plan SQL migration") {
                             let sock = spec.mcp_socket.as_ref().unwrap();
-                            let stream = UnixStream::connect(sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -5227,9 +5236,7 @@ nodes:
                         } else if turn.prompt.contains("Multi-runner review") {
                             let n = rev_idx.fetch_add(1, Ordering::SeqCst) + 1;
                             let sock = spec.mcp_socket.as_ref().unwrap();
-                            let stream = UnixStream::connect(sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -5781,9 +5788,7 @@ nodes:
                 tokio::spawn(async move {
                     while let Some(turn) = turns_rx.recv().await {
                         if step_id.starts_with("plan@") {
-                            let stream = UnixStream::connect(&sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(&sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -5807,9 +5812,7 @@ nodes:
                             )
                             .unwrap();
                         } else if step_id.starts_with("fix@") {
-                            let stream = UnixStream::connect(&sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(&sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -5831,9 +5834,7 @@ nodes:
                             )
                             .unwrap();
                         } else if step_id.starts_with("replan@") {
-                            let stream = UnixStream::connect(&sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(&sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,
@@ -6641,9 +6642,7 @@ nodes:
                 tokio::spawn(async move {
                     if let Some(turn) = turns_rx.recv().await {
                         if step.starts_with("plan@") {
-                            let stream = UnixStream::connect(&sock).await.unwrap();
-                            let (rd, mut wr) = stream.into_split();
-                            let mut reader = BufReader::new(rd);
+                            let (mut reader, mut wr) = connect_mcp_socket(&sock).await;
                             let resp = socket_rpc(
                                 &mut reader,
                                 &mut wr,

@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use regex::{Regex, RegexSet};
 use yunta_domain::config::SecretSource;
 
 use crate::confinement::ProxyEndpoint;
@@ -141,12 +143,16 @@ pub fn write_session_git_config(session_dir: &Path) -> Result<std::path::PathBuf
     Ok(config)
 }
 
-/// Redacts known secret values (longest first) and policy regex patterns from
-/// any text leaving a session or daemon.
+/// Redacts known secret values (longest first in a single Aho-Corasick pass)
+/// and policy regex patterns (`RegexSet` + fail-closed compilation) from any
+/// text leaving a session or daemon.
 #[derive(Debug, Clone, Default)]
 pub struct SecretRedactor {
-    secrets: Vec<String>,
-    patterns: Vec<regex::Regex>,
+    matcher: Option<AhoCorasick>,
+    replacement_count: usize,
+    pattern_set: Option<RegexSet>,
+    patterns: Vec<Regex>,
+    pattern_compile_failed: bool,
 }
 
 impl SecretRedactor {
@@ -158,35 +164,87 @@ impl SecretRedactor {
         Self::with_patterns(values, &[])
     }
 
-    /// Creates a redactor from resolved secret strings plus organization policy regex patterns.
-    pub fn with_patterns(
+    /// Creates a redactor from resolved secret strings plus organization policy regex patterns,
+    /// failing closed with an error if any regex pattern fails to compile.
+    pub fn try_with_patterns(
         values: impl IntoIterator<Item = String>,
         raw_patterns: &[String],
-    ) -> Self {
+    ) -> Result<Self, String> {
         let mut secrets: Vec<String> = values
             .into_iter()
             .filter(|s| s.len() >= Self::MIN_MASK_LEN)
             .collect();
         secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
         secrets.dedup();
-        let patterns: Vec<regex::Regex> = raw_patterns
-            .iter()
-            .filter_map(|p| regex::Regex::new(p).ok())
-            .collect();
-        Self { secrets, patterns }
+        let matcher = if secrets.is_empty() {
+            None
+        } else {
+            Some(
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&secrets)
+                    .map_err(|e| format!("cannot compile secret redactor automaton: {e}"))?,
+            )
+        };
+
+        let (pattern_set, patterns) = if raw_patterns.is_empty() {
+            (None, Vec::new())
+        } else {
+            let set = RegexSet::new(raw_patterns)
+                .map_err(|e| format!("invalid policy redaction regex set: {e}"))?;
+            let mut compiled = Vec::with_capacity(raw_patterns.len());
+            for pat in raw_patterns {
+                let re = Regex::new(pat)
+                    .map_err(|e| format!("invalid policy redaction regex `{pat}`: {e}"))?;
+                compiled.push(re);
+            }
+            (Some(set), compiled)
+        };
+
+        Ok(Self {
+            matcher,
+            replacement_count: secrets.len(),
+            pattern_set,
+            patterns,
+            pattern_compile_failed: false,
+        })
+    }
+
+    /// Creates a redactor from resolved secret strings plus organization policy regex patterns.
+    ///
+    /// Fails closed if any supplied regex pattern is invalid so unredacted output can never
+    /// bypass a broken policy pattern silently.
+    pub fn with_patterns(
+        values: impl IntoIterator<Item = String>,
+        raw_patterns: &[String],
+    ) -> Self {
+        Self::try_with_patterns(values, raw_patterns).unwrap_or(Self {
+            matcher: None,
+            replacement_count: 0,
+            pattern_set: None,
+            patterns: Vec::new(),
+            pattern_compile_failed: true,
+        })
     }
 
     /// Replaces every occurrence of a known secret value or policy pattern in `text` with `[REDACTED]`.
     pub fn redact(&self, text: &str) -> String {
-        let mut out = text.to_string();
-        for secret in &self.secrets {
-            if out.contains(secret.as_str()) {
-                out = out.replace(secret.as_str(), "[REDACTED]");
-            }
+        if self.pattern_compile_failed {
+            return "[REDACTED]".to_string();
         }
-        for re in &self.patterns {
-            if re.is_match(&out) {
-                out = re.replace_all(&out, "[REDACTED]").into_owned();
+        let mut out = match &self.matcher {
+            Some(ac) => {
+                let replacements = vec!["[REDACTED]"; self.replacement_count];
+                ac.replace_all(text, &replacements)
+            }
+            None => text.to_string(),
+        };
+        if let Some(ref set) = self.pattern_set {
+            let matched: Vec<usize> = set.matches(&out).into_iter().collect();
+            for idx in matched {
+                if let Some(re) = self.patterns.get(idx) {
+                    out = re.replace_all(&out, "[REDACTED]").into_owned();
+                }
             }
         }
         out
@@ -303,5 +361,15 @@ mod tests {
             r.redact("auth=sk-1234567890 short=sk-1234 custom=ACME_9988AABB"),
             "auth=[REDACTED] short=[REDACTED] custom=[REDACTED]"
         );
+    }
+
+    #[test]
+    fn redactor_fails_closed_on_invalid_policy_regex() {
+        let err = SecretRedactor::try_with_patterns(Vec::<String>::new(), &["[unclosed".into()]);
+        assert!(err.is_err());
+
+        let fail_closed =
+            SecretRedactor::with_patterns(Vec::<String>::new(), &["[unclosed".into()]);
+        assert_eq!(fail_closed.redact("sensitive output"), "[REDACTED]");
     }
 }

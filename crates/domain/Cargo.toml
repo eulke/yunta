@@ -9,6 +9,7 @@ description = "Pure domain types, YAML parser, expression language, static workf
 
 [dependencies]
 base64.workspace = true
+brush-parser.workspace = true
 ed25519-compact.workspace = true
 globset.workspace = true
 indexmap.workspace = true

@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use yunta_domain::event::Surface;
+use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{InitializeParams, SubscribeParams};
-use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
+use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse, MAX_RPC_FRAME_BYTES};
 
 use crate::dispatch::{build_initial_subscription_frames, notification_matches, Dispatcher};
 
@@ -267,10 +268,11 @@ impl LocalDaemon {
         dispatcher: Arc<Dispatcher>,
         options: LocalDaemonOptions,
     ) -> Result<Self, std::io::Error> {
+        use futures_util::StreamExt;
         use std::os::unix::fs::MetadataExt;
-        use tokio::io::{AsyncBufReadExt, BufReader};
         use tokio::net::UnixListener;
         use tokio::sync::broadcast;
+        use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
         if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
@@ -361,7 +363,10 @@ impl LocalDaemon {
                             let _client_guard = client_guard;
                             let mut conn_shutdown = disp_conn.subscribe_shutdown();
                             let (read_half, mut write_half) = stream.into_split();
-                            let mut lines = BufReader::new(read_half).lines();
+                            let mut lines = FramedRead::new(
+                                read_half,
+                                LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES),
+                            );
                             let mut notif_rx = disp_conn.subscribe_notifications();
                             let mut subscribed: HashSet<String> = HashSet::new();
                             let mut surface = Surface::Cli;
@@ -373,8 +378,23 @@ impl LocalDaemon {
                                 tokio::select! {
                                     biased;
                                     _ = conn_shutdown.recv() => break,
-                                    maybe_line = lines.next_line() => {
-                                        let Ok(Some(line)) = maybe_line else { break; };
+                                    maybe_line = lines.next() => {
+                                        let line = match maybe_line {
+                                            Some(Ok(line)) => line,
+                                            Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                                                let err_resp = RpcResponse::err(
+                                                    RpcId::Null,
+                                                    ProtocolError::invalid(
+                                                        "frame_too_large",
+                                                        "reduce JSON-RPC payload below 16 MiB",
+                                                    ),
+                                                );
+                                                // best-effort: report oversized frame error before closing.
+                                                let _ = write_json_line(&mut write_half, &err_resp).await;
+                                                break;
+                                            }
+                                            Some(Err(_)) | None => break,
+                                        };
                                         let trimmed = line.trim();
                                         if trimmed.is_empty() {
                                             continue;
@@ -425,10 +445,7 @@ impl LocalDaemon {
                                                 resp
                                             }
                                             Ok(_) => continue,
-                                            Err(err) => RpcResponse::err(
-                                                yunta_protocol::rpc::RpcId::Number(0),
-                                                err,
-                                            ),
+                                            Err(err) => RpcResponse::err(RpcId::Null, err),
                                         };
                                         if write_json_line(&mut write_half, &resp).await.is_err() {
                                             break;

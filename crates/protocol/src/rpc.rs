@@ -1,20 +1,34 @@
-//! Minimal JSON-RPC 2.0 line-framed message types and defensive parser.
+//! RFC-compliant JSON-RPC 2.0 line-framed message types and single-pass parser.
 
+use jsonrpsee_types::params::TwoPointZero;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
 
 use crate::error::ProtocolError;
 
 /// Maximum JSON-RPC single-frame size accepted by local and remote transports (16 MiB).
 pub const MAX_RPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// JSON-RPC 2.0 request/response identifier.
+/// JSON-RPC 2.0 request/response identifier (`null`, signed integer, or string).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum RpcId {
-    Number(u64),
+    Null,
+    Number(i64),
     Text(String),
+}
+
+impl From<jsonrpsee_types::Id<'_>> for RpcId {
+    fn from(id: jsonrpsee_types::Id<'_>) -> Self {
+        match id {
+            jsonrpsee_types::Id::Null => Self::Null,
+            jsonrpsee_types::Id::Number(n) => i64::try_from(n)
+                .map(Self::Number)
+                .unwrap_or_else(|_| Self::Text(n.to_string())),
+            jsonrpsee_types::Id::Str(s) => Self::Text(s.into_owned()),
+        }
+    }
 }
 
 /// Outgoing or incoming JSON-RPC 2.0 request frame.
@@ -23,7 +37,7 @@ pub struct RpcRequest {
     pub jsonrpc: String,
     pub id: RpcId,
     pub method: String,
-    #[serde(default)]
+    #[serde(default = "default_params")]
     pub params: Value,
 }
 
@@ -91,6 +105,7 @@ impl RpcResponse {
 pub struct RpcNotification {
     pub jsonrpc: String,
     pub method: String,
+    #[serde(default = "default_params")]
     pub params: Value,
 }
 
@@ -113,7 +128,55 @@ pub enum RpcFrame {
     Notification(RpcNotification),
 }
 
-/// Parses one JSON-RPC 2.0 line frame, enforcing [`MAX_RPC_FRAME_BYTES`] and `jsonrpc == "2.0"`.
+fn default_params() -> Value {
+    json!({})
+}
+
+/// Distinguishes omitted JSON keys from keys explicitly set to `null`.
+#[derive(Default)]
+enum Presence<T> {
+    #[default]
+    Absent,
+    Present(T),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Presence<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::Present)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireFrame {
+    #[serde(default)]
+    jsonrpc: Presence<TwoPointZero>,
+    #[serde(default)]
+    id: Presence<RpcId>,
+    #[serde(default)]
+    method: Presence<String>,
+    #[serde(default)]
+    params: Presence<Value>,
+    #[serde(default)]
+    result: Presence<Value>,
+    #[serde(default)]
+    error: Presence<RpcErrorObject>,
+}
+
+fn validate_structured_params(params: Presence<Value>) -> Result<Value, ProtocolError> {
+    match params {
+        Presence::Absent => Ok(json!({})),
+        Presence::Present(val @ (Value::Object(_) | Value::Array(_))) => Ok(val),
+        Presence::Present(_) => Err(ProtocolError::invalid(
+            "invalid_params",
+            "JSON-RPC 2.0 `params` must be a JSON object or array when present",
+        )),
+    }
+}
+
+/// Parses one JSON-RPC 2.0 line frame in a single pass, enforcing
+/// [`MAX_RPC_FRAME_BYTES`], exact `jsonrpc: "2.0"`, structured `params`,
+/// signed/null/string `id`, and mutually exclusive `result`/`error`.
 pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
     if raw.len() > MAX_RPC_FRAME_BYTES {
         return Err(ProtocolError::invalid(
@@ -121,45 +184,99 @@ pub fn parse_frame(raw: &[u8]) -> Result<RpcFrame, ProtocolError> {
             "reduce JSON-RPC payload below 16 MiB",
         ));
     }
-    let val: Value = serde_json::from_slice(raw)
-        .map_err(|e| ProtocolError::invalid("malformed_json", format!("send valid JSON: {e}")))?;
-    let Some(obj) = val.as_object() else {
-        return Err(ProtocolError::invalid(
-            "invalid_frame",
-            "JSON-RPC frame must be a JSON object",
-        ));
-    };
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+    let wire: WireFrame = serde_json::from_slice(raw).map_err(|e| {
+        if e.is_syntax() || e.is_eof() {
+            ProtocolError::invalid("malformed_json", format!("send valid JSON: {e}"))
+        } else {
+            let msg = e.to_string();
+            if msg.contains("a string \"2.0\"") {
+                ProtocolError::invalid("invalid_jsonrpc_version", "set `jsonrpc` to `\"2.0\"`")
+            } else {
+                ProtocolError::invalid("invalid_frame", format!("malformed JSON-RPC frame: {e}"))
+            }
+        }
+    })?;
+
+    if matches!(wire.jsonrpc, Presence::Absent) {
         return Err(ProtocolError::invalid(
             "invalid_jsonrpc_version",
             "set `jsonrpc` to `\"2.0\"`",
         ));
     }
-    let has_method = obj.contains_key("method");
-    let has_id = obj.contains_key("id");
-    if has_method && has_id {
-        let req: RpcRequest = serde_json::from_value(val).map_err(|e| {
-            ProtocolError::invalid("invalid_request", format!("malformed request: {e}"))
-        })?;
-        Ok(RpcFrame::Request(req))
-    } else if has_method {
-        let notif: RpcNotification = serde_json::from_value(val).map_err(|e| {
-            ProtocolError::invalid(
-                "invalid_notification",
-                format!("malformed notification: {e}"),
-            )
-        })?;
-        Ok(RpcFrame::Notification(notif))
-    } else if has_id {
-        let resp: RpcResponse = serde_json::from_value(val).map_err(|e| {
-            ProtocolError::invalid("invalid_response", format!("malformed response: {e}"))
-        })?;
-        Ok(RpcFrame::Response(resp))
-    } else {
-        Err(ProtocolError::invalid(
+
+    match (wire.method, wire.id, wire.result, wire.error) {
+        // Request: method + id, no result/error.
+        (Presence::Present(method), Presence::Present(id), Presence::Absent, Presence::Absent) => {
+            let params = validate_structured_params(wire.params)?;
+            Ok(RpcFrame::Request(RpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id,
+                method,
+                params,
+            }))
+        }
+        // Notification: method without id, no result/error.
+        (Presence::Present(method), Presence::Absent, Presence::Absent, Presence::Absent) => {
+            let params = validate_structured_params(wire.params)?;
+            Ok(RpcFrame::Notification(RpcNotification {
+                jsonrpc: "2.0".to_string(),
+                method,
+                params,
+            }))
+        }
+        // Invalid request/notification carrying response fields.
+        (Presence::Present(_), _, _, _) => Err(ProtocolError::invalid(
+            "invalid_request",
+            "JSON-RPC request or notification must not contain `result` or `error`",
+        )),
+        // Success response: id + result, no method/error/params.
+        (Presence::Absent, Presence::Present(id), Presence::Present(result), Presence::Absent) => {
+            if !matches!(wire.params, Presence::Absent) {
+                return Err(ProtocolError::invalid(
+                    "invalid_response",
+                    "JSON-RPC response must not contain `params`",
+                ));
+            }
+            Ok(RpcFrame::Response(RpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id,
+                result: Some(result),
+                error: None,
+            }))
+        }
+        // Error response: id + error, no method/result/params.
+        (Presence::Absent, Presence::Present(id), Presence::Absent, Presence::Present(error)) => {
+            if !matches!(wire.params, Presence::Absent) {
+                return Err(ProtocolError::invalid(
+                    "invalid_response",
+                    "JSON-RPC response must not contain `params`",
+                ));
+            }
+            Ok(RpcFrame::Response(RpcResponse {
+                jsonrpc: "2.0".to_string(),
+                id,
+                result: None,
+                error: Some(error),
+            }))
+        }
+        // Invalid response: both result and error, or neither.
+        (Presence::Absent, Presence::Present(_), Presence::Present(_), Presence::Present(_)) => {
+            Err(ProtocolError::invalid(
+                "invalid_response",
+                "JSON-RPC response must contain either `result` or `error`, not both",
+            ))
+        }
+        (Presence::Absent, Presence::Present(_), Presence::Absent, Presence::Absent) => {
+            Err(ProtocolError::invalid(
+                "invalid_response",
+                "JSON-RPC response must contain either `result` or `error`",
+            ))
+        }
+        // Neither method nor id.
+        (Presence::Absent, Presence::Absent, _, _) => Err(ProtocolError::invalid(
             "invalid_frame",
             "frame must carry `method` or `id`",
-        ))
+        )),
     }
 }
 
@@ -170,17 +287,90 @@ mod tests {
 
     #[test]
     fn roundtrips_request_response_and_notification() {
-        let req = RpcRequest::new(RpcId::Number(1), "daemon.status", serde_json::json!({}));
+        let req = RpcRequest::new(RpcId::Number(1), "daemon.status", json!({}));
         let bytes = serde_json::to_vec(&req).unwrap();
         assert_eq!(parse_frame(&bytes).unwrap(), RpcFrame::Request(req));
 
-        let resp = RpcResponse::ok(RpcId::Number(1), serde_json::json!({"ok": true}));
+        let resp = RpcResponse::ok(RpcId::Number(1), json!({"ok": true}));
         let rbytes = serde_json::to_vec(&resp).unwrap();
         assert_eq!(parse_frame(&rbytes).unwrap(), RpcFrame::Response(resp));
 
-        let notif = RpcNotification::new("event", serde_json::json!({"topic": "runs"}));
+        let notif = RpcNotification::new("event", json!({"topic": "runs"}));
         let nbytes = serde_json::to_vec(&notif).unwrap();
         assert_eq!(parse_frame(&nbytes).unwrap(), RpcFrame::Notification(notif));
+    }
+
+    #[test]
+    fn rfc_wire_compliance_handles_null_and_negative_ids_result_null_and_exclusivity() {
+        // Explicit `id: null` is a Request (not a Notification).
+        let null_req = br#"{"jsonrpc":"2.0","id":null,"method":"daemon.status"}"#;
+        assert_eq!(
+            parse_frame(null_req).unwrap(),
+            RpcFrame::Request(RpcRequest::new(RpcId::Null, "daemon.status", json!({})))
+        );
+
+        // Negative integer request IDs are valid JSON-RPC 2.0 IDs.
+        let neg_req = br#"{"jsonrpc":"2.0","id":-7,"method":"run.list","params":[]}"#;
+        assert_eq!(
+            parse_frame(neg_req).unwrap(),
+            RpcFrame::Request(RpcRequest::new(RpcId::Number(-7), "run.list", json!([])))
+        );
+
+        // Response with `result: null` and `id: null` is valid.
+        let null_res = br#"{"jsonrpc":"2.0","id":null,"result":null}"#;
+        assert_eq!(
+            parse_frame(null_res).unwrap(),
+            RpcFrame::Response(RpcResponse::ok(RpcId::Null, Value::Null))
+        );
+
+        // Response with BOTH `result` and `error` must be rejected.
+        let err_obj = serde_json::to_string(&RpcErrorObject {
+            code: -32600,
+            message: "bad".into(),
+            data: ProtocolError::invalid("bad", "fix"),
+        })
+        .unwrap();
+        let both = format!(r#"{{"jsonrpc":"2.0","id":1,"result":true,"error":{err_obj}}}"#);
+        let err = parse_frame(both.as_bytes()).unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("invalid_response"));
+
+        // Response with NEITHER `result` nor `error` must be rejected.
+        let neither = br#"{"jsonrpc":"2.0","id":1}"#;
+        assert_eq!(
+            parse_frame(neither).unwrap_err().rule.as_deref(),
+            Some("invalid_response")
+        );
+
+        // Non-structured primitive `params` must be rejected by the JSON-RPC 2.0 specification.
+        for bad_params in [
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":42}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":"text"}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":true}"#.as_slice(),
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping","params":null}"#.as_slice(),
+        ] {
+            assert_eq!(
+                parse_frame(bad_params).unwrap_err().rule.as_deref(),
+                Some("invalid_params")
+            );
+        }
+
+        // Fractional float IDs must be rejected.
+        let float_id = br#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#;
+        assert!(parse_frame(float_id).is_err());
+
+        // Missing or wrong `jsonrpc` version must return `invalid_jsonrpc_version`.
+        let wrong_ver = br#"{"jsonrpc":"1.0","id":1,"method":"ping"}"#;
+        assert_eq!(
+            parse_frame(wrong_ver).unwrap_err().rule.as_deref(),
+            Some("invalid_jsonrpc_version")
+        );
+
+        // Unknown top-level fields must return `invalid_frame`, never `invalid_jsonrpc_version`.
+        let unknown_field = br#"{"jsonrpc":"2.0","id":1,"method":"ping","extra":1}"#;
+        assert_eq!(
+            parse_frame(unknown_field).unwrap_err().rule.as_deref(),
+            Some("invalid_frame")
+        );
     }
 
     proptest! {

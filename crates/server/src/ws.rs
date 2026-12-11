@@ -105,7 +105,7 @@ pub async fn serve_axum_ws(
                                 resp
                             }
                             Ok(_) => continue,
-                            Err(err) => RpcResponse::err(RpcId::Number(0), err),
+                            Err(err) => RpcResponse::err(RpcId::Null, err),
                         };
                         let encoded = serde_json::to_string(&resp).unwrap_or_default();
                         if ws_tx.send(Message::Text(encoded.into())).await.is_err() {

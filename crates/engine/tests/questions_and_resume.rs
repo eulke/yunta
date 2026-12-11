@@ -200,6 +200,24 @@ impl ProviderRuntime for QuestionsTestDriver {
                                 .expect("connect run tool server");
                             let (rd, mut wr) = stream.into_split();
                             let mut reader = BufReader::new(rd);
+                            let _init = socket_rpc(
+                                &mut reader,
+                                &mut wr,
+                                90,
+                                "initialize",
+                                json!({
+                                    "protocolVersion": "2025-06-18",
+                                    "capabilities": {},
+                                    "clientInfo": { "name": "questions-test", "version": "0.1.0" }
+                                }),
+                            )
+                            .await;
+                            wr.write_all(
+                                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                            )
+                            .await
+                            .unwrap();
+                            wr.flush().await.unwrap();
                             if matches!(mode, ResumeMode::SubmitOutputBeforeAsk) {
                                 let sub_resp = socket_rpc(
                                     &mut reader,

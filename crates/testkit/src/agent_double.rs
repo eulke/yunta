@@ -352,6 +352,26 @@ async fn fulfill_via_socket(spec: &SessionSpec, prompt: &str) -> Result<(), Stri
     let mut reader = BufReader::new(rd);
     let mut rpc_id = 1u64;
 
+    let _init = rpc_roundtrip(
+        &mut reader,
+        &mut wr,
+        rpc_id,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "yunta-agent-double", "version": "0.1.0" }
+        }),
+    )
+    .await?;
+    rpc_id += 1;
+    wr.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .map_err(|e| format!("write initialized notification: {e}"))?;
+    wr.flush()
+        .await
+        .map_err(|e| format!("flush initialized notification: {e}"))?;
+
     let list_resp = rpc_roundtrip(&mut reader, &mut wr, rpc_id, "tools/list", json!({})).await?;
     rpc_id += 1;
     let offered: BTreeSet<String> = list_resp

@@ -5,7 +5,9 @@
 //! `external: true` was explicitly declared in the machine layer.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use path_clean::PathClean;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -168,19 +170,10 @@ pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
     }
 }
 
-/// Normalizes `.` and `..` lexically without touching the filesystem.
+/// Normalizes `.` and `..` lexically without touching the filesystem, preserving
+/// leading `..` segments on relative paths (`../foo` stays `../foo`).
 pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    path.clean()
 }
 
 /// Returns every ancestor directory strictly between `root` (exclusive) and `target` (exclusive),
@@ -242,5 +235,26 @@ pub fn wrap_command(
             reason: "local execution confinement requires macOS or Linux".to_string(),
             remediation: "run against a remote Unix Yunta server or declare `sandbox: external` in the machine layer".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_lexical_preserves_leading_parent_dir_on_relative_paths() {
+        assert_eq!(
+            normalize_lexical(Path::new("../foo")),
+            PathBuf::from("../foo")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/b/../c")),
+            PathBuf::from("a/c")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/a/../../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
     }
 }

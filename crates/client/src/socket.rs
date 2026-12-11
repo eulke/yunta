@@ -13,19 +13,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
+use futures_util::StreamExt;
+#[cfg(unix)]
 use serde::{de::DeserializeOwned, Serialize};
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 #[cfg(unix)]
 use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 #[cfg(unix)]
+use tokio_util::codec::{FramedRead, LinesCodec};
+#[cfg(unix)]
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 #[cfg(unix)]
 use yunta_protocol::methods::{InitializeResult, Method, SubscribeParams, SubscribeResult};
 #[cfg(unix)]
-use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcNotification, RpcResponse};
+use yunta_protocol::rpc::{
+    parse_frame, RpcFrame, RpcId, RpcNotification, RpcResponse, MAX_RPC_FRAME_BYTES,
+};
 
 #[cfg(unix)]
 use crate::core::ClientCore;
@@ -134,8 +140,11 @@ impl UnixSocketClient {
         let closed_reader = Arc::clone(&closed);
         let notify_reader = Arc::clone(&close_notify);
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(read_half).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = FramedRead::new(
+                read_half,
+                LinesCodec::new_with_max_length(MAX_RPC_FRAME_BYTES),
+            );
+            while let Some(Ok(line)) = lines.next().await {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;

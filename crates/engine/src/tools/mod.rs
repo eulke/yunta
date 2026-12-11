@@ -1,10 +1,11 @@
-//! Per-session Unix-domain-socket MCP run-tool server (`session-bridge` endpoint).
+//! Per-session Unix-domain-socket MCP run-tool server (`session-bridge` endpoint)
+//! powered by the official `rmcp` SDK.
 //!
 //! Exposes only the [`yunta_contract::tools::RunTool`] subset authorized for the
-//! active node visit with full JSON schemas (`tools/list`), stores every tool
-//! output in [`BlobStore`] before returning, returns structured [`ToolRefusal`]
-//! results (including [`RuleId::ToolNotOffered`], never transport errors) on
-//! rule violations, and supports `read` with bounded 1-based line slicing.
+//! active node visit with `schemars`-derived JSON schemas (`tools/list`), stores
+//! every tool output in [`BlobStore`] before returning, returns structured
+//! [`ToolRefusal`] results (including [`RuleId::ToolNotOffered`], never transport
+//! errors) on rule violations, and supports `read` with bounded 1-based line slicing.
 
 pub mod schemas;
 pub mod session_handler;
@@ -13,11 +14,24 @@ pub mod validate;
 #[cfg(unix)]
 use std::fs::Permissions;
 #[cfg(unix)]
+use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+#[cfg(unix)]
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+#[cfg(unix)]
+use rmcp::service::RequestContext;
+#[cfg(unix)]
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
+#[cfg(unix)]
+use serde_json::json;
+use serde_json::Value;
 use yunta_contract::rules::{refusal, RuleId, ToolRefusal};
 pub use yunta_contract::tools::RunTool;
 #[cfg(unix)]
@@ -28,7 +42,7 @@ use yunta_store::traits::BlobStore;
 
 use crate::knowledge::KnowledgeRegistry;
 #[cfg(unix)]
-use crate::tools::schemas::tool_descriptor;
+use crate::tools::schemas::rmcp_tool;
 
 /// Default line count returned by `read` when `max_lines` is omitted.
 #[cfg(unix)]
@@ -161,10 +175,113 @@ impl RunToolHandler for KnowledgeRunToolHandler {
     }
 }
 
+#[cfg(unix)]
+struct RunToolMcpService<B: BlobStore + Send + Sync + 'static> {
+    allowed_tools: Arc<Vec<RunTool>>,
+    tool_defs: Arc<Vec<Tool>>,
+    handler: Arc<dyn RunToolHandler>,
+    blobs: Arc<B>,
+    max_object_bytes: u64,
+    inline_limit_bytes: usize,
+}
+
+#[cfg(unix)]
+impl<B: BlobStore + Send + Sync + 'static> Clone for RunToolMcpService<B> {
+    fn clone(&self) -> Self {
+        Self {
+            allowed_tools: Arc::clone(&self.allowed_tools),
+            tool_defs: Arc::clone(&self.tool_defs),
+            handler: Arc::clone(&self.handler),
+            blobs: Arc::clone(&self.blobs),
+            max_object_bytes: self.max_object_bytes,
+            inline_limit_bytes: self.inline_limit_bytes,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<B: BlobStore + Send + Sync + 'static> ServerHandler for RunToolMcpService<B> {
+    fn get_info(&self) -> ServerConfig {
+        let capabilities = ServerCapabilities::builder().enable_tools().build();
+        let mut info = ServerConfig::new(capabilities);
+        info.server_info = Implementation::new("yunta", env!("CARGO_PKG_VERSION"));
+        info
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
+        let tools = (*self.tool_defs).clone();
+        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
+    }
+
+    fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl Future<Output = Result<CallToolResponse, McpError>> + Send + '_ {
+        let tools_dispatch = Arc::clone(&self.allowed_tools);
+        let handler_dispatch = Arc::clone(&self.handler);
+        let blobs_dispatch = Arc::clone(&self.blobs);
+        let max_object_bytes = self.max_object_bytes;
+        let inline_limit_bytes = self.inline_limit_bytes;
+        let name_owned = request.name.into_owned();
+        let arguments = Value::Object(request.arguments.unwrap_or_default());
+
+        async move {
+            // Run handler on blocking thread pool so synchronous command/git checks never block Tokio workers.
+            let payload = tokio::task::spawn_blocking(move || {
+                dispatch_tool_call(
+                    &name_owned,
+                    arguments,
+                    &tools_dispatch,
+                    &handler_dispatch,
+                    blobs_dispatch.as_ref(),
+                    max_object_bytes,
+                    inline_limit_bytes,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| {
+                serde_json::to_string(&json!({
+                    "refused": refusal(RuleId::Shape, Some(&e.to_string()))
+                }))
+                .unwrap_or_default()
+            });
+            let structured: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
+            let is_error = structured.get("refused").is_some();
+            let mut result = if is_error {
+                CallToolResult::error(vec![ContentBlock::text(payload)])
+            } else {
+                CallToolResult::success(vec![ContentBlock::text(payload)])
+            };
+            result.structured_content = Some(structured);
+            result.is_error = Some(is_error);
+            Ok(CallToolResponse::Complete(result))
+        }
+    }
+}
+
 /// Running per-session Unix-socket MCP server for one live agent session.
 pub struct RunToolServer {
     socket_path: PathBuf,
+    #[cfg(unix)]
+    shutdown: tokio::sync::watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+async fn wait_tool_server_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 impl RunToolServer {
@@ -200,7 +317,6 @@ impl RunToolServer {
         max_object_bytes: u64,
         inline_limit_bytes: usize,
     ) -> Result<Self, std::io::Error> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::UnixListener;
 
         if let Some(parent) = socket_path.parent() {
@@ -214,123 +330,53 @@ impl RunToolServer {
         let perms = Permissions::from_mode(0o600);
         tokio::fs::set_permissions(socket_path, perms).await?;
 
+        let tool_defs: Vec<Tool> = allowed_tools.iter().copied().map(rmcp_tool).collect();
+        let service = RunToolMcpService {
+            allowed_tools: Arc::new(allowed_tools),
+            tool_defs: Arc::new(tool_defs),
+            handler,
+            blobs,
+            max_object_bytes,
+            inline_limit_bytes,
+        };
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let mut accept_rx = shutdown_rx.clone();
         let task = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let tools_c = allowed_tools.clone();
-                let handler_c = Arc::clone(&handler);
-                let blobs_c = Arc::clone(&blobs);
-                tokio::spawn(async move {
-                    let (read_half, mut write_half) = stream.into_split();
-                    let mut lines = BufReader::new(read_half).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
-                        }
-                        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-                            continue;
-                        };
-                        let Some(id) = req.get("id").cloned() else {
-                            continue;
-                        };
-                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-
-                        let resp = match method {
-                            "initialize" => json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "protocolVersion": "2024-11-05",
-                                    "capabilities": { "tools": {} },
-                                    "serverInfo": { "name": "yunta", "version": env!("CARGO_PKG_VERSION") }
-                                }
-                            }),
-                            "tools/list" => {
-                                let tool_defs: Vec<Value> = tools_c
-                                    .iter()
-                                    .map(|&t| {
-                                        let (desc, schema) = tool_descriptor(t);
-                                        json!({
-                                            "name": t.as_str(),
-                                            "description": desc,
-                                            "inputSchema": schema
-                                        })
-                                    })
-                                    .collect();
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": { "tools": tool_defs }
-                                })
-                            }
-                            "tools/call" => {
-                                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                                let arguments = params
-                                    .get("arguments")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({}));
-                                let tools_dispatch = tools_c.clone();
-                                let handler_dispatch = Arc::clone(&handler_c);
-                                let blobs_dispatch = Arc::clone(&blobs_c);
-                                let name_owned = name.to_string();
-                                // Run handler on blocking thread pool so synchronous command/git checks never block Tokio workers.
-                                let payload = tokio::task::spawn_blocking(move || {
-                                    dispatch_tool_call(
-                                        &name_owned,
-                                        arguments,
-                                        &tools_dispatch,
-                                        &handler_dispatch,
-                                        blobs_dispatch.as_ref(),
-                                        max_object_bytes,
-                                        inline_limit_bytes,
-                                    )
-                                })
-                                .await
-                                .unwrap_or_else(|e| {
-                                    serde_json::to_string(&json!({
-                                        "refused": refusal(RuleId::Shape, Some(&e.to_string()))
-                                    }))
-                                    .unwrap_or_default()
-                                });
-                                let structured: Value =
-                                    serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
-                                let is_error = structured.get("refused").is_some();
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "isError": is_error,
-                                        "structuredContent": structured,
-                                        "content": [{ "type": "text", "text": payload }]
-                                    }
-                                })
-                            }
-                            _ => json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32601, "message": format!("unknown method `{method}`") }
-                            }),
-                        };
-
-                        let mut raw = serde_json::to_string(&resp).unwrap_or_default();
-                        raw.push('\n');
-                        if write_half.write_all(raw.as_bytes()).await.is_err() {
+                tokio::select! {
+                    _ = wait_tool_server_shutdown(&mut accept_rx) => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
                             break;
-                        }
-                        if write_half.flush().await.is_err() {
-                            break;
-                        }
+                        };
+                        let conn_service = service.clone();
+                        let mut conn_rx = shutdown_rx.clone();
+                        tokio::spawn(async move {
+                            let running = tokio::select! {
+                                res = conn_service.serve(stream) => match res {
+                                    Ok(r) => r,
+                                    Err(_) => return,
+                                },
+                                _ = wait_tool_server_shutdown(&mut conn_rx) => return,
+                            };
+                            let ct = running.cancellation_token();
+                            let cancel_watcher = tokio::spawn(async move {
+                                wait_tool_server_shutdown(&mut conn_rx).await;
+                                ct.cancel();
+                            });
+                            // best-effort: wait for per-connection MCP session to finish or cancel.
+                            let _ = running.waiting().await;
+                            cancel_watcher.abort();
+                        });
                     }
-                });
+                }
             }
         });
 
         Ok(Self {
             socket_path: socket_path.to_path_buf(),
+            shutdown: shutdown_tx,
             task: Some(task),
         })
     }
@@ -379,6 +425,11 @@ impl RunToolServer {
 
 impl Drop for RunToolServer {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // best-effort: cancel all active MCP connections when the session ends.
+            let _ = self.shutdown.send(true);
+        }
         if let Some(h) = self.task.take() {
             h.abort();
         }
@@ -486,4 +537,105 @@ fn handle_read_tool<B: BlobStore>(arguments: &Value, blobs: &B, inline_limit: us
         "content": sliced,
     }))
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_run_tool_server_cancels_active_mcp_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixStream;
+        use yunta_store::blobs::LocalBlobStore;
+
+        use super::*;
+
+        struct CountingHandler(Arc<AtomicUsize>);
+
+        impl RunToolHandler for CountingHandler {
+            fn handle(&self, _tool: RunTool, _arguments: Value) -> Result<Value, ToolRefusal> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock = dir.path().join("run-tools.sock");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler: Arc<dyn RunToolHandler> = Arc::new(CountingHandler(Arc::clone(&calls)));
+        let blobs = Arc::new(LocalBlobStore::open(dir.path().join("blobs")).unwrap());
+
+        let server = RunToolServer::bind(&sock, vec![RunTool::Task], handler, blobs, 1024 * 1024)
+            .await
+            .unwrap();
+
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let (rd, mut wr) = stream.into_split();
+        let mut reader = BufReader::new(rd);
+
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "0.1.0" }
+            }
+        });
+        wr.write_all(format!("{init}\n").as_bytes()).await.unwrap();
+        wr.flush().await.unwrap();
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        wr.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+        wr.flush().await.unwrap();
+
+        // Sanity: tool works before drop.
+        let call1 = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "task", "arguments": {} }
+        });
+        wr.write_all(format!("{call1}\n").as_bytes()).await.unwrap();
+        wr.flush().await.unwrap();
+        line.clear();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Drop server: already-connected socket MUST be terminated and reject further tool calls.
+        drop(server);
+        tokio::task::yield_now().await;
+
+        let call2 = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "task", "arguments": {} }
+        });
+        let post_drop = tokio::time::timeout(Duration::from_secs(2), async {
+            if wr.write_all(format!("{call2}\n").as_bytes()).await.is_err() {
+                return Ok(0usize);
+            }
+            let _ = wr.flush().await;
+            line.clear();
+            reader.read_line(&mut line).await
+        })
+        .await
+        .expect("active MCP connection must terminate immediately when RunToolServer drops");
+        assert!(
+            matches!(post_drop, Ok(0) | Err(_)),
+            "expected EOF/error after RunToolServer drop, got: {post_drop:?} ({line})"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "dropped RunToolServer must never execute further tool calls"
+        );
+    }
 }

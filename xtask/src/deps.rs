@@ -19,7 +19,7 @@
 //!    dependency graph never includes `exec`, `engine`, `store`, `sandbox`, `providers`,
 //!    or `workspace`.
 //! 8. Surco owns drawing: no Yunta crate depends directly on `unicode-width`, `ratatui`,
-//!    `crossterm`, `gpui`, or `wasm-bindgen-futures`. Browser bindings (`wasm-bindgen`,
+//!    `crossterm`, or `gpui`. Browser bindings (`wasm-bindgen`, `wasm-bindgen-futures`,
 //!    `web-sys`, `js-sys`) are permitted only in `yunta-client` and `yunta-web`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -84,15 +84,10 @@ const WASM_CRATES: &[&str] = &[
 
 const NATIVE_ONLY_DEPS: &[&str] = &["rusqlite", "rustix", "nix", "libproc", "sysinfo"];
 
-const DRAWING_FORBIDDEN_DEPS: &[&str] = &[
-    "unicode-width",
-    "ratatui",
-    "crossterm",
-    "gpui",
-    "wasm-bindgen-futures",
-];
+const DRAWING_FORBIDDEN_DEPS: &[&str] = &["unicode-width", "ratatui", "crossterm", "gpui"];
 
-const BROWSER_BINDING_DEPS: &[&str] = &["wasm-bindgen", "web-sys", "js-sys"];
+const BROWSER_BINDING_DEPS: &[&str] =
+    &["wasm-bindgen", "wasm-bindgen-futures", "web-sys", "js-sys"];
 
 const WINDOWS_FORBIDDEN_ENGINE_CRATES: &[&str] = &[
     "yunta-exec",
@@ -324,7 +319,7 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
             for dep in &normal_deps {
                 if DRAWING_FORBIDDEN_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 8] `{}` depends on `{}`: Surco owns drawing, terminal, window, and browser async bindings",
+                        "[rule 8] `{}` depends on `{}`: Surco owns drawing, terminal, and window bindings",
                         pkg.name, dep.name
                     ));
                 }
