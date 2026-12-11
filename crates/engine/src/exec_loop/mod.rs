@@ -182,9 +182,13 @@ pub(crate) fn compute_run_changed_paths(
     if let Ok(paths) = engine.workspace().git().diff_name_only(tree, base_sha) {
         set.extend(paths);
     }
+    let ignored_markers = yunta_sandbox::bwrap::active_markers_under(tree);
     if let Ok((modified, untracked)) = engine.workspace().git().status_paths(tree) {
-        set.extend(modified);
-        set.extend(untracked);
+        for p in modified.into_iter().chain(untracked) {
+            if !ignored_markers.contains(p.trim_start_matches("./")) {
+                set.insert(p);
+            }
+        }
     }
     set.into_iter().collect()
 }

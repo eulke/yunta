@@ -897,13 +897,16 @@ impl OpenTaskSession {
             match closing {
                 ClosingVerdict::Passed => {
                     let commit_sha = if self.writes_tree && self.inv.tree.join(".git").exists() {
+                        let ignored_markers =
+                            yunta_sandbox::bwrap::active_markers_under(&self.inv.tree);
                         engine
                             .workspace()
-                            .engine_commit(
+                            .engine_commit_excluding(
                                 &self.inv.tree,
                                 self.inv.run_id.as_str(),
                                 self.inv.node.as_str(),
                                 &format!("yunta: complete {}", self.inv.node.as_str()),
+                                &ignored_markers,
                             )
                             .map_err(|e| {
                                 ProtocolError::new(

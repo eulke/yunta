@@ -239,11 +239,43 @@ impl HermeticGit {
     /// Stages all changes in `tree` and creates a commit with `message`, returning the new SHA.
     /// Returns `Ok(None)` if the tree has nothing to commit.
     pub fn commit_all(&self, tree: &Path, message: &str) -> Result<Option<String>, WorkspaceError> {
+        self.commit_all_excluding(tree, message, &std::collections::BTreeSet::new())
+    }
+
+    /// Stages all changes in `tree` except repository-relative paths in `excluded` (such as
+    /// active Linux `bwrap` `000` marker files) and creates a commit with `message`.
+    /// Returns `Ok(None)` if no non-excluded changes remain.
+    pub fn commit_all_excluding(
+        &self,
+        tree: &Path,
+        message: &str,
+        excluded: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, WorkspaceError> {
         let (modified, untracked) = self.status_paths(tree)?;
-        if modified.is_empty() && untracked.is_empty() {
+        let has_changes = modified
+            .iter()
+            .chain(untracked.iter())
+            .any(|p| !excluded.contains(p.trim_start_matches("./")));
+        if !has_changes {
             return Ok(None);
         }
-        self.run(tree, &["add", "-A"])?;
+        if excluded.is_empty() {
+            self.run(tree, &["add", "-A"])?;
+        } else {
+            let mut owned_specs: Vec<String> = Vec::with_capacity(excluded.len());
+            for path in excluded {
+                let norm = path.trim_start_matches("./");
+                if !norm.is_empty() {
+                    owned_specs.push(format!(":(exclude,literal){norm}"));
+                }
+            }
+            let mut args: Vec<&str> = Vec::with_capacity(4 + owned_specs.len());
+            args.extend(["add", "-A", "--", "."]);
+            for spec in &owned_specs {
+                args.push(spec.as_str());
+            }
+            self.run(tree, &args)?;
+        }
         self.run(tree, &["commit", "-m", message])?;
         let sha = self.rev_parse(tree, "HEAD")?;
         Ok(Some(sha))

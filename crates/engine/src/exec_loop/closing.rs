@@ -1054,8 +1054,9 @@ async fn audit_tree_against_policy(
     let mut audit_patterns = uncond_patterns.clone();
     audit_patterns.extend(config.judges.iter().cloned());
     let approved_list: Vec<String> = approved_judge_paths.iter().cloned().collect();
+    let ignored_markers = yunta_sandbox::bwrap::active_markers_under(tree);
     let audit = workspace
-        .audit_tree(tree, base_commit, &audit_patterns)
+        .audit_tree_excluding(tree, base_commit, &audit_patterns, &ignored_markers)
         .ok()?;
 
     let mut touched_protected: Vec<String> = audit

@@ -381,11 +381,13 @@ pub async fn execute_run_command(
             );
             let mut protected_patterns = unconditional_protected_patterns(&state.config);
             protected_patterns.extend(state.config.judges.iter().cloned());
-            if let Ok(audit) =
-                engine
-                    .workspace()
-                    .audit_tree(&tree, &state.head_commit, &protected_patterns)
-            {
+            let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&tree);
+            if let Ok(audit) = engine.workspace().audit_tree_excluding(
+                &tree,
+                &state.head_commit,
+                &protected_patterns,
+                &ignored_markers,
+            ) {
                 let changed: Vec<String> = audit
                     .modified_files
                     .iter()
@@ -440,13 +442,15 @@ pub async fn execute_run_command(
                     );
                 }
             }
+            let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&tree);
             if let Some(sha) = engine
                 .workspace()
-                .engine_commit(
+                .engine_commit_excluding(
                     &tree,
                     run_id.as_str(),
                     node.as_str(),
                     &format!("yunta: command {}", node.as_str()),
+                    &ignored_markers,
                 )
                 .map_err(|e| {
                     ProtocolError::new(ErrorCode::Internal, Some("workspace"), e.to_string())

@@ -447,9 +447,10 @@ pub(crate) fn build_handover_digest(
     red_criteria: &[String],
     last_turn: &str,
 ) -> HandoverDigest {
+    let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&inv.tree);
     let audit = engine
         .workspace()
-        .audit_tree(&inv.tree, &inv.base_commit, &[])
+        .audit_tree_excluding(&inv.tree, &inv.base_commit, &[], &ignored_markers)
         .unwrap_or_default();
     let mut touched = audit.modified_files;
     touched.extend(audit.untracked_files);

@@ -249,9 +249,18 @@ impl ConfinedChild {
             cmd.process_group(0);
         }
 
-        let child = cmd.spawn().map_err(|err| {
-            SandboxError::Process(format!("cannot spawn {}: {err}", wrapped.program.display()))
-        })?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                for marker in &wrapped.cleanup_markers {
+                    crate::bwrap::release_marker(marker);
+                }
+                return Err(SandboxError::Process(format!(
+                    "cannot spawn {}: {err}",
+                    wrapped.program.display()
+                )));
+            }
+        };
         let pid = child.id().unwrap_or(0);
 
         Ok(Self {
@@ -295,8 +304,7 @@ impl ConfinedChild {
 
     fn remove_markers(&mut self) {
         for marker in self.cleanup_markers.drain(..) {
-            // best-effort: remove temporary 000 marker file after sandbox exit.
-            let _ = std::fs::remove_file(marker);
+            crate::bwrap::release_marker(&marker);
         }
     }
 }

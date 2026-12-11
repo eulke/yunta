@@ -329,7 +329,27 @@ impl WorkspaceManager {
         base_sha: &str,
         protected_patterns: &[String],
     ) -> Result<TreeAudit, WorkspaceError> {
-        let (modified_files, untracked_files) = self.git.status_paths(tree)?;
+        self.audit_tree_excluding(tree, base_sha, protected_patterns, &BTreeSet::new())
+    }
+
+    /// Audits changes in `tree` against `base_sha`, omitting repository-relative paths in
+    /// `ignored_paths` (used for live `bwrap` `000` marker files owned by the sandbox).
+    pub fn audit_tree_excluding(
+        &self,
+        tree: &Path,
+        base_sha: &str,
+        protected_patterns: &[String],
+        ignored_paths: &BTreeSet<String>,
+    ) -> Result<TreeAudit, WorkspaceError> {
+        let (raw_modified, raw_untracked) = self.git.status_paths(tree)?;
+        let modified_files: Vec<String> = raw_modified
+            .into_iter()
+            .filter(|p| !ignored_paths.contains(p.trim_start_matches("./")))
+            .collect();
+        let untracked_files: Vec<String> = raw_untracked
+            .into_iter()
+            .filter(|p| !ignored_paths.contains(p.trim_start_matches("./")))
+            .collect();
         let diff_stat = self.git.diff_stat(tree, base_sha, None)?;
         let glob_set = compile_protected_globs(protected_patterns);
         let mut touched_protected = Vec::new();
@@ -366,8 +386,21 @@ impl WorkspaceManager {
         node: &str,
         summary: &str,
     ) -> Result<Option<String>, WorkspaceError> {
+        self.engine_commit_excluding(tree, run_id, node, summary, &BTreeSet::new())
+    }
+
+    /// Creates an engine-attributed commit for all changes in `tree` while skipping
+    /// repository-relative paths in `excluded_paths` (such as live `bwrap` `000` markers).
+    pub fn engine_commit_excluding(
+        &self,
+        tree: &Path,
+        run_id: &str,
+        node: &str,
+        summary: &str,
+        excluded_paths: &BTreeSet<String>,
+    ) -> Result<Option<String>, WorkspaceError> {
         let msg = format!("{summary}\n\nYunta-Run: {run_id}\nYunta-Node: {node}\n");
-        self.git.commit_all(tree, &msg)
+        self.git.commit_all_excluding(tree, &msg, excluded_paths)
     }
 
     /// Integrates `task_commit` onto `run_tree` via cherry-pick, returning the integrated SHA.
@@ -591,22 +624,55 @@ mod tests {
             "wip\n"
         );
 
-        // Task tree writes a file, commits, and integrates cleanly into run tree.
+        // Task tree writes a file, commits, and integrates cleanly into run tree,
+        // even while an excluded 000-mode sandbox marker file sits in the worktree.
         let task_tree = wm.prepare_task_tree("r1", "t1", &eff_base).unwrap();
         std::fs::write(task_tree.join("feature.rs"), "pub fn f() {}\n").unwrap();
+        let marker_path = task_tree.join("AGENTS.md");
+        std::fs::write(&marker_path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let mut excluded = BTreeSet::new();
+        excluded.insert("AGENTS.md".to_string());
+
+        // Without exclusion, audit_tree catches AGENTS.md as protected.
+        let raw_audit = wm
+            .audit_tree(&task_tree, &eff_base, &["AGENTS.md".to_string()])
+            .unwrap();
+        assert!(raw_audit
+            .touched_protected
+            .contains(&"AGENTS.md".to_string()));
+
+        // With exclusion, audit_tree_excluding and engine_commit_excluding ignore the 000 marker.
         let audit = wm
-            .audit_tree(&task_tree, &eff_base, &[".yunta".to_string()])
+            .audit_tree_excluding(
+                &task_tree,
+                &eff_base,
+                &[".yunta".to_string(), "AGENTS.md".to_string()],
+                &excluded,
+            )
             .unwrap();
         assert!(audit.untracked_files.contains(&"feature.rs".to_string()));
+        assert!(!audit.untracked_files.contains(&"AGENTS.md".to_string()));
         assert!(audit.touched_protected.is_empty());
 
         let task_sha = wm
-            .engine_commit(&task_tree, "r1", "build", "add feature")
+            .engine_commit_excluding(&task_tree, "r1", "build", "add feature", &excluded)
             .unwrap()
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _ = std::fs::remove_file(&marker_path);
         let merged_sha = wm.integrate_task_commit(&run_tree, &task_sha).unwrap();
         assert_ne!(merged_sha, eff_base);
         assert!(run_tree.join("feature.rs").is_file());
+        assert!(!run_tree.join("AGENTS.md").exists());
 
         // GC removes everything when keep_runs is empty.
         let dry = wm.gc(&BTreeSet::new(), true).unwrap();
