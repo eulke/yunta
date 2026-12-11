@@ -39,9 +39,9 @@ use crate::exec_loop::confinement::{
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
-    collect_accepted_contested_criteria, compute_run_changed_paths_with_git, effective_inline_limit,
-    is_non_contestable_criterion, next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
-    MAX_STORED_OUTPUT_BYTES,
+    collect_accepted_contested_criteria, compute_run_changed_paths_with_git,
+    effective_inline_limit, is_non_contestable_criterion, next_temp_nonce, short_run_id,
+    DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::parse_unified_diff_lines;
 use crate::tools::validate::path_in_scope_list;
