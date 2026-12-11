@@ -322,7 +322,7 @@ pub(super) async fn handle_daemon(ctx: &CommandCtx<'_>, action: DaemonAction) ->
         DaemonAction::Stop => ctx.exec(Method::DaemonStop, json!({})).await,
         DaemonAction::Restart => ctx.exec(Method::DaemonRestart, json!({})).await,
         #[cfg(unix)]
-        DaemonAction::Start { .. } | DaemonAction::Install => CliOutput::err(
+        DaemonAction::Start(_) | DaemonAction::Install => CliOutput::err(
             "daemon start and install run locally via the `yunta` binary\n".into(),
             2,
         ),

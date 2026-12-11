@@ -6,9 +6,9 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-#[cfg(unix)]
-use yunta::cli::DaemonAction;
 use yunta::cli::{Cli, Command};
+#[cfg(unix)]
+use yunta::cli::{DaemonAction, DaemonStartArgs};
 #[cfg(unix)]
 use yunta::commands::daemon_install_manifest;
 use yunta::commands::{
@@ -66,9 +66,9 @@ async fn main() -> ExitCode {
         }
         #[cfg(unix)]
         Some(Command::Daemon {
-            action: DaemonAction::Start { listen, idle_exit },
+            action: DaemonAction::Start(opts),
         }) => {
-            return run_daemon_start(&flags, listen.clone(), idle_exit.clone()).await;
+            return run_daemon_start(&flags, opts.as_ref().clone()).await;
         }
         #[cfg(unix)]
         Some(Command::Daemon {
@@ -516,13 +516,12 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
 }
 
 #[cfg(unix)]
-async fn run_daemon_start(
-    flags: &GlobalFlags,
-    listen_addr: Option<String>,
-    idle_exit_raw: Option<String>,
-) -> ExitCode {
+async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCode {
     use std::sync::Arc;
     use yunta_domain::id::Timestamp;
+    use yunta_server::gateway::GatewayConfig;
+    use yunta_server::http::{RemoteServer, TlsServerConfig};
+    use yunta_server::policy::PolicyManager;
     use yunta_server::socket::{
         DaemonBindError, DaemonLock, DaemonLockMetadata, LocalDaemon, LocalDaemonOptions,
         DEFAULT_WATCHDOG_INTERVAL,
@@ -534,7 +533,7 @@ async fn run_daemon_start(
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
-    let idle_exit = match idle_exit_raw.as_deref() {
+    let idle_exit = match opts.idle_exit.as_deref() {
         Some(raw) => match yunta::parse_idle_exit_duration(raw) {
             Ok(d) => d,
             Err(msg) => {
@@ -544,7 +543,7 @@ async fn run_daemon_start(
         },
         None => None,
     };
-    let effective_idle_exit = if listen_addr.is_some() {
+    let effective_idle_exit = if opts.listen.is_some() {
         None
     } else {
         idle_exit
@@ -592,6 +591,14 @@ async fn run_daemon_start(
         return ExitCode::from(1);
     }
 
+    let policy_manager = match PolicyManager::load_or_create(&data_dir) {
+        Ok(pm) => Arc::new(pm),
+        Err(err) => {
+            eprintln!("yunta daemon start: failed to load signing key: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
     let forge = build_production_forge(&project_root, &effective_cfg);
     let clock: yunta_engine::engine::Clock = Arc::new(|| {
         let ms = std::time::SystemTime::now()
@@ -615,12 +622,66 @@ async fn run_daemon_start(
         }
     };
     let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
-    let dispatcher = Arc::new(yunta_server::dispatch::Dispatcher::new(
+    let dispatcher = Arc::new(yunta_server::dispatch::Dispatcher::with_policy_manager(
         engine,
         socket.clone(),
         actor_id,
+        policy_manager,
     ));
     dispatcher.set_build_info(build_id, exe_path);
+
+    let gateway_cfg = if let Some(upstream) = opts.gateway_upstream {
+        let api_key = if let Some(env_name) = opts.gateway_api_key_env {
+            match std::env::var(&env_name) {
+                Ok(val) if !val.is_empty() => val,
+                _ => {
+                    eprintln!(
+                        "yunta daemon start: `--gateway-api-key-env {env_name}` is unset or empty"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            std::env::var("YUNTA_GATEWAY_API_KEY").unwrap_or_default()
+        };
+        Some(GatewayConfig {
+            enabled: true,
+            upstream_endpoint: upstream,
+            upstream_path: opts.gateway_path.unwrap_or_else(|| "/messages".to_string()),
+            provider_api_key: api_key,
+            provider_header: opts
+                .gateway_header
+                .unwrap_or_else(|| "x-api-key".to_string()),
+        })
+    } else {
+        GatewayConfig::from_env()
+    };
+    if let Some(cfg) = gateway_cfg {
+        if !cfg.provider_api_key.is_empty() {
+            dispatcher.register_secret(cfg.provider_api_key.clone());
+        }
+        let gateway_ca = match std::env::var("YUNTA_GATEWAY_CA_CERT") {
+            Ok(path) if !path.trim().is_empty() => match tokio::fs::read(path.trim()).await {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    eprintln!(
+                        "yunta daemon start: cannot read YUNTA_GATEWAY_CA_CERT `{}`: {err}",
+                        path.trim()
+                    );
+                    return ExitCode::from(1);
+                }
+            },
+            _ => None,
+        };
+        if let Err(err) = dispatcher
+            .gateway()
+            .configure_with_ca_pem(cfg, gateway_ca.as_deref())
+        {
+            eprintln!("yunta daemon start: failed to configure model gateway: {err}");
+            return ExitCode::from(1);
+        }
+    }
+
     let mut shutdown_rx = dispatcher.subscribe_shutdown();
     let daemon = match LocalDaemon::bind_with_lock(
         socket,
@@ -639,16 +700,35 @@ async fn run_daemon_start(
             return ExitCode::from(1);
         }
     };
-    let remote = if let Some(addr_str) = listen_addr {
+    let remote = if let Some(addr_str) = opts.listen {
         match addr_str.parse::<std::net::SocketAddr>() {
-            Ok(addr) => match yunta_server::http::RemoteServer::bind(addr, dispatcher).await {
-                Ok(srv) => Some(srv),
-                Err(err) => {
-                    eprintln!("yunta daemon start: cannot bind HTTP listener `{addr}`: {err}");
-                    daemon.stop().await;
-                    return ExitCode::from(1);
+            Ok(addr) => {
+                let bind_res = match (opts.tls_cert, opts.tls_key) {
+                    (Some(cert_pem_path), Some(key_pem_path)) => {
+                        RemoteServer::bind_tls(
+                            addr,
+                            dispatcher,
+                            TlsServerConfig {
+                                cert_pem_path,
+                                key_pem_path,
+                                client_ca_pem_path: opts.tls_client_ca,
+                            },
+                        )
+                        .await
+                    }
+                    _ => RemoteServer::bind(addr, dispatcher).await,
+                };
+                match bind_res {
+                    Ok(srv) => Some(srv),
+                    Err(err) => {
+                        eprintln!(
+                            "yunta daemon start: cannot bind remote listener `{addr}`: {err}"
+                        );
+                        daemon.stop().await;
+                        return ExitCode::from(1);
+                    }
                 }
-            },
+            }
             Err(err) => {
                 eprintln!("yunta daemon start: invalid `--listen` address `{addr_str}`: {err}");
                 daemon.stop().await;

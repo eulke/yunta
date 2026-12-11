@@ -355,11 +355,8 @@ async fn daemon_restart_parks_and_resumes_running_run() {
         )
         .unwrap(),
     );
-    let disp = Arc::new(Dispatcher::new(
-        Arc::clone(&engine),
-        sock.clone(),
-        "alice".to_string(),
-    ));
+    let disp =
+        Arc::new(Dispatcher::new(Arc::clone(&engine), sock.clone(), "alice".to_string()).unwrap());
     let mut shut_rx = disp.subscribe_shutdown();
     let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))
         .await
@@ -636,11 +633,8 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
         )
         .unwrap(),
     );
-    let disp = Arc::new(Dispatcher::new(
-        Arc::clone(&engine),
-        sock.clone(),
-        "alice".to_string(),
-    ));
+    let disp =
+        Arc::new(Dispatcher::new(Arc::clone(&engine), sock.clone(), "alice".to_string()).unwrap());
     disp.set_build_info(Some("stale-build-000".into()), Some(exe_str.clone()));
     let mut shut_rx = disp.subscribe_shutdown();
     let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))

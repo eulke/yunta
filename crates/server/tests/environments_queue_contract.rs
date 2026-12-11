@@ -98,7 +98,7 @@ async fn setup_server() -> (
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let dispatcher = Arc::new(Dispatcher::new(engine, sock, "0.1.0".into()));
+    let dispatcher = Arc::new(Dispatcher::new(engine, sock, "0.1.0".into()).unwrap());
     let created = dispatcher
         .tokens()
         .create(&TokenCreateParams {

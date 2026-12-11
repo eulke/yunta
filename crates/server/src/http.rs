@@ -1,27 +1,64 @@
-//! Local loopback web and remote HTTP/1.1 + WebSocket server serving the Surco
-//! WebAssembly workspace (`/` and SPA routes, static assets, `/ws`), JSON-RPC 2.0
-//! (`/rpc`), health (`/healthz`), OpenMetrics (`/metrics`), JWKS, and the optional
-//! model gateway (`/gateway/messages`).
+//! Local loopback web and remote HTTP/HTTPS + WebSocket server built on `axum`,
+//! `hyper-util`, and `tokio-rustls` (TLS 1.3 + optional mTLS).
+//!
+//! Serves the Surco WebAssembly workspace (`/` and SPA routes, static assets,
+//! `/ws`), JSON-RPC 2.0 (`/rpc`), health (`/healthz`), OpenMetrics (`/metrics`),
+//! JWKS (`/.well-known/jwks.json`), and the streaming model gateway
+//! (`/gateway/messages`).
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::Body;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::{DefaultBodyLimit, State, WebSocketUpgrade};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION,
+    ORIGIN, SET_COOKIE,
+};
+use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use bytes::Bytes;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 use yunta_domain::event::Surface;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
 
 use crate::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
 use crate::dispatch::Dispatcher;
+use crate::gateway::MAX_GATEWAY_BUFFERED_BODY_BYTES;
 use crate::web_assets::{
     build_web_csp, is_spa_route, load_index_html, load_static_asset, sanitize_next_path,
 };
+use crate::ws::MAX_WS_PAYLOAD_BYTES;
 
 /// Maximum allowed HTTP request body size for RPC and gateway frames (4 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum wait time in seconds to complete a TLS handshake on an accepted TCP socket.
+const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
+
+/// Maximum wait time in seconds to read HTTP/1.1 request headers before closing an idle socket.
+const HTTP_HEADER_READ_TIMEOUT_SECS: u64 = 15;
+
+/// PEM certificate and private key paths configuring TLS 1.3 (and optional mTLS) for remote servers.
+#[derive(Debug, Clone)]
+pub struct TlsServerConfig {
+    pub cert_pem_path: PathBuf,
+    pub key_pem_path: PathBuf,
+    /// Optional client CA PEM bundle enabling mutual TLS (mTLS) client certificate verification.
+    pub client_ca_pem_path: Option<PathBuf>,
+}
 
 /// Listener mode distinguishing the on-demand loopback web host from a remote `--listen` server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,20 +67,64 @@ enum ServerMode {
     LocalWeb,
 }
 
-/// Running TCP HTTP/WebSocket server handle for either remote `--listen` or on-demand local web.
+#[derive(Clone)]
+struct HttpAppState {
+    disp: Arc<Dispatcher>,
+    bound_addr: SocketAddr,
+    mode: ServerMode,
+    tls_enabled: bool,
+}
+
+/// Running TCP HTTP/HTTPS/WebSocket server handle for remote `--listen` or on-demand local web.
 pub struct RemoteServer {
     addr: SocketAddr,
+    tls_enabled: bool,
     dispatcher: Arc<Dispatcher>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl RemoteServer {
-    /// Binds a remote HTTP/WebSocket server on `bind_addr` (pass `127.0.0.1:0` for an ephemeral port).
+    /// Binds a remote plain-HTTP/WebSocket server on `bind_addr` (pass `127.0.0.1:0` for an ephemeral port).
     pub async fn bind(
         bind_addr: SocketAddr,
         dispatcher: Arc<Dispatcher>,
     ) -> Result<Self, std::io::Error> {
-        Self::bind_with_mode(bind_addr, dispatcher, ServerMode::Remote).await
+        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, None).await
+    }
+
+    /// Binds a remote TLS 1.3 HTTPS/WSS server on `bind_addr` using PEM files from `tls_config`.
+    pub async fn bind_tls(
+        bind_addr: SocketAddr,
+        dispatcher: Arc<Dispatcher>,
+        tls_config: TlsServerConfig,
+    ) -> Result<Self, std::io::Error> {
+        let cert_pem = tokio::fs::read(&tls_config.cert_pem_path).await?;
+        let key_pem = tokio::fs::read(&tls_config.key_pem_path).await?;
+        let client_ca_pem = match tls_config.client_ca_pem_path {
+            Some(ref path) => Some(tokio::fs::read(path).await?),
+            None => None,
+        };
+        Self::bind_tls_pem(
+            bind_addr,
+            dispatcher,
+            &cert_pem,
+            &key_pem,
+            client_ca_pem.as_deref(),
+        )
+        .await
+    }
+
+    /// Binds a remote TLS 1.3 HTTPS/WSS server on `bind_addr` using in-memory PEM buffers.
+    pub async fn bind_tls_pem(
+        bind_addr: SocketAddr,
+        dispatcher: Arc<Dispatcher>,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        client_ca_pem: Option<&[u8]>,
+    ) -> Result<Self, std::io::Error> {
+        let rustls_cfg = build_rustls_server_config(cert_pem, key_pem, client_ca_pem)?;
+        let acceptor = TlsAcceptor::from(rustls_cfg);
+        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, Some(acceptor)).await
     }
 
     /// Binds an on-demand local loopback web server strictly enforcing exact-port loopback
@@ -56,21 +137,31 @@ impl RemoteServer {
         dispatcher: Arc<Dispatcher>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self, std::io::Error>> + Send>>
     {
-        Box::pin(Self::bind_with_mode(
+        Box::pin(Self::bind_internal(
             bind_addr,
             dispatcher,
             ServerMode::LocalWeb,
+            None,
         ))
     }
 
-    async fn bind_with_mode(
+    async fn bind_internal(
         bind_addr: SocketAddr,
         dispatcher: Arc<Dispatcher>,
         mode: ServerMode,
+        tls_acceptor: Option<TlsAcceptor>,
     ) -> Result<Self, std::io::Error> {
         dispatcher.attach_self(&dispatcher);
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
+        let tls_enabled = tls_acceptor.is_some();
+        let state = HttpAppState {
+            disp: Arc::clone(&dispatcher),
+            bound_addr: addr,
+            mode,
+            tls_enabled,
+        };
+        let router = build_router(state);
         let disp = Arc::clone(&dispatcher);
         let mut shutdown_rx = disp.subscribe_shutdown();
 
@@ -80,9 +171,24 @@ impl RemoteServer {
                     _ = shutdown_rx.recv() => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break; };
+                        let r = router.clone();
                         let d = Arc::clone(&disp);
+                        let acceptor = tls_acceptor.clone();
                         tokio::spawn(async move {
-                            handle_http_connection(stream, d, addr, mode).await;
+                            let _client_guard = d.track_client();
+                            if let Some(tls) = acceptor {
+                                let handshake = tokio::time::timeout(
+                                    Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+                                    tls.accept(stream),
+                                )
+                                .await;
+                                let Ok(Ok(tls_stream)) = handshake else {
+                                    return;
+                                };
+                                serve_io(tls_stream, r, d).await;
+                            } else {
+                                serve_io(stream, r, d).await;
+                            }
                         });
                     }
                 }
@@ -91,6 +197,7 @@ impl RemoteServer {
 
         Ok(Self {
             addr,
+            tls_enabled,
             dispatcher,
             task: Some(task),
         })
@@ -100,6 +207,12 @@ impl RemoteServer {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Returns `true` when this server terminates TLS 1.3 directly.
+    #[must_use]
+    pub const fn is_tls(&self) -> bool {
+        self.tls_enabled
     }
 
     /// Returns the underlying dispatcher.
@@ -126,639 +239,662 @@ impl Drop for RemoteServer {
     }
 }
 
-#[derive(Default)]
-struct HttpHeaders {
-    content_length: usize,
-    auth: Option<String>,
-    cookie: Option<String>,
-    surface: Option<String>,
-    host: Option<String>,
-    origin: Option<String>,
-    forwarded_proto: Option<String>,
-    upgrade: Option<String>,
-    connection: Option<String>,
-    ws_key: Option<String>,
-    ws_version: Option<String>,
-    duplicate_host_or_origin: bool,
+async fn serve_io<IO>(io: IO, router: Router, disp: Arc<Dispatcher>)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(HTTP_HEADER_READ_TIMEOUT_SECS));
+    builder.http2().timer(TokioTimer::new());
+
+    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let mut r = router.clone();
+        async move {
+            use tower::Service as _;
+            r.call(req).await
+        }
+    });
+
+    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
+    tokio::pin!(conn);
+    let mut shutdown_rx = disp.subscribe_shutdown();
+
+    tokio::select! {
+        // best-effort: close cleanly when the connection finishes or peer resets.
+        _ = conn.as_mut() => {}
+        _ = shutdown_rx.recv() => {
+            conn.as_mut().graceful_shutdown();
+            // best-effort: allow in-flight response frames to flush briefly.
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+        }
+    }
 }
 
-#[allow(clippy::too_many_lines)]
-async fn handle_http_connection(
-    stream: tokio::net::TcpStream,
-    disp: Arc<Dispatcher>,
-    bound_addr: SocketAddr,
-    mode: ServerMode,
-) {
-    let _client_guard = disp.track_client();
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+fn build_rustls_server_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    client_ca_pem: Option<&[u8]>,
+) -> std::io::Result<Arc<rustls::ServerConfig>> {
+    // best-effort: install aws-lc-rs as the default rustls crypto provider once per process.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
-        return;
-    }
-    let mut parts = request_line.split_whitespace();
-    let http_method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-
-    let mut headers = HttpHeaders::default();
-    loop {
-        let mut header_line = String::new();
-        if reader.read_line(&mut header_line).await.unwrap_or(0) == 0 {
-            return;
-        }
-        let trimmed = header_line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            match key.as_str() {
-                "content-length" => headers.content_length = val.parse().unwrap_or(0),
-                "authorization" => headers.auth = Some(val),
-                "cookie" => match headers.cookie.as_mut() {
-                    Some(existing) => {
-                        existing.push_str("; ");
-                        existing.push_str(&val);
-                    }
-                    None => headers.cookie = Some(val),
-                },
-                "x-yunta-surface" => headers.surface = Some(val),
-                "x-forwarded-proto" => headers.forwarded_proto = Some(val),
-                "host" => {
-                    if headers.host.is_some() {
-                        headers.duplicate_host_or_origin = true;
-                    } else {
-                        headers.host = Some(val);
-                    }
-                }
-                "origin" => {
-                    if headers.origin.is_some() {
-                        headers.duplicate_host_or_origin = true;
-                    } else {
-                        headers.origin = Some(val);
-                    }
-                }
-                "upgrade" => headers.upgrade = Some(val),
-                "connection" => headers.connection = Some(val),
-                "sec-websocket-key" => headers.ws_key = Some(val),
-                "sec-websocket-version" => headers.ws_version = Some(val),
-                _ => {}
-            }
-        }
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid TLS certificate PEM: {e}"),
+            )
+        })?;
+    if certs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TLS certificate PEM contains no certificates",
+        ));
     }
 
-    if headers.duplicate_host_or_origin {
-        // best-effort: reject ambiguous duplicate Host or Origin headers.
-        let _ = write_http_response(
-            &mut write_half,
-            "400 Bad Request",
-            "application/json",
-            b"{\"error\":\"duplicate host or origin header\"}",
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid TLS private key PEM: {e}"),
         )
-        .await;
-        return;
-    }
+    })?;
 
-    if mode == ServerMode::LocalWeb
-        && !validate_host_and_origin(
-            mode,
-            bound_addr,
-            headers.host.as_deref(),
-            headers.origin.as_deref(),
-            false,
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cannot configure TLS 1.3: {e}"),
+            )
+        })?;
+
+    let mut cfg = if let Some(ca_bytes) = client_ca_pem {
+        let mut root_store = rustls::RootCertStore::empty();
+        let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_bytes)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid client CA PEM: {e}"),
+                )
+            })?;
+        for cert in ca_certs {
+            root_store.add(cert).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("cannot load client CA certificate: {e}"),
+                )
+            })?;
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
+            .build()
+            .map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("cannot build mTLS client verifier: {e}"),
+                )
+            })?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+    } else {
+        builder.with_no_client_auth().with_single_cert(certs, key)
+    }
+    .map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("TLS certificate and key mismatch: {e}"),
         )
-    {
-        // best-effort: every request on the local loopback web listener must carry valid Host/Origin.
-        let _ = write_http_response(
-            &mut write_half,
-            "403 Forbidden",
-            "application/json",
+    })?;
+
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+fn build_router(state: HttpAppState) -> Router {
+    Router::new()
+        .route("/ws", get(handle_ws))
+        .route("/favicon.ico", get(handle_favicon))
+        .route("/healthz", get(handle_healthz))
+        .route("/metrics", get(handle_metrics))
+        .route("/.well-known/jwks.json", get(handle_jwks))
+        .route("/gateway/messages", post(handle_gateway_messages))
+        .route("/rpc", post(handle_rpc))
+        .route("/boot.js", get(handle_static_asset))
+        .route("/surco.css", get(handle_static_asset))
+        .route("/pkg/yunta_web.js", get(handle_static_asset))
+        .route("/pkg/yunta_web_bg.wasm", get(handle_static_asset))
+        .fallback(handle_fallback)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .with_state(state)
+}
+
+async fn handle_ws(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+    if has_invalid_host_or_origin(&headers) {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid or duplicate host or origin header\"}",
+        );
+    }
+    let host = extract_request_host(&headers, &uri);
+    let origin = header_str(&headers, ORIGIN);
+    let bearer = (state.mode == ServerMode::Remote)
+        .then(|| extract_bearer(header_str(&headers, AUTHORIZATION)))
+        .flatten();
+    let require_origin = bearer.is_none();
+
+    if !validate_host_and_origin(
+        state.mode,
+        state.bound_addr,
+        effective_is_tls(&state, &headers),
+        host.as_deref(),
+        origin,
+        require_origin,
+    ) {
+        return json_bytes_response(
+            StatusCode::FORBIDDEN,
             b"{\"error\":\"foreign host or origin refused\"}",
-        )
-        .await;
-        return;
+        );
     }
 
-    if headers.content_length > MAX_HTTP_BODY_BYTES {
-        // best-effort: inform client that request payload exceeds limit.
-        let _ = write_http_response(
-            &mut write_half,
-            "413 Payload Too Large",
-            "application/json",
-            b"{\"error\":\"body too large\"}",
-        )
-        .await;
-        return;
-    }
-
-    let mut body = vec![0u8; headers.content_length];
-    if headers.content_length > 0 && reader.read_exact(&mut body).await.is_err() {
-        return;
-    }
-
-    let (clean_path, query) = path.split_once('?').unwrap_or((path, ""));
     let now_ms = current_epoch_ms();
-    let is_tls = mode == ServerMode::Remote
-        && headers
-            .forwarded_proto
-            .as_deref()
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
-
-    match (http_method, clean_path) {
-        ("GET", "/ws") => {
-            if !validate_host_and_origin(
-                mode,
-                bound_addr,
-                headers.host.as_deref(),
-                headers.origin.as_deref(),
-                true,
-            ) {
-                // best-effort: refuse cross-origin WebSocket upgrades.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "403 Forbidden",
-                    "application/json",
-                    b"{\"error\":\"foreign host or origin refused\"}",
-                )
-                .await;
-                return;
-            }
-            let is_ws_upgrade = headers
-                .upgrade
-                .as_deref()
-                .is_some_and(|u| u.eq_ignore_ascii_case("websocket"))
-                && headers
-                    .connection
-                    .as_deref()
-                    .is_some_and(|c| c.to_ascii_lowercase().contains("upgrade"))
-                && headers.ws_version.as_deref() == Some("13");
-            let Some(ws_key) = headers.ws_key.as_deref().filter(|k| !k.trim().is_empty()) else {
-                // best-effort: reject non-WebSocket request to /ws.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "400 Bad Request",
-                    "application/json",
-                    b"{\"error\":\"missing Sec-WebSocket-Key\"}",
-                )
-                .await;
-                return;
-            };
-            if !is_ws_upgrade {
-                // best-effort: reject invalid WebSocket upgrade headers.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "426 Upgrade Required",
-                    "application/json",
-                    b"{\"error\":\"expected WebSocket upgrade\"}",
-                )
-                .await;
-                return;
-            }
-
-            let auth_res = authenticate_ws(&disp, mode, &headers, now_ms);
-            let (auth, ws_guard) = match auth_res {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let payload = serde_json::to_vec(&err).unwrap_or_default();
-                    // best-effort: reject unauthenticated WebSocket upgrade.
-                    let _ = write_http_response(
-                        &mut write_half,
-                        "401 Unauthorized",
-                        "application/json",
-                        &payload,
-                    )
-                    .await;
-                    return;
-                }
-            };
-
-            crate::ws::serve_ws_session(reader, write_half, ws_key, disp, auth, ws_guard).await;
+    let (auth, ws_guard) = match authenticate_ws(&state.disp, bearer, &headers, now_ms) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            return json_vec_response(StatusCode::UNAUTHORIZED, payload);
         }
-        ("GET", "/favicon.ico") => {
-            if !validate_host_and_origin(
-                mode,
-                bound_addr,
-                headers.host.as_deref(),
-                headers.origin.as_deref(),
-                false,
-            ) {
-                // best-effort: refuse foreign Host/Origin on favicon.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "403 Forbidden",
-                    "application/json",
-                    b"{\"error\":\"foreign host or origin refused\"}",
-                )
-                .await;
-                return;
-            }
-            // best-effort: silence browser favicon 404 probes.
-            let _ = write_empty_response(&mut write_half, "204 No Content").await;
-        }
-        ("GET", p) if is_spa_route(p) => {
-            if !validate_host_and_origin(
-                mode,
-                bound_addr,
-                headers.host.as_deref(),
-                headers.origin.as_deref(),
-                false,
-            ) {
-                // best-effort: refuse foreign Host or Origin on web UI.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "403 Forbidden",
-                    "application/json",
-                    b"{\"error\":\"foreign host or origin refused\"}",
-                )
-                .await;
-                return;
-            }
-            let raw_tok = query_param(query, "t").or_else(|| query_param(query, "token"));
-            if let Some(tok) = raw_tok {
-                let auth = match disp.tokens().authenticate_web_login(
-                    tok,
-                    now_ms,
-                    mode == ServerMode::LocalWeb,
-                ) {
-                    Ok(a) => a,
-                    Err(err) => {
-                        let status = if err.code == ErrorCode::Forbidden {
-                            "403 Forbidden"
-                        } else {
-                            "401 Unauthorized"
-                        };
-                        let payload = serde_json::to_vec(&err).unwrap_or_default();
-                        // best-effort: reject spent/invalid/non-web login token.
-                        let _ = write_http_response(
-                            &mut write_half,
-                            status,
-                            "application/json",
-                            &payload,
-                        )
-                        .await;
-                        return;
-                    }
-                };
-                let sid = match disp.web_sessions().create_session(auth, now_ms) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        let payload = serde_json::to_vec(&err).unwrap_or_default();
-                        // best-effort: report session creation error.
-                        let _ = write_http_response(
-                            &mut write_half,
-                            "500 Internal Server Error",
-                            "application/json",
-                            &payload,
-                        )
-                        .await;
-                        return;
-                    }
-                };
-                let fallback_next = (clean_path != "/" && clean_path != "/index.html")
-                    .then(|| clean_path.to_string());
-                let decoded_next = query_param(query, "next")
-                    .map(percent_decode)
-                    .or(fallback_next);
-                let next_loc = sanitize_next_path(decoded_next.as_deref());
-                // best-effort: issue HttpOnly SameSite=Strict cookie and strip token from URL.
-                let _ = write_session_redirect(&mut write_half, &sid, &next_loc, is_tls).await;
-                return;
-            }
+    };
 
-            if mode == ServerMode::LocalWeb {
-                let authed = headers.cookie.as_deref().is_some_and(|c| {
-                    disp.web_sessions()
-                        .authenticate_cookie_header(c, now_ms)
-                        .is_ok()
-                });
-                if !authed {
-                    let expired_html = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Yunta</title></head>\n<body><main><h1>Web session expired</h1><p>Run <code>yunta open</code> to start a new local web session.</p></main></body>\n</html>\n";
-                    let csp = build_web_csp(headers.host.as_deref(), is_tls);
-                    // best-effort: tell returning tab to run `yunta open` again.
-                    let _ = write_web_html_response(
-                        &mut write_half,
-                        "401 Unauthorized",
-                        &csp,
-                        expired_html.as_bytes(),
-                    )
-                    .await;
-                    return;
-                }
-            }
+    let ws_upgrade = match ws {
+        Ok(u) => u,
+        Err(rejection) => return rejection.into_response(),
+    };
 
-            let csp = build_web_csp(headers.host.as_deref(), is_tls);
-            let html = load_index_html(&csp);
-            // best-effort: serve web entry page with strict CSP.
-            let _ = write_web_html_response(&mut write_half, "200 OK", &csp, &html).await;
-        }
-        ("GET", "/boot.js" | "/surco.css" | "/pkg/yunta_web.js" | "/pkg/yunta_web_bg.wasm") => {
-            if !validate_host_and_origin(
-                mode,
-                bound_addr,
-                headers.host.as_deref(),
-                headers.origin.as_deref(),
-                false,
-            ) {
-                // best-effort: refuse foreign Host or Origin on static assets.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "403 Forbidden",
-                    "application/json",
-                    b"{\"error\":\"foreign host or origin refused\"}",
-                )
-                .await;
-                return;
-            }
-            if mode == ServerMode::LocalWeb {
-                let authed = headers.cookie.as_deref().is_some_and(|c| {
-                    disp.web_sessions()
-                        .authenticate_cookie_header(c, now_ms)
-                        .is_ok()
-                });
-                if !authed {
-                    // best-effort: require valid session cookie for local static assets.
-                    let _ = write_http_response(
-                        &mut write_half,
-                        "401 Unauthorized",
-                        "application/json",
-                        b"{\"error\":\"web session expired; run yunta open\"}",
-                    )
-                    .await;
-                    return;
-                }
-            }
-            if let Some(asset) = load_static_asset(clean_path) {
-                // best-effort: serve embedded or on-disk web asset.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "200 OK",
-                    asset.content_type,
-                    &asset.bytes,
-                )
-                .await;
+    let disp = Arc::clone(&state.disp);
+    ws_upgrade
+        .max_message_size(MAX_WS_PAYLOAD_BYTES)
+        .max_frame_size(MAX_WS_PAYLOAD_BYTES)
+        .on_upgrade(move |socket| async move {
+            crate::ws::serve_axum_ws(socket, disp, auth, ws_guard).await;
+        })
+}
+
+async fn handle_favicon(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn handle_healthz(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let health = json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "failed_webhooks": state.disp.outbox().total_failed_deliveries(),
+    });
+    json_vec_response(
+        StatusCode::OK,
+        serde_json::to_vec(&health).unwrap_or_default(),
+    )
+}
+
+async fn handle_metrics(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    if state
+        .disp
+        .policy()
+        .active_policy()
+        .is_some_and(|p| !p.metrics_allowed)
+    {
+        return json_bytes_response(
+            StatusCode::FORBIDDEN,
+            b"{\"error\":\"metrics disabled by organization policy\"}",
+        );
+    }
+    let text = state.disp.render_openmetrics();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/plain; version=0.0.4")
+        .body(Body::from(text))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn handle_jwks(State(state): State<HttpAppState>, uri: Uri, headers: HeaderMap) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let jwks = crate::gateway::GatewayState::jwks_json(state.disp.policy().keypair());
+    json_vec_response(
+        StatusCode::OK,
+        serde_json::to_vec(&jwks).unwrap_or_default(),
+    )
+}
+
+async fn handle_gateway_messages(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let Some(run_token) = extract_bearer(header_str(&headers, AUTHORIZATION)) else {
+        return json_bytes_response(
+            StatusCode::UNAUTHORIZED,
+            b"{\"error\":\"missing gateway run token\"}",
+        );
+    };
+    let now_ms = current_epoch_ms();
+    match state
+        .disp
+        .gateway()
+        .forward_request_stream(
+            state.disp.policy().keypair(),
+            run_token,
+            &body,
+            &headers,
+            now_ms,
+        )
+        .await
+    {
+        Ok(upstream) => {
+            let status = upstream.status;
+            let content_type = upstream.content_type.clone();
+            if upstream.is_sse {
+                let stream = upstream.into_usage_tracking_stream();
+                Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, content_type)
+                    .header(CACHE_CONTROL, "no-cache")
+                    .header("x-accel-buffering", "no")
+                    .body(Body::from_stream(stream))
+                    .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
             } else {
-                // best-effort: report missing web bundle asset.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "404 Not Found",
-                    "application/json",
-                    b"{\"error\":\"web bundle asset not built; run cargo xtask web\"}",
-                )
-                .await;
-            }
-        }
-        ("GET", "/healthz") if mode == ServerMode::Remote => {
-            let health = json!({
-                "ok": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "failed_webhooks": disp.outbox().total_failed_deliveries(),
-            });
-            let payload = serde_json::to_vec(&health).unwrap_or_default();
-            // best-effort: write health response before closing socket.
-            let _ =
-                write_http_response(&mut write_half, "200 OK", "application/json", &payload).await;
-        }
-        ("GET", "/metrics") if mode == ServerMode::Remote => {
-            if disp
-                .policy()
-                .active_policy()
-                .is_some_and(|p| !p.metrics_allowed)
-            {
-                // best-effort: notify caller that metrics are disabled by org policy.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "403 Forbidden",
-                    "application/json",
-                    b"{\"error\":\"metrics disabled by organization policy\"}",
-                )
-                .await;
-                return;
-            }
-            let text = disp.render_openmetrics();
-            // best-effort: write OpenMetrics payload before closing socket.
-            let _ = write_http_response(
-                &mut write_half,
-                "200 OK",
-                "text/plain; version=0.0.4",
-                text.as_bytes(),
-            )
-            .await;
-        }
-        ("GET", "/.well-known/jwks.json") if mode == ServerMode::Remote => {
-            let jwks = crate::gateway::GatewayState::jwks_json(disp.policy().keypair());
-            let payload = serde_json::to_vec(&jwks).unwrap_or_default();
-            // best-effort: write JWKS document before closing socket.
-            let _ =
-                write_http_response(&mut write_half, "200 OK", "application/json", &payload).await;
-        }
-        ("POST", "/gateway/messages") if mode == ServerMode::Remote => {
-            let bearer = extract_bearer(headers.auth.as_deref());
-            let Some(run_token) = bearer else {
-                // best-effort: return 401 when gateway run token is absent.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "401 Unauthorized",
-                    "application/json",
-                    b"{\"error\":\"missing gateway run token\"}",
-                )
-                .await;
-                return;
-            };
-            match disp
-                .gateway()
-                .forward_request(disp.policy().keypair(), run_token, &body, now_ms)
-                .await
-            {
-                Ok((code, upstream_body)) => {
-                    let status = if code == 200 {
-                        "200 OK".to_string()
-                    } else {
-                        format!("{code} Upstream")
-                    };
-                    // best-effort: relay upstream gateway response body to session.
-                    let _ = write_http_response(
-                        &mut write_half,
-                        &status,
-                        "application/json",
-                        &upstream_body,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    let status = match err.code {
-                        ErrorCode::Unauthenticated => "401 Unauthorized",
-                        ErrorCode::Forbidden | ErrorCode::Refused => "403 Forbidden",
-                        _ => "502 Bad Gateway",
-                    };
-                    let payload = serde_json::to_vec(&err).unwrap_or_default();
-                    // best-effort: write structured gateway rejection before closing.
-                    let _ =
-                        write_http_response(&mut write_half, status, "application/json", &payload)
-                            .await;
-                }
-            }
-        }
-        ("POST", "/rpc") => {
-            let bearer = extract_bearer(headers.auth.as_deref());
-            let using_cookie =
-                mode == ServerMode::LocalWeb || (bearer.is_none() && headers.cookie.is_some());
-            let require_origin = mode == ServerMode::LocalWeb || using_cookie;
-            if !validate_host_and_origin(
-                mode,
-                bound_addr,
-                headers.host.as_deref(),
-                headers.origin.as_deref(),
-                require_origin,
-            ) {
-                // best-effort: refuse cross-origin browser requests to /rpc.
-                let _ = write_http_response(
-                    &mut write_half,
-                    "403 Forbidden",
-                    "application/json",
-                    b"{\"error\":\"foreign host or origin refused\"}",
-                )
-                .await;
-                return;
-            }
-
-            let (auth, surface) = if using_cookie {
-                let cookie_hdr = headers.cookie.as_deref().unwrap_or("");
-                match disp
-                    .web_sessions()
-                    .authenticate_cookie_header(cookie_hdr, now_ms)
+                match upstream
+                    .collect_bytes_bounded(MAX_GATEWAY_BUFFERED_BODY_BYTES)
+                    .await
                 {
-                    Ok((_, ctx)) => (ctx, Surface::Web),
+                    Ok(bytes) => Response::builder()
+                        .status(status)
+                        .header(CONTENT_TYPE, content_type)
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response()),
                     Err(err) => {
-                        let err_resp = RpcResponse::err(RpcId::Number(0), err);
-                        let payload = serde_json::to_vec(&err_resp).unwrap_or_default();
-                        // best-effort: write 401 session error before closing.
-                        let _ = write_http_response(
-                            &mut write_half,
-                            "401 Unauthorized",
-                            "application/json",
-                            &payload,
-                        )
-                        .await;
-                        return;
+                        let payload = serde_json::to_vec(&err).unwrap_or_default();
+                        json_vec_response(StatusCode::BAD_GATEWAY, payload)
                     }
                 }
-            } else {
-                let surface = parse_surface(headers.surface.as_deref());
-                let Some(raw_token) = bearer else {
-                    let err_resp = RpcResponse::err(
-                        RpcId::Number(0),
-                        ProtocolError::new(
-                            ErrorCode::Unauthenticated,
-                            Some("missing_token"),
-                            "provide `Authorization: Bearer <token>`",
-                        ),
-                    );
-                    let payload = serde_json::to_vec(&err_resp).unwrap_or_default();
-                    // best-effort: write 401 response before closing.
-                    let _ = write_http_response(
-                        &mut write_half,
-                        "401 Unauthorized",
-                        "application/json",
-                        &payload,
-                    )
-                    .await;
-                    return;
-                };
-                match disp.tokens().authenticate(raw_token, now_ms) {
-                    Ok(ctx) => (ctx, surface),
-                    Err(err) => {
-                        let err_resp = RpcResponse::err(RpcId::Number(0), err);
-                        let payload = serde_json::to_vec(&err_resp).unwrap_or_default();
-                        // best-effort: write 401 error response before closing.
-                        let _ = write_http_response(
-                            &mut write_half,
-                            "401 Unauthorized",
-                            "application/json",
-                            &payload,
-                        )
-                        .await;
-                        return;
-                    }
-                }
-            };
-
-            let resp = match parse_frame(&body) {
-                Ok(RpcFrame::Request(req)) => {
-                    if let Some(m) = Method::parse(&req.method) {
-                        if let Err(err) = auth.authorize(m) {
-                            disp.audit().record(
-                                now_ms,
-                                &auth.actor_id,
-                                auth.role,
-                                surface,
-                                &req.method,
-                                false,
-                                Some(err.code),
-                                err.rule.clone(),
-                            );
-                            RpcResponse::err(req.id, err)
-                        } else {
-                            disp.handle_with_auth(req, surface, &auth).await
-                        }
-                    } else {
-                        disp.handle_with_auth(req, surface, &auth).await
-                    }
-                }
-                Ok(_) => RpcResponse::err(
-                    RpcId::Number(0),
-                    ProtocolError::invalid(
-                        "expected_request",
-                        "POST /rpc expects a JSON-RPC request",
-                    ),
-                ),
-                Err(err) => RpcResponse::err(RpcId::Number(0), err),
-            };
-            let payload = serde_json::to_vec(&resp).unwrap_or_default();
-            // best-effort: write RPC response before closing connection.
-            let _ =
-                write_http_response(&mut write_half, "200 OK", "application/json", &payload).await;
+            }
         }
-        _ => {
-            // best-effort: write 404 for unknown HTTP path.
-            let _ = write_http_response(
-                &mut write_half,
-                "404 Not Found",
-                "application/json",
-                b"{\"error\":\"not found\"}",
-            )
-            .await;
+        Err(err) => {
+            let status = match err.code {
+                ErrorCode::Invalid => StatusCode::BAD_REQUEST,
+                ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+                ErrorCode::Forbidden | ErrorCode::Refused => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            let payload = serde_json::to_vec(&err).unwrap_or_default();
+            json_vec_response(status, payload)
         }
     }
+}
+
+async fn handle_rpc(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if has_invalid_host_or_origin(&headers) {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid or duplicate host or origin header\"}",
+        );
+    }
+    let bearer = extract_bearer(header_str(&headers, AUTHORIZATION));
+    let cookie_hdr = collect_cookie_header(&headers);
+    let using_cookie =
+        state.mode == ServerMode::LocalWeb || (bearer.is_none() && cookie_hdr.is_some());
+    let require_origin = state.mode == ServerMode::LocalWeb || using_cookie;
+    let host = extract_request_host(&headers, &uri);
+    let origin = header_str(&headers, ORIGIN);
+
+    if !validate_host_and_origin(
+        state.mode,
+        state.bound_addr,
+        effective_is_tls(&state, &headers),
+        host.as_deref(),
+        origin,
+        require_origin,
+    ) {
+        return json_bytes_response(
+            StatusCode::FORBIDDEN,
+            b"{\"error\":\"foreign host or origin refused\"}",
+        );
+    }
+
+    let now_ms = current_epoch_ms();
+    let (auth, surface) = if using_cookie {
+        let cookie_str = cookie_hdr.as_deref().unwrap_or("");
+        match state
+            .disp
+            .web_sessions()
+            .authenticate_cookie_header(cookie_str, now_ms)
+        {
+            Ok((_, ctx)) => (ctx, Surface::Web),
+            Err(err) => {
+                let err_resp = RpcResponse::err(RpcId::Number(0), err);
+                return json_vec_response(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::to_vec(&err_resp).unwrap_or_default(),
+                );
+            }
+        }
+    } else {
+        let surface = parse_surface(header_str(&headers, "x-yunta-surface"));
+        let Some(raw_token) = bearer else {
+            let err_resp = RpcResponse::err(
+                RpcId::Number(0),
+                ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("missing_token"),
+                    "provide `Authorization: Bearer <token>`",
+                ),
+            );
+            return json_vec_response(
+                StatusCode::UNAUTHORIZED,
+                serde_json::to_vec(&err_resp).unwrap_or_default(),
+            );
+        };
+        match state.disp.tokens().authenticate(raw_token, now_ms) {
+            Ok(ctx) => (ctx, surface),
+            Err(err) => {
+                let err_resp = RpcResponse::err(RpcId::Number(0), err);
+                return json_vec_response(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::to_vec(&err_resp).unwrap_or_default(),
+                );
+            }
+        }
+    };
+
+    let resp = match parse_frame(&body) {
+        Ok(RpcFrame::Request(req)) => state.disp.handle_with_auth(req, surface, &auth).await,
+        Ok(_) => RpcResponse::err(
+            RpcId::Number(0),
+            ProtocolError::invalid("expected_request", "POST /rpc expects a JSON-RPC request"),
+        ),
+        Err(err) => RpcResponse::err(RpcId::Number(0), err),
+    };
+    json_vec_response(
+        StatusCode::OK,
+        serde_json::to_vec(&resp).unwrap_or_default(),
+    )
+}
+
+async fn handle_static_asset(
+    State(state): State<HttpAppState>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    let now_ms = current_epoch_ms();
+    if state.mode == ServerMode::LocalWeb {
+        let authed = collect_cookie_header(&headers).is_some_and(|c| {
+            state
+                .disp
+                .web_sessions()
+                .authenticate_cookie_header(&c, now_ms)
+                .is_ok()
+        });
+        if !authed {
+            return json_bytes_response(
+                StatusCode::UNAUTHORIZED,
+                b"{\"error\":\"web session expired; run yunta open\"}",
+            );
+        }
+    }
+    if let Some(asset) = load_static_asset(uri.path()) {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, asset.content_type)
+            .body(Body::from(asset.bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        json_bytes_response(
+            StatusCode::NOT_FOUND,
+            b"{\"error\":\"web bundle asset not built; run cargo xtask web\"}",
+        )
+    }
+}
+
+async fn handle_fallback(
+    State(state): State<HttpAppState>,
+    method: HttpMethod,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+        return resp;
+    }
+    let clean_path = uri.path();
+    if method != HttpMethod::GET || !is_spa_route(clean_path) {
+        return not_found_response();
+    }
+
+    let query = uri.query().unwrap_or("");
+    let now_ms = current_epoch_ms();
+    let host = extract_request_host(&headers, &uri);
+    let is_tls = effective_is_tls(&state, &headers);
+
+    let raw_tok = query_param(query, "t").or_else(|| query_param(query, "token"));
+    if let Some(tok) = raw_tok {
+        let auth = match state.disp.tokens().authenticate_web_login(
+            tok,
+            now_ms,
+            state.mode == ServerMode::LocalWeb,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                let status = if err.code == ErrorCode::Forbidden {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                let payload = serde_json::to_vec(&err).unwrap_or_default();
+                return json_vec_response(status, payload);
+            }
+        };
+        let sid = match state.disp.web_sessions().create_session(auth, now_ms) {
+            Ok(s) => s,
+            Err(err) => {
+                let payload = serde_json::to_vec(&err).unwrap_or_default();
+                return json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload);
+            }
+        };
+        let fallback_next =
+            (clean_path != "/" && clean_path != "/index.html").then(|| clean_path.to_string());
+        let decoded_next = query_param(query, "next")
+            .map(percent_decode)
+            .or(fallback_next);
+        let next_loc = sanitize_next_path(decoded_next.as_deref());
+        let secure_attr = if is_tls { "; Secure" } else { "" };
+        let cookie_val = format!(
+            "{WEB_SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict{secure_attr}; Path=/"
+        );
+        return Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(LOCATION, next_loc)
+            .header(SET_COOKIE, cookie_val)
+            .header(CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    if state.mode == ServerMode::LocalWeb {
+        let authed = collect_cookie_header(&headers).is_some_and(|c| {
+            state
+                .disp
+                .web_sessions()
+                .authenticate_cookie_header(&c, now_ms)
+                .is_ok()
+        });
+        if !authed {
+            let expired_html = "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Yunta</title></head>\n<body><main><h1>Web session expired</h1><p>Run <code>yunta open</code> to start a new local web session.</p></main></body>\n</html>\n";
+            let csp = build_web_csp(host.as_deref(), is_tls);
+            return html_csp_response(StatusCode::UNAUTHORIZED, &csp, expired_html.as_bytes());
+        }
+    }
+
+    let csp = build_web_csp(host.as_deref(), is_tls);
+    let html = load_index_html(&csp);
+    html_csp_response(StatusCode::OK, &csp, &html)
+}
+
+fn check_common_host_origin(
+    state: &HttpAppState,
+    headers: &HeaderMap,
+    uri: &Uri,
+    require_origin: bool,
+) -> Option<Response> {
+    if has_invalid_host_or_origin(headers) {
+        return Some(json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid or duplicate host or origin header\"}",
+        ));
+    }
+    let host = extract_request_host(headers, uri);
+    let origin = header_str(headers, ORIGIN);
+    if !validate_host_and_origin(
+        state.mode,
+        state.bound_addr,
+        effective_is_tls(state, headers),
+        host.as_deref(),
+        origin,
+        require_origin,
+    ) {
+        return Some(json_bytes_response(
+            StatusCode::FORBIDDEN,
+            b"{\"error\":\"foreign host or origin refused\"}",
+        ));
+    }
+    None
+}
+
+fn effective_is_tls(state: &HttpAppState, headers: &HeaderMap) -> bool {
+    if state.mode == ServerMode::LocalWeb {
+        return false;
+    }
+    state.tls_enabled
+        || header_str(headers, "x-forwarded-proto")
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
 fn authenticate_ws(
     disp: &Arc<Dispatcher>,
-    mode: ServerMode,
-    headers: &HttpHeaders,
+    bearer: Option<&str>,
+    headers: &HeaderMap,
     now_ms: i64,
 ) -> Result<(AuthContext, Option<crate::auth::WebSocketSessionGuard>), ProtocolError> {
-    if let Some(cookie_hdr) = headers.cookie.as_deref() {
-        if let Ok((sess_hash, auth)) = disp
-            .web_sessions()
-            .authenticate_cookie_header(cookie_hdr, now_ms)
-        {
-            let guard = disp.web_sessions().track_ws(sess_hash);
-            return Ok((auth, guard));
-        }
+    if let Some(raw_token) = bearer {
+        let auth = disp.tokens().authenticate(raw_token, now_ms)?;
+        return Ok((auth, None));
     }
-    if mode == ServerMode::Remote {
-        if let Some(bearer) = extract_bearer(headers.auth.as_deref()) {
-            let auth = disp.tokens().authenticate(bearer, now_ms)?;
-            return Ok((auth, None));
-        }
+    if let Some(cookie_hdr) = collect_cookie_header(headers) {
+        let (sess_hash, auth) = disp
+            .web_sessions()
+            .authenticate_cookie_header(&cookie_hdr, now_ms)?;
+        let guard = disp.web_sessions().track_ws(sess_hash);
+        return Ok((auth, guard));
     }
     Err(ProtocolError::new(
         ErrorCode::Unauthenticated,
         Some("missing_web_session"),
         "web session missing or expired; run `yunta open` to authenticate",
     ))
+}
+
+fn has_invalid_host_or_origin(headers: &HeaderMap) -> bool {
+    let host_vals: Vec<_> = headers.get_all(HOST).iter().collect();
+    if host_vals.len() > 1 || host_vals.iter().any(|v| v.to_str().is_err()) {
+        return true;
+    }
+    let origin_vals: Vec<_> = headers.get_all(ORIGIN).iter().collect();
+    origin_vals.len() > 1 || origin_vals.iter().any(|v| v.to_str().is_err())
+}
+
+fn extract_request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    if let Some(h) = header_str(headers, HOST) {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    uri.authority().map(|a| a.as_str().to_string())
+}
+
+fn collect_cookie_header(headers: &HeaderMap) -> Option<String> {
+    let mut joined = String::new();
+    for val in headers.get_all(COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if !joined.is_empty() {
+                joined.push_str("; ");
+            }
+            joined.push_str(s);
+        }
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn header_str<K: axum::http::header::AsHeaderName>(headers: &HeaderMap, key: K) -> Option<&str> {
+    headers.get(key).and_then(|v| v.to_str().ok())
 }
 
 fn extract_bearer(auth_header: Option<&str>) -> Option<&str> {
@@ -782,6 +918,7 @@ fn parse_surface(surface_header: Option<&str>) -> Surface {
 fn validate_host_and_origin(
     mode: ServerMode,
     bound_addr: SocketAddr,
+    tls_enabled: bool,
     host: Option<&str>,
     origin: Option<&str>,
     require_origin: bool,
@@ -805,43 +942,59 @@ fn validate_host_and_origin(
             }
             None => !require_origin,
         }
-    } else if bound_addr.ip().is_loopback() {
-        let Some(h) = host else {
-            return false;
-        };
-        let lower = h.trim().to_ascii_lowercase();
-        let expected_ip = format!("127.0.0.1:{port}");
-        let expected_localhost = format!("localhost:{port}");
-        let expected_v6 = format!("[::1]:{port}");
-        if lower != expected_ip && lower != expected_localhost && lower != expected_v6 {
-            return false;
-        }
-        match origin {
-            Some(o) => {
-                let lower_o = o.trim().to_ascii_lowercase();
-                lower_o == format!("http://{expected_ip}")
-                    || lower_o == format!("http://{expected_localhost}")
-                    || lower_o == format!("https://{expected_ip}")
-                    || lower_o == format!("https://{expected_localhost}")
-            }
-            None => !require_origin,
-        }
     } else {
+        // Remote mode allows any valid Host (including reverse-proxy domains even when
+        // listening on a loopback address) and strictly validates Origin against Host
+        // whenever Origin is present or browser-cookie CSRF protection requires it.
         match origin {
             Some(o) => {
                 let Some(h) = host else {
                     return false;
                 };
-                let stripped = o
-                    .trim()
-                    .strip_prefix("https://")
-                    .or_else(|| o.trim().strip_prefix("http://"))
-                    .unwrap_or("");
-                stripped.eq_ignore_ascii_case(h.trim())
+                let trimmed_origin = o.trim();
+                let stripped = if tls_enabled {
+                    trimmed_origin.strip_prefix("https://").unwrap_or("")
+                } else {
+                    trimmed_origin
+                        .strip_prefix("https://")
+                        .or_else(|| trimmed_origin.strip_prefix("http://"))
+                        .unwrap_or("")
+                };
+                !stripped.is_empty() && stripped.eq_ignore_ascii_case(h.trim())
             }
             None => !require_origin,
         }
     }
+}
+
+fn json_bytes_response(status: StatusCode, body: &'static [u8]) -> Response {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn json_vec_response(status: StatusCode, body: Vec<u8>) -> Response {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn html_csp_response(status: StatusCode, csp: &str, body: &[u8]) -> Response {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CONTENT_SECURITY_POLICY, csp)
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from(body.to_vec()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn not_found_response() -> Response {
+    json_bytes_response(StatusCode::NOT_FOUND, b"{\"error\":\"not found\"}")
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -891,57 +1044,4 @@ fn current_epoch_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
         .unwrap_or(0)
-}
-
-async fn write_session_redirect(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    session_id: &str,
-    location: &str,
-    secure: bool,
-) -> std::io::Result<()> {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    let head = format!(
-        "HTTP/1.1 303 See Other\r\nLocation: {location}\r\nSet-Cookie: {WEB_SESSION_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict{secure_attr}; Path=/\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    writer.write_all(head.as_bytes()).await?;
-    writer.flush().await
-}
-
-async fn write_empty_response(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    status: &str,
-) -> std::io::Result<()> {
-    let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    writer.write_all(head.as_bytes()).await?;
-    writer.flush().await
-}
-
-async fn write_web_html_response(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    status: &str,
-    csp: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: {csp}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    writer.write_all(head.as_bytes()).await?;
-    writer.write_all(body).await?;
-    writer.flush().await
-}
-
-async fn write_http_response(
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    writer.write_all(head.as_bytes()).await?;
-    writer.write_all(body).await?;
-    writer.flush().await
 }

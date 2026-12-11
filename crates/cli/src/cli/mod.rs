@@ -17,12 +17,12 @@ pub use self::args::{
     DeploymentOutcomeArg, GraphFormat, KeyValue, RoleArg, ScheduleCatchupArg, ScheduleOverlapArg,
     TokenPurposeArg, WorkflowShape,
 };
-#[cfg(unix)]
-pub use self::ops::BridgeTarget;
 pub use self::ops::{
     AuditAction, ConfigAction, DaemonAction, PackAction, PolicyAction, ProjectAction,
     ProviderAction, ScheduleAction, TokenAction, WebhookAction,
 };
+#[cfg(unix)]
+pub use self::ops::{BridgeTarget, DaemonStartArgs};
 pub use self::platform::{
     AdoptionAction, DeploymentAction, IngestAction, InitiativeAction, KnowledgeAction,
     LearningAction, MergeQueueAction, MetricsAction, WorkspaceAction,

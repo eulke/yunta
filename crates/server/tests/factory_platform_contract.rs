@@ -117,11 +117,8 @@ async fn setup_platform_server() -> (
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let dispatcher = Arc::new(Dispatcher::new(
-        engine,
-        data.join("daemon.sock"),
-        "admin".into(),
-    ));
+    let dispatcher =
+        Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     let admin_tok = dispatcher
         .tokens()
         .create(&TokenCreateParams {

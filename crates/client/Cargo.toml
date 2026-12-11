@@ -10,7 +10,7 @@ description = "Transport-free Yunta protocol client core with optional Unix-sock
 [features]
 default = []
 socket = ["dep:serde", "dep:serde_json", "dep:tokio"]
-https = ["dep:serde", "dep:serde_json", "dep:tokio"]
+https = ["dep:reqwest", "dep:serde", "dep:serde_json", "dep:tokio"]
 browser = [
     "dep:serde",
     "dep:serde_json",
@@ -21,6 +21,7 @@ browser = [
 
 [dependencies]
 yunta-protocol.workspace = true
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

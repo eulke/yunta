@@ -93,11 +93,7 @@ fn setup_repo() -> (TempDir, Arc<Dispatcher>) {
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let disp = Arc::new(Dispatcher::new(
-        engine,
-        data.join("daemon.sock"),
-        "admin".into(),
-    ));
+    let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
     (tmp, disp)
 }
 

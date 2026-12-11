@@ -120,11 +120,8 @@ nodes:
                 &ExpectedRevision::Absent,
             )
             .unwrap();
-        let dispatcher = Arc::new(Dispatcher::new(
-            engine.clone(),
-            sock.clone(),
-            "alice".to_string(),
-        ));
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
         let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
         (daemon, engine, forge)
     }

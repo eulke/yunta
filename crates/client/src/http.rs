@@ -1,12 +1,12 @@
-//! Cross-platform HTTP/1.1 JSON-RPC 2.0 transport with bearer authentication
-//! for [`crate::core::ClientCore`].
+//! Cross-platform HTTP/HTTPS JSON-RPC 2.0 transport with TLS 1.3 (`rustls`),
+//! connection pooling, and bearer authentication for [`crate::core::ClientCore`].
 //!
-//! Works identically on macOS, Linux, and Windows over TCP without platform-specific
+//! Works identically on macOS, Linux, and Windows over TCP/TLS without platform-specific
 //! socket dependencies.
 
+use std::time::Duration;
+
 use serde::{de::DeserializeOwned, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{Capability, InitializeResult};
 use yunta_protocol::rpc::{parse_frame, RpcFrame};
@@ -14,18 +14,29 @@ use yunta_protocol::views::RunViewSurface;
 
 use crate::core::ClientCore;
 
-/// Cross-platform HTTP JSON-RPC 2.0 client talking to a remote Yunta server.
+/// TCP/TLS connect timeout in seconds for remote server HTTP clients.
+const DEFAULT_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Per-request timeout in seconds for remote JSON-RPC HTTP calls.
+const DEFAULT_HTTP_REQUEST_TIMEOUT_SECS: u64 = 60;
+
+/// Cross-platform HTTP/HTTPS JSON-RPC 2.0 client talking to a remote Yunta server.
 pub struct HttpClient {
     core: ClientCore,
-    endpoint: String,
+    base_url: String,
     bearer_token: String,
     surface_header: &'static str,
     capabilities: Vec<Capability>,
+    http: reqwest::Client,
 }
 
 impl HttpClient {
-    /// Connects to `endpoint` (either `host:port` or `http://host:port`),
+    /// Connects to `endpoint` (`https://host:port`, `http://host:port`, or bare `host:port`),
     /// authenticates with `bearer_token`, and completes the `initialize` handshake.
+    ///
+    /// Preserves `https://` strictly without ever downgrading to cleartext. When
+    /// `YUNTA_CA_CERT` points to a PEM certificate bundle, it is trusted as an
+    /// additional root CA for enterprise or self-signed deployments.
     pub async fn connect(
         endpoint: &str,
         bearer_token: &str,
@@ -33,14 +44,61 @@ impl HttpClient {
         client_version: &str,
         surface: RunViewSurface,
     ) -> Result<Self, ProtocolError> {
-        let host_port = normalize_endpoint(endpoint);
+        let ca_pem = load_env_pem("YUNTA_CA_CERT").await?;
+        let client_identity_pem = load_env_pem("YUNTA_CLIENT_IDENTITY_PEM").await?;
+        Self::connect_with_tls_pem(
+            endpoint,
+            bearer_token,
+            ca_pem.as_deref(),
+            client_identity_pem.as_deref(),
+            client_name,
+            client_version,
+            surface,
+        )
+        .await
+    }
+
+    /// Connects to an HTTPS `endpoint` trusting an additional PEM root certificate `ca_pem`.
+    pub async fn connect_with_ca_pem(
+        endpoint: &str,
+        bearer_token: &str,
+        ca_pem: &[u8],
+        client_name: &str,
+        client_version: &str,
+        surface: RunViewSurface,
+    ) -> Result<Self, ProtocolError> {
+        Self::connect_with_tls_pem(
+            endpoint,
+            bearer_token,
+            Some(ca_pem),
+            None,
+            client_name,
+            client_version,
+            surface,
+        )
+        .await
+    }
+
+    /// Connects to `endpoint` with optional custom root CA PEM and optional mTLS client identity PEM.
+    pub async fn connect_with_tls_pem(
+        endpoint: &str,
+        bearer_token: &str,
+        ca_pem: Option<&[u8]>,
+        client_identity_pem: Option<&[u8]>,
+        client_name: &str,
+        client_version: &str,
+        surface: RunViewSurface,
+    ) -> Result<Self, ProtocolError> {
+        let base_url = normalize_base_url(endpoint)?;
+        let http = build_http_client(ca_pem, client_identity_pem)?;
         let surface_header = surface_wire_name(surface);
         let mut client = Self {
             core: ClientCore::new(client_name, client_version, surface),
-            endpoint: host_port,
+            base_url,
             bearer_token: bearer_token.to_string(),
             surface_header,
             capabilities: Vec::new(),
+            http,
         };
         let init_req = client.core.build_initialize()?;
         let init_resp = client.send_raw(init_req).await?;
@@ -53,6 +111,12 @@ impl HttpClient {
     /// Server capabilities negotiated during `initialize`.
     pub fn capabilities(&self) -> &[Capability] {
         &self.capabilities
+    }
+
+    /// Returns the normalized base URL (`https://...` or `http://...`).
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     /// Calls `method` with typed `params` and deserializes the typed response `R`.
@@ -81,37 +145,46 @@ impl HttpClient {
 
     /// Queries `GET /healthz` on the remote server and returns the parsed JSON body.
     pub async fn get_healthz(&self) -> Result<serde_json::Value, ProtocolError> {
-        let (_, body) = self.raw_get("/healthz").await?;
+        let (status, body) = self.raw_get("/healthz").await?;
+        if !(200..300).contains(&status) {
+            return Err(map_http_status_error(status, &body));
+        }
         serde_json::from_slice(&body)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("decode"), e.to_string()))
     }
 
     /// Queries `GET /metrics` on the remote server and returns the OpenMetrics text payload.
     pub async fn get_metrics(&self) -> Result<String, ProtocolError> {
-        let (_, body) = self.raw_get("/metrics").await?;
+        let (status, body) = self.raw_get("/metrics").await?;
+        if !(200..300).contains(&status) {
+            return Err(map_http_status_error(status, &body));
+        }
         String::from_utf8(body)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("utf8"), e.to_string()))
     }
 
     async fn raw_get(&self, path: &str) -> Result<(u16, Vec<u8>), ProtocolError> {
-        let mut stream = TcpStream::connect(&self.endpoint).await.map_err(|e| {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.http.get(&url);
+        if !self.bearer_token.is_empty() {
+            req = req.bearer_auth(&self.bearer_token);
+        }
+        let resp = req.send().await.map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("server_unreachable"),
-                format!("cannot connect to server `{}`: {e}", self.endpoint),
+                format!("cannot reach server `{}`: {e}", self.base_url),
             )
         })?;
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            self.endpoint
-        );
-        stream.write_all(req.as_bytes()).await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_write"), e.to_string())
-        })?;
-        stream.flush().await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_flush"), e.to_string())
-        })?;
-        read_http_response(stream).await
+        let status = resp.status().as_u16();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| {
+                ProtocolError::new(ErrorCode::Unavailable, Some("http_body"), e.to_string())
+            })?
+            .to_vec();
+        Ok((status, body))
     }
 
     async fn send_raw(
@@ -120,33 +193,36 @@ impl HttpClient {
     ) -> Result<serde_json::Value, ProtocolError> {
         let body = serde_json::to_vec(&req)
             .map_err(|e| ProtocolError::invalid("serialize_request", e.to_string()))?;
-        let mut stream = TcpStream::connect(&self.endpoint).await.map_err(|e| {
+        let url = format!("{}/rpc", self.base_url);
+        let mut builder = self
+            .http
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header("x-yunta-surface", self.surface_header)
+            .body(body);
+        if !self.bearer_token.is_empty() {
+            builder = builder.bearer_auth(&self.bearer_token);
+        }
+        let resp = builder.send().await.map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Unavailable,
                 Some("server_unreachable"),
-                format!("cannot connect to server `{}`: {e}", self.endpoint),
+                format!("cannot connect to server `{}`: {e}", self.base_url),
             )
         })?;
-        let head = format!(
-            "POST /rpc HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAuthorization: Bearer {}\r\nX-Yunta-Surface: {}\r\nConnection: close\r\n\r\n",
-            self.endpoint,
-            body.len(),
-            self.bearer_token,
-            self.surface_header,
-        );
-        stream.write_all(head.as_bytes()).await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_write"), e.to_string())
-        })?;
-        stream.write_all(&body).await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_write"), e.to_string())
-        })?;
-        stream.flush().await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_flush"), e.to_string())
+        let status = resp.status().as_u16();
+        let resp_body = resp.bytes().await.map_err(|e| {
+            ProtocolError::new(ErrorCode::Unavailable, Some("http_body"), e.to_string())
         })?;
 
-        let (_status, resp_body) = read_http_response(stream).await?;
+        if let Ok(RpcFrame::Response(rpc_resp)) = parse_frame(&resp_body) {
+            return ClientCore::unwrap_response(rpc_resp);
+        }
+        if !(200..300).contains(&status) {
+            return Err(map_http_status_error(status, &resp_body));
+        }
         match parse_frame(&resp_body)? {
-            RpcFrame::Response(resp) => ClientCore::unwrap_response(resp),
+            RpcFrame::Response(rpc_resp) => ClientCore::unwrap_response(rpc_resp),
             _ => Err(ProtocolError::new(
                 ErrorCode::Internal,
                 Some("unexpected_frame"),
@@ -156,64 +232,101 @@ impl HttpClient {
     }
 }
 
-async fn read_http_response(stream: TcpStream) -> Result<(u16, Vec<u8>), ProtocolError> {
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader.read_line(&mut status_line).await.map_err(|e| {
-        ProtocolError::new(ErrorCode::Unavailable, Some("http_read"), e.to_string())
-    })?;
-    if n == 0 {
-        return Err(ProtocolError::new(
-            ErrorCode::Unavailable,
-            Some("server_closed"),
-            "server closed HTTP connection before replying",
-        ));
-    }
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(500);
-
-    let mut content_length: Option<usize> = None;
-    loop {
-        let mut line = String::new();
-        let bytes = reader.read_line(&mut line).await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_read"), e.to_string())
-        })?;
-        if bytes == 0 || line.trim().is_empty() {
-            break;
-        }
-        if let Some((k, v)) = line.trim().split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().ok();
-            }
-        }
-    }
-
-    let body = if let Some(len) = content_length {
-        let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_body"), e.to_string())
-        })?;
-        buf
-    } else {
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).await.map_err(|e| {
-            ProtocolError::new(ErrorCode::Unavailable, Some("http_body"), e.to_string())
-        })?;
-        buf
+async fn load_env_pem(var_name: &str) -> Result<Option<Vec<u8>>, ProtocolError> {
+    let Ok(raw_path) = std::env::var(var_name) else {
+        return Ok(None);
     };
-    Ok((status_code, body))
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bytes = tokio::fs::read(trimmed).await.map_err(|err| {
+        ProtocolError::invalid(
+            "tls_pem_io",
+            format!("cannot read `{var_name}` file `{trimmed}`: {err}"),
+        )
+    })?;
+    Ok(Some(bytes))
 }
 
-fn normalize_endpoint(raw: &str) -> String {
-    let stripped = raw
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| raw.trim().strip_prefix("https://"))
-        .unwrap_or(raw.trim());
-    stripped.trim_end_matches('/').to_string()
+fn build_http_client(
+    ca_pem: Option<&[u8]>,
+    client_identity_pem: Option<&[u8]>,
+) -> Result<reqwest::Client, ProtocolError> {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(DEFAULT_HTTP_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(DEFAULT_HTTP_REQUEST_TIMEOUT_SECS))
+        .min_tls_version(reqwest::tls::Version::TLS_1_3)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some(pem) = ca_pem {
+        let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|err| {
+            ProtocolError::invalid(
+                "invalid_ca_cert",
+                format!("invalid root CA PEM bundle: {err}"),
+            )
+        })?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    if let Some(id_pem) = client_identity_pem {
+        let identity = reqwest::Identity::from_pem(id_pem).map_err(|err| {
+            ProtocolError::invalid(
+                "invalid_client_identity",
+                format!("invalid mTLS client identity PEM: {err}"),
+            )
+        })?;
+        builder = builder.identity(identity);
+    }
+    builder.build().map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("http_client_init"),
+            format!("failed to initialize HTTP/TLS client: {err}"),
+        )
+    })
+}
+
+fn map_http_status_error(status: u16, body: &[u8]) -> ProtocolError {
+    let text = String::from_utf8_lossy(body).trim().to_string();
+    let msg = if text.is_empty() {
+        format!("remote server returned HTTP {status}")
+    } else {
+        format!("remote server returned HTTP {status}: {text}")
+    };
+    let code = match status {
+        401 => ErrorCode::Unauthenticated,
+        403 => ErrorCode::Forbidden,
+        400 | 413 => ErrorCode::Invalid,
+        404 => ErrorCode::NotFound,
+        409 => ErrorCode::Conflict,
+        _ => ErrorCode::Unavailable,
+    };
+    ProtocolError::new(code, Some("http_status"), msg)
+}
+
+fn normalize_base_url(raw: &str) -> Result<String, ProtocolError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(ProtocolError::invalid(
+            "invalid_server_url",
+            "remote server endpoint cannot be empty",
+        ));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") {
+            return Ok(format!("https://{rest}"));
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            return Ok(format!("http://{rest}"));
+        }
+        return Err(ProtocolError::invalid(
+            "unsupported_scheme",
+            format!("unsupported server URL scheme `{trimmed}`; expected `https://` or `http://`"),
+        ));
+    }
+    Ok(format!("http://{trimmed}"))
 }
 
 const fn surface_wire_name(surface: RunViewSurface) -> &'static str {
@@ -233,15 +346,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_endpoint_strips_scheme_and_trailing_slash() {
+    fn normalize_base_url_preserves_https_and_normalizes_bare_host_port() {
         assert_eq!(
-            normalize_endpoint("http://127.0.0.1:8443/"),
-            "127.0.0.1:8443"
+            normalize_base_url("http://127.0.0.1:8443/").ok().as_deref(),
+            Some("http://127.0.0.1:8443")
         );
         assert_eq!(
-            normalize_endpoint("https://yunta.internal:9443"),
-            "yunta.internal:9443"
+            normalize_base_url("https://yunta.internal:9443/")
+                .ok()
+                .as_deref(),
+            Some("https://yunta.internal:9443")
         );
-        assert_eq!(normalize_endpoint("127.0.0.1:8080"), "127.0.0.1:8080");
+        assert_eq!(
+            normalize_base_url("HTTPS://yunta.internal:9443/")
+                .ok()
+                .as_deref(),
+            Some("https://yunta.internal:9443")
+        );
+        assert_eq!(
+            normalize_base_url("127.0.0.1:8080").ok().as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert!(normalize_base_url("ftp://yunta.internal:21").is_err());
+        assert!(normalize_base_url("   ").is_err());
     }
 }

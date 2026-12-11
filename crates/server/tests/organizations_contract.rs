@@ -126,11 +126,8 @@ fn setup_org_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let disp = Arc::new(Dispatcher::new(
-        engine,
-        data.join("daemon.sock"),
-        "local-user".into(),
-    ));
+    let disp =
+        Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "local-user".into()).unwrap());
     (tmp, forge, disp)
 }
 

@@ -25,7 +25,6 @@ use yunta_protocol::rpc::{RpcId, RpcRequest};
 use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
-use yunta_server::ws::ws_accept_key;
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -62,14 +61,11 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
     let forge = Arc::new(InMemoryForge::new());
     let engine =
         Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
-    let disp = Arc::new(Dispatcher::new(
-        engine,
-        data.join("daemon.sock"),
-        "admin".into(),
-    ));
-    let srv = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
-        .await
-        .unwrap();
+    let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
+    let srv =
+        RemoteServer::bind_local_web("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
+            .await
+            .unwrap();
     let addr = srv.local_addr();
 
     // 1. Foreign Host header must be refused with 403 Forbidden.
@@ -90,24 +86,7 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
     .await;
     assert_eq!(st_origin, 403);
 
-    // 3. Valid loopback Host returns 200 OK with strict CSP naming exact ws://{addr}.
-    let (st_ok, headers_ok, _) = send_req(
-        addr,
-        &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-    )
-    .await;
-    assert_eq!(st_ok, 200);
-    let csp_lower = headers_ok.to_ascii_lowercase();
-    assert!(
-        csp_lower.contains("content-security-policy: default-src 'none'"),
-        "expected strict CSP header, got:\n{headers_ok}"
-    );
-    assert!(
-        csp_lower.contains(&format!("connect-src 'self' ws://{addr}")),
-        "expected explicit ws:// connect-src in CSP, got:\n{headers_ok}"
-    );
-
-    // 4. Single-use `web` token redirects 303 with HttpOnly SameSite=Strict cookie; second use fails 401.
+    // 3. Single-use `web` token redirects 303 with HttpOnly SameSite=Strict cookie; second use fails 401.
     let web_tok = disp
         .tokens()
         .create_with_locality(
@@ -128,7 +107,7 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
     let (st1, headers1, _) = send_req(addr, &first_req).await;
     assert_eq!(st1, 303, "first single-use web token must redirect 303");
     assert!(
-        headers1.contains("Location: /work"),
+        headers1.to_ascii_lowercase().contains("location: /work"),
         "expected safe next redirect, got:\n{headers1}"
     );
     assert!(
@@ -139,6 +118,25 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
 
     let (st2, _, _) = send_req(addr, &first_req).await;
     assert_eq!(st2, 401, "second single-use web token redemption must fail");
+
+    // 4. Valid loopback Host + session cookie returns 200 OK with strict CSP naming exact ws://{addr}.
+    let (st_ok, headers_ok, _) = send_req(
+        addr,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_pair}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_ok, 200);
+    let csp_lower = headers_ok.to_ascii_lowercase();
+    assert!(
+        csp_lower.contains("content-security-policy: default-src 'none'"),
+        "expected strict CSP header, got:\n{headers_ok}"
+    );
+    assert!(
+        csp_lower.contains(&format!("connect-src 'self' ws://{addr}")),
+        "expected explicit ws:// connect-src in CSP, got:\n{headers_ok}"
+    );
 
     // 5. Cookie-authenticated POST /rpc requires exact matching Origin (blocks CSRF).
     let rpc_body = serde_json::to_string(&json!({
@@ -209,9 +207,13 @@ async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
         }
         ws_headers.push_str(&line);
     }
-    let expected_accept = ws_accept_key(ws_key);
+    let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
     assert!(
-        ws_headers.contains(&format!("Sec-WebSocket-Accept: {expected_accept}")),
+        ws_headers.lines().any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("sec-websocket-accept") && v.trim() == expected_accept
+            })
+        }),
         "expected RFC 6455 Sec-WebSocket-Accept {expected_accept}, got:\n{ws_headers}"
     );
 
@@ -316,11 +318,8 @@ async fn on_demand_local_web_starts_on_token_create_and_closes_when_idle() {
     let forge = Arc::new(InMemoryForge::new());
     let engine =
         Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
-    let disp = Arc::new(Dispatcher::new(
-        engine,
-        data.join("daemon.sock"),
-        "local-person".into(),
-    ));
+    let disp =
+        Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "local-person".into()).unwrap());
     disp.attach_self(&disp);
     // Keep idle expiry short so the reaper closes the loopback listener quickly in tests.
     disp.web_sessions().set_idle_timeout_ms(80);
@@ -404,7 +403,12 @@ async fn on_demand_local_web_starts_on_token_create_and_closes_when_idle() {
     )
     .await;
     assert_eq!(st_redeem, 303);
-    assert!(hdr_redeem.contains("Location: /runs/run_demo"));
+    assert!(
+        hdr_redeem
+            .to_ascii_lowercase()
+            .contains("location: /runs/run_demo"),
+        "expected safe next redirect, got:\n{hdr_redeem}"
+    );
     let cookie = extract_set_cookie(&hdr_redeem).expect("session cookie set");
 
     // Authenticated GET /runs/run_demo succeeds with 200 OK and strict CSP.
@@ -492,11 +496,8 @@ async fn local_web_enforces_purpose_separation_csrf_headers_ws_masking_and_remot
     let forge = Arc::new(InMemoryForge::new());
     let engine =
         Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
-    let disp = Arc::new(Dispatcher::new(
-        engine,
-        data.join("daemon.sock"),
-        "local-person".into(),
-    ));
+    let disp =
+        Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "local-person".into()).unwrap());
     disp.attach_self(&disp);
 
     // 1. `token.create { purpose: "web" }` rejects expires_at_ms beyond the 60s lifetime cap.
@@ -598,7 +599,7 @@ async fn local_web_enforces_purpose_separation_csrf_headers_ws_masking_and_remot
     .await;
     assert_eq!(st_redeem, 303);
     assert!(
-        hdr_redeem.contains("Location: /work"),
+        hdr_redeem.to_ascii_lowercase().contains("location: /work"),
         "expected /work redirect, got:\n{hdr_redeem}"
     );
     let cookie = extract_set_cookie(&hdr_redeem).expect("session cookie set");
