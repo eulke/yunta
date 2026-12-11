@@ -96,12 +96,14 @@ base64 = "0.23"
 brush-parser = "0.5"
 bytes = "1"
 bytesize = "2"
+cargo_metadata = "0.23"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions", "color"] }
 clap_complete = "4"
 const-hex = "1"
 croner = { version = "5", default-features = false, features = ["std", "jiff"] }
 directories = "6"
 ed25519-compact = { version = "2", default-features = false }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 # 0.4.22 is the first release whose character class never matches `/` under
@@ -121,8 +123,12 @@ jsonrpsee-types = "0.26"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 nix = { version = "0.32", features = ["signal", "process", "socket"] }
 oci-spec = { version = "0.10", default-features = false, features = ["distribution", "image"] }
+open = "5"
 path-clean = "1"
+plist = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
 proptest = "1"
+pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = { version = "0.42", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 reflink-copy = "0.1"
@@ -140,8 +146,10 @@ serde-saphyr = { version = "3", default-features = false, features = ["serialize
 serde_json = "1"
 serde_json_canonicalizer = "0.4"
 serde_with = { version = "3", default-features = false, features = ["std", "macros"] }
+service-manager = { version = "0.11", default-features = false }
 sha2 = "0.11"
 shellexpand = "3"
+shlex = "2"
 slug = "0.1"
 subtle = "2"
 surco-tokens = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
@@ -152,17 +160,20 @@ surco-tui = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-tty = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-web = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-test = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
+syn = { version = "2", features = ["full", "visit"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["codec"] }
-toml = { version = "1", default-features = false, features = ["display", "serde"] }
+toml = { version = "1", default-features = false, features = ["display", "parse", "serde"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 ulid = { version = "3", default-features = false }
 url = "2"
+vergen-gitcl = { version = "10", default-features = false, features = ["emit_and_set"] }
 walkdir = "2"
 wasm-bindgen = "0.2.130"
 web-sys = { version = "0.3.107", features = ["CloseEvent", "ErrorEvent", "Event", "Headers", "Location", "MessageEvent", "Request", "RequestCredentials", "RequestInit", "Response", "WebSocket", "Window"] }

@@ -1,9 +1,10 @@
 //! Git-backed repository view for the docs checker and `--about` digest.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use globset::{GlobBuilder, GlobMatcher};
+use path_clean::PathClean;
 
 pub(super) struct Repo {
     root: PathBuf,
@@ -119,16 +120,7 @@ impl Repo {
 }
 
 fn relative_to(here: &Path, root: &Path, named: &str) -> Result<String, String> {
-    let mut lexical = PathBuf::new();
-    for part in here.join(named).components() {
-        match part {
-            Component::ParentDir => {
-                lexical.pop();
-            }
-            Component::CurDir => {}
-            other => lexical.push(other),
-        }
-    }
+    let lexical = here.join(named).clean();
     let full = match (lexical.parent(), lexical.file_name()) {
         (Some(dir), Some(name)) => dir
             .canonicalize()

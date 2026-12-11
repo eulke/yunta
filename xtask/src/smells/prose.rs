@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::corpus::{entries, is_asset};
+use super::corpus::{entries, is_asset, walk_files};
 use super::read_corpus;
 use super::shape::code_lines;
 
@@ -152,7 +152,7 @@ fn version_corpus(root: &Path) -> Vec<PathBuf> {
         }
     }
     for dir in ["crates", "xtask", "docs", "packs"] {
-        collect(&root.join(dir), &mut out, &|path| !is_asset(path));
+        out.extend(walk_files(&root.join(dir), |path| !is_asset(path)));
     }
     out.extend(agent_docs(root));
     out.sort();
@@ -185,13 +185,13 @@ pub(super) fn tense_markers(root: &Path) -> Result<usize, String> {
 fn tense_corpus(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in ["crates", "xtask"] {
-        collect(&root.join(dir), &mut out, &|path| {
+        out.extend(walk_files(&root.join(dir), |path| {
             path.extension().is_some_and(|ext| ext == "rs")
-        });
+        }));
     }
-    collect(&root.join("docs"), &mut out, &|path| {
+    out.extend(walk_files(&root.join("docs"), |path| {
         path.extension().is_some_and(|ext| ext == "md")
-    });
+    }));
     out.extend(agent_docs(root));
     out.sort();
     out.dedup();
@@ -202,23 +202,10 @@ fn agent_docs(root: &Path) -> Vec<PathBuf> {
     let map = root.join("AGENTS.md");
     let mut out: Vec<PathBuf> = map.is_file().then_some(map).into_iter().collect();
     let skills = root.join(".agents/skills");
-    collect(&root.join(".agents"), &mut out, &|path| {
+    out.extend(walk_files(&root.join(".agents"), |path| {
         path.extension().is_some_and(|ext| ext == "md") && !path.starts_with(&skills)
-    });
+    }));
     out
-}
-
-fn collect(dir: &Path, out: &mut Vec<PathBuf>, keep: &dyn Fn(&Path) -> bool) {
-    for path in entries(dir) {
-        if path.is_dir() {
-            if path.ends_with("target") || path.ends_with(".git") {
-                continue;
-            }
-            collect(&path, out, keep);
-        } else if keep(&path) {
-            out.push(path);
-        }
-    }
 }
 
 fn prose_lines(path: &Path, text: &str) -> Vec<String> {
@@ -290,12 +277,12 @@ fn spanish_corpus(root: &Path) -> Vec<PathBuf> {
         .filter(|path| path.is_file() && markdown(path))
         .collect();
     for dir in ["docs", "packs", "crates"] {
-        collect(&root.join(dir), &mut out, &|path| markdown(path));
+        out.extend(walk_files(&root.join(dir), markdown));
     }
     for dir in ["crates", "xtask"] {
-        collect(&root.join(dir), &mut out, &|path| {
+        out.extend(walk_files(&root.join(dir), |path| {
             path.extension().is_some_and(|ext| ext == "rs")
-        });
+        }));
     }
     out.extend(agent_docs(root));
     out.sort();
@@ -348,8 +335,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(version_words(&root).unwrap(), 2);
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(version_words(root.path()).unwrap(), 2);
     }
 
     #[test]
@@ -368,8 +354,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(spanish_prose_lines(&root).unwrap(), 1);
-        assert_eq!(tense_markers(&root).unwrap(), 2);
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(spanish_prose_lines(root.path()).unwrap(), 1);
+        assert_eq!(tense_markers(root.path()).unwrap(), 2);
     }
 }

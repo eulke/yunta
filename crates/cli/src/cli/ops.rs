@@ -283,9 +283,16 @@ pub enum DaemonAction {
     /// Start the local daemon process in the foreground.
     #[cfg(unix)]
     Start(Box<DaemonStartArgs>),
-    /// Print launchd or systemd service definition.
+    /// Print or register the launchd or systemd user service definition.
     #[cfg(unix)]
-    Install,
+    Install {
+        /// Register the user service with the native service manager (`launchd` or `systemd`).
+        #[arg(long, conflicts_with = "uninstall")]
+        apply: bool,
+        /// Remove the registered user service from the native service manager.
+        #[arg(long, conflicts_with = "apply")]
+        uninstall: bool,
+    },
 }
 
 /// Subcommands under `yunta token`.

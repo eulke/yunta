@@ -1,6 +1,8 @@
-//! Collecting the source files that the smell counters inspect.
+//! Collecting the source files that the smell counters inspect via `walkdir`.
 
 use std::path::{Path, PathBuf};
+
+use walkdir::{DirEntry, WalkDir};
 
 use super::read_corpus;
 use super::shape::production_only;
@@ -20,6 +22,9 @@ impl Corpus {
             for path in rs_files(&dir) {
                 if !is_test_source(&path) {
                     let text = read_corpus(&path)?;
+                    syn::parse_file(&text).map_err(|err| {
+                        format!("cannot parse `{}` as Rust: {err}", path.display())
+                    })?;
                     prod.push((path, production_only(&text)));
                 }
             }
@@ -49,25 +54,37 @@ pub(super) fn crate_src_dirs(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Every `.rs` file under `dir`, skipping `target/` and `.git/`.
-pub(super) fn rs_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    collect_rs(dir, &mut out);
+fn is_not_skipped_dir(entry: &DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return true;
+    }
+    !matches!(
+        entry.file_name().to_str(),
+        Some("target" | ".git" | "node_modules")
+    )
+}
+
+/// Recursively collects regular files under `dir` matching `keep`, skipping
+/// `target/`, `.git/`, and `node_modules/`, sorted for determinism.
+pub(super) fn walk_files(dir: &Path, keep: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out: Vec<PathBuf> = WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(is_not_skipped_dir)
+        .flatten()
+        .filter(|entry| entry.file_type().is_file() && keep(entry.path()))
+        .map(DirEntry::into_path)
+        .collect();
     out.sort();
     out
 }
 
-fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
-    for path in entries(dir) {
-        if path.is_dir() {
-            if path.ends_with("target") || path.ends_with(".git") {
-                continue;
-            }
-            collect_rs(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            out.push(path);
-        }
-    }
+/// Every `.rs` file under `dir`, skipping `target/` and `.git/`.
+pub(super) fn rs_files(dir: &Path) -> Vec<PathBuf> {
+    walk_files(dir, |path| path.extension().is_some_and(|ext| ext == "rs"))
 }
 
 /// Whether `path` is a unit test module file (`tests.rs` or under `tests/`).
@@ -86,22 +103,20 @@ pub(super) fn is_asset(path: &Path) -> bool {
     })
 }
 
-/// Creates a deterministic temporary directory populated with `files` for unit tests.
+/// Creates a scoped temporary directory populated with `files` for unit tests.
 #[cfg(test)]
-pub(super) fn scratch_tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static COUNTER: AtomicUsize = AtomicUsize::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let root =
-        std::env::temp_dir().join(format!("yunta-smell-{name}-{}-{seq}", std::process::id()));
-    // best-effort: clean any leftover directory from an aborted prior run.
-    let _ = std::fs::remove_dir_all(&root);
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(super) fn scratch_tree(name: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("yunta-smell-{name}-"))
+        .tempdir()
+        .unwrap();
     for (rel, content) in files {
-        let full = root.join(rel);
+        let full = dir.path().join(rel);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&full, content).unwrap();
     }
-    root
+    dir
 }

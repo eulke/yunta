@@ -213,33 +213,12 @@ mod tests {
     #[test]
     fn every_example_is_a_command_line_yunta_reads() {
         for (example, _) in EXAMPLES {
-            let tokens = split_example(example);
+            let tokens = shlex::split(example).expect("valid shell example");
             assert!(
                 Cli::try_parse_from(&tokens).is_ok(),
                 "example `{example}` failed to parse"
             );
         }
-    }
-
-    fn split_example(raw: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut cur = String::new();
-        let mut in_quotes = false;
-        for ch in raw.chars() {
-            match ch {
-                '"' => in_quotes = !in_quotes,
-                c if c.is_whitespace() && !in_quotes => {
-                    if !cur.is_empty() {
-                        out.push(std::mem::take(&mut cur));
-                    }
-                }
-                c => cur.push(c),
-            }
-        }
-        if !cur.is_empty() {
-            out.push(cur);
-        }
-        out
     }
 
     #[test]

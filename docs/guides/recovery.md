@@ -13,9 +13,11 @@ yunta daemon status
 yunta daemon restart
 yunta daemon stop
 yunta daemon install
+yunta daemon install --apply
+yunta daemon install --uninstall
 ```
 
-`yunta daemon restart` parks active running runs cleanly, stops the previous daemon, waits for `<socket>.lock` to clear, starts the current binary, and resumes those runs. `yunta daemon install` prints a launchd plist on macOS or a systemd user unit on Linux (with idle-exit disabled) ready for service registration.
+`yunta daemon restart` parks active running runs cleanly, stops the previous daemon, waits for `<socket>.lock` to clear, starts the current binary, and resumes those runs. `yunta daemon install` prints an XML-escaped launchd plist on macOS or a systemd-escaped user unit on Linux (with idle-exit disabled); pass `--apply` to register it with the native user service manager or `--uninstall` to remove it.
 
 ## Rebuilding projections from the event log
 
@@ -48,17 +50,23 @@ yunta gc --dry-run
 yunta gc
 ```
 
-## Live backups and integrity-checked restore
+## Live backups, diagnostics, and integrity-checked restore
 
-Back up the live SQLite database (`VACUUM INTO`, `0600`), content-addressed `objects/` tree, and `<data_dir>/signing.key` (when present for signed organization policies) while runs continue, and restore offline once the daemon is stopped:
+Back up the live SQLite database (`VACUUM INTO`, `0600`), content-addressed `objects/` tree, `<data_dir>/signing.key` (when present for signed organization policies), and a SHA-256 `manifest.json` while runs continue, and restore offline once the daemon is stopped. Passing a `.tar.gz` or `.tgz` destination writes an atomic compressed owner-only archive; omitting an archive suffix writes a checksummed directory backup:
 
 ```sh
-yunta backup /path/to/backup-dir
+yunta backup /path/to/backup.tar.gz
 yunta daemon stop
-yunta restore /path/to/backup-dir
+yunta restore /path/to/backup.tar.gz
 ```
 
-`yunta restore` checks `PRAGMA integrity_check` and required schema tables on the backup database before modifying live files, stages `yunta.db` into an owner-only (`0600`) temporary file, verifies and syncs the staged copy, removes any stale `yunta.db-wal` and `yunta.db-shm` sidecars, atomically renames the database into place, restores `signing.key` (`0600`) when present in the backup (alternatively supply `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE` when migrating hosts), and writes restored object blobs with `0600` permissions.
+`yunta restore` extracts archives into a private same-filesystem staging directory (rejecting path traversal, symlinks, non-regular entries, and unlisted files), verifies every SHA-256 checksum in `manifest.json` along with `PRAGMA integrity_check` and required schema tables before modifying live files, removes any stale `yunta.db-wal` and `yunta.db-shm` sidecars, atomically renames `yunta.db` and `signing.key` (`0600`) into place (alternatively supply `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE` when migrating hosts), and atomically swaps `objects/` so stale blobs are purged cleanly.
+
+To export a redacted, checksummed diagnostic archive for bug reports or incident triage:
+
+```sh
+yunta diagnose --output /path/to/diagnose.tar.gz
+```
 
 ## Probing the session sandbox directly
 

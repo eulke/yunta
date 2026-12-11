@@ -789,33 +789,19 @@ impl Engine {
         self.active_policy.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Creates a consistent live SQLite backup (via `VACUUM INTO`) and copies the
-    /// content-addressed `objects/` tree into `destination_dir`, serialized with [`Self::gc`].
-    pub fn backup(&self, destination_dir: &Path) -> Result<PathBuf, ProtocolError> {
+    /// Creates a consistent live SQLite backup (via `VACUUM INTO`) along with
+    /// the content-addressed `objects/` tree, optional `signing.key`, and a
+    /// SHA-256 `manifest.json`, serialized with [`Self::gc`].
+    ///
+    /// Destinations ending in `.tar.gz` or `.tgz` are written atomically as
+    /// compressed archives (`0600`); other paths write a checksummed directory
+    /// backup.
+    pub fn backup(&self, destination: &Path) -> Result<PathBuf, ProtocolError> {
         let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
-        std::fs::create_dir_all(destination_dir).map_err(io_err)?;
-        let db_dest = destination_dir.join("yunta.db");
-        {
+        crate::backup::create_backup(&self.data_dir, destination, |db_dest| {
             let store = self.store.lock().map_err(|_| lock_err())?;
-            store.backup(&db_dest).map_err(store_err)?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // best-effort: restrict backed-up SQLite database permissions to owner read/write.
-            let _ = std::fs::set_permissions(&db_dest, std::fs::Permissions::from_mode(0o600));
-        }
-        let objects_src = self.data_dir.join("objects");
-        let objects_dest = destination_dir.join("objects");
-        if objects_src.exists() {
-            crate::packs::copy_dir_recursive(&objects_src, &objects_dest).map_err(io_err)?;
-        }
-        let signing_key_src = self.data_dir.join("signing.key");
-        if signing_key_src.is_file() {
-            let signing_key_dest = destination_dir.join("signing.key");
-            copy_file_mode_0600(&signing_key_src, &signing_key_dest).map_err(io_err)?;
-        }
-        Ok(destination_dir.to_path_buf())
+            store.backup(db_dest).map_err(store_err)
+        })
     }
 
     /// Returns the workflow store handle.
@@ -4209,26 +4195,6 @@ impl Engine {
 
 fn normalize_dns_host(host: &str) -> &str {
     host.trim().trim_end_matches('.')
-}
-
-fn copy_file_mode_0600(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut reader = std::fs::File::open(src)?;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut writer = opts.open(dst)?;
-    std::io::copy(&mut reader, &mut writer)?;
-    writer.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
 }
 
 fn apply_policy_to_config(cfg: &mut Config, policy: &OrgPolicy) {

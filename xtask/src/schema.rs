@@ -86,19 +86,19 @@ mod tests {
 
     #[test]
     fn planted_stale_schema_fails_check_until_written() {
-        let dir = std::env::temp_dir().join(format!("yunta-xtask-schema-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("yunta-xtask-schema-")
+            .tempdir()
+            .unwrap();
         let entries = [(
             "schemas/example.json",
             "{\"type\":\"object\"}\n".to_string(),
         )];
 
-        let err = check_schemas_in(&dir, Mode::Check, &entries).unwrap_err();
+        let err = check_schemas_in(dir.path(), Mode::Check, &entries).unwrap_err();
         assert!(err.contains("schemas/example.json"), "{err}");
 
-        check_schemas_in(&dir, Mode::Write, &entries).unwrap();
-        check_schemas_in(&dir, Mode::Check, &entries).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        check_schemas_in(dir.path(), Mode::Write, &entries).unwrap();
+        check_schemas_in(dir.path(), Mode::Check, &entries).unwrap();
     }
 }

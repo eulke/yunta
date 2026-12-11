@@ -333,18 +333,21 @@ pub enum Command {
     Diagnose {
         /// Optional run id to include event kinds for.
         run: Option<String>,
+        /// Write a compressed, checksummed `.tar.gz` diagnostic archive to this path.
+        #[arg(short = 'o', long, value_name = "PATH")]
+        output: Option<PathBuf>,
     },
 
     /// Back up daemon database and objects.
     Backup {
-        /// Destination directory on the daemon host.
+        /// Destination `.tar.gz` archive or directory on the daemon host.
         destination: PathBuf,
     },
 
     /// Restore a backup while the daemon is stopped.
     #[cfg(unix)]
     Restore {
-        /// Backup directory containing `yunta.db`.
+        /// Backup `.tar.gz` archive or directory containing `yunta.db`.
         source: PathBuf,
     },
 

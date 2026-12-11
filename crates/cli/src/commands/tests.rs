@@ -814,5 +814,325 @@ async fn clap_rejects_contradictory_and_dangling_flags() {
             }
             other => panic!("unexpected parsed command: {other:?}"),
         }
+
+        let conflicting_install = run_cli_with_context(
+            &argv(&["daemon", "install", "--apply", "--uninstall"]),
+            &tx,
+            StreamContext::non_tty(),
+        )
+        .await;
+        assert_eq!(conflicting_install.exit_code, 2);
     }
+}
+
+#[test]
+fn prescan_color_when_handles_flags_and_stops_at_double_dash() {
+    let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(prescan_color_when(&os(&["yunta", "list"])), ColorWhen::Auto);
+    assert_eq!(
+        prescan_color_when(&os(&["yunta", "--color", "always", "list"])),
+        ColorWhen::Always
+    );
+    assert_eq!(
+        prescan_color_when(&os(&["yunta", "list", "--color=never"])),
+        ColorWhen::Never
+    );
+    assert_eq!(
+        prescan_color_when(&os(&["yunta", "--bogus", "--color", "always"])),
+        ColorWhen::Always
+    );
+    assert_eq!(
+        prescan_color_when(&os(&[
+            "yunta", "doctor", "--box", "--", "env", "--color", "always"
+        ])),
+        ColorWhen::Auto
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_install_manifests_escape_special_characters_safely() {
+    use std::path::Path;
+    use std::str::FromStr;
+
+    assert!(
+        service_manager::ServiceLabel::from_str(DAEMON_SERVICE_LABEL).is_ok(),
+        "DAEMON_SERVICE_LABEL must parse cleanly as a ServiceLabel"
+    );
+
+    let bin = Path::new("/opt/My Apps/yunta & <bin> \"%HOME\"");
+    let sock = Path::new("/tmp/a b/c$d%e/daemon.sock");
+
+    let xml = daemon_launchd_plist(bin, sock).expect("valid launchd plist");
+    let parsed: plist::Value =
+        plist::from_bytes(xml.as_bytes()).expect("launchd plist must be valid XML");
+    let dict = parsed.as_dictionary().expect("plist root dict");
+    assert_eq!(
+        dict.get("Label").and_then(plist::Value::as_string),
+        Some(DAEMON_SERVICE_LABEL)
+    );
+    let args: Vec<&str> = dict
+        .get("ProgramArguments")
+        .and_then(plist::Value::as_array)
+        .expect("ProgramArguments array")
+        .iter()
+        .map(|v| v.as_string().expect("string arg"))
+        .collect();
+    assert_eq!(
+        args,
+        vec![
+            bin.to_str().unwrap(),
+            "daemon",
+            "start",
+            "--socket",
+            sock.to_str().unwrap()
+        ]
+    );
+
+    let unit = daemon_systemd_unit(bin, sock).expect("valid systemd unit");
+    assert!(
+        unit.contains("\"/opt/My Apps/yunta & <bin> \\\"%%HOME\\\"\""),
+        "unexpected systemd ExecStart bin quoting: {unit}"
+    );
+    assert!(
+        unit.contains("\"/tmp/a b/c$$d%%e/daemon.sock\""),
+        "unexpected systemd ExecStart socket quoting: {unit}"
+    );
+
+    // XML-invalid ASCII control bytes (e.g. BEL 0x07) must be rejected cleanly.
+    let bad_sock = Path::new("/tmp/a\x07b.sock");
+    assert!(daemon_launchd_plist(bin, bad_sock).is_err());
+    assert!(daemon_systemd_unit(bin, bad_sock).is_err());
+}
+
+#[tokio::test]
+async fn diagnose_output_writes_checksummed_redacted_tar_gz_archive() {
+    use flate2::read::GzDecoder;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::io::Read;
+
+    let payload = json!({
+        "version": "0.1.0",
+        "sandbox_backend": "seatbelt",
+        "config_redacted": "version: 1\nsecret: [REDACTED]\n",
+        "daemon_log_tail": ["started ok", "token=[REDACTED]"],
+        "run_event_kinds": ["run_created"]
+    });
+    let tx = RecordingTransport::new(payload);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let archive_path = tmp.path().join("diag.tar.gz");
+
+    let out = run_cli_with_context(
+        &argv(&["diagnose", "--output", archive_path.to_str().unwrap()]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert!(archive_path.is_file());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&archive_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let file = std::fs::File::open(&archive_path).unwrap();
+    let mut tar = tar::Archive::new(GzDecoder::new(file));
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for entry in tar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        let path = entry.path().unwrap().to_string_lossy().to_string();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        files.insert(path, bytes);
+    }
+    assert!(files.contains_key("manifest.json"));
+    assert!(files.contains_key("bundle.json"));
+    assert!(files.contains_key("config.yaml"));
+    assert!(files.contains_key("daemon.log"));
+
+    let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+    for entry in manifest["files"].as_array().unwrap() {
+        let rel = entry["path"].as_str().unwrap();
+        let expected_sha = entry["sha256"].as_str().unwrap();
+        let actual_sha = const_hex::encode(Sha256::digest(&files[rel]));
+        assert_eq!(actual_sha, expected_sha, "checksum mismatch for {rel}");
+    }
+}
+
+#[tokio::test]
+async fn follow_uses_push_subscription_without_extra_polling() {
+    struct PushTransport {
+        calls: Mutex<Vec<Method>>,
+        unsubscribed: Mutex<Vec<String>>,
+        initial: Value,
+        push_notif: RpcNotification,
+    }
+
+    impl CliTransport for PushTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            self.calls.lock().unwrap().push(method);
+            let resp = self.initial.clone();
+            Box::pin(async move { Ok(resp) })
+        }
+
+        fn subscribe_topic<'a>(
+            &'a self,
+            _topic: &'a str,
+            _since_revision: Option<u64>,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<Option<broadcast::Receiver<RpcNotification>>, ProtocolError>,
+        > {
+            let (tx, rx) = broadcast::channel(4);
+            let notif = self.push_notif.clone();
+            let _ = tx.send(notif);
+            // Keep sender alive briefly via a spawned task so `rx` sees the push frame cleanly.
+            tokio::spawn(async move {
+                let _keep = tx;
+                tokio::task::yield_now().await;
+            });
+            Box::pin(async move { Ok(Some(rx)) })
+        }
+
+        fn unsubscribe_topic<'a>(
+            &'a self,
+            topic: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, ()> {
+            self.unsubscribed.lock().unwrap().push(topic.to_string());
+            Box::pin(async {})
+        }
+    }
+
+    let running = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
+    let finished = serde_json::to_value(sample_run_view(RunStatus::Finished)).unwrap();
+    let topic = format!("run:{}", RunId::example().as_str());
+    let notif = RpcNotification::new(
+        "subscription.event",
+        json!({
+            "topic": topic,
+            "change": {
+                "run_id": RunId::example().as_str(),
+                "revision": 3,
+                "snapshot": finished,
+            }
+        }),
+    );
+
+    let tx = PushTransport {
+        calls: Mutex::new(Vec::new()),
+        unsubscribed: Mutex::new(Vec::new()),
+        initial: running,
+        push_notif: notif,
+    };
+
+    let out = run_cli_with_context(
+        &argv(&["status", RunId::example().as_str(), "--follow"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        *tx.calls.lock().unwrap(),
+        vec![Method::RunGet],
+        "push subscription must settle without extra polling RunGet calls"
+    );
+    assert_eq!(
+        *tx.unsubscribed.lock().unwrap(),
+        vec![format!("run:{}", RunId::example().as_str())]
+    );
+}
+
+#[tokio::test]
+async fn follow_falls_back_to_polling_when_push_channel_closes_while_running() {
+    struct ClosingPushTransport {
+        responses: Mutex<VecDeque<Result<Value, ProtocolError>>>,
+        calls: Mutex<Vec<Method>>,
+    }
+
+    impl CliTransport for ClosingPushTransport {
+        fn invoke<'a>(
+            &'a self,
+            method: Method,
+            _params: Value,
+        ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
+            self.calls.lock().unwrap().push(method);
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("expected mock response");
+            Box::pin(async move { next })
+        }
+
+        fn subscribe_topic<'a>(
+            &'a self,
+            _topic: &'a str,
+            _since_revision: Option<u64>,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<Option<broadcast::Receiver<RpcNotification>>, ProtocolError>,
+        > {
+            // Immediately drop the sender so `rx.recv()` returns `RecvError::Closed`.
+            let (tx, rx) = broadcast::channel(1);
+            drop(tx);
+            Box::pin(async move { Ok(Some(rx)) })
+        }
+    }
+
+    let running = serde_json::to_value(sample_run_view(RunStatus::Running)).unwrap();
+    let finished = serde_json::to_value(sample_run_view(RunStatus::Finished)).unwrap();
+    let tx = ClosingPushTransport {
+        responses: Mutex::new(VecDeque::from([
+            Ok(running.clone()),
+            Ok(running),
+            Ok(finished),
+        ])),
+        calls: Mutex::new(Vec::new()),
+    };
+
+    let out = run_cli_with_context(
+        &argv(&["status", RunId::example().as_str(), "--follow", "--json"]),
+        &tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+    let view: RunView = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(
+        view.status,
+        RunStatus::Finished,
+        "must not exit early while still Running after push channel closes"
+    );
+    assert_eq!(tx.calls.lock().unwrap().len(), 3);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn disconnected_socket_unsubscribe_does_not_autospawn_daemon() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let missing_sock = tmp.path().join("never-spawn.sock");
+    let transport = crate::SocketRpcTransport::new(
+        missing_sock.clone(),
+        yunta_domain::event::Surface::Cli,
+        true,
+    );
+    transport.unsubscribe_topic("run:test").await;
+    assert!(
+        !missing_sock.exists(),
+        "unsubscribe on a disconnected transport must never auto-spawn a daemon"
+    );
 }

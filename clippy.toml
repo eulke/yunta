@@ -6,3 +6,6 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-dbg-in-tests = true
 allow-indexing-slicing-in-tests = true
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "use injected clocks or async coordination instead of blocking wall-clock thread sleeps" },
+]

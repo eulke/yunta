@@ -6,31 +6,71 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::{ArgAction, Parser};
 use yunta_desktop::{default_geometry_path, launch_desktop, DaemonTarget, DesktopConfig};
 
-const USAGE: &str = "Usage: yunta-desktop [--socket <path>] [--no-autostart] [--server <url> --token <tok>] [--remote <url>] [--preview] [--geometry <file>] [--yunta-bin <path>]";
+const ENV_HELP: &str = "Environment:\n  YUNTA_SOCKET: local daemon Unix socket path\n  YUNTA_SERVER: default remote team server URL\n  YUNTA_TOKEN: bearer token for remote servers\n  YUNTA_BIN: path to `yunta` binary used for local auto-start\n  YUNTA_DATA_DIR: directory storing desktop-geometry.json\n  YUNTA_DAEMON_IDLE_EXIT: auto-started daemon idle-exit timeout (default 15m)";
+
+/// Native desktop host for Yunta.
+#[derive(Debug, Default, Parser)]
+#[command(name = "yunta-desktop", version, about, after_help = ENV_HELP)]
+struct ParsedArgs {
+    /// Launch in offline preview mode without connecting to a daemon.
+    #[arg(long)]
+    preview: bool,
+
+    /// Do not auto-start the local daemon if its Unix socket is unreachable.
+    #[arg(long = "no-autostart")]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    no_autostart: bool,
+
+    /// Local daemon Unix socket path (overrides `YUNTA_SOCKET` and `YUNTA_SERVER`).
+    #[arg(long, value_name = "PATH", value_parser = non_empty_path)]
+    socket: Option<PathBuf>,
+
+    /// Remote team server endpoint (overrides `YUNTA_SERVER`).
+    #[arg(long, value_name = "URL", value_parser = non_empty_string)]
+    server: Option<String>,
+
+    /// Bearer token for authenticating to a remote server (overrides `YUNTA_TOKEN`).
+    #[arg(long, value_name = "TOKEN", value_parser = non_empty_string)]
+    token: Option<String>,
+
+    /// Additional remote server endpoint shown in the multi-daemon switcher.
+    #[arg(
+        long = "remote",
+        value_name = "URL",
+        action = ArgAction::Append,
+        value_parser = non_empty_string
+    )]
+    remotes: Vec<String>,
+
+    /// File path storing persisted window geometry JSON.
+    #[arg(long, value_name = "FILE", value_parser = non_empty_path)]
+    geometry: Option<PathBuf>,
+
+    /// Explicit path to the `yunta` binary used for local daemon auto-start.
+    #[arg(long = "yunta-bin", value_name = "PATH", value_parser = non_empty_path)]
+    yunta_bin: Option<PathBuf>,
+}
+
+fn non_empty_string(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("value cannot be empty".to_string());
+    }
+    Ok(raw.to_string())
+}
+
+fn non_empty_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("path cannot be empty".to_string());
+    }
+    Ok(PathBuf::from(raw))
+}
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("yunta-desktop {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!(
-            "yunta-desktop {}\n{USAGE}\n\nEnvironment:\n  YUNTA_SOCKET: local daemon Unix socket path\n  YUNTA_SERVER: default remote team server URL\n  YUNTA_TOKEN: bearer token for remote servers\n  YUNTA_BIN: path to `yunta` binary used for local auto-start\n  YUNTA_DATA_DIR: directory storing desktop-geometry.json\n  YUNTA_DAEMON_IDLE_EXIT: auto-started daemon idle-exit timeout (default 15m)",
-            env!("CARGO_PKG_VERSION")
-        );
-        return ExitCode::SUCCESS;
-    }
-
-    let config = match build_config_from_args(&args) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            eprintln!("yunta-desktop: {err}\n{USAGE}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let parsed = ParsedArgs::parse();
+    let config = build_config_from_parsed(parsed);
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -46,87 +86,12 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[derive(Default)]
-struct ParsedArgs {
-    preview: bool,
-    #[cfg_attr(not(unix), allow(dead_code))]
-    no_autostart: bool,
-    socket: Option<PathBuf>,
-    server: Option<String>,
-    token: Option<String>,
-    remotes: Vec<String>,
-    geometry: Option<PathBuf>,
-    yunta_bin: Option<PathBuf>,
-}
-
-fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
-    let mut parsed = ParsedArgs::default();
-    let mut i = 0usize;
-    while let Some(raw) = args.get(i) {
-        let (flag, inline_val) = match raw.split_once('=') {
-            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_string())),
-            _ => (raw.as_str(), None),
-        };
-        let next_value = |idx: &mut usize, name: &str| -> Result<String, String> {
-            if let Some(v) = inline_val.clone() {
-                if v.is_empty() {
-                    return Err(format!("flag `{name}` requires a non-empty value"));
-                }
-                return Ok(v);
-            }
-            let Some(v) = args.get(*idx + 1) else {
-                return Err(format!("flag `{name}` requires a value"));
-            };
-            *idx += 1;
-            Ok(v.clone())
-        };
-        match flag {
-            "--preview" => {
-                if inline_val.is_some() {
-                    return Err("flag `--preview` takes no value".to_string());
-                }
-                parsed.preview = true;
-            }
-            "--no-autostart" => {
-                if inline_val.is_some() {
-                    return Err("flag `--no-autostart` takes no value".to_string());
-                }
-                parsed.no_autostart = true;
-            }
-            "--socket" => {
-                parsed.socket = Some(PathBuf::from(next_value(&mut i, "--socket")?));
-            }
-            "--server" => {
-                parsed.server = Some(next_value(&mut i, "--server")?);
-            }
-            "--token" => {
-                parsed.token = Some(next_value(&mut i, "--token")?);
-            }
-            "--remote" => {
-                parsed.remotes.push(next_value(&mut i, "--remote")?);
-            }
-            "--geometry" => {
-                parsed.geometry = Some(PathBuf::from(next_value(&mut i, "--geometry")?));
-            }
-            "--yunta-bin" => {
-                parsed.yunta_bin = Some(PathBuf::from(next_value(&mut i, "--yunta-bin")?));
-            }
-            other => {
-                return Err(format!("unknown argument `{other}`"));
-            }
-        }
-        i += 1;
-    }
-    Ok(parsed)
-}
-
-fn build_config_from_args(args: &[String]) -> Result<DesktopConfig, String> {
-    let parsed = parse_args(args)?;
+fn build_config_from_parsed(parsed: ParsedArgs) -> DesktopConfig {
     let env_server = std::env::var("YUNTA_SERVER")
         .ok()
         .filter(|s| !s.trim().is_empty());
     let env_token = std::env::var("YUNTA_TOKEN").ok();
-    Ok(build_config_with_env(parsed, env_server, env_token))
+    build_config_with_env(parsed, env_server, env_token)
 }
 
 fn build_config_with_env(
@@ -215,7 +180,25 @@ fn build_config_with_env(
 
 #[cfg(test)]
 mod tests {
+    use clap::CommandFactory;
+
     use super::*;
+
+    fn parse_args(args: &[String]) -> Result<ParsedArgs, clap::Error> {
+        ParsedArgs::try_parse_from(
+            std::iter::once("yunta-desktop").chain(args.iter().map(String::as_str)),
+        )
+    }
+
+    #[test]
+    fn desktop_cli_passes_debug_assert_and_exact_version() {
+        let cmd = ParsedArgs::command();
+        cmd.clone().debug_assert();
+        assert_eq!(
+            cmd.render_version(),
+            format!("yunta-desktop {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[test]
     fn desktop_args_default_to_local_daemon_enforce_flag_precedence_and_reject_unknown_flags() {
@@ -231,6 +214,10 @@ mod tests {
         #[cfg(not(unix))]
         assert_eq!(default_cfg.target, DaemonTarget::OfflinePreview);
         assert!(default_cfg.geometry_path.is_some());
+
+        // Zero-arg parse succeeds cleanly.
+        let zero_parsed = parse_args(&[]).expect("zero-arg desktop launch must parse");
+        assert!(!zero_parsed.preview);
 
         // Explicit `--socket` MUST override `YUNTA_SERVER` env var, and `--flag=value` must work.
         let sock_parsed = parse_args(&[
@@ -269,16 +256,20 @@ mod tests {
                 "tok-1".to_string(),
                 "--remote".to_string(),
                 "https://staging.example:8443".to_string(),
+                "--remote".to_string(),
+                "https://prod.example:8443".to_string(),
             ])
             .expect("parse multi-daemon args"),
             None,
             None,
         );
         assert!(multi_cfg.target.is_remote());
-        assert!(multi_cfg.available_targets.len() >= 2);
+        assert!(multi_cfg.available_targets.len() >= 3);
 
-        // Unknown flags and missing flag values must fail clearly rather than being silently ignored.
+        // Unknown flags, missing values, and empty inline values must fail clearly.
         assert!(parse_args(&["--bogus-flag".to_string()]).is_err());
         assert!(parse_args(&["--socket".to_string()]).is_err());
+        assert!(parse_args(&["--socket=".to_string()]).is_err());
+        assert!(parse_args(&["--server=".to_string()]).is_err());
     }
 }

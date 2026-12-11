@@ -24,9 +24,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
-use serde::Deserialize;
+use cargo_metadata::{Dependency, DependencyKind, Metadata, MetadataCommand, Node, PackageId};
 
 use crate::workspace_root;
 
@@ -100,71 +99,18 @@ const WINDOWS_FORBIDDEN_ENGINE_CRATES: &[&str] = &[
     "yunta-worker",
 ];
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct Metadata {
-    pub(crate) packages: Vec<Package>,
-    pub(crate) workspace_members: Vec<String>,
-    pub(crate) resolve: Option<Resolve>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct Package {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) manifest_path: String,
-    pub(crate) dependencies: Vec<Dep>,
-    #[serde(default)]
-    pub(crate) features: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct Dep {
-    pub(crate) name: String,
-    pub(crate) kind: Option<String>,
-    #[serde(default)]
-    pub(crate) optional: bool,
-    pub(crate) target: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct Resolve {
-    pub(crate) nodes: Vec<ResolveNode>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ResolveNode {
-    pub(crate) id: String,
-    pub(crate) deps: Vec<ResolveDep>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct ResolveDep {
-    pub(crate) pkg: String,
-}
-
-/// Runs `cargo metadata` at `root`, optionally resolving for a specific target triple.
+/// Runs `cargo metadata` via `cargo_metadata::MetadataCommand`, optionally
+/// resolving for a specific target triple.
 pub(crate) fn load_metadata(root: &Path, target: Option<&str>) -> Result<Metadata, String> {
-    let mut cmd = Command::new("cargo");
-    cmd.current_dir(root)
-        .arg("metadata")
-        .arg("--format-version")
-        .arg("1");
+    let mut cmd = MetadataCommand::new();
+    cmd.current_dir(root);
     if let Some(triple) = target {
-        cmd.arg("--filter-platform").arg(triple);
+        cmd.other_options(["--filter-platform".to_string(), triple.to_string()]);
     } else {
-        cmd.arg("--no-deps");
+        cmd.no_deps();
     }
-    let output = cmd
-        .output()
-        .map_err(|error| format!("cannot run `cargo metadata`: {error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "`cargo metadata` failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|error| format!("cannot parse `cargo metadata` output: {error}"))
+    cmd.exec()
+        .map_err(|error| format!("cannot run `cargo metadata`: {error}"))
 }
 
 /// Entry point for `cargo xtask deps --check`.
@@ -174,7 +120,7 @@ pub fn check() -> Result<(), String> {
     let mut violations = check_metadata(&meta);
 
     // Rule 7: if the CLI crate exists, resolve its Windows dependency graph as well.
-    let has_cli = meta.packages.iter().any(|pkg| pkg.name == "yunta");
+    let has_cli = meta.packages.iter().any(|pkg| pkg.name.as_str() == "yunta");
     if has_cli {
         let win_meta = load_metadata(&root, Some("x86_64-pc-windows-msvc"))?;
         violations.extend(check_windows_cli_graph(&win_meta));
@@ -203,33 +149,34 @@ pub fn check() -> Result<(), String> {
 
 /// Evaluates all static manifest dependency rules (1-4, 6-8) against `meta`.
 pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
-    let ws_ids: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
+    let ws_ids: BTreeSet<&PackageId> = meta.workspace_members.iter().collect();
     let mut violations = Vec::new();
 
     for pkg in &meta.packages {
-        if !ws_ids.contains(pkg.id.as_str()) {
+        if !ws_ids.contains(&pkg.id) {
             continue;
         }
-        let normal_deps: Vec<&Dep> = pkg
+        let pkg_name = pkg.name.as_str();
+        let normal_deps: Vec<&Dependency> = pkg
             .dependencies
             .iter()
-            .filter(|dep| dep.kind.is_none())
+            .filter(|dep| dep.kind == DependencyKind::Normal)
             .collect();
 
         // Rule 1: core and worker isolation.
-        if CORE_CRATES.contains(&pkg.name.as_str()) {
+        if CORE_CRATES.contains(&pkg_name) {
             for dep in &normal_deps {
                 if dep.name.starts_with("surco-")
                     || PRESENTATION_CRATES.contains(&dep.name.as_str())
                 {
                     violations.push(format!(
-                        "[rule 1] `{}` depends on `{}`: core and worker crates never depend on Surco or presentation crates",
-                        pkg.name, dep.name
+                        "[rule 1] `{pkg_name}` depends on `{}`: core and worker crates never depend on Surco or presentation crates",
+                        dep.name
                     ));
                 }
             }
         }
-        if pkg.name == "yunta-worker" {
+        if pkg_name == "yunta-worker" {
             for dep in &normal_deps {
                 if matches!(
                     dep.name.as_str(),
@@ -244,20 +191,20 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
         }
 
         // Rule 2: presentation crates talk only through the protocol/client.
-        if PRESENTATION_CRATES.contains(&pkg.name.as_str()) && pkg.name != "yunta" {
+        if PRESENTATION_CRATES.contains(&pkg_name) && pkg_name != "yunta" {
             for dep in &normal_deps {
-                let allowed_forge = pkg.name == "yunta-bridge-github" && dep.name == "yunta-forge";
+                let allowed_forge = pkg_name == "yunta-bridge-github" && dep.name == "yunta-forge";
                 if !allowed_forge && RUNTIME_CORE_FORBIDDEN_IN_UI.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 2] `{}` depends on `{}`: presentation crates access runs through `yunta-client` and `yunta-protocol`",
-                        pkg.name, dep.name
+                        "[rule 2] `{pkg_name}` depends on `{}`: presentation crates access runs through `yunta-client` and `yunta-protocol`",
+                        dep.name
                     ));
                 }
             }
         }
 
         // Rule 3: `yunta-domain` stays pure (no async runtime or I/O).
-        if pkg.name == "yunta-domain" {
+        if pkg_name == "yunta-domain" {
             for dep in &normal_deps {
                 if DOMAIN_FORBIDDEN_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
@@ -269,7 +216,7 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
         }
 
         // Rule 4: `yunta-client` transport dependencies must be optional and feature-gated.
-        if pkg.name == "yunta-client" {
+        if pkg_name == "yunta-client" {
             let feature_owned = client_feature_owned_deps(&pkg.features);
             for dep in &normal_deps {
                 if dep.name == "yunta-protocol" {
@@ -285,26 +232,29 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
         }
 
         // Rule 6: browser-capable crates never pull native-only crates unconditionally.
-        if WASM_CRATES.contains(&pkg.name.as_str()) {
+        if WASM_CRATES.contains(&pkg_name) {
             for dep in &normal_deps {
-                let unix_only = dep
-                    .target
-                    .as_deref()
-                    .is_some_and(|t| t.contains("unix") && !t.contains("wasm"));
+                let unix_only = dep.target.as_ref().is_some_and(|t| {
+                    let s = t.to_string();
+                    s.contains("unix") && !s.contains("wasm")
+                });
                 if !unix_only && !dep.optional && NATIVE_ONLY_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 6] `{}` depends on native-only `{}`: browser-capable crates must compile cleanly for `wasm32-unknown-unknown`",
-                        pkg.name, dep.name
+                        "[rule 6] `{pkg_name}` depends on native-only `{}`: browser-capable crates must compile cleanly for `wasm32-unknown-unknown`",
+                        dep.name
                     ));
                 }
             }
         }
 
         // Rule 7 (manifest check): `yunta` must gate `yunta-server` behind `cfg(unix)`.
-        if pkg.name == "yunta" {
+        if pkg_name == "yunta" {
             for dep in &normal_deps {
                 if dep.name == "yunta-server"
-                    && !dep.target.as_deref().is_some_and(|t| t.contains("unix"))
+                    && !dep
+                        .target
+                        .as_ref()
+                        .is_some_and(|t| t.to_string().contains("unix"))
                 {
                     violations.push(
                         "[rule 7] `yunta` depends on `yunta-server` outside `cfg(unix)`: Windows ships only clients"
@@ -315,21 +265,21 @@ pub(crate) fn check_metadata(meta: &Metadata) -> Vec<String> {
         }
 
         // Rule 8: Surco owns drawing and terminal/window/browser runtime bindings.
-        if pkg.name != "xtask" && pkg.name != "yunta-testkit" {
+        if pkg_name != "xtask" && pkg_name != "yunta-testkit" {
             for dep in &normal_deps {
                 if DRAWING_FORBIDDEN_DEPS.contains(&dep.name.as_str()) {
                     violations.push(format!(
-                        "[rule 8] `{}` depends on `{}`: Surco owns drawing, terminal, and window bindings",
-                        pkg.name, dep.name
+                        "[rule 8] `{pkg_name}` depends on `{}`: Surco owns drawing, terminal, and window bindings",
+                        dep.name
                     ));
                 }
                 if BROWSER_BINDING_DEPS.contains(&dep.name.as_str())
-                    && pkg.name != "yunta-client"
-                    && pkg.name != "yunta-web"
+                    && pkg_name != "yunta-client"
+                    && pkg_name != "yunta-web"
                 {
                     violations.push(format!(
-                        "[rule 8] `{}` depends on `{}`: browser bindings are permitted only in `yunta-client` and `yunta-web`",
-                        pkg.name, dep.name
+                        "[rule 8] `{pkg_name}` depends on `{}`: browser bindings are permitted only in `yunta-client` and `yunta-web`",
+                        dep.name
                     ));
                 }
             }
@@ -345,19 +295,18 @@ pub(crate) fn check_windows_cli_graph(meta: &Metadata) -> Vec<String> {
     let Some(resolve) = &meta.resolve else {
         return Vec::new();
     };
-    let id_to_name: BTreeMap<&str, &str> = meta
+    let id_to_name: BTreeMap<&PackageId, &str> = meta
         .packages
         .iter()
-        .map(|p| (p.id.as_str(), p.name.as_str()))
+        .map(|p| (&p.id, p.name.as_str()))
         .collect();
-    let Some(cli_pkg) = meta.packages.iter().find(|p| p.name == "yunta") else {
+    let Some(cli_pkg) = meta.packages.iter().find(|p| p.name.as_str() == "yunta") else {
         return Vec::new();
     };
-    let node_map: BTreeMap<&str, &ResolveNode> =
-        resolve.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let node_map: BTreeMap<&PackageId, &Node> = resolve.nodes.iter().map(|n| (&n.id, n)).collect();
 
     let mut visited = BTreeSet::new();
-    let mut stack = vec![cli_pkg.id.as_str()];
+    let mut stack = vec![&cli_pkg.id];
     let mut violations = Vec::new();
     while let Some(curr) = stack.pop() {
         if !visited.insert(curr) {
@@ -372,7 +321,7 @@ pub(crate) fn check_windows_cli_graph(meta: &Metadata) -> Vec<String> {
         }
         if let Some(node) = node_map.get(curr) {
             for dep in &node.deps {
-                stack.push(dep.pkg.as_str());
+                stack.push(&dep.pkg);
             }
         }
     }
@@ -394,43 +343,88 @@ fn client_feature_owned_deps(features: &BTreeMap<String, Vec<String>>) -> BTreeS
 }
 
 #[cfg(test)]
-mod tests {
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(crate) mod test_support {
     use super::*;
+    use serde_json::{json, Value};
 
-    fn dep(name: &str) -> Dep {
-        Dep {
-            name: name.to_string(),
-            kind: None,
-            optional: false,
-            target: None,
-        }
+    pub(crate) fn dep_json(name: &str, optional: bool, target: Option<&str>) -> Value {
+        json!({
+            "name": name,
+            "source": null,
+            "req": "*",
+            "kind": null,
+            "rename": null,
+            "optional": optional,
+            "uses_default_features": true,
+            "features": [],
+            "target": target,
+            "registry": null
+        })
     }
 
-    fn pkg(name: &str, deps: Vec<Dep>) -> Package {
-        Package {
-            id: format!("path+file:///repo/{name}#{name}@0.1.0"),
-            name: name.to_string(),
-            manifest_path: format!("/repo/{name}/Cargo.toml"),
-            dependencies: deps,
-            features: BTreeMap::new(),
-        }
+    pub(crate) fn pkg_json(
+        name: &str,
+        dir: &str,
+        deps: Vec<Value>,
+        features: Value,
+    ) -> (String, Value) {
+        let id = format!("path+file:///repo/{dir}#{name}@0.1.0");
+        let val = json!({
+            "name": name,
+            "version": "0.1.0",
+            "id": id,
+            "dependencies": deps,
+            "targets": [],
+            "features": features,
+            "manifest_path": format!("/repo/{dir}/Cargo.toml"),
+            "edition": "2021"
+        });
+        (id, val)
     }
 
-    fn meta_with(packages: Vec<Package>) -> Metadata {
-        let workspace_members = packages.iter().map(|p| p.id.clone()).collect();
-        Metadata {
-            packages,
-            workspace_members,
-            resolve: None,
-        }
+    pub(crate) fn metadata_from_packages(
+        pkgs: Vec<(String, Value)>,
+        resolve: Option<Value>,
+    ) -> Metadata {
+        let ws_members: Vec<String> = pkgs.iter().map(|(id, _)| id.clone()).collect();
+        let packages: Vec<Value> = pkgs.into_iter().map(|(_, val)| val).collect();
+        serde_json::from_value(json!({
+            "packages": packages,
+            "workspace_members": ws_members,
+            "resolve": resolve,
+            "target_directory": "/repo/target",
+            "version": 1,
+            "workspace_root": "/repo"
+        }))
+        .expect("valid synthetic cargo_metadata::Metadata")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::test_support::{dep_json, metadata_from_packages, pkg_json};
+    use super::*;
+    use serde_json::json;
+
+    fn dep(name: &str) -> serde_json::Value {
+        dep_json(name, false, None)
+    }
+
+    fn pkg(name: &str, deps: Vec<serde_json::Value>) -> (String, serde_json::Value) {
+        pkg_json(name, name, deps, json!({}))
     }
 
     #[test]
     fn planted_rule_1_core_depending_on_surco_or_worker_on_store_fails() {
-        let m = meta_with(vec![
-            pkg("yunta-engine", vec![dep("surco-core")]),
-            pkg("yunta-worker", vec![dep("yunta-store")]),
-        ]);
+        let m = metadata_from_packages(
+            vec![
+                pkg("yunta-engine", vec![dep("surco-core")]),
+                pkg("yunta-worker", vec![dep("yunta-store")]),
+            ],
+            None,
+        );
         let v = check_metadata(&m);
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v
@@ -443,10 +437,13 @@ mod tests {
 
     #[test]
     fn planted_rule_2_ui_depending_on_engine_fails_while_github_bridge_forge_passes() {
-        let m = meta_with(vec![
-            pkg("yunta-ui", vec![dep("yunta-engine")]),
-            pkg("yunta-bridge-github", vec![dep("yunta-forge")]),
-        ]);
+        let m = metadata_from_packages(
+            vec![
+                pkg("yunta-ui", vec![dep("yunta-engine")]),
+                pkg("yunta-bridge-github", vec![dep("yunta-forge")]),
+            ],
+            None,
+        );
         let v = check_metadata(&m);
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("[rule 2]") && v[0].contains("yunta-engine"));
@@ -454,7 +451,7 @@ mod tests {
 
     #[test]
     fn planted_rule_3_domain_depending_on_tokio_fails() {
-        let m = meta_with(vec![pkg("yunta-domain", vec![dep("tokio")])]);
+        let m = metadata_from_packages(vec![pkg("yunta-domain", vec![dep("tokio")])], None);
         let v = check_metadata(&m);
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("[rule 3]") && v[0].contains("tokio"));
@@ -462,32 +459,23 @@ mod tests {
 
     #[test]
     fn planted_rule_4_client_unfeature_gated_dep_fails_and_feature_gated_passes() {
-        let mut client_ok = pkg(
+        let client_ok = pkg_json(
             "yunta-client",
-            vec![
-                dep("yunta-protocol"),
-                Dep {
-                    name: "reqwest".to_string(),
-                    kind: None,
-                    optional: true,
-                    target: None,
-                },
-            ],
+            "crates/client",
+            vec![dep("yunta-protocol"), dep_json("reqwest", true, None)],
+            json!({ "https": ["dep:reqwest"] }),
         );
-        client_ok
-            .features
-            .insert("https".to_string(), vec!["dep:reqwest".to_string()]);
-        assert!(check_metadata(&meta_with(vec![client_ok])).is_empty());
+        assert!(check_metadata(&metadata_from_packages(vec![client_ok], None)).is_empty());
 
         let client_bad = pkg("yunta-client", vec![dep("yunta-protocol"), dep("reqwest")]);
-        let v = check_metadata(&meta_with(vec![client_bad]));
+        let v = check_metadata(&metadata_from_packages(vec![client_bad], None));
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("[rule 4]") && v[0].contains("reqwest"));
     }
 
     #[test]
     fn planted_rule_6_wasm_crate_depending_on_rusqlite_fails() {
-        let m = meta_with(vec![pkg("yunta-render", vec![dep("rusqlite")])]);
+        let m = metadata_from_packages(vec![pkg("yunta-render", vec![dep("rusqlite")])], None);
         let v = check_metadata(&m);
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("[rule 6]") && v[0].contains("rusqlite"));
@@ -496,27 +484,32 @@ mod tests {
     #[test]
     fn planted_rule_7_cli_server_without_unix_cfg_and_windows_graph_fails() {
         let cli_bad = pkg("yunta", vec![dep("yunta-server")]);
-        let v = check_metadata(&meta_with(vec![cli_bad]));
+        let v = check_metadata(&metadata_from_packages(vec![cli_bad], None));
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(v[0].contains("[rule 7]"));
 
-        let mut win_meta = meta_with(vec![pkg("yunta", vec![]), pkg("yunta-engine", vec![])]);
-        let cli_id = win_meta.packages[0].id.clone();
-        let eng_id = win_meta.packages[1].id.clone();
-        win_meta.resolve = Some(Resolve {
-            nodes: vec![
-                ResolveNode {
-                    id: cli_id,
-                    deps: vec![ResolveDep {
-                        pkg: eng_id.clone(),
-                    }],
+        let cli = pkg("yunta", vec![]);
+        let eng = pkg("yunta-engine", vec![]);
+        let cli_id = cli.0.clone();
+        let eng_id = eng.0.clone();
+        let resolve = json!({
+            "nodes": [
+                {
+                    "id": cli_id,
+                    "dependencies": [eng_id],
+                    "deps": [{ "name": "yunta_engine", "pkg": eng_id, "dep_kinds": [] }],
+                    "features": []
                 },
-                ResolveNode {
-                    id: eng_id,
-                    deps: vec![],
-                },
+                {
+                    "id": eng_id,
+                    "dependencies": [],
+                    "deps": [],
+                    "features": []
+                }
             ],
+            "root": null
         });
+        let win_meta = metadata_from_packages(vec![cli, eng], Some(resolve));
         let wv = check_windows_cli_graph(&win_meta);
         assert_eq!(wv.len(), 1, "{wv:?}");
         assert!(wv[0].contains("[rule 7]") && wv[0].contains("yunta-engine"));
@@ -524,11 +517,14 @@ mod tests {
 
     #[test]
     fn planted_rule_8_drawing_or_browser_bindings_outside_allowed_crates_fail() {
-        let m = meta_with(vec![
-            pkg("yunta-tui", vec![dep("ratatui")]),
-            pkg("yunta-render", vec![dep("wasm-bindgen")]),
-            pkg("yunta-web", vec![dep("wasm-bindgen")]),
-        ]);
+        let m = metadata_from_packages(
+            vec![
+                pkg("yunta-tui", vec![dep("ratatui")]),
+                pkg("yunta-render", vec![dep("wasm-bindgen")]),
+                pkg("yunta-web", vec![dep("wasm-bindgen")]),
+            ],
+            None,
+        );
         let v = check_metadata(&m);
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(v

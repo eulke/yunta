@@ -9,11 +9,11 @@ use std::process::ExitCode;
 use yunta::cli::{Cli, Command};
 #[cfg(unix)]
 use yunta::cli::{DaemonAction, DaemonStartArgs};
-#[cfg(unix)]
-use yunta::commands::daemon_install_manifest;
 use yunta::commands::{
     completions_script, execute_parsed, prescan_color_when, GlobalFlags, StreamContext,
 };
+#[cfg(unix)]
+use yunta::commands::{daemon_install_manifest, DAEMON_SERVICE_LABEL};
 use yunta::help::parse_cli;
 #[cfg(unix)]
 use yunta::{default_data_dir, default_person_dir};
@@ -78,9 +78,9 @@ async fn main() -> ExitCode {
         }
         #[cfg(unix)]
         Some(Command::Daemon {
-            action: DaemonAction::Install,
+            action: DaemonAction::Install { apply, uninstall },
         }) => {
-            return run_daemon_install(&flags);
+            return run_daemon_install(&flags, *apply, *uninstall);
         }
         #[cfg(unix)]
         Some(Command::Restore { source }) => {
@@ -449,144 +449,91 @@ fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let src_db = source.join("yunta.db");
-    if !src_db.is_file() {
-        eprintln!(
-            "yunta restore: backup directory `{}` does not contain `yunta.db`",
-            source.display()
-        );
-        return ExitCode::from(1);
-    }
-    if let Err(err) = yunta_engine::engine::verify_sqlite_database_file(&src_db) {
-        eprintln!(
-            "yunta restore: backup database `{}` failed integrity check: {err}",
-            src_db.display()
-        );
-        return ExitCode::from(1);
-    }
     let data_dir = default_data_dir();
-    if let Err(err) = std::fs::create_dir_all(&data_dir) {
-        eprintln!("yunta restore: cannot create data directory: {err}");
+    if let Err(err) = yunta_engine::backup::restore_backup(&source, &data_dir) {
+        eprintln!("yunta restore: {err}");
         return ExitCode::from(1);
-    }
-    let dest_db = data_dir.join("yunta.db");
-    let staging_db = match stage_file_mode_0600_sync(&src_db, &data_dir, ".yunta.db.restore.") {
-        Ok(tmp) => tmp,
-        Err(err) => {
-            eprintln!("yunta restore: cannot stage database restore: {err}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(err) = yunta_engine::engine::verify_sqlite_database_file(staging_db.path()) {
-        eprintln!(
-            "yunta restore: staged database `{}` failed integrity check: {err}",
-            staging_db.path().display()
-        );
-        return ExitCode::from(1);
-    }
-    for sidecar in ["yunta.db-wal", "yunta.db-shm"] {
-        let sidecar_path = data_dir.join(sidecar);
-        if sidecar_path.exists() {
-            if let Err(err) = std::fs::remove_file(&sidecar_path) {
-                eprintln!(
-                    "yunta restore: cannot remove stale sidecar `{}`: {err}",
-                    sidecar_path.display()
-                );
-                return ExitCode::from(1);
-            }
-        }
-    }
-    if let Err(err) = staging_db.persist(&dest_db) {
-        eprintln!(
-            "yunta restore: cannot install restored database: {}",
-            err.error
-        );
-        return ExitCode::from(1);
-    }
-    let src_signing_key = source.join("signing.key");
-    if src_signing_key.is_file() {
-        let staging_key =
-            match stage_file_mode_0600_sync(&src_signing_key, &data_dir, ".signing.key.restore.") {
-                Ok(tmp) => tmp,
-                Err(err) => {
-                    eprintln!("yunta restore: cannot stage signing key: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-        if let Err(err) = staging_key.persist(data_dir.join("signing.key")) {
-            eprintln!("yunta restore: cannot install signing key: {}", err.error);
-            return ExitCode::from(1);
-        }
-    }
-    let src_objects = source.join("objects");
-    if src_objects.is_dir() {
-        if let Err(err) = copy_dir_sync(&src_objects, &data_dir.join("objects")) {
-            eprintln!("yunta restore: cannot restore objects: {err}");
-            return ExitCode::from(1);
-        }
     }
     println!("restored backup into {}", data_dir.display());
     ExitCode::SUCCESS
 }
 
 #[cfg(unix)]
-fn stage_file_mode_0600_sync(
-    src: &std::path::Path,
-    dest_dir: &std::path::Path,
-    prefix: &str,
-) -> std::io::Result<tempfile::NamedTempFile> {
-    use std::os::unix::fs::PermissionsExt;
+fn run_daemon_install(flags: &GlobalFlags, apply: bool, uninstall: bool) -> ExitCode {
+    use std::str::FromStr;
 
-    let mut reader = std::fs::File::open(src)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(prefix)
-        .permissions(std::fs::Permissions::from_mode(0o600))
-        .tempfile_in(dest_dir)?;
-    std::io::copy(&mut reader, tmp.as_file_mut())?;
-    tmp.as_file().sync_all()?;
-    Ok(tmp)
-}
-
-#[cfg(unix)]
-fn copy_dir_sync(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in walkdir::WalkDir::new(src).follow_links(false) {
-        let entry = entry.map_err(|err| {
-            err.into_io_error()
-                .unwrap_or_else(|| std::io::Error::other("walkdir error"))
-        })?;
-        if entry.file_type().is_symlink() {
-            continue;
-        }
-        let rel = entry
-            .path()
-            .strip_prefix(src)
-            .map_err(std::io::Error::other)?;
-        if rel.as_os_str().is_empty() {
-            continue;
-        }
-        let target = dst.join(rel);
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
-        } else if entry.file_type().is_file() {
-            let parent = target.parent().unwrap_or(dst);
-            std::fs::create_dir_all(parent)?;
-            let staging = stage_file_mode_0600_sync(entry.path(), parent, ".blob.restore.")?;
-            staging.persist(&target).map_err(|err| err.error)?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn run_daemon_install(flags: &GlobalFlags) -> ExitCode {
     let socket = flags
         .socket
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("yunta"));
-    print!("{}", daemon_install_manifest(&bin, &socket));
+
+    let manifest = match daemon_install_manifest(&bin, &socket) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("yunta daemon install: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if !apply && !uninstall {
+        print!("{manifest}");
+        return ExitCode::SUCCESS;
+    }
+
+    let mut manager = match service_manager::native_service_manager() {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("yunta daemon install: no native service manager available: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(err) = manager.set_level(service_manager::ServiceLevel::User) {
+        eprintln!("yunta daemon install: user-level service management unavailable: {err}");
+        return ExitCode::from(1);
+    }
+    let label = match service_manager::ServiceLabel::from_str(DAEMON_SERVICE_LABEL) {
+        Ok(label) => label,
+        Err(err) => {
+            eprintln!("yunta daemon install: invalid service label: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if uninstall {
+        if let Err(err) = manager.uninstall(service_manager::ServiceUninstallCtx { label }) {
+            eprintln!("yunta daemon install: failed to uninstall service: {err}");
+            return ExitCode::from(1);
+        }
+        println!("uninstalled user service `{DAEMON_SERVICE_LABEL}`");
+        return ExitCode::SUCCESS;
+    }
+
+    let ctx = service_manager::ServiceInstallCtx {
+        label,
+        program: bin,
+        args: vec![
+            OsString::from("daemon"),
+            OsString::from("start"),
+            OsString::from("--socket"),
+            socket.into_os_string(),
+        ],
+        contents: Some(manifest),
+        username: None,
+        working_directory: None,
+        environment: None,
+        autostart: true,
+        restart_policy: service_manager::RestartPolicy::OnFailure {
+            delay_secs: None,
+            max_retries: None,
+            reset_after_secs: None,
+        },
+    };
+    if let Err(err) = manager.install(ctx) {
+        eprintln!("yunta daemon install: failed to register user service: {err}");
+        return ExitCode::from(1);
+    }
+    println!("installed user service `{DAEMON_SERVICE_LABEL}`");
     ExitCode::SUCCESS
 }
 

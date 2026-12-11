@@ -1,36 +1,127 @@
-//! Architectural boundary smells: process-spawning ownership, UI domain isolation,
-//! Surco type shadowing, sleep in tests, discarded results, and fold wildcards.
+//! Architectural boundary smells enforced via `syn` AST visitors:
+//! process-spawning ownership, UI domain isolation, Surco type shadowing,
+//! sleep in tests, discarded results, and fold wildcards.
 
 use std::path::Path;
 
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{
+    Arm, Expr, ExprCall, ItemEnum, ItemFn, ItemImpl, ItemMod, ItemStruct, ItemTrait, ItemUse, Lit,
+    Pat, Path as SynPath, Stmt, UseTree,
+};
+
 use super::corpus::{crate_src_dirs, entries, is_test_source, rs_files};
 use super::read_corpus;
-use super::shape::{code_lines, production_only};
+use super::shape::is_cfg_test;
 
-/// Counts discarded `Result`s (`let _ =` or standalone `.ok();`) without a
-/// `// best-effort:` line directly above.
-pub(super) fn discarded_results(text: &str) -> usize {
-    let lines: Vec<&str> = text.lines().collect();
-    (0..lines.len())
-        .filter(|&at| {
-            let line = lines.get(at).copied().unwrap_or("").trim_start();
-            line.starts_with("let _ =") || (line.ends_with(".ok();") && !line.contains(" = "))
-        })
-        .filter(|&at| {
-            !(at > 0
-                && lines
-                    .get(at - 1)
-                    .is_some_and(|prev| prev.trim_start().starts_with("// best-effort:")))
-        })
-        .count()
+fn is_discarded_local(local: &syn::Local) -> bool {
+    let Some(ref init) = local.init else {
+        return false;
+    };
+    match &local.pat {
+        Pat::Wild(_) => true,
+        // `let _: AckResult = call(...).await?;` propagates errors with `?` and only binds `_`
+        // for type inference, whereas `let _: Result<_, _> = foo();` discards the result.
+        Pat::Type(pt) if matches!(pt.pat.as_ref(), Pat::Wild(_)) => {
+            !matches!(init.expr.as_ref(), Expr::Try(_))
+        }
+        _ => false,
+    }
 }
 
-/// Enforces subprocess spawning ownership across production crates:
+/// Counts discarded `Result`s (`let _ =`, `let _: T =`, or standalone `.ok();`) without a
+/// `// best-effort:` line directly above, evaluated via `syn` AST traversal.
+pub(super) fn discarded_results(text: &str) -> usize {
+    let lines: Vec<&str> = text.lines().collect();
+
+    struct DiscardVisitor<'a> {
+        lines: &'a [&'a str],
+        line_offset: usize,
+        count: usize,
+    }
+
+    impl<'a> DiscardVisitor<'a> {
+        fn justified(&self, span_line: usize) -> bool {
+            let line_idx = span_line.saturating_sub(1 + self.line_offset);
+            line_idx > 0
+                && self
+                    .lines
+                    .get(line_idx - 1)
+                    .is_some_and(|prev| prev.trim_start().starts_with("// best-effort:"))
+        }
+    }
+
+    impl<'ast> Visit<'ast> for DiscardVisitor<'_> {
+        fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+            if is_cfg_test(&node.attrs) {
+                return;
+            }
+            visit::visit_item_mod(self, node);
+        }
+
+        fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+            if is_cfg_test(&node.attrs) {
+                return;
+            }
+            visit::visit_item_impl(self, node);
+        }
+
+        fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+            if is_cfg_test(&node.attrs) {
+                return;
+            }
+            visit::visit_item_fn(self, node);
+        }
+
+        fn visit_stmt(&mut self, node: &'ast Stmt) {
+            match node {
+                Stmt::Local(local)
+                    if is_discarded_local(local) && !self.justified(local.span().start().line) =>
+                {
+                    self.count += 1;
+                }
+                Stmt::Expr(Expr::MethodCall(mc), Some(_semi))
+                    if mc.method == "ok" && !self.justified(mc.span().start().line) =>
+                {
+                    self.count += 1;
+                }
+                _ => {}
+            }
+            visit::visit_stmt(self, node);
+        }
+    }
+
+    if let Ok(file) = syn::parse_file(text) {
+        let mut visitor = DiscardVisitor {
+            lines: &lines,
+            line_offset: 0,
+            count: 0,
+        };
+        visitor.visit_file(&file);
+        return visitor.count;
+    }
+
+    // Fallback for bare statement snippets in unit tests.
+    let wrapped = format!("fn __snippet__() {{\n{text}\n}}\n");
+    if let Ok(file) = syn::parse_file(&wrapped) {
+        let mut visitor = DiscardVisitor {
+            lines: &lines,
+            line_offset: 1,
+            count: 0,
+        };
+        visitor.visit_file(&file);
+        return visitor.count;
+    }
+    0
+}
+
+/// Enforces subprocess spawning ownership across production crates via `syn`:
 /// - `git` is launched only by `crates/workspace`.
 /// - `sandbox-exec`, `bwrap`, `docker`, `podman`, `kubectl` are launched only by `crates/sandbox`.
 /// - Agent CLIs (`claude`, `codex`, `agy`) are launched only by `crates/providers`.
 /// - Generic `Command::new` outside `workspace`, `sandbox`, `providers`, `server`, `cli`,
-///   `client` (daemon auto-start), `testkit`, and `xtask` is rejected.
+///   `client` (daemon auto-start), `exec`, `testkit`, and `xtask` is rejected.
 pub(super) fn command_new_outside_owner(root: &Path) -> Result<usize, String> {
     let mut total = 0usize;
     for dir in crate_src_dirs(root) {
@@ -46,39 +137,95 @@ pub(super) fn command_new_outside_owner(root: &Path) -> Result<usize, String> {
             if is_test_source(&path) {
                 continue;
             }
-            let text = production_only(&read_corpus(&path)?);
-            for line in text.lines() {
-                if !line.contains("Command::new(") {
-                    continue;
-                }
-                if violates_command_owner(crate_name, line) {
-                    total += 1;
-                }
-            }
+            let text = read_corpus(&path)?;
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = CommandNewVisitor {
+                crate_name,
+                violations: 0,
+            };
+            visitor.visit_file(&file);
+            total += visitor.violations;
         }
     }
     Ok(total)
 }
 
-fn violates_command_owner(crate_name: &str, line: &str) -> bool {
-    if line.contains("Command::new(\"git\")") {
-        return crate_name != "workspace";
+struct CommandNewVisitor<'a> {
+    crate_name: &'a str,
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for CommandNewVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
     }
-    for box_bin in [
-        "\"sandbox-exec\"",
-        "\"/usr/bin/sandbox-exec\"",
-        "\"bwrap\"",
-        "\"/usr/bin/bwrap\"",
-        "\"docker\"",
-        "\"podman\"",
-        "\"kubectl\"",
-    ] {
-        if line.contains(&format!("Command::new({box_bin})")) {
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if is_command_new_call(node) {
+            let bin_lit = node.args.first().and_then(|arg| match arg {
+                Expr::Lit(lit) => match &lit.lit {
+                    Lit::Str(s) => Some(s.value()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if violates_command_owner(self.crate_name, bin_lit.as_deref()) {
+                self.violations += 1;
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+fn is_command_new_call(call: &ExprCall) -> bool {
+    let Expr::Path(ref p) = *call.func else {
+        return false;
+    };
+    let segs: Vec<String> = p
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    matches!(segs.as_slice(), [.., a, b] if a == "Command" && b == "new")
+}
+
+fn violates_command_owner(crate_name: &str, bin_lit: Option<&str>) -> bool {
+    if let Some(bin) = bin_lit {
+        if bin == "git" {
+            return crate_name != "workspace";
+        }
+        if matches!(
+            bin,
+            "sandbox-exec"
+                | "/usr/bin/sandbox-exec"
+                | "bwrap"
+                | "/usr/bin/bwrap"
+                | "docker"
+                | "podman"
+                | "kubectl"
+        ) {
             return crate_name != "sandbox";
         }
-    }
-    for cli_bin in ["\"claude\"", "\"codex\"", "\"agy\""] {
-        if line.contains(&format!("Command::new({cli_bin})")) {
+        if matches!(bin, "claude" | "codex" | "agy") {
             return crate_name != "providers";
         }
     }
@@ -100,28 +247,101 @@ pub(super) fn ui_names_run_state(root: &Path) -> Result<usize, String> {
         if is_test_source(&path) {
             continue;
         }
-        let text = production_only(&read_corpus(&path)?);
-        for code in code_lines(&text) {
-            if references_domain_run_state(&code) {
-                total += 1;
-            }
-        }
+        let text = read_corpus(&path)?;
+        let file = syn::parse_file(&text)
+            .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+        let mut visitor = UiRunStateVisitor { violations: 0 };
+        visitor.visit_file(&file);
+        total += visitor.violations;
     }
     Ok(total)
 }
 
-fn references_domain_run_state(code: &str) -> bool {
-    [
-        "yunta_domain::fold",
-        "yunta_domain::next",
-        "yunta_domain::RunState",
-        "yunta_domain::RunEvent",
-        "yunta_domain::events",
-        "RunState",
-        "RunEvent",
-    ]
-    .iter()
-    .any(|sym| code.contains(sym))
+struct UiRunStateVisitor {
+    violations: usize,
+}
+
+impl UiRunStateVisitor {
+    fn check_use_tree(&mut self, prefix_domain: bool, tree: &UseTree) {
+        match tree {
+            UseTree::Path(p) => {
+                let seg = p.ident.to_string();
+                let next_domain = prefix_domain || seg == "yunta_domain";
+                if prefix_domain && matches!(seg.as_str(), "fold" | "next" | "events") {
+                    self.violations += 1;
+                    return;
+                }
+                self.check_use_tree(next_domain, &p.tree);
+            }
+            UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                if matches!(name.as_str(), "RunState" | "RunEvent")
+                    || (prefix_domain && matches!(name.as_str(), "fold" | "next" | "events"))
+                {
+                    self.violations += 1;
+                }
+            }
+            UseTree::Rename(r) => {
+                let name = r.ident.to_string();
+                if matches!(name.as_str(), "RunState" | "RunEvent")
+                    || (prefix_domain && matches!(name.as_str(), "fold" | "next" | "events"))
+                {
+                    self.violations += 1;
+                }
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.check_use_tree(prefix_domain, item);
+                }
+            }
+            UseTree::Glob(_) => {}
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for UiRunStateVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        self.check_use_tree(false, &node.tree);
+    }
+
+    fn visit_path(&mut self, node: &'ast SynPath) {
+        let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
+        let bad_ident = segs
+            .iter()
+            .any(|s| matches!(s.as_str(), "RunState" | "RunEvent"));
+        let bad_domain_mod = segs.windows(2).any(|w| {
+            matches!(w, [first, second] if first == "yunta_domain"
+                && matches!(second.as_str(), "fold" | "next" | "events"))
+        });
+        if bad_ident || bad_domain_mod {
+            self.violations += 1;
+        }
+        visit::visit_path(self, node);
+    }
 }
 
 /// Refuses defining types named `Doc`, `Screen`, `Piece`, `Element`, `Line`,
@@ -138,32 +358,65 @@ pub(super) fn surco_shadow_type(root: &Path) -> Result<usize, String> {
             if is_test_source(&path) {
                 continue;
             }
-            let text = production_only(&read_corpus(&path)?);
-            for code in code_lines(&text) {
-                if defines_surco_shadow(&code) {
-                    total += 1;
-                }
-            }
+            let text = read_corpus(&path)?;
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = SurcoShadowVisitor { violations: 0 };
+            visitor.visit_file(&file);
+            total += visitor.violations;
         }
     }
     Ok(total)
 }
 
-fn defines_surco_shadow(code: &str) -> bool {
-    const FORBIDDEN: &[&str] = &["Doc", "Screen", "Piece", "Element", "Line", "Span", "Cells"];
-    for kw in ["struct ", "enum ", "trait "] {
-        if let Some((_, tail)) = code.split_once(kw) {
-            let ident: String = tail
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if FORBIDDEN.contains(&ident.as_str()) {
-                return true;
-            }
+const SURCO_RESERVED_NAMES: &[&str] =
+    &["Doc", "Screen", "Piece", "Element", "Line", "Span", "Cells"];
+
+struct SurcoShadowVisitor {
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for SurcoShadowVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
         }
+        visit::visit_item_mod(self, node);
     }
-    false
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_struct(&mut self, node: &'ast ItemStruct) {
+        if !is_cfg_test(&node.attrs)
+            && SURCO_RESERVED_NAMES.contains(&node.ident.to_string().as_str())
+        {
+            self.violations += 1;
+        }
+        visit::visit_item_struct(self, node);
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast ItemEnum) {
+        if !is_cfg_test(&node.attrs)
+            && SURCO_RESERVED_NAMES.contains(&node.ident.to_string().as_str())
+        {
+            self.violations += 1;
+        }
+        visit::visit_item_enum(self, node);
+    }
+
+    fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
+        if !is_cfg_test(&node.attrs)
+            && SURCO_RESERVED_NAMES.contains(&node.ident.to_string().as_str())
+        {
+            self.violations += 1;
+        }
+        visit::visit_item_trait(self, node);
+    }
 }
 
 /// Refuses `thread::sleep` and `tokio::time::sleep` in test suites so tests use
@@ -174,14 +427,74 @@ pub(super) fn sleep_in_tests(root: &Path) -> Result<usize, String> {
         let tests_dir = crate_dir.join("tests");
         for path in rs_files(&tests_dir) {
             let text = read_corpus(&path)?;
-            for code in code_lines(&text) {
-                if code.contains("thread::sleep") || code.contains("time::sleep") {
-                    total += 1;
-                }
-            }
+            let file = syn::parse_file(&text)
+                .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+            let mut visitor = SleepCallVisitor::default();
+            visitor.visit_file(&file);
+            total += visitor.violations;
         }
     }
     Ok(total)
+}
+
+#[derive(Default)]
+struct SleepCallVisitor {
+    imported_sleep_names: std::collections::BTreeSet<String>,
+    violations: usize,
+}
+
+impl SleepCallVisitor {
+    fn collect_sleep_imports(&mut self, prev_is_sleep_mod: bool, tree: &UseTree) {
+        match tree {
+            UseTree::Path(p) => {
+                let seg = p.ident.to_string();
+                let next = matches!(seg.as_str(), "thread" | "time");
+                self.collect_sleep_imports(next, &p.tree);
+            }
+            UseTree::Name(n) if prev_is_sleep_mod && n.ident == "sleep" => {
+                self.imported_sleep_names.insert("sleep".to_string());
+            }
+            UseTree::Rename(r) if prev_is_sleep_mod && r.ident == "sleep" => {
+                self.imported_sleep_names.insert(r.rename.to_string());
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.collect_sleep_imports(prev_is_sleep_mod, item);
+                }
+            }
+            UseTree::Name(_) | UseTree::Rename(_) | UseTree::Glob(_) => {}
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for SleepCallVisitor {
+    fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        self.collect_sleep_imports(false, &node.tree);
+        visit::visit_item_use(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(ref p) = *node.func {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let direct_sleep = matches!(
+                segs.as_slice(),
+                [.., a, b] if (a == "thread" || a == "time") && b == "sleep"
+            );
+            let imported_sleep = matches!(
+                segs.as_slice(),
+                [single] if self.imported_sleep_names.contains(single)
+            );
+            if direct_sleep || imported_sleep {
+                self.violations += 1;
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
 }
 
 /// Refuses wildcard `_ =>` match arms inside `crates/domain/src/**/fold*.rs`
@@ -200,15 +513,48 @@ pub(super) fn wildcard_in_fold(root: &Path) -> Result<usize, String> {
         if !name.starts_with("fold") {
             continue;
         }
-        let text = production_only(&read_corpus(&path)?);
-        for code in code_lines(&text) {
-            let trimmed = code.trim_start();
-            if trimmed.starts_with("_ =>") || code.contains(" _ =>") {
-                total += 1;
-            }
-        }
+        let text = read_corpus(&path)?;
+        let file = syn::parse_file(&text)
+            .map_err(|err| format!("cannot parse `{}` as Rust: {err}", path.display()))?;
+        let mut visitor = WildcardArmVisitor { violations: 0 };
+        visitor.visit_file(&file);
+        total += visitor.violations;
     }
     Ok(total)
+}
+
+struct WildcardArmVisitor {
+    violations: usize,
+}
+
+impl<'ast> Visit<'ast> for WildcardArmVisitor {
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+        if is_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_fn(self, node);
+    }
+
+    fn visit_arm(&mut self, node: &'ast Arm) {
+        if matches!(node.pat, Pat::Wild(_)) && node.guard.is_none() {
+            self.violations += 1;
+        }
+        visit::visit_arm(self, node);
+    }
 }
 
 #[cfg(test)]
@@ -218,7 +564,12 @@ mod tests {
 
     #[test]
     fn planted_discarded_results_fire_unless_marked_best_effort() {
-        assert_eq!(discarded_results("let _ = foo();\nbar().ok();\n"), 2);
+        assert_eq!(
+            discarded_results(
+                "let _ = foo();\nlet _: Result<(), ()> = bar();\nlet _: Ack = ok_call()?;\nbaz().ok();\n"
+            ),
+            3
+        );
         assert_eq!(
             discarded_results("// best-effort: cleanup\nlet _ = foo();\n"),
             0
@@ -248,8 +599,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(command_new_outside_owner(&root).unwrap(), 2);
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(command_new_outside_owner(root.path()).unwrap(), 2);
     }
 
     #[test]
@@ -264,9 +614,8 @@ mod tests {
                 ("crates/render/src/lib.rs", "pub enum Doc { A }\n"),
             ],
         );
-        assert_eq!(ui_names_run_state(&root).unwrap(), 1);
-        assert_eq!(surco_shadow_type(&root).unwrap(), 2);
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(ui_names_run_state(root.path()).unwrap(), 1);
+        assert_eq!(surco_shadow_type(root.path()).unwrap(), 2);
     }
 
     #[test]
@@ -276,7 +625,7 @@ mod tests {
             &[
                 (
                     "crates/engine/tests/suite.rs",
-                    "fn t() { std::thread::sleep(d); }\n",
+                    "use tokio::time::sleep;\nfn t() { std::thread::sleep(d); sleep(d); }\n",
                 ),
                 (
                     "crates/domain/src/fold.rs",
@@ -284,8 +633,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(sleep_in_tests(&root).unwrap(), 1);
-        assert_eq!(wildcard_in_fold(&root).unwrap(), 1);
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(sleep_in_tests(root.path()).unwrap(), 2);
+        assert_eq!(wildcard_in_fold(root.path()).unwrap(), 1);
     }
 }

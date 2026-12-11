@@ -8,6 +8,10 @@
 use std::path::Path;
 use std::process::Command;
 
+use clap::Args;
+use indexmap::IndexMap;
+use serde::Serialize;
+
 use crate::workspace_root;
 
 /// Target operating system for a CI job.
@@ -60,7 +64,6 @@ pub(crate) enum Step {
     /// A GitHub Actions `uses:` step with an optional local equivalent.
     Action {
         uses: &'static str,
-        comment: &'static str,
         with: &'static [(&'static str, &'static str)],
         local_cmd: Option<&'static str>,
     },
@@ -102,7 +105,6 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Action {
                 uses: "EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa",
-                comment: "v2.1.5",
                 with: &[("command", "check bans licenses sources")],
                 local_cmd: Some("cargo deny check bans licenses sources"),
             },
@@ -336,43 +338,29 @@ pub(crate) const JOBS: &[Job] = &[
     },
 ];
 
-/// Entry point for `cargo xtask ci [--job <name>] [--write-workflow] [--clean]`.
-pub fn run(args: &[&str]) -> Result<(), String> {
+/// Arguments for `cargo xtask ci`.
+#[derive(Debug, Args)]
+pub(crate) struct CiArgs {
+    /// Run only the named CI job locally.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["write_workflow", "check"])]
+    pub(crate) job: Option<String>,
+    /// Regenerate `.github/workflows/ci.yml` from the single job table.
+    #[arg(long, conflicts_with = "check")]
+    pub(crate) write_workflow: bool,
+    /// Verify `.github/workflows/ci.yml` matches the generated workflow table.
+    #[arg(long, conflicts_with = "write_workflow")]
+    pub(crate) check: bool,
+    /// Run `cargo clean` after local jobs pass.
+    #[arg(long)]
+    pub(crate) clean: bool,
+}
+
+/// Entry point for `cargo xtask ci [--job <name>] [--write-workflow|--check] [--clean]`.
+pub(crate) fn run(args: &CiArgs) -> Result<(), String> {
     let root = workspace_root()?;
-    let mut job_filter: Option<&str> = None;
-    let mut write_workflow = false;
-    let mut clean = false;
+    let wf_path = root.join(".github/workflows/ci.yml");
 
-    let mut idx = 0;
-    while idx < args.len() {
-        match args.get(idx).copied() {
-            Some("--write-workflow") => {
-                write_workflow = true;
-                idx += 1;
-            }
-            Some("--clean") => {
-                clean = true;
-                idx += 1;
-            }
-            Some("--job") => {
-                let name = args
-                    .get(idx + 1)
-                    .copied()
-                    .ok_or_else(|| "missing value for `--job`".to_string())?;
-                job_filter = Some(name);
-                idx += 2;
-            }
-            Some(other) => {
-                return Err(format!(
-                    "unknown `ci` flag `{other}`; expected `--job <name>`, `--write-workflow`, or `--clean`"
-                ));
-            }
-            None => break,
-        }
-    }
-
-    if write_workflow {
-        let wf_path = root.join(".github/workflows/ci.yml");
+    if args.write_workflow {
         if let Some(parent) = wf_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
@@ -383,9 +371,22 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         return Ok(());
     }
 
+    if args.check {
+        let committed = std::fs::read_to_string(&wf_path)
+            .map_err(|error| format!("cannot read {}: {error}", wf_path.display()))?;
+        if committed != render_workflow() {
+            return Err(
+                "`.github/workflows/ci.yml` drifted from `xtask/src/ci.rs`; run `cargo xtask ci --write-workflow`"
+                    .to_string(),
+            );
+        }
+        println!("ci: `.github/workflows/ci.yml` matches generated job table");
+        return Ok(());
+    }
+
     let mut ran_any = false;
     for job in JOBS {
-        if let Some(wanted) = job_filter {
+        if let Some(wanted) = args.job.as_deref() {
             if job.id != wanted {
                 continue;
             }
@@ -406,7 +407,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         run_job_locally(&root, job)?;
     }
 
-    if let Some(wanted) = job_filter {
+    if let Some(wanted) = args.job.as_deref() {
         if !ran_any {
             return Err(format!(
                 "unknown or non-host CI job `{wanted}`; available: {}",
@@ -415,7 +416,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         }
     }
 
-    if clean {
+    if args.clean {
         let status = Command::new("cargo")
             .current_dir(&root)
             .arg("clean")
@@ -488,104 +489,217 @@ fn tool_available_for(cmd_str: &str) -> bool {
     true
 }
 
-/// Renders `.github/workflows/ci.yml` deterministically from [`JOBS`].
-pub(crate) fn render_workflow() -> String {
-    let mut out = String::new();
-    out.push_str("# Generated by `cargo xtask ci --write-workflow`. Do not edit by hand.\n");
-    out.push_str("name: CI\n\n");
-    out.push_str("on:\n");
-    out.push_str("  pull_request:\n");
-    out.push_str("  push:\n");
-    out.push_str("    branches:\n");
-    out.push_str("      - main\n\n");
-    out.push_str("permissions:\n");
-    out.push_str("  contents: read\n\n");
-    out.push_str("concurrency:\n");
-    out.push_str("  group: ci-${{ github.event.pull_request.number || github.ref }}\n");
-    out.push_str("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n\n");
-    out.push_str("env:\n");
-    out.push_str("  CARGO_TERM_COLOR: always\n\n");
-    out.push_str("defaults:\n");
-    out.push_str("  run:\n");
-    out.push_str("    shell: bash\n\n");
-    out.push_str("jobs:\n");
+#[derive(Serialize)]
+struct WorkflowDoc {
+    name: &'static str,
+    on: WorkflowTriggers,
+    permissions: IndexMap<&'static str, &'static str>,
+    concurrency: WorkflowConcurrency,
+    env: IndexMap<&'static str, &'static str>,
+    defaults: WorkflowDefaults,
+    jobs: IndexMap<&'static str, WorkflowJob>,
+}
 
+#[derive(Serialize)]
+struct WorkflowTriggers {
+    pull_request: IndexMap<&'static str, &'static str>,
+    push: PushTrigger,
+}
+
+#[derive(Serialize)]
+struct PushTrigger {
+    branches: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct WorkflowConcurrency {
+    group: &'static str,
+    #[serde(rename = "cancel-in-progress")]
+    cancel_in_progress: &'static str,
+}
+
+#[derive(Serialize)]
+struct WorkflowDefaults {
+    run: RunDefaults,
+}
+
+#[derive(Serialize)]
+struct RunDefaults {
+    shell: &'static str,
+}
+
+#[derive(Serialize)]
+struct WorkflowJob {
+    #[serde(rename = "if", skip_serializing_if = "Option::is_none")]
+    if_expr: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    needs: Vec<&'static str>,
+    #[serde(rename = "runs-on")]
+    runs_on: &'static str,
+    #[serde(rename = "timeout-minutes")]
+    timeout_minutes: u16,
+    steps: Vec<WorkflowStep>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WithVal {
+    Bool(bool),
+    Int(i64),
+    Str(&'static str),
+}
+
+#[derive(Serialize)]
+struct WorkflowStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uses: Option<&'static str>,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    with: IndexMap<&'static str, WithVal>,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    env: IndexMap<&'static str, &'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<&'static str>,
+}
+
+/// Renders `.github/workflows/ci.yml` deterministically from [`JOBS`] via `serde-saphyr`.
+pub(crate) fn render_workflow() -> String {
+    let mut jobs = IndexMap::new();
     for job in JOBS {
-        out.push_str(&format!("  {}:\n", job.id));
-        out.push_str(&format!("    runs-on: {}\n", job.os.runner()));
-        out.push_str(&format!("    timeout-minutes: {}\n", job.timeout_minutes));
-        out.push_str("    steps:\n");
-        out.push_str(
-            "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n",
-        );
-        out.push_str("        with:\n");
-        out.push_str("          persist-credentials: false\n");
-        out.push_str("          fetch-depth: 0\n");
-        out.push_str(
-            "      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1\n",
-        );
-        out.push_str("        with:\n");
+        let mut steps = Vec::new();
+
+        let mut checkout_with = IndexMap::new();
+        checkout_with.insert("persist-credentials", WithVal::Bool(false));
+        checkout_with.insert("fetch-depth", WithVal::Int(0));
+        steps.push(WorkflowStep {
+            name: None,
+            uses: Some("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"),
+            with: checkout_with,
+            env: IndexMap::new(),
+            run: None,
+        });
+
+        let mut rust_with = IndexMap::new();
         if !job.extra_targets.is_empty() {
-            out.push_str(&format!("          target: {}\n", job.extra_targets));
+            rust_with.insert("target", WithVal::Str(job.extra_targets));
         }
-        out.push_str("          build-warnings: \"\"\n");
-        out.push_str("          rustflags: \"\"\n");
-        out.push_str("          cache-save-if: ${{ github.ref == 'refs/heads/main' }}\n");
+        rust_with.insert("build-warnings", WithVal::Str(""));
+        rust_with.insert("rustflags", WithVal::Str(""));
+        rust_with.insert(
+            "cache-save-if",
+            WithVal::Str("${{ github.ref == 'refs/heads/main' }}"),
+        );
+        steps.push(WorkflowStep {
+            name: None,
+            uses: Some(
+                "actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30",
+            ),
+            with: rust_with,
+            env: IndexMap::new(),
+            run: None,
+        });
 
         for step in job.steps {
-            out.push('\n');
             match step {
                 Step::Shell { name, run, env, .. } => {
-                    out.push_str(&format!("      - name: {name}\n"));
-                    if !env.is_empty() {
-                        out.push_str("        env:\n");
-                        for (k, v) in *env {
-                            out.push_str(&format!("          {k}: \"{v}\"\n"));
-                        }
+                    let mut env_map = IndexMap::new();
+                    for (k, v) in *env {
+                        env_map.insert(*k, *v);
                     }
-                    out.push_str(&format!("        run: {run}\n"));
+                    steps.push(WorkflowStep {
+                        name: Some(name),
+                        uses: None,
+                        with: IndexMap::new(),
+                        env: env_map,
+                        run: Some(run),
+                    });
                 }
-                Step::Action {
-                    uses,
-                    comment,
-                    with,
-                    ..
-                } => {
-                    out.push_str(&format!("      - uses: {uses} # {comment}\n"));
-                    if !with.is_empty() {
-                        out.push_str("        with:\n");
-                        for (k, v) in *with {
-                            out.push_str(&format!("          {k}: {v}\n"));
-                        }
+                Step::Action { uses, with, .. } => {
+                    let mut with_map = IndexMap::new();
+                    for (k, v) in *with {
+                        with_map.insert(*k, WithVal::Str(v));
                     }
+                    steps.push(WorkflowStep {
+                        name: None,
+                        uses: Some(uses),
+                        with: with_map,
+                        env: IndexMap::new(),
+                        run: None,
+                    });
                 }
                 Step::CiContainer { name, run } => {
-                    out.push_str(&format!("      - name: {name}\n"));
-                    out.push_str(&format!("        run: {run}\n"));
+                    steps.push(WorkflowStep {
+                        name: Some(name),
+                        uses: None,
+                        with: IndexMap::new(),
+                        env: IndexMap::new(),
+                        run: Some(run),
+                    });
                 }
             }
         }
-        out.push('\n');
+
+        jobs.insert(
+            job.id,
+            WorkflowJob {
+                if_expr: None,
+                needs: Vec::new(),
+                runs_on: job.os.runner(),
+                timeout_minutes: job.timeout_minutes,
+                steps,
+            },
+        );
     }
 
-    let needed: Vec<&str> = JOBS.iter().map(|j| j.id).collect();
-    out.push_str("  ok:\n");
-    out.push_str("    if: always()\n");
-    out.push_str(&format!("    needs: [{}]\n", needed.join(", ")));
-    out.push_str("    runs-on: ubuntu-26.04\n");
-    out.push_str("    timeout-minutes: 5\n");
-    out.push_str("    steps:\n");
-    out.push_str("      - name: every job passed\n");
-    out.push_str("        env:\n");
-    out.push_str("          NEEDS: ${{ toJSON(needs) }}\n");
-    out.push_str("        run: |\n");
-    out.push_str(
-        "          jq -r 'to_entries[] | \"\\(.key): \\(.value.result)\"' <<< \"$NEEDS\"\n",
+    let mut ok_env = IndexMap::new();
+    ok_env.insert("NEEDS", "${{ toJSON(needs) }}");
+    jobs.insert(
+        "ok",
+        WorkflowJob {
+            if_expr: Some("always()"),
+            needs: JOBS.iter().map(|j| j.id).collect(),
+            runs_on: "ubuntu-26.04",
+            timeout_minutes: 5,
+            steps: vec![WorkflowStep {
+                name: Some("every job passed"),
+                uses: None,
+                with: IndexMap::new(),
+                env: ok_env,
+                run: Some(
+                    "jq -r 'to_entries[] | \"\\(.key): \\(.value.result)\"' <<< \"$NEEDS\"\njq -e 'all(to_entries[]; .value.result == \"success\")' <<< \"$NEEDS\" > /dev/null\n",
+                ),
+            }],
+        },
     );
-    out.push_str(
-        "          jq -e 'all(to_entries[]; .value.result == \"success\")' <<< \"$NEEDS\" > /dev/null\n",
-    );
-    out
+
+    let mut permissions = IndexMap::new();
+    permissions.insert("contents", "read");
+    let mut env = IndexMap::new();
+    env.insert("CARGO_TERM_COLOR", "always");
+
+    let doc = WorkflowDoc {
+        name: "CI",
+        on: WorkflowTriggers {
+            pull_request: IndexMap::new(),
+            push: PushTrigger {
+                branches: vec!["main"],
+            },
+        },
+        permissions,
+        concurrency: WorkflowConcurrency {
+            group: "ci-${{ github.event.pull_request.number || github.ref }}",
+            cancel_in_progress: "${{ github.event_name == 'pull_request' }}",
+        },
+        env,
+        defaults: WorkflowDefaults {
+            run: RunDefaults { shell: "bash" },
+        },
+        jobs,
+    };
+
+    let body = serde_saphyr::to_string(&doc).unwrap_or_default();
+    format!("# Generated by `cargo xtask ci --write-workflow`. Do not edit by hand.\n{body}")
 }
 
 #[cfg(test)]
@@ -607,5 +721,47 @@ mod tests {
             render_workflow(),
             "`.github/workflows/ci.yml` drifted from `xtask/src/ci.rs`; run `cargo xtask ci --write-workflow`"
         );
+    }
+
+    #[test]
+    fn generated_ci_workflow_roundtrips_cleanly_as_yaml() {
+        let rendered = render_workflow();
+        let parsed: serde_json::Value =
+            serde_saphyr::from_str(&rendered).expect("generated ci.yml must be valid YAML");
+        assert_eq!(parsed["name"], "CI");
+        assert_eq!(parsed["on"]["push"]["branches"][0], "main");
+        assert!(parsed["on"]["pull_request"].is_object());
+
+        let jobs = parsed["jobs"].as_object().expect("jobs mapping");
+        for job in JOBS {
+            let emitted = jobs
+                .get(job.id)
+                .unwrap_or_else(|| panic!("missing job `{}`", job.id));
+            assert_eq!(emitted["runs-on"], job.os.runner());
+            let steps = emitted["steps"].as_array().expect("steps array");
+            for step in steps {
+                if let Some(uses) = step.get("uses").and_then(serde_json::Value::as_str) {
+                    assert!(
+                        !uses.contains('#'),
+                        "uses ref must not embed YAML comment text: {uses}"
+                    );
+                }
+            }
+            // Every defined shell/container command must survive YAML folding byte-for-byte.
+            let step_runs: Vec<&str> = steps
+                .iter()
+                .filter_map(|s| s.get("run").and_then(serde_json::Value::as_str))
+                .collect();
+            for def_step in job.steps {
+                if let Step::Shell { run, .. } | Step::CiContainer { run, .. } = def_step {
+                    assert!(
+                        step_runs.contains(run),
+                        "job `{}` command did not roundtrip byte-for-byte: {run}",
+                        job.id
+                    );
+                }
+            }
+        }
+        assert!(jobs.contains_key("ok"));
     }
 }

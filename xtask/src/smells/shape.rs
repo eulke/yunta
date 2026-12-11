@@ -1,11 +1,82 @@
-//! Reading the shape of a Rust source file over `surco_core::code::masked`.
-//!
-//! Comments and string literals are blanked with Surco's lexer so braces inside
-//! strings or comments never open or close a block. Function bodies are located
-//! directly by brace matching over the masked text, requiring no parser crate.
+//! Reading the AST and string shape of Rust source files via `syn` and
+//! `surco_core::code::masked`.
+
+use syn::meta::ParseNestedMeta;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{
+    Attribute, Expr, ExprAsync, ExprCall, ExprClosure, ExprMethodCall, ExprPath, ImplItemFn,
+    ItemFn, ItemImpl, ItemMod, Meta, TraitItemFn,
+};
+
+/// Returns `true` when `attrs` carries a test-only `#[cfg(...)]` predicate
+/// (`#[cfg(test)]` or `#[cfg(all(..., test, ...))]`, excluding `not(...)` and `any(...)`).
+pub(super) fn is_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let Meta::List(ref list) = attr.meta else {
+            return false;
+        };
+        let mut found_test = false;
+        // best-effort: non-standard cfg meta syntax simply does not match `#[cfg(test)]`.
+        let _ = list.parse_nested_meta(|meta| {
+            if cfg_meta_requires_test(&meta) {
+                found_test = true;
+            }
+            Ok(())
+        });
+        found_test
+    })
+}
+
+fn cfg_meta_requires_test(meta: &ParseNestedMeta<'_>) -> bool {
+    if meta.path.is_ident("test") {
+        return true;
+    }
+    if meta.path.is_ident("all") {
+        let mut inner_test = false;
+        // best-effort: inspect all predicates inside `all(...)`.
+        let _ = meta.parse_nested_meta(|nested| {
+            if cfg_meta_requires_test(&nested) {
+                inner_test = true;
+            }
+            Ok(())
+        });
+        return inner_test;
+    }
+    // Consume nested token groups or `= value` on other predicates (such as `not(...)`,
+    // `any(...)`, `feature = "..."`) so `parse_nested_meta` advances cleanly without
+    // treating non-test predicates as test-only.
+    if meta.input.peek(syn::token::Paren) {
+        // best-effort: consume nested meta group on non-`all` predicates.
+        let _ = meta.parse_nested_meta(|nested| {
+            cfg_meta_skip(&nested);
+            Ok(())
+        });
+    } else if meta.input.peek(syn::Token![=]) {
+        // best-effort: consume `= expr` on key-value cfg predicates.
+        let _ = meta.value().and_then(|v| v.parse::<syn::Lit>());
+    }
+    false
+}
+
+fn cfg_meta_skip(meta: &ParseNestedMeta<'_>) {
+    if meta.input.peek(syn::token::Paren) {
+        // best-effort: advance over nested meta tokens.
+        let _ = meta.parse_nested_meta(|nested| {
+            cfg_meta_skip(&nested);
+            Ok(())
+        });
+    } else if meta.input.peek(syn::Token![=]) {
+        // best-effort: advance over key-value cfg literal.
+        let _ = meta.value().and_then(|v| v.parse::<syn::Lit>());
+    }
+}
 
 /// A source file with inline `#[cfg(test)]` modules blanked so production
-/// counters inspect only production code.
+/// counters inspect only production code while preserving 1-based line numbers.
 pub(super) fn production_only(text: &str) -> String {
     let mask = test_mod_mask(text);
     text.lines()
@@ -29,175 +100,192 @@ pub(super) fn code_lines(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// One flag per line: whether it sits inside a `#[cfg(test)] mod ... { ... }` block.
+/// One flag per line: whether it sits inside a `#[cfg(test)] mod ... { ... }` block,
+/// located via `syn` AST spans.
 pub(super) fn test_mod_mask(text: &str) -> Vec<bool> {
-    let lines: Vec<&str> = text.lines().collect();
-    let blanked = code_lines(text);
-    let mut mask = vec![false; lines.len()];
-    let mut i = 0;
-    while i < lines.len() {
-        let line_code = blanked.get(i).map(String::as_str).unwrap_or("");
-        if line_code.contains("#[cfg(test)]") {
-            let mut j = i;
-            let mut is_mod = false;
-            while let Some(code) = blanked.get(j) {
-                if code.contains(" mod ") || code.trim_start().starts_with("mod ") {
-                    is_mod = true;
-                }
-                if code.contains('{') || code.contains(';') {
-                    break;
-                }
-                j += 1;
-            }
-            if is_mod && blanked.get(j).is_some_and(|code| code.contains('{')) {
-                let mut depth = 0i32;
-                let mut close = lines.len().saturating_sub(1);
-                for (k, line) in blanked.iter().enumerate().skip(j) {
-                    depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-                    if depth <= 0 {
-                        close = k;
-                        break;
-                    }
-                }
-                for flag in mask.iter_mut().take(close + 1).skip(i) {
+    let line_count = text.lines().count();
+    let mut mask = vec![false; line_count];
+    let Ok(file) = syn::parse_file(text) else {
+        return mask;
+    };
+
+    struct TestModMasker<'a> {
+        mask: &'a mut [bool],
+    }
+
+    impl<'ast> Visit<'ast> for TestModMasker<'_> {
+        fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+            if is_cfg_test(&node.attrs) && node.content.is_some() {
+                let start = node.span().start().line.saturating_sub(1);
+                let end = node.span().end().line.saturating_sub(1);
+                for flag in self.mask.iter_mut().take(end + 1).skip(start) {
                     *flag = true;
                 }
-                i = close + 1;
-                continue;
+                return;
             }
+            visit::visit_item_mod(self, node);
         }
-        i += 1;
     }
+
+    let mut masker = TestModMasker { mask: &mut mask };
+    masker.visit_file(&file);
     mask
 }
 
-/// The span of a function body in 0-based line numbers.
-pub(super) struct Body {
-    pub(super) header: usize,
-    pub(super) open: usize,
-    pub(super) close: usize,
-}
-
-/// Locates outermost function bodies in `source` by matching braces over the
-/// lexer-masked lines.
-pub(super) fn bodies(source: &str) -> Vec<Body> {
-    let blanked = code_lines(source);
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(header_line) = blanked.get(i) {
-        if !starts_fn_header(header_line) {
-            i += 1;
-            continue;
-        }
-        let mut j = i;
-        let mut paren = 0i32;
-        let mut found_open = None;
-        let mut hit_semi = false;
-        while let Some(line) = blanked.get(j) {
-            for ch in line.chars() {
-                match ch {
-                    '(' | '[' => paren += 1,
-                    ')' | ']' => paren -= 1,
-                    ';' if paren <= 0 => {
-                        hit_semi = true;
-                        break;
-                    }
-                    '{' if paren <= 0 => {
-                        found_open = Some(j);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if hit_semi || found_open.is_some() {
-                break;
-            }
-            j += 1;
-        }
-        let Some(open) = found_open else {
-            i = j + 1;
-            continue;
-        };
-        let mut depth = 0i32;
-        let mut close = blanked.len().saturating_sub(1);
-        for (k, line) in blanked.iter().enumerate().skip(open) {
-            depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-            if depth <= 0 {
-                close = k;
-                break;
-            }
-        }
-        out.push(Body {
-            header: i,
-            open,
-            close,
-        });
-        i = close + 1;
-    }
-    out
-}
-
-fn starts_fn_header(code_line: &str) -> bool {
-    let bytes = code_line.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = code_line.get(from..).and_then(|s| s.find("fn ")) {
-        let at = from + rel;
-        let before_ok = at == 0
-            || bytes
-                .get(at - 1)
-                .is_some_and(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-        let after = code_line.get(at + 3..).unwrap_or("").trim_start();
-        let after_ident = after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-        if before_ok && after_ident {
-            return true;
-        }
-        from = at + 3;
-    }
-    false
-}
-
-/// Counts `std::fs::` calls inside `async fn` bodies without a `// blocking:`
-/// line directly above or an enclosing `spawn_blocking(` call.
+/// Counts `std::fs::` calls inside `async fn` / `async` blocks without a
+/// `// blocking:` line directly above or an enclosing `spawn_blocking(...)` call,
+/// evaluated on the `syn` AST.
 pub(super) fn sync_fs_in_async(source: &str) -> usize {
+    let Ok(file) = syn::parse_file(source) else {
+        return 0;
+    };
     let lines: Vec<&str> = source.lines().collect();
-    let blanked = code_lines(source);
-    bodies(source)
-        .iter()
-        .filter(|body| {
-            blanked
-                .get(body.header)
-                .is_some_and(|h| h.contains("async fn"))
-        })
-        .map(|body| {
-            let mut open_parens = 0i64;
-            let mut count = 0;
-            let end = body.close.min(blanked.len());
-            for at in (body.open + 1)..end {
-                let code = blanked.get(at).map(String::as_str).unwrap_or("");
-                let offload = code.find("spawn_blocking(");
-                let disk = code.find("std::fs::");
-                let offloaded =
-                    open_parens > 0 || matches!((offload, disk), (Some(o), Some(d)) if d > o);
-                let justified = at > 0
-                    && lines
-                        .get(at - 1)
-                        .is_some_and(|prev| prev.trim_start().starts_with("// blocking:"));
-                if disk.is_some() && !offloaded && !justified {
-                    count += 1;
-                }
-                if open_parens > 0 || offload.is_some() {
-                    let slice = code.get(offload.unwrap_or(0)..).unwrap_or("");
-                    open_parens = (open_parens + slice.matches('(').count() as i64
-                        - slice.matches(')').count() as i64)
-                        .max(0);
+
+    struct SyncFsVisitor<'a> {
+        lines: &'a [&'a str],
+        async_depth: usize,
+        spawn_blocking_depth: usize,
+        violations: usize,
+    }
+
+    impl<'a> SyncFsVisitor<'a> {
+        fn has_blocking_justification(&self, one_based_line: usize) -> bool {
+            let idx = one_based_line.saturating_sub(1);
+            idx > 0
+                && self
+                    .lines
+                    .get(idx - 1)
+                    .is_some_and(|prev| prev.trim_start().starts_with("// blocking:"))
+        }
+    }
+
+    impl<'ast> Visit<'ast> for SyncFsVisitor<'_> {
+        fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+            if is_cfg_test(&node.attrs) {
+                return;
+            }
+            visit::visit_item_mod(self, node);
+        }
+
+        fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+            if is_cfg_test(&node.attrs) {
+                return;
+            }
+            visit::visit_item_impl(self, node);
+        }
+
+        fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+            if is_cfg_test(&node.attrs) {
+                return;
+            }
+            let is_async = node.sig.asyncness.is_some();
+            if is_async {
+                self.async_depth += 1;
+            }
+            visit::visit_item_fn(self, node);
+            if is_async {
+                self.async_depth -= 1;
+            }
+        }
+
+        fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+            if is_cfg_test(&node.attrs) {
+                return;
+            }
+            let is_async = node.sig.asyncness.is_some();
+            if is_async {
+                self.async_depth += 1;
+            }
+            visit::visit_impl_item_fn(self, node);
+            if is_async {
+                self.async_depth -= 1;
+            }
+        }
+
+        fn visit_trait_item_fn(&mut self, node: &'ast TraitItemFn) {
+            if is_cfg_test(&node.attrs) || node.default.is_none() {
+                return;
+            }
+            let is_async = node.sig.asyncness.is_some();
+            if is_async {
+                self.async_depth += 1;
+            }
+            visit::visit_trait_item_fn(self, node);
+            if is_async {
+                self.async_depth -= 1;
+            }
+        }
+
+        fn visit_expr_async(&mut self, node: &'ast ExprAsync) {
+            self.async_depth += 1;
+            visit::visit_expr_async(self, node);
+            self.async_depth -= 1;
+        }
+
+        fn visit_expr_closure(&mut self, node: &'ast ExprClosure) {
+            let is_async = node.asyncness.is_some();
+            if is_async {
+                self.async_depth += 1;
+            }
+            visit::visit_expr_closure(self, node);
+            if is_async {
+                self.async_depth -= 1;
+            }
+        }
+
+        fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+            let is_spawn_blocking = matches!(
+                node.func.as_ref(),
+                Expr::Path(p)
+                    if p.path
+                        .segments
+                        .last()
+                        .is_some_and(|seg| seg.ident == "spawn_blocking")
+            );
+            if is_spawn_blocking {
+                self.spawn_blocking_depth += 1;
+                visit::visit_expr_call(self, node);
+                self.spawn_blocking_depth -= 1;
+                return;
+            }
+            visit::visit_expr_call(self, node);
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+            if node.method == "spawn_blocking" {
+                self.spawn_blocking_depth += 1;
+                visit::visit_expr_method_call(self, node);
+                self.spawn_blocking_depth -= 1;
+                return;
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+
+        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+            if self.async_depth > 0 && self.spawn_blocking_depth == 0 {
+                let segs: Vec<String> = node
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                let is_std_fs = segs.windows(2).any(|pair| pair == ["std", "fs"]);
+                if is_std_fs && !self.has_blocking_justification(node.span().start().line) {
+                    self.violations += 1;
                 }
             }
-            count
-        })
-        .sum()
+            visit::visit_expr_path(self, node);
+        }
+    }
+
+    let mut visitor = SyncFsVisitor {
+        lines: &lines,
+        async_depth: 0,
+        spawn_blocking_depth: 0,
+        violations: 0,
+    };
+    visitor.visit_file(&file);
+    visitor.violations
 }
 
 /// Minimum consecutive spaces inside a string literal that indicate a lost `\`
@@ -316,13 +404,36 @@ fn sync_reader() {
         assert_eq!(sync_fs_in_async(bad), 1);
 
         let good = "\
-async fn load() {
+async fn load(handle: &tokio::runtime::Handle) {
     // blocking: tiny config file
     let _ = std::fs::read(\"a\");
     let _ = tokio::task::spawn_blocking(|| std::fs::read(\"b\")).await;
+    let _ = handle.spawn_blocking(|| std::fs::read(\"c\")).await;
 }
 ";
         assert_eq!(sync_fs_in_async(good), 0);
+    }
+
+    #[test]
+    fn is_cfg_test_handles_all_and_excludes_not_and_any() {
+        let parse_attrs = |src: &str| {
+            let file = syn::parse_file(src).unwrap();
+            match &file.items[0] {
+                syn::Item::Mod(m) => m.attrs.clone(),
+                _ => panic!("expected mod"),
+            }
+        };
+        assert!(is_cfg_test(&parse_attrs("#[cfg(test)] mod t {}")));
+        assert!(is_cfg_test(&parse_attrs(
+            "#[cfg(all(test, unix))] mod t {}"
+        )));
+        assert!(is_cfg_test(&parse_attrs(
+            "#[cfg(all(unix, test))] mod t {}"
+        )));
+        assert!(!is_cfg_test(&parse_attrs("#[cfg(not(test))] mod t {}")));
+        assert!(!is_cfg_test(&parse_attrs(
+            "#[cfg(any(test, feature = \"foo\"))] mod t {}"
+        )));
     }
 
     #[test]

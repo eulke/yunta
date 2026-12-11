@@ -14,18 +14,21 @@ mod workflows;
 use std::ffi::OsString;
 use std::io::IsTerminal;
 
+use clap::Parser;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use surco_cli::{ColorWhen, EnvNames, Paint, Terminal, TerminalEnv};
 use surco_core::Doc;
+use tokio::sync::broadcast;
 use yunta_domain::document::{Part, Passage};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
+use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::WorkflowGraphView;
 
 pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
-use crate::cli::{Cli, Command, MetricsAction, ProviderAction};
+use crate::cli::{Cli, ColorArg, Command, MetricsAction, ProviderAction};
 
 /// Environment variable names consulted for Surco terminal policy detection.
 pub const YUNTA_ENV_NAMES: EnvNames = EnvNames::new(
@@ -97,6 +100,22 @@ pub trait CliTransport: Send + Sync {
         method: Method,
         params: Value,
     ) -> BoxFuture<'a, Result<Value, ProtocolError>>;
+
+    /// Optional push subscription channel for live run following (`yunta run`,
+    /// `yunta status --follow`). Returns `Ok(Some(rx))` when push notifications
+    /// are available, or `Ok(None)` to fall back to `run.get` polling.
+    fn subscribe_topic<'a>(
+        &'a self,
+        _topic: &'a str,
+        _since_revision: Option<u64>,
+    ) -> BoxFuture<'a, Result<Option<broadcast::Receiver<RpcNotification>>, ProtocolError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Best-effort unsubscribe from a topic previously subscribed via [`Self::subscribe_topic`].
+    fn unsubscribe_topic<'a>(&'a self, _topic: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Captured CLI invocation result for both `main()` and in-process parity tests.
@@ -289,38 +308,44 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
     }
 }
 
-/// Pre-scans argv for `--color <when>` or `--color=<when>` so clap help and
-/// usage errors use the caller's color preference before full parsing completes.
+#[derive(Debug, Parser)]
+#[command(
+    disable_help_flag = true,
+    disable_version_flag = true,
+    ignore_errors = true
+)]
+struct ColorPrescan {
+    #[arg(long, value_enum, overrides_with = "color")]
+    color: Option<ColorArg>,
+}
+
+/// Pre-scans argv for `--color <when>` or `--color=<when>` via `clap` before full
+/// parsing completes so help and usage errors respect the caller's color preference.
 #[must_use]
 pub fn prescan_color_when(args: &[OsString]) -> ColorWhen {
-    let mut i = 0;
-    while i < args.len() {
-        let Some(raw) = args.get(i).and_then(|s| s.to_str()) else {
-            i += 1;
-            continue;
-        };
-        if raw == "--" {
-            break;
-        }
-        if let Some(val) = raw.strip_prefix("--color=") {
-            return parse_color_value(val);
-        }
-        if raw == "--color" {
-            if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()) {
-                return parse_color_value(val);
+    let before_terminator = args.split(|arg| arg == "--").next().unwrap_or(args);
+    let mut filtered = Vec::with_capacity(before_terminator.len());
+    if let Some(bin) = before_terminator.first() {
+        filtered.push(bin.clone());
+    }
+    let mut i = 1;
+    while let Some(arg) = before_terminator.get(i) {
+        if arg == "--color" {
+            filtered.push(arg.clone());
+            if let Some(val) = before_terminator.get(i + 1) {
+                filtered.push(val.clone());
+                i += 2;
+                continue;
             }
+        } else if arg.to_str().is_some_and(|s| s.starts_with("--color=")) {
+            filtered.push(arg.clone());
         }
         i += 1;
     }
-    ColorWhen::Auto
-}
-
-fn parse_color_value(val: &str) -> ColorWhen {
-    match val {
-        "always" => ColorWhen::Always,
-        "never" => ColorWhen::Never,
-        _ => ColorWhen::Auto,
-    }
+    ColorPrescan::try_parse_from(filtered)
+        .ok()
+        .and_then(|parsed| parsed.color)
+        .map_or(ColorWhen::Auto, ColorWhen::from)
 }
 
 /// Parses a `--note` address such as `task:global-flag` or
@@ -486,10 +511,7 @@ pub async fn execute_parsed(
             ctx.exec(Method::DaemonGc, json!({ "dry_run": dry_run }))
                 .await
         }
-        Command::Diagnose { run } => {
-            ctx.exec(Method::DaemonDiagnose, json!({ "run_id": run }))
-                .await
-        }
+        Command::Diagnose { run, output } => ops::handle_diagnose(&ctx, run, output).await,
         Command::Backup { destination } => {
             ctx.exec(
                 Method::DaemonBackup,
@@ -652,21 +674,106 @@ pub fn draw_doc(doc: &Doc, flags: &GlobalFlags, is_stderr: bool, stream: StreamC
     }
 }
 
-/// Renders a local service unit manifest for `yunta daemon install` (launchd on
-/// macOS, systemd user unit on Linux).
-#[must_use]
-pub fn daemon_install_manifest(bin: &std::path::Path, socket: &std::path::Path) -> String {
+/// Service label registered with `launchd` and `systemd` user managers.
+#[cfg(unix)]
+pub const DAEMON_SERVICE_LABEL: &str = "dev.yunta.daemon";
+
+/// Renders a launchd XML plist for `yunta daemon install` via `plist`.
+#[cfg(unix)]
+pub fn daemon_launchd_plist(
+    bin: &std::path::Path,
+    socket: &std::path::Path,
+) -> Result<String, String> {
+    let bin_s = bin.display().to_string();
+    let sock_s = socket.display().to_string();
+    if bin_s.chars().any(char::is_control) || sock_s.chars().any(char::is_control) {
+        return Err("executable and socket paths cannot contain control characters".to_string());
+    }
+    let mut dict = plist::Dictionary::new();
+    dict.insert(
+        "Label".to_string(),
+        plist::Value::String(DAEMON_SERVICE_LABEL.to_string()),
+    );
+    dict.insert(
+        "ProgramArguments".to_string(),
+        plist::Value::Array(vec![
+            plist::Value::String(bin_s),
+            plist::Value::String("daemon".to_string()),
+            plist::Value::String("start".to_string()),
+            plist::Value::String("--socket".to_string()),
+            plist::Value::String(sock_s),
+        ]),
+    );
+    dict.insert("KeepAlive".to_string(), plist::Value::Boolean(true));
+    dict.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
+
+    let mut buf = Vec::new();
+    plist::Value::Dictionary(dict)
+        .to_writer_xml(&mut buf)
+        .map_err(|err| format!("failed serializing launchd plist: {err}"))?;
+    if !buf.ends_with(b"\n") {
+        buf.push(b'\n');
+    }
+    String::from_utf8(buf).map_err(|err| format!("launchd plist is not UTF-8: {err}"))
+}
+
+/// Renders a systemd user service unit with `systemd.syntax(7)` argument escaping.
+#[cfg(unix)]
+pub fn daemon_systemd_unit(
+    bin: &std::path::Path,
+    socket: &std::path::Path,
+) -> Result<String, String> {
+    let bin_s = bin.display().to_string();
+    let sock_s = socket.display().to_string();
+    if bin_s.chars().any(char::is_control) || sock_s.chars().any(char::is_control) {
+        return Err("executable and socket paths cannot contain control characters".to_string());
+    }
+    let bin_arg = escape_systemd_exec_arg(&bin_s);
+    let socket_arg = escape_systemd_exec_arg(&sock_s);
+    Ok(format!(
+        "[Unit]\nDescription=Yunta local daemon\n\n[Service]\nExecStart={bin_arg} daemon start --socket {socket_arg}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+    ))
+}
+
+#[cfg(unix)]
+fn escape_systemd_exec_arg(raw: &str) -> String {
+    let needs_quoting = raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | ';' | '$' | '%' | '&' | '|' | '<' | '>' | '`' | '*' | '?'
+                )
+        });
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    if needs_quoting {
+        escaped.push('"');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '%' => escaped.push_str("%%"),
+            '$' => escaped.push_str("$$"),
+            c => escaped.push(c),
+        }
+    }
+    if needs_quoting {
+        escaped.push('"');
+    }
+    escaped
+}
+
+/// Renders a local service unit manifest for `yunta daemon install` (launchd XML
+/// plist on macOS, escaped systemd user unit on Linux).
+#[cfg(unix)]
+pub fn daemon_install_manifest(
+    bin: &std::path::Path,
+    socket: &std::path::Path,
+) -> Result<String, String> {
     if cfg!(target_os = "macos") {
-        format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>dev.yunta.daemon</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{}</string>\n    <string>daemon</string>\n    <string>start</string>\n    <string>--socket</string>\n    <string>{}</string>\n  </array>\n  <key>KeepAlive</key><true/>\n</dict>\n</plist>\n",
-            bin.display(),
-            socket.display()
-        )
+        daemon_launchd_plist(bin, socket)
     } else {
-        format!(
-            "[Unit]\nDescription=Yunta local daemon\n\n[Service]\nExecStart={} daemon start --socket {}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n",
-            bin.display(),
-            socket.display()
-        )
+        daemon_systemd_unit(bin, socket)
     }
 }
