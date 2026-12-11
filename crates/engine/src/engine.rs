@@ -1288,7 +1288,7 @@ impl Engine {
         )?;
 
         // Resolve workflow source and validate untrusted-input rules before allocating an incident slot.
-        let (src_view, wf) = self.workflows.get(wf_name_raw, None)?;
+        let (src_view, wf, wf_path) = self.workflows.get_with_path(wf_name_raw, None)?;
         let cfg = self.load_config();
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
@@ -1362,14 +1362,9 @@ impl Engine {
         }
 
         // Create run with frozen work_item_fingerprint and effective_level.
-        let wf_path = self
-            .workflows
-            .resolve_path(wf_name_raw, None)
-            .ok()
-            .map(|(_, p)| p);
-        let check_ctx = self
-            .workflows
-            .build_check_context(wf_path.as_deref(), CheckProfile::Standard);
+        let check_ctx =
+            self.workflows
+                .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
         let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
@@ -1576,11 +1571,10 @@ impl Engine {
             ));
         }
 
-        let (_, wf_path) = self.workflows.resolve_path(&req.workflow, None)?;
-        let (src_view, wf) = self.workflows.get(&req.workflow, None)?;
-        let check_ctx = self
-            .workflows
-            .build_check_context(Some(&wf_path), CheckProfile::Standard);
+        let (src_view, wf, wf_path) = self.workflows.get_with_path(&req.workflow, None)?;
+        let check_ctx =
+            self.workflows
+                .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
         let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
@@ -3431,9 +3425,11 @@ impl Engine {
                 let src = String::from_utf8(bytes).ok()?;
                 let wf = parse_workflow(&src).ok()?;
                 let wf_path = self.run_workflow_path(run_id);
-                let ctx = self
-                    .workflows
-                    .build_check_context(wf_path.as_deref(), CheckProfile::Standard);
+                let ctx = self.workflows.build_check_context(
+                    &wf,
+                    wf_path.as_deref(),
+                    CheckProfile::Standard,
+                );
                 let checked = check_workflow(wf, &config, &ctx).ok()?;
                 if let Ok(mut map) = self.run_workflows.lock() {
                     map.insert(run_id.clone(), checked.clone());

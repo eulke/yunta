@@ -243,52 +243,92 @@ impl WorkflowStore {
         PathBuf::from(".")
     }
 
-    /// Builds a real [`CheckContext`] populated with discovered `known_workflows` and,
-    /// when `workflow_path` is provided, all existing prompt files under its base directory.
+    /// Builds a [`CheckContext`] populated lazily for the references present in `wf`:
+    /// `known_workflows` is scanned only when `wf` contains `call` nodes, and
+    /// `known_prompt_files` checks only the concrete `prompt: { file: ... }` paths `wf` names.
     pub fn build_check_context(
         &self,
+        wf: &Workflow,
         workflow_path: Option<&Path>,
         profile: yunta_domain::check::CheckProfile,
     ) -> CheckContext {
+        let mut has_call = false;
+        let mut referenced_prompts: Vec<&str> = Vec::new();
+        for node in wf.nodes.values() {
+            match &node.kind {
+                NodeKind::Call(_) => has_call = true,
+                NodeKind::Agent(a) => {
+                    if let Some((_, yunta_domain::workflow::PromptSource::File(p))) = &a.prompt {
+                        referenced_prompts.push(p.as_str());
+                    }
+                }
+                NodeKind::Tasks(t) => {
+                    if let Some((_, yunta_domain::workflow::PromptSource::File(p))) = &t.prompt {
+                        referenced_prompts.push(p.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut known_workflows = BTreeSet::new();
-        for dir in [
-            self.project_root.join(".yunta/workflows"),
-            self.person_root.join("workflows"),
-        ] {
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("yaml") {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            known_workflows.insert(stem.to_string());
+        if has_call {
+            for dir in [
+                self.project_root.join(".yunta/workflows"),
+                self.person_root.join("workflows"),
+            ] {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file()
+                            && path.extension().and_then(|e| e.to_str()) == Some("yaml")
+                        {
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                known_workflows.insert(stem.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for (_, pack_dir, publisher) in self.pack_dirs() {
+                let wf_dir = pack_dir.join("workflows");
+                if let Ok(entries) = std::fs::read_dir(&wf_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_file()
+                            && path.extension().and_then(|e| e.to_str()) == Some("yaml")
+                        {
+                            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                                known_workflows.insert(format!("{publisher}/{stem}"));
+                            }
                         }
                     }
                 }
             }
         }
-        for (_, pack_dir, publisher) in self.pack_dirs() {
-            let wf_dir = pack_dir.join("workflows");
-            if let Ok(entries) = std::fs::read_dir(&wf_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("yaml") {
-                        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                            known_workflows.insert(format!("{publisher}/{stem}"));
-                        }
+
+        let known_prompt_files = if referenced_prompts.is_empty() {
+            None
+        } else {
+            workflow_path.map(|wf_path| {
+                let mut found = BTreeSet::new();
+                let base = Self::prompt_base_dir(wf_path);
+                let proj_yunta = self.project_root.join(".yunta");
+                for rel in referenced_prompts {
+                    let norm = rel.trim().trim_start_matches("./");
+                    if norm.is_empty() || norm.contains("..") {
+                        continue;
+                    }
+                    if base.join(norm).is_file()
+                        || (proj_yunta != base && proj_yunta.join(norm).is_file())
+                    {
+                        found.insert(rel.to_string());
                     }
                 }
-            }
-        }
-        let known_prompt_files = workflow_path.map(|wf_path| {
-            let mut files = BTreeSet::new();
-            let base = Self::prompt_base_dir(wf_path);
-            collect_relative_files(&base, &base, &mut files);
-            let proj_yunta = self.project_root.join(".yunta");
-            if proj_yunta != base && proj_yunta.is_dir() {
-                collect_relative_files(&proj_yunta, &proj_yunta, &mut files);
-            }
-            files
-        });
+                found
+            })
+        };
+
         CheckContext {
             profile,
             known_workflows,
@@ -297,12 +337,13 @@ impl WorkflowStore {
         }
     }
 
-    /// Reads workflow `name` from `place` (or project-first, then person layer, then bundled packs).
-    pub fn get(
+    /// Reads workflow `name` from `place` (or project-first, then person layer, then bundled packs),
+    /// returning the view, parsed workflow, and resolved path in one pass.
+    pub fn get_with_path(
         &self,
         name: &str,
         place: Option<WorkflowPlace>,
-    ) -> Result<(WorkflowSourceView, Workflow), ProtocolError> {
+    ) -> Result<(WorkflowSourceView, Workflow, PathBuf), ProtocolError> {
         let (chosen_place, path) = self.resolve_path(name, place)?;
 
         let bytes = std::fs::read(&path).map_err(|_| ProtocolError::not_found("workflow", name))?;
@@ -332,6 +373,16 @@ impl WorkflowStore {
             inputs,
             gates,
         };
+        Ok((view, wf, path))
+    }
+
+    /// Reads workflow `name` from `place` (or project-first, then person layer, then bundled packs).
+    pub fn get(
+        &self,
+        name: &str,
+        place: Option<WorkflowPlace>,
+    ) -> Result<(WorkflowSourceView, Workflow), ProtocolError> {
+        let (view, wf, _) = self.get_with_path(name, place)?;
         Ok((view, wf))
     }
 
@@ -442,7 +493,7 @@ impl WorkflowStore {
                 };
             }
         };
-        let ctx = self.build_check_context(workflow_path, profile);
+        let ctx = self.build_check_context(&wf, workflow_path, profile);
         match check_workflow(wf, config, &ctx) {
             Ok(_) => WorkflowCheckView {
                 ok: true,
@@ -807,29 +858,6 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{b:02x}"));
     }
     out
-}
-
-fn collect_relative_files(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(
-                name,
-                ".git" | "worktrees" | "data" | "blobs" | "target" | "node_modules" | "packs"
-            ) {
-                continue;
-            }
-            collect_relative_files(root, &path, out);
-        } else if path.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.insert(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
 }
 
 fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
