@@ -625,6 +625,8 @@ pub enum EventBody {
         reason: String,
         #[serde(default)]
         hosts_used: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_handle: Option<String>,
     },
     SessionLost {
         session: SessionId,

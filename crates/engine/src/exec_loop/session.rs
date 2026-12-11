@@ -44,10 +44,11 @@ use crate::exec_loop::confinement::{
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
-    build_compiled_visit_prompt, build_handover_digest, build_system_rules, collect_carried_notes,
-    collect_recommended_gate_menus, collect_resolved_parked_context, latest_plan_and_spec,
+    build_compiled_visit_prompt, build_handover_digest, build_parked_resume_turn_prompt,
+    build_system_rules, collect_carried_notes, collect_recommended_gate_menus,
+    collect_resolved_parked_context, find_parked_resume_candidate, latest_plan_and_spec,
     load_and_render_prompt, load_node_skills, resolve_context_reads, resolve_runner_chain,
-    resolve_scope_patterns, ResolvedRunner,
+    resolve_scope_patterns, ParkedResumeCandidate, ResolvedRunner,
 };
 use crate::exec_loop::{
     collect_approved_judge_paths, compute_run_changed_paths, effective_inline_limit,
@@ -177,6 +178,7 @@ pub async fn execute_run_agent(
     );
     let (granted_scope, decision_resolutions) =
         collect_resolved_parked_context(engine, events, &node);
+    let parked_resume = find_parked_resume_candidate(events, &node, None);
     let recommended_gate_menus = collect_recommended_gate_menus(&checked.workflow, node.as_str());
     let carried_notes = collect_carried_notes(engine, events, &node, None);
     let (accepted_plan, accepted_spec) = latest_plan_and_spec(engine, events);
@@ -262,6 +264,7 @@ pub async fn execute_run_agent(
                         approved_judge_paths: BTreeSet::new(),
                         run_approved_judge_paths: run_approved_judge_paths.clone(),
                         keep_open_for_integration: false,
+                        parked_resume: None,
                     },
                 )
             })
@@ -353,6 +356,7 @@ pub async fn execute_run_agent(
             approved_judge_paths: BTreeSet::new(),
             run_approved_judge_paths,
             keep_open_for_integration: false,
+            parked_resume,
         },
     )
     .await?;
@@ -450,6 +454,7 @@ pub(crate) struct SessionInvocation {
     /// Run-level judge paths already approved via `JudgeChange` (used by planners during `submit`).
     pub(crate) run_approved_judge_paths: BTreeSet<String>,
     pub(crate) keep_open_for_integration: bool,
+    pub(crate) parked_resume: Option<ParkedResumeCandidate>,
 }
 
 fn collect_closed_tasks_from_events(
@@ -505,6 +510,7 @@ pub(crate) struct OpenTaskSession {
     last_response_text: String,
     last_green_criteria: Vec<String>,
     last_red_criteria: Vec<String>,
+    degraded_caps_logged: BTreeSet<String>,
 }
 
 fn live_run_weighted_tokens(engine: &Engine, run_id: &RunId, fallback: u64) -> u64 {
@@ -677,16 +683,18 @@ impl OpenTaskSession {
                         }
                     }
                     SessionEvent::CapabilityDegraded(deg) => {
-                        // best-effort: record advisory capability degradation event.
-                        let _ = engine.append_next_event(
-                            &self.inv.run_id,
-                            Actor::engine(),
-                            EventBody::CapabilityDegraded {
-                                session: self.session_id.clone(),
-                                capability: deg.capability,
-                                why: deg.reason,
-                            },
-                        );
+                        if self.degraded_caps_logged.insert(deg.capability.clone()) {
+                            // best-effort: record advisory capability degradation event.
+                            let _ = engine.append_next_event(
+                                &self.inv.run_id,
+                                Actor::engine(),
+                                EventBody::CapabilityDegraded {
+                                    session: self.session_id.clone(),
+                                    capability: deg.capability,
+                                    why: deg.reason,
+                                },
+                            );
+                        }
                     }
                     SessionEvent::Notice { .. } | SessionEvent::Permission { .. } => {}
                     SessionEvent::TurnEnded {
@@ -951,7 +959,18 @@ impl OpenTaskSession {
 
     /// Cleanly terminates the live provider session, proxy, and tool socket and records
     /// `EventBody::SessionClosed`.
-    pub(crate) async fn close(mut self, engine: &Engine) -> Result<(), ProtocolError> {
+    pub(crate) async fn close(self, engine: &Engine) -> Result<(), ProtocolError> {
+        self.close_with_reason(engine, "completed").await
+    }
+
+    /// Terminates the live provider session with an explicit close `reason`,
+    /// persisting any provider `resume_handle` learned during the session.
+    pub(crate) async fn close_with_reason(
+        mut self,
+        engine: &Engine,
+        reason: &str,
+    ) -> Result<(), ProtocolError> {
+        let resume_handle = self.session.control.resume_handle();
         engine.unregister_live_session(&self.session_id);
         // best-effort: close provider session process during cleanup.
         let _ = self.session.control.close().await;
@@ -968,8 +987,9 @@ impl OpenTaskSession {
             Actor::engine(),
             EventBody::SessionClosed {
                 session: self.session_id,
-                reason: "completed".to_string(),
+                reason: reason.to_string(),
                 hosts_used,
+                resume_handle,
             },
         )
     }
@@ -1050,479 +1070,667 @@ pub(crate) async fn run_confined_session(
         let (resolved_secrets, redactor) =
             resolve_declared_secrets(&inv.state.config, &all_secret_names);
 
-        let session_id = engine.next_session_id();
-        let short_run = short_run_id(&inv.run_id);
-        let sess_nonce = next_temp_nonce();
-        let sess_dir = engine
-            .data_dir()
-            .join("r")
-            .join(short_run)
-            .join("s")
-            .join(format!("{sess_nonce}"));
-        tokio::fs::create_dir_all(&sess_dir)
-            .await
-            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
-
-        // Build the authorized run-tool list from the node's session context.
-        let tool_ctx = SessionToolContext {
-            node_kind: inv.node_kind,
-            permissions: inv.permissions,
-            has_outputs: !inv.declared_outputs.is_empty(),
-            plan_self: inv.plan_self,
-            has_criteria: !inv.node_criteria.is_empty()
-                || inv
-                    .current_task
-                    .as_ref()
-                    .is_some_and(|t| !t.criteria.is_empty()),
-            carries_notes: !inv.carried_notes.is_empty(),
-            has_on_demand_knowledge,
-            is_planner: inv
-                .declared_outputs
-                .values()
-                .any(|t| *t == OutputType::Document(DocumentKind::Tasks))
-                || inv.plan_self,
-            is_spec_writer: inv
-                .declared_outputs
-                .values()
-                .any(|t| *t == OutputType::Document(DocumentKind::Spec)),
-            is_recommender: inv
-                .declared_outputs
-                .values()
-                .any(|t| *t == OutputType::Document(DocumentKind::Recommendation)),
-        };
-        let offered_specs = tools_for_session(&tool_ctx);
-        let allowed_tools: Vec<RunTool> = offered_specs.iter().map(|s| s.tool).collect();
-
-        // Build live policy broker: unconditional protected roots + `paths_deny` + `spec` files
-        // are never exempt; `config.judges` exempts ONLY the exact task-scoped `approved_judge_paths`.
-        let mut uncond_patterns = unconditional_protected_patterns(&inv.state.config);
-        let mut spec_rel_paths = Vec::new();
-        for sp in &inv.spec_protected_files {
-            if let Ok(rel) = sp.strip_prefix(&inv.tree) {
-                let rel_s = rel.to_string_lossy().replace('\\', "/");
-                uncond_patterns.push(rel_s.clone());
-                spec_rel_paths.push(rel_s);
-            }
-        }
-        let mut protected_paths = expand_protected_paths_with_judges(
-            &inv.tree,
-            &inv.state.config,
-            &inv.approved_judge_paths,
-        );
-        for sp in &inv.spec_protected_files {
-            protected_paths.push(sp.clone());
-        }
-        verify_no_hardlink_aliases(&protected_paths)
-            .map_err(|err| ProtocolError::refused("protected_hardlink_alias", err.to_string()))?;
-
-        let writes_tree =
-            inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
-        let broker_patterns = if writes_tree {
-            let mut pats = inv.scope_patterns.clone();
-            pats.extend(inv.granted_scope.iter().cloned());
-            pats
-        } else {
-            Vec::new()
-        };
-        let approved_judge_list: Vec<String> = inv.approved_judge_paths.iter().cloned().collect();
-        let policy = Arc::new(
-            DefaultPolicyBroker::new(inv.tree.clone(), &broker_patterns, protected_paths, true)
-                .and_then(|b| b.with_protected_patterns(&uncond_patterns))
-                .and_then(|b| b.with_judge_patterns(&inv.state.config.judges, &approved_judge_list))
-                .map(|b| {
-                    b.with_command_policy(
-                        &inv.state.config.permissions.commands_allow,
-                        &inv.state.config.permissions.commands_deny,
-                    )
-                })
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("policy"), e.to_string())
-                })?,
-        );
-
-        let tool_state = Arc::new(Mutex::new(SessionToolState::default()));
-        let rt_handle = tokio::runtime::Handle::current();
-
-        // Wire callbacks for all 17 run tools against live engine state.
-        let engine_ref = engine.runtime_handle();
-        let run_id_ev = inv.run_id.clone();
-        let append_event = Arc::new(move |body: EventBody| {
-            engine_ref
-                .append_next_event(&run_id_ev, Actor::engine(), body)
-                .map_err(|e| e.to_string())
-        });
-
-        let engine_dec = engine.runtime_handle();
-        let next_decision_id = Arc::new(move || engine_dec.next_decision_id());
-
-        let engine_fid = engine.runtime_handle();
-        let next_finding_id = Arc::new(move || engine_fid.next_finding_id());
-
-        let engine_find = engine.runtime_handle();
-        let run_id_find = inv.run_id.clone();
-        let list_findings = Arc::new(move |include_closed: bool| {
-            collect_findings_json(&engine_find, &run_id_find, include_closed)
-        });
-
-        let policy_expand = Arc::clone(&policy);
-        let expand_scope = Arc::new(move |extra: &[String]| {
-            policy_expand
-                .add_writable_patterns(extra)
-                .map_err(|e| e.to_string())
-        });
-
-        // Synchronous confined command evaluator for `red-at-base`, `spec-red`, `finding-fails-now`.
-        let engine_cmd = engine.runtime_handle();
-        let rt_cmd = rt_handle.clone();
-        let run_id_cmd = inv.run_id.clone();
-        let tree_cmd = inv.tree.clone();
-        let base_sha_cmd = inv.state.base_sha.clone();
-        let cfg_cmd = inv.state.config.clone();
-        let eval_command = Arc::new(move |cmd: &str, target: CommandEvalTarget| {
-            let cmd_owned = cmd.to_string();
-            let engine_c = engine_cmd.clone();
-            let run_id_c = run_id_cmd.clone();
-            let tree_c = tree_cmd.clone();
-            let base_c = base_sha_cmd.clone();
-            let cfg_c = cfg_cmd.clone();
-            rt_cmd.block_on(async move {
-                eval_criterion_command(
-                    &engine_c, &run_id_c, &cfg_c, &tree_c, &base_c, &cmd_owned, target,
-                )
-                .await
-            })
-        });
-
-        // Synchronous `check` callback running live closing judgment.
-        let engine_chk = engine.runtime_handle();
-        let rt_chk = rt_handle.clone();
-        let run_id_chk = inv.run_id.clone();
-        let node_chk = inv.node.clone();
-        let tree_chk = inv.tree.clone();
-        let base_commit_chk = inv.base_commit.clone();
-        let cfg_chk = inv.state.config.clone();
-        let scope_chk = inv.scope_patterns.clone();
-        let granted_scope_chk = inv.granted_scope.clone();
-        let writes_chk = writes_tree;
-        let task_chk = inv.current_task.clone();
-        let spec_chk = inv.accepted_spec.clone();
-        let closed_guards_chk = inv.closed_task_guards.clone();
-        let spec_prot_chk = inv.spec_protected_files.clone();
-        let node_criteria_chk = inv.node_criteria.clone();
-        let plan_self_chk = inv.plan_self;
-        let approved_judges_chk = inv.approved_judge_paths.clone();
-        let state_chk = Arc::clone(&tool_state);
-        let live_check = Arc::new(move |filter: Option<&str>| {
-            let filter_owned = filter.map(String::from);
-            let engine_c = engine_chk.clone();
-            let run_id_c = run_id_chk.clone();
-            let node_c = node_chk.clone();
-            let tree_c = tree_chk.clone();
-            let base_c = base_commit_chk.clone();
-            let cfg_c = cfg_chk.clone();
-            let scope_c = scope_chk.clone();
-            let granted_c = granted_scope_chk.clone();
-            let task_c = task_chk.clone();
-            let spec_c = spec_chk.clone();
-            let closed_guards_c = closed_guards_chk.clone();
-            let spec_prot_c = spec_prot_chk.clone();
-            let ncrit_c = node_criteria_chk.clone();
-            let approved_j_c = approved_judges_chk.clone();
-            let st_c = Arc::clone(&state_chk);
-            rt_chk.block_on(async move {
-                let extra_scope = st_c
-                    .lock()
-                    .map(|g| g.granted_extra_scope.clone())
-                    .unwrap_or_default();
-                let plan_self_tasks = st_c.lock().ok().and_then(|g| g.accepted_tasks.clone());
-                let full_scope = effective_session_scope(
-                    plan_self_chk,
-                    &scope_c,
-                    &granted_c,
-                    plan_self_tasks.as_ref(),
-                    &extra_scope,
-                );
-                let res = run_live_check(
-                    &engine_c,
-                    &run_id_c,
-                    &node_c,
-                    &cfg_c,
-                    &tree_c,
-                    &base_c,
-                    &full_scope,
-                    writes_chk,
-                    task_c.as_ref(),
-                    plan_self_tasks.as_ref(),
-                    spec_c.as_ref(),
-                    &closed_guards_c,
-                    &spec_prot_c,
-                    &ncrit_c,
-                    &approved_j_c,
-                    filter_owned.as_deref(),
-                )
-                .await
-                .map_err(|e| refusal(RuleId::Shape, Some(&e)))?;
-                Ok(res)
-            })
-        });
-
-        let knowledge_handler = has_on_demand_knowledge.then(|| {
-            SessionRunToolHandler::<yunta_store::blobs::LocalBlobStore>::knowledge_handler(
-                Arc::clone(engine.knowledge()),
-                project_id.clone(),
-                Vec::new(),
-            )
-        });
-
-        let max_object_bytes = if inv.state.config.limits.object_size.0 == 0 {
-            MAX_STORED_OUTPUT_BYTES
-        } else {
-            inv.state.config.limits.object_size.0
-        };
-
-        let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
-            session_id: session_id.clone(),
-            node: inv.node.clone(),
-            visit: inv.visit,
-            tree: inv.tree.clone(),
-            config: inv.state.config.clone(),
-            max_object_bytes,
-            declared_outputs: inv.declared_outputs.clone(),
-            plan_self: inv.plan_self,
-            current_task: inv.current_task.clone(),
-            accepted_plan: inv.accepted_plan.clone(),
-            accepted_spec: inv.accepted_spec.clone(),
-            recommended_gate_menus: inv.recommended_gate_menus.clone(),
-            carried_notes: inv.carried_notes.clone(),
-            spec_protected_files: spec_rel_paths,
-            approved_judge_paths: inv.run_approved_judge_paths.clone(),
-            blobs: Arc::clone(engine.blobs()),
-            knowledge: knowledge_handler,
-            append_event,
-            next_decision_id,
-            next_finding_id,
-            eval_command,
-            live_check,
-            list_findings,
-            expand_scope,
-            state: Arc::clone(&tool_state),
-        }));
-
-        // Bind per-session tool server on a short socket path (< 104 bytes on macOS `SUN_LEN`).
-        let candidate_sock = sess_dir.join("t.sock");
-        let tool_sock = if candidate_sock.as_os_str().len() < MAX_UNIX_SOCKET_PATH_BYTES {
-            candidate_sock
-        } else {
-            PathBuf::from(format!(
-                "/tmp/yunta-t-{}-{sess_nonce}.sock",
-                std::process::id()
-            ))
-        };
-        let tool_server = RunToolServer::bind_with_inline_limit(
-            &tool_sock,
-            allowed_tools,
-            handler,
-            Arc::clone(engine.blobs()),
-            max_object_bytes,
-            effective_inline_limit(&inv.state.config),
-        )
-        .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("tools"), e.to_string()))?;
-
-        // Bind per-session egress proxy.
-        let proxy = bind_session_proxy(
-            &sess_dir,
-            format!("px-{}-{runner_idx}", session_id.as_str()),
-            Some(&runner.declaration),
-            inv.network.as_ref(),
-            &inv.state.config,
-            &inv.mcp_hosts,
-            engine.is_external_sandbox(),
-        )
-        .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
-        let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
-
-        let helper_bin = super::confinement::resolve_helper_binary();
-        let confinement = build_session_confinement(&SessionConfinementInput {
-            tree: &inv.tree,
-            project_root: engine.project_root(),
-            data_dir: engine.data_dir(),
-            session_dir: &sess_dir,
-            knowledge_ro_dir: &knowledge_ro_dir,
-            session_mark: session_id.as_str(),
-            step_id: Some(&format!("{}@{}", inv.node, inv.visit)),
-            writable_tree: writes_tree,
-            approved_judge_paths: &inv.approved_judge_paths,
-            spec_protected_files: &inv.spec_protected_files,
-            declaration: &runner.declaration,
-            config: &inv.state.config,
-            provider_env: &runner.provider_env,
-            secrets: &resolved_secrets,
-            proxy: proxy_ep.as_ref(),
-            mcp_socket: Some(tool_server.socket_path()),
-            external_sandbox: engine.is_external_sandbox(),
-            helper_binary: helper_bin.clone(),
-            program_override: runner.program_override.as_deref(),
-            load_person_config: inv.load_person_config,
-        })
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
-
-        // Build immutable-first KV-cache-ordered prompt (system rules are sent once via
-        // `SessionSpec.system_prompt` below).
-        let compiled_prompt = build_compiled_visit_prompt(
-            &inv,
-            materialized_knowledge
-                .as_ref()
-                .map(|k| k.compiled.markdown.as_str())
-                .unwrap_or(""),
-            handover.as_ref(),
-        );
-
-        let driver = (engine.provider_factory())(runner.kind);
-        let session_spec = SessionSpec {
-            session_id: session_id.to_string(),
-            step_id: Some(format!("{}@{}", inv.node, inv.visit)),
-            provider: runner.declaration.clone(),
-            program_override: runner.program_override.clone(),
-            extra_args: runner.extra_args.clone(),
-            model: runner.model.clone(),
-            system_prompt: Some(build_system_rules(&offered_specs)),
-            tree: inv.tree.clone(),
-            session_dir: sess_dir.clone(),
-            confinement,
-            mcp_socket: Some(tool_server.socket_path().to_path_buf()),
-            yunta_binary: helper_bin,
-            skills: inv.skills.clone(),
-            load_person_config: inv.load_person_config,
-            resume_handle: None,
-            policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
-            redactor: redactor.clone(),
-        };
-
-        let session = match driver.open(session_spec).await {
-            Ok(s) => s,
-            Err(err) => {
-                if let Some(p) = proxy {
-                    p.close().await;
+        let mut pending_native_handle: Option<String> = None;
+        let mut pending_degraded_why: Option<String> = None;
+        if runner_idx == 0 && handover.is_none() {
+            if let Some(cand) = &inv.parked_resume {
+                let runner_model = runner.model.as_deref().unwrap_or("default");
+                if cand.provider == runner.provider_id && cand.model == runner_model {
+                    if let Some(handle) = cand
+                        .resume_handle
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|h| !h.is_empty())
+                    {
+                        pending_native_handle = Some(handle.to_string());
+                    } else {
+                        pending_degraded_why = Some(format!(
+                            "parked session `{}` recorded no resume handle; opened fresh session over intact worktree",
+                            cand.session_id
+                        ));
+                        handover = Some(build_handover_digest(
+                            engine,
+                            &inv,
+                            &runner.name,
+                            "parked session resumed without handle",
+                            &[],
+                            &[],
+                            "",
+                        ));
+                    }
+                } else {
+                    handover = Some(build_handover_digest(
+                        engine,
+                        &inv,
+                        cand.provider.as_str(),
+                        "parked session resumed on different runner",
+                        &[],
+                        &[],
+                        "",
+                    ));
                 }
-                drop(tool_server);
-                return Ok(VisitOutcome::Failed(Failure::Session {
-                    cause: DomainSessionFailureCause::RefusedFinal {
-                        detail: format!("failed to open `{}` session: {err}", runner.name),
-                    },
-                }));
             }
-        };
+        }
 
-        engine.append_next_event(
-            &inv.run_id,
-            Actor::engine(),
-            EventBody::SessionOpened {
-                session: session_id.clone(),
+        loop {
+            let resume_handle = pending_native_handle.take();
+            let attempted_native_resume = resume_handle.is_some();
+
+            let session_id = engine.next_session_id();
+            let short_run = short_run_id(&inv.run_id);
+            let sess_nonce = next_temp_nonce();
+            let sess_dir = engine
+                .data_dir()
+                .join("r")
+                .join(short_run)
+                .join("s")
+                .join(format!("{sess_nonce}"));
+            tokio::fs::create_dir_all(&sess_dir)
+                .await
+                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
+
+            // Build the authorized run-tool list from the node's session context.
+            let tool_ctx = SessionToolContext {
+                node_kind: inv.node_kind,
+                permissions: inv.permissions,
+                has_outputs: !inv.declared_outputs.is_empty(),
+                plan_self: inv.plan_self,
+                has_criteria: !inv.node_criteria.is_empty()
+                    || inv
+                        .current_task
+                        .as_ref()
+                        .is_some_and(|t| !t.criteria.is_empty()),
+                carries_notes: !inv.carried_notes.is_empty(),
+                has_on_demand_knowledge,
+                is_planner: inv
+                    .declared_outputs
+                    .values()
+                    .any(|t| *t == OutputType::Document(DocumentKind::Tasks))
+                    || inv.plan_self,
+                is_spec_writer: inv
+                    .declared_outputs
+                    .values()
+                    .any(|t| *t == OutputType::Document(DocumentKind::Spec)),
+                is_recommender: inv
+                    .declared_outputs
+                    .values()
+                    .any(|t| *t == OutputType::Document(DocumentKind::Recommendation)),
+            };
+            let offered_specs = tools_for_session(&tool_ctx);
+            let allowed_tools: Vec<RunTool> = offered_specs.iter().map(|s| s.tool).collect();
+
+            // Build live policy broker: unconditional protected roots + `paths_deny` + `spec` files
+            // are never exempt; `config.judges` exempts ONLY the exact task-scoped `approved_judge_paths`.
+            let mut uncond_patterns = unconditional_protected_patterns(&inv.state.config);
+            let mut spec_rel_paths = Vec::new();
+            for sp in &inv.spec_protected_files {
+                if let Ok(rel) = sp.strip_prefix(&inv.tree) {
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    uncond_patterns.push(rel_s.clone());
+                    spec_rel_paths.push(rel_s);
+                }
+            }
+            let mut protected_paths = expand_protected_paths_with_judges(
+                &inv.tree,
+                &inv.state.config,
+                &inv.approved_judge_paths,
+            );
+            for sp in &inv.spec_protected_files {
+                protected_paths.push(sp.clone());
+            }
+            verify_no_hardlink_aliases(&protected_paths).map_err(|err| {
+                ProtocolError::refused("protected_hardlink_alias", err.to_string())
+            })?;
+
+            let writes_tree =
+                inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
+            let broker_patterns = if writes_tree {
+                let mut pats = inv.scope_patterns.clone();
+                pats.extend(inv.granted_scope.iter().cloned());
+                pats
+            } else {
+                Vec::new()
+            };
+            let approved_judge_list: Vec<String> =
+                inv.approved_judge_paths.iter().cloned().collect();
+            let policy = Arc::new(
+                DefaultPolicyBroker::new(inv.tree.clone(), &broker_patterns, protected_paths, true)
+                    .and_then(|b| b.with_protected_patterns(&uncond_patterns))
+                    .and_then(|b| {
+                        b.with_judge_patterns(&inv.state.config.judges, &approved_judge_list)
+                    })
+                    .map(|b| {
+                        b.with_command_policy(
+                            &inv.state.config.permissions.commands_allow,
+                            &inv.state.config.permissions.commands_deny,
+                        )
+                    })
+                    .map_err(|e| {
+                        ProtocolError::new(ErrorCode::Internal, Some("policy"), e.to_string())
+                    })?,
+            );
+
+            let initial_tool_state = if inv.parked_resume.is_some() {
+                let run_events = engine.events_for_run(&inv.run_id).unwrap_or_default();
+                super::prompt::hydrate_parked_tool_state(
+                    engine.blobs().as_ref(),
+                    &run_events,
+                    &inv.node,
+                    inv.current_task.as_ref().map(|t| &t.id),
+                    &inv.declared_outputs,
+                    inv.plan_self,
+                )
+            } else {
+                SessionToolState::default()
+            };
+            let tool_state = Arc::new(Mutex::new(initial_tool_state));
+            let rt_handle = tokio::runtime::Handle::current();
+
+            // Wire callbacks for all 17 run tools against live engine state.
+            let engine_ref = engine.runtime_handle();
+            let run_id_ev = inv.run_id.clone();
+            let append_event = Arc::new(move |body: EventBody| {
+                engine_ref
+                    .append_next_event(&run_id_ev, Actor::engine(), body)
+                    .map_err(|e| e.to_string())
+            });
+
+            let engine_dec = engine.runtime_handle();
+            let next_decision_id = Arc::new(move || engine_dec.next_decision_id());
+
+            let engine_fid = engine.runtime_handle();
+            let next_finding_id = Arc::new(move || engine_fid.next_finding_id());
+
+            let engine_find = engine.runtime_handle();
+            let run_id_find = inv.run_id.clone();
+            let list_findings = Arc::new(move |include_closed: bool| {
+                collect_findings_json(&engine_find, &run_id_find, include_closed)
+            });
+
+            let policy_expand = Arc::clone(&policy);
+            let expand_scope = Arc::new(move |extra: &[String]| {
+                policy_expand
+                    .add_writable_patterns(extra)
+                    .map_err(|e| e.to_string())
+            });
+
+            // Synchronous confined command evaluator for `red-at-base`, `spec-red`, `finding-fails-now`.
+            let engine_cmd = engine.runtime_handle();
+            let rt_cmd = rt_handle.clone();
+            let run_id_cmd = inv.run_id.clone();
+            let tree_cmd = inv.tree.clone();
+            let base_sha_cmd = inv.state.base_sha.clone();
+            let cfg_cmd = inv.state.config.clone();
+            let eval_command = Arc::new(move |cmd: &str, target: CommandEvalTarget| {
+                let cmd_owned = cmd.to_string();
+                let engine_c = engine_cmd.clone();
+                let run_id_c = run_id_cmd.clone();
+                let tree_c = tree_cmd.clone();
+                let base_c = base_sha_cmd.clone();
+                let cfg_c = cfg_cmd.clone();
+                rt_cmd.block_on(async move {
+                    eval_criterion_command(
+                        &engine_c, &run_id_c, &cfg_c, &tree_c, &base_c, &cmd_owned, target,
+                    )
+                    .await
+                })
+            });
+
+            // Synchronous `check` callback running live closing judgment.
+            let engine_chk = engine.runtime_handle();
+            let rt_chk = rt_handle.clone();
+            let run_id_chk = inv.run_id.clone();
+            let node_chk = inv.node.clone();
+            let tree_chk = inv.tree.clone();
+            let base_commit_chk = inv.base_commit.clone();
+            let cfg_chk = inv.state.config.clone();
+            let scope_chk = inv.scope_patterns.clone();
+            let granted_scope_chk = inv.granted_scope.clone();
+            let writes_chk = writes_tree;
+            let task_chk = inv.current_task.clone();
+            let spec_chk = inv.accepted_spec.clone();
+            let closed_guards_chk = inv.closed_task_guards.clone();
+            let spec_prot_chk = inv.spec_protected_files.clone();
+            let node_criteria_chk = inv.node_criteria.clone();
+            let plan_self_chk = inv.plan_self;
+            let approved_judges_chk = inv.approved_judge_paths.clone();
+            let state_chk = Arc::clone(&tool_state);
+            let live_check = Arc::new(move |filter: Option<&str>| {
+                let filter_owned = filter.map(String::from);
+                let engine_c = engine_chk.clone();
+                let run_id_c = run_id_chk.clone();
+                let node_c = node_chk.clone();
+                let tree_c = tree_chk.clone();
+                let base_c = base_commit_chk.clone();
+                let cfg_c = cfg_chk.clone();
+                let scope_c = scope_chk.clone();
+                let granted_c = granted_scope_chk.clone();
+                let task_c = task_chk.clone();
+                let spec_c = spec_chk.clone();
+                let closed_guards_c = closed_guards_chk.clone();
+                let spec_prot_c = spec_prot_chk.clone();
+                let ncrit_c = node_criteria_chk.clone();
+                let approved_j_c = approved_judges_chk.clone();
+                let st_c = Arc::clone(&state_chk);
+                rt_chk.block_on(async move {
+                    let extra_scope = st_c
+                        .lock()
+                        .map(|g| g.granted_extra_scope.clone())
+                        .unwrap_or_default();
+                    let plan_self_tasks = st_c.lock().ok().and_then(|g| g.accepted_tasks.clone());
+                    let full_scope = effective_session_scope(
+                        plan_self_chk,
+                        &scope_c,
+                        &granted_c,
+                        plan_self_tasks.as_ref(),
+                        &extra_scope,
+                    );
+                    let res = run_live_check(
+                        &engine_c,
+                        &run_id_c,
+                        &node_c,
+                        &cfg_c,
+                        &tree_c,
+                        &base_c,
+                        &full_scope,
+                        writes_chk,
+                        task_c.as_ref(),
+                        plan_self_tasks.as_ref(),
+                        spec_c.as_ref(),
+                        &closed_guards_c,
+                        &spec_prot_c,
+                        &ncrit_c,
+                        &approved_j_c,
+                        filter_owned.as_deref(),
+                    )
+                    .await
+                    .map_err(|e| refusal(RuleId::Shape, Some(&e)))?;
+                    Ok(res)
+                })
+            });
+
+            let knowledge_handler = has_on_demand_knowledge.then(|| {
+                SessionRunToolHandler::<yunta_store::blobs::LocalBlobStore>::knowledge_handler(
+                    Arc::clone(engine.knowledge()),
+                    project_id.clone(),
+                    Vec::new(),
+                )
+            });
+
+            let max_object_bytes = if inv.state.config.limits.object_size.0 == 0 {
+                MAX_STORED_OUTPUT_BYTES
+            } else {
+                inv.state.config.limits.object_size.0
+            };
+
+            let handler = Arc::new(SessionRunToolHandler::new(SessionToolRuntime {
+                session_id: session_id.clone(),
                 node: inv.node.clone(),
                 visit: inv.visit,
-                provider: runner.provider_id.clone(),
-                model: runner
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| "default".to_string()),
-                resume_handle: session.control.resume_handle(),
-            },
-        )?;
-        let steer_inbox = Arc::new(Mutex::new(VecDeque::<(String, Digest, bool)>::new()));
-        engine.register_live_session(
-            session_id.clone(),
-            LiveSessionHandle {
-                control: Arc::clone(&session.control),
-                steer_inbox: Arc::clone(&steer_inbox),
-            },
-        );
+                tree: inv.tree.clone(),
+                config: inv.state.config.clone(),
+                max_object_bytes,
+                declared_outputs: inv.declared_outputs.clone(),
+                plan_self: inv.plan_self,
+                current_task: inv.current_task.clone(),
+                accepted_plan: inv.accepted_plan.clone(),
+                accepted_spec: inv.accepted_spec.clone(),
+                recommended_gate_menus: inv.recommended_gate_menus.clone(),
+                carried_notes: inv.carried_notes.clone(),
+                spec_protected_files: spec_rel_paths,
+                approved_judge_paths: inv.run_approved_judge_paths.clone(),
+                blobs: Arc::clone(engine.blobs()),
+                knowledge: knowledge_handler,
+                append_event,
+                next_decision_id,
+                next_finding_id,
+                eval_command,
+                live_check,
+                list_findings,
+                expand_scope,
+                state: Arc::clone(&tool_state),
+            }));
 
-        let run_token_cap = inv.state.effective_token_cap();
-        let cfg_sess_cap = inv.state.config.limits.weighted_tokens_per_session;
-        let session_token_cap = match (cfg_sess_cap, inv.max_weighted_tokens) {
-            (0, Some(node_cap)) => node_cap,
-            (sess_cap, Some(node_cap)) if node_cap > 0 => sess_cap.min(node_cap),
-            (sess_cap, _) => sess_cap,
-        };
-        let mut open = OpenTaskSession {
-            inv: inv.clone(),
-            session_id,
-            runner_name: runner.name.clone(),
-            writes_tree,
-            session,
-            proxy,
-            _tool_server: tool_server,
-            tool_state,
-            steer_inbox,
-            turn_ordinal: 0,
-            attempt: 0,
-            steering_turns: 0,
-            session_usage: Usage::default(),
-            run_token_cap,
-            session_token_cap,
-            voice_seq: 0,
-            last_response_text: String::new(),
-            last_green_criteria: Vec::new(),
-            last_red_criteria: Vec::new(),
-        };
-
-        let (fallback_cause, session_result) = open
-            .drive_turns(engine, compiled_prompt, inv.max_attempts)
-            .await?;
-
-        if let Some(cause) = fallback_cause {
-            let cause_label = match &cause {
-                SessionFailureCause::QuotaExhausted { message } => {
-                    last_stop_reason = RunStopReason::QuotaExhausted;
-                    format!("quota_exhausted: {message}")
-                }
-                SessionFailureCause::RefusedAuthentication { message } => {
-                    last_stop_reason = RunStopReason::Authentication;
-                    format!("authentication: {message}")
-                }
-                SessionFailureCause::Limit { message, .. } => format!("limit: {message}"),
-                SessionFailureCause::ProtocolError { message } => {
-                    format!("protocol_error: {message}")
-                }
-                SessionFailureCause::Died { stderr_tail, .. } => format!("died: {stderr_tail}"),
-                SessionFailureCause::Silent => "silent".to_string(),
-                SessionFailureCause::CapExceeded { cap, .. } => format!("cap_exceeded: {cap}"),
+            // Bind per-session tool server on a short socket path (< 104 bytes on macOS `SUN_LEN`).
+            let candidate_sock = sess_dir.join("t.sock");
+            let tool_sock = if candidate_sock.as_os_str().len() < MAX_UNIX_SOCKET_PATH_BYTES {
+                candidate_sock
+            } else {
+                PathBuf::from(format!(
+                    "/tmp/yunta-t-{}-{sess_nonce}.sock",
+                    std::process::id()
+                ))
             };
-            // Build deterministic HandoverDigest over the intact worktree for the next fallback runner.
-            handover = Some(build_handover_digest(
-                engine,
-                &open.inv,
-                &runner.name,
-                &cause_label,
-                &open.last_green_criteria,
-                &open.last_red_criteria,
-                &open.last_response_text,
-            ));
-            open.close_lost(engine, cause_label).await?;
-            continue;
-        }
+            let tool_server = RunToolServer::bind_with_inline_limit(
+                &tool_sock,
+                allowed_tools,
+                handler,
+                Arc::clone(engine.blobs()),
+                max_object_bytes,
+                effective_inline_limit(&inv.state.config),
+            )
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("tools"), e.to_string()))?;
 
-        if open.inv.keep_open_for_integration {
-            if let Some(VisitOutcome::Finished {
-                outputs,
-                commit_sha,
-                ..
-            }) = session_result
+            // Bind per-session egress proxy.
+            let proxy = bind_session_proxy(
+                &sess_dir,
+                format!("px-{}-{runner_idx}", session_id.as_str()),
+                Some(&runner.declaration),
+                inv.network.as_ref(),
+                &inv.state.config,
+                &inv.mcp_hosts,
+                engine.is_external_sandbox(),
+            )
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
+            let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
+
+            let helper_bin = super::confinement::resolve_helper_binary();
+            let confinement = build_session_confinement(&SessionConfinementInput {
+                tree: &inv.tree,
+                project_root: engine.project_root(),
+                data_dir: engine.data_dir(),
+                session_dir: &sess_dir,
+                knowledge_ro_dir: &knowledge_ro_dir,
+                session_mark: session_id.as_str(),
+                step_id: Some(&format!("{}@{}", inv.node, inv.visit)),
+                writable_tree: writes_tree,
+                approved_judge_paths: &inv.approved_judge_paths,
+                spec_protected_files: &inv.spec_protected_files,
+                declaration: &runner.declaration,
+                config: &inv.state.config,
+                provider_env: &runner.provider_env,
+                secrets: &resolved_secrets,
+                proxy: proxy_ep.as_ref(),
+                mcp_socket: Some(tool_server.socket_path()),
+                external_sandbox: engine.is_external_sandbox(),
+                helper_binary: helper_bin.clone(),
+                program_override: runner.program_override.as_deref(),
+                load_person_config: inv.load_person_config,
+            })
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
+
+            let driver = (engine.provider_factory())(runner.kind);
+            let session_spec = SessionSpec {
+                session_id: session_id.to_string(),
+                step_id: Some(format!("{}@{}", inv.node, inv.visit)),
+                provider: runner.declaration.clone(),
+                program_override: runner.program_override.clone(),
+                extra_args: runner.extra_args.clone(),
+                model: runner.model.clone(),
+                system_prompt: Some(build_system_rules(&offered_specs)),
+                tree: inv.tree.clone(),
+                session_dir: sess_dir.clone(),
+                confinement,
+                mcp_socket: Some(tool_server.socket_path().to_path_buf()),
+                yunta_binary: helper_bin,
+                skills: inv.skills.clone(),
+                load_person_config: inv.load_person_config,
+                resume_handle: resume_handle.clone(),
+                policy: Arc::clone(&policy) as Arc<dyn PolicyBroker>,
+                redactor: redactor.clone(),
+            };
+
+            let session = match driver.open(session_spec).await {
+                Ok(s) if attempted_native_resume && !s.capabilities.resume => {
+                    // best-effort: close session that does not support resume before fresh fallback.
+                    let _ = s.control.close().await;
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    drop(tool_server);
+                    pending_degraded_why = Some(format!(
+                    "provider `{}` does not advertise resume capability; opened fresh session over intact worktree",
+                    runner.name
+                ));
+                    handover = Some(build_handover_digest(
+                        engine,
+                        &inv,
+                        &runner.name,
+                        "provider does not support session resume",
+                        &[],
+                        &[],
+                        "",
+                    ));
+                    continue;
+                }
+                Ok(s) => s,
+                Err(err) if attempted_native_resume => {
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    drop(tool_server);
+                    pending_degraded_why = Some(format!(
+                    "native resume failed for `{}`: {err}; opened fresh session over intact worktree",
+                    runner.name
+                ));
+                    handover = Some(build_handover_digest(
+                        engine,
+                        &inv,
+                        &runner.name,
+                        &format!("native resume failed: {err}"),
+                        &[],
+                        &[],
+                        "",
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    if let Some(p) = proxy {
+                        p.close().await;
+                    }
+                    drop(tool_server);
+                    return Ok(VisitOutcome::Failed(Failure::Session {
+                        cause: DomainSessionFailureCause::RefusedFinal {
+                            detail: format!("failed to open `{}` session: {err}", runner.name),
+                        },
+                    }));
+                }
+            };
+
+            let opened_handle = session
+                .control
+                .resume_handle()
+                .or(resume_handle)
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty());
+            engine.append_next_event(
+                &inv.run_id,
+                Actor::engine(),
+                EventBody::SessionOpened {
+                    session: session_id.clone(),
+                    node: inv.node.clone(),
+                    visit: inv.visit,
+                    provider: runner.provider_id.clone(),
+                    model: runner
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string()),
+                    resume_handle: opened_handle,
+                },
+            )?;
+            let mut degraded_caps_logged = BTreeSet::new();
+            if let Some(why) = pending_degraded_why.take() {
+                degraded_caps_logged.insert("resume".to_string());
+                engine.append_next_event(
+                    &inv.run_id,
+                    Actor::engine(),
+                    EventBody::CapabilityDegraded {
+                        session: session_id.clone(),
+                        capability: "resume".to_string(),
+                        why,
+                    },
+                )?;
+            }
+
+            let initial_prompt = if attempted_native_resume {
+                build_parked_resume_turn_prompt(&inv)
+            } else {
+                // Build immutable-first KV-cache-ordered prompt (system rules are sent once via
+                // `SessionSpec.system_prompt` above).
+                build_compiled_visit_prompt(
+                    &inv,
+                    materialized_knowledge
+                        .as_ref()
+                        .map(|k| k.compiled.markdown.as_str())
+                        .unwrap_or(""),
+                    handover.as_ref(),
+                )
+            };
+
+            let steer_inbox = Arc::new(Mutex::new(VecDeque::<(String, Digest, bool)>::new()));
+            engine.register_live_session(
+                session_id.clone(),
+                LiveSessionHandle {
+                    control: Arc::clone(&session.control),
+                    steer_inbox: Arc::clone(&steer_inbox),
+                },
+            );
+
+            let run_token_cap = inv.state.effective_token_cap();
+            let cfg_sess_cap = inv.state.config.limits.weighted_tokens_per_session;
+            let session_token_cap = match (cfg_sess_cap, inv.max_weighted_tokens) {
+                (0, Some(node_cap)) => node_cap,
+                (sess_cap, Some(node_cap)) if node_cap > 0 => sess_cap.min(node_cap),
+                (sess_cap, _) => sess_cap,
+            };
+            let mut open = OpenTaskSession {
+                inv: inv.clone(),
+                session_id,
+                runner_name: runner.name.clone(),
+                writes_tree,
+                session,
+                proxy,
+                _tool_server: tool_server,
+                tool_state,
+                steer_inbox,
+                turn_ordinal: 0,
+                attempt: 0,
+                steering_turns: 0,
+                session_usage: Usage::default(),
+                run_token_cap,
+                session_token_cap,
+                voice_seq: 0,
+                last_response_text: String::new(),
+                last_green_criteria: Vec::new(),
+                last_red_criteria: Vec::new(),
+                degraded_caps_logged,
+            };
+
+            let (fallback_cause, session_result) = open
+                .drive_turns(engine, initial_prompt, inv.max_attempts)
+                .await?;
+
+            // If native resume failed immediately on turn 1 before any progress (for example,
+            // a CLI rejected `--resume <handle>`), degrade cleanly and retry as a fresh session
+            // over the intact worktree with all resolved decision answers intact.
+            if attempted_native_resume
+                && open.turn_ordinal == 1
+                && open.attempt == 0
+                && matches!(
+                    session_result,
+                    Some(VisitOutcome::Failed(Failure::Session { .. }))
+                )
             {
-                return Ok(VisitOutcome::Finished {
+                let err_detail = match &session_result {
+                    Some(VisitOutcome::Failed(Failure::Session { cause })) => match cause {
+                        DomainSessionFailureCause::Died => "provider process exited".to_string(),
+                        DomainSessionFailureCause::Silent => {
+                            "provider stopped responding".to_string()
+                        }
+                        DomainSessionFailureCause::RefusedAuthentication => {
+                            "authentication refused".to_string()
+                        }
+                        DomainSessionFailureCause::RefusedModel => "model refused".to_string(),
+                        DomainSessionFailureCause::RefusedFinal { detail } => detail.clone(),
+                        DomainSessionFailureCause::Unreachable => {
+                            "provider unreachable".to_string()
+                        }
+                        DomainSessionFailureCause::QuotaExhausted => "quota exhausted".to_string(),
+                        DomainSessionFailureCause::ContextExhausted => {
+                            "context window exhausted".to_string()
+                        }
+                        DomainSessionFailureCause::Limit { .. } => "rate limit reached".to_string(),
+                    },
+                    _ => "resume turn failed".to_string(),
+                };
+                handover = Some(build_handover_digest(
+                    engine,
+                    &open.inv,
+                    &runner.name,
+                    &format!("native resume failed on first turn: {err_detail}"),
+                    &open.last_green_criteria,
+                    &open.last_red_criteria,
+                    &open.last_response_text,
+                ));
+                pending_degraded_why = Some(format!(
+                "native resume failed on first turn for `{}` ({err_detail}); opened fresh session over intact worktree",
+                runner.name
+            ));
+                open.close_lost(engine, format!("native_resume_failed: {err_detail}"))
+                    .await?;
+                continue;
+            }
+
+            if let Some(cause) = fallback_cause {
+                let cause_label = match &cause {
+                    SessionFailureCause::QuotaExhausted { message } => {
+                        last_stop_reason = RunStopReason::QuotaExhausted;
+                        format!("quota_exhausted: {message}")
+                    }
+                    SessionFailureCause::RefusedAuthentication { message } => {
+                        last_stop_reason = RunStopReason::Authentication;
+                        format!("authentication: {message}")
+                    }
+                    SessionFailureCause::Limit { message, .. } => format!("limit: {message}"),
+                    SessionFailureCause::ProtocolError { message } => {
+                        format!("protocol_error: {message}")
+                    }
+                    SessionFailureCause::Died { stderr_tail, .. } => format!("died: {stderr_tail}"),
+                    SessionFailureCause::Silent => "silent".to_string(),
+                    SessionFailureCause::CapExceeded { cap, .. } => format!("cap_exceeded: {cap}"),
+                };
+                // Build deterministic HandoverDigest over the intact worktree for the next fallback runner.
+                handover = Some(build_handover_digest(
+                    engine,
+                    &open.inv,
+                    &runner.name,
+                    &cause_label,
+                    &open.last_green_criteria,
+                    &open.last_red_criteria,
+                    &open.last_response_text,
+                ));
+                open.close_lost(engine, cause_label).await?;
+                break;
+            }
+
+            if open.inv.keep_open_for_integration {
+                if let Some(VisitOutcome::Finished {
                     outputs,
                     commit_sha,
-                    live_session: Some(Box::new(open)),
-                });
+                    ..
+                }) = session_result
+                {
+                    return Ok(VisitOutcome::Finished {
+                        outputs,
+                        commit_sha,
+                        live_session: Some(Box::new(open)),
+                    });
+                }
             }
-        }
 
-        open.close(engine).await?;
+            let close_reason = if matches!(session_result, Some(VisitOutcome::Parked)) {
+                "parked"
+            } else {
+                "completed"
+            };
+            open.close_with_reason(engine, close_reason).await?;
 
-        if let Some(res) = session_result {
-            return Ok(res);
+            if let Some(res) = session_result {
+                return Ok(res);
+            }
+            break;
         }
     }
 

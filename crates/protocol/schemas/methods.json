@@ -11605,6 +11605,12 @@
                   "reason": {
                     "type": "string"
                   },
+                  "resume_handle": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
                   "session": {
                     "$ref": "#/$defs/SessionId"
                   }
@@ -29414,6 +29420,12 @@
                   },
                   "reason": {
                     "type": "string"
+                  },
+                  "resume_handle": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
                   },
                   "session": {
                     "$ref": "#/$defs/SessionId"

@@ -357,8 +357,6 @@ pub fn project_decision_view<B: BlobStore>(
     let mut latest_spec_digest: Option<Digest> = None;
     let mut spec_writer_node: Option<NodePath> = None;
     let mut latest_recommendation_digest: Option<Digest> = None;
-    let mut latest_questions_digest: Option<Digest> = None;
-    let mut target_questions_digest: Option<Digest> = None;
     let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
     let mut target_diff_digest: Option<Digest> = None;
     let mut document_deliverers: BTreeMap<String, DocumentDelivererView> = BTreeMap::new();
@@ -426,8 +424,6 @@ pub fn project_decision_view<B: BlobStore>(
                     spec_writer_node = Some(node.clone());
                 } else if *doc_kind == DocumentKind::Recommendation {
                     latest_recommendation_digest = Some(digest.clone());
-                } else if *doc_kind == DocumentKind::Questions {
-                    latest_questions_digest = Some(digest.clone());
                 }
                 let info = sessions_by_node_visit.get(&(node.clone(), *visit));
                 document_deliverers.insert(
@@ -497,7 +493,6 @@ pub fn project_decision_view<B: BlobStore>(
                     target_node = Some(node.clone());
                     raw_menu = menu.clone();
                     target_diff_digest = node_diff_digests.get(node).cloned();
-                    target_questions_digest = latest_questions_digest.clone();
                     open = true;
                 }
             }
@@ -762,11 +757,7 @@ pub fn project_decision_view<B: BlobStore>(
     });
 
     let questions: Option<QuestionsDocument> = if kind == DecisionKind::Questions {
-        target_questions_digest
-            .as_ref()
-            .or(latest_questions_digest.as_ref())
-            .and_then(|d| blobs.get(d).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
+        load_questions_document_for_decision(blobs, events, decision_id)
     } else {
         None
     };
@@ -804,6 +795,57 @@ pub fn project_decision_view<B: BlobStore>(
         resolved_option,
         resolved_text,
     })
+}
+
+/// Loads the [`QuestionsDocument`] associated with `decision_id`, preferring the document
+/// submitted by the same parked session, then the same node, then the latest accepted questions
+/// document prior to opening the decision.
+pub(crate) fn load_questions_document_for_decision<B: BlobStore>(
+    blobs: &B,
+    events: &[Event],
+    decision_id: &DecisionId,
+) -> Option<QuestionsDocument> {
+    let mut by_session: BTreeMap<SessionId, Digest> = BTreeMap::new();
+    let mut by_node: BTreeMap<NodePath, Digest> = BTreeMap::new();
+    let mut latest: Option<Digest> = None;
+    let mut target: Option<Digest> = None;
+
+    for ev in events {
+        match &ev.body {
+            EventBody::DocumentAccepted {
+                node,
+                doc_kind: DocumentKind::Questions,
+                digest,
+                session,
+                ..
+            } => {
+                if let Some(sess) = session {
+                    by_session.insert(sess.clone(), digest.clone());
+                }
+                by_node.insert(node.clone(), digest.clone());
+                latest = Some(digest.clone());
+            }
+            EventBody::DecisionOpened {
+                decision,
+                decision_kind: DecisionKind::Questions,
+                node,
+                parked_session,
+                ..
+            } if decision == decision_id => {
+                target = parked_session
+                    .as_ref()
+                    .and_then(|s| by_session.get(s).cloned())
+                    .or_else(|| by_node.get(node).cloned())
+                    .or_else(|| latest.clone());
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let digest = target.or(latest)?;
+    let bytes = blobs.get(&digest).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Decodes the stored per-file diff lines captured when `decision_id`'s gate opened.

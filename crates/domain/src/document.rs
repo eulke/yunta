@@ -362,6 +362,16 @@ fn default_true() -> bool {
     true
 }
 
+/// Parses a boolean question answer or `assumes` default (`true`/`yes`/`false`/`no`, case-insensitive).
+#[must_use]
+pub fn parse_bool_answer(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" => Some(true),
+        "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Questions document asking a person for clarification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
