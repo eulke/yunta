@@ -1901,36 +1901,39 @@ impl Dispatcher {
             }
             "ingestion.submit" => {
                 let p: IngestionSubmitParams = parse_params(params)?;
-                let cfg = self.engine.load_config();
-                let project_id = if p.envelope.target.project_id.trim().is_empty() {
-                    "default"
-                } else {
-                    p.envelope.target.project_id.as_str()
-                };
-                let wf_name = p.envelope.target.workflow.trim();
-                let runners = if wf_name.is_empty() {
-                    None
-                } else {
-                    self.referenced_runners_for_workflow(wf_name, &BTreeMap::new(), &cfg)
-                };
-                self.policy.check_run_start_for_project_with_runners(
-                    project_id,
-                    &cfg,
-                    runners.as_deref(),
-                    auth.remote,
-                    now_epoch_ms(),
-                )?;
                 let active_policy = self.policy.active_policy();
+                if active_policy.is_some() {
+                    let cfg = self.engine.load_config();
+                    let project_id = if p.envelope.target.project_id.trim().is_empty() {
+                        "default"
+                    } else {
+                        p.envelope.target.project_id.as_str()
+                    };
+                    let wf_name = p.envelope.target.workflow.trim();
+                    let runners = if wf_name.is_empty() {
+                        None
+                    } else {
+                        self.referenced_runners_for_workflow(wf_name, &BTreeMap::new(), &cfg)
+                    };
+                    self.policy.check_run_start_for_project_with_runners(
+                        project_id,
+                        &cfg,
+                        runners.as_deref(),
+                        auth.remote,
+                        now_epoch_ms(),
+                    )?;
+                }
                 let res = self
                     .engine
                     .ingest_work_item(&p, active_policy.as_ref(), actor)
                     .await?;
                 if res.accepted {
-                    if let Some(ref rid) = res.run_id {
-                        self.record_run_starter(rid, &auth.actor_id, project_id);
-                        if let Ok(run) = self.engine.get_run(rid) {
-                            self.outbox.notify_deliveries();
-                            self.publish_run_change(&run);
+                    self.outbox.notify_deliveries();
+                    if self.events_tx.receiver_count() > 0 {
+                        if let Some(ref rid) = res.run_id {
+                            if let Ok(run) = self.engine.get_run(rid) {
+                                self.publish_run_change(&run);
+                            }
                         }
                     }
                 }

@@ -96,18 +96,24 @@ impl TokenStore {
         Self::default()
     }
 
-    /// Creates a SQLite-backed token store seeded from persisted token sequence numbers.
+    /// Creates a SQLite-backed token store seeded from persisted tokens and sequence numbers.
     pub fn with_store(store: Arc<Mutex<SqliteStore>>) -> Result<Self, ProtocolError> {
-        let max_seq = store
-            .lock()
-            .map_err(|_| lock_err())?
-            .max_token_seq()
-            .map_err(store_err)?;
+        let (max_seq, persisted_rows) = {
+            let db = store.lock().map_err(|_| lock_err())?;
+            let max_seq = db.max_token_seq().map_err(store_err)?;
+            let rows = db.list_tokens().map_err(store_err)?;
+            (max_seq, rows)
+        };
+        let mut tokens = BTreeMap::new();
+        for row in persisted_rows {
+            let entry = stored_token_from_row(row);
+            tokens.insert(entry.view.id.clone(), entry);
+        }
         Ok(Self {
             store: Some(store),
             inner: Mutex::new(TokenStoreInner {
                 next_id: max_seq,
-                tokens: BTreeMap::new(),
+                tokens,
             }),
         })
     }
@@ -144,7 +150,7 @@ impl TokenStore {
             let row = PersistedTokenRow {
                 id: id.clone(),
                 name: params.name.clone(),
-                hash_hex,
+                hash_hex: hash_hex.clone(),
                 role: role_name(params.role).to_string(),
                 project: params.project.clone(),
                 purpose: purpose_name(params.purpose).to_string(),
@@ -157,17 +163,16 @@ impl TokenStore {
                 .map_err(|_| lock_err())?
                 .insert_token(&row)
                 .map_err(store_err)?;
-        } else {
-            guard.tokens.insert(
-                id,
-                StoredToken {
-                    hash_hex,
-                    view: view.clone(),
-                    used_once: false,
-                    local_person,
-                },
-            );
         }
+        guard.tokens.insert(
+            id,
+            StoredToken {
+                hash_hex,
+                view: view.clone(),
+                used_once: false,
+                local_person,
+            },
+        );
         Ok(TokenCreatedView {
             token: secret,
             meta: view,
@@ -227,6 +232,11 @@ impl TokenStore {
                 .map_err(store_err)?;
             if !changed {
                 return Err(ProtocolError::not_found("token", id));
+            }
+            if let Ok(mut guard) = self.inner.lock() {
+                if let Some(tok) = guard.tokens.get_mut(id) {
+                    tok.view.revoked = true;
+                }
             }
             return Ok(());
         }
@@ -311,6 +321,11 @@ impl TokenStore {
                     "single-use gate_link token was already redeemed",
                 ));
             }
+            if let Ok(mut guard) = self.inner.lock() {
+                if let Some(tok) = guard.tokens.get_mut(&entry.view.id) {
+                    tok.used_once = true;
+                }
+            }
             return Ok(AuthContext {
                 actor_id: entry.view.name,
                 role: entry.view.role,
@@ -381,6 +396,11 @@ impl TokenStore {
                     "single-use web token was already redeemed",
                 ));
             }
+            if let Ok(mut guard) = self.inner.lock() {
+                if let Some(tok) = guard.tokens.get_mut(&entry.view.id) {
+                    tok.used_once = true;
+                }
+            }
             if entry.local_person {
                 return Ok(AuthContext::local_admin(entry.view.name));
             }
@@ -420,20 +440,26 @@ impl TokenStore {
     }
 
     fn lookup_by_hash(&self, hash_hex: &str) -> Result<Option<StoredToken>, ProtocolError> {
+        {
+            let guard = self.inner.lock().map_err(|_| lock_err())?;
+            if let Some(found) = guard.tokens.values().find(|t| t.hash_hex == hash_hex) {
+                return Ok(Some(found.clone()));
+            }
+        }
         if let Some(ref db) = self.store {
             let row = db
                 .lock()
                 .map_err(|_| lock_err())?
                 .find_token_by_hash(hash_hex)
                 .map_err(store_err)?;
-            return Ok(row.map(stored_token_from_row));
+            if let Some(entry) = row.map(stored_token_from_row) {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.tokens.insert(entry.view.id.clone(), entry.clone());
+                }
+                return Ok(Some(entry));
+            }
         }
-        let guard = self.inner.lock().map_err(|_| lock_err())?;
-        Ok(guard
-            .tokens
-            .values()
-            .find(|t| t.hash_hex == hash_hex)
-            .cloned())
+        Ok(None)
     }
 }
 

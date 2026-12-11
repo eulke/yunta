@@ -1880,7 +1880,7 @@ impl Engine {
 
     /// Folds the authoritative [`RunState`] for `run_id` incrementally from the latest
     /// persisted `run_snapshots` row plus any trailing events, updating the snapshot at
-    /// interval milestones and on non-running status transitions.
+    /// interval milestones and on terminal status transitions.
     pub fn fold_run_state(&self, run_id: &RunId) -> Result<RunState, ProtocolError> {
         let store = self.store.lock().map_err(|_| lock_err())?;
         let mut state = store
@@ -1894,8 +1894,11 @@ impl Engine {
         for ev in &tail {
             state = fold(state, ev);
         }
-        if tail_len >= RUN_SNAPSHOT_INTERVAL || (tail_len > 0 && state.status != RunStatus::Running)
-        {
+        let is_terminal = matches!(
+            state.status,
+            RunStatus::Finished | RunStatus::Closed | RunStatus::Stopped
+        );
+        if tail_len >= RUN_SNAPSHOT_INTERVAL || (tail_len > 0 && is_terminal) {
             // best-effort: persist snapshot to accelerate subsequent replay and failover.
             let _ = store.save_run_snapshot(run_id, &state);
         }
@@ -1909,6 +1912,7 @@ impl Engine {
             return Ok(());
         };
 
+        let mut finished = false;
         for _ in 0..256 {
             let state = self.fold_run_state(run_id)?;
             if state.status != RunStatus::Running {
@@ -2102,6 +2106,7 @@ impl Engine {
                     }
                     Step::Finish { outcome, .. } => {
                         crate::exec_loop::judge::execute_finish_run(self, run_id, &state, outcome)?;
+                        finished = true;
                         waited = true;
                     }
                     Step::ProvisionEnv { .. }
@@ -2113,8 +2118,10 @@ impl Engine {
                 break;
             }
         }
-        // best-effort: persist the settled folded RunState snapshot after driving completes.
-        let _ = self.fold_run_state(run_id);
+        if finished {
+            // best-effort: persist the terminal folded RunState snapshot after finishing.
+            let _ = self.fold_run_state(run_id);
+        }
         Ok(())
     }
 
