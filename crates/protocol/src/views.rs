@@ -449,6 +449,12 @@ pub struct DaemonStatusView {
     pub live_runs: usize,
     pub waiting_runs: usize,
     pub socket_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
+    #[serde(default)]
+    pub active_clients: usize,
 }
 
 /// Installed pack summary returned by `pack.list` / `pack.audit`.

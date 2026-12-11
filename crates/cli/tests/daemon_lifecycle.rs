@@ -1,0 +1,799 @@
+//! End-to-end CLI tests for local daemon lifecycle: concurrent cold auto-starts
+//! converging on strictly 1 daemon, `SIGTERM` graceful exit + socket cleanup,
+//! `--idle-exit` parsing and enforcement, safe local upgrade handoff vs warning
+//! when busy/different-exe, and `yunta daemon restart`.
+
+#![cfg(unix)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+use tempfile::TempDir;
+use yunta::commands::CliTransport;
+use yunta::{canonical_exe_path, parse_idle_exit_duration, SocketRpcTransport, CLIENT_BUILD_ID};
+use yunta_client::socket::UnixSocketClient;
+use yunta_domain::event::{Actor, ActorKind, RunStatus, Surface};
+use yunta_domain::id::Timestamp;
+use yunta_engine::engine::{Clock, Engine};
+use yunta_forge::port::InMemoryForge;
+use yunta_protocol::methods::{Method, RunRequest};
+use yunta_protocol::views::{DaemonStatusView, RunView};
+use yunta_server::dispatch::Dispatcher;
+use yunta_server::socket::{DaemonLock, LocalDaemon};
+
+fn yunta_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_yunta"))
+}
+
+fn fixed_clock() -> Clock {
+    Arc::new(|| Timestamp::from_millis(1_760_000_000_000))
+}
+
+/// Ensures any daemon running on `socket` is cleanly stopped and killed on drop so tests
+/// never leak orphan processes even on assertion failure.
+struct DaemonCleanupGuard {
+    socket: PathBuf,
+    home: PathBuf,
+}
+
+impl Drop for DaemonCleanupGuard {
+    fn drop(&mut self) {
+        let _ = Command::new(yunta_bin())
+            .args(["--socket", &self.socket.to_string_lossy(), "daemon", "stop"])
+            .env("HOME", &self.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Some(meta) = DaemonLock::read_metadata(&self.socket) {
+            if DaemonLock::is_locked(&self.socket) {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &meta.pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
+/// Ensures a POSIX FIFO used to hold a command node in `Running` state is always unblocked
+/// and removed on drop so a test assertion failure can never hang a worker task.
+struct FifoHoldGuard {
+    path: PathBuf,
+    released: bool,
+}
+
+impl FifoHoldGuard {
+    fn create(path: PathBuf) -> Self {
+        let status = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo failed for {}", path.display());
+        Self {
+            path,
+            released: false,
+        }
+    }
+
+    fn release(&mut self) {
+        use std::io::Write;
+
+        if self.released {
+            return;
+        }
+        self.released = true;
+        // POSIX `O_RDWR` on a FIFO never blocks even when no reader is attached, and
+        // immediately wakes any blocked `read _ < fifo` reader with zero child processes.
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+        {
+            let _ = f.write_all(b"go\n");
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for FifoHoldGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn init_temp_repo(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    init_temp_repo_with_hold(tmp, None)
+}
+
+fn init_temp_repo_with_hold(
+    tmp: &Path,
+    fifo_path: Option<&Path>,
+) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let repo = tmp.join("repo");
+    let home = tmp.join("home");
+    let data = home.join(".yunta").join("data");
+    std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(repo.join("README.md"), "demo\n").unwrap();
+    if let Some(fifo) = fifo_path {
+        std::fs::write(
+            repo.join(".yunta/config.yaml"),
+            format!(
+                "commands:\n  hold: \"sh -c 'if [ -p \\\"{0}\\\" ]; then read _ < \\\"{0}\\\"; fi'\"\n",
+                fifo.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".yunta/workflows/hold-gate.yaml"),
+            r#"version: 1
+description: Holds in Running until FIFO is released then parks at gate
+defaults:
+  on_failure: { "*": ask }
+nodes:
+  hold:
+    kind: command
+    run: hold
+  approve:
+    kind: gate
+    after: [hold]
+    ask: always
+    options:
+      - { id: ship, label: Ship }
+"#,
+        )
+        .unwrap();
+    }
+    for args in [
+        &["init", "-b", "main"][..],
+        &["add", "."][..],
+        &["commit", "-m", "init"][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+    (repo, home, data, tmp.join("daemon.sock"))
+}
+
+#[test]
+fn parse_idle_exit_duration_handles_units_and_disabled_values() {
+    assert_eq!(parse_idle_exit_duration("0").unwrap(), None);
+    assert_eq!(parse_idle_exit_duration("0s").unwrap(), None);
+    assert_eq!(parse_idle_exit_duration("off").unwrap(), None);
+    assert_eq!(parse_idle_exit_duration("none").unwrap(), None);
+    assert_eq!(
+        parse_idle_exit_duration("500ms").unwrap(),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(
+        parse_idle_exit_duration("2s").unwrap(),
+        Some(Duration::from_secs(2))
+    );
+    assert_eq!(
+        parse_idle_exit_duration("15m").unwrap(),
+        Some(Duration::from_secs(900))
+    );
+    assert_eq!(
+        parse_idle_exit_duration("1h").unwrap(),
+        Some(Duration::from_secs(3600))
+    );
+    assert_eq!(
+        parse_idle_exit_duration("45").unwrap(),
+        Some(Duration::from_secs(45))
+    );
+    assert!(parse_idle_exit_duration("bogus").is_err());
+}
+
+#[tokio::test]
+async fn concurrent_auto_starts_converge_on_single_daemon_and_sigterm_cleans_up() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _data, sock) = init_temp_repo(tmp.path());
+    let _guard = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+
+    // Launch 3 concurrent CLI calls against a cold socket: kernel lock converges on 1 daemon.
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let bin = yunta_bin();
+        let sock_c = sock.clone();
+        let repo_c = repo.clone();
+        let home_c = home.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .args([
+                    "--json",
+                    "--socket",
+                    &sock_c.to_string_lossy(),
+                    "daemon",
+                    "status",
+                ])
+                .current_dir(&repo_c)
+                .env("HOME", &home_c)
+                .env("YUNTA_DAEMON_IDLE_EXIT", "5m")
+                .output()
+                .expect("spawn yunta")
+        }));
+    }
+
+    for h in handles {
+        let out = h.await.unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent yunta daemon status failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let status: DaemonStatusView = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(status.build_id.as_deref(), Some(CLIENT_BUILD_ID));
+    }
+
+    assert!(DaemonLock::is_locked(&sock));
+    let meta = DaemonLock::read_metadata(&sock).expect("lock metadata");
+    assert_eq!(meta.build_id.as_deref(), Some(CLIENT_BUILD_ID));
+
+    // Send real SIGTERM -> daemon exits cleanly and unlinks its socket.
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &meta.pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+    assert!(
+        SocketRpcTransport::wait_for_daemon_stop(&sock).await,
+        "daemon must exit cleanly on SIGTERM and release lock"
+    );
+    assert!(!sock.exists(), "SIGTERM shutdown must unlink owned socket");
+}
+
+#[tokio::test]
+async fn daemon_restart_replaces_live_daemon_with_fresh_process() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _data, sock) = init_temp_repo(tmp.path());
+    let _guard = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+
+    // Start initial daemon explicitly via `yunta daemon start --socket ...`.
+    let mut child = Command::new(yunta_bin())
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait until the initial daemon accepts connections.
+    let connected = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(connected.is_ok(), "initial daemon did not come up");
+
+    let pid_before = DaemonLock::read_metadata(&sock).expect("meta before").pid;
+    assert_eq!(pid_before, child.id());
+
+    // Run real `yunta --json daemon restart` -> stops pid_before, starts a fresh process.
+    let out = Command::new(yunta_bin())
+        .args([
+            "--json",
+            "--socket",
+            &sock.to_string_lossy(),
+            "daemon",
+            "restart",
+        ])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "daemon restart failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status: DaemonStatusView = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status.build_id.as_deref(), Some(CLIENT_BUILD_ID));
+
+    let pid_after = DaemonLock::read_metadata(&sock).expect("meta after").pid;
+    assert_ne!(
+        pid_after, pid_before,
+        "daemon restart must replace the previous daemon process"
+    );
+    let old_exit = child.wait().unwrap();
+    assert!(old_exit.success(), "previous daemon must exit cleanly");
+}
+
+#[tokio::test]
+async fn daemon_restart_parks_and_resumes_running_run() {
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("restart-hold.fifo");
+    let mut fifo = FifoHoldGuard::create(fifo_path.clone());
+    let (repo, home, data, sock) = init_temp_repo_with_hold(tmp.path(), Some(&fifo_path));
+    let _guard = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+
+    let person_dir = home.join(".yunta");
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            person_dir,
+            data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(Dispatcher::new(
+        Arc::clone(&engine),
+        sock.clone(),
+        "alice".to_string(),
+    ));
+    let mut shut_rx = disp.subscribe_shutdown();
+    let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))
+        .await
+        .unwrap();
+    let pid_before = DaemonLock::read_metadata(&sock).expect("meta before").pid;
+
+    // Launch a real run that blocks in `Running` until `daemon restart` parks it.
+    let eng_bg = Arc::clone(&engine);
+    let run_task = tokio::spawn(async move {
+        eng_bg
+            .start_run(
+                &RunRequest {
+                    workflow: "hold-gate".into(),
+                    request: Some("verify restart park-and-resume".into()),
+                    inputs: Default::default(),
+                    gates: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor {
+                    kind: ActorKind::Person,
+                    id: "alice".into(),
+                    via: Surface::Cli,
+                    relayed_by: None,
+                },
+            )
+            .await
+    });
+
+    let became_running = tokio::time::timeout(Duration::from_secs(3), async {
+        while disp.live_running_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(became_running.is_ok(), "run must enter Running state");
+    let run_id = engine.list_runs().unwrap()[0].id.clone();
+
+    // When `yunta daemon restart` sends `daemon.stop`, unblock the old hold FIFO and stop the old daemon.
+    let stop_task = tokio::spawn(async move {
+        if shut_rx.recv().await.is_ok() {
+            fifo.release();
+            let _ = tokio::time::timeout(Duration::from_secs(2), run_task).await;
+            daemon.stop().await;
+        }
+    });
+
+    // Execute real `yunta --json --socket <sock> daemon restart` in a blocking task.
+    let bin = yunta_bin();
+    let sock_c = sock.clone();
+    let repo_c = repo.clone();
+    let home_c = home.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "--json",
+                "--socket",
+                &sock_c.to_string_lossy(),
+                "daemon",
+                "restart",
+            ])
+            .current_dir(&repo_c)
+            .env("HOME", &home_c)
+            .output()
+            .expect("spawn yunta daemon restart")
+    })
+    .await
+    .unwrap();
+    stop_task.await.unwrap();
+
+    assert!(
+        out.status.success(),
+        "daemon restart with active run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid_after = DaemonLock::read_metadata(&sock).expect("meta after").pid;
+    assert_ne!(
+        pid_after, pid_before,
+        "daemon restart must hand over lock to the freshly spawned binary"
+    );
+
+    // Query the fresh daemon: the run must have been stopped, resumed, and driven to Waiting at the gate.
+    let client = UnixSocketClient::connect(&sock, "test", "0.1.0", Surface::Cli)
+        .await
+        .expect("connect to restarted daemon");
+    let run_view: RunView = serde_json::from_value(
+        client
+            .call_raw(Method::RunGet.name(), json!({ "run_id": run_id }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        run_view.status,
+        RunStatus::Waiting,
+        "restarted daemon must have resumed the parked run and driven it to the gate (Waiting)"
+    );
+    let status: DaemonStatusView = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status.waiting_runs, 1);
+}
+
+#[tokio::test]
+async fn sigkill_stale_socket_recovery_duplicate_start_and_cli_idle_exit() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _data, sock) = init_temp_repo(tmp.path());
+    let _guard = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+
+    // 1. Start foreground daemon explicitly, then launch a duplicate `daemon start` against it.
+    let mut first = Command::new(yunta_bin())
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let up = tokio::time::timeout(Duration::from_secs(3), async {
+        while tokio::net::UnixStream::connect(&sock).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(up.is_ok(), "first daemon must bind");
+    let first_pid = first.id();
+
+    let dup = Command::new(yunta_bin())
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "start"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        dup.status.success(),
+        "duplicate `yunta daemon start` must exit cleanly (0), stderr={}",
+        String::from_utf8_lossy(&dup.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dup.stderr).contains("already running"),
+        "duplicate start should note daemon is already running: {}",
+        String::from_utf8_lossy(&dup.stderr)
+    );
+    assert_eq!(
+        DaemonLock::read_metadata(&sock).unwrap().pid,
+        first_pid,
+        "duplicate start must preserve the original daemon lock metadata"
+    );
+
+    // 2. Hard-kill with SIGKILL so a dead stale socket file remains on disk -> real connect recovers!
+    let kill_rc = Command::new("kill")
+        .args(["-KILL", &first_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_rc.success());
+    let _ = first.wait();
+    assert!(
+        sock.exists(),
+        "SIGKILL must leave a stale socket file on disk for recovery check"
+    );
+    assert!(
+        !DaemonLock::is_locked(&sock),
+        "OS kernel must release `<socket>.lock` immediately after SIGKILL"
+    );
+
+    let recovered = Command::new(yunta_bin())
+        .args([
+            "--json",
+            "--socket",
+            &sock.to_string_lossy(),
+            "daemon",
+            "status",
+        ])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        recovered.status.success(),
+        "auto-start must recover from SIGKILL stale socket: stdout={} stderr={}",
+        String::from_utf8_lossy(&recovered.stdout),
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let recovered_pid = DaemonLock::read_metadata(&sock).unwrap().pid;
+    assert_ne!(recovered_pid, first_pid);
+
+    // Stop the recovered daemon before testing real CLI `--idle-exit`.
+    let stop_out = Command::new(yunta_bin())
+        .args(["--socket", &sock.to_string_lossy(), "daemon", "stop"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    assert!(SocketRpcTransport::wait_for_daemon_stop(&sock).await);
+
+    // 3. Real CLI `yunta daemon start --idle-exit 300ms` exits cleanly on its own and unlinks socket.
+    let mut idle_child = Command::new(yunta_bin())
+        .args([
+            "--socket",
+            &sock.to_string_lossy(),
+            "daemon",
+            "start",
+            "--idle-exit",
+            "300ms",
+        ])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let idle_exit = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || idle_child.wait().expect("wait idle child")),
+    )
+    .await
+    .expect("CLI `--idle-exit 300ms` daemon must exit within timeout")
+    .unwrap();
+    assert!(
+        idle_exit.success(),
+        "CLI `--idle-exit` daemon must exit cleanly with status 0"
+    );
+    assert!(!sock.exists(), "idle-exit must unlink owned socket");
+    assert!(
+        !DaemonLock::is_locked(&sock),
+        "idle-exit must release `<socket>.lock`"
+    );
+}
+
+#[tokio::test]
+async fn stale_build_handoff_respects_exe_path_and_active_clients() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let fifo_path = tmp.path().join("handoff-hold.fifo");
+    let mut fifo = FifoHoldGuard::create(fifo_path.clone());
+    let (repo, home, data, sock) = init_temp_repo_with_hold(tmp.path(), Some(&fifo_path));
+    let _guard = DaemonCleanupGuard {
+        socket: sock.clone(),
+        home: home.clone(),
+    };
+
+    // Isolated launcher wrapper so auto-spawned daemon writes strictly under `tmp` (never user `$HOME`).
+    let wrapper = tmp.path().join("yunta-isolated.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexport HOME=\"{}\"\ncd \"{}\"\nexec \"{}\" \"$@\"\n",
+            home.display(),
+            repo.display(),
+            yunta_bin().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exe_str = canonical_exe_path(&wrapper);
+
+    let engine = Arc::new(
+        Engine::open(
+            repo.clone(),
+            home.join(".yunta"),
+            data,
+            Arc::new(InMemoryForge::new()),
+            fixed_clock(),
+            true,
+        )
+        .unwrap(),
+    );
+    let disp = Arc::new(Dispatcher::new(
+        Arc::clone(&engine),
+        sock.clone(),
+        "alice".to_string(),
+    ));
+    disp.set_build_info(Some("stale-build-000".into()), Some(exe_str.clone()));
+    let mut shut_rx = disp.subscribe_shutdown();
+    let daemon = LocalDaemon::bind(sock.clone(), Arc::clone(&disp))
+        .await
+        .unwrap();
+
+    // 1. Different `exe_path`: NEVER stop the running daemon.
+    let diff_exe_tx = SocketRpcTransport::new(sock.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_build_identity(
+            CLIENT_BUILD_ID.to_string(),
+            Some("/some/other/yunta".to_string()),
+        )
+        .with_daemon_exe(wrapper.clone());
+    let st1: DaemonStatusView = serde_json::from_value(
+        diff_exe_tx
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st1.build_id.as_deref(),
+        Some("stale-build-000"),
+        "different exe_path must NOT stop or replace the running daemon"
+    );
+    drop(diff_exe_tx);
+
+    // 2. Same `exe_path`, but another client is connected (`active_clients == 2`): NEVER stop!
+    let other_client = UnixSocketClient::connect(&sock, "tui", "0.1.0", Surface::Tui)
+        .await
+        .unwrap();
+    let busy_tx = SocketRpcTransport::new(sock.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_build_identity(CLIENT_BUILD_ID.to_string(), Some(exe_str.clone()))
+        .with_daemon_exe(wrapper.clone());
+    let st2: DaemonStatusView = serde_json::from_value(
+        busy_tx
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st2.build_id.as_deref(),
+        Some("stale-build-000"),
+        "active second client must prevent auto-handoff"
+    );
+    drop(busy_tx);
+    drop(other_client);
+
+    // 2b. Same `exe_path`, single client (`active_clients == 1`), but `live_runs == 1`: NEVER stop!
+    let drained_before_run = tokio::time::timeout(Duration::from_secs(2), async {
+        while disp.active_clients() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(drained_before_run.is_ok());
+
+    let eng_bg = Arc::clone(&engine);
+    let active_run_task = tokio::spawn(async move {
+        eng_bg
+            .start_run(
+                &RunRequest {
+                    workflow: "hold-gate".into(),
+                    request: Some("block handoff while running".into()),
+                    inputs: Default::default(),
+                    gates: Default::default(),
+                    ask_always: false,
+                    base: None,
+                    with_changes: false,
+                    runners: Default::default(),
+                    idempotency_key: None,
+                },
+                Actor {
+                    kind: ActorKind::Person,
+                    id: "alice".into(),
+                    via: Surface::Cli,
+                    relayed_by: None,
+                },
+            )
+            .await
+    });
+    let became_running = tokio::time::timeout(Duration::from_secs(3), async {
+        while disp.live_running_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(became_running.is_ok());
+
+    let live_run_tx = SocketRpcTransport::new(sock.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_build_identity(CLIENT_BUILD_ID.to_string(), Some(exe_str.clone()))
+        .with_daemon_exe(wrapper.clone());
+    let st2b: DaemonStatusView = serde_json::from_value(
+        live_run_tx
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st2b.live_runs, 1);
+    assert_eq!(st2b.active_clients, 1);
+    assert_eq!(
+        st2b.build_id.as_deref(),
+        Some("stale-build-000"),
+        "active running run must prevent auto-handoff even when same exe_path and single client"
+    );
+    drop(live_run_tx);
+
+    // Release the run so it parks at `gate` (`Waiting`, `live_runs == 0`).
+    fifo.release();
+    let parked = tokio::time::timeout(Duration::from_secs(5), active_run_task)
+        .await
+        .expect("run should advance to Waiting")
+        .unwrap()
+        .unwrap();
+    assert_eq!(parked.status, RunStatus::Waiting);
+
+    // 3. Same `exe_path`, idle (`live_runs == 0`), single client (`active_clients == 1`):
+    //    auto-handoff stops the stale daemon cleanly and spawns the fresh binary!
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        while disp.active_clients() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(drained.is_ok());
+
+    let stop_task = tokio::spawn(async move {
+        if shut_rx.recv().await.is_ok() {
+            daemon.stop().await;
+        }
+    });
+
+    let handoff_tx = SocketRpcTransport::new(sock.clone(), Surface::Cli, true)
+        .with_quiet_notices(true)
+        .with_build_identity(CLIENT_BUILD_ID.to_string(), Some(exe_str))
+        .with_daemon_exe(wrapper)
+        .with_auto_spawn_idle_exit("2m".to_string());
+    let st3: DaemonStatusView = serde_json::from_value(
+        handoff_tx
+            .invoke(Method::DaemonStatus, json!({}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        st3.build_id.as_deref(),
+        Some(CLIENT_BUILD_ID),
+        "idle same-exe upgrade handoff must seamlessly reconnect to the fresh binary"
+    );
+    stop_task.await.unwrap();
+}

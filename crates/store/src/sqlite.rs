@@ -122,6 +122,13 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Flushes and truncates the SQLite write-ahead log so shutdown leaves a clean database file.
+    pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
     /// Returns the highest persisted SQLite `rowid` in `events` (`0` when empty),
     /// used on startup to seed monotonic identifier counters strictly above prior runs.
     pub fn max_event_rowid(&self) -> Result<u64, StoreError> {

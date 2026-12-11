@@ -459,13 +459,18 @@ pub fn render_daemon_status(status: &DaemonStatusView) -> Doc {
 }
 
 pub(crate) fn daemon_status_fields(status: &DaemonStatusView) -> Fields {
-    Fields::new()
+    let mut fields = Fields::new()
         .push_if("version", &status.version)
         .push_if("uptime", format!("{}s", status.uptime_secs))
         .push_if("sandbox", &status.sandbox_backend)
         .push_if("live runs", status.live_runs.to_string())
         .push_if("waiting runs", status.waiting_runs.to_string())
-        .push_if("socket", &status.socket_path)
+        .push_if("active clients", status.active_clients.to_string())
+        .push_if("socket", &status.socket_path);
+    if let Some(build_id) = &status.build_id {
+        fields = fields.push_if("build", build_id);
+    }
+    fields
 }
 
 /// Renders installed packs in aligned columns (`yunta pack list`).

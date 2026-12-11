@@ -760,6 +760,10 @@ pub struct InitializeResult {
     pub capabilities: Vec<Capability>,
     pub actor_id: String,
     pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
 }
 
 /// Parameters for `subscribe` and `unsubscribe`.

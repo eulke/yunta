@@ -21,7 +21,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 #[cfg(unix)]
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 #[cfg(unix)]
-use yunta_protocol::methods::{SubscribeParams, SubscribeResult};
+use yunta_protocol::methods::{InitializeResult, SubscribeParams, SubscribeResult};
 #[cfg(unix)]
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcNotification, RpcResponse};
 
@@ -35,6 +35,7 @@ const CLIENT_NOTIFICATION_CAPACITY: usize = 256;
 #[cfg(unix)]
 struct SocketClientInner {
     core: Mutex<ClientCore>,
+    server_info: InitializeResult,
     write_tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<HashMap<RpcId, oneshot::Sender<RpcResponse>>>>,
     notifications_tx: broadcast::Sender<RpcNotification>,
@@ -94,6 +95,9 @@ impl UnixSocketClient {
         let notify_writer = Arc::clone(&close_notify);
         let writer_task = tokio::spawn(async move {
             loop {
+                if closed_writer.load(Ordering::SeqCst) {
+                    break;
+                }
                 tokio::select! {
                     biased;
                     () = notify_writer.notified() => break,
@@ -142,14 +146,24 @@ impl UnixSocketClient {
             }
             closed_reader.store(true, Ordering::SeqCst);
             fail_all_pending(&pending_reader, "daemon closed connection before replying");
-            notify_reader.notify_waiters();
+            notify_reader.notify_one();
         });
 
         let mut core = ClientCore::new(client_name, client_version, surface);
         let init_req = core.build_initialize()?;
+        let placeholder_info = InitializeResult {
+            protocol_version: yunta_protocol::methods::PROTOCOL_VERSION,
+            server_version: String::new(),
+            capabilities: Vec::new(),
+            actor_id: String::new(),
+            role: yunta_protocol::methods::Role::Admin,
+            build_id: None,
+            exe_path: None,
+        };
         let client = Self {
             inner: Arc::new(SocketClientInner {
                 core: Mutex::new(core),
+                server_info: placeholder_info,
                 write_tx,
                 pending,
                 notifications_tx,
@@ -158,8 +172,32 @@ impl UnixSocketClient {
                 writer_task,
             }),
         };
-        let _init_resp = client.send_raw(init_req).await?;
-        Ok(client)
+        let init_resp = client.send_raw(init_req).await?;
+        let parsed: InitializeResult = serde_json::from_value(init_resp).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("invalid_initialize_response"),
+                e.to_string(),
+            )
+        })?;
+        // Rebuild inner with the parsed handshake result cleanly (single owner before returning).
+        let mut inner = Arc::try_unwrap(client.inner).map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("socket_client_init"),
+                "client reference escaped during initialize",
+            )
+        })?;
+        inner.server_info = parsed;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Returns the [`InitializeResult`] advertised by the daemon during handshake.
+    #[must_use]
+    pub fn server_info(&self) -> &InitializeResult {
+        &self.inner.server_info
     }
 
     /// Returns `true` when the underlying Unix socket connection has closed.

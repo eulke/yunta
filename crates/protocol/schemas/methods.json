@@ -97,11 +97,23 @@
           "actor_id": {
             "type": "string"
           },
+          "build_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "capabilities": {
             "items": {
               "$ref": "#/$defs/Capability"
             },
             "type": "array"
+          },
+          "exe_path": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "protocol_version": {
             "format": "uint32",
@@ -20758,6 +20770,24 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Health and sandbox probe status returned by `daemon.status`.",
         "properties": {
+          "active_clients": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "build_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exe_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "live_runs": {
             "format": "uint",
             "minimum": 0,

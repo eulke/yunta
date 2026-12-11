@@ -66,9 +66,15 @@ async fn main() -> ExitCode {
         }
         #[cfg(unix)]
         Some(Command::Daemon {
-            action: DaemonAction::Start { listen },
+            action: DaemonAction::Start { listen, idle_exit },
         }) => {
-            return run_daemon_start(&flags, listen.clone()).await;
+            return run_daemon_start(&flags, listen.clone(), idle_exit.clone()).await;
+        }
+        #[cfg(unix)]
+        Some(Command::Daemon {
+            action: DaemonAction::Restart,
+        }) if resolve_remote_target(&flags).is_none() => {
+            return run_local_daemon_restart(&flags, stream).await;
         }
         #[cfg(unix)]
         Some(Command::Daemon {
@@ -143,8 +149,16 @@ async fn run_client_command(cli: Cli, stream: StreamContext) -> ExitCode {
 
     #[cfg(unix)]
     {
+        let is_stop = matches!(
+            cli.command,
+            Some(Command::Daemon {
+                action: DaemonAction::Stop
+            })
+        );
         let transport =
-            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, true);
+            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Cli, !is_stop)
+                .with_quiet_notices(flags.json)
+                .with_skip_upgrade_check(is_stop);
         let out = execute_parsed(cli, &transport, stream).await;
         if !out.stdout.is_empty() {
             print!("{}", out.stdout);
@@ -187,7 +201,8 @@ async fn run_mcp_stdio(flags: &GlobalFlags) -> ExitCode {
     #[cfg(unix)]
     {
         let transport =
-            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Mcp, true);
+            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Mcp, true)
+                .with_quiet_notices(true);
         let server = yunta_mcp::McpServer::new(transport);
         match server.serve_stdio().await {
             Ok(()) => ExitCode::SUCCESS,
@@ -240,11 +255,10 @@ async fn run_tui_cmd(flags: &GlobalFlags) -> ExitCode {
 
     #[cfg(unix)]
     {
-        let transport = std::sync::Arc::new(yunta::SocketRpcTransport::new(
-            socket,
-            yunta_domain::event::Surface::Tui,
-            true,
-        ));
+        let transport = std::sync::Arc::new(
+            yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Tui, true)
+                .with_quiet_notices(true),
+        );
         let handle = tokio::runtime::Handle::current();
         let color = flags.color;
         let res =
@@ -287,19 +301,37 @@ fn run_bridge_cmd(target: &yunta::cli::BridgeTarget) -> ExitCode {
 
 #[cfg(unix)]
 fn run_restore_cmd(flags: &GlobalFlags, source: PathBuf) -> ExitCode {
+    use yunta_server::socket::{DaemonBindError, DaemonLock, DaemonLockMetadata};
+
     let socket = flags
         .socket
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
-    if socket.exists() {
+    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
         eprintln!(
             "yunta restore: refused while daemon socket `{}` is active; stop the daemon first",
             socket.display()
         );
         return ExitCode::from(1);
     }
+    let lock_meta = DaemonLockMetadata::current(Some(yunta::CLIENT_BUILD_ID.to_string()), None);
+    // Hold `<socket>.lock` exclusively across the restore copy so no daemon can start mid-restore.
+    let _restore_lock = match DaemonLock::try_acquire(&socket, &lock_meta) {
+        Ok(lock) => lock,
+        Err(DaemonBindError::AlreadyRunning(_)) => {
+            eprintln!(
+                "yunta restore: refused while daemon socket `{}` is active; stop the daemon first",
+                socket.display()
+            );
+            return ExitCode::from(1);
+        }
+        Err(DaemonBindError::Io(err)) => {
+            eprintln!("yunta restore: cannot acquire daemon lock: {err}");
+            return ExitCode::from(1);
+        }
+    };
     let src_db = source.join("yunta.db");
     if !src_db.is_file() {
         eprintln!(
@@ -357,15 +389,196 @@ fn run_daemon_install(flags: &GlobalFlags) -> ExitCode {
 }
 
 #[cfg(unix)]
-async fn run_daemon_start(flags: &GlobalFlags, listen_addr: Option<String>) -> ExitCode {
-    use std::sync::Arc;
-    use yunta_domain::id::Timestamp;
+async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) -> ExitCode {
+    use yunta_domain::event::{RunStatus, Surface};
+    use yunta_protocol::methods::{Method, RunResumeParams};
+    use yunta_protocol::views::{DaemonStatusView, Page, RunView};
 
     let socket = flags
         .socket
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
+
+    let mut runs_to_resume = Vec::new();
+    if let Ok(client) = yunta_client::socket::UnixSocketClient::connect(
+        &socket,
+        "yunta",
+        env!("CARGO_PKG_VERSION"),
+        Surface::Cli,
+    )
+    .await
+    {
+        if let Ok(raw) = client
+            .call_raw(Method::RunList.name(), serde_json::json!({}))
+            .await
+        {
+            if let Ok(page) = serde_json::from_value::<Page<RunView>>(raw) {
+                for run in page.items {
+                    if run.status == RunStatus::Running
+                        && client
+                            .call_raw(
+                                Method::RunStop.name(),
+                                serde_json::json!({ "run_id": run.id }),
+                            )
+                            .await
+                            .is_ok()
+                    {
+                        runs_to_resume.push(run.id);
+                    }
+                }
+            }
+        }
+        // best-effort: request graceful shutdown of existing daemon.
+        let _ = client
+            .call_raw(Method::DaemonStop.name(), serde_json::json!({}))
+            .await;
+        drop(client);
+        if !yunta::SocketRpcTransport::wait_for_daemon_stop(&socket).await {
+            eprintln!(
+                "yunta daemon restart: timed out waiting for previous daemon on `{}` to stop",
+                socket.display()
+            );
+            return ExitCode::from(1);
+        }
+    } else if yunta_server::socket::DaemonLock::is_locked(&socket)
+        && !yunta::SocketRpcTransport::wait_for_daemon_stop(&socket).await
+    {
+        eprintln!(
+            "yunta daemon restart: timed out waiting for locked daemon on `{}` to release its lock",
+            socket.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    let transport = yunta::SocketRpcTransport::new(socket.clone(), Surface::Cli, true)
+        .with_quiet_notices(flags.json)
+        .with_skip_upgrade_check(true);
+
+    // Respawn the current binary and verify it answers before resuming parked runs.
+    let mut status_val = match <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(
+        &transport,
+        Method::DaemonStatus,
+        serde_json::json!({}),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("yunta daemon restart: failed to start daemon: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if !runs_to_resume.is_empty() {
+        for run_id in runs_to_resume {
+            let params = serde_json::to_value(RunResumeParams {
+                run_id: run_id.clone(),
+                runner_override: None,
+                grant_tokens: None,
+            })
+            .unwrap_or_else(|_| serde_json::json!({}));
+            if let Err(err) = <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(
+                &transport,
+                Method::RunResume,
+                params,
+            )
+            .await
+            {
+                if !flags.json {
+                    eprintln!("yunta daemon restart: failed to resume run `{run_id}`: {err}");
+                }
+            }
+        }
+        if let Ok(fresh) = <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(
+            &transport,
+            Method::DaemonStatus,
+            serde_json::json!({}),
+        )
+        .await
+        {
+            status_val = fresh;
+        }
+    }
+
+    if flags.json {
+        let pretty = serde_json::to_string_pretty(&status_val).unwrap_or_default();
+        println!("{pretty}");
+        return ExitCode::SUCCESS;
+    }
+
+    if let Ok(status) = serde_json::from_value::<DaemonStatusView>(status_val) {
+        let doc = yunta_render::views::render_daemon_status(&status);
+        let rendered = yunta::commands::draw_doc(&doc, flags, false, stream);
+        print!("{rendered}");
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(unix)]
+async fn run_daemon_start(
+    flags: &GlobalFlags,
+    listen_addr: Option<String>,
+    idle_exit_raw: Option<String>,
+) -> ExitCode {
+    use std::sync::Arc;
+    use yunta_domain::id::Timestamp;
+    use yunta_server::socket::{
+        DaemonBindError, DaemonLock, DaemonLockMetadata, LocalDaemon, LocalDaemonOptions,
+        DEFAULT_WATCHDOG_INTERVAL,
+    };
+
+    let socket = flags
+        .socket
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_socket_path);
+
+    let idle_exit = match idle_exit_raw.as_deref() {
+        Some(raw) => match yunta::parse_idle_exit_duration(raw) {
+            Ok(d) => d,
+            Err(msg) => {
+                eprintln!("yunta daemon start: {msg}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let effective_idle_exit = if listen_addr.is_some() {
+        None
+    } else {
+        idle_exit
+    };
+
+    let exe_path = std::env::current_exe()
+        .ok()
+        .map(|p| yunta::canonical_exe_path(&p));
+    let build_id = Some(yunta::CLIENT_BUILD_ID.to_string());
+    let lock_meta = DaemonLockMetadata::current(build_id.clone(), exe_path.clone());
+
+    // Acquire exclusive `<socket>.lock` BEFORE touching `socket` or opening SQLite.
+    let lock = match DaemonLock::try_acquire(&socket, &lock_meta) {
+        Ok(lock) => lock,
+        Err(DaemonBindError::AlreadyRunning(holder)) => {
+            if let Some(meta) = holder {
+                eprintln!(
+                    "yunta daemon start: daemon already running on `{}` (pid {})",
+                    socket.display(),
+                    meta.pid
+                );
+            } else {
+                eprintln!(
+                    "yunta daemon start: daemon already running on `{}`",
+                    socket.display()
+                );
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(DaemonBindError::Io(err)) => {
+            eprintln!("yunta daemon start: cannot acquire daemon lock: {err}");
+            return ExitCode::from(1);
+        }
+    };
 
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let person_dir = default_person_dir();
@@ -407,8 +620,19 @@ async fn run_daemon_start(flags: &GlobalFlags, listen_addr: Option<String>) -> E
         socket.clone(),
         actor_id,
     ));
+    dispatcher.set_build_info(build_id, exe_path);
     let mut shutdown_rx = dispatcher.subscribe_shutdown();
-    let daemon = match yunta_server::socket::LocalDaemon::bind(socket, dispatcher.clone()).await {
+    let daemon = match LocalDaemon::bind_with_lock(
+        socket,
+        lock,
+        dispatcher.clone(),
+        LocalDaemonOptions {
+            watchdog_interval: DEFAULT_WATCHDOG_INTERVAL,
+            idle_exit: effective_idle_exit,
+        },
+    )
+    .await
+    {
         Ok(d) => d,
         Err(err) => {
             eprintln!("yunta daemon start: cannot bind socket: {err}");
@@ -434,9 +658,23 @@ async fn run_daemon_start(flags: &GlobalFlags, listen_addr: Option<String>) -> E
     } else {
         None
     };
+
+    use tokio::signal::unix::{signal as unix_signal, SignalKind};
+    let mut sigterm = unix_signal(SignalKind::terminate()).ok();
+    let wait_sigterm = async {
+        match sigterm.as_mut() {
+            Some(stream) => {
+                // best-effort: wait for POSIX SIGTERM signal for graceful shutdown.
+                let _ = stream.recv().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+
     tokio::select! {
         _ = shutdown_rx.recv() => {}
         _ = tokio::signal::ctrl_c() => {}
+        () = wait_sigterm => {}
     }
     if let Some(srv) = remote {
         srv.stop().await;

@@ -434,6 +434,9 @@ pub fn all_stories() -> Vec<Story> {
                 live_runs: 1,
                 waiting_runs: 1,
                 socket_path: "/tmp/yunta.sock".into(),
+                build_id: None,
+                exe_path: None,
+                active_clients: 1,
             }),
         },
         Story {

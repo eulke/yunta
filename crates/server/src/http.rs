@@ -86,6 +86,7 @@ impl Drop for RemoteServer {
 }
 
 async fn handle_http_connection(stream: tokio::net::TcpStream, disp: Arc<Dispatcher>) {
+    let _client_guard = disp.track_client();
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 

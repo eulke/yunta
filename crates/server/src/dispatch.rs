@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -61,6 +61,17 @@ const DEFAULT_POLICY_KEY_SEED_BYTE: u8 = 0x59;
 
 type PublishedRunState = BTreeMap<RunId, (u64, Vec<DecisionId>)>;
 
+/// RAII guard tracking one live connected client session (Unix socket or HTTP/WebSocket).
+pub struct ActiveClientGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Stateless-per-request dispatcher backed by a shared [`yunta_engine::engine::Engine`].
 pub struct Dispatcher {
     engine: Arc<yunta_engine::engine::Engine>,
@@ -79,12 +90,16 @@ pub struct Dispatcher {
     config_write_lock: tokio::sync::Mutex<()>,
     config_tmp_seq: AtomicU64,
     requests_total: AtomicU64,
+    active_clients: Arc<AtomicUsize>,
+    build_id: Mutex<Option<String>>,
+    exe_path: Mutex<Option<String>>,
     started_at: Instant,
     socket_path: PathBuf,
     actor_id: String,
     last_published_rev: Arc<Mutex<PublishedRunState>>,
     events_tx: broadcast::Sender<RpcNotification>,
     shutdown_tx: broadcast::Sender<()>,
+    shutting_down: AtomicBool,
 }
 
 impl Dispatcher {
@@ -123,6 +138,9 @@ impl Dispatcher {
             "default".to_string(),
             engine.project_root().display().to_string(),
         );
+        let default_exe = std::env::current_exe()
+            .ok()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p).display().to_string());
         Self {
             engine,
             voice,
@@ -143,13 +161,91 @@ impl Dispatcher {
             config_write_lock: tokio::sync::Mutex::new(()),
             config_tmp_seq: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
+            active_clients: Arc::new(AtomicUsize::new(0)),
+            build_id: Mutex::new(Some(env!("CARGO_PKG_VERSION").to_string())),
+            exe_path: Mutex::new(default_exe),
             started_at: Instant::now(),
             socket_path,
             actor_id,
             last_published_rev,
             events_tx,
             shutdown_tx,
+            shutting_down: AtomicBool::new(false),
         }
+    }
+
+    /// Configures the local daemon's compile-time build fingerprint and canonical executable path.
+    pub fn set_build_info(&self, build_id: Option<String>, exe_path: Option<String>) {
+        if let Ok(mut g) = self.build_id.lock() {
+            *g = build_id;
+        }
+        if let Ok(mut g) = self.exe_path.lock() {
+            *g = exe_path;
+        }
+    }
+
+    /// Returns the configured local daemon build fingerprint, if set.
+    #[must_use]
+    pub fn build_id(&self) -> Option<String> {
+        self.build_id.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns the configured canonical executable path of this daemon, if set.
+    #[must_use]
+    pub fn exe_path(&self) -> Option<String> {
+        self.exe_path.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Registers one active client connection until the returned guard drops.
+    #[must_use]
+    pub fn track_client(&self) -> ActiveClientGuard {
+        self.active_clients.fetch_add(1, Ordering::SeqCst);
+        ActiveClientGuard {
+            counter: Arc::clone(&self.active_clients),
+        }
+    }
+
+    /// Returns the current number of active connected clients across local and HTTP transports.
+    #[must_use]
+    pub fn active_clients(&self) -> usize {
+        self.active_clients.load(Ordering::SeqCst)
+    }
+
+    /// Returns the monotonic count of handled JSON-RPC requests.
+    #[must_use]
+    pub fn requests_total(&self) -> u64 {
+        self.requests_total.load(Ordering::Relaxed)
+    }
+
+    /// Returns the count of currently executing (`RunStatus::Running`) runs,
+    /// failing closed (`usize::MAX`) if the store cannot be queried.
+    #[must_use]
+    pub fn live_running_count(&self) -> usize {
+        self.engine
+            .count_active_running_runs()
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Returns `true` when any schedule is registered and active on this daemon.
+    #[must_use]
+    pub fn has_active_schedules(&self) -> bool {
+        self.schedules
+            .list()
+            .map(|items| !items.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Signals graceful shutdown to every listener and background task watching this dispatcher.
+    pub fn request_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        // best-effort: broadcast graceful shutdown signal to listeners.
+        let _ = self.shutdown_tx.send(());
+    }
+
+    /// Returns `true` once graceful shutdown has been initiated on this dispatcher.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     /// Returns the shared engine reference.
@@ -375,12 +471,19 @@ impl Dispatcher {
                 if self.gateway.is_enabled() {
                     capabilities.push(Capability::Gateway);
                 }
+                let (build_id, exe_path) = if auth.remote {
+                    (None, None)
+                } else {
+                    (self.build_id(), self.exe_path())
+                };
                 to_val(InitializeResult {
                     protocol_version: PROTOCOL_VERSION,
                     server_version: env!("CARGO_PKG_VERSION").to_string(),
                     capabilities,
                     actor_id: auth.actor_id.clone(),
                     role: auth.role,
+                    build_id,
+                    exe_path,
                 })
             }
             "subscribe" => {
@@ -1105,6 +1208,11 @@ impl Dispatcher {
                     yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
                         .unwrap_or_else(|_| "unavailable".to_string());
+                let (build_id, exe_path) = if auth.remote {
+                    (None, None)
+                } else {
+                    (self.build_id(), self.exe_path())
+                };
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs: self.started_at.elapsed().as_secs(),
@@ -1112,6 +1220,9 @@ impl Dispatcher {
                     live_runs,
                     waiting_runs,
                     socket_path: self.socket_path.display().to_string(),
+                    build_id,
+                    exe_path,
+                    active_clients: self.active_clients(),
                 })
             }
             "daemon.gc" => {
