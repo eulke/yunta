@@ -450,7 +450,7 @@ pub(crate) fn build_handover_digest(
     let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&inv.tree);
     let audit = engine
         .workspace()
-        .audit_tree_excluding(&inv.tree, &inv.base_commit, &[], &ignored_markers)
+        .audit_tree_excluding(&inv.tree, &inv.base_commit, &[], &ignored_markers, true)
         .unwrap_or_default();
     let mut touched = audit.modified_files;
     touched.extend(audit.untracked_files);

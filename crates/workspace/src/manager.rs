@@ -329,17 +329,19 @@ impl WorkspaceManager {
         base_sha: &str,
         protected_patterns: &[String],
     ) -> Result<TreeAudit, WorkspaceError> {
-        self.audit_tree_excluding(tree, base_sha, protected_patterns, &BTreeSet::new())
+        self.audit_tree_excluding(tree, base_sha, protected_patterns, &BTreeSet::new(), true)
     }
 
     /// Audits changes in `tree` against `base_sha`, omitting repository-relative paths in
     /// `ignored_paths` (used for live `bwrap` `000` marker files owned by the sandbox).
+    /// Set `include_diff_stat` to `false` on hot closing/audit paths that do not render a diff stat.
     pub fn audit_tree_excluding(
         &self,
         tree: &Path,
         base_sha: &str,
         protected_patterns: &[String],
         ignored_paths: &BTreeSet<String>,
+        include_diff_stat: bool,
     ) -> Result<TreeAudit, WorkspaceError> {
         let (raw_modified, raw_untracked) = self.git.status_paths(tree)?;
         let modified_files: Vec<String> = raw_modified
@@ -350,7 +352,11 @@ impl WorkspaceManager {
             .into_iter()
             .filter(|p| !ignored_paths.contains(p.trim_start_matches("./")))
             .collect();
-        let diff_stat = self.git.diff_stat(tree, base_sha, None)?;
+        let diff_stat = if include_diff_stat {
+            self.git.diff_stat(tree, base_sha, None)?
+        } else {
+            String::new()
+        };
         let glob_set = compile_protected_globs(protected_patterns);
         let mut touched_protected = Vec::new();
         for path in modified_files.iter().chain(untracked_files.iter()) {
@@ -653,6 +659,7 @@ mod tests {
                 &eff_base,
                 &[".yunta".to_string(), "AGENTS.md".to_string()],
                 &excluded,
+                true,
             )
             .unwrap();
         assert!(audit.untracked_files.contains(&"feature.rs".to_string()));

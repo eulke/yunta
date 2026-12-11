@@ -895,8 +895,11 @@ impl OpenTaskSession {
             .await?;
 
             match closing {
-                ClosingVerdict::Passed => {
-                    let commit_sha = if self.writes_tree && self.inv.tree.join(".git").exists() {
+                ClosingVerdict::Passed { needs_commit } => {
+                    let commit_sha = if needs_commit
+                        && self.writes_tree
+                        && self.inv.tree.join(".git").exists()
+                    {
                         let ignored_markers =
                             yunta_sandbox::bwrap::active_markers_under(&self.inv.tree);
                         engine

@@ -387,6 +387,7 @@ pub async fn execute_run_command(
                 &state.head_commit,
                 &protected_patterns,
                 &ignored_markers,
+                false,
             ) {
                 let changed: Vec<String> = audit
                     .modified_files

@@ -44,8 +44,14 @@ use crate::tools::validate::{
 };
 
 pub(crate) enum ClosingVerdict {
-    Passed,
-    Retryable { feedback: String, failure: Failure },
+    Passed {
+        /// `true` when the worktree had changes (or check commands ran) so `engine_commit` should run.
+        needs_commit: bool,
+    },
+    Retryable {
+        feedback: String,
+        failure: Failure,
+    },
     Terminal(Failure),
 }
 
@@ -135,6 +141,7 @@ pub(crate) async fn evaluate_closing_judgment(
     // 3. For writer nodes: audit worktree changes against scope, protected paths, and silencers.
     let writes_tree =
         inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks;
+    let mut tree_had_changes = false;
     if writes_tree {
         let (extra_scope, accepted_plan_self) = tool_state
             .lock()
@@ -167,6 +174,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 touched_protected,
                 silencers,
             } = audited;
+            tree_had_changes = !changed.is_empty();
 
             engine.append_next_event(
                 &inv.run_id,
@@ -567,7 +575,8 @@ pub(crate) async fn evaluate_closing_judgment(
 
     last_green.clear();
     last_red.clear();
-    if !specs.is_empty() || !gone_checks.is_empty() || !guard_gone_checks.is_empty() {
+    let had_specs = !specs.is_empty();
+    if had_specs || !gone_checks.is_empty() || !guard_gone_checks.is_empty() {
         let step = StepId::derive(
             &inv.node,
             inv.visit,
@@ -874,7 +883,9 @@ pub(crate) async fn evaluate_closing_judgment(
         }
     }
 
-    Ok(ClosingVerdict::Passed)
+    Ok(ClosingVerdict::Passed {
+        needs_commit: tree_had_changes || had_specs,
+    })
 }
 
 pub(crate) async fn eval_criterion_command(
@@ -1056,7 +1067,7 @@ async fn audit_tree_against_policy(
     let approved_list: Vec<String> = approved_judge_paths.iter().cloned().collect();
     let ignored_markers = yunta_sandbox::bwrap::active_markers_under(tree);
     let audit = workspace
-        .audit_tree_excluding(tree, base_commit, &audit_patterns, &ignored_markers)
+        .audit_tree_excluding(tree, base_commit, &audit_patterns, &ignored_markers, false)
         .ok()?;
 
     let mut touched_protected: Vec<String> = audit
