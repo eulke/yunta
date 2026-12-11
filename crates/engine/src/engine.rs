@@ -6,17 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use yunta_domain::check::{check_workflow, CheckContext, CheckProfile, CheckedWorkflow};
+use yunta_domain::check::{check_workflow, CheckProfile, CheckedWorkflow};
 use yunta_domain::config::{parse_config, resolve_layers, Config, ConfigScope};
-use yunta_domain::document::{DocumentKind, Receipt, TasksDocument};
+use yunta_domain::document::Receipt;
 use yunta_domain::event::{
-    Actor, CapKind, CriterionJudgment, CriterionPhase, CriterionVerdict, DecisionKind,
-    DecisionOption, DecisionResolutionHow, Event, EventBody, Failure, RunStatus, StopReason,
+    Actor, CapKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
+    RunStatus, StopReason,
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, LeaseId, NodeId, NodePath, OptionId, ProjectId, RunId, Seq, Timestamp,
-    WorkflowName,
+    DecisionId, Digest, LeaseId, NodeId, NodePath, OptionId, ProjectId, RunId, Seq, SessionId,
+    Timestamp, WorkflowName,
 };
 use yunta_domain::ingestion::{
     effective_adoption_level, AdoptionLevel, ContentTrust, UntrustedMode,
@@ -32,7 +32,7 @@ use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, Step};
-use yunta_domain::workflow::{parse_workflow, NodeKind, OutputType, Workflow};
+use yunta_domain::workflow::{parse_workflow, NodeKind, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgePort, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -47,24 +47,27 @@ use yunta_protocol::methods::{
 };
 use yunta_protocol::views::{
     DecisionView, PreflightReport, ProviderStatusView, RunView, StatsView, VerifyReport,
+    VoiceMessage,
 };
 use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
 };
-use yunta_sandbox::confinement::{Confinement, Network, ResourceLimits};
-use yunta_sandbox::env::{
-    build_session_env, write_session_git_config, SecretRedactor, SessionEnvSpec,
-};
+use yunta_sandbox::env::SecretRedactor;
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner};
+use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorkspaceManager;
 
+use crate::exec_loop::{
+    default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
+    ProviderFactory, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
+};
 use crate::knowledge::KnowledgeRegistry;
 use crate::notes::extract_passage;
 use crate::packs::PackManager;
 use crate::projection::{
-    compute_stats, project_decision_view, project_run_view, verify_run_receipt,
+    compute_stats, decision_diff_files, project_decision_view, project_run_view, verify_run_receipt,
 };
 use crate::rag::{RagBroker, RagQueryContext, RagQueryResult};
 use crate::workflows::{sha256_hex, WorkflowStore};
@@ -72,21 +75,77 @@ use crate::workflows::{sha256_hex, WorkflowStore};
 /// Injected clock closure so tests run deterministically with zero wall-clock sleeps.
 pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 
+/// Resolves the configured git remote URL for `project_root` via [`yunta_workspace::git::HermeticGit`],
+/// cleaning up its temporary scratch directory before returning.
+pub fn resolve_git_remote_url(project_root: &Path, remote: &str) -> Option<String> {
+    let scratch = std::env::temp_dir().join(format!(
+        "yunta-git-remote-{}-{}",
+        std::process::id(),
+        next_temp_nonce()
+    ));
+    let git = yunta_workspace::git::HermeticGit::new(scratch.clone()).ok()?;
+    let res = git.run(project_root, &["remote", "get-url", remote]).ok();
+    // best-effort: clean up temporary hermetic git scratch directory.
+    let _ = std::fs::remove_dir_all(&scratch);
+    let url = res?;
+    let trimmed = url.stdout.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Loads and merges the machine (`/etc/yunta/config.yaml`), person
+/// (`<person_root>/config.yaml`), and project (`<project_root>/.yunta/config.yaml`)
+/// configuration layers in precedence order.
+pub fn load_effective_config(project_root: &Path, person_root: &Path) -> Config {
+    load_effective_config_with_machine_path(
+        Path::new("/etc/yunta/config.yaml"),
+        project_root,
+        person_root,
+    )
+}
+
+/// Loads and merges an explicit machine config path with person and project layers.
+pub fn load_effective_config_with_machine_path(
+    machine_path: &Path,
+    project_root: &Path,
+    person_root: &Path,
+) -> Config {
+    let mut layers = Vec::new();
+    for (path, scope) in [
+        (machine_path.to_path_buf(), ConfigScope::Machine),
+        (person_root.join("config.yaml"), ConfigScope::Person),
+        (
+            project_root.join(".yunta/config.yaml"),
+            ConfigScope::Project,
+        ),
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(layer) = parse_config(&raw, scope) {
+                layers.push(layer);
+            }
+        }
+    }
+    if layers.is_empty() {
+        Config::default()
+    } else {
+        resolve_layers(&layers)
+    }
+}
+
 /// Resolved per-stage input maps produced when an initiative stage unlocks downstream stages.
 pub type StageInputMap = BTreeMap<String, BTreeMap<String, String>>;
 
 /// Maximum blob size accepted for engine-stored documents and notes (4 MiB).
-const DEFAULT_MAX_OBJECT_BYTES: u64 = 4 * 1024 * 1024;
+const DEFAULT_MAX_OBJECT_BYTES: u64 = MAX_STORED_OUTPUT_BYTES;
 
 /// Default confined command timeout in seconds for `command` nodes and `box.run`.
-const COMMAND_NODE_TIMEOUT_SECS: u64 = 120;
+const COMMAND_NODE_TIMEOUT_SECS: u64 = DEFAULT_CMD_TIMEOUT_SECS;
 
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
 pub struct Engine {
     project_root: PathBuf,
     person_root: PathBuf,
     data_dir: PathBuf,
-    store: Mutex<SqliteStore>,
+    store: Arc<Mutex<SqliteStore>>,
     blobs: Arc<LocalBlobStore>,
     workspace: WorkspaceManager,
     workflows: WorkflowStore,
@@ -98,10 +157,16 @@ pub struct Engine {
     merge_queue_config: Mutex<yunta_domain::merge_queue::MergeQueueConfig>,
     forge: Arc<dyn ForgePort>,
     clock: Clock,
-    id_counter: Mutex<u128>,
+    id_counter: Arc<Mutex<u128>>,
     idempotency: Mutex<BTreeMap<String, RunId>>,
     requests: Mutex<BTreeMap<RunId, String>>,
     run_workflows: Mutex<BTreeMap<RunId, CheckedWorkflow>>,
+    run_workflow_paths: Mutex<BTreeMap<RunId, PathBuf>>,
+    run_worktrees: Mutex<BTreeMap<RunId, (PathBuf, String)>>,
+    active_leases: Mutex<BTreeMap<(RunId, LeaseId), (TreeLease, bool)>>,
+    live_sessions: Mutex<BTreeMap<SessionId, LiveSessionHandle>>,
+    provider_factory: Mutex<ProviderFactory>,
+    voice_sink: Mutex<Option<VoiceSink>>,
     run_prs: Mutex<BTreeMap<RunId, u64>>,
     external_sandbox: bool,
 }
@@ -138,11 +203,18 @@ impl Engine {
         let k8s_envs =
             crate::cluster::K8sEnvManager::new(yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS);
 
+        /// Monotonic stride multiplied by persisted `events.rowid` on daemon startup so
+        /// post-restart ULIDs stay strictly disjoint from pre-restart IDs even within the same millisecond.
+        const ID_COUNTER_RESTART_STRIDE: u128 = 64;
+        let id_seed = u128::from(store.max_event_rowid().map_err(store_err)?)
+            .saturating_add(1)
+            .saturating_mul(ID_COUNTER_RESTART_STRIDE);
+
         Ok(Self {
             project_root,
             person_root,
             data_dir,
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
             blobs,
             workspace,
             workflows,
@@ -154,13 +226,293 @@ impl Engine {
             merge_queue_config: Mutex::new(yunta_domain::merge_queue::MergeQueueConfig::default()),
             forge,
             clock,
-            id_counter: Mutex::new(1),
+            id_counter: Arc::new(Mutex::new(id_seed)),
             idempotency: Mutex::new(BTreeMap::new()),
             requests: Mutex::new(BTreeMap::new()),
             run_workflows: Mutex::new(BTreeMap::new()),
+            run_workflow_paths: Mutex::new(BTreeMap::new()),
+            run_worktrees: Mutex::new(BTreeMap::new()),
+            active_leases: Mutex::new(BTreeMap::new()),
+            live_sessions: Mutex::new(BTreeMap::new()),
+            provider_factory: Mutex::new(default_provider_factory()),
+            voice_sink: Mutex::new(None),
             run_prs: Mutex::new(BTreeMap::new()),
             external_sandbox,
         })
+    }
+
+    /// Replaces the provider runtime factory (defaults to real [`yunta_providers::driver_for_kind`]).
+    ///
+    /// Intended for tests that exercise RPC/UI/gate contracts without invoking external CLIs.
+    pub fn set_provider_factory(&self, factory: ProviderFactory) {
+        if let Ok(mut guard) = self.provider_factory.lock() {
+            *guard = factory;
+        }
+    }
+
+    /// Registers a live voice sink receiving ephemeral voice and tool-activity frames.
+    pub fn set_voice_sink(&self, sink: VoiceSink) {
+        if let Ok(mut guard) = self.voice_sink.lock() {
+            *guard = Some(sink);
+        }
+    }
+
+    /// Returns the active [`ProviderFactory`].
+    pub(crate) fn provider_factory(&self) -> ProviderFactory {
+        self.provider_factory
+            .lock()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| default_provider_factory())
+    }
+
+    /// Emits an ephemeral [`VoiceMessage`] to the registered voice sink, if any.
+    pub(crate) fn emit_voice(&self, msg: VoiceMessage) {
+        let sink = self.voice_sink.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = sink {
+            f(msg);
+        }
+    }
+
+    /// Returns a cloneable [`EngineRuntimeHandle`] for synchronous run-tool callbacks.
+    pub(crate) fn runtime_handle(&self) -> EngineRuntimeHandle {
+        EngineRuntimeHandle {
+            project_root: self.project_root.clone(),
+            data_dir: self.data_dir.clone(),
+            store: Arc::clone(&self.store),
+            blobs: Arc::clone(&self.blobs),
+            workspace: self.workspace.clone(),
+            clock: Arc::clone(&self.clock),
+            id_counter: Arc::clone(&self.id_counter),
+            external_sandbox: self.external_sandbox,
+        }
+    }
+
+    /// Returns the current clock timestamp.
+    pub(crate) fn now(&self) -> Timestamp {
+        (self.clock)()
+    }
+
+    /// Returns the bound worktree path for `run_id`, rehydrating lazily from the durable
+    /// event log across daemon restarts so uncommitted worktrees are preserved.
+    pub(crate) fn run_worktree_path(&self, run_id: &RunId) -> Option<PathBuf> {
+        if let Some(p) = self
+            .run_worktrees
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).map(|(p, _)| p.clone()))
+        {
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        let events = self.events_for_run(run_id).ok()?;
+        let tree_from_log = events.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::TreeLeased { tree, .. } => {
+                let p = PathBuf::from(tree);
+                p.is_dir().then_some(p)
+            }
+            _ => None,
+        });
+        let short_candidate = self
+            .workspace
+            .worktrees_root()
+            .join("r")
+            .join(crate::exec_loop::short_run_id(run_id));
+        let path = tree_from_log.or_else(|| short_candidate.is_dir().then_some(short_candidate))?;
+        let branch = events
+            .iter()
+            .rev()
+            .find_map(|ev| match &ev.body {
+                EventBody::BranchRebound { new_branch, .. } => Some(new_branch.clone()),
+                EventBody::BranchBound { branch_name, .. } => Some(branch_name.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.register_run_worktree(run_id, path.clone(), branch);
+        Some(path)
+    }
+
+    /// Returns the bound branch name for `run_id`, rehydrating lazily from `BranchRebound`
+    /// / `BranchBound` events across daemon restarts.
+    pub(crate) fn run_branch_name(&self, run_id: &RunId) -> Option<String> {
+        if let Some(branch) = self
+            .run_worktrees
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).map(|(_, b)| b.clone()))
+            .filter(|b| !b.is_empty())
+        {
+            return Some(branch);
+        }
+        let events = self.events_for_run(run_id).ok()?;
+        events.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::BranchRebound { new_branch, .. } => Some(new_branch.clone()),
+            EventBody::BranchBound { branch_name, .. } => Some(branch_name.clone()),
+            _ => None,
+        })
+    }
+
+    /// Resolves the best available tree for `run_id` (named run worktree, fallback project root).
+    pub(crate) fn resolve_tree_for_run(&self, run_id: &RunId) -> PathBuf {
+        if let Some(p) = self.run_worktree_path(run_id) {
+            if p.is_dir() {
+                return p;
+            }
+        }
+        let short_tree = self
+            .workspace
+            .worktrees_root()
+            .join("r")
+            .join(crate::exec_loop::short_run_id(run_id));
+        if short_tree.is_dir() {
+            return short_tree;
+        }
+        self.project_root.clone()
+    }
+
+    /// Registers a prepared run worktree and bound branch name.
+    pub(crate) fn register_run_worktree(&self, run_id: &RunId, tree: PathBuf, branch: String) {
+        if let Ok(mut m) = self.run_worktrees.lock() {
+            m.insert(run_id.clone(), (tree, branch));
+        }
+    }
+
+    /// Returns a cloned handle to the configured forge port for `spawn_blocking` calls.
+    pub(crate) fn forge_arc(&self) -> Arc<dyn ForgePort> {
+        Arc::clone(&self.forge)
+    }
+
+    /// Stores a live RAII [`TreeLease`] guard and whether it is exclusive until `Step::ReleaseTree`.
+    pub(crate) fn store_active_lease(
+        &self,
+        run_id: &RunId,
+        lease_id: LeaseId,
+        lease: TreeLease,
+        writable: bool,
+    ) {
+        if let Ok(mut m) = self.active_leases.lock() {
+            m.insert((run_id.clone(), lease_id), (lease, writable));
+        }
+    }
+
+    /// Returns whether `run_id` currently holds at least one live in-memory tree lease.
+    pub(crate) fn has_active_lease(&self, run_id: &RunId) -> bool {
+        self.active_leases
+            .lock()
+            .map(|m| m.keys().any(|(rid, _)| rid == run_id))
+            .unwrap_or(false)
+    }
+
+    /// Returns whether `run_id` currently holds at least one `Exclusive` (writable) tree lease.
+    pub(crate) fn has_exclusive_lease(&self, run_id: &RunId) -> bool {
+        self.active_leases
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .any(|((rid, _), (_, writable))| rid == run_id && *writable)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Drops an active [`TreeLease`] guard for `(run_id, lease_id)`.
+    pub(crate) fn release_active_lease(&self, run_id: &RunId, lease_id: &LeaseId) {
+        if let Ok(mut m) = self.active_leases.lock() {
+            m.remove(&(run_id.clone(), lease_id.clone()));
+        }
+    }
+
+    /// Drops every active in-memory [`TreeLease`] guard held by `run_id` (while leaving the
+    /// worktree intact on disk so a stopped run can later be resumed cleanly).
+    pub(crate) fn release_all_leases_for_run(&self, run_id: &RunId) {
+        if let Ok(mut m) = self.active_leases.lock() {
+            m.retain(|(rid, _), _| rid != run_id);
+        }
+    }
+
+    /// Returns the workflow source file path on disk for `run_id`, rehydrating from
+    /// `RunCreated.workflow` across daemon restarts so pack prompts continue loading verbatim.
+    pub(crate) fn run_workflow_path(&self, run_id: &RunId) -> Option<PathBuf> {
+        if let Some(p) = self
+            .run_workflow_paths
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).cloned())
+        {
+            return Some(p);
+        }
+        let events = self.events_for_run(run_id).ok()?;
+        let wf_name = events.iter().find_map(|ev| match &ev.body {
+            EventBody::RunCreated { workflow, .. } => Some(workflow.clone()),
+            _ => None,
+        })?;
+        let (_, path) = self.workflows.resolve_path(wf_name.as_str(), None).ok()?;
+        if let Ok(mut m) = self.run_workflow_paths.lock() {
+            m.insert(run_id.clone(), path.clone());
+        }
+        Some(path)
+    }
+
+    /// Registers an active session's [`LiveSessionHandle`] for safe boundary-ordered steering.
+    pub(crate) fn register_live_session(&self, sid: SessionId, handle: LiveSessionHandle) {
+        if let Ok(mut m) = self.live_sessions.lock() {
+            m.insert(sid, handle);
+        }
+    }
+
+    /// Unregisters a session once its visit finishes or terminates.
+    pub(crate) fn unregister_live_session(&self, sid: &SessionId) {
+        if let Ok(mut m) = self.live_sessions.lock() {
+            m.remove(sid);
+        }
+    }
+
+    /// Returns the recorded pull request number for `run_id`, rehydrating lazily from
+    /// `EventBody::PullRequestOpened` across daemon restarts.
+    pub(crate) fn existing_pr_for_run(&self, run_id: &RunId) -> Option<u64> {
+        if let Some(num) = self
+            .run_prs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(run_id).copied())
+        {
+            return Some(num);
+        }
+        let events = self.events_for_run(run_id).ok()?;
+        let number = events.iter().rev().find_map(|ev| match &ev.body {
+            EventBody::PullRequestOpened { number, .. } => Some(*number),
+            _ => None,
+        })?;
+        self.record_run_pr(run_id, number);
+        Some(number)
+    }
+
+    /// Records the pull request number opened for `run_id`.
+    pub(crate) fn record_run_pr(&self, run_id: &RunId, number: u64) {
+        if let Ok(mut m) = self.run_prs.lock() {
+            m.insert(run_id.clone(), number);
+        }
+    }
+
+    /// Appends `body` as the next sequential event on `run_id` (callable from `exec_loop`).
+    pub(crate) fn append_next_event(
+        &self,
+        run_id: &RunId,
+        actor: Actor,
+        body: EventBody,
+    ) -> Result<(), ProtocolError> {
+        self.append_next(run_id, actor, body).map(|_| ())
+    }
+
+    /// Allocates a new monotonic [`SessionId`].
+    pub(crate) fn next_session_id(&self) -> SessionId {
+        let ts = u64::try_from((self.clock)().as_millis())
+            .unwrap_or(crate::exec_loop::FALLBACK_EPOCH_MS);
+        SessionId::from_parts(ts, self.bump_counter())
+    }
+
+    /// Returns whether this engine operates under an external machine-level sandbox.
+    pub fn is_external_sandbox(&self) -> bool {
+        self.external_sandbox
     }
 
     /// Returns the project root path.
@@ -936,7 +1288,7 @@ impl Engine {
         )?;
 
         // Resolve workflow source and validate untrusted-input rules before allocating an incident slot.
-        let (src_view, wf) = self.workflows.get(wf_name_raw, None)?;
+        let (src_view, wf, wf_path) = self.workflows.get_with_path(wf_name_raw, None)?;
         let cfg = self.load_config();
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
@@ -1010,7 +1362,10 @@ impl Engine {
         }
 
         // Create run with frozen work_item_fingerprint and effective_level.
-        let checked = check_workflow(wf, &cfg, &CheckContext::default()).map_err(|diags| {
+        let check_ctx =
+            self.workflows
+                .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
+        let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
                 .map(ToString::to_string)
@@ -1107,13 +1462,7 @@ impl Engine {
 
     /// Returns the loaded project config (or default config if `.yunta/config.yaml` is absent).
     pub fn load_config(&self) -> Config {
-        let path = self.project_root.join(".yunta/config.yaml");
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(layer) = parse_config(&raw, ConfigScope::Project) {
-                return resolve_layers(&[layer]);
-            }
-        }
-        Config::default()
+        load_effective_config(&self.project_root, &self.person_root)
     }
 
     /// Lists provider status summaries for all built-in providers.
@@ -1144,16 +1493,34 @@ impl Engine {
         let warnings = Vec::new();
 
         let cfg = self.load_config();
-        let wf_res = self.workflows.get(&req.workflow, None);
-        if let Ok((src_view, _wf)) = wf_res {
-            let check = self.workflows.check_source(&src_view.source, &cfg);
-            if !check.ok {
-                for d in check.diagnostics {
-                    errors.push(format!("[{}] {}: {}", d.rule, d.message, d.fix));
+        match self.workflows.get(&req.workflow, None) {
+            Ok((src_view, _wf)) => {
+                let wf_path = self
+                    .workflows
+                    .resolve_path(&req.workflow, None)
+                    .ok()
+                    .map(|(_, p)| p);
+                let check = self.workflows.check_source_with_context(
+                    &src_view.source,
+                    &cfg,
+                    wf_path.as_deref(),
+                    CheckProfile::Standard,
+                );
+                if !check.ok {
+                    for d in check.diagnostics {
+                        errors.push(format!("[{}] {}: {}", d.rule, d.message, d.fix));
+                    }
                 }
             }
-        } else {
-            errors.push(format!("workflow `{}` not found", req.workflow));
+            Err(err) if err.code == ErrorCode::NotFound => {
+                errors.push(format!("workflow `{}` not found", req.workflow));
+            }
+            Err(err) => {
+                errors.push(format!(
+                    "workflow `{}` is invalid: {}",
+                    req.workflow, err.fix
+                ));
+            }
         }
 
         let base_sha = match self.workspace.resolve_base(req.base.as_deref()) {
@@ -1204,8 +1571,11 @@ impl Engine {
             ));
         }
 
-        let (src_view, wf) = self.workflows.get(&req.workflow, None)?;
-        let checked = check_workflow(wf, &cfg, &CheckContext::default()).map_err(|diags| {
+        let (src_view, wf, wf_path) = self.workflows.get_with_path(&req.workflow, None)?;
+        let check_ctx =
+            self.workflows
+                .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
+        let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
             let msg = diags
                 .iter()
                 .map(ToString::to_string)
@@ -1220,11 +1590,13 @@ impl Engine {
             .unwrap_or_else(|_| "0000000000000000000000000000000000000000".to_string());
 
         let run_id = self.next_run_id();
-        let effective_base = if self.project_root.join(".git").exists() {
-            let (_tree, eff) = self
+        let effective_base = if req.with_changes && self.project_root.join(".git").exists() {
+            let (snap_tree, eff) = self
                 .workspace
-                .prepare_run_tree(run_id.as_str(), &base_raw, req.with_changes)
+                .prepare_run_tree(run_id.as_str(), &base_raw, true)
                 .map_err(ws_err)?;
+            // best-effort: clean up temporary snapshot worktree after capturing base commit.
+            let _ = self.workspace.remove_tree(&snap_tree);
             eff
         } else {
             base_raw
@@ -1272,7 +1644,6 @@ impl Engine {
         };
         self.append_event(&created)?;
         if let Ok(store) = self.store.lock() {
-            // best-effort: track workflow blob ref for GC.
             // best-effort: record workflow blob reachability for garbage collection.
             let _ = store.record_object_ref(ObjectRefOwner::Run, run_id.as_str(), &wf_digest);
         }
@@ -1289,6 +1660,9 @@ impl Engine {
         }
         if let Ok(mut map) = self.run_workflows.lock() {
             map.insert(run_id.clone(), checked);
+        }
+        if let Ok(mut map) = self.run_workflow_paths.lock() {
+            map.insert(run_id.clone(), wf_path);
         }
 
         self.drive_run(&run_id, actor).await?;
@@ -1321,199 +1695,58 @@ impl Engine {
             for step in steps {
                 match step {
                     Step::LeaseTree { node, writable, .. } => {
-                        let lid = self.next_lease_id();
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::TreeLeased {
-                                lease_id: lid,
-                                tree: format!("run-{run_id}:{}", node.as_str()),
-                                commit: state.head_commit.clone(),
-                                writable,
-                                warm: true,
-                            },
+                        crate::exec_loop::judge::execute_lease_tree(
+                            self, run_id, &state, &node, writable,
                         )?;
                     }
                     Step::ReleaseTree { .. } => {
-                        for lid in state.active_leases.clone() {
-                            self.append_next(
-                                run_id,
-                                Actor::engine(),
-                                EventBody::TreeReleased {
-                                    lease_id: lid,
-                                    tree: format!("run-{run_id}"),
-                                },
-                            )?;
-                        }
+                        crate::exec_loop::judge::execute_release_tree(self, run_id, &state)?;
                     }
                     Step::RunCommand { node, visit, .. } => {
-                        let base_commit = state.head_commit.clone();
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeStarted {
-                                node: node.clone(),
-                                visit,
-                                base_commit,
-                                reads: Vec::new(),
-                                owed_by_route: None,
-                                run_changed_digest: None,
-                            },
-                        )?;
-                        let cmd_str = NodeId::parse(node.as_str())
-                            .ok()
-                            .and_then(|nid| checked.workflow.nodes.get(&nid))
-                            .and_then(|n| match &n.kind {
-                                NodeKind::Command(c) => {
-                                    if let Some((_, script)) = &c.script {
-                                        Some(script.clone())
-                                    } else if let Some((_, cmd_name)) = &c.run {
-                                        state
-                                            .config
-                                            .commands
-                                            .get(cmd_name)
-                                            .map(|def| def.cmd.clone())
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_else(|| "true".to_string());
-                        let ok = self.run_command_node(run_id, &cmd_str).await?;
-                        if ok {
-                            self.append_next(
-                                run_id,
-                                Actor::engine(),
-                                EventBody::NodeFinished {
-                                    node,
-                                    visit,
-                                    outputs: BTreeMap::new(),
-                                },
-                            )?;
-                        } else {
-                            self.append_next(
-                                run_id,
-                                Actor::engine(),
-                                EventBody::NodeFailed {
-                                    node,
-                                    visit,
-                                    failure: Failure::Command {
-                                        exit_code: Some(1),
-                                        rule: None,
-                                        output: None,
-                                    },
-                                    retry_at: None,
-                                },
-                            )?;
+                        crate::exec_loop::judge::execute_run_command(
+                            self, run_id, &state, &checked, node, visit,
+                        )
+                        .await?;
+                    }
+                    Step::RunAgent { node, visit, .. } => {
+                        if crate::exec_loop::session::execute_run_agent(
+                            self, run_id, &state, &events, &checked, node, visit,
+                        )
+                        .await?
+                        {
+                            waited = true;
                         }
                     }
-                    Step::RunAgent { node, visit, .. } | Step::RunTasks { node, visit, .. } => {
-                        let base_commit = state.head_commit.clone();
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeStarted {
-                                node: node.clone(),
-                                visit,
-                                base_commit,
-                                reads: Vec::new(),
-                                owed_by_route: None,
-                                run_changed_digest: None,
-                            },
-                        )?;
-                        if let Ok(nid) = NodeId::parse(node.as_str()) {
-                            if let Some(wf_node) = checked.workflow.nodes.get(&nid) {
-                                for (out_name, out_ty) in wf_node.declared_outputs() {
-                                    if out_ty == OutputType::Document(DocumentKind::Tasks) {
-                                        let doc = TasksDocument::example();
-                                        let raw = serde_json::to_vec(&doc).unwrap_or_default();
-                                        let digest = self
-                                            .blobs
-                                            .put(&raw, DEFAULT_MAX_OBJECT_BYTES)
-                                            .map_err(store_err)?;
-                                        self.append_next(
-                                            run_id,
-                                            Actor::engine(),
-                                            EventBody::DocumentAccepted {
-                                                node: node.clone(),
-                                                visit,
-                                                output: out_name,
-                                                doc_kind: DocumentKind::Tasks,
-                                                digest,
-                                                session: None,
-                                            },
-                                        )?;
-                                    }
-                                }
-                            }
+                    Step::RunTasks { node, visit, .. } => {
+                        if crate::exec_loop::tasks::execute_run_tasks(
+                            self, run_id, &state, &events, &checked, node, visit,
+                        )
+                        .await?
+                        {
+                            waited = true;
                         }
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeFinished {
-                                node,
-                                visit,
-                                outputs: BTreeMap::new(),
-                            },
-                        )?;
                     }
                     Step::OpenGate {
                         node,
                         visit,
                         menu,
                         auto_answer,
+                        discarded_auto,
                         ..
                     } => {
-                        let base_commit = state.head_commit.clone();
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeStarted {
-                                node: node.clone(),
+                        if crate::exec_loop::judge::execute_open_gate(
+                            self,
+                            crate::exec_loop::judge::OpenGateRequest {
+                                run_id,
+                                state: &state,
+                                actor: &actor,
+                                node,
                                 visit,
-                                base_commit: base_commit.clone(),
-                                reads: Vec::new(),
-                                owed_by_route: None,
-                                run_changed_digest: None,
+                                menu,
+                                auto_answer,
+                                discarded_auto,
                             },
-                        )?;
-                        let dec_id = self.next_decision_id();
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::DecisionOpened {
-                                decision: dec_id.clone(),
-                                decision_kind: DecisionKind::Gate,
-                                node: node.clone(),
-                                menu: menu.clone(),
-                                commit: Some(base_commit),
-                                expires_at: None,
-                                parked_session: None,
-                                discarded_auto: None,
-                            },
-                        )?;
-                        if let Some((opt, how)) = auto_answer {
-                            self.append_next(
-                                run_id,
-                                actor.clone(),
-                                EventBody::DecisionResolved {
-                                    decision: dec_id,
-                                    option: opt,
-                                    text: None,
-                                    how,
-                                },
-                            )?;
-                            self.append_next(
-                                run_id,
-                                Actor::engine(),
-                                EventBody::NodeFinished {
-                                    node,
-                                    visit,
-                                    outputs: BTreeMap::new(),
-                                },
-                            )?;
-                        } else {
+                        )? {
                             waited = true;
                         }
                     }
@@ -1531,10 +1764,17 @@ impl Engine {
                             },
                         )?;
                     }
-                    Step::ReopenGate { gate, to, .. } => {
+                    Step::ReopenGate {
+                        gate,
+                        from: _,
+                        to,
+                        menu,
+                        auto_by_fit,
+                        ..
+                    } => {
                         let dec_id = self.next_decision_id();
-                        let np = yunta_domain::id::NodePath::parse(gate.as_str())
-                            .unwrap_or_else(|_| yunta_domain::id::NodePath::example());
+                        let np =
+                            NodePath::parse(gate.as_str()).unwrap_or_else(|_| NodePath::example());
                         self.append_next(
                             run_id,
                             Actor::engine(),
@@ -1542,140 +1782,94 @@ impl Engine {
                                 decision: dec_id.clone(),
                                 decision_kind: DecisionKind::Reopen,
                                 node: np,
-                                menu: Vec::new(),
+                                menu,
                                 commit: Some(state.head_commit.clone()),
                                 expires_at: None,
                                 parked_session: None,
                                 discarded_auto: None,
                             },
                         )?;
+                        if auto_by_fit {
+                            self.append_next(
+                                run_id,
+                                Actor::engine(),
+                                EventBody::DecisionResolved {
+                                    decision: dec_id,
+                                    option: to,
+                                    text: None,
+                                    how: DecisionResolutionHow::Fit,
+                                },
+                            )?;
+                        } else {
+                            waited = true;
+                        }
+                    }
+                    Step::RouteFailure {
+                        from,
+                        to,
+                        round,
+                        rule,
+                        ..
+                    } => {
                         self.append_next(
                             run_id,
                             Actor::engine(),
-                            EventBody::DecisionResolved {
-                                decision: dec_id,
-                                option: to,
-                                text: None,
-                                how: DecisionResolutionHow::Fit,
+                            EventBody::NodeRouted {
+                                from,
+                                to,
+                                round,
+                                rule,
                             },
                         )?;
+                    }
+                    Step::OpenFailureDecision { node, menu, .. } => {
+                        let dec_id = self.next_decision_id();
+                        self.append_next(
+                            run_id,
+                            Actor::engine(),
+                            EventBody::DecisionOpened {
+                                decision: dec_id,
+                                decision_kind: DecisionKind::Failure,
+                                node,
+                                menu,
+                                commit: Some(state.head_commit.clone()),
+                                expires_at: None,
+                                parked_session: None,
+                                discarded_auto: None,
+                            },
+                        )?;
+                        waited = true;
                     }
                     Step::DeliveryJudge {
                         step,
                         commit,
                         delivery_point,
                     } => {
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::DeliveryJudged {
+                        if crate::exec_loop::judge::execute_delivery_judge(
+                            self,
+                            crate::exec_loop::judge::DeliveryJudgeRequest {
+                                run_id,
+                                state: &state,
+                                events: &events,
+                                checked: &checked,
                                 step,
                                 commit,
                                 delivery_point,
-                                results: vec![CriterionJudgment {
-                                    name: "delivery".to_string(),
-                                    verdict: CriterionVerdict::Green,
-                                    output: None,
-                                    duration_ms: 0,
-                                    reused: false,
-                                    phase: CriterionPhase::Delivered,
-                                    red_on_base: false,
-                                }],
                             },
-                        )?;
+                        )
+                        .await?
+                        {
+                            waited = true;
+                        }
                     }
                     Step::OpenPullRequest { node, visit, .. } => {
-                        let base_commit = state.head_commit.clone();
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeStarted {
-                                node: node.clone(),
-                                visit,
-                                base_commit: base_commit.clone(),
-                                reads: Vec::new(),
-                                owed_by_route: None,
-                                run_changed_digest: None,
-                            },
-                        )?;
-                        let pr = self
-                            .forge
-                            .open_pull_request(
-                                &PullRequestSpec {
-                                    head_branch: format!("yunta/{}", run_id.as_str()),
-                                    base_branch: "main".to_string(),
-                                    title: format!("Yunta run {}", run_id.as_str()),
-                                    body: format!(
-                                        "Automated change delivered by Yunta run `{}`.",
-                                        run_id.as_str()
-                                    ),
-                                    draft: false,
-                                },
-                                &base_commit,
-                            )
-                            .map_err(|e| {
-                                ProtocolError::new(
-                                    ErrorCode::Unavailable,
-                                    Some("forge"),
-                                    e.to_string(),
-                                )
-                            })?;
-                        if let Ok(mut map) = self.run_prs.lock() {
-                            map.insert(run_id.clone(), pr.number);
-                        }
-                        let pr_receipt = self
-                            .blobs
-                            .put(pr.body.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
-                            .map_err(store_err)?;
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::PullRequestOpened {
-                                url: pr.url,
-                                number: pr.number,
-                                receipt: pr_receipt,
-                            },
-                        )?;
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::NodeFinished {
-                                node,
-                                visit,
-                                outputs: BTreeMap::new(),
-                            },
-                        )?;
+                        crate::exec_loop::judge::execute_open_pull_request(
+                            self, run_id, &state, &checked, node, visit,
+                        )
+                        .await?;
                     }
                     Step::Finish { outcome, .. } => {
-                        let log_json = serde_json::to_vec(&events).unwrap_or_default();
-                        let log_digest = Digest::parse(format!("sha256:{}", sha256_hex(&log_json)))
-                            .unwrap_or_else(|_| Digest::example());
-                        let knowledge_pins = self.knowledge.current_pins().unwrap_or_default();
-                        let receipt = Receipt {
-                            run: run_id.clone(),
-                            through: Seq::new(state.last_seq.max(1)).unwrap_or(Seq::FIRST),
-                            log_digest,
-                            delivered_commit: Some(state.head_commit.clone()),
-                            accepted_without_evidence: Vec::new(),
-                            sessions: Vec::new(),
-                            tokens: state.tokens,
-                            cited_objects: Vec::new(),
-                            knowledge_pins,
-                            created_at: (self.clock)(),
-                        };
-                        let raw = serde_json::to_vec_pretty(&receipt).unwrap_or_default();
-                        let digest = self
-                            .blobs
-                            .put(&raw, DEFAULT_MAX_OBJECT_BYTES)
-                            .map_err(store_err)?;
-                        self.append_next(
-                            run_id,
-                            Actor::engine(),
-                            EventBody::RunFinished {
-                                outcome,
-                                receipt: digest,
-                            },
-                        )?;
+                        crate::exec_loop::judge::execute_finish_run(self, run_id, &state, outcome)?;
                         waited = true;
                     }
                     Step::ProvisionEnv { .. }
@@ -1690,67 +1884,6 @@ impl Engine {
         Ok(())
     }
 
-    async fn run_command_node(
-        &self,
-        run_id: &RunId,
-        shell_cmd: &str,
-    ) -> Result<bool, ProtocolError> {
-        let sess_dir = self.data_dir.join("cmd-scratch").join(run_id.as_str());
-        tokio::fs::create_dir_all(&sess_dir).await.map_err(io_err)?;
-        let gitconfig = write_session_git_config(&sess_dir).map_err(io_err)?;
-        let path_var = std::env::var("PATH")
-            .unwrap_or_else(|_| "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_string());
-        let env = build_session_env(&SessionEnvSpec {
-            home: &sess_dir,
-            tmpdir: &sess_dir,
-            git_config_global: &gitconfig,
-            path_var: &path_var,
-            user: "yunta",
-            shell: "/bin/sh",
-            session_mark: run_id.as_str(),
-            step_id: Some("command"),
-            pass_vars: &BTreeMap::new(),
-            provider_env: &BTreeMap::new(),
-            secrets: &BTreeMap::new(),
-            proxy: None,
-        });
-        let run_tree = self
-            .data_dir
-            .join("worktrees")
-            .join(format!("run-{run_id}"));
-        let tree = if run_tree.is_dir() {
-            run_tree
-        } else {
-            self.project_root.clone()
-        };
-        let conf = Confinement {
-            tree: tree.clone(),
-            writable: vec![tree, sess_dir],
-            protected: Vec::new(),
-            unreadable: Vec::new(),
-            readable: Vec::new(),
-            network: Network::None,
-            sockets: Vec::new(),
-            env_endpoints: Vec::new(),
-            env,
-            limits: ResourceLimits::default(),
-            loopback_ipc: false,
-            external: self.external_sandbox,
-            helper_binary: None,
-        };
-        let outcome = run_confined_command(
-            &conf,
-            shell_cmd,
-            run_id.as_str(),
-            Duration::from_secs(COMMAND_NODE_TIMEOUT_SECS),
-            8192,
-            &SecretRedactor::default(),
-        )
-        .await
-        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("exec"), e.to_string()))?;
-        Ok(outcome.passed)
-    }
-
     /// Runs an arbitrary diagnostic command inside the project's OS sandbox (`box.run`).
     pub async fn box_run(&self, command: &[String]) -> Result<BoxRunResult, ProtocolError> {
         let Some(shell_cmd) = (!command.is_empty()).then(|| command.join(" ")) else {
@@ -1761,44 +1894,30 @@ impl Engine {
         };
         let sess_dir = self.data_dir.join("box-run");
         tokio::fs::create_dir_all(&sess_dir).await.map_err(io_err)?;
-        let gitconfig = write_session_git_config(&sess_dir).map_err(io_err)?;
-        let path_var = std::env::var("PATH")
-            .unwrap_or_else(|_| "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin".to_string());
-        let env = build_session_env(&SessionEnvSpec {
-            home: &sess_dir,
-            tmpdir: &sess_dir,
-            git_config_global: &gitconfig,
-            path_var: &path_var,
-            user: "yunta",
-            shell: "/bin/sh",
-            session_mark: "box-run",
-            step_id: Some("box-run"),
-            pass_vars: &BTreeMap::new(),
-            provider_env: &BTreeMap::new(),
-            secrets: &BTreeMap::new(),
-            proxy: None,
-        });
-        let conf = Confinement {
-            tree: self.project_root.clone(),
-            writable: vec![self.project_root.clone(), sess_dir],
-            protected: vec![self.project_root.join(".yunta")],
-            unreadable: Vec::new(),
-            readable: Vec::new(),
-            network: Network::None,
-            sockets: Vec::new(),
-            env_endpoints: Vec::new(),
-            env,
-            limits: ResourceLimits::default(),
-            loopback_ipc: false,
-            external: self.external_sandbox,
-            helper_binary: None,
-        };
+        let cfg = self.load_config();
+        let conf = crate::exec_loop::confinement::build_command_confinement(
+            &crate::exec_loop::confinement::CommandConfinementInput {
+                tree: &self.project_root,
+                project_root: &self.project_root,
+                data_dir: &self.data_dir,
+                session_dir: &sess_dir,
+                session_mark: "box-run",
+                step_id: Some("box-run"),
+                writable_tree: true,
+                config: &cfg,
+                secrets: &BTreeMap::new(),
+                proxy: None,
+                external_sandbox: self.external_sandbox,
+                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
+            },
+        )
+        .map_err(io_err)?;
         let out = run_confined_command(
             &conf,
             &shell_cmd,
             "box-run",
             Duration::from_secs(COMMAND_NODE_TIMEOUT_SECS),
-            8192,
+            crate::exec_loop::effective_inline_limit(&cfg),
             &SecretRedactor::default(),
         )
         .await
@@ -1870,12 +1989,13 @@ impl Engine {
             wf.as_ref(),
             self.blobs.as_ref(),
         )?;
+        let diff_files = decision_diff_files(&params.decision_id, &events, self.blobs.as_ref());
         let _extracted = extract_passage(
             &params.part,
             params.passage,
             current_view.plan.as_ref(),
             &current_view.proof_files,
-            &BTreeMap::new(),
+            &diff_files,
         )?;
 
         let text_digest = if params.text.trim().is_empty() {
@@ -1981,38 +2101,177 @@ impl Engine {
             },
         )?;
 
-        if open_dec.kind == DecisionKind::Gate {
-            let visit = state
-                .nodes
-                .get(&open_dec.node)
-                .map_or(1, |n| n.visits.max(1));
-            self.append_next(
-                &params.run_id,
-                Actor::engine(),
-                EventBody::NodeFinished {
-                    node: open_dec.node.clone(),
-                    visit,
-                    outputs: BTreeMap::new(),
-                },
-            )?;
-            if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {
-                if let Some(target) = &opt.to {
-                    let round = state
-                        .nodes
-                        .get(target)
-                        .map_or(1, |n| n.route_rounds.saturating_add(1));
-                    self.append_next(
-                        &params.run_id,
-                        Actor::engine(),
-                        EventBody::NodeRouted {
-                            from: open_dec.node.clone(),
-                            to: target.clone(),
-                            round,
-                            rule: format!("gate:{}", params.option),
-                        },
-                    )?;
+        match open_dec.kind {
+            DecisionKind::Gate => {
+                let visit = state
+                    .nodes
+                    .get(&open_dec.node)
+                    .map_or(1, |n| n.visits.max(1));
+                let chosen_opt = open_dec.menu.iter().find(|o| o.id == params.option);
+                let chosen_routes_back = chosen_opt.is_some_and(|o| o.to.is_some());
+
+                // When a gate showing `findings` resolves to an option without `to`,
+                // settle every currently open finding cleanly in the event log.
+                if !chosen_routes_back && !state.open_findings.is_empty() {
+                    let shows_findings = self
+                        .checked_workflow_for_run(&params.run_id)
+                        .and_then(|checked| {
+                            NodeId::parse(open_dec.node.as_str())
+                                .ok()
+                                .and_then(|nid| checked.workflow.nodes.get(&nid).cloned())
+                        })
+                        .is_some_and(|wf_node| match wf_node.kind {
+                            yunta_domain::workflow::NodeKind::Gate(g) => g
+                                .shows
+                                .iter()
+                                .any(|r| r.kind == yunta_domain::workflow::ReadKind::Findings),
+                            _ => false,
+                        });
+                    if shows_findings {
+                        for fid in state.open_findings.keys() {
+                            self.append_next(
+                                &params.run_id,
+                                actor.clone(),
+                                EventBody::FindingSettled {
+                                    id: fid.clone(),
+                                    how: format!("gate:{}:{}", open_dec.node, params.option),
+                                },
+                            )?;
+                        }
+                    }
+                }
+
+                self.append_next(
+                    &params.run_id,
+                    Actor::engine(),
+                    EventBody::NodeFinished {
+                        node: open_dec.node.clone(),
+                        visit,
+                        outputs: BTreeMap::new(),
+                    },
+                )?;
+                if let Some(opt) = chosen_opt {
+                    if let Some(target) = &opt.to {
+                        let round = state
+                            .nodes
+                            .get(target)
+                            .map_or(1, |n| n.route_rounds.saturating_add(1));
+                        self.append_next(
+                            &params.run_id,
+                            Actor::engine(),
+                            EventBody::NodeRouted {
+                                from: open_dec.node.clone(),
+                                to: target.clone(),
+                                round,
+                                rule: format!("gate:{}", params.option),
+                            },
+                        )?;
+                    }
                 }
             }
+            DecisionKind::Failure => {
+                if params.option.as_str() == "stop" {
+                    crate::exec_loop::judge::execute_release_tree(self, &params.run_id, &state)?;
+                    self.release_all_leases_for_run(&params.run_id);
+                    self.append_next(
+                        &params.run_id,
+                        actor,
+                        EventBody::RunStopped {
+                            reason: StopReason::Person,
+                        },
+                    )?;
+                    return self.get_run(&params.run_id);
+                }
+                if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {
+                    if let Some(target) = &opt.to {
+                        let round = state
+                            .nodes
+                            .get(target)
+                            .map_or(1, |n| n.route_rounds.saturating_add(1));
+                        self.append_next(
+                            &params.run_id,
+                            Actor::engine(),
+                            EventBody::NodeRouted {
+                                from: open_dec.node.clone(),
+                                to: target.clone(),
+                                round,
+                                rule: format!("failure:{}", params.option),
+                            },
+                        )?;
+                    }
+                }
+            }
+            DecisionKind::Scope => {
+                let sess = open_dec
+                    .parked_session
+                    .clone()
+                    .unwrap_or_else(SessionId::example);
+                self.append_next(
+                    &params.run_id,
+                    actor.clone(),
+                    EventBody::ScopeDecided {
+                        session: sess,
+                        granted: params.option.as_str() == "approve",
+                        by: actor.id.clone(),
+                    },
+                )?;
+            }
+            DecisionKind::Contest => {
+                let open_idx = events
+                    .iter()
+                    .rposition(|ev| {
+                        matches!(
+                            &ev.body,
+                            EventBody::DecisionOpened { decision, .. }
+                                if decision == &params.decision_id
+                        )
+                    })
+                    .unwrap_or(events.len());
+                let contested_crit = events
+                    .get(..open_idx)
+                    .unwrap_or(events.as_slice())
+                    .iter()
+                    .rev()
+                    .find_map(|ev| match &ev.body {
+                        EventBody::CriterionContested {
+                            node, criterion, ..
+                        } if node == &open_dec.node => Some(criterion.clone()),
+                        _ => None,
+                    });
+                self.append_next(
+                    &params.run_id,
+                    actor.clone(),
+                    EventBody::ContestResolved {
+                        decision: params.decision_id.clone(),
+                        accepted_criterion: (params.option.as_str() == "approve")
+                            .then_some(contested_crit)
+                            .flatten(),
+                    },
+                )?;
+            }
+            DecisionKind::Reopen => {
+                if params.option.as_str() != "keep" {
+                    if let Some(opt) = open_dec.menu.iter().find(|o| o.id == params.option) {
+                        if let Some(target) = &opt.to {
+                            let round = state
+                                .nodes
+                                .get(target)
+                                .map_or(1, |n| n.route_rounds.saturating_add(1));
+                            self.append_next(
+                                &params.run_id,
+                                Actor::engine(),
+                                EventBody::NodeRouted {
+                                    from: open_dec.node.clone(),
+                                    to: target.clone(),
+                                    round,
+                                    rule: format!("reopen:{}", params.option),
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+            DecisionKind::Questions | DecisionKind::JudgeChange | DecisionKind::Cap => {}
         }
 
         self.drive_run(&params.run_id, actor).await?;
@@ -2021,28 +2280,46 @@ impl Engine {
 
     /// Queries the forge for the run's PR and resolves any matching open `external` gate.
     pub async fn sync_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
-        let pr_num = self
-            .run_prs
-            .lock()
-            .ok()
-            .and_then(|m| m.get(run_id).copied());
+        let pr_num = self.existing_pr_for_run(run_id);
         if let Some(num) = pr_num {
-            if let Ok(pr) = self.forge.get_pull_request(num) {
+            let forge = Arc::clone(&self.forge);
+            let fetched = tokio::task::spawn_blocking(move || forge.get_pull_request(num))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            if let Some(pr) = fetched {
                 if let Some(opt_name) = pr.state.gate_option_name() {
                     let events = self.events_for_run(run_id)?;
                     let mut state = RunState::default();
                     for ev in &events {
                         state = fold(state, ev);
                     }
-                    let matching_gate = state
-                        .open_decisions
-                        .values()
-                        .find(|d| {
-                            d.kind == DecisionKind::Gate
-                                && d.menu.iter().any(|o| o.id.as_str() == opt_name)
-                        })
-                        .cloned();
-                    if let Some(dec) = matching_gate {
+                    let wf = self.workflow_for_run(run_id);
+                    let matching_gate = state.open_decisions.values().find_map(|d| {
+                        if d.kind != DecisionKind::Gate {
+                            return None;
+                        }
+                        let is_external = wf
+                            .as_ref()
+                            .and_then(|w| {
+                                NodeId::parse(d.node.as_str())
+                                    .ok()
+                                    .and_then(|nid| w.nodes.get(&nid))
+                            })
+                            .is_some_and(
+                                |n| matches!(&n.kind, NodeKind::Gate(g) if g.external.is_some()),
+                            );
+                        if !is_external {
+                            return None;
+                        }
+                        let chosen = d
+                            .menu
+                            .iter()
+                            .find(|o| o.offered && o.id.as_str() == opt_name)?
+                            .clone();
+                        Some((d.clone(), chosen))
+                    });
+                    if let Some((dec, chosen_opt)) = matching_gate {
                         let opt_id = OptionId::parse(opt_name)
                             .map_err(|e| ProtocolError::invalid("option", e.to_string()))?;
                         self.append_next(
@@ -2070,11 +2347,27 @@ impl Engine {
                             run_id,
                             Actor::engine(),
                             EventBody::NodeFinished {
-                                node: dec.node,
+                                node: dec.node.clone(),
                                 visit,
                                 outputs: BTreeMap::new(),
                             },
                         )?;
+                        if let Some(target) = &chosen_opt.to {
+                            let round = state
+                                .nodes
+                                .get(target)
+                                .map_or(1, |n| n.route_rounds.saturating_add(1));
+                            self.append_next(
+                                run_id,
+                                Actor::engine(),
+                                EventBody::NodeRouted {
+                                    from: dec.node,
+                                    to: target.clone(),
+                                    round,
+                                    rule: format!("gate:{opt_name}"),
+                                },
+                            )?;
+                        }
                         self.drive_run(run_id, actor).await?;
                     }
                 }
@@ -2085,6 +2378,7 @@ impl Engine {
 
     /// Stops an active run (resumable).
     pub fn stop_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
+        self.release_all_leases_for_run(run_id);
         self.append_next(
             run_id,
             actor,
@@ -2153,11 +2447,13 @@ impl Engine {
     /// Closes a run permanently without finishing.
     pub fn close_run(&self, run_id: &RunId, actor: Actor) -> Result<RunView, ProtocolError> {
         self.append_next(run_id, actor, EventBody::RunClosed)?;
+        self.release_all_leases_for_run(run_id);
         self.get_run(run_id)
     }
 
-    /// Records a durable steer or interrupt message for a session.
-    pub fn steer_session(
+    /// Records a durable steer or interrupt message for a session and delivers it
+    /// directly to the live [`yunta_providers::port::SessionControl`] if the session is currently active.
+    pub async fn steer_session(
         &self,
         params: &SessionMessageParams,
         interrupt: bool,
@@ -2172,7 +2468,7 @@ impl Engine {
             .session_id
             .clone()
             .or_else(|| state.active_sessions.keys().next().cloned())
-            .unwrap_or_else(yunta_domain::id::SessionId::example);
+            .unwrap_or_else(SessionId::example);
         let msg = params.message.as_deref().unwrap_or("");
         let digest = self
             .blobs
@@ -2182,11 +2478,27 @@ impl Engine {
             &params.run_id,
             actor,
             EventBody::MessageAccepted {
-                session,
-                text: digest,
+                session: session.clone(),
+                text: digest.clone(),
                 interrupt,
             },
         )?;
+        let live_handle = self
+            .live_sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&session).cloned());
+        if let Some(handle) = live_handle {
+            if !msg.trim().is_empty() {
+                if let Ok(mut q) = handle.steer_inbox.lock() {
+                    q.push_back((msg.to_string(), digest, interrupt));
+                }
+            }
+            if interrupt {
+                // best-effort: signal turn interruption so the session loop drains the steer inbox at turn boundary.
+                let _ = handle.control.interrupt().await;
+            }
+        }
         Ok(())
     }
 
@@ -3112,7 +3424,13 @@ impl Engine {
                 let bytes = self.blobs.get(&workflow_digest).ok()?;
                 let src = String::from_utf8(bytes).ok()?;
                 let wf = parse_workflow(&src).ok()?;
-                let checked = check_workflow(wf, &config, &CheckContext::default()).ok()?;
+                let wf_path = self.run_workflow_path(run_id);
+                let ctx = self.workflows.build_check_context(
+                    &wf,
+                    wf_path.as_deref(),
+                    CheckProfile::Standard,
+                );
+                let checked = check_workflow(wf, &config, &ctx).ok()?;
                 if let Ok(mut map) = self.run_workflows.lock() {
                     map.insert(run_id.clone(), checked.clone());
                 }
@@ -3157,19 +3475,22 @@ impl Engine {
 
     fn next_run_id(&self) -> RunId {
         let n = self.bump_counter();
-        let ts = u64::try_from((self.clock)().as_millis()).unwrap_or(1_700_000_000_000);
+        let ts = u64::try_from((self.clock)().as_millis())
+            .unwrap_or(crate::exec_loop::FALLBACK_EPOCH_MS);
         RunId::from_parts(ts, n)
     }
 
-    fn next_decision_id(&self) -> DecisionId {
+    pub(crate) fn next_decision_id(&self) -> DecisionId {
         let n = self.bump_counter();
-        let ts = u64::try_from((self.clock)().as_millis()).unwrap_or(1_700_000_000_000);
+        let ts = u64::try_from((self.clock)().as_millis())
+            .unwrap_or(crate::exec_loop::FALLBACK_EPOCH_MS);
         DecisionId::from_parts(ts, n)
     }
 
-    fn next_lease_id(&self) -> LeaseId {
+    pub(crate) fn next_lease_id(&self) -> LeaseId {
         let n = self.bump_counter();
-        let ts = u64::try_from((self.clock)().as_millis()).unwrap_or(1_700_000_000_000);
+        let ts = u64::try_from((self.clock)().as_millis())
+            .unwrap_or(crate::exec_loop::FALLBACK_EPOCH_MS);
         LeaseId::from_parts(ts, n)
     }
 
@@ -3239,11 +3560,16 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let proj = tmp.path().join("proj");
         std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+        std::fs::write(proj.join("README.md"), "base\n").unwrap();
         std::fs::write(
             proj.join(".yunta/config.yaml"),
             "version: 1\nrunners:\n  builder:\n    provider: codex\n    model: gpt-5.3-codex\n",
         )
         .unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-init")).unwrap();
+        git.run(&proj, &["init", "-b", "main"]).unwrap();
+        git.run(&proj, &["add", "."]).unwrap();
+        git.run(&proj, &["commit", "-m", "initial"]).unwrap();
 
         let forge = Arc::new(InMemoryForge::new());
         let engine = Engine::open(
@@ -3255,10 +3581,13 @@ mod tests {
             true,
         )
         .unwrap();
+        engine.set_provider_factory(
+            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+        );
 
         let wf_yaml = r#"
 version: 1
-description: Plan, review gate, PR, and external approval gate
+description: Plan, review gate, edit, PR, and external approval gate
 defaults:
   runner: builder
   on_failure: { "*": ask }
@@ -3280,9 +3609,15 @@ nodes:
         label: Adjust plan
         to: plan
         max: 2
+  apply:
+    kind: command
+    after: [approve]
+    permissions: edit
+    scope: tree
+    script: "printf 'updated\n' > README.md"
   open-pr:
     kind: pull_request
-    after: [approve]
+    after: [apply]
     title: Ship feature
   wait-pr:
     kind: gate

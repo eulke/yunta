@@ -101,6 +101,9 @@ fn setup_fixture() -> (TempDir, Arc<Dispatcher>) {
     let engine = Arc::new(
         Engine::open(project, person, data.clone(), forge, fixed_clock(), false).expect("engine"),
     );
+    engine.set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
     let dispatcher = Arc::new(Dispatcher::new(
         engine,
         data.join("daemon.sock"),

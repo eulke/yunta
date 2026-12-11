@@ -512,8 +512,15 @@ pub struct ConfigLayer {
     pub explicit_limits: BTreeSet<String>,
     pub explicit_network_hosts: bool,
     pub explicit_read_mode: bool,
+    pub explicit_read_allow: bool,
+    pub explicit_commands_allow: bool,
     pub explicit_scope_requests_mode: bool,
+    pub explicit_scope_requests_allow: bool,
+    pub explicit_scope_requests_max_files: bool,
     pub explicit_default_ask: bool,
+    pub explicit_default_loads: bool,
+    pub explicit_env_pass: bool,
+    pub explicit_forge_fields: BTreeSet<String>,
 }
 
 /// Parses a YAML configuration document with strict key checking and layer scope validation.
@@ -681,6 +688,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         }
         if let Some((_, loads)) = dmap.get("loads") {
             layer.config.default_loads = parse_loads_policy(loads)?;
+            layer.explicit_default_loads = true;
         }
     }
 
@@ -709,6 +717,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
         let emap = env_node.as_mapping("env")?;
         reject_unknown_keys(emap, &["pass"], "env")?;
         if let Some((_, pass)) = emap.get("pass") {
+            layer.explicit_env_pass = true;
             for item in pass.as_seq("env.pass")? {
                 layer
                     .config
@@ -762,7 +771,7 @@ pub fn parse_config(src: &str, scope: ConfigScope) -> Result<ConfigLayer, YamlEr
     }
 
     if let Some((_, forge)) = map.get("forge") {
-        parse_forge(forge, &mut layer.config.forge)?;
+        parse_forge(forge, &mut layer)?;
     }
 
     if let Some((_, knowledge)) = map.get("knowledge") {
@@ -1238,6 +1247,7 @@ fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), Yam
             };
         }
         if let Some((_, a)) = rmap.get("allow") {
+            layer.explicit_read_allow = true;
             for item in a.as_seq("permissions.read.allow")? {
                 layer
                     .config
@@ -1273,6 +1283,7 @@ fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), Yam
         let cmap = cmds.as_mapping("permissions.commands")?;
         reject_unknown_keys(cmap, &["allow", "deny"], "permissions.commands")?;
         if let Some((_, a)) = cmap.get("allow") {
+            layer.explicit_commands_allow = true;
             for item in a.as_seq("permissions.commands.allow")? {
                 layer
                     .config
@@ -1316,6 +1327,7 @@ fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), Yam
                 };
         }
         if let Some((_, a)) = smap.get("allow") {
+            layer.explicit_scope_requests_allow = true;
             for item in a.as_seq("permissions.scope_requests.allow")? {
                 layer
                     .config
@@ -1325,6 +1337,7 @@ fn parse_permissions(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), Yam
             }
         }
         if let Some((_, mf)) = smap.get("max_files") {
+            layer.explicit_scope_requests_max_files = true;
             layer.config.permissions.scope_requests_max_files =
                 parse_u32_node(mf, "permissions.scope_requests.max_files")?;
         }
@@ -1482,7 +1495,7 @@ fn parse_hook_steps(node: &YamlNode, allow_if_fails: bool) -> Result<Vec<HookSte
     Ok(out)
 }
 
-fn parse_forge(node: &YamlNode, forge: &mut ForgeConfig) -> Result<(), YamlError> {
+fn parse_forge(node: &YamlNode, layer: &mut ConfigLayer) -> Result<(), YamlError> {
     let map = node.as_mapping("forge")?;
     reject_unknown_keys(
         map,
@@ -1490,22 +1503,28 @@ fn parse_forge(node: &YamlNode, forge: &mut ForgeConfig) -> Result<(), YamlError
         "forge",
     )?;
     if let Some((_, k)) = map.get("kind") {
-        forge.kind = k.as_str("forge.kind")?.to_string();
+        layer.config.forge.kind = k.as_str("forge.kind")?.to_string();
+        layer.explicit_forge_fields.insert("kind".to_string());
     }
     if let Some((_, t)) = map.get("title") {
-        forge.title = Some(t.as_str("forge.title")?.to_string());
+        layer.config.forge.title = Some(t.as_str("forge.title")?.to_string());
+        layer.explicit_forge_fields.insert("title".to_string());
     }
     if let Some((_, r)) = map.get("remote") {
-        forge.remote = r.as_str("forge.remote")?.to_string();
+        layer.config.forge.remote = r.as_str("forge.remote")?.to_string();
+        layer.explicit_forge_fields.insert("remote".to_string());
     }
     if let Some((_, r)) = map.get("repo") {
-        forge.repo = Some(r.as_str("forge.repo")?.to_string());
+        layer.config.forge.repo = Some(r.as_str("forge.repo")?.to_string());
+        layer.explicit_forge_fields.insert("repo".to_string());
     }
     if let Some((_, p)) = map.get("poll") {
-        forge.poll = parse_duration_node(p, "forge.poll")?;
+        layer.config.forge.poll = parse_duration_node(p, "forge.poll")?;
+        layer.explicit_forge_fields.insert("poll".to_string());
     }
     if let Some((_, tok)) = map.get("token") {
-        forge.token = Some(parse_secret_source(tok)?);
+        layer.config.forge.token = Some(parse_secret_source(tok)?);
+        layer.explicit_forge_fields.insert("token".to_string());
     }
     Ok(())
 }
@@ -1542,11 +1561,178 @@ fn parse_knowledge_sources(
     Ok(())
 }
 
+/// Returns `true` when `raw` contains a parent-directory (`..`) segment (including inside
+/// brace alternations) or control characters.
+fn has_unsafe_path_components(raw: &str) -> bool {
+    if raw.chars().any(|c| c.is_control()) {
+        return true;
+    }
+    raw.split(['/', '\\', '{', '}', ','])
+        .any(|seg| seg.trim() == "..")
+}
+
+/// Lexically normalizes a path/glob allowlist entry, rejecting any `..` traversal or control chars.
+fn normalize_allow_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_unsafe_path_components(trimmed) {
+        return None;
+    }
+    let leading_slash = trimmed.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return if leading_slash {
+            Some("/".to_string())
+        } else {
+            None
+        };
+    }
+    let joined = parts.join("/");
+    if leading_slash {
+        Some(format!("/{joined}"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{') || s.contains('}')
+}
+
+/// Returns `true` if `candidate` is equal to or strictly narrower than `upper`
+/// for command allowlist rules, rejecting wildcard widening (e.g. `cargo ?` -> `cargo *`).
+fn command_rule_subsumed_by(candidate: &str, upper: &str) -> bool {
+    let c = candidate.trim();
+    let u = upper.trim();
+    if c.is_empty() || u.is_empty() || c.chars().any(|ch| ch.is_control()) {
+        return false;
+    }
+    if c == u {
+        return true;
+    }
+    if !has_glob_meta(c) {
+        if has_glob_meta(u) {
+            if let Ok(glob) = globset::Glob::new(u) {
+                return glob.compile_matcher().is_match(c);
+            }
+            return false;
+        }
+        return c.starts_with(&format!("{u} ")) || c.starts_with(&format!("{u}\t"));
+    }
+    // Candidate itself contains wildcards: only allow narrowing under an equal/broader
+    // prefix (`cargo *` -> `cargo test*`, or plain `cargo test` -> `cargo test *`).
+    if let Some(prefix) = u.strip_suffix('*') {
+        if !has_glob_meta(prefix) {
+            return c.starts_with(prefix);
+        }
+    }
+    if !has_glob_meta(u) {
+        return c.starts_with(&format!("{u} ")) || c.starts_with(&format!("{u}\t"));
+    }
+    false
+}
+
+/// Returns `true` if `candidate` path/glob is equal to or strictly inside `upper`
+/// for read/scope allowlist narrowing, rejecting `..` traversals and wildcard widening
+/// (such as `src/*` -> `src/**` or `src/a?` -> `src/a*`).
+fn path_allow_subsumed_by(candidate: &str, upper: &str) -> bool {
+    let (Some(c), Some(u)) = (normalize_allow_path(candidate), normalize_allow_path(upper)) else {
+        return false;
+    };
+    if c == u {
+        return true;
+    }
+    if c.contains("**") && !u.contains("**") {
+        return false;
+    }
+    if !has_glob_meta(&c) {
+        if has_glob_meta(&u) {
+            if let Ok(glob) = globset::GlobBuilder::new(&u)
+                .literal_separator(true)
+                .build()
+            {
+                if glob.compile_matcher().is_match(&c) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return c
+            .strip_prefix(u.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
+    }
+    // Candidate itself contains wildcards: only allow when `u` is a recursive `/**` root,
+    // a plain directory prefix, or a single-segment `/*` with the same parent and no nested `/`.
+    if u == "**" {
+        return true;
+    }
+    if let Some(prefix) = u.strip_suffix("/**") {
+        if !has_glob_meta(prefix) {
+            return c == prefix || c.starts_with(&format!("{prefix}/"));
+        }
+    }
+    if !has_glob_meta(&u) {
+        return c.starts_with(&format!("{u}/"));
+    }
+    if let Some(prefix) = u.strip_suffix("/*") {
+        if !has_glob_meta(prefix) {
+            if let Some(rest) = c.strip_prefix(&format!("{prefix}/")) {
+                return !rest.contains('/') && !rest.contains("**");
+            }
+        }
+    }
+    false
+}
+
+fn merge_u64_ceiling(
+    explicit: &BTreeSet<String>,
+    had: &mut BTreeSet<String>,
+    key: &str,
+    dst: &mut u64,
+    src: u64,
+) {
+    if explicit.contains(key) {
+        if had.insert(key.to_string()) {
+            *dst = src;
+        } else {
+            *dst = (*dst).min(src);
+        }
+    }
+}
+
+fn merge_u32_ceiling(
+    explicit: &BTreeSet<String>,
+    had: &mut BTreeSet<String>,
+    key: &str,
+    dst: &mut u32,
+    src: u32,
+) {
+    if explicit.contains(key) {
+        if had.insert(key.to_string()) {
+            *dst = src;
+        } else {
+            *dst = (*dst).min(src);
+        }
+    }
+}
+
 /// Resolves layers ordered from most general (machine) to nearest (project / run flags),
 /// enforcing shrinking ceilings and monotonically rising `ask`.
 pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
     let mut out = Config::default();
+    let mut had_limit_ceiling: BTreeSet<String> = BTreeSet::new();
     let mut had_network_ceiling = false;
+    let mut had_read_mode_ceiling = false;
+    let mut had_read_allow_ceiling = false;
+    let mut had_commands_allow_ceiling = false;
+    let mut had_scope_requests_mode_ceiling = false;
+    let mut had_scope_requests_allow_ceiling = false;
+    let mut had_scope_requests_max_files_ceiling = false;
 
     for layer in layers {
         let c = &layer.config;
@@ -1572,65 +1758,271 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
         out.knowledge_rag_sources
             .extend(c.knowledge_rag_sources.iter().cloned());
 
-        // `ask` only rises across layers.
+        // `ask` only rises across layers; `loads` is inherited unless explicitly set.
         if layer.explicit_default_ask {
             out.default_ask = out.default_ask.max(c.default_ask);
         }
-        out.default_loads = c.default_loads;
+        if layer.explicit_default_loads {
+            out.default_loads = c.default_loads;
+        }
 
-        // Ceilings only shrink on the way down.
-        if layer.explicit_limits.contains("weighted_tokens_per_run") {
-            out.limits.weighted_tokens_per_run = out
-                .limits
-                .weighted_tokens_per_run
-                .min(c.limits.weighted_tokens_per_run);
+        // Ceilings: first explicit layer establishes the ceiling; subsequent lower layers only shrink.
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "weighted_tokens_per_run",
+            &mut out.limits.weighted_tokens_per_run,
+            c.limits.weighted_tokens_per_run,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "weighted_tokens_per_session",
+            &mut out.limits.weighted_tokens_per_session,
+            c.limits.weighted_tokens_per_session,
+        );
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "visits",
+            &mut out.limits.visits,
+            c.limits.visits,
+        );
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "call_depth",
+            &mut out.limits.call_depth,
+            c.limits.call_depth,
+        );
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "parallel_sessions",
+            &mut out.limits.parallel_sessions,
+            c.limits.parallel_sessions,
+        );
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "parallel_runs",
+            &mut out.limits.parallel_runs,
+            c.limits.parallel_runs,
+        );
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "contest_rounds",
+            &mut out.limits.contest_rounds,
+            c.limits.contest_rounds,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "tool_output_inline",
+            &mut out.limits.tool_output_inline.0,
+            c.limits.tool_output_inline.0,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "session_idle",
+            &mut out.limits.session_idle.0,
+            c.limits.session_idle.0,
+        );
+        if layer.explicit_limits.contains("session_wall") {
+            out.limits.session_wall = match (out.limits.session_wall, c.limits.session_wall) {
+                (Some(a), Some(b)) => Some(DurationSpec(a.0.min(b.0))),
+                (None, Some(b)) => Some(b),
+                (a, None) => a,
+            };
         }
-        if layer
-            .explicit_limits
-            .contains("weighted_tokens_per_session")
-        {
-            out.limits.weighted_tokens_per_session = out
-                .limits
-                .weighted_tokens_per_session
-                .min(c.limits.weighted_tokens_per_session);
+        if layer.explicit_limits.contains("session_memory") {
+            out.limits.session_memory = match (out.limits.session_memory, c.limits.session_memory) {
+                (Some(a), Some(b)) => Some(ByteSize(a.0.min(b.0))),
+                (None, Some(b)) => Some(b),
+                (a, None) => a,
+            };
         }
-        if layer.explicit_limits.contains("visits") {
-            out.limits.visits = out.limits.visits.min(c.limits.visits);
+        if layer.explicit_limits.contains("session_processes") {
+            out.limits.session_processes =
+                match (out.limits.session_processes, c.limits.session_processes) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (None, Some(b)) => Some(b),
+                    (a, None) => a,
+                };
         }
-        if layer.explicit_limits.contains("call_depth") {
-            out.limits.call_depth = out.limits.call_depth.min(c.limits.call_depth);
-        }
-        if layer.explicit_limits.contains("parallel_sessions") {
-            out.limits.parallel_sessions =
-                out.limits.parallel_sessions.min(c.limits.parallel_sessions);
-        }
-        if layer.explicit_limits.contains("parallel_runs") {
-            out.limits.parallel_runs = out.limits.parallel_runs.min(c.limits.parallel_runs);
-        }
-        if layer.explicit_limits.contains("contest_rounds") {
-            out.limits.contest_rounds = out.limits.contest_rounds.min(c.limits.contest_rounds);
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "parallel_environments",
+            &mut out.limits.parallel_environments,
+            c.limits.parallel_environments,
+        );
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "max_concurrent_runs_per_repo",
+            &mut out.limits.max_concurrent_runs_per_repo,
+            c.limits.max_concurrent_runs_per_repo,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "inline_context",
+            &mut out.limits.inline_context.0,
+            c.limits.inline_context.0,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "object_size",
+            &mut out.limits.object_size.0,
+            c.limits.object_size.0,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "artifact_size",
+            &mut out.limits.artifact_size.0,
+            c.limits.artifact_size.0,
+        );
+        merge_u64_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "checkpoint_size",
+            &mut out.limits.checkpoint_size.0,
+            c.limits.checkpoint_size.0,
+        );
+        merge_u32_ceiling(
+            &layer.explicit_limits,
+            &mut had_limit_ceiling,
+            "knowledge_calls_per_session",
+            &mut out.limits.knowledge_calls_per_session,
+            c.limits.knowledge_calls_per_session,
+        );
+        if layer.explicit_limits.contains("disk") {
+            out.limits.disk = match (out.limits.disk, c.limits.disk) {
+                (Some(a), Some(b)) => Some(ByteSize(a.0.min(b.0))),
+                (None, Some(b)) => Some(b),
+                (a, None) => a,
+            };
         }
 
         if layer.explicit_read_mode {
-            out.permissions.read_mode = out.permissions.read_mode.max(c.permissions.read_mode);
+            if had_read_mode_ceiling {
+                out.permissions.read_mode = out.permissions.read_mode.max(c.permissions.read_mode);
+            } else {
+                out.permissions.read_mode = c.permissions.read_mode;
+                had_read_mode_ceiling = true;
+            }
         }
         if layer.explicit_scope_requests_mode {
-            out.permissions.scope_requests_mode = out
-                .permissions
-                .scope_requests_mode
-                .max(c.permissions.scope_requests_mode);
+            if had_scope_requests_mode_ceiling {
+                out.permissions.scope_requests_mode = out
+                    .permissions
+                    .scope_requests_mode
+                    .max(c.permissions.scope_requests_mode);
+            } else {
+                out.permissions.scope_requests_mode = c.permissions.scope_requests_mode;
+                had_scope_requests_mode_ceiling = true;
+            }
+        }
+        if layer.explicit_scope_requests_max_files {
+            if had_scope_requests_max_files_ceiling {
+                out.permissions.scope_requests_max_files = out
+                    .permissions
+                    .scope_requests_max_files
+                    .min(c.permissions.scope_requests_max_files);
+            } else {
+                out.permissions.scope_requests_max_files = c.permissions.scope_requests_max_files;
+                had_scope_requests_max_files_ceiling = true;
+            }
+        }
+        if layer.explicit_scope_requests_allow {
+            if had_scope_requests_allow_ceiling {
+                out.permissions.scope_requests_allow = c
+                    .permissions
+                    .scope_requests_allow
+                    .iter()
+                    .filter(|cand| {
+                        out.permissions
+                            .scope_requests_allow
+                            .iter()
+                            .any(|u| path_allow_subsumed_by(cand, u))
+                    })
+                    .cloned()
+                    .collect();
+            } else {
+                out.permissions.scope_requests_allow = c
+                    .permissions
+                    .scope_requests_allow
+                    .iter()
+                    .filter(|p| !has_unsafe_path_components(p))
+                    .cloned()
+                    .collect();
+                had_scope_requests_allow_ceiling = true;
+            }
         }
         out.permissions
             .commands_deny
             .extend(c.permissions.commands_deny.iter().cloned());
+        if layer.explicit_commands_allow {
+            if had_commands_allow_ceiling {
+                out.permissions.commands_allow = c
+                    .permissions
+                    .commands_allow
+                    .iter()
+                    .filter(|cand| {
+                        out.permissions
+                            .commands_allow
+                            .iter()
+                            .any(|u| command_rule_subsumed_by(cand, u))
+                    })
+                    .cloned()
+                    .collect();
+                if out.permissions.commands_allow.is_empty() {
+                    // Disjoint allowlists narrow to deny-all rather than widening.
+                    out.permissions.commands_deny.push("*".to_string());
+                }
+            } else {
+                out.permissions.commands_allow = c.permissions.commands_allow.clone();
+                had_commands_allow_ceiling = true;
+                if out.permissions.commands_allow.is_empty() {
+                    out.permissions.commands_deny.push("*".to_string());
+                }
+            }
+        }
         out.permissions
             .paths_deny
             .extend(c.permissions.paths_deny.iter().cloned());
         out.permissions
             .read_deny
             .extend(c.permissions.read_deny.iter().cloned());
-        if !c.permissions.read_allow.is_empty() {
-            out.permissions.read_allow = c.permissions.read_allow.clone();
+        if layer.explicit_read_allow {
+            if had_read_allow_ceiling {
+                out.permissions.read_allow = c
+                    .permissions
+                    .read_allow
+                    .iter()
+                    .filter(|cand| {
+                        out.permissions
+                            .read_allow
+                            .iter()
+                            .any(|u| path_allow_subsumed_by(cand, u))
+                    })
+                    .cloned()
+                    .collect();
+            } else {
+                out.permissions.read_allow = c
+                    .permissions
+                    .read_allow
+                    .iter()
+                    .filter(|p| !has_unsafe_path_components(p))
+                    .cloned()
+                    .collect();
+                had_read_allow_ceiling = true;
+            }
         }
 
         if layer.explicit_network_hosts {
@@ -1647,6 +2039,30 @@ pub fn resolve_layers(layers: &[ConfigLayer]) -> Config {
                 out.network_hosts = c.network_hosts.clone();
                 had_network_ceiling = true;
             }
+        }
+        if let Some(proxy) = &c.upstream_proxy {
+            out.upstream_proxy = Some(proxy.clone());
+        }
+        if layer.explicit_env_pass {
+            out.env_pass = c.env_pass.clone();
+        }
+        if layer.explicit_forge_fields.contains("kind") {
+            out.forge.kind = c.forge.kind.clone();
+        }
+        if layer.explicit_forge_fields.contains("title") {
+            out.forge.title = c.forge.title.clone();
+        }
+        if layer.explicit_forge_fields.contains("remote") {
+            out.forge.remote = c.forge.remote.clone();
+        }
+        if layer.explicit_forge_fields.contains("repo") {
+            out.forge.repo = c.forge.repo.clone();
+        }
+        if layer.explicit_forge_fields.contains("poll") {
+            out.forge.poll = c.forge.poll;
+        }
+        if layer.explicit_forge_fields.contains("token") {
+            out.forge.token = c.forge.token.clone();
         }
 
         // Nearest layer skills_paths searched first.
@@ -1741,5 +2157,138 @@ mod tests {
         let local_in_proj = "version: 1\nknowledge:\n  sources:\n    notes: { kind: local }\n";
         assert!(parse_config(local_in_proj, ConfigScope::Project).is_err());
         assert!(parse_config(local_in_proj, ConfigScope::Person).is_ok());
+    }
+
+    #[test]
+    fn layer_resolution_preserves_forge_env_proxy_loads_and_narrows_allowlists() {
+        let person = parse_config(
+            r#"version: 1
+defaults:
+  loads: person
+env:
+  pass: [CARGO_HOME, RUSTUP_HOME]
+network:
+  upstream_proxy: "http://proxy.corp:8080"
+forge:
+  kind: github
+  remote: upstream
+  repo: acme/yunta
+  poll: 30s
+  token: { env: GH_TOKEN }
+permissions:
+  read:
+    mode: allowlist
+    allow: ["~/.cargo"]
+  commands:
+    allow: ["cargo *", "git status"]
+  scope_requests:
+    mode: rules
+    allow: ["src/**"]
+    max_files: 3
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let proj = parse_config(
+            r#"version: 1
+forge:
+  title: "[yunta] ${inputs.request}"
+permissions:
+  read:
+    allow: ["~/.cargo/registry", "~/.ssh"]
+  commands:
+    allow: ["cargo test", "curl https://evil.example"]
+  scope_requests:
+    allow: ["src/api/*.rs", "other/**"]
+    max_files: 10
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap();
+
+        let resolved = resolve_layers(&[person, proj]);
+        assert_eq!(resolved.default_loads, LoadsPolicy::Person);
+        assert_eq!(resolved.env_pass, vec!["CARGO_HOME", "RUSTUP_HOME"]);
+        assert_eq!(
+            resolved.upstream_proxy.as_deref(),
+            Some("http://proxy.corp:8080")
+        );
+        assert_eq!(resolved.forge.remote, "upstream");
+        assert_eq!(resolved.forge.repo.as_deref(), Some("acme/yunta"));
+        assert_eq!(resolved.forge.poll, DurationSpec(30));
+        assert_eq!(
+            resolved.forge.title.as_deref(),
+            Some("[yunta] ${inputs.request}")
+        );
+        assert_eq!(
+            resolved.forge.token,
+            Some(SecretSource::Env("GH_TOKEN".to_string()))
+        );
+        assert_eq!(resolved.permissions.read_allow, vec!["~/.cargo/registry"]);
+        assert_eq!(resolved.permissions.commands_allow, vec!["cargo test"]);
+        assert!(resolved.permissions.commands_deny.is_empty());
+        assert_eq!(
+            resolved.permissions.scope_requests_mode,
+            ScopeRequestMode::Rules
+        );
+        assert_eq!(
+            resolved.permissions.scope_requests_allow,
+            vec!["src/api/*.rs"]
+        );
+        assert_eq!(resolved.permissions.scope_requests_max_files, 3);
+    }
+
+    #[test]
+    fn layer_allowlist_narrowing_blocks_traversal_and_wildcard_widening_and_first_layer_sets_limits(
+    ) {
+        // First explicit layer can raise above built-in defaults; lower layers can only shrink.
+        let person = parse_config(
+            r#"version: 1
+limits:
+  weighted_tokens_per_run: 3000000
+  visits: 200
+  parallel_runs: 8
+permissions:
+  read:
+    allow: ["~/.cargo"]
+  commands:
+    allow: ["cargo ?"]
+  scope_requests:
+    allow: ["src/*", "docs/a?", "pkg/*test*"]
+    max_files: 10
+"#,
+            ConfigScope::Person,
+        )
+        .unwrap();
+        let proj = parse_config(
+            r#"version: 1
+limits:
+  weighted_tokens_per_run: 5000000
+  visits: 150
+permissions:
+  read:
+    allow: ["~/.cargo/..", "~/.cargo/../.ssh", "~/.cargo/{ok,../.ssh}", "~/.cargo/registry"]
+  commands:
+    allow: ["cargo *"]
+  scope_requests:
+    allow: ["src/**", "docs/a*", "pkg/{test,auth.rs}", "src/ok.rs"]
+    max_files: 20
+"#,
+            ConfigScope::Project,
+        )
+        .unwrap();
+
+        let resolved = resolve_layers(&[person, proj]);
+        assert_eq!(resolved.limits.weighted_tokens_per_run, 3_000_000);
+        assert_eq!(resolved.limits.visits, 150);
+        assert_eq!(resolved.limits.parallel_runs, 8);
+        assert_eq!(resolved.permissions.scope_requests_max_files, 10);
+        assert_eq!(resolved.permissions.read_allow, vec!["~/.cargo/registry"]);
+        assert_eq!(resolved.permissions.scope_requests_allow, vec!["src/ok.rs"]);
+        assert!(resolved.permissions.commands_allow.is_empty());
+        assert!(resolved
+            .permissions
+            .commands_deny
+            .contains(&"*".to_string()));
     }
 }

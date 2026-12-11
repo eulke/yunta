@@ -3,11 +3,14 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 
-use crate::confinement::{SandboxBackend, SandboxError, WrappedCommand};
+use crate::confinement::{ResourceLimits, SandboxBackend, SandboxError, WrappedCommand};
 
 /// Grace period between `SIGTERM` and `SIGKILL` during graceful session teardown.
 const KILL_GRACE_MS: u64 = 250;
@@ -17,6 +20,200 @@ const SWEEP_SETTLE_PASSES: usize = 20;
 
 /// Interval in milliseconds between post-`SIGKILL` sweep verification passes.
 const SWEEP_SETTLE_INTERVAL_MS: u64 = 10;
+
+/// Milliseconds per second used when converting [`yunta_domain::id::DurationSpec`] seconds to milliseconds.
+const MS_PER_SEC: u64 = 1_000;
+
+/// Default sampling interval in milliseconds for the session resource watchdog (2 seconds).
+pub const WATCHDOG_SAMPLE_INTERVAL_MS: u64 = 2_000;
+
+/// Minimum watchdog polling interval in milliseconds so short test timeouts remain responsive without spinning.
+const WATCHDOG_MIN_INTERVAL_MS: u64 = 25;
+
+/// Violation reported by [`spawn_watchdog`] when a confined session exceeds a configured limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatchdogViolation {
+    /// Session produced no protocol or I/O activity for at least `limits.idle`.
+    IdleTimeout { idle_ms: u64, limit_ms: u64 },
+    /// Session exceeded total wall-clock time `limits.wall`.
+    WallTimeout { elapsed_ms: u64, limit_ms: u64 },
+    /// Aggregate RSS across `YUNTA_SESSION`-marked processes exceeded `limits.memory`.
+    MemoryExceeded { rss_bytes: u64, limit_bytes: u64 },
+    /// Count of `YUNTA_SESSION`-marked processes exceeded `limits.processes`.
+    ProcessesExceeded { count: u32, limit: u32 },
+}
+
+/// Lock-free monotonic activity timestamp shared between a session reader and its watchdog.
+#[derive(Debug, Clone)]
+pub struct ActivityTracker {
+    started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl ActivityTracker {
+    /// Creates a tracker initialized at the current monotonic instant.
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            last_activity_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Records fresh session activity (stdout frame, stderr output, or new turn sent).
+    pub fn touch(&self) {
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_activity_ms.store(elapsed, Ordering::Relaxed);
+    }
+
+    /// Elapsed milliseconds since tracker creation.
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Milliseconds elapsed since the last recorded activity.
+    pub fn idle_ms(&self) -> u64 {
+        let now = self.elapsed_ms();
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        now.saturating_sub(last)
+    }
+}
+
+impl Default for ActivityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Running resource watchdog handle; stops automatically when dropped.
+pub struct WatchdogHandle {
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WatchdogHandle {
+    /// Stops the watchdog task cleanly.
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            // best-effort: watchdog task may have already exited on violation.
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for WatchdogHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Spawns a background watchdog enforcing `limits` (`idle`, `wall`, `memory`, `processes`)
+/// against processes carrying `YUNTA_SESSION=<session_mark>`.
+///
+/// When all four limits are `None`, no background task is spawned and the receiver stays open
+/// until the returned [`WatchdogHandle`] is dropped.
+pub fn spawn_watchdog(
+    session_mark: String,
+    limits: ResourceLimits,
+    activity: ActivityTracker,
+    sample_interval: Duration,
+) -> (WatchdogHandle, oneshot::Receiver<WatchdogViolation>) {
+    let (viol_tx, viol_rx) = oneshot::channel();
+    if limits.idle.is_none()
+        && limits.wall.is_none()
+        && limits.memory.is_none()
+        && limits.processes.is_none()
+    {
+        return (
+            WatchdogHandle {
+                shutdown: None,
+                task: None,
+            },
+            viol_rx,
+        );
+    }
+
+    let idle_limit_ms = limits.idle.map(|d| d.0.saturating_mul(MS_PER_SEC));
+    let wall_limit_ms = limits.wall.map(|d| d.0.saturating_mul(MS_PER_SEC));
+    let mem_limit_bytes = limits.memory.map(|b| b.0);
+    let proc_limit = limits.processes;
+
+    let mut tick_ms =
+        u64::try_from(sample_interval.as_millis()).unwrap_or(WATCHDOG_SAMPLE_INTERVAL_MS);
+    if let Some(idle_ms) = idle_limit_ms {
+        tick_ms = tick_ms.min((idle_ms / 4).max(WATCHDOG_MIN_INTERVAL_MS));
+    }
+    if let Some(wall_ms) = wall_limit_ms {
+        tick_ms = tick_ms.min((wall_ms / 4).max(WATCHDOG_MIN_INTERVAL_MS));
+    }
+    let tick_dur = Duration::from_millis(tick_ms.max(WATCHDOG_MIN_INTERVAL_MS));
+
+    let (stop_tx, mut stop_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(tick_dur);
+        // Consume the immediate zero-delay first tick so startup does not false-trigger.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = interval.tick() => {
+                    if let Some(limit_ms) = wall_limit_ms {
+                        let elapsed_ms = activity.elapsed_ms();
+                        if elapsed_ms >= limit_ms {
+                            // best-effort: notify session loop of wall-time violation.
+                            let _ = viol_tx.send(WatchdogViolation::WallTimeout { elapsed_ms, limit_ms });
+                            break;
+                        }
+                    }
+                    if let Some(limit_ms) = idle_limit_ms {
+                        let idle_ms = activity.idle_ms();
+                        if idle_ms >= limit_ms {
+                            // best-effort: notify session loop of idle timeout.
+                            let _ = viol_tx.send(WatchdogViolation::IdleTimeout { idle_ms, limit_ms });
+                            break;
+                        }
+                    }
+                    if mem_limit_bytes.is_some() || proc_limit.is_some() {
+                        let mark = session_mark.clone();
+                        let sample = tokio::task::spawn_blocking(move || sample_marked_processes(&mark))
+                            .await
+                            .unwrap_or_default();
+                        if let Some(limit_bytes) = mem_limit_bytes {
+                            if sample.rss_bytes > limit_bytes {
+                                // best-effort: notify session loop of memory cap violation.
+                                let _ = viol_tx.send(WatchdogViolation::MemoryExceeded {
+                                    rss_bytes: sample.rss_bytes,
+                                    limit_bytes,
+                                });
+                                break;
+                            }
+                        }
+                        if let Some(limit) = proc_limit {
+                            if sample.process_count > limit {
+                                // best-effort: notify session loop of process cap violation.
+                                let _ = viol_tx.send(WatchdogViolation::ProcessesExceeded {
+                                    count: sample.process_count,
+                                    limit,
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    (
+        WatchdogHandle {
+            shutdown: Some(stop_tx),
+            task: Some(task),
+        },
+        viol_rx,
+    )
+}
 
 /// Live process spawned inside an OS sandbox with its own process group.
 pub struct ConfinedChild {
@@ -52,9 +249,18 @@ impl ConfinedChild {
             cmd.process_group(0);
         }
 
-        let child = cmd.spawn().map_err(|err| {
-            SandboxError::Process(format!("cannot spawn {}: {err}", wrapped.program.display()))
-        })?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                for marker in &wrapped.cleanup_markers {
+                    crate::bwrap::release_marker(marker);
+                }
+                return Err(SandboxError::Process(format!(
+                    "cannot spawn {}: {err}",
+                    wrapped.program.display()
+                )));
+            }
+        };
         let pid = child.id().unwrap_or(0);
 
         Ok(Self {
@@ -98,8 +304,7 @@ impl ConfinedChild {
 
     fn remove_markers(&mut self) {
         for marker in self.cleanup_markers.drain(..) {
-            // best-effort: remove temporary 000 marker file after sandbox exit.
-            let _ = std::fs::remove_file(marker);
+            crate::bwrap::release_marker(&marker);
         }
     }
 }
@@ -269,4 +474,51 @@ fn list_marked_processes(session_mark: &str) -> Vec<(u32, u64)> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::id::DurationSpec;
+
+    #[tokio::test]
+    async fn watchdog_triggers_idle_and_wall_violations() {
+        let activity = ActivityTracker::new();
+        let limits = ResourceLimits {
+            idle: Some(DurationSpec(1)),
+            wall: None,
+            memory: None,
+            processes: None,
+        };
+        let (_handle, rx) = spawn_watchdog(
+            "wd-idle-test".to_string(),
+            limits,
+            activity,
+            Duration::from_millis(50),
+        );
+        let viol = tokio::time::timeout(Duration::from_secs(3), rx)
+            .await
+            .expect("watchdog should fire within 3s")
+            .expect("watchdog channel should deliver violation");
+        assert!(matches!(viol, WatchdogViolation::IdleTimeout { .. }));
+
+        let activity2 = ActivityTracker::new();
+        let limits2 = ResourceLimits {
+            idle: None,
+            wall: Some(DurationSpec(1)),
+            memory: None,
+            processes: None,
+        };
+        let (_handle2, rx2) = spawn_watchdog(
+            "wd-wall-test".to_string(),
+            limits2,
+            activity2,
+            Duration::from_millis(50),
+        );
+        let viol2 = tokio::time::timeout(Duration::from_secs(3), rx2)
+            .await
+            .expect("wall watchdog should fire within 3s")
+            .expect("wall watchdog channel should deliver violation");
+        assert!(matches!(viol2, WatchdogViolation::WallTimeout { .. }));
+    }
 }

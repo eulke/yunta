@@ -88,7 +88,7 @@ yunta-bridge-github = { path = "crates/bridge-github" }
 yunta-bridge-slack = { path = "crates/bridge-slack" }
 yunta-testkit = { path = "crates/testkit" }
 
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions", "color"] }
 clap_complete = "4"
 ed25519-compact = { version = "2", default-features = false }
@@ -99,6 +99,7 @@ indexmap = { version = "2", features = ["serde"] }
 nix = { version = "0.32", features = ["signal", "process", "socket"] }
 proptest = "1"
 regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rusqlite = { version = "0.43", default-features = false }
 saphyr-parser = "0.4"
 schemars = "1"

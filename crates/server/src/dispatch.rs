@@ -92,6 +92,20 @@ impl Dispatcher {
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (shutdown_tx, _) = broadcast::channel(8);
+        let voice = VoiceRing::new();
+        let voice_cb = voice.clone();
+        let events_cb = events_tx.clone();
+        engine.set_voice_sink(Arc::new(move |msg| {
+            let topic = format!("run:{}/voice", msg.run_id);
+            let params = serde_json::to_value(&msg).unwrap_or_default();
+            voice_cb.push(msg);
+            // best-effort: broadcast live voice frame to any active subscribers.
+            let _ = events_cb.send(RpcNotification {
+                jsonrpc: "2.0".to_string(),
+                method: topic,
+                params,
+            });
+        }));
         let schedules_path = engine.data_dir().join("schedules.json");
         let mut projects = BTreeMap::new();
         projects.insert(
@@ -100,7 +114,7 @@ impl Dispatcher {
         );
         Self {
             engine,
-            voice: VoiceRing::new(),
+            voice,
             tokens: Arc::new(TokenStore::new()),
             schedules: Arc::new(ScheduleStore::open(&schedules_path)),
             outbox: Arc::new(OutboxHub::new()),
@@ -441,10 +455,12 @@ impl Dispatcher {
             "workflow.check" => {
                 let p: WorkflowCheckParams = parse_params(params)?;
                 let cfg = self.engine.load_config();
-                let source = if let Some(src) = p.source {
-                    src
+                let (source, wf_path) = if let Some(src) = p.source {
+                    (src, None)
                 } else if let Some(name) = p.name {
-                    self.engine.workflows().get(&name, None)?.0.source
+                    let (_, path) = self.engine.workflows().resolve_path(&name, None)?;
+                    let (view, _) = self.engine.workflows().get(&name, None)?;
+                    (view.source, Some(path))
                 } else {
                     return Err(ProtocolError::invalid(
                         "missing_workflow",
@@ -455,10 +471,12 @@ impl Dispatcher {
                     Some("untrusted-safe") => CheckProfile::UntrustedSafe,
                     _ => CheckProfile::Standard,
                 };
-                let report = self
-                    .engine
-                    .workflows()
-                    .check_source_with_profile(&source, &cfg, profile);
+                let report = self.engine.workflows().check_source_with_context(
+                    &source,
+                    &cfg,
+                    wf_path.as_deref(),
+                    profile,
+                );
                 to_val(report)
             }
             "workflow.graph" => {
@@ -752,7 +770,7 @@ impl Dispatcher {
             }
             "session.steer" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                self.engine.steer_session(&p, false, actor)?;
+                self.engine.steer_session(&p, false, actor).await?;
                 to_val(AckResult {
                     ok: true,
                     detail: None,
@@ -760,7 +778,7 @@ impl Dispatcher {
             }
             "session.interrupt" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                self.engine.steer_session(&p, true, actor)?;
+                self.engine.steer_session(&p, true, actor).await?;
                 to_val(AckResult {
                     ok: true,
                     detail: None,
@@ -1027,9 +1045,10 @@ impl Dispatcher {
                     .iter()
                     .filter(|r| r.status == RunStatus::Waiting)
                     .count();
-                let backend = yunta_sandbox::probe::probe_sandbox(false)
-                    .map(|r| r.backend.as_str().to_string())
-                    .unwrap_or_else(|_| "unavailable".to_string());
+                let backend =
+                    yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
+                        .map(|r| r.backend.as_str().to_string())
+                        .unwrap_or_else(|_| "unavailable".to_string());
                 to_val(DaemonStatusView {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     uptime_secs: self.started_at.elapsed().as_secs(),
@@ -1065,9 +1084,10 @@ impl Dispatcher {
             "daemon.diagnose" => {
                 let p: DiagnoseParams = parse_params(params)?;
                 let redactor = self.redactor();
-                let backend = yunta_sandbox::probe::probe_sandbox(false)
-                    .map(|r| r.backend.as_str().to_string())
-                    .unwrap_or_else(|_| "unavailable".to_string());
+                let backend =
+                    yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
+                        .map(|r| r.backend.as_str().to_string())
+                        .unwrap_or_else(|_| "unavailable".to_string());
                 let raw_cfg = self.engine.raw_config_text();
                 let config_redacted = redactor.redact(&raw_cfg);
                 let daemon_log_tail: Vec<String> = self

@@ -56,9 +56,15 @@ nodes:
     options:
       - { id: approve, label: Approve }
       - { id: revise, label: Revise, to: plan, max: 2 }
+  apply:
+    kind: command
+    after: [approve]
+    permissions: edit
+    scope: tree
+    script: "printf 'bridge-updated\n' > README.md"
   open-pr:
     kind: pull_request
-    after: [approve]
+    after: [apply]
     title: Bridge Parity PR
   wait-pr:
     kind: gate
@@ -111,6 +117,9 @@ fn setup_repo() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
             true,
         )
         .unwrap(),
+    );
+    engine.set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
     let disp = Arc::new(Dispatcher::new(
         engine,

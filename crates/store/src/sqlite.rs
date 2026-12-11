@@ -122,6 +122,16 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Returns the highest persisted SQLite `rowid` in `events` (`0` when empty),
+    /// used on startup to seed monotonic identifier counters strictly above prior runs.
+    pub fn max_event_rowid(&self) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let row: i64 = conn
+            .prepare("SELECT COALESCE(MAX(rowid), 0) FROM events")?
+            .query_row([], |r| r.get(0))?;
+        Ok(u64::try_from(row).unwrap_or(0))
+    }
+
     /// Returns the latest recorded sequence number for `run` in O(1) directly
     /// from the authoritative `events` table without deserializing event payloads.
     pub fn last_seq_for_run(&self, run: &RunId) -> Result<Option<Seq>, StoreError> {

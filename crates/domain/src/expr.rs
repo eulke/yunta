@@ -25,6 +25,9 @@ use thiserror::Error;
 use crate::document::FindingSeverity;
 use crate::id::OptionId;
 
+/// Maximum expression nesting depth to prevent stack overflow on hostile inputs.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
 /// Parsed expression AST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
@@ -181,7 +184,9 @@ impl ValueEnv for MapValueEnv {
         if let Some(val) = self.values.get(bare) {
             return Some(val.clone());
         }
-        if path.optional {
+        if path.root != "nodes"
+            && (path.optional || matches!(path.root.as_str(), "work_item" | "attributes"))
+        {
             return Some(ExprValue::Absent);
         }
         None
@@ -459,9 +464,25 @@ fn lex(input: &str) -> Result<Vec<Token>, ExprError> {
 struct ExprParser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl ExprParser {
+    fn enter(&mut self, pos: usize) -> Result<(), ExprError> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            return Err(ExprError::Parse {
+                pos,
+                message: format!("expression nesting depth exceeds limit ({MAX_EXPR_DEPTH})"),
+            });
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -493,10 +514,14 @@ impl ExprParser {
     }
 
     fn parse_not(&mut self) -> Result<Expr, ExprError> {
-        if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::Bang)) {
-            self.bump();
-            let inner = self.parse_not()?;
-            return Ok(Expr::Not(Box::new(inner)));
+        if let Some(tok) = self.peek().cloned() {
+            if matches!(tok.kind, TokenKind::Bang) {
+                self.bump();
+                self.enter(tok.pos)?;
+                let res = self.parse_not();
+                self.leave();
+                return Ok(Expr::Not(Box::new(res?)));
+            }
         }
         self.parse_cmp()
     }
@@ -597,7 +622,10 @@ impl ExprParser {
             TokenKind::Str(s) => Ok(Expr::Lit(Literal::Str(s))),
             TokenKind::Int(i) => Ok(Expr::Lit(Literal::Int(i))),
             TokenKind::LParen => {
-                let inner = self.parse_or()?;
+                self.enter(tok.pos)?;
+                let inner = self.parse_or();
+                self.leave();
+                let inner = inner?;
                 match self.bump() {
                     Some(Token {
                         kind: TokenKind::RParen,
@@ -628,16 +656,23 @@ impl ExprParser {
                 }
                 if matches!(self.peek().map(|t| &t.kind), Some(TokenKind::LParen)) {
                     self.bump();
+                    self.enter(tok.pos)?;
                     let mut args = Vec::new();
                     if !matches!(self.peek().map(|t| &t.kind), Some(TokenKind::RParen)) {
                         loop {
-                            args.push(self.parse_or()?);
+                            let arg = self.parse_or();
+                            let Ok(arg) = arg else {
+                                self.leave();
+                                return arg;
+                            };
+                            args.push(arg);
                             match self.peek().map(|t| &t.kind) {
                                 Some(TokenKind::Comma) => {
                                     self.bump();
                                 }
                                 Some(TokenKind::RParen) => break,
                                 _ => {
+                                    self.leave();
                                     let p = self.peek().map_or(tok.pos, |t| t.pos);
                                     return Err(ExprError::Parse {
                                         pos: p,
@@ -648,6 +683,7 @@ impl ExprParser {
                         }
                     }
                     self.bump();
+                    self.leave();
                     return Ok(Expr::Call { name, args });
                 }
                 let mut segments = Vec::new();
@@ -690,7 +726,11 @@ impl ExprParser {
 /// Parses an expression string into an [`Expr`] AST.
 pub fn parse_expr(input: &str) -> Result<Expr, ExprError> {
     let tokens = lex(input)?;
-    let mut parser = ExprParser { tokens, pos: 0 };
+    let mut parser = ExprParser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let expr = parser.parse_or()?;
     if let Some(extra) = parser.peek() {
         return Err(ExprError::Parse {
@@ -724,23 +764,82 @@ pub fn collect_refs(expr: &Expr, out: &mut Vec<RefPath>) {
     }
 }
 
-/// Extracts all `${...}` template expressions inside a string (for prompt templates and naming templates).
-pub fn extract_templates(text: &str) -> Result<Vec<Expr>, ExprError> {
+/// Returns `true` iff `expr` contains a real AST call to `open(...)`.
+pub fn expr_calls_open(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { name, args } => name == "open" || args.iter().any(expr_calls_open),
+        Expr::Not(inner) => expr_calls_open(inner),
+        Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Cmp {
+            left: a, right: b, ..
+        } => expr_calls_open(a) || expr_calls_open(b),
+        Expr::InList { left, .. } => expr_calls_open(left),
+        Expr::Lit(_) | Expr::Ref(_) => false,
+    }
+}
+
+/// Finds the closing `}` of a `${...}` template starting right after `${`,
+/// respecting single- and double-quoted string literals (with `\` escapes) and nested braces.
+fn find_template_close(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut brace_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while let Some(&b) = bytes.get(i) {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return Some(i);
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Extracts all `${...}` template expressions with their byte ranges `(open_dollar, close_exclusive, expr)`.
+pub fn extract_template_spans(text: &str) -> Result<Vec<(usize, usize, Expr)>, ExprError> {
     let mut out = Vec::new();
     let mut idx = 0usize;
     while let Some(rel) = text.get(idx..).and_then(|s| s.find("${")) {
-        let start = idx + rel + 2;
-        let Some(end_rel) = text.get(start..).and_then(|s| s.find('}')) else {
+        let open = idx + rel;
+        let start = open + 2;
+        let Some(end) = find_template_close(text, start) else {
             return Err(ExprError::Parse {
                 pos: start,
                 message: "unterminated `${...}` template".to_string(),
             });
         };
-        let inner = text.get(start..start + end_rel).unwrap_or("");
-        out.push(parse_expr(inner)?);
-        idx = start + end_rel + 1;
+        let inner = text.get(start..end).unwrap_or("");
+        out.push((open, end + 1, parse_expr(inner)?));
+        idx = end + 1;
     }
     Ok(out)
+}
+
+/// Extracts all `${...}` template expressions inside a string (for prompt templates and naming templates).
+pub fn extract_templates(text: &str) -> Result<Vec<Expr>, ExprError> {
+    Ok(extract_template_spans(text)?
+        .into_iter()
+        .map(|(_, _, expr)| expr)
+        .collect())
 }
 
 /// Statically type-checks `expr` against `env`, enforcing the closed function set,
@@ -988,7 +1087,30 @@ fn type_check_call(name: &str, args: &[Expr], env: &dyn TypeEnv) -> Result<ExprT
             }
             Ok(ExprType::Int)
         }
-        "slug" | "truncate" => {
+        "slug" => {
+            if !(1..=2).contains(&args.len()) {
+                return Err(ExprError::Type(
+                    "`slug(s[, n])` expects 1 or 2 arguments".to_string(),
+                ));
+            }
+            let Some(a) = args.first() else {
+                return Err(ExprError::Type("missing arguments".to_string()));
+            };
+            if type_check_expr(a, env)? != ExprType::Text {
+                return Err(ExprError::Type(
+                    "`slug` expects `(text[, int])`".to_string(),
+                ));
+            }
+            if let Some(b) = args.get(1) {
+                if type_check_expr(b, env)? != ExprType::Int {
+                    return Err(ExprError::Type(
+                        "`slug` expects `(text[, int])`".to_string(),
+                    ));
+                }
+            }
+            Ok(ExprType::Text)
+        }
+        "truncate" => {
             if args.len() != 2 {
                 return Err(ExprError::Type(format!(
                     "`{name}(s, n)` expects 2 arguments"
@@ -1160,19 +1282,20 @@ fn eval_call(
             let Some(arg) = args.first() else {
                 return Err(ExprError::Eval("`present` expects 1 argument".to_string()));
             };
-            let present = match eval_expr(arg, env)? {
-                None | Some(ExprValue::Absent) => false,
-                Some(_) => true,
-            };
-            Ok(Some(ExprValue::Bool(present)))
+            match eval_expr(arg, env)? {
+                None => Ok(None),
+                Some(ExprValue::Absent) => Ok(Some(ExprValue::Bool(false))),
+                Some(_) => Ok(Some(ExprValue::Bool(true))),
+            }
         }
         "coalesce" => {
             for arg in args {
                 match eval_expr(arg, env)? {
+                    None => return Ok(None),
                     Some(ExprValue::Text(s)) if !s.is_empty() => {
                         return Ok(Some(ExprValue::Text(s)));
                     }
-                    None | Some(ExprValue::Absent) | Some(ExprValue::Text(_)) => {}
+                    Some(ExprValue::Absent) | Some(ExprValue::Text(_)) => {}
                     Some(_) => {
                         return Err(ExprError::Eval(
                             "`coalesce` expects text arguments".to_string(),
@@ -1230,19 +1353,40 @@ fn eval_call(
             )))
         }
         "slug" => {
-            let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
-                return Err(ExprError::Eval("`slug` expects 2 arguments".to_string()));
+            /// Default maximum character length for single-argument `slug(s)` calls.
+            const DEFAULT_SLUG_MAX_LEN: usize = 48;
+            if !(1..=2).contains(&args.len()) {
+                return Err(ExprError::Eval(
+                    "`slug` expects 1 or 2 arguments".to_string(),
+                ));
+            }
+            let Some(a) = args.first() else {
+                return Err(ExprError::Eval(
+                    "`slug` expects 1 or 2 arguments".to_string(),
+                ));
             };
-            let (Some(va), Some(vb)) = (eval_expr(a, env)?, eval_expr(b, env)?) else {
+            let Some(va) = eval_expr(a, env)? else {
                 return Ok(None);
             };
-            let (ExprValue::Text(s), ExprValue::Int(max_len)) = (va, vb) else {
-                return Err(ExprError::Eval("`slug` expects `(text, int)`".to_string()));
+            let ExprValue::Text(s) = va else {
+                return Err(ExprError::Eval(
+                    "`slug` expects `(text[, int])`".to_string(),
+                ));
             };
-            Ok(Some(ExprValue::Text(slugify(
-                &s,
-                usize::try_from(max_len).unwrap_or(0),
-            ))))
+            let max_len = if let Some(b) = args.get(1) {
+                let Some(vb) = eval_expr(b, env)? else {
+                    return Ok(None);
+                };
+                let ExprValue::Int(n) = vb else {
+                    return Err(ExprError::Eval(
+                        "`slug` expects `(text[, int])`".to_string(),
+                    ));
+                };
+                usize::try_from(n).unwrap_or(0)
+            } else {
+                DEFAULT_SLUG_MAX_LEN
+            };
+            Ok(Some(ExprValue::Text(slugify(&s, max_len))))
         }
         "lower" | "upper" | "trim" => {
             let Some(a) = args.first() else {
@@ -1405,6 +1549,11 @@ mod tests {
         assert_eq!(type_check_expr(&e1, &TestTypes).unwrap(), ExprType::Bool);
 
         let mut env = MapValueEnv::default();
+        // Before `sort` produces `files`, `present(nodes.sort.files?)` is not yet known.
+        assert_eq!(eval_fits(&e1, &env).unwrap(), FitsOutcome::NotYetKnown);
+        // Once `sort` is explicitly known absent (out of walk), `present(...)` is false.
+        env.values
+            .insert("nodes.sort.files".to_string(), ExprValue::Absent);
         assert_eq!(eval_fits(&e1, &env).unwrap(), FitsOutcome::False);
         env.values
             .insert("nodes.sort.files".to_string(), ExprValue::Int(2));
@@ -1449,5 +1598,24 @@ mod tests {
         assert_eq!(eval_expr(&m, &env).unwrap(), Some(ExprValue::Bool(true)));
 
         assert_eq!(slugify("Fix Bug #42: Parse!", 10), "fix-bug-42");
+    }
+
+    #[test]
+    fn extract_templates_handles_braces_inside_quoted_strings() {
+        let tmpl = r#"branch-${replace(work_item.title, "}", "")}-${regex_extract(work_item.title, "^[a-z]{2,4}$", 0)}"#;
+        let exprs = extract_templates(tmpl).unwrap();
+        assert_eq!(exprs.len(), 2);
+    }
+
+    #[test]
+    fn parser_rejects_excessive_nesting_depth() {
+        let deep = format!(
+            "{}true{}",
+            "(".repeat(MAX_EXPR_DEPTH + 4),
+            ")".repeat(MAX_EXPR_DEPTH + 4)
+        );
+        assert!(parse_expr(&deep).is_err());
+        let deep_not = format!("{}true", "!".repeat(MAX_EXPR_DEPTH + 4));
+        assert!(parse_expr(&deep_not).is_err());
     }
 }

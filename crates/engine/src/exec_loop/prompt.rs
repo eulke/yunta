@@ -1,0 +1,1204 @@
+//! Runner chain resolution, prompt file loading, `${...}` template rendering,
+//! immutable-first KV-cache visit prompt compilation, handover digests, and
+//! carried-note / plan / spec collection helpers.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use yunta_contract::tools::SessionNodeKind;
+use yunta_domain::check::CheckedWorkflow;
+use yunta_domain::config::{Config, KnownCli};
+use yunta_domain::document::{DocumentKind, SpecDocument, TaskItem, TasksDocument};
+use yunta_domain::event::{Event, EventBody, NoteKey};
+use yunta_domain::expr::{eval_expr, extract_template_spans, ExprValue, MapValueEnv};
+use yunta_domain::fold::RunState;
+use yunta_domain::id::{
+    GateId, NodePath, OptionId, ProviderId, RunId, RunnerName, SecretName, TaskId,
+};
+use yunta_domain::scheduler::value_env_from_state;
+use yunta_domain::workflow::{
+    NodeKind, OutputType, PermissionsMode, PromptSource, ReadKind, ReadSpec, ScopeSpec, SkillRef,
+};
+use yunta_exec::command::run_confined_command;
+use yunta_exec::prompt::{compile_visit_prompt, HandoverDigest, PromptLayers};
+use yunta_protocol::views::NoteAnswerView;
+use yunta_providers::declaration::{
+    antigravity_declaration, claude_declaration, codex_declaration, ProviderDeclaration,
+    ProviderKind,
+};
+use yunta_providers::skills::{SkillLoadMode, SkillSpec};
+use yunta_store::traits::BlobStore;
+
+use crate::engine::Engine;
+use crate::exec_loop::confinement::{
+    build_command_confinement, expand_home_path, host_home_dir, CommandConfinementInput,
+};
+use crate::exec_loop::session::SessionInvocation;
+use crate::exec_loop::{
+    effective_inline_limit, next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
+    DEFAULT_INLINE_LIMIT_BYTES, MAX_STORED_OUTPUT_BYTES,
+};
+use crate::notes::extract_passage;
+use crate::projection::decision_diff_files;
+use crate::tools::session_handler::CarriedNoteInfo;
+use crate::tools::validate::is_safe_tree_relative_path;
+use crate::workflows::WorkflowStore;
+
+/// Maximum characters kept from the last agent response inside a [`HandoverDigest`].
+const HANDOVER_SUMMARY_MAX_CHARS: usize = 800;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedRunner {
+    pub(crate) name: String,
+    pub(crate) provider_id: ProviderId,
+    pub(crate) kind: ProviderKind,
+    pub(crate) declaration: ProviderDeclaration,
+    pub(crate) model: Option<String>,
+    pub(crate) program_override: Option<PathBuf>,
+    pub(crate) extra_args: Vec<String>,
+    pub(crate) provider_env: BTreeMap<String, String>,
+    pub(crate) provider_secrets: Vec<SecretName>,
+}
+
+pub(crate) fn resolve_runner_chain(
+    state: &RunState,
+    events: &[Event],
+    node_runner: Option<&RunnerName>,
+) -> Vec<ResolvedRunner> {
+    // Check if the most recent `RunResumed` event carried a `--runner` override.
+    let resume_override = events.iter().rev().find_map(|e| match &e.body {
+        EventBody::RunResumed { runner_override } => runner_override.clone(),
+        _ => None,
+    });
+
+    let mut names: Vec<RunnerName> = Vec::new();
+    if let Some(ov) = resume_override {
+        names.push(ov);
+    }
+    if let Some(primary) = node_runner {
+        if !names.contains(primary) {
+            names.push(primary.clone());
+        }
+    }
+    if names.is_empty() {
+        if let Some(first) = state.config.runners.keys().next() {
+            names.push(first.clone());
+        }
+    }
+
+    // Expand `fallback` chains without cycles.
+    let mut expanded = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::from(names);
+    while let Some(rn) = queue.pop_front() {
+        if !seen.insert(rn.clone()) {
+            continue;
+        }
+        if let Some(rc) = state.config.runners.get(&rn) {
+            for fb in &rc.fallback {
+                if !seen.contains(fb) {
+                    queue.push_back(fb.clone());
+                }
+            }
+            expanded.push(resolve_single_runner(
+                rn.as_str(),
+                &rc.provider,
+                Some(rc.model.clone()),
+                &state.config,
+            ));
+        } else {
+            let pid = ProviderId::parse(rn.as_str()).unwrap_or_else(|_| {
+                ProviderId::parse("claude").unwrap_or_else(|_| ProviderId::example())
+            });
+            expanded.push(resolve_single_runner(
+                rn.as_str(),
+                &pid,
+                None,
+                &state.config,
+            ));
+        }
+    }
+    if expanded.is_empty() {
+        let pid = ProviderId::parse("claude").unwrap_or_else(|_| ProviderId::example());
+        expanded.push(resolve_single_runner("default", &pid, None, &state.config));
+    }
+    expanded
+}
+
+fn resolve_single_runner(
+    name: &str,
+    provider_id: &ProviderId,
+    model: Option<String>,
+    config: &Config,
+) -> ResolvedRunner {
+    let pcfg = config.providers.get(provider_id);
+    let mut decl = match pcfg.and_then(|c| c.cli) {
+        Some(KnownCli::Claude) => claude_declaration(),
+        Some(KnownCli::Codex) => codex_declaration(),
+        Some(KnownCli::Antigravity) => antigravity_declaration(),
+        None => match provider_id.as_str() {
+            "codex" => codex_declaration(),
+            "antigravity" | "agy" => antigravity_declaration(),
+            _ if pcfg.is_some_and(|c| !c.acp.is_empty()) => ProviderDeclaration {
+                id: provider_id.as_str().to_string(),
+                kind: ProviderKind::Acp,
+                binary: String::new(),
+                default_args: Vec::new(),
+                versions: String::new(),
+                hosts: Vec::new(),
+                state: Vec::new(),
+                readable: Vec::new(),
+                protected: Vec::new(),
+                skills: yunta_providers::declaration::SkillDelivery::PromptFallback,
+                loopback_ipc: false,
+                terminal: false,
+            },
+            _ => claude_declaration(),
+        },
+    };
+    let mut program_override = None;
+    let mut extra_args = Vec::new();
+    let mut provider_env = BTreeMap::new();
+    let mut provider_secrets = Vec::new();
+    if let Some(pcfg) = pcfg {
+        let cmd_slice = if !pcfg.command.is_empty() {
+            &pcfg.command
+        } else {
+            &pcfg.acp
+        };
+        if let Some((prog, rest)) = cmd_slice.split_first() {
+            if !prog.trim().is_empty() {
+                program_override = Some(PathBuf::from(prog));
+                decl.binary = prog.clone();
+                extra_args = rest.to_vec();
+            }
+        }
+        for host in &pcfg.hosts {
+            if !decl.hosts.iter().any(|h| h == host) {
+                decl.hosts.push(host.clone());
+            }
+        }
+        provider_env = pcfg.env.clone();
+        provider_secrets = pcfg.secrets.clone();
+    }
+    let kind = decl.kind;
+    ResolvedRunner {
+        name: name.to_string(),
+        provider_id: provider_id.clone(),
+        kind,
+        declaration: decl,
+        model,
+        program_override,
+        extra_args,
+        provider_env,
+        provider_secrets,
+    }
+}
+
+fn value_env_for_task(
+    state: &RunState,
+    checked: &CheckedWorkflow,
+    current_task: Option<&TaskItem>,
+) -> MapValueEnv {
+    let mut env = value_env_from_state(state, checked);
+    if let Some(task) = current_task {
+        env.values
+            .insert("task.files".to_string(), ExprValue::Paths(task.files()));
+        env.values.insert(
+            "task.id".to_string(),
+            ExprValue::Text(task.id.as_str().to_string()),
+        );
+    }
+    env
+}
+
+pub(crate) fn load_and_render_prompt(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    checked: &CheckedWorkflow,
+    prompt: Option<&(yunta_domain::yaml::SourceSpan, PromptSource)>,
+    current_task: Option<&TaskItem>,
+) -> String {
+    let raw = match prompt {
+        Some((_, PromptSource::Inline(s))) => s.clone(),
+        Some((_, PromptSource::File(rel))) => load_prompt_file(engine, run_id, rel)
+            .unwrap_or_else(|| format!("Complete node instructions from `{rel}`.")),
+        None => "Complete the requested work according to the session contract.".to_string(),
+    };
+    render_prompt_templates(&raw, state, checked, current_task)
+}
+
+fn load_prompt_file(engine: &Engine, run_id: &RunId, rel: &str) -> Option<String> {
+    if let Some(wf_path) = engine.run_workflow_path(run_id) {
+        let base = WorkflowStore::prompt_base_dir(&wf_path);
+        let candidate = base.join(rel);
+        if candidate.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&candidate) {
+                return Some(text);
+            }
+        }
+    }
+    let proj_candidate = engine.project_root().join(".yunta").join(rel);
+    if proj_candidate.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&proj_candidate) {
+            return Some(text);
+        }
+    }
+    let root_candidate = engine.project_root().join(rel);
+    if root_candidate.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&root_candidate) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+pub(crate) fn render_prompt_templates(
+    raw: &str,
+    state: &RunState,
+    checked: &CheckedWorkflow,
+    current_task: Option<&TaskItem>,
+) -> String {
+    let Ok(spans) = extract_template_spans(raw) else {
+        return raw.to_string();
+    };
+    if spans.is_empty() {
+        return raw.to_string();
+    }
+    let env = value_env_for_task(state, checked, current_task);
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (open_start, close_end, expr) in spans {
+        if let Some(before) = raw.get(cursor..open_start) {
+            out.push_str(before);
+        }
+        let replacement = eval_expr(&expr, &env)
+            .ok()
+            .flatten()
+            .map(format_expr_val)
+            .unwrap_or_default();
+        out.push_str(&replacement);
+        cursor = close_end;
+    }
+    if let Some(tail) = raw.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
+}
+
+fn format_expr_val(v: ExprValue) -> String {
+    match v {
+        ExprValue::Text(s) => s,
+        ExprValue::Int(i) | ExprValue::DocumentCount(i) => i.to_string(),
+        ExprValue::Bool(b) => b.to_string(),
+        ExprValue::Absent => String::new(),
+        ExprValue::Paths(items) | ExprValue::ListText(items) => items.join(", "),
+    }
+}
+
+pub(crate) fn build_system_rules(offered: &[yunta_contract::tools::ToolSpec]) -> String {
+    let mut out = String::from(
+        "You are operating inside a confined Yunta workflow session. Follow the declared contract, \
+         use the `yunta` MCP tools to submit structured outputs, check criteria, or answer notes, \
+         and stay strictly inside your allowed write scope.\n\nOffered Yunta tools:\n",
+    );
+    for t in offered {
+        out.push_str(&format!("- `{}`: {}\n", t.name, t.description));
+    }
+    out
+}
+
+pub(crate) fn build_compiled_visit_prompt(
+    inv: &SessionInvocation,
+    compiled_knowledge: &str,
+    handover: Option<&HandoverDigest>,
+) -> String {
+    // System rules are delivered once via `SessionSpec.system_prompt` (honored by Claude,
+    // Codex, and ACP drivers), so leave `stable_rules` empty here to avoid duplicating them.
+    let stable_rules = String::new();
+    let repo_agents = std::fs::read_to_string(inv.tree.join("AGENTS.md")).unwrap_or_default();
+    let shared_plan = inv
+        .accepted_plan
+        .as_ref()
+        .and_then(|p| serde_json::to_string_pretty(p).ok())
+        .map(|j| format!("## Accepted Plan\n```json\n{j}\n```"))
+        .unwrap_or_default();
+
+    let mut volatile = String::new();
+    volatile.push_str(&format!(
+        "## Visit `{}` (visit #{})\n\n",
+        inv.node, inv.visit
+    ));
+    if let Some(req) = inv.state.inputs.get("request") {
+        volatile.push_str(&format!("### Request\n{req}\n\n"));
+    }
+    volatile.push_str(&inv.prompt_body);
+    volatile.push('\n');
+
+    if !inv.declared_outputs.is_empty() {
+        volatile.push_str("\n### Declared Outputs (submit via `submit`)\n");
+        for (name, ty) in &inv.declared_outputs {
+            let label = match ty {
+                OutputType::Text => "text".to_string(),
+                OutputType::Int => "int".to_string(),
+                OutputType::Bool => "bool".to_string(),
+                OutputType::Paths => "paths".to_string(),
+                OutputType::Document(kind) => match kind {
+                    DocumentKind::Tasks => "tasks",
+                    DocumentKind::Spec => "spec",
+                    DocumentKind::Findings => "findings",
+                    DocumentKind::Questions => "questions",
+                    DocumentKind::Recommendation => "recommendation",
+                    DocumentKind::Text => "text",
+                }
+                .to_string(),
+            };
+            volatile.push_str(&format!("- `{name}`: {label}\n"));
+        }
+    }
+    if !inv.recommended_gate_menus.is_empty() {
+        volatile.push_str("\n### Gate Menus for Recommendation\n");
+        for (gate, opts) in &inv.recommended_gate_menus {
+            let list: Vec<&str> = opts.iter().map(|o| o.as_str()).collect();
+            volatile.push_str(&format!("- `{gate}`: [{}]\n", list.join(", ")));
+        }
+    }
+    if inv.permissions == PermissionsMode::Edit || inv.node_kind == SessionNodeKind::Tasks {
+        volatile.push_str("\n### Session Limits\n");
+        volatile.push_str(&format!(
+            "- Allowed write scope: {}\n",
+            inv.scope_patterns.join(", ")
+        ));
+        if !inv.state.config.judges.is_empty() {
+            volatile.push_str(&format!(
+                "- Protected judges: {}\n",
+                inv.state.config.judges.join(", ")
+            ));
+        }
+        if !inv.state.config.guards.is_empty() {
+            let guards: Vec<&str> = inv.state.config.guards.iter().map(|g| g.as_str()).collect();
+            volatile.push_str(&format!("- Project guards: {}\n", guards.join(", ")));
+        }
+        if !inv.state.config.commands.is_empty() {
+            let cmds: Vec<String> = inv
+                .state
+                .config
+                .commands
+                .iter()
+                .map(|(k, v)| format!("`{k}` (`{}`)", v.cmd))
+                .collect();
+            volatile.push_str(&format!("- Project commands: {}\n", cmds.join(", ")));
+        }
+    }
+
+    if let Some(task) = &inv.current_task {
+        if let Ok(tj) = serde_json::to_string_pretty(task) {
+            volatile.push_str(&format!(
+                "\n### Current Task (`{}`)\n```json\n{tj}\n```\n",
+                task.id
+            ));
+        }
+    }
+    if !inv.context_sections.is_empty() {
+        volatile.push_str("\n### Context\n");
+        volatile.push_str(&inv.context_sections);
+        volatile.push('\n');
+    }
+    if !inv.decision_resolutions.is_empty() {
+        volatile.push_str("\n### Person Decision Responses\n");
+        for line in &inv.decision_resolutions {
+            volatile.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !inv.carried_notes.is_empty() {
+        volatile.push_str("\n### Carried Person Notes (answer each via `answer_note`)\n");
+        for n in &inv.carried_notes {
+            volatile.push_str(&format!(
+                "- Note #{} on `{}`: {}\n",
+                n.index, n.part, n.text
+            ));
+            if let Some(ex) = &n.excerpt {
+                volatile.push_str(&format!("  ```\n{ex}\n  ```\n"));
+            }
+        }
+    }
+    if let Some(hd) = handover {
+        volatile.push('\n');
+        volatile.push_str(&hd.render_markdown());
+    }
+
+    compile_visit_prompt(&PromptLayers {
+        stable_rules,
+        org_knowledge: compiled_knowledge.to_string(),
+        repo_context: repo_agents,
+        shared_plan,
+        volatile_visit: volatile,
+    })
+}
+
+pub(crate) fn build_handover_digest(
+    engine: &Engine,
+    inv: &SessionInvocation,
+    previous_runner: &str,
+    reason: &str,
+    green_criteria: &[String],
+    red_criteria: &[String],
+    last_turn: &str,
+) -> HandoverDigest {
+    let ignored_markers = yunta_sandbox::bwrap::active_markers_under(&inv.tree);
+    let audit = engine
+        .workspace()
+        .audit_tree_excluding(&inv.tree, &inv.base_commit, &[], &ignored_markers, true)
+        .unwrap_or_default();
+    let mut touched = audit.modified_files;
+    touched.extend(audit.untracked_files);
+    let open_notes = inv
+        .carried_notes
+        .iter()
+        .map(|n| format!("#{} ({}): {}", n.index, n.part, n.text))
+        .collect();
+    let summary: String = last_turn
+        .trim()
+        .chars()
+        .take(HANDOVER_SUMMARY_MAX_CHARS)
+        .collect();
+    HandoverDigest {
+        previous_runner: previous_runner.to_string(),
+        reason: reason.to_string(),
+        diff_stat: audit.diff_stat,
+        touched_files: touched,
+        green_criteria: green_criteria.to_vec(),
+        red_criteria: red_criteria.to_vec(),
+        open_notes,
+        last_turn_summary: summary,
+    }
+}
+
+pub(crate) fn resolve_scope_patterns(
+    scope: Option<&ScopeSpec>,
+    config: &Config,
+    run_changed: &[String],
+) -> Vec<String> {
+    match scope {
+        Some(ScopeSpec::Globs(g)) => g.clone(),
+        Some(ScopeSpec::Tree) | None => vec!["**".to_string()],
+        Some(ScopeSpec::Run) => run_changed.to_vec(),
+        Some(ScopeSpec::TestPaths) => {
+            if config.workspace.test_paths.is_empty() {
+                vec!["tests/**".to_string()]
+            } else {
+                config.workspace.test_paths.clone()
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_recommended_gate_menus(
+    wf: &yunta_domain::workflow::Workflow,
+    node_name: &str,
+) -> BTreeMap<GateId, BTreeSet<OptionId>> {
+    let mut out = BTreeMap::new();
+    for (nid, node) in &wf.nodes {
+        if let NodeKind::Gate(g) = &node.kind {
+            if g.recommended_by
+                .as_ref()
+                .is_some_and(|(_, rec)| rec.as_str() == node_name)
+            {
+                if let Ok(gid) = GateId::parse(nid.as_str()) {
+                    let opts: BTreeSet<OptionId> = g.options.iter().map(|o| o.id.clone()).collect();
+                    out.insert(gid, opts);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn latest_plan_and_spec(
+    engine: &Engine,
+    events: &[Event],
+) -> (Option<TasksDocument>, Option<SpecDocument>) {
+    latest_plan_and_spec_for_ref(engine, events, None)
+}
+
+/// Resolves the latest accepted [`TasksDocument`] (matching `plan_ref` such as
+/// `nodes.plan.tasks` when supplied) and latest [`SpecDocument`] from `events`.
+pub(crate) fn latest_plan_and_spec_for_ref(
+    engine: &Engine,
+    events: &[Event],
+    plan_ref: Option<&str>,
+) -> (Option<TasksDocument>, Option<SpecDocument>) {
+    let target_node_out = plan_ref.and_then(|r| {
+        let rest = r.trim().trim_end_matches('?').strip_prefix("nodes.")?;
+        rest.split_once('.')
+    });
+    let mut matched_plan = None;
+    let mut fallback_plan = None;
+    let mut spec = None;
+    for ev in events {
+        if let EventBody::DocumentAccepted {
+            node,
+            output,
+            doc_kind,
+            digest,
+            ..
+        } = &ev.body
+        {
+            match doc_kind {
+                DocumentKind::Tasks => {
+                    if let Ok(bytes) = engine.blobs().get(digest) {
+                        if let Ok(p) = serde_json::from_slice::<TasksDocument>(&bytes) {
+                            if let Some((ref_node, ref_out)) = target_node_out {
+                                if node.as_str() == ref_node && output.as_str() == ref_out {
+                                    matched_plan = Some(p.clone());
+                                }
+                            }
+                            fallback_plan = Some(p);
+                        }
+                    }
+                }
+                DocumentKind::Spec => {
+                    if let Ok(bytes) = engine.blobs().get(digest) {
+                        if let Ok(s) = serde_json::from_slice::<SpecDocument>(&bytes) {
+                            spec = Some(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (matched_plan.or(fallback_plan), spec)
+}
+
+/// Resolves declared `context:` reads on a node into formatted markdown sections, spilling
+/// oversized payloads into the blob store and citing their `sha256:` digest.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_context_reads(
+    engine: &Engine,
+    run_id: &RunId,
+    state: &RunState,
+    events: &[Event],
+    checked: &CheckedWorkflow,
+    tree: &Path,
+    reads: &[ReadSpec],
+    current_task: Option<&TaskItem>,
+) -> String {
+    if reads.is_empty() {
+        return String::new();
+    }
+    let env = value_env_for_task(state, checked, current_task);
+    let inline_budget =
+        usize::try_from(state.config.limits.inline_context.0).unwrap_or(DEFAULT_INLINE_LIMIT_BYTES);
+    let mut out = String::new();
+
+    for spec in reads {
+        if let Some(cond) = &spec.when {
+            if !matches!(eval_expr(cond, &env), Ok(Some(ExprValue::Bool(true)))) {
+                continue;
+            }
+        }
+        let (title, raw_content) = match &spec.kind {
+            ReadKind::Changes => {
+                let diff = if tree.join(".git").exists() && !state.base_sha.is_empty() {
+                    engine
+                        .workspace()
+                        .git()
+                        .diff_unified(tree, &state.base_sha, None)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                if diff.trim().is_empty() {
+                    continue;
+                }
+                ("Changes (diff against base)".to_string(), diff)
+            }
+            ReadKind::File { path, .. } => {
+                if !is_safe_tree_relative_path(path) {
+                    continue;
+                }
+                let Ok(content) = tokio::fs::read_to_string(tree.join(path)).await else {
+                    continue;
+                };
+                (format!("File `{path}`"), content)
+            }
+            ReadKind::Files { glob, .. } => {
+                let Ok(g) = globset::GlobBuilder::new(glob)
+                    .literal_separator(true)
+                    .build()
+                else {
+                    continue;
+                };
+                let matcher = g.compile_matcher();
+                let mut matched = Vec::new();
+                collect_glob_files(tree, tree, &matcher, &mut matched);
+                if matched.is_empty() {
+                    continue;
+                }
+                let mut combined = String::new();
+                for rel in matched {
+                    if let Ok(text) = tokio::fs::read_to_string(tree.join(&rel)).await {
+                        combined.push_str(&format!("--- {rel} ---\n{text}\n"));
+                    }
+                }
+                (format!("Files matching `{glob}`"), combined)
+            }
+            ReadKind::NodeOutput { node, output, .. } => {
+                let path = NodePath::from_node(node);
+                let Some(ns) = state.nodes.get(&path) else {
+                    continue;
+                };
+                // Prefer stored document content from `BlobStore` over summary output metadata
+                // so downstream `context: [nodes.<id>.<doc>]` receives the real document body.
+                let text = if let Some(digest) = ns.documents.get(output) {
+                    engine
+                        .blobs()
+                        .get(digest)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_default()
+                } else if let Some(val) = ns.outputs.get(output) {
+                    serde_json::to_string_pretty(val).unwrap_or_default()
+                } else {
+                    continue;
+                };
+                (format!("Output `nodes.{node}.{output}`"), text)
+            }
+            ReadKind::Input { name, .. } => {
+                let Some(val) = state.inputs.get(name.as_str()) else {
+                    continue;
+                };
+                (format!("Input `{name}`"), val.clone())
+            }
+            ReadKind::Findings => {
+                let rt = engine.runtime_handle();
+                let items = crate::exec_loop::closing::collect_findings_json(&rt, run_id, false);
+                if items.is_empty() {
+                    continue;
+                }
+                (
+                    "Open Findings".to_string(),
+                    serde_json::to_string_pretty(&items).unwrap_or_default(),
+                )
+            }
+            ReadKind::Failure => {
+                let last_fail = events.iter().rev().find_map(|e| match &e.body {
+                    EventBody::NodeFailed { node, failure, .. } => {
+                        let detail = serde_json::to_string(failure).unwrap_or_default();
+                        Some(format!(
+                            "node `{node}` failed ({}): {detail}",
+                            failure.kind().as_str()
+                        ))
+                    }
+                    _ => None,
+                });
+                let Some(fail_str) = last_fail else {
+                    continue;
+                };
+                ("Last Failure".to_string(), fail_str)
+            }
+            ReadKind::Command(cmd_name) => {
+                let Some(cmd_def) = state.config.commands.get(cmd_name) else {
+                    continue;
+                };
+                let short_run = short_run_id(run_id);
+                let nonce = next_temp_nonce();
+                let sess_dir = engine
+                    .data_dir()
+                    .join("r")
+                    .join(short_run)
+                    .join(format!("ctx-cmd-{nonce}"));
+                let Ok(conf) = build_command_confinement(&CommandConfinementInput {
+                    tree,
+                    project_root: engine.project_root(),
+                    data_dir: engine.data_dir(),
+                    session_dir: &sess_dir,
+                    session_mark: &format!("ctx-{short_run}-{nonce}"),
+                    step_id: Some("context-command"),
+                    writable_tree: false,
+                    config: &state.config,
+                    secrets: &BTreeMap::new(),
+                    proxy: None,
+                    external_sandbox: engine.is_external_sandbox(),
+                    helper_binary: super::confinement::resolve_helper_binary(),
+                }) else {
+                    continue;
+                };
+                let redactor = yunta_sandbox::env::SecretRedactor::default();
+                let Ok(outcome) = run_confined_command(
+                    &conf,
+                    &cmd_def.cmd,
+                    &format!("ctx-{short_run}-{nonce}"),
+                    Duration::from_secs(DEFAULT_CMD_TIMEOUT_SECS),
+                    effective_inline_limit(&state.config),
+                    &redactor,
+                )
+                .await
+                else {
+                    continue;
+                };
+                (
+                    format!("Command `{cmd_name}`"),
+                    format!("{}\n{}", outcome.stdout, outcome.stderr),
+                )
+            }
+        };
+
+        if raw_content.len() > inline_budget {
+            let preview: String = raw_content.chars().take(inline_budget / 2).collect();
+            let ref_note = engine
+                .blobs()
+                .put(raw_content.as_bytes(), MAX_STORED_OUTPUT_BYTES)
+                .map(|d| format!("Full content stored at digest `{d}`; inspect with `read`."))
+                .unwrap_or_else(|_| "Content truncated to inline context limit.".to_string());
+            out.push_str(&format!("#### {title}\n{preview}\n\n[{ref_note}]\n\n"));
+        } else {
+            out.push_str(&format!("#### {title}\n{raw_content}\n\n"));
+        }
+    }
+    out
+}
+
+fn collect_glob_files(
+    root: &Path,
+    dir: &Path,
+    matcher: &globset::GlobMatcher,
+    out: &mut Vec<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".git" || name == ".yunta" || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_glob_files(root, &path, matcher, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if matcher.is_match(&rel_s) {
+                    out.push(rel_s);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves and loads declared workflow skills for a node visit, respecting `when` conditions.
+pub(crate) fn load_node_skills(
+    engine: &Engine,
+    state: &RunState,
+    checked: &CheckedWorkflow,
+    skill_refs: &[SkillRef],
+    current_task: Option<&TaskItem>,
+) -> Vec<SkillSpec> {
+    if skill_refs.is_empty() {
+        return Vec::new();
+    }
+    let env = value_env_for_task(state, checked, current_task);
+
+    let host_home = host_home_dir();
+    let mut search_dirs: Vec<PathBuf> = vec![engine.project_root().join(".yunta").join("skills")];
+    for p in &state.config.skills_paths {
+        search_dirs.push(expand_home_path(p, &host_home));
+    }
+    let pack_roots: Vec<PathBuf> = vec![
+        engine.project_root().join(".yunta").join("packs"),
+        engine.project_root().join("packs"),
+        host_home.join(".yunta").join("packs"),
+    ];
+
+    let mut out = Vec::new();
+    for sk in skill_refs {
+        if let Some(cond) = &sk.when {
+            if !matches!(eval_expr(cond, &env), Ok(Some(ExprValue::Bool(true)))) {
+                continue;
+            }
+        }
+        let name = sk.name.as_str();
+        let found = search_dirs
+            .iter()
+            .find_map(|dir| read_skill_from_dir(dir, name))
+            .or_else(|| {
+                let (pack_ns, skill_name) = name.split_once('/')?;
+                for root in &pack_roots {
+                    if let Some(content) =
+                        read_skill_from_dir(&root.join(pack_ns).join("skills"), skill_name)
+                    {
+                        return Some(content);
+                    }
+                    let Ok(entries) = std::fs::read_dir(root) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let pdir = entry.path();
+                        if !pdir.is_dir() {
+                            continue;
+                        }
+                        if pack_dir_matches_namespace(&pdir, pack_ns) {
+                            if let Some(content) =
+                                read_skill_from_dir(&pdir.join("skills"), skill_name)
+                            {
+                                return Some(content);
+                            }
+                        }
+                    }
+                }
+                None
+            });
+        if let Some(content) = found {
+            out.push(SkillSpec {
+                name: name.to_string(),
+                content,
+                loads: SkillLoadMode::Run,
+            });
+        }
+    }
+    out
+}
+
+fn read_skill_from_dir(dir: &Path, name: &str) -> Option<String> {
+    let nested = dir.join(name).join("SKILL.md");
+    if let Ok(content) = std::fs::read_to_string(&nested) {
+        return Some(content);
+    }
+    let flat = dir.join(format!("{name}.md"));
+    if let Ok(content) = std::fs::read_to_string(&flat) {
+        return Some(content);
+    }
+    None
+}
+
+fn pack_dir_matches_namespace(pack_dir: &Path, ns: &str) -> bool {
+    if pack_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == ns)
+    {
+        return true;
+    }
+    let manifest = pack_dir.join("pack.yaml");
+    let Ok(raw) = std::fs::read_to_string(manifest) else {
+        return false;
+    };
+    raw.lines().any(|line| {
+        let t = line.trim();
+        t.strip_prefix("publisher:")
+            .or_else(|| t.strip_prefix("name:"))
+            .is_some_and(|v| v.trim().trim_matches(['"', '\'']) == ns)
+    })
+}
+
+/// Collects previously resolved person decisions and approved scope expansions for `node`
+/// so a visit re-entering after a parked decision (`ask`, `scope`, `contest`, `reopen`)
+/// carries the person's exact answers and granted paths.
+pub(crate) fn collect_resolved_parked_context(
+    engine: &Engine,
+    events: &[Event],
+    node: &NodePath,
+) -> (Vec<String>, Vec<String>) {
+    let mut dec_meta: BTreeMap<
+        yunta_domain::id::DecisionId,
+        (
+            yunta_domain::event::DecisionKind,
+            NodePath,
+            Option<yunta_domain::id::SessionId>,
+        ),
+    > = BTreeMap::new();
+    let mut session_requested_scope: BTreeMap<yunta_domain::id::SessionId, VecDeque<Vec<String>>> =
+        BTreeMap::new();
+    let mut session_nodes: BTreeMap<yunta_domain::id::SessionId, NodePath> = BTreeMap::new();
+    let mut granted_scope = Vec::new();
+    let mut resolutions = Vec::new();
+
+    for ev in events {
+        match &ev.body {
+            EventBody::SessionOpened {
+                session,
+                node: snode,
+                ..
+            } => {
+                session_nodes.insert(session.clone(), snode.clone());
+            }
+            EventBody::ScopeRequested { session, paths, .. } => {
+                session_requested_scope
+                    .entry(session.clone())
+                    .or_default()
+                    .push_back(paths.clone());
+            }
+            EventBody::ScopeDecided {
+                session, granted, ..
+            } => {
+                let popped = session_requested_scope
+                    .get_mut(session)
+                    .and_then(VecDeque::pop_front);
+                if *granted && session_nodes.get(session) == Some(node) {
+                    if let Some(paths) = popped {
+                        granted_scope.extend(paths);
+                    }
+                }
+            }
+            EventBody::DecisionOpened {
+                decision,
+                decision_kind,
+                node: dnode,
+                parked_session,
+                ..
+            } => {
+                dec_meta.insert(
+                    decision.clone(),
+                    (*decision_kind, dnode.clone(), parked_session.clone()),
+                );
+            }
+            EventBody::DecisionResolved {
+                decision,
+                option,
+                text,
+                ..
+            } => {
+                if let Some((kind, dnode, parked_sess)) = dec_meta.get(decision) {
+                    let belongs = dnode == node
+                        || parked_sess.as_ref().and_then(|s| session_nodes.get(s)) == Some(node);
+                    if belongs
+                        && matches!(
+                            kind,
+                            yunta_domain::event::DecisionKind::Questions
+                                | yunta_domain::event::DecisionKind::Scope
+                                | yunta_domain::event::DecisionKind::Contest
+                                | yunta_domain::event::DecisionKind::JudgeChange
+                                | yunta_domain::event::DecisionKind::Reopen
+                        )
+                    {
+                        let txt = text
+                            .as_ref()
+                            .and_then(|d| engine.blobs().get(d).ok())
+                            .and_then(|b| String::from_utf8(b).ok())
+                            .filter(|s| !s.trim().is_empty());
+                        let kind_label = match kind {
+                            yunta_domain::event::DecisionKind::Questions => "questions",
+                            yunta_domain::event::DecisionKind::Scope => "scope",
+                            yunta_domain::event::DecisionKind::Contest => "contest",
+                            yunta_domain::event::DecisionKind::JudgeChange => "judge_change",
+                            yunta_domain::event::DecisionKind::Reopen => "reopen",
+                            yunta_domain::event::DecisionKind::Gate => "gate",
+                            yunta_domain::event::DecisionKind::Failure => "failure",
+                            yunta_domain::event::DecisionKind::Cap => "cap",
+                        };
+                        let summary = match txt {
+                            Some(t) => format!(
+                                "Decision `{}` ({kind_label}) resolved as `{option}`: {t}",
+                                decision.as_str()
+                            ),
+                            None => format!(
+                                "Decision `{}` ({kind_label}) resolved as `{option}`",
+                                decision.as_str()
+                            ),
+                        };
+                        resolutions.push(summary);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (granted_scope, resolutions)
+}
+
+pub(crate) fn collect_carried_notes(
+    engine: &Engine,
+    events: &[Event],
+    node: &NodePath,
+    task_id: Option<&TaskId>,
+) -> Vec<CarriedNoteInfo> {
+    let (plan, spec) = latest_plan_and_spec(engine, events);
+    let mut proof_files = BTreeMap::new();
+    if let Some(s) = &spec {
+        for ts in s.tasks.values() {
+            for f in &ts.files {
+                proof_files.insert(f.path.clone(), f.content.clone());
+            }
+        }
+    }
+
+    let mut notes_by_dec: BTreeMap<
+        yunta_domain::id::DecisionId,
+        BTreeMap<NoteKey, yunta_domain::id::Digest>,
+    > = BTreeMap::new();
+    let mut answered: BTreeSet<NoteKey> = BTreeSet::new();
+    let mut routed_decisions: Vec<yunta_domain::id::DecisionId> = Vec::new();
+    let mut dec_menus: BTreeMap<
+        yunta_domain::id::DecisionId,
+        Vec<yunta_domain::event::DecisionOption>,
+    > = BTreeMap::new();
+
+    for ev in events {
+        match &ev.body {
+            EventBody::DecisionOpened { decision, menu, .. } => {
+                dec_menus.insert(decision.clone(), menu.clone());
+            }
+            EventBody::DecisionNoted {
+                decision,
+                part,
+                passage,
+                text,
+            } => {
+                let key = NoteKey {
+                    decision: decision.clone(),
+                    part: part.clone(),
+                    passage: *passage,
+                    author: ev.actor.id.clone(),
+                };
+                let map = notes_by_dec.entry(decision.clone()).or_default();
+                if let Some(d) = text {
+                    map.insert(key, d.clone());
+                } else {
+                    map.remove(&key);
+                }
+            }
+            EventBody::DecisionResolved {
+                decision, option, ..
+            } => {
+                let to_node = dec_menus
+                    .get(decision)
+                    .and_then(|m| m.iter().find(|o| &o.id == option))
+                    .and_then(|o| o.to.as_ref());
+                if to_node == Some(node) || (to_node.is_none() && task_id.is_some()) {
+                    routed_decisions.push(decision.clone());
+                }
+            }
+            EventBody::NoteAnswered { note, .. } => {
+                answered.insert(note.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for dec_id in routed_decisions {
+        let diff_files = decision_diff_files(&dec_id, events, engine.blobs().as_ref());
+        if let Some(notes) = notes_by_dec.get(&dec_id) {
+            for (key, digest) in notes {
+                if answered.contains(key) {
+                    continue;
+                }
+                if let Some(tid) = task_id {
+                    let part_task = crate::notes::task_of_part(&key.part, plan.as_ref());
+                    if part_task.as_ref() != Some(tid) {
+                        continue;
+                    }
+                }
+                let text = engine
+                    .blobs()
+                    .get(digest)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default();
+                let excerpt = extract_passage(
+                    &key.part,
+                    key.passage,
+                    plan.as_ref(),
+                    &proof_files,
+                    &diff_files,
+                )
+                .ok()
+                .filter(|lines| !lines.is_empty())
+                .map(|lines| {
+                    lines
+                        .into_iter()
+                        .map(|(n, l)| format!("{n:>4} | {l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                idx += 1;
+                out.push(CarriedNoteInfo {
+                    index: idx,
+                    key: key.clone(),
+                    part: key.part.to_string(),
+                    text,
+                    excerpt,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn collect_note_answers_from_log(
+    engine: &Engine,
+    run_id: &RunId,
+) -> BTreeMap<NoteKey, Vec<NoteAnswerView>> {
+    let mut answers: BTreeMap<NoteKey, Vec<NoteAnswerView>> = BTreeMap::new();
+    let Ok(events) = engine.events_for_run(run_id) else {
+        return answers;
+    };
+    for ev in &events {
+        if let EventBody::NoteAnswered {
+            note,
+            session,
+            task,
+            followed,
+            text,
+        } = &ev.body
+        {
+            let txt = engine
+                .blobs()
+                .get(text)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
+            answers
+                .entry(note.clone())
+                .or_default()
+                .push(NoteAnswerView {
+                    session_id: session.clone(),
+                    task_id: task.as_ref().map(ToString::to_string),
+                    followed: *followed,
+                    text: txt,
+                    commit: None,
+                    work_not_kept: false,
+                });
+        }
+    }
+    answers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_domain::config::ProviderConfig;
+
+    #[test]
+    fn custom_acp_provider_uses_clean_generic_declaration_without_antigravity_leak() {
+        let mut cfg = Config::default();
+        let pid = ProviderId::parse("my-acp").expect("provider id");
+        cfg.providers.insert(
+            pid.clone(),
+            ProviderConfig {
+                cli: None,
+                acp: vec!["my-agent".to_string(), "--acp".to_string()],
+                command: Vec::new(),
+                hosts: vec!["api.example.com".to_string()],
+                env: BTreeMap::new(),
+                secrets: Vec::new(),
+            },
+        );
+        let resolved = resolve_single_runner("custom", &pid, None, &cfg);
+        assert_eq!(resolved.kind, ProviderKind::Acp);
+        assert_eq!(resolved.declaration.id, "my-acp");
+        assert_eq!(resolved.declaration.binary, "my-agent");
+        assert_eq!(resolved.extra_args, vec!["--acp"]);
+        assert!(resolved.declaration.default_args.is_empty());
+        assert_eq!(resolved.declaration.hosts, vec!["api.example.com"]);
+        assert!(resolved.declaration.readable.is_empty());
+        assert!(resolved.declaration.state.is_empty());
+        assert!(resolved.declaration.protected.is_empty());
+        assert!(!resolved.declaration.loopback_ipc);
+    }
+}

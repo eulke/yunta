@@ -9,20 +9,24 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::ConfinedChild;
+use yunta_sandbox::process::{
+    spawn_watchdog, ActivityTracker, ConfinedChild, WATCHDOG_SAMPLE_INTERVAL_MS,
+};
 
 use crate::declaration::{CapabilitySet, ProviderKind};
 use crate::port::{
-    classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker, ProviderError,
-    ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent, SessionFailureCause,
-    SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, watchdog_violation_to_cause, BoxFuture,
+    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
+    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
 
@@ -51,12 +55,14 @@ struct ClaudeControl {
     resume_handle: Arc<Mutex<Option<String>>>,
     current_turn_id: Arc<Mutex<String>>,
     next_req_id: Arc<Mutex<u64>>,
+    activity: ActivityTracker,
     closed: Arc<Mutex<bool>>,
 }
 
 impl SessionControl for ClaudeControl {
     fn send(&self, turn: Turn) -> BoxFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
+            self.activity.touch();
             if let Ok(mut tid) = self.current_turn_id.lock() {
                 *tid = turn.id;
             }
@@ -127,14 +133,17 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         "stream-json".to_string(),
         "--output-format".to_string(),
         "stream-json".to_string(),
+        "--include-partial-messages".to_string(),
         "--verbose".to_string(),
         "--permission-prompt-tool".to_string(),
         "stdio".to_string(),
         "--permission-mode".to_string(),
         "default".to_string(),
-        "--setting-sources".to_string(),
-        String::new(),
     ];
+    if !spec.load_person_config {
+        args.push("--setting-sources".to_string());
+        args.push(String::new());
+    }
 
     if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
         let mcp_cfg_path = spec.session_dir.join("claude-mcp.json");
@@ -213,8 +222,42 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     let turn_id_arc = Arc::new(Mutex::new(String::from("turn-0")));
     let next_req_arc = Arc::new(Mutex::new(1u64));
     let closed_arc = Arc::new(Mutex::new(false));
+    let terminal_emitted_arc = Arc::new(AtomicBool::new(false));
+    let activity = ActivityTracker::new();
 
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+
+    let (mut wd_handle, wd_rx) = spawn_watchdog(
+        spec.session_id.clone(),
+        spec.confinement.limits.clone(),
+        activity.clone(),
+        Duration::from_millis(WATCHDOG_SAMPLE_INTERVAL_MS),
+    );
+    let child_wd = Arc::clone(&child_arc);
+    let stdin_wd = Arc::clone(&stdin_arc);
+    let term_wd = Arc::clone(&terminal_emitted_arc);
+    let tx_wd = tx.clone();
+    tokio::spawn(async move {
+        if let Ok(violation) = wd_rx.await {
+            let cause = watchdog_violation_to_cause(violation);
+            if !term_wd.swap(true, Ordering::SeqCst) {
+                {
+                    let mut stdin_guard = stdin_wd.lock().await;
+                    stdin_guard.take();
+                }
+                {
+                    let mut child_guard = child_wd.lock().await;
+                    if let Some(mut c) = child_guard.take() {
+                        c.terminate_and_sweep().await;
+                    }
+                }
+                // best-effort: notify engine of watchdog termination.
+                let _ = tx_wd
+                    .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                    .await;
+            }
+        }
+    });
 
     let stderr_handle = tokio::spawn(async move {
         let mut buf = Vec::new();
@@ -234,6 +277,8 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     let resume_bg = Arc::clone(&resume_arc);
     let turn_id_bg = Arc::clone(&turn_id_arc);
     let closed_bg = Arc::clone(&closed_arc);
+    let terminal_bg = Arc::clone(&terminal_emitted_arc);
+    let activity_bg = activity.clone();
     let policy = Arc::clone(&spec.policy);
     let redactor = spec.redactor.clone();
 
@@ -241,9 +286,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         let mut lines = BufReader::new(stdout).lines();
         let mut pending_writes: HashMap<String, PathBuf> = HashMap::new();
         let mut turn_text = String::new();
-        let mut terminal_emitted = false;
+        let mut streamed_in_message = false;
+        let mut turn_usage_emitted = Usage::default();
 
         while let Ok(Some(line)) = lines.next_line().await {
+            activity_bg.touch();
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -309,14 +356,18 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         for item in content {
                             match item.get("type").and_then(Value::as_str) {
                                 Some("text") => {
-                                    if let Some(text) = item.get("text").and_then(Value::as_str) {
-                                        turn_text.push_str(text);
-                                        // best-effort: deliver voice delta.
-                                        let _ = tx
-                                            .send(SessionEvent::Voice {
-                                                delta: redactor.redact(text),
-                                            })
-                                            .await;
+                                    // Deduplicate text already delivered via `stream_event` deltas.
+                                    if !streamed_in_message {
+                                        if let Some(text) = item.get("text").and_then(Value::as_str)
+                                        {
+                                            turn_text.push_str(text);
+                                            // best-effort: deliver voice delta.
+                                            let _ = tx
+                                                .send(SessionEvent::Voice {
+                                                    delta: redactor.redact(text),
+                                                })
+                                                .await;
+                                        }
                                     }
                                 }
                                 Some("tool_use") => {
@@ -349,20 +400,33 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                             }
                         }
                     }
+                    streamed_in_message = false;
                     if let Some(usage) =
                         parse_claude_usage(val.get("message").and_then(|m| m.get("usage")), None)
                     {
-                        // best-effort: emit mid-turn usage.
-                        let _ = tx.send(SessionEvent::Usage(usage)).await;
+                        if !usage.is_zero() {
+                            turn_usage_emitted.saturating_add_assign(usage);
+                            // best-effort: emit mid-turn usage delta.
+                            let _ = tx.send(SessionEvent::Usage(usage)).await;
+                        }
                     }
                 }
                 "stream_event" => {
+                    let ev_type = val
+                        .get("event")
+                        .and_then(|e| e.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if ev_type == "message_start" {
+                        streamed_in_message = false;
+                    }
                     if let Some(text) = val
                         .get("event")
                         .and_then(|e| e.get("delta"))
                         .and_then(|d| d.get("text"))
                         .and_then(Value::as_str)
                     {
+                        streamed_in_message = true;
                         turn_text.push_str(text);
                         // best-effort: deliver streaming voice delta.
                         let _ = tx
@@ -408,17 +472,27 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                     }
                 }
                 "result" => {
+                    streamed_in_message = false;
                     let is_error = val
                         .get("is_error")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     let subtype = val.get("subtype").and_then(Value::as_str).unwrap_or("");
                     let cost = val.get("total_cost_usd").and_then(Value::as_f64);
-                    let usage = parse_claude_usage(val.get("usage"), cost);
-                    if let Some(u) = usage {
-                        // best-effort: emit final turn usage.
-                        let _ = tx.send(SessionEvent::Usage(u)).await;
+                    let result_usage = parse_claude_usage(val.get("usage"), cost);
+                    if let Some(total_u) = result_usage {
+                        // Emit only the uncounted remainder so `assistant` + `result` never double-count.
+                        let mut emitted_so_far = turn_usage_emitted;
+                        let remainder = total_u.delta_from(&mut emitted_so_far);
+                        if !remainder.is_zero() {
+                            // best-effort: emit final turn usage remainder.
+                            let _ = tx.send(SessionEvent::Usage(remainder)).await;
+                        }
                     }
+                    let reported_turn_usage = result_usage
+                        .or_else(|| (!turn_usage_emitted.is_zero()).then_some(turn_usage_emitted));
+                    turn_usage_emitted = Usage::default();
+
                     let result_str = val
                         .get("result")
                         .and_then(Value::as_str)
@@ -443,7 +517,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 stop_reason: StopReason::Error {
                                     message: msg.clone(),
                                 },
-                                usage,
+                                usage: reported_turn_usage,
                                 response_text: std::mem::take(&mut turn_text),
                             })
                             .await;
@@ -452,16 +526,20 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                             SessionFailureCause::QuotaExhausted { .. }
                                 | SessionFailureCause::Limit { .. }
                                 | SessionFailureCause::RefusedAuthentication { .. }
-                        ) {
-                            terminal_emitted = true;
+                        ) && !terminal_bg.swap(true, Ordering::SeqCst)
+                        {
                             // best-effort: emit terminal failure classification.
                             let _ = tx
                                 .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
                                 .await;
                         }
                     } else {
+                        let stop_reason_field =
+                            val.get("stop_reason").and_then(Value::as_str).unwrap_or("");
                         let stop_reason = if subtype == "interrupted" || subtype == "cancelled" {
                             StopReason::Interrupted
+                        } else if subtype == "max_tokens" || stop_reason_field == "max_tokens" {
+                            StopReason::MaxTokens
                         } else {
                             StopReason::EndTurn
                         };
@@ -470,7 +548,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                             .send(SessionEvent::TurnEnded {
                                 turn_id,
                                 stop_reason,
-                                usage,
+                                usage: reported_turn_usage,
                                 response_text: std::mem::take(&mut turn_text),
                             })
                             .await;
@@ -479,6 +557,8 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                 _ => {}
             }
         }
+
+        wd_handle.stop();
 
         // Wait for process exit and emit terminal SessionEvent::Ended if not already sent.
         let exit_code = {
@@ -491,25 +571,12 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         };
         let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
 
-        if !terminal_emitted {
+        if !terminal_bg.swap(true, Ordering::SeqCst) {
             let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
             let end = if was_closed || exit_code == Some(0) {
                 SessionEnd::Clean
-            } else if !stderr_tail.is_empty() {
-                let classified = classify_provider_error(&stderr_tail);
-                if matches!(classified, SessionFailureCause::ProtocolError { .. }) {
-                    SessionEnd::Failed(SessionFailureCause::Died {
-                        exit_code,
-                        stderr_tail,
-                    })
-                } else {
-                    SessionEnd::Failed(classified)
-                }
             } else {
-                SessionEnd::Failed(SessionFailureCause::Died {
-                    exit_code,
-                    stderr_tail,
-                })
+                SessionEnd::Failed(classify_exit_failure(exit_code, stderr_tail))
             };
             // best-effort: emit final session end event.
             let _ = tx.send(SessionEvent::Ended(end)).await;
@@ -522,6 +589,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         resume_handle: resume_arc,
         current_turn_id: turn_id_arc,
         next_req_id: next_req_arc,
+        activity,
         closed: closed_arc,
     });
 
@@ -691,22 +759,26 @@ fn extract_write_path(input: Option<&Value>) -> Option<PathBuf> {
 
 fn parse_claude_usage(usage_val: Option<&Value>, cost_usd: Option<f64>) -> Option<Usage> {
     let obj = usage_val?;
-    Some(Usage {
-        input_tokens: obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
-        output_tokens: obj
-            .get("output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        cache_read_tokens: obj
-            .get("cache_read_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-        cache_write_tokens: obj
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+    let uncached_input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output = obj
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = obj
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = obj
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(Usage::from_counters(
+        uncached_input,
+        cache_write,
+        cache_read,
+        output,
         cost_usd,
-    })
+    ))
 }
 
 async fn write_ndjson(

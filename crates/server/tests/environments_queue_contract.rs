@@ -95,6 +95,9 @@ async fn setup_server() -> (
     let clock: Clock = Arc::new(|| Timestamp::from_millis(1_730_000_000_000));
     let sock = data.join("daemon.sock");
     let engine = Arc::new(Engine::open(project, person, data, forge.clone(), clock, true).unwrap());
+    engine.set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
     let dispatcher = Arc::new(Dispatcher::new(engine, sock, "0.1.0".into()));
     let created = dispatcher
         .tokens()

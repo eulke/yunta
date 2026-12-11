@@ -10,10 +10,10 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-contract` | Session rules, refusals, per-node run tools, contract compiler, and document schema publisher | `domain` |
 | `yunta-store` | `EventStore`/`BlobStore` traits, SQLite & Postgres logs, S3 presigned blobs, projections, outbox, cursors, metrics, learning, backups | `domain` |
 | `yunta-sandbox` | `Confinement`, macOS Seatbelt & Linux `bwrap`, probe, hardlink audit, egress proxy, env, redactor, process cleanup, Compose envs | `domain` |
-| `yunta-providers` | Provider profiles (`claude`, `codex`, `antigravity`), skills, symlink-safe policy broker, error classifier, and persistent drivers | `domain`, `contract`, `sandbox` |
+| `yunta-providers` | Provider profiles (`claude`, `codex`, `antigravity`), skills, symlink-safe policy broker, error classifier, and persistent drivers | `domain`, `sandbox` |
 | `yunta-workspace` | Hermetic git wrapper, worktree lease table, run/task/judgment trees, `--with-changes`, and `gc` | `domain`, `sandbox` |
 | `yunta-exec` | Output distillation, confined commands, 4-phase criterion judging, and immutable-to-volatile prompt compilation | `domain`, `contract`, `sandbox`, `providers`, `workspace` |
-| `yunta-forge` | Pure `ForgePort` trait, PR state records, and in-memory double (no subprocess spawning) | `domain` |
+| `yunta-forge` | `ForgePort` trait, real `GitHubForge` HTTP/ETag client, `UnconfiguredForge` production fallback, and `InMemoryForge` test double | nothing in workspace |
 | `yunta-protocol` | JSON-RPC 2.0 framing, `ErrorCode`/`ProtocolError`, 106 methods, RBAC `Role::can_invoke`, views, `methods.json` (`wasm32`) | `domain` |
 | `yunta-engine` | Run engine, gate notes, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning loop, receipts | `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/healthz`+`/metrics`+JWKS+gateway, tokens/RBAC, policy, audit, schedules, outbox, `VoiceRing` | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
@@ -28,7 +28,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-bridge-github` | GitHub issue/PR bridge (`events.since`/`ingestion.submit`, `surco-markdown`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
 | `yunta-bridge-jira` | Jira issue bridge (HMAC/JWT, `ingestion.submit`, ADF+Markdown, transitions, delegated `/yunta`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-bridge-slack` | Slack decision card and slash-command bridge with user allowlist over `Surface::Bridge` | `domain`, `protocol`, `client`, `render` |
-| `yunta-testkit` | Compiled protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), `TestToolServer`, and `DriverContract` | `domain`, `contract`, `sandbox`, `providers` |
+| `yunta-testkit` | Compiled protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `TestToolServer`, and `DriverContract` | `domain`, `sandbox`, `providers` |
 | `yunta` | CLI binary, TUI/MCP launch (local Unix or remote HTTP on Windows), daemon start/restore, and session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `ui`, `tui`, `mcp` |
 | `xtask` | `deps`, `smells`, `docs`, `schema`, `packs`, `quick`, `phase`, `canary`, and `.github/workflows/ci.yml` generator | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 

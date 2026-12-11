@@ -156,6 +156,41 @@ pub fn verify_write_target(
     writable_globs: &GlobSet,
     protected_paths: &[PathBuf],
 ) -> Result<PathBuf, String> {
+    verify_write_target_with_globs(tree, candidate, writable_globs, protected_paths, None)
+}
+
+/// Resolves `candidate` against `tree`, refusing symlink escapes outside `tree`,
+/// literal protected paths, and `protected_globs` before checking `writable_globs`.
+pub fn verify_write_target_with_globs(
+    tree: &Path,
+    candidate: &Path,
+    writable_globs: &GlobSet,
+    protected_paths: &[PathBuf],
+    protected_globs: Option<&GlobSet>,
+) -> Result<PathBuf, String> {
+    verify_write_target_full(
+        tree,
+        candidate,
+        writable_globs,
+        protected_paths,
+        protected_globs,
+        None,
+        None,
+    )
+}
+
+/// Resolves `candidate` against `tree`, refusing symlink escapes outside `tree`,
+/// literal protected paths, unconditional `protected_globs`, and `judge_globs`
+/// (unless explicitly matched by `approved_judge_globs`) before checking `writable_globs`.
+pub fn verify_write_target_full(
+    tree: &Path,
+    candidate: &Path,
+    writable_globs: &GlobSet,
+    protected_paths: &[PathBuf],
+    protected_globs: Option<&GlobSet>,
+    judge_globs: Option<&GlobSet>,
+    approved_judge_globs: Option<&GlobSet>,
+) -> Result<PathBuf, String> {
     let canon_tree = canonicalize_best_effort(tree);
     let raw = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -183,6 +218,25 @@ pub fn verify_write_target(
         }
     }
 
+    if let Some(pglobs) = protected_globs {
+        if pglobs.is_match(rel) {
+            return Err(format!(
+                "write target `{}` matches a protected path pattern",
+                rel.display()
+            ));
+        }
+    }
+
+    if let Some(jglobs) = judge_globs {
+        let approved = approved_judge_globs.is_some_and(|ag| ag.is_match(rel));
+        if jglobs.is_match(rel) && !approved {
+            return Err(format!(
+                "write target `{}` matches a protected judge pattern",
+                rel.display()
+            ));
+        }
+    }
+
     if !writable_globs.is_match(rel) {
         return Err(format!(
             "write target `{}` does not match any allowed writable glob",
@@ -191,6 +245,43 @@ pub fn verify_write_target(
     }
 
     Ok(canon_target)
+}
+
+/// Builds a protected [`GlobSet`] matching literal entries, directory subtrees (`entry/**`),
+/// and glob expressions using `literal_separator(true)`.
+pub fn compile_protected_globs(patterns: &[String]) -> Result<Option<GlobSet>, ProviderError> {
+    let mut builder = globset::GlobSetBuilder::new();
+    let mut added = false;
+    for raw in patterns {
+        let trimmed = raw.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            continue;
+        }
+        let glob = globset::GlobBuilder::new(trimmed)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| {
+                ProviderError::Protocol(format!("invalid protected glob `{trimmed}`: {e}"))
+            })?;
+        builder.add(glob);
+        added = true;
+        if !trimmed.ends_with("/**") {
+            let sub = format!("{}/**", trimmed.trim_end_matches('/'));
+            if let Ok(g) = globset::GlobBuilder::new(&sub)
+                .literal_separator(true)
+                .build()
+            {
+                builder.add(g);
+            }
+        }
+    }
+    if !added {
+        return Ok(None);
+    }
+    builder
+        .build()
+        .map(Some)
+        .map_err(|e| ProviderError::Protocol(format!("failed building protected globs: {e}")))
 }
 
 /// Builds a [`GlobSet`] using `literal_separator(true)` so `*` never crosses `/`.

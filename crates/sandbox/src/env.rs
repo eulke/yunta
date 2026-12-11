@@ -6,7 +6,9 @@
 //! secrets.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use yunta_domain::config::SecretSource;
 
 use crate::confinement::ProxyEndpoint;
 
@@ -189,6 +191,62 @@ impl SecretRedactor {
         }
         out
     }
+}
+
+/// Resolves a declared [`SecretSource`] (`env`, `file`, or `exec`) outside the box.
+///
+/// Trims trailing newlines from file and command outputs so tokens carry no accidental line breaks.
+pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
+    match source {
+        SecretSource::Env(var) => std::env::var(var)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("environment variable `{var}` is unset or empty")),
+        SecretSource::File(raw_path) => {
+            let expanded = expand_tilde(raw_path);
+            let content = std::fs::read_to_string(&expanded)
+                .map_err(|e| format!("cannot read secret file `{}`: {e}", expanded.display()))?;
+            let val = content.trim().to_string();
+            if val.is_empty() {
+                return Err(format!("secret file `{}` is empty", expanded.display()));
+            }
+            Ok(val)
+        }
+        SecretSource::Exec(argv) => {
+            let Some((prog, args)) = argv.split_first() else {
+                return Err("secret `exec` command is empty".to_string());
+            };
+            let output = std::process::Command::new(prog)
+                .args(args)
+                .output()
+                .map_err(|e| format!("cannot execute secret helper `{prog}`: {e}"))?;
+            if !output.status.success() {
+                let status_label = output
+                    .status
+                    .code()
+                    .map_or_else(|| "signal".to_string(), |c| c.to_string());
+                return Err(format!(
+                    "secret helper `{prog}` exited with status {status_label}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if val.is_empty() {
+                return Err(format!("secret helper `{prog}` produced empty output"));
+            }
+            Ok(val)
+        }
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
 }
 
 #[cfg(test)]

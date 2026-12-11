@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::check::CheckedWorkflow;
 use crate::document::DocumentKind;
 use crate::event::{
-    Actor, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody, RunOutcome,
-    RunStatus,
+    Actor, DeadlineKind, DecisionKind, DecisionOption, DecisionResolutionHow, Event, EventBody,
+    Failure, RunOutcome, RunStatus,
 };
 use crate::expr::{eval_expr, eval_fits, ExprValue, FitsOutcome, MapValueEnv};
 use crate::fold::RunState;
@@ -18,7 +18,7 @@ use crate::id::{
     DecisionId, Digest, GateId, NodeId, NodePath, OptionId, OutputName, RunId, Seq, StepId,
     StepKind, Timestamp,
 };
-use crate::workflow::{NodeKind, OutputType, ReadKind};
+use crate::workflow::{FailureRoute, NodeKind, OutputType, ReadKind};
 
 /// Closed set of pure steps returned by [`next`] for the engine to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,13 +65,28 @@ pub enum Step {
         visit: u32,
         menu: Vec<DecisionOption>,
         auto_answer: Option<(OptionId, DecisionResolutionHow)>,
+        discarded_auto: Option<String>,
     },
     ReopenGate {
         step: StepId,
         gate: GateId,
         from: OptionId,
         to: OptionId,
+        menu: Vec<DecisionOption>,
         auto_by_fit: bool,
+    },
+    RouteFailure {
+        step: StepId,
+        from: NodePath,
+        to: NodePath,
+        round: u32,
+        rule: String,
+    },
+    OpenFailureDecision {
+        step: StepId,
+        node: NodePath,
+        failure: Failure,
+        menu: Vec<DecisionOption>,
     },
     ResolveExpiredDecision {
         step: StepId,
@@ -133,7 +148,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
         return Vec::new();
     }
 
-    let env = value_env_from_state(state);
+    let env = value_env_from_state(state, plan);
 
     // 3. Evaluate `fits` on all standing gates before starting the next node.
     for (gid, standing) in &state.gates {
@@ -154,6 +169,9 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                             if later.to.is_some() {
                                 continue;
                             }
+                            if !option_requires_ok(later, &env) {
+                                continue;
+                            }
                             let eligible = match &later.fits {
                                 None => true,
                                 Some((_, le, _)) => {
@@ -163,7 +181,54 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                             if eligible {
                                 let auto_by_fit = !state.has_changes()
                                     && g.ask != Some(crate::config::AskPolicy::Always)
+                                    && plan.workflow.defaults.ask
+                                        != Some(crate::config::AskPolicy::Always)
                                     && state.config.default_ask != crate::config::AskPolicy::Always;
+                                let mut reopen_menu = Vec::with_capacity(g.options.len());
+                                for (idx, opt_item) in g.options.iter().enumerate() {
+                                    let is_earlier = idx < pos;
+                                    let is_from = idx == pos;
+                                    let requires_ok = option_requires_ok(opt_item, &env);
+                                    let fits_ok = match &opt_item.fits {
+                                        None => true,
+                                        Some((_, le, _)) => {
+                                            !matches!(eval_fits(le, &env), Ok(FitsOutcome::False))
+                                        }
+                                    };
+                                    let offered = idx > pos
+                                        && requires_ok
+                                        && fits_ok
+                                        && opt_item.to.is_none();
+                                    let withheld_reason = if is_earlier {
+                                        Some(
+                                            "earlier option cannot be reopened backward"
+                                                .to_string(),
+                                        )
+                                    } else if is_from {
+                                        Some("standing option no longer fits".to_string())
+                                    } else if !requires_ok {
+                                        Some("requires expression is false".to_string())
+                                    } else if !fits_ok {
+                                        Some("fits expression is false".to_string())
+                                    } else if opt_item.to.is_some() {
+                                        Some(
+                                            "route option not offered on fits reopening"
+                                                .to_string(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    reopen_menu.push(DecisionOption {
+                                        id: opt_item.id.clone(),
+                                        label: opt_item.label.clone(),
+                                        offered,
+                                        withheld_reason,
+                                        to: opt_item
+                                            .to
+                                            .as_ref()
+                                            .map(|(_, t)| NodePath::from_node(t)),
+                                    });
+                                }
                                 return vec![Step::ReopenGate {
                                     step: StepId::derive(
                                         &NodePath::from_node(&nid),
@@ -175,6 +240,7 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
                                     gate: gid.clone(),
                                     from: standing.clone(),
                                     to: later.id.clone(),
+                                    menu: reopen_menu,
                                     auto_by_fit,
                                 }];
                             }
@@ -187,6 +253,42 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
 
     // 4. Compute current active walk (excluding invariants, false `when`, inherited missing required reads).
     let active_walk = active_walk_from_state(state, plan, &env);
+
+    // 4b. Route any failed node according to its declared `on_failure` (or `defaults.on_failure`),
+    // unless a retry backoff deadline is currently pending.
+    let retry_wait_pending = state
+        .deadlines
+        .values()
+        .any(|(kind, _)| *kind == DeadlineKind::RetryWait);
+    if !retry_wait_pending {
+        for (path, ns) in &state.nodes {
+            if ns.in_flight {
+                continue;
+            }
+            let Some(failure) = &ns.last_failed else {
+                continue;
+            };
+            let Ok(nid) = NodeId::parse(path.as_str()) else {
+                continue;
+            };
+            let Some(node) = plan.workflow.nodes.get(&nid) else {
+                continue;
+            };
+            if let Some(step) = route_failed_node(
+                &nid,
+                path,
+                node,
+                ns,
+                failure,
+                state,
+                plan,
+                &active_walk,
+                &env,
+            ) {
+                return vec![step];
+            }
+        }
+    }
 
     // 5. Check standby nodes first when owed a visit by a route.
     for (nid, node) in &plan.workflow.nodes {
@@ -211,7 +313,10 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
 
     // 6. Find ready nodes in the active walk using the single "up to date" rule.
     let mut ready_steps = Vec::new();
-    let mut writer_scheduled = state.writer_lease_held_by.is_some();
+    let mut writer_scheduled = state
+        .writer_lease_held_by
+        .as_ref()
+        .is_some_and(|holder| state.nodes.get(holder).is_some_and(|ns| ns.in_flight));
 
     for nid in &plan.topo_order {
         if !active_walk.contains(nid) {
@@ -329,7 +434,9 @@ pub fn next(state: &RunState, plan: &CheckedWorkflow) -> Vec<Step> {
     }]
 }
 
-fn value_env_from_state(state: &RunState) -> MapValueEnv {
+/// Builds a [`MapValueEnv`] containing all run inputs, resolved gate choices,
+/// accepted node outputs, recommender-skipped absences, and open-finding counts.
+pub fn value_env_from_state(state: &RunState, plan: &CheckedWorkflow) -> MapValueEnv {
     let mut env = MapValueEnv::default();
     for (k, v) in &state.inputs {
         env.values
@@ -341,6 +448,16 @@ fn value_env_from_state(state: &RunState) -> MapValueEnv {
             ExprValue::Text(opt.as_str().to_string()),
         );
     }
+    for (nid, node) in &plan.workflow.nodes {
+        if is_recommender_skipped(nid, node, state, plan) {
+            for out_name in node.declared_outputs().keys() {
+                env.values.insert(
+                    format!("nodes.{}.{}", nid.as_str(), out_name.as_str()),
+                    ExprValue::Absent,
+                );
+            }
+        }
+    }
     for (path, ns) in &state.nodes {
         for (out_name, val) in &ns.outputs {
             let key = format!("nodes.{}.{}", path.as_str(), out_name.as_str());
@@ -350,7 +467,165 @@ fn value_env_from_state(state: &RunState) -> MapValueEnv {
         }
     }
     env.findings = state.open_findings.values().copied().collect();
+
+    // Mark outputs of nodes definitively excluded by `when == false` (or a required read of a
+    // definitively excluded node) as `ExprValue::Absent` in topological order so downstream
+    // `present(nodes.X.out?)` resolves to `false` instead of staying `NotYetKnown` forever.
+    let mut excluded: BTreeSet<NodeId> = BTreeSet::new();
+    for nid in &plan.topo_order {
+        let Some(node) = plan.workflow.nodes.get(nid) else {
+            continue;
+        };
+        if node.common.standby || node.is_invariant() {
+            continue;
+        }
+        let when_is_false = node.common.when.as_ref().is_some_and(|(_, expr, _)| {
+            matches!(eval_expr(expr, &env), Ok(Some(ExprValue::Bool(false))))
+        });
+        let req_dep_excluded = plan
+            .forward_deps
+            .get(nid)
+            .into_iter()
+            .flat_map(|s| s.iter())
+            .any(|dep| plan.has_required_read(nid, dep) && excluded.contains(dep));
+        if when_is_false || req_dep_excluded {
+            excluded.insert(nid.clone());
+            for out_name in node.declared_outputs().keys() {
+                env.values.insert(
+                    format!("nodes.{}.{}", nid.as_str(), out_name.as_str()),
+                    ExprValue::Absent,
+                );
+            }
+        }
+    }
     env
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_failed_node(
+    nid: &NodeId,
+    path: &NodePath,
+    node: &crate::workflow::Node,
+    ns: &crate::fold::NodeVisitState,
+    failure: &Failure,
+    state: &RunState,
+    plan: &CheckedWorkflow,
+    active_walk: &BTreeSet<NodeId>,
+    env: &MapValueEnv,
+) -> Option<Step> {
+    let key = failure.kind().as_str();
+    let route = node
+        .common
+        .on_failure
+        .get(key)
+        .or_else(|| node.common.on_failure.get("*"))
+        .or_else(|| plan.workflow.defaults.on_failure.get(key))
+        .or_else(|| plan.workflow.defaults.on_failure.get("*"))
+        .map(|(_, r)| r);
+
+    match route {
+        Some(FailureRoute::Retry { max }) if ns.consecutive_failures <= *max => {
+            if node.writes_tree() && state.writer_lease_held_by.is_some() {
+                return None;
+            }
+            Some(step_for_node(
+                nid,
+                node,
+                ns.visits + 1,
+                state,
+                plan,
+                active_walk,
+                env,
+            ))
+        }
+        Some(FailureRoute::To { target, max }) => {
+            let target_path = NodePath::from_node(target);
+            let used = state.nodes.get(&target_path).map_or(0, |s| s.route_rounds);
+            let target_reachable = active_walk.contains(target)
+                || plan
+                    .workflow
+                    .nodes
+                    .get(target)
+                    .is_some_and(|n| n.common.standby);
+            if used < *max && target_reachable {
+                return Some(Step::RouteFailure {
+                    step: StepId::derive(
+                        path,
+                        ns.visits.max(1),
+                        None,
+                        StepKind::Decision,
+                        u32::try_from(state.last_seq).unwrap_or(1),
+                    ),
+                    from: path.clone(),
+                    to: target_path,
+                    round: used + 1,
+                    rule: key.to_string(),
+                });
+            }
+            Some(open_failure_decision_step(
+                path,
+                ns,
+                failure,
+                state,
+                target_reachable.then_some(target),
+            ))
+        }
+        Some(FailureRoute::Retry { .. }) | Some(FailureRoute::Ask) | None => {
+            Some(open_failure_decision_step(path, ns, failure, state, None))
+        }
+    }
+}
+
+fn open_failure_decision_step(
+    path: &NodePath,
+    ns: &crate::fold::NodeVisitState,
+    failure: &Failure,
+    state: &RunState,
+    route_target: Option<&NodeId>,
+) -> Step {
+    let mut menu = Vec::new();
+    if let Ok(retry_id) = OptionId::parse("retry") {
+        menu.push(DecisionOption {
+            id: retry_id,
+            label: format!("Retry `{}`", path.as_str()),
+            offered: true,
+            withheld_reason: None,
+            to: None,
+        });
+    }
+    if let Some(target) = route_target {
+        let raw_id = format!("route-{}", target.as_str());
+        if let Ok(opt_id) = OptionId::parse(&raw_id) {
+            menu.push(DecisionOption {
+                id: opt_id,
+                label: format!("Route to `{}`", target.as_str()),
+                offered: true,
+                withheld_reason: None,
+                to: Some(NodePath::from_node(target)),
+            });
+        }
+    }
+    if let Ok(stop_id) = OptionId::parse("stop") {
+        menu.push(DecisionOption {
+            id: stop_id,
+            label: "Stop run".to_string(),
+            offered: true,
+            withheld_reason: None,
+            to: None,
+        });
+    }
+    Step::OpenFailureDecision {
+        step: StepId::derive(
+            path,
+            ns.visits.max(1),
+            None,
+            StepKind::Decision,
+            u32::try_from(state.last_seq).unwrap_or(1),
+        ),
+        node: path.clone(),
+        failure: failure.clone(),
+        menu,
+    }
 }
 
 fn json_to_expr_value(val: &serde_json::Value) -> Option<ExprValue> {
@@ -423,6 +698,13 @@ fn active_walk_from_state(
     in_walk
 }
 
+fn option_requires_ok(opt: &crate::workflow::GateOption, env: &MapValueEnv) -> bool {
+    match &opt.requires {
+        None => true,
+        Some((_, req, _)) => !matches!(eval_expr(req, env), Ok(Some(ExprValue::Bool(false)))),
+    }
+}
+
 fn is_recommender_skipped(
     nid: &NodeId,
     node: &crate::workflow::Node,
@@ -469,10 +751,13 @@ pub fn is_up_to_date(
     let Some(ns) = state.nodes.get(&path) else {
         return false;
     };
-    let (Some(started_seq), Some(_finished_seq)) = (ns.last_started_seq, ns.last_finished_seq)
+    let (Some(started_seq), Some(finished_seq)) = (ns.last_started_seq, ns.last_finished_seq)
     else {
         return false;
     };
+    if finished_seq < started_seq {
+        return false;
+    }
     if ns.in_flight || ns.owed_by_route || ns.last_failed.is_some() {
         return false;
     }
@@ -584,18 +869,45 @@ fn step_for_node(
             let settles_findings = g.shows.iter().any(|r| r.kind == ReadKind::Findings)
                 && !state.open_findings.is_empty();
 
-            let auto_answer = if !ask_always && !settles_findings {
-                GateId::parse(nid.as_str())
-                    .ok()
-                    .and_then(|gid| state.given_gates.get(&gid))
-                    .filter(|given| {
-                        menu.iter()
-                            .any(|m| m.id == **given && m.offered && m.to.is_none())
+            let candidate = GateId::parse(nid.as_str())
+                .ok()
+                .and_then(|gid| state.given_gates.get(&gid))
+                .map(|given| (given.clone(), DecisionResolutionHow::Start))
+                .or_else(|| {
+                    g.recommended_by.as_ref().and_then(|(_, rec_nid)| {
+                        extract_recommended_option(state, rec_nid, nid.as_str())
+                            .map(|opt| (opt, DecisionResolutionHow::Recommendation))
                     })
-                    .map(|given| (given.clone(), DecisionResolutionHow::Start))
-            } else {
-                None
-            };
+                });
+
+            let mut auto_answer = None;
+            let mut discarded_auto = None;
+            if let Some((cand_opt, how)) = candidate {
+                if ask_always {
+                    discarded_auto = Some(format!(
+                        "auto option `{cand_opt}` discarded because `ask: always` requires person confirmation"
+                    ));
+                } else if settles_findings {
+                    discarded_auto = Some(format!(
+                        "auto option `{cand_opt}` discarded because open findings require person confirmation"
+                    ));
+                } else if let Some(entry) = menu.iter().find(|m| m.id == cand_opt) {
+                    if !entry.offered {
+                        discarded_auto = Some(format!(
+                            "auto option `{cand_opt}` withheld: {}",
+                            entry.withheld_reason.as_deref().unwrap_or("not offered")
+                        ));
+                    } else if entry.to.is_some() {
+                        discarded_auto = Some(format!(
+                            "auto option `{cand_opt}` routes backward and requires person confirmation"
+                        ));
+                    } else {
+                        auto_answer = Some((cand_opt, how));
+                    }
+                } else {
+                    discarded_auto = Some(format!("auto option `{cand_opt}` is not in gate menu"));
+                }
+            }
 
             Step::OpenGate {
                 step: StepId::derive(&path, visit, None, StepKind::Decision, 1),
@@ -603,6 +915,7 @@ fn step_for_node(
                 visit,
                 menu,
                 auto_answer,
+                discarded_auto,
             }
         }
         NodeKind::Call(_) => Step::RunCommand {
@@ -611,6 +924,33 @@ fn step_for_node(
             visit,
         },
     }
+}
+
+/// Extracts a recommended [`OptionId`] for `gate_name` from a recommender node's
+/// accepted `recommendation` output in `state`.
+fn extract_recommended_option(
+    state: &RunState,
+    rec_nid: &NodeId,
+    gate_name: &str,
+) -> Option<OptionId> {
+    let ns = state.nodes.get(&NodePath::from_node(rec_nid))?;
+    for val in ns.outputs.values() {
+        let Some(gates) = val.get("gates").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let Some(entry) = gates.get(gate_name) else {
+            continue;
+        };
+        let opt_str = entry
+            .as_str()
+            .or_else(|| entry.get("option").and_then(serde_json::Value::as_str));
+        if let Some(raw) = opt_str {
+            if let Ok(opt) = OptionId::parse(raw) {
+                return Some(opt);
+            }
+        }
+    }
+    None
 }
 
 /// Scripted responses used by [`run_pure_driver`] to test workflows without processes or I/O.
@@ -724,6 +1064,7 @@ pub fn run_pure_driver(
                 visit,
                 menu,
                 auto_answer,
+                discarded_auto,
                 ..
             } => {
                 push(
@@ -751,7 +1092,7 @@ pub fn run_pure_driver(
                         commit: Some(state.head_commit.clone()),
                         expires_at: None,
                         parked_session: None,
-                        discarded_auto: None,
+                        discarded_auto,
                     },
                     &mut state,
                     &mut events,
@@ -795,7 +1136,7 @@ pub fn run_pure_driver(
                     );
                 }
             }
-            Step::ReopenGate { gate, to, .. } => {
+            Step::ReopenGate { gate, to, menu, .. } => {
                 let decision = DecisionId::from_parts(
                     1_767_225_600_000,
                     u128::try_from(step_idx + 1000).unwrap_or(1000),
@@ -806,13 +1147,7 @@ pub fn run_pure_driver(
                         decision: decision.clone(),
                         decision_kind: DecisionKind::Reopen,
                         node,
-                        menu: vec![DecisionOption {
-                            id: to.clone(),
-                            label: to.as_str().to_string(),
-                            offered: true,
-                            withheld_reason: None,
-                            to: None,
-                        }],
+                        menu,
                         commit: None,
                         expires_at: None,
                         parked_session: None,
@@ -831,6 +1166,45 @@ pub fn run_pure_driver(
                     &mut state,
                     &mut events,
                 );
+            }
+            Step::RouteFailure {
+                from,
+                to,
+                round,
+                rule,
+                ..
+            } => {
+                push(
+                    EventBody::NodeRouted {
+                        from,
+                        to,
+                        round,
+                        rule,
+                    },
+                    &mut state,
+                    &mut events,
+                );
+            }
+            Step::OpenFailureDecision { node, menu, .. } => {
+                let decision = DecisionId::from_parts(
+                    1_767_225_600_000,
+                    u128::try_from(step_idx + 2000).unwrap_or(2000),
+                );
+                push(
+                    EventBody::DecisionOpened {
+                        decision: decision.clone(),
+                        decision_kind: DecisionKind::Failure,
+                        node,
+                        menu,
+                        commit: Some(state.head_commit.clone()),
+                        expires_at: None,
+                        parked_session: None,
+                        discarded_auto: None,
+                    },
+                    &mut state,
+                    &mut events,
+                );
+                break;
             }
             Step::DeliveryJudge {
                 step,
@@ -882,4 +1256,656 @@ pub fn run_pure_driver(
     }
 
     (events, state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::{check_workflow, CheckContext};
+    use crate::config::Config;
+    use crate::event::{Actor, DecisionKind, Failure, SessionFailureCause};
+    use crate::fold::fold;
+
+    fn replay(events: &[Event]) -> RunState {
+        events.iter().fold(RunState::default(), fold)
+    }
+    use crate::id::{ProjectId, SessionId, WorkflowName};
+    use crate::workflow::parse_workflow;
+
+    fn mk_ev(seq: u64, body: EventBody) -> Event {
+        Event {
+            run: RunId::example(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::example(),
+            actor: Actor::engine(),
+            body,
+        }
+    }
+
+    fn base_created() -> EventBody {
+        EventBody::RunCreated {
+            project: ProjectId::example(),
+            workflow: WorkflowName::example(),
+            workflow_digest: Digest::example(),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            config: Box::new(Config::default()),
+            base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            work_item_fingerprint: None,
+            effective_level: None,
+        }
+    }
+
+    fn test_cfg() -> Config {
+        let mut cfg = Config::default();
+        cfg.runners.insert(
+            crate::id::RunnerName::parse("builder").unwrap(),
+            crate::config::RunnerConfig {
+                provider: crate::id::ProviderId::parse("claude").unwrap(),
+                model: "claude-sonnet-4-6".to_string(),
+                effort: None,
+                fallback: Vec::new(),
+            },
+        );
+        cfg
+    }
+
+    #[test]
+    fn visit_two_parked_resume_and_retry_are_never_skipped() {
+        let yaml = r#"
+version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    permissions: edit
+    scope: tree
+    prompt: "do work"
+  review:
+    kind: gate
+    after: [work]
+    message: "ok?"
+    options:
+      - { id: ship, label: "Ship" }
+      - { id: redo, label: "Redo", to: work }
+"#;
+        let wf = parse_workflow(yaml).unwrap();
+        let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+        let work = NodePath::parse("work").unwrap();
+        let review = NodePath::parse("review").unwrap();
+        let d_gate = DecisionId::from_parts(1_767_225_600_000, 1);
+        let d_ask = DecisionId::from_parts(1_767_225_600_000, 2);
+        let d_fail = DecisionId::from_parts(1_767_225_600_000, 3);
+        let sess = SessionId::example();
+
+        // Visit 1 finishes, review routes back to work, visit 2 starts and parks on `ask`.
+        let mut events = vec![
+            mk_ev(1, base_created()),
+            mk_ev(
+                2,
+                EventBody::NodeStarted {
+                    node: work.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::NodeFinished {
+                    node: work.clone(),
+                    visit: 1,
+                    outputs: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::NodeStarted {
+                    node: review.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                5,
+                EventBody::DecisionOpened {
+                    decision: d_gate.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: review.clone(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("redo").unwrap(),
+                        label: "Redo".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: Some(work.clone()),
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                },
+            ),
+            mk_ev(
+                6,
+                EventBody::DecisionResolved {
+                    decision: d_gate,
+                    option: OptionId::parse("redo").unwrap(),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+            mk_ev(
+                7,
+                EventBody::NodeFinished {
+                    node: review.clone(),
+                    visit: 1,
+                    outputs: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                8,
+                EventBody::NodeRouted {
+                    from: review.clone(),
+                    to: work.clone(),
+                    round: 1,
+                    rule: "gate:redo".into(),
+                },
+            ),
+            // Visit 2 starts and parks on Questions.
+            mk_ev(
+                9,
+                EventBody::NodeStarted {
+                    node: work.clone(),
+                    visit: 2,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: Some(Seq::new(8).unwrap()),
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                10,
+                EventBody::DecisionOpened {
+                    decision: d_ask.clone(),
+                    decision_kind: DecisionKind::Questions,
+                    node: work.clone(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("answer").unwrap(),
+                        label: "Answer".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: Some(sess),
+                    discarded_auto: None,
+                },
+            ),
+            mk_ev(
+                11,
+                EventBody::DecisionResolved {
+                    decision: d_ask,
+                    option: OptionId::parse("answer").unwrap(),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+        ];
+
+        let state_after_ask = replay(&events);
+        let steps_after_ask = next(&state_after_ask, &plan);
+        assert!(
+            steps_after_ask
+                .iter()
+                .any(|s| matches!(s, Step::RunAgent { node, .. } if *node == work)),
+            "visit 2 parked resume must re-run `work`, got {steps_after_ask:?}"
+        );
+
+        // Now fail visit 2 and resolve Failure with `retry` — must also re-run `work`!
+        events.push(mk_ev(
+            12,
+            EventBody::NodeFailed {
+                node: work.clone(),
+                visit: 2,
+                failure: Failure::Session {
+                    cause: SessionFailureCause::Died,
+                },
+                retry_at: None,
+            },
+        ));
+        events.push(mk_ev(
+            13,
+            EventBody::DecisionOpened {
+                decision: d_fail.clone(),
+                decision_kind: DecisionKind::Failure,
+                node: work.clone(),
+                menu: vec![DecisionOption {
+                    id: OptionId::parse("retry").unwrap(),
+                    label: "Retry".into(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                }],
+                commit: None,
+                expires_at: None,
+                parked_session: None,
+                discarded_auto: None,
+            },
+        ));
+        events.push(mk_ev(
+            14,
+            EventBody::DecisionResolved {
+                decision: d_fail,
+                option: OptionId::parse("retry").unwrap(),
+                text: None,
+                how: DecisionResolutionHow::Person,
+            },
+        ));
+        let state_after_retry = replay(&events);
+        let steps_after_retry = next(&state_after_retry, &plan);
+        assert!(
+            steps_after_retry
+                .iter()
+                .any(|s| matches!(s, Step::RunAgent { node, .. } if *node == work)),
+            "visit 2 failure retry must re-run `work`, got {steps_after_retry:?}"
+        );
+    }
+
+    #[test]
+    fn failed_standby_node_retry_restores_owed_by_route() {
+        let yaml = r#"
+version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  work:
+    kind: agent
+    permissions: edit
+    scope: tree
+    prompt: "do work"
+  repair:
+    kind: agent
+    permissions: edit
+    scope: tree
+    standby: true
+    prompt: "repair"
+  gate:
+    kind: gate
+    after: [work]
+    message: "ok?"
+    options:
+      - { id: ship, label: "Ship" }
+      - { id: fix, label: "Fix", to: repair }
+"#;
+        let wf = parse_workflow(yaml).unwrap();
+        let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+        let work = NodePath::parse("work").unwrap();
+        let repair = NodePath::parse("repair").unwrap();
+        let gate = NodePath::parse("gate").unwrap();
+        let d_fail = DecisionId::from_parts(1_767_225_600_000, 9);
+
+        let events = vec![
+            mk_ev(1, base_created()),
+            mk_ev(
+                2,
+                EventBody::NodeStarted {
+                    node: work.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::NodeFinished {
+                    node: work,
+                    visit: 1,
+                    outputs: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::NodeRouted {
+                    from: gate,
+                    to: repair.clone(),
+                    round: 1,
+                    rule: "gate:fix".into(),
+                },
+            ),
+            mk_ev(
+                5,
+                EventBody::NodeStarted {
+                    node: repair.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                6,
+                EventBody::NodeFailed {
+                    node: repair.clone(),
+                    visit: 1,
+                    failure: Failure::Session {
+                        cause: SessionFailureCause::Died,
+                    },
+                    retry_at: None,
+                },
+            ),
+            mk_ev(
+                7,
+                EventBody::DecisionOpened {
+                    decision: d_fail.clone(),
+                    decision_kind: DecisionKind::Failure,
+                    node: repair.clone(),
+                    menu: vec![DecisionOption {
+                        id: OptionId::parse("retry").unwrap(),
+                        label: "Retry".into(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    }],
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                },
+            ),
+            mk_ev(
+                8,
+                EventBody::DecisionResolved {
+                    decision: d_fail,
+                    option: OptionId::parse("retry").unwrap(),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+        ];
+
+        let state = replay(&events);
+        let steps = next(&state, &plan);
+        assert!(
+            steps
+                .iter()
+                .any(|s| matches!(s, Step::RunAgent { node, .. } if *node == repair)),
+            "retrying failed standby node must re-enter `repair`, got {steps:?}"
+        );
+    }
+
+    #[test]
+    fn recommended_by_auto_answers_when_needed_and_discards_when_always() {
+        let yaml = r#"
+version: 1
+defaults:
+  runner: builder
+  on_failure: { "*": ask }
+nodes:
+  sort:
+    kind: agent
+    permissions: read
+    prompt: "sort"
+    outputs:
+      rec: recommendation
+  depth:
+    kind: gate
+    after: [sort]
+    recommended_by: sort
+    shows: [findings]
+    message: "Choose depth"
+    options:
+      - { id: quick, label: "Quick" }
+      - { id: thorough, label: "Thorough" }
+"#;
+        let wf = parse_workflow(yaml).unwrap();
+        let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+        let sort = NodePath::parse("sort").unwrap();
+        let mut outs = BTreeMap::new();
+        outs.insert(
+            OutputName::parse("rec").unwrap(),
+            serde_json::json!({ "gates": { "depth": "quick" } }),
+        );
+        let events = vec![
+            mk_ev(1, base_created()),
+            mk_ev(
+                2,
+                EventBody::NodeStarted {
+                    node: sort.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::NodeFinished {
+                    node: sort,
+                    visit: 1,
+                    outputs: outs,
+                },
+            ),
+        ];
+        let state = replay(&events);
+        let steps = next(&state, &plan);
+        assert!(
+            steps.iter().any(|s| matches!(
+                s,
+                Step::OpenGate {
+                    auto_answer: Some((opt, DecisionResolutionHow::Recommendation)),
+                    discarded_auto: None,
+                    ..
+                } if opt.as_str() == "quick"
+            )),
+            "expected recommendation auto-answer `quick`, got {steps:?}"
+        );
+
+        // With `ask: always`, recommendation is discarded into `discarded_auto`.
+        let mut state_always = state;
+        state_always.config.default_ask = crate::config::AskPolicy::Always;
+        let steps_always = next(&state_always, &plan);
+        assert!(
+            steps_always.iter().any(|s| matches!(
+                s,
+                Step::OpenGate {
+                    auto_answer: None,
+                    discarded_auto: Some(_),
+                    ..
+                }
+            )),
+            "expected discarded_auto under ask:always, got {steps_always:?}"
+        );
+    }
+
+    #[test]
+    fn reopen_gate_is_forward_only_checks_requires_and_respects_defaults_ask_always() {
+        let yaml = r#"
+version: 1
+description: Forward-only gate reopening with requires and defaults.ask always
+defaults:
+  runner: builder
+  ask: always
+  on_failure: { "*": ask }
+nodes:
+  sort:
+    kind: agent
+    prompt: Sort
+    outputs:
+      files: int
+      ready: bool
+  depth:
+    kind: gate
+    after: [sort]
+    options:
+      - id: quick
+        label: Quick
+        fits: nodes.sort.files <= 2
+      - id: direct
+        label: Direct
+        fits: count(nodes.plan.tasks) <= 3
+      - id: gated
+        label: Gated
+        requires: nodes.sort.ready == true
+      - id: thorough
+        label: Thorough
+  plan:
+    kind: agent
+    after: [depth]
+    prompt: Plan
+    outputs:
+      tasks: tasks
+"#;
+        let wf = parse_workflow(yaml).unwrap();
+        let plan = check_workflow(wf, &test_cfg(), &CheckContext::default()).unwrap();
+
+        let sort_np = NodePath::parse("sort").unwrap();
+        let depth_np = NodePath::parse("depth").unwrap();
+        let plan_np = NodePath::parse("plan").unwrap();
+        let dec1 = DecisionId::from_parts(1_767_225_600_000, 1);
+
+        let mut sort_outs = BTreeMap::new();
+        sort_outs.insert(OutputName::parse("files").unwrap(), serde_json::json!(1));
+        sort_outs.insert(
+            OutputName::parse("ready").unwrap(),
+            serde_json::json!(false),
+        );
+
+        let mut plan_outs = BTreeMap::new();
+        plan_outs.insert(
+            OutputName::parse("tasks").unwrap(),
+            serde_json::json!({ "tasks": ["t1", "t2", "t3", "t4"] }),
+        );
+
+        let events = vec![
+            mk_ev(1, base_created()),
+            mk_ev(
+                2,
+                EventBody::NodeStarted {
+                    node: sort_np.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                3,
+                EventBody::NodeFinished {
+                    node: sort_np,
+                    visit: 1,
+                    outputs: sort_outs,
+                },
+            ),
+            mk_ev(
+                4,
+                EventBody::NodeStarted {
+                    node: depth_np.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                5,
+                EventBody::DecisionOpened {
+                    decision: dec1.clone(),
+                    decision_kind: DecisionKind::Gate,
+                    node: depth_np.clone(),
+                    menu: Vec::new(),
+                    commit: None,
+                    expires_at: None,
+                    parked_session: None,
+                    discarded_auto: None,
+                },
+            ),
+            mk_ev(
+                6,
+                EventBody::DecisionResolved {
+                    decision: dec1,
+                    option: OptionId::parse("direct").unwrap(),
+                    text: None,
+                    how: DecisionResolutionHow::Person,
+                },
+            ),
+            mk_ev(
+                7,
+                EventBody::NodeFinished {
+                    node: depth_np,
+                    visit: 1,
+                    outputs: BTreeMap::new(),
+                },
+            ),
+            mk_ev(
+                8,
+                EventBody::NodeStarted {
+                    node: plan_np.clone(),
+                    visit: 1,
+                    base_commit: "a".repeat(40),
+                    reads: Vec::new(),
+                    owed_by_route: None,
+                    run_changed_digest: None,
+                },
+            ),
+            mk_ev(
+                9,
+                EventBody::NodeFinished {
+                    node: plan_np,
+                    visit: 1,
+                    outputs: plan_outs,
+                },
+            ),
+        ];
+
+        let state = replay(&events);
+        let steps = next(&state, &plan);
+        let Some(Step::ReopenGate {
+            to,
+            menu,
+            auto_by_fit,
+            ..
+        }) = steps.first()
+        else {
+            panic!("expected Step::ReopenGate, got {steps:?}");
+        };
+        assert_eq!(
+            to.as_str(),
+            "thorough",
+            "must skip `gated` whose `requires` is false and select `thorough`"
+        );
+        assert!(
+            !auto_by_fit,
+            "workflow.defaults.ask: always must prevent automatic fit promotion"
+        );
+        let by_id: BTreeMap<&str, &DecisionOption> =
+            menu.iter().map(|o| (o.id.as_str(), o)).collect();
+        assert!(
+            !by_id["quick"].offered,
+            "earlier option `quick` must NOT be offered on backward reopen even when its fits is true"
+        );
+        assert!(!by_id["direct"].offered, "standing option must be withheld");
+        assert!(
+            !by_id["gated"].offered,
+            "later option with false `requires` must be withheld"
+        );
+        assert!(
+            by_id["thorough"].offered,
+            "eligible later option `thorough` must be offered"
+        );
+    }
 }

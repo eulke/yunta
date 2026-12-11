@@ -13,7 +13,7 @@ nodes:
     kind: agent
     permissions: read
     network: none
-    prompt: Identify test gaps or flaky test causes for ${inputs.request}.
+    prompt: { file: prompts/analyze.md }
     outputs:
       plan: text
   approve-tests:
@@ -29,7 +29,7 @@ nodes:
     after: [approve-tests]
     permissions: edit
     scope: test_paths
-    prompt: Write or stabilize tests strictly inside workspace.test_paths.
+    prompt: { file: prompts/edit-tests.md }
   open-pr:
     kind: pull_request
     after: [edit-tests]

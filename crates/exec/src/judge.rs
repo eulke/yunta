@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use yunta_sandbox::confinement::Confinement;
 use yunta_sandbox::env::SecretRedactor;
 
-use crate::command::{run_confined_command, CommandOutcome, ExecError};
+use crate::command::{run_confined_command, ExecError};
 
 /// Phase of evidence judgment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +43,7 @@ pub struct CheckSpec {
 pub enum CheckStatus {
     Green,
     Red,
+    NoResult,
     Skipped,
 }
 
@@ -53,6 +54,8 @@ pub struct CheckVerdict {
     pub proves: String,
     pub is_guard: bool,
     pub status: CheckStatus,
+    pub exit_code: Option<i32>,
+    pub cause: Option<String>,
     pub duration_ms: u64,
     pub distilled_output: String,
     pub full_output: String,
@@ -105,6 +108,8 @@ pub async fn judge_phase(
                 proves: spec.proves.clone(),
                 is_guard: spec.is_guard,
                 status: CheckStatus::Skipped,
+                exit_code: None,
+                cause: Some("no proof files declared".to_string()),
                 duration_ms: 0,
                 distilled_output: "skipped: no proof files declared".to_string(),
                 full_output: String::new(),
@@ -118,6 +123,8 @@ pub async fn judge_phase(
                 proves: spec.proves.clone(),
                 is_guard: spec.is_guard,
                 status: CheckStatus::Skipped,
+                exit_code: None,
+                cause: Some("earlier compile check failed".to_string()),
                 duration_ms: 0,
                 distilled_output: "skipped: earlier compile check failed".to_string(),
                 full_output: String::new(),
@@ -125,7 +132,7 @@ pub async fn judge_phase(
             continue;
         }
 
-        let outcome: CommandOutcome = run_confined_command(
+        let exec_res = run_confined_command(
             confinement,
             &spec.command,
             opts.session_mark,
@@ -133,13 +140,69 @@ pub async fn judge_phase(
             opts.inline_limit,
             opts.redactor,
         )
-        .await?;
+        .await;
 
-        total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
-        let status = if outcome.passed {
-            CheckStatus::Green
-        } else {
-            CheckStatus::Red
+        let (status, exit_code, cause, duration_ms, distilled_output, full_output) = match exec_res
+        {
+            Ok(outcome) => {
+                total_command_ms = total_command_ms.saturating_add(outcome.duration_ms);
+                let full = if outcome.stderr.is_empty() {
+                    outcome.stdout
+                } else if outcome.stdout.is_empty() {
+                    outcome.stderr
+                } else {
+                    format!("{}\n{}", outcome.stdout, outcome.stderr)
+                };
+                match outcome.exit_code {
+                    Some(0) => (
+                        CheckStatus::Green,
+                        Some(0),
+                        None,
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                    ),
+                    Some(code) => (
+                        CheckStatus::Red,
+                        Some(code),
+                        None,
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                    ),
+                    None => (
+                        CheckStatus::NoResult,
+                        None,
+                        Some("command terminated by signal without an exit code".to_string()),
+                        outcome.duration_ms,
+                        outcome.distilled,
+                        full,
+                    ),
+                }
+            }
+            Err(ExecError::TimedOut { secs }) => {
+                let msg = format!("command timed out after {secs}s");
+                (
+                    CheckStatus::NoResult,
+                    None,
+                    Some(msg.clone()),
+                    secs.saturating_mul(1000),
+                    msg.clone(),
+                    msg,
+                )
+            }
+            Err(ExecError::Sandbox(err)) => {
+                let msg = format!("sandbox refused command: {err}");
+                (
+                    CheckStatus::NoResult,
+                    None,
+                    Some(msg.clone()),
+                    0,
+                    msg.clone(),
+                    msg,
+                )
+            }
+            Err(other) => return Err(other),
         };
 
         let check_ok = match phase {
@@ -163,21 +226,15 @@ pub async fn judge_phase(
             }
         }
 
-        let full_output = if outcome.stderr.is_empty() {
-            outcome.stdout
-        } else if outcome.stdout.is_empty() {
-            outcome.stderr
-        } else {
-            format!("{}\n{}", outcome.stdout, outcome.stderr)
-        };
-
         verdicts.push(CheckVerdict {
             id: spec.id.clone(),
             proves: spec.proves.clone(),
             is_guard: spec.is_guard,
             status,
-            duration_ms: outcome.duration_ms,
-            distilled_output: outcome.distilled,
+            exit_code,
+            cause,
+            duration_ms,
+            distilled_output,
             full_output,
         });
     }

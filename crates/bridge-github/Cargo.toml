@@ -22,6 +22,7 @@ yunta-render.workspace = true
 tempfile.workspace = true
 yunta-engine.workspace = true
 yunta-server.workspace = true
+yunta-testkit.workspace = true
 
 [lints]
 workspace = true

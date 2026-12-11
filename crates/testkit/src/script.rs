@@ -26,6 +26,10 @@ pub enum TurnAction {
     Voice {
         text: String,
     },
+    /// Emits streaming deltas before the final assistant frame (for dedup testing).
+    StreamedVoice {
+        chunks: Vec<String>,
+    },
     Notice {
         message: String,
     },
@@ -34,6 +38,8 @@ pub enum TurnAction {
         output: u64,
         cached: u64,
     },
+    /// Blocks silently reading stdin until closed/killed (tests idle watchdog -> Silent).
+    HangSilent,
     RequestWrite {
         call_id: String,
         path: String,
@@ -99,13 +105,19 @@ pub fn invoke_bridge_tool(
         .spawn()
         .map_err(|e| format!("cannot spawn session-bridge: {e}"))?;
 
+    let arguments = if arg.trim_start().starts_with('{') {
+        serde_json::from_str::<serde_json::Value>(arg)
+            .unwrap_or_else(|_| serde_json::json!({ "message": arg }))
+    } else {
+        serde_json::json!({ "message": arg })
+    };
     let req = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {
             "name": tool,
-            "arguments": { "message": arg }
+            "arguments": arguments
         }
     });
 

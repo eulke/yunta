@@ -3,8 +3,10 @@
 //!
 //! Its map:
 //!
+//! - `agent_double`: In-process protocol-speaking [`agent_double::ProtocolTestProvider`] over `RunToolServer`.
 //! - `script`: Scripted [`script::DoubleScript`] and [`script::TurnAction`] scenarios plus `session-bridge` invocation helper.
 //! - `tool_server`: Minimal Unix-domain-socket MCP JSON-RPC [`tool_server::TestToolServer`].
 
+pub mod agent_double;
 pub mod script;
 pub mod tool_server;

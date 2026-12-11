@@ -51,9 +51,15 @@ nodes:
     options:
       - { id: go, label: Approve }
       - { id: adjust, label: Adjust, to: plan, max: 2 }
+  apply:
+    kind: command
+    after: [approve]
+    permissions: edit
+    scope: tree
+    script: "printf 'parity-updated\n' > README.md"
   open-pr:
     kind: pull_request
-    after: [approve]
+    after: [apply]
     title: Parity PR
   wait-pr:
     kind: gate
@@ -102,6 +108,9 @@ nodes:
         let forge = Arc::new(InMemoryForge::new());
         let engine =
             Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        engine.set_provider_factory(
+            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+        );
         engine
             .workflows()
             .save(
@@ -296,6 +305,147 @@ nodes:
             assert_eq!(a.seq, b.seq);
             assert_eq!(a.at, b.at);
             match (&a.body, &b.body) {
+                (
+                    EventBody::TreeLeased {
+                        lease_id: l1,
+                        tree: t1,
+                        commit: c1,
+                        writable: w1,
+                        warm: wa1,
+                    },
+                    EventBody::TreeLeased {
+                        lease_id: l2,
+                        tree: t2,
+                        commit: c2,
+                        writable: w2,
+                        warm: wa2,
+                    },
+                ) => {
+                    assert_eq!(l1, l2);
+                    assert_eq!(c1.len(), c2.len());
+                    assert_eq!(w1, w2);
+                    assert_eq!(wa1, wa2);
+                    assert_eq!(
+                        std::path::Path::new(t1).file_name(),
+                        std::path::Path::new(t2).file_name()
+                    );
+                }
+                (
+                    EventBody::TreeReleased {
+                        lease_id: l1,
+                        tree: t1,
+                    },
+                    EventBody::TreeReleased {
+                        lease_id: l2,
+                        tree: t2,
+                    },
+                ) => {
+                    assert_eq!(l1, l2);
+                    assert_eq!(
+                        std::path::Path::new(t1).file_name(),
+                        std::path::Path::new(t2).file_name()
+                    );
+                }
+                (
+                    EventBody::CommitRecorded {
+                        node: n1,
+                        task: t1,
+                        step: s1,
+                        sha: sha1,
+                    },
+                    EventBody::CommitRecorded {
+                        node: n2,
+                        task: t2,
+                        step: s2,
+                        sha: sha2,
+                    },
+                ) => {
+                    assert_eq!(n1, n2);
+                    assert_eq!(t1, t2);
+                    assert_eq!(s1, s2);
+                    assert_eq!(sha1.len(), 40);
+                    assert_eq!(sha2.len(), 40);
+                }
+                (
+                    EventBody::NodeStarted {
+                        node: n1,
+                        visit: visit_a,
+                        reads: r1,
+                        owed_by_route: o1,
+                        ..
+                    },
+                    EventBody::NodeStarted {
+                        node: n2,
+                        visit: visit_b,
+                        reads: r2,
+                        owed_by_route: o2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(n1, n2);
+                    assert_eq!(visit_a, visit_b);
+                    assert_eq!(r1, r2);
+                    assert_eq!(o1, o2);
+                }
+                (
+                    EventBody::DeliveryJudged {
+                        step: s1,
+                        delivery_point: dp1,
+                        results: res1,
+                        ..
+                    },
+                    EventBody::DeliveryJudged {
+                        step: s2,
+                        delivery_point: dp2,
+                        results: res2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(s1, s2);
+                    assert_eq!(dp1, dp2);
+                    assert_eq!(res1.len(), res2.len());
+                    for (j1, j2) in res1.iter().zip(res2.iter()) {
+                        assert_eq!(j1.name, j2.name);
+                        assert_eq!(j1.verdict, j2.verdict);
+                        assert_eq!(j1.phase, j2.phase);
+                    }
+                }
+                (
+                    EventBody::DecisionOpened {
+                        decision: d1,
+                        decision_kind: k1,
+                        node: n1,
+                        menu: m1,
+                        ..
+                    },
+                    EventBody::DecisionOpened {
+                        decision: d2,
+                        decision_kind: k2,
+                        node: n2,
+                        menu: m2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(d1, d2);
+                    assert_eq!(k1, k2);
+                    assert_eq!(n1, n2);
+                    assert_eq!(m1, m2);
+                }
+                (
+                    EventBody::PullRequestOpened {
+                        number: n1,
+                        url: u1,
+                        ..
+                    },
+                    EventBody::PullRequestOpened {
+                        number: n2,
+                        url: u2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(n1, n2);
+                    assert_eq!(u1, u2);
+                }
                 (
                     EventBody::RunFinished { outcome: o1, .. },
                     EventBody::RunFinished { outcome: o2, .. },

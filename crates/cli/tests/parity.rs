@@ -46,9 +46,15 @@ nodes:
     options:
       - { id: go, label: Approve }
       - { id: adjust, label: Adjust, to: plan, max: 2 }
+  apply:
+    kind: command
+    after: [approve]
+    permissions: edit
+    scope: tree
+    script: "printf 'parity-updated\n' > README.md"
   open-pr:
     kind: pull_request
-    after: [approve]
+    after: [apply]
     title: Parity PR
   wait-pr:
     kind: gate
@@ -105,6 +111,9 @@ nodes:
         let forge = Arc::new(InMemoryForge::new());
         let engine =
             Arc::new(Engine::open(proj, person, data, forge.clone(), fixed_clock(), true).unwrap());
+        engine.set_provider_factory(
+            yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+        );
         engine
             .workflows()
             .save(
@@ -276,6 +285,148 @@ nodes:
             assert_eq!(a.at, b.at);
             match (&a.body, &b.body) {
                 (
+                    yunta_domain::event::EventBody::TreeLeased {
+                        lease_id: l1,
+                        tree: t1,
+                        commit: c1,
+                        writable: w1,
+                        warm: wa1,
+                    },
+                    yunta_domain::event::EventBody::TreeLeased {
+                        lease_id: l2,
+                        tree: t2,
+                        commit: c2,
+                        writable: w2,
+                        warm: wa2,
+                    },
+                ) => {
+                    assert_eq!(l1, l2);
+                    assert_eq!(c1.len(), c2.len());
+                    assert_eq!(w1, w2);
+                    assert_eq!(wa1, wa2);
+                    assert_eq!(
+                        std::path::Path::new(t1).file_name(),
+                        std::path::Path::new(t2).file_name()
+                    );
+                }
+                (
+                    yunta_domain::event::EventBody::TreeReleased {
+                        lease_id: l1,
+                        tree: t1,
+                    },
+                    yunta_domain::event::EventBody::TreeReleased {
+                        lease_id: l2,
+                        tree: t2,
+                    },
+                ) => {
+                    assert_eq!(l1, l2);
+                    assert_eq!(
+                        std::path::Path::new(t1).file_name(),
+                        std::path::Path::new(t2).file_name()
+                    );
+                }
+                (
+                    yunta_domain::event::EventBody::CommitRecorded {
+                        node: n1,
+                        task: t1,
+                        step: s1,
+                        sha: sha1,
+                    },
+                    yunta_domain::event::EventBody::CommitRecorded {
+                        node: n2,
+                        task: t2,
+                        step: s2,
+                        sha: sha2,
+                    },
+                ) => {
+                    assert_eq!(n1, n2);
+                    assert_eq!(t1, t2);
+                    assert_eq!(s1, s2);
+                    assert_eq!(sha1.len(), 40);
+                    assert_eq!(sha2.len(), 40);
+                }
+                (
+                    yunta_domain::event::EventBody::NodeStarted {
+                        node: n1,
+                        visit: visit_a,
+                        reads: r1,
+                        owed_by_route: o1,
+                        ..
+                    },
+                    yunta_domain::event::EventBody::NodeStarted {
+                        node: n2,
+                        visit: visit_b,
+                        reads: r2,
+                        owed_by_route: o2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(n1, n2);
+                    assert_eq!(visit_a, visit_b);
+                    assert_eq!(r1, r2);
+                    assert_eq!(o1, o2);
+                }
+                (
+                    yunta_domain::event::EventBody::DeliveryJudged {
+                        step: s1,
+                        delivery_point: dp1,
+                        results: res1,
+                        ..
+                    },
+                    yunta_domain::event::EventBody::DeliveryJudged {
+                        step: s2,
+                        delivery_point: dp2,
+                        results: res2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(s1, s2);
+                    assert_eq!(dp1, dp2);
+                    assert_eq!(res1.len(), res2.len());
+                    for (j1, j2) in res1.iter().zip(res2.iter()) {
+                        assert_eq!(j1.name, j2.name);
+                        assert_eq!(j1.verdict, j2.verdict);
+                        assert_eq!(j1.phase, j2.phase);
+                    }
+                }
+                (
+                    yunta_domain::event::EventBody::DecisionOpened {
+                        decision: d1,
+                        decision_kind: k1,
+                        node: n1,
+                        menu: m1,
+                        ..
+                    },
+                    yunta_domain::event::EventBody::DecisionOpened {
+                        decision: d2,
+                        decision_kind: k2,
+                        node: n2,
+                        menu: m2,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(d1, d2);
+                    assert_eq!(k1, k2);
+                    assert_eq!(n1, n2);
+                    assert_eq!(m1, m2);
+                }
+                (
+                    yunta_domain::event::EventBody::PullRequestOpened {
+                        number: n1,
+                        url: u1,
+                        ..
+                    },
+                    yunta_domain::event::EventBody::PullRequestOpened {
+                        number: n2,
+                        url: u2,
+                        ..
+                    },
+                ) => {
+                    // PR `receipt` hashes the log prefix (which includes `actor.via`).
+                    assert_eq!(n1, n2);
+                    assert_eq!(u1, u2);
+                }
+                (
                     yunta_domain::event::EventBody::RunFinished { outcome: o1, .. },
                     yunta_domain::event::EventBody::RunFinished { outcome: o2, .. },
                 ) => {
@@ -305,11 +456,64 @@ nodes:
             .unwrap();
         assert_eq!(cli_receipt.run, mcp_receipt.run);
         assert_eq!(cli_receipt.through, mcp_receipt.through);
-        assert_eq!(cli_receipt.delivered_commit, mcp_receipt.delivered_commit);
+        // Each run creates its own real git commit whose hash includes wall-clock time;
+        // verify both receipts carry their own recorded commit SHA.
+        let cli_commit = cli_events.iter().rev().find_map(|e| match &e.body {
+            yunta_domain::event::EventBody::CommitRecorded { sha, .. } => Some(sha.clone()),
+            _ => None,
+        });
+        let mcp_commit = mcp_events.iter().rev().find_map(|e| match &e.body {
+            yunta_domain::event::EventBody::CommitRecorded { sha, .. } => Some(sha.clone()),
+            _ => None,
+        });
+        assert!(cli_commit.as_ref().is_some_and(|c| c.len() == 40));
+        assert!(mcp_commit.as_ref().is_some_and(|c| c.len() == 40));
+        assert_eq!(cli_receipt.delivered_commit, cli_commit);
+        assert_eq!(mcp_receipt.delivered_commit, mcp_commit);
         assert_eq!(cli_receipt.sessions, mcp_receipt.sessions);
         assert_eq!(cli_receipt.tokens, mcp_receipt.tokens);
-        assert_eq!(cli_receipt.cited_objects, mcp_receipt.cited_objects);
+        assert_eq!(
+            cli_receipt.cited_objects.len(),
+            mcp_receipt.cited_objects.len()
+        );
+        // Workflow and document digests match verbatim; only the PR receipt digest differs
+        // because it hashes the log prefix containing `actor.via` (`cli` vs `mcp`).
+        let cli_pr_receipt = cli_events.iter().find_map(|e| match &e.body {
+            yunta_domain::event::EventBody::PullRequestOpened { receipt, .. } => {
+                Some(receipt.clone())
+            }
+            _ => None,
+        });
+        let mcp_pr_receipt = mcp_events.iter().find_map(|e| match &e.body {
+            yunta_domain::event::EventBody::PullRequestOpened { receipt, .. } => {
+                Some(receipt.clone())
+            }
+            _ => None,
+        });
+        let cli_non_pr: Vec<_> = cli_receipt
+            .cited_objects
+            .iter()
+            .filter(|d| Some(*d) != cli_pr_receipt.as_ref())
+            .collect();
+        let mcp_non_pr: Vec<_> = mcp_receipt
+            .cited_objects
+            .iter()
+            .filter(|d| Some(*d) != mcp_pr_receipt.as_ref())
+            .collect();
+        assert_eq!(cli_non_pr, mcp_non_pr);
         assert_eq!(cli_receipt.created_at, mcp_receipt.created_at);
+        assert!(
+            cli_engine
+                .verify_run(&yunta_domain::id::RunId::parse(&cli_run_id).unwrap())
+                .unwrap()
+                .ok
+        );
+        assert!(
+            mcp_engine
+                .verify_run(&yunta_domain::id::RunId::parse(&mcp_run_id).unwrap())
+                .unwrap()
+                .ok
+        );
 
         // Also test `yunta new`, `--force`, and `--global` over the real daemon.
         let new1 = run_cli_with_transport(&argv(&["--json", "new", "smoke"]), &cli_tx).await;

@@ -8,6 +8,8 @@ publish = false
 description = "Core workflow execution engine: event-sourced run lifecycle, notes routing and round diffs, tasks integration, run-tool socket server, packs, workflow CAS save, and RunView/DecisionView projections."
 
 [dependencies]
+globset.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,6 +27,7 @@ yunta-workspace.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+yunta-testkit.workspace = true
 
 [lints]
 workspace = true

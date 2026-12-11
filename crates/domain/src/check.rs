@@ -14,8 +14,8 @@ use crate::config::{AskPolicy, Config};
 use crate::document::{DocumentKind, PackManifest};
 use crate::event::FailureKind;
 use crate::expr::{
-    collect_refs, eval_expr, eval_fits, extract_templates, gate_enum_type, type_check_expr, Expr,
-    ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
+    collect_refs, eval_expr, eval_fits, expr_calls_open, extract_templates, gate_enum_type,
+    type_check_expr, Expr, ExprType, ExprValue, FitsOutcome, MapValueEnv, RefPath, TypeEnv,
 };
 use crate::id::{NodeId, OptionId, OutputName};
 use crate::workflow::{
@@ -205,6 +205,9 @@ pub fn check_workflow(
     }
     let inv_set: BTreeSet<NodeId> = invariants.iter().cloned().collect();
 
+    // Keep structural dependencies (before `when` edges) so `when-reads-earlier` can
+    // distinguish a `when` reading a downstream node from an ordinary forward cycle.
+    let mut structural_deps: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
     let mut forward_deps: IndexMap<NodeId, BTreeSet<NodeId>> = IndexMap::new();
     for (id, node) in &workflow.nodes {
         let mut deps = BTreeSet::new();
@@ -271,6 +274,7 @@ pub fn check_workflow(
                 }
             }
         }
+        structural_deps.insert(id.clone(), deps.clone());
         // `when` references to gates/nodes create ordering edges (and must not cycle).
         if let Some((_, expr, _)) = &node.common.when {
             let mut refs = Vec::new();
@@ -335,13 +339,19 @@ pub fn check_workflow(
         check_failure_routed(id, node, &workflow, &mut diags);
     }
 
-    // Check `when` reads only earlier nodes (no forward reference or self-reference).
+    // Check `when` reads only earlier nodes (no self, standby, invariant, or downstream read).
+    let structural_stub = CheckedWorkflow {
+        workflow: workflow.clone(),
+        forward_deps: structural_deps,
+        topo_order: topo_order.clone(),
+        invariants: invariants.clone(),
+    };
     for (id, node) in &workflow.nodes {
         if let Some((span, expr, _)) = &node.common.when {
             let mut refs = Vec::new();
             collect_refs(expr, &mut refs);
             for r in refs {
-                if r.root == "nodes" {
+                if r.root == "nodes" || r.root == "gates" {
                     if let Some(target_s) = r.segments.first() {
                         if let Ok(target) = NodeId::parse(target_s) {
                             if target == *id {
@@ -349,10 +359,45 @@ pub fn check_workflow(
                                     rule: CheckRule::WhenReadsEarlier,
                                     span: *span,
                                     node: Some(id.clone()),
-                                    message: format!("`when` on `{id}` cannot read its own output"),
-                                    fix: "read only inputs, gates, or earlier nodes in `when`"
+                                    message: format!("`when` on `{id}` cannot read itself"),
+                                    fix: "read only inputs, earlier gates, or earlier nodes in `when`"
                                         .to_string(),
                                 });
+                            } else if let Some(target_node) = workflow.nodes.get(&target) {
+                                if target_node.is_invariant() {
+                                    diags.push(CheckDiagnostic {
+                                        rule: CheckRule::WhenReadsEarlier,
+                                        span: *span,
+                                        node: Some(id.clone()),
+                                        message: format!(
+                                            "`when` on `{id}` cannot read invariant `{target}`"
+                                        ),
+                                        fix: "invariants run at delivery judgment; read only earlier walk nodes in `when`"
+                                            .to_string(),
+                                    });
+                                } else if target_node.common.standby {
+                                    diags.push(CheckDiagnostic {
+                                        rule: CheckRule::WhenReadsEarlier,
+                                        span: *span,
+                                        node: Some(id.clone()),
+                                        message: format!(
+                                            "`when` on `{id}` cannot read standby node `{target}`"
+                                        ),
+                                        fix: "standby nodes only run when routed to; remove the read from `when`"
+                                            .to_string(),
+                                    });
+                                } else if structural_stub.ancestors(&target).contains(id) {
+                                    diags.push(CheckDiagnostic {
+                                        rule: CheckRule::WhenReadsEarlier,
+                                        span: *span,
+                                        node: Some(id.clone()),
+                                        message: format!(
+                                            "`when` on `{id}` reads later node `{target}`, which depends on `{id}`"
+                                        ),
+                                        fix: "read only inputs, earlier gates, or nodes that run before this one"
+                                            .to_string(),
+                                    });
+                                }
                             }
                         }
                     }
@@ -572,15 +617,15 @@ fn check_node_expressions(
     _checked: &CheckedWorkflow,
     diags: &mut Vec<CheckDiagnostic>,
 ) {
+    if let Some((span, expr, _)) = &node.common.when {
+        check_bool_expr(expr, base_env, *span, id, "when", diags);
+    }
+
     let env = if matches!(node.kind, NodeKind::Tasks(_)) {
         base_env.with_tasks()
     } else {
         WorkflowTypeEnv::new(base_env.workflow)
     };
-
-    if let Some((span, expr, _)) = &node.common.when {
-        check_bool_expr(expr, &env, *span, id, "when", diags);
-    }
 
     match &node.kind {
         NodeKind::Agent(a) => {
@@ -1193,7 +1238,7 @@ fn possible_workflow_failures(node: &Node) -> Vec<FailureKind> {
             if !a.criteria.is_empty() {
                 out.push(FailureKind::Criteria);
                 if a.criteria.iter().any(
-                    |c| matches!(c, NodeCriterion::Expect { raw, .. } if raw.contains("open(")),
+                    |c| matches!(c, NodeCriterion::Expect { expr, .. } if expr_calls_open(expr)),
                 ) {
                     out.push(FailureKind::Findings);
                 }
@@ -1573,9 +1618,16 @@ fn check_walks(
             };
             let settles = match &node.kind {
                 NodeKind::Gate(g) => g.shows.iter().any(|r| r.kind == ReadKind::Findings),
-                NodeKind::Agent(a) => a.criteria.iter().any(
-                    |c| matches!(c, NodeCriterion::Expect { raw, .. } if raw.contains("open(")),
-                ),
+                NodeKind::Agent(a) => {
+                    let has_open_crit = a.criteria.iter().any(
+                        |c| matches!(c, NodeCriterion::Expect { expr, .. } if expr_calls_open(expr)),
+                    );
+                    let has_findings_route = node.common.on_failure.contains_key("findings")
+                        || node.common.on_failure.contains_key("*")
+                        || workflow.defaults.on_failure.contains_key("findings")
+                        || workflow.defaults.on_failure.contains_key("*");
+                    has_open_crit && has_findings_route
+                }
                 _ => false,
             };
             if settles {
@@ -1589,8 +1641,11 @@ fn check_walks(
             let can_post_findings = matches!(
                 &node.kind,
                 NodeKind::Agent(a) if a.permissions == PermissionsMode::Read
-                    && a.outputs.is_empty()
-                    && !a.criteria.iter().any(|c| matches!(c, NodeCriterion::Expect { raw, .. } if raw.contains("open(")))
+                    && (a.outputs.is_empty()
+                        || a.outputs
+                            .values()
+                            .any(|ty| *ty == OutputType::Document(DocumentKind::Findings)))
+                    && !a.criteria.iter().any(|c| matches!(c, NodeCriterion::Expect { expr, .. } if expr_calls_open(expr)))
             );
             if can_post_findings && !reported_unsettled.contains(id) {
                 let settled_after = nodes_with_findings_settle
@@ -1623,33 +1678,27 @@ fn check_walks(
             };
             if let Some(opt) = g.options.iter().find(|o| &o.id == standing_opt) {
                 if let Some((fspan, fexpr, _)) = &opt.fits {
-                    let mut refs = Vec::new();
-                    collect_refs(fexpr, &mut refs);
-                    for r in refs {
-                        if r.root == "nodes" && !r.optional {
-                            if let Some(target_s) = r.segments.first() {
-                                if let Ok(target) = NodeId::parse(target_s) {
-                                    // Skip if guarded by `present(nodes.<target>.<out>?)`.
-                                    let guarded_by_present =
-                                        fexpr_guards_node(fexpr, target.as_str());
-                                    if !guarded_by_present
-                                        && !walk.contains(&target)
-                                        && reported_fits.insert((gid.clone(), opt.id.clone()))
-                                    {
-                                        diags.push(CheckDiagnostic {
-                                            rule: CheckRule::FitsReadsOnRoute,
-                                            span: *fspan,
-                                            node: Some(gid.clone()),
-                                            message: format!(
-                                                "`fits` on option `{}` of gate `{gid}` reads `{target}`, which is not in the walk when `{}` is standing",
-                                                opt.id, opt.id
-                                            ),
-                                            fix: format!(
-                                                "guard with `present(nodes.{target}.<out>?)` or read a node that runs when `{}` stands",
-                                                opt.id
-                                            ),
-                                        });
-                                    }
+                    let mut unguarded = Vec::new();
+                    collect_unguarded_node_refs(fexpr, &BTreeSet::new(), &mut unguarded);
+                    for r in unguarded {
+                        if let Some(target_s) = r.segments.first() {
+                            if let Ok(target) = NodeId::parse(target_s) {
+                                if !walk.contains(&target)
+                                    && reported_fits.insert((gid.clone(), opt.id.clone()))
+                                {
+                                    diags.push(CheckDiagnostic {
+                                        rule: CheckRule::FitsReadsOnRoute,
+                                        span: *fspan,
+                                        node: Some(gid.clone()),
+                                        message: format!(
+                                            "`fits` on option `{}` of gate `{gid}` reads `{target}`, which is not in the walk when `{}` is standing",
+                                            opt.id, opt.id
+                                        ),
+                                        fix: format!(
+                                            "guard with `present(nodes.{target}.<out>?) && ...` or `!present(nodes.{target}.<out>?) || ...`, or read a node that runs when `{}` stands",
+                                            opt.id
+                                        ),
+                                    });
                                 }
                             }
                         }
@@ -1831,20 +1880,85 @@ fn untrusted_violation(node: &Node, config: &Config) -> Option<&'static str> {
     }
 }
 
-fn fexpr_guards_node(expr: &Expr, node_name: &str) -> bool {
+/// Returns node names guaranteed present whenever `expr` evaluates to `true`.
+fn guaranteed_present_when_true(expr: &Expr) -> BTreeSet<String> {
     match expr {
-        Expr::Call { name, args } if name == "present" => args.first().is_some_and(|a| {
-            matches!(
-                a,
-                Expr::Ref(RefPath { root, segments, .. })
-                    if root == "nodes" && segments.first().map(String::as_str) == Some(node_name)
-            )
-        }),
-        Expr::Not(inner) => fexpr_guards_node(inner, node_name),
-        Expr::And(a, b) | Expr::Or(a, b) => {
-            fexpr_guards_node(a, node_name) || fexpr_guards_node(b, node_name)
+        Expr::Call { name, args } if name == "present" => args
+            .first()
+            .and_then(|a| match a {
+                Expr::Ref(RefPath { root, segments, .. }) if root == "nodes" => {
+                    segments.first().cloned()
+                }
+                _ => None,
+            })
+            .into_iter()
+            .collect(),
+        Expr::And(a, b) => {
+            let mut out = guaranteed_present_when_true(a);
+            out.extend(guaranteed_present_when_true(b));
+            out
         }
-        _ => false,
+        Expr::Not(inner) => guaranteed_present_when_false(inner),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// Returns node names guaranteed present whenever `expr` evaluates to `false`.
+fn guaranteed_present_when_false(expr: &Expr) -> BTreeSet<String> {
+    match expr {
+        Expr::Not(inner) => guaranteed_present_when_true(inner),
+        Expr::Or(a, b) => {
+            let mut out = guaranteed_present_when_false(a);
+            out.extend(guaranteed_present_when_false(b));
+            out
+        }
+        _ => BTreeSet::new(),
+    }
+}
+
+/// Collects every non-optional `nodes.<id>.<out>` read inside `expr` that is NOT
+/// soundly short-circuit-guarded by `present(nodes.<id>.<out>?)` on its control path.
+fn collect_unguarded_node_refs(expr: &Expr, guarded: &BTreeSet<String>, out: &mut Vec<RefPath>) {
+    match expr {
+        Expr::Lit(_) => {}
+        Expr::Ref(r) => {
+            if r.root == "nodes" && !r.optional {
+                let is_guarded = r.segments.first().is_some_and(|n| guarded.contains(n));
+                if !is_guarded {
+                    out.push(r.clone());
+                }
+            }
+        }
+        Expr::Call { name, args } => {
+            if name == "present" {
+                // `present(nodes.x.y?)` uses optional `?`; only flag non-optional refs.
+                for arg in args {
+                    collect_unguarded_node_refs(arg, guarded, out);
+                }
+            } else {
+                for arg in args {
+                    collect_unguarded_node_refs(arg, guarded, out);
+                }
+            }
+        }
+        Expr::Not(inner) => collect_unguarded_node_refs(inner, guarded, out),
+        Expr::And(a, b) => {
+            collect_unguarded_node_refs(a, guarded, out);
+            let mut guarded_b = guarded.clone();
+            guarded_b.extend(guaranteed_present_when_true(a));
+            collect_unguarded_node_refs(b, &guarded_b, out);
+        }
+        Expr::Or(a, b) => {
+            collect_unguarded_node_refs(a, guarded, out);
+            let mut guarded_b = guarded.clone();
+            guarded_b.extend(guaranteed_present_when_false(a));
+            collect_unguarded_node_refs(b, &guarded_b, out);
+        }
+        Expr::Cmp { left, right, .. } => {
+            collect_unguarded_node_refs(left, guarded, out);
+            collect_unguarded_node_refs(right, guarded, out);
+        }
+        Expr::InList { left, .. } => collect_unguarded_node_refs(left, guarded, out),
     }
 }
 

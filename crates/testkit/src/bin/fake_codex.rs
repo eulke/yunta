@@ -137,6 +137,22 @@ fn main() -> ExitCode {
                                 }),
                             );
                         }
+                        TurnAction::StreamedVoice { chunks } => {
+                            for chunk in chunks {
+                                emit(
+                                    &mut stdout,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "item/agentMessage/delta",
+                                        "params": { "delta": chunk }
+                                    }),
+                                );
+                            }
+                        }
+                        TurnAction::HangSilent => {
+                            for _ in lines.by_ref() {}
+                            return ExitCode::SUCCESS;
+                        }
                         TurnAction::Notice { message } => {
                             emit(
                                 &mut stdout,
@@ -163,7 +179,7 @@ fn main() -> ExitCode {
                                     "params": {
                                         "tokenUsage": {
                                             "total": {
-                                                "inputTokens": cum_input,
+                                                "inputTokens": cum_input.saturating_add(cum_cached),
                                                 "outputTokens": cum_output,
                                                 "cachedInputTokens": cum_cached,
                                             }

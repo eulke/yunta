@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 use crate::document::{FindingSeverity, TokenTotals};
 use crate::event::{
-    CapKind, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody, Failure, NoteKey,
-    RunOutcome, RunStatus, StopReason,
+    CapKind, CriterionVerdict, DeadlineKind, DecisionKind, DecisionOption, Event, EventBody,
+    Failure, NoteKey, RunOutcome, RunStatus, StopReason,
 };
 use crate::id::{
     DecisionId, Digest, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName, ProjectId,
@@ -56,7 +56,11 @@ pub struct NodeVisitState {
     pub last_finished_seq: Option<u64>,
     pub last_finished_visit: Option<u32>,
     pub last_failed: Option<Failure>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
     pub owed_by_route: bool,
+    #[serde(default)]
+    pub last_visit_was_routed: bool,
     pub route_rounds: u32,
     pub outputs: BTreeMap<OutputName, serde_json::Value>,
     pub documents: BTreeMap<OutputName, Digest>,
@@ -231,11 +235,17 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
                     .deadlines
                     .insert(event.seq, (DeadlineKind::ComeBack, *come_back_at));
             }
+            for ns in state.nodes.values_mut() {
+                ns.in_flight = false;
+            }
             state.status = RunStatus::Stopped;
             state.stop_reason = Some(reason.clone());
         }
         EventBody::RunResumed { .. } => {
             state.stop_reason = None;
+            for ns in state.nodes.values_mut() {
+                ns.in_flight = false;
+            }
             state.status = if state.open_decisions.is_empty() {
                 RunStatus::Running
             } else {
@@ -262,12 +272,18 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let entry = state.grants.entry(key.to_string()).or_insert(0);
             *entry = entry.saturating_add(*amount);
         }
-        EventBody::NodeStarted { node, visit, .. } => {
+        EventBody::NodeStarted {
+            node,
+            visit,
+            owed_by_route,
+            ..
+        } => {
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.visits = (*visit).max(entry.visits);
             entry.in_flight = true;
             entry.last_started_seq = Some(event.seq.get());
             entry.last_failed = None;
+            entry.last_visit_was_routed = owed_by_route.is_some() || entry.owed_by_route;
             entry.owed_by_route = false;
             state.total_node_visits = state.total_node_visits.saturating_add(1);
         }
@@ -281,6 +297,8 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             entry.last_finished_visit = Some(*visit);
             entry.last_finished_seq = Some(event.seq.get());
             entry.last_failed = None;
+            entry.consecutive_failures = 0;
+            entry.last_visit_was_routed = false;
             for (k, v) in outputs {
                 entry.outputs.insert(k.clone(), v.clone());
             }
@@ -297,6 +315,7 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let entry = state.nodes.entry(node.clone()).or_default();
             entry.in_flight = false;
             entry.last_failed = Some(failure.clone());
+            entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
             if let Some(at) = retry_at {
                 state
                     .deadlines
@@ -312,8 +331,11 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
             let target = state.nodes.entry(to.clone()).or_default();
             target.owed_by_route = true;
             target.route_rounds = (*round).max(target.route_rounds);
+            target.last_failed = None;
             let sender = state.nodes.entry(from.clone()).or_default();
             sender.owed_by_route = true;
+            sender.last_failed = None;
+            sender.consecutive_failures = 0;
         }
         EventBody::SessionOpened { session, node, .. } => {
             state.active_sessions.insert(session.clone(), node.clone());
@@ -343,8 +365,17 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         EventBody::TaskStarted { .. } => {}
         EventBody::JudgmentStarted { .. } => {}
         EventBody::CriteriaJudged { .. } => {}
-        EventBody::DeliveryJudged { commit, .. } => {
-            state.delivered_judged_commits.insert(commit.clone());
+        EventBody::DeliveryJudged {
+            commit, results, ..
+        } => {
+            if results.iter().all(|r| {
+                matches!(
+                    r.verdict,
+                    CriterionVerdict::Green | CriterionVerdict::Skipped { .. }
+                )
+            }) {
+                state.delivered_judged_commits.insert(commit.clone());
+            }
         }
         EventBody::TaskClosed { commit, .. } => {
             if let Some(sha) = commit {
@@ -433,23 +464,81 @@ pub fn fold(mut state: RunState, event: &Event) -> RunState {
         } => {
             if let Some(closed) = state.open_decisions.remove(decision) {
                 state.deadlines.remove(&closed.opened_at_seq);
+                let had_parked = closed.parked_session.is_some();
                 if let Some(sess) = closed.parked_session {
                     state.parked_sessions.remove(&sess);
                 }
-                if matches!(closed.kind, DecisionKind::Gate | DecisionKind::Reopen) {
-                    if let Ok(gid) = GateId::parse(closed.node.as_str()) {
-                        let chosen_is_route = closed
-                            .menu
-                            .iter()
-                            .any(|m| m.id == *option && m.to.is_some());
-                        if !chosen_is_route {
-                            state.gates.insert(gid, option.clone());
+                match closed.kind {
+                    DecisionKind::Gate => {
+                        if let Ok(gid) = GateId::parse(closed.node.as_str()) {
+                            let chosen_is_route = closed
+                                .menu
+                                .iter()
+                                .any(|m| m.id == *option && m.to.is_some());
+                            if !chosen_is_route {
+                                state.gates.insert(gid, option.clone());
+                            }
+                        }
+                        let node_state = state.nodes.entry(closed.node.clone()).or_default();
+                        node_state.in_flight = false;
+                        node_state.last_finished_seq = Some(event.seq.get());
+                        node_state.last_finished_visit = Some(node_state.visits.max(1));
+                    }
+                    DecisionKind::Reopen => {
+                        if option.as_str() != "keep" {
+                            if let Ok(gid) = GateId::parse(closed.node.as_str()) {
+                                let chosen_is_route = closed
+                                    .menu
+                                    .iter()
+                                    .any(|m| m.id == *option && m.to.is_some());
+                                if !chosen_is_route {
+                                    state.gates.insert(gid, option.clone());
+                                }
+                            }
+                            let node_state = state.nodes.entry(closed.node.clone()).or_default();
+                            node_state.in_flight = false;
+                            node_state.last_finished_seq = Some(event.seq.get());
+                            node_state.last_finished_visit = Some(node_state.visits.max(1));
+                        }
+                        // If a live session parked to request gate reopening, release its
+                        // in-flight marker so the scheduler can re-enter or recompute the walk.
+                        if had_parked {
+                            for ns in state.nodes.values_mut() {
+                                ns.in_flight = false;
+                            }
+                            state.writer_lease_held_by = None;
                         }
                     }
-                    let node_state = state.nodes.entry(closed.node.clone()).or_default();
-                    node_state.in_flight = false;
-                    node_state.last_finished_seq = Some(event.seq.get());
-                    node_state.last_finished_visit = Some(node_state.visits.max(1));
+                    DecisionKind::Failure => {
+                        let node_state = state.nodes.entry(closed.node.clone()).or_default();
+                        node_state.in_flight = false;
+                        node_state.last_failed = None;
+                        node_state.consecutive_failures = 0;
+                        if option.as_str() == "retry" && node_state.last_visit_was_routed {
+                            node_state.owed_by_route = true;
+                        }
+                        if state.writer_lease_held_by.as_ref() == Some(&closed.node) {
+                            state.writer_lease_held_by = None;
+                        }
+                    }
+                    DecisionKind::Questions
+                    | DecisionKind::Scope
+                    | DecisionKind::Contest
+                    | DecisionKind::JudgeChange
+                    | DecisionKind::Cap => {
+                        let node_state = state.nodes.entry(closed.node.clone()).or_default();
+                        node_state.in_flight = false;
+                        node_state.last_failed = None;
+                        if state.writer_lease_held_by.as_ref() == Some(&closed.node) {
+                            state.writer_lease_held_by = None;
+                        }
+                        if had_parked {
+                            for ns in state.nodes.values_mut() {
+                                ns.in_flight = false;
+                            }
+                            state.writer_lease_held_by = None;
+                        }
+                    }
                 }
             }
             if state.status == RunStatus::Waiting && state.open_decisions.is_empty() {

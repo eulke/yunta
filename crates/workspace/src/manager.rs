@@ -167,7 +167,6 @@ impl WorkspaceManager {
                     std::fs::copy(&src, &dst)?;
                 } else if !src.exists() && dst.exists() {
                     // Propagate deletions from the caller's dirty working tree.
-                    // best-effort: file may already have been removed.
                     // best-effort: mirror deleted file in worktree.
                     let _ = std::fs::remove_file(&dst);
                 }
@@ -217,28 +216,103 @@ impl WorkspaceManager {
         label: &str,
         commit: &str,
     ) -> Result<JudgmentTree, WorkspaceError> {
+        self.prepare_judgment_tree_with_warm(label, commit, &[], None)
+    }
+
+    /// Prepares a clean judgment worktree checked out at `commit`, linking configured
+    /// `warm_paths` caches from `source_tree` (or `repo_root`) via CoW/reflinks when available.
+    pub fn prepare_judgment_tree_with_warm(
+        &self,
+        label: &str,
+        commit: &str,
+        warm_paths: &[String],
+        source_tree: Option<&Path>,
+    ) -> Result<JudgmentTree, WorkspaceError> {
         let t0 = Instant::now();
-        let safe: String = label
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let safe = sanitize_tree_label(label);
         let tree_path = self.worktrees_root.join(format!("judge-{safe}"));
         if tree_path.exists() {
             self.git.remove_worktree(&self.repo_root, &tree_path)?;
         }
         self.git.add_worktree(&self.repo_root, &tree_path, commit)?;
+        let cache_origin = source_tree.unwrap_or(&self.repo_root);
+        let mut linked = 0usize;
+        for rel in warm_paths {
+            let trimmed = rel.trim().trim_start_matches("./");
+            if trimmed.is_empty() || trimmed.contains("..") {
+                continue;
+            }
+            let src = cache_origin.join(trimmed);
+            let dst = tree_path.join(trimmed);
+            if src.exists() {
+                linked = linked.saturating_add(HermeticGit::link_warm_cache(&src, &dst)?);
+            }
+        }
         Ok(JudgmentTree {
             path: tree_path,
             commit: commit.to_string(),
             clone_duration: t0.elapsed(),
-            cache_files_linked: 0,
+            cache_files_linked: linked,
         })
+    }
+
+    /// Prepares a clean proof-phase judgment tree at `base_sha` with ONLY `proof_files`
+    /// copied from `proof_source_tree` (or inline `(path, content)` pairs) overlaid on top.
+    ///
+    /// `warm_origin` must ONLY be `None` (repository base) or a trusted base tree — never an
+    /// untrusted session worktree — so session build caches cannot poison proof judgments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_proof_tree(
+        &self,
+        label: &str,
+        base_sha: &str,
+        warm_origin: Option<&Path>,
+        proof_source_tree: Option<&Path>,
+        proof_files: &[String],
+        inline_files: &[(String, String)],
+        warm_paths: &[String],
+    ) -> Result<JudgmentTree, WorkspaceError> {
+        let jt = self.prepare_judgment_tree_with_warm(label, base_sha, warm_paths, warm_origin)?;
+        if let Some(src_root) = proof_source_tree {
+            for rel in proof_files {
+                let trimmed = rel.trim().trim_start_matches("./");
+                if trimmed.is_empty()
+                    || trimmed.starts_with('/')
+                    || trimmed.contains('\\')
+                    || Path::new(trimmed)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    continue;
+                }
+                let src = src_root.join(trimmed);
+                let dst = jt.path.join(trimmed);
+                if src.is_file() {
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(&src, &dst)?;
+                }
+            }
+        }
+        for (rel, content) in inline_files {
+            let trimmed = rel.trim().trim_start_matches("./");
+            if trimmed.is_empty()
+                || trimmed.starts_with('/')
+                || trimmed.contains('\\')
+                || Path::new(trimmed)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                continue;
+            }
+            let dst = jt.path.join(trimmed);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dst, content)?;
+        }
+        Ok(jt)
     }
 
     /// Removes a temporary task or judgment worktree cleanly.
@@ -246,21 +320,59 @@ impl WorkspaceManager {
         self.git.remove_worktree(&self.repo_root, tree_path)
     }
 
-    /// Audits changes in `tree` against `base_sha`, flagging any touched `protected_prefixes`.
+    /// Audits changes in `tree` against `base_sha`, flagging any touched path matching
+    /// `protected_patterns` (each entry may be a literal file/directory prefix or a glob
+    /// such as `.github/**` or `*.lock`).
     pub fn audit_tree(
         &self,
         tree: &Path,
         base_sha: &str,
-        protected_prefixes: &[String],
+        protected_patterns: &[String],
     ) -> Result<TreeAudit, WorkspaceError> {
-        let (modified_files, untracked_files) = self.git.status_paths(tree)?;
-        let diff_stat = self.git.diff_stat(tree, base_sha, None)?;
+        self.audit_tree_excluding(tree, base_sha, protected_patterns, &BTreeSet::new(), true)
+    }
+
+    /// Audits changes in `tree` against `base_sha`, omitting repository-relative paths in
+    /// `ignored_paths` (used for live `bwrap` `000` marker files owned by the sandbox).
+    /// Set `include_diff_stat` to `false` on hot closing/audit paths that do not render a diff stat.
+    pub fn audit_tree_excluding(
+        &self,
+        tree: &Path,
+        base_sha: &str,
+        protected_patterns: &[String],
+        ignored_paths: &BTreeSet<String>,
+        include_diff_stat: bool,
+    ) -> Result<TreeAudit, WorkspaceError> {
+        let (raw_modified, raw_untracked) = self.git.status_paths(tree)?;
+        let modified_files: Vec<String> = raw_modified
+            .into_iter()
+            .filter(|p| !ignored_paths.contains(p.trim_start_matches("./")))
+            .collect();
+        let untracked_files: Vec<String> = raw_untracked
+            .into_iter()
+            .filter(|p| !ignored_paths.contains(p.trim_start_matches("./")))
+            .collect();
+        let diff_stat = if include_diff_stat {
+            self.git.diff_stat(tree, base_sha, None)?
+        } else {
+            String::new()
+        };
+        let glob_set = compile_protected_globs(protected_patterns);
         let mut touched_protected = Vec::new();
         for path in modified_files.iter().chain(untracked_files.iter()) {
-            if protected_prefixes
-                .iter()
-                .any(|pref| path == pref || path.starts_with(&format!("{pref}/")))
-            {
+            let norm = path.trim_start_matches("./");
+            let prefix_hit = protected_patterns.iter().any(|pat| {
+                let p = pat.trim_start_matches("./").trim_end_matches('/');
+                !p.is_empty()
+                    && !p.contains('*')
+                    && !p.contains('?')
+                    && !p.contains('[')
+                    && !p.contains('{')
+                    && !p.contains('}')
+                    && (norm == p || norm.starts_with(&format!("{p}/")))
+            });
+            let glob_hit = glob_set.as_ref().is_some_and(|gs| gs.is_match(norm));
+            if prefix_hit || glob_hit {
                 touched_protected.push(path.clone());
             }
         }
@@ -280,8 +392,21 @@ impl WorkspaceManager {
         node: &str,
         summary: &str,
     ) -> Result<Option<String>, WorkspaceError> {
+        self.engine_commit_excluding(tree, run_id, node, summary, &BTreeSet::new())
+    }
+
+    /// Creates an engine-attributed commit for all changes in `tree` while skipping
+    /// repository-relative paths in `excluded_paths` (such as live `bwrap` `000` markers).
+    pub fn engine_commit_excluding(
+        &self,
+        tree: &Path,
+        run_id: &str,
+        node: &str,
+        summary: &str,
+        excluded_paths: &BTreeSet<String>,
+    ) -> Result<Option<String>, WorkspaceError> {
         let msg = format!("{summary}\n\nYunta-Run: {run_id}\nYunta-Node: {node}\n");
-        self.git.commit_all(tree, &msg)
+        self.git.commit_all_excluding(tree, &msg, excluded_paths)
     }
 
     /// Integrates `task_commit` onto `run_tree` via cherry-pick, returning the integrated SHA.
@@ -293,7 +418,14 @@ impl WorkspaceManager {
         self.git.cherry_pick(run_tree, task_commit)
     }
 
-    /// Prunes worktrees under `worktrees_root` whose run id is not in `keep_runs`.
+    /// Rolls `run_tree` back to `commit` when a post-integration verification fails.
+    pub fn reset_tree_hard(&self, run_tree: &Path, commit: &str) -> Result<(), WorkspaceError> {
+        self.git.reset_hard(run_tree, commit)
+    }
+
+    /// Prunes clean, inactive worktrees under `worktrees_root`, preserving active
+    /// `run-<id>`, nested `r/<short_id>`, and named template worktrees as well as any
+    /// worktree containing uncommitted changes.
     pub fn gc(
         &self,
         keep_runs: &BTreeSet<String>,
@@ -306,27 +438,144 @@ impl WorkspaceManager {
         if !self.worktrees_root.is_dir() {
             return Ok(report);
         }
-        for entry in std::fs::read_dir(&self.worktrees_root)? {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
-                continue;
-            }
+        let mut leaves = Vec::new();
+        collect_worktree_leaves(&self.worktrees_root, 0, &mut leaves)?;
+        leaves.sort();
+
+        for path in leaves {
+            let leaf_name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let rel_str = path
+                .strip_prefix(&self.worktrees_root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| leaf_name.clone());
+
             let active = keep_runs.iter().any(|run| {
-                name == format!("run-{run}") || name.starts_with(&format!("run-{run}-"))
+                let short_prefix = run.get(..8).unwrap_or(run.as_str());
+                let short_suffix = run
+                    .get(run.len().saturating_sub(10)..)
+                    .unwrap_or(run.as_str());
+                leaf_name == format!("run-{run}")
+                    || leaf_name.starts_with(&format!("run-{run}-"))
+                    || leaf_name == *run
+                    || leaf_name == short_prefix
+                    || leaf_name == short_suffix
+                    || rel_str == format!("r/{short_prefix}")
+                    || rel_str == format!("r/{short_suffix}")
+                    || rel_str.ends_with(&format!("/{short_prefix}"))
+                    || rel_str.ends_with(&format!("/{short_suffix}"))
+                    || rel_str.ends_with(&format!("/{run}"))
             });
-            if !active {
-                if !dry_run {
-                    self.git.remove_worktree(&self.repo_root, &path)?;
-                }
-                report.removed_trees.push(path);
+            if active {
+                continue;
             }
+            // Never delete a dirty worktree containing uncommitted work.
+            if self.git.is_dirty(&path).unwrap_or(false) {
+                continue;
+            }
+            if !dry_run {
+                self.git.remove_worktree(&self.repo_root, &path)?;
+                prune_empty_ancestors(path.parent(), &self.worktrees_root);
+            }
+            report.removed_trees.push(path);
         }
         Ok(report)
+    }
+}
+
+/// Maximum nested directory depth walked under `worktrees_root` when locating git worktree leaves.
+const MAX_WORKTREE_GC_DEPTH: usize = 4;
+
+fn sanitize_tree_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn collect_worktree_leaves(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), WorkspaceError> {
+    if depth > MAX_WORKTREE_GC_DEPTH {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.join(".git").exists() {
+            out.push(path);
+        } else if depth < MAX_WORKTREE_GC_DEPTH {
+            collect_worktree_leaves(&path, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_ancestors(mut cur: Option<&Path>, root: &Path) {
+    while let Some(dir) = cur {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        let is_empty = std::fs::read_dir(dir)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_none();
+        if is_empty {
+            // best-effort: prune empty parent directory after worktree garbage collection.
+            let _ = std::fs::remove_dir(dir);
+            cur = dir.parent();
+        } else {
+            break;
+        }
+    }
+}
+
+fn compile_protected_globs(patterns: &[String]) -> Option<globset::GlobSet> {
+    let mut builder = globset::GlobSetBuilder::new();
+    let mut added = false;
+    for raw in patterns {
+        let trimmed = raw.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(g) = globset::GlobBuilder::new(trimmed)
+            .literal_separator(true)
+            .build()
+        {
+            builder.add(g);
+            added = true;
+        }
+        let dir_glob = format!("{}/**", trimmed.trim_end_matches('/'));
+        if let Ok(g) = globset::GlobBuilder::new(&dir_glob)
+            .literal_separator(true)
+            .build()
+        {
+            builder.add(g);
+            added = true;
+        }
+    }
+    if added {
+        builder.build().ok()
+    } else {
+        None
     }
 }
 
@@ -381,22 +630,56 @@ mod tests {
             "wip\n"
         );
 
-        // Task tree writes a file, commits, and integrates cleanly into run tree.
+        // Task tree writes a file, commits, and integrates cleanly into run tree,
+        // even while an excluded 000-mode sandbox marker file sits in the worktree.
         let task_tree = wm.prepare_task_tree("r1", "t1", &eff_base).unwrap();
         std::fs::write(task_tree.join("feature.rs"), "pub fn f() {}\n").unwrap();
+        let marker_path = task_tree.join("AGENTS.md");
+        std::fs::write(&marker_path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let mut excluded = BTreeSet::new();
+        excluded.insert("AGENTS.md".to_string());
+
+        // Without exclusion, audit_tree catches AGENTS.md as protected.
+        let raw_audit = wm
+            .audit_tree(&task_tree, &eff_base, &["AGENTS.md".to_string()])
+            .unwrap();
+        assert!(raw_audit
+            .touched_protected
+            .contains(&"AGENTS.md".to_string()));
+
+        // With exclusion, audit_tree_excluding and engine_commit_excluding ignore the 000 marker.
         let audit = wm
-            .audit_tree(&task_tree, &eff_base, &[".yunta".to_string()])
+            .audit_tree_excluding(
+                &task_tree,
+                &eff_base,
+                &[".yunta".to_string(), "AGENTS.md".to_string()],
+                &excluded,
+                true,
+            )
             .unwrap();
         assert!(audit.untracked_files.contains(&"feature.rs".to_string()));
+        assert!(!audit.untracked_files.contains(&"AGENTS.md".to_string()));
         assert!(audit.touched_protected.is_empty());
 
         let task_sha = wm
-            .engine_commit(&task_tree, "r1", "build", "add feature")
+            .engine_commit_excluding(&task_tree, "r1", "build", "add feature", &excluded)
             .unwrap()
             .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _ = std::fs::remove_file(&marker_path);
         let merged_sha = wm.integrate_task_commit(&run_tree, &task_sha).unwrap();
         assert_ne!(merged_sha, eff_base);
         assert!(run_tree.join("feature.rs").is_file());
+        assert!(!run_tree.join("AGENTS.md").exists());
 
         // GC removes everything when keep_runs is empty.
         let dry = wm.gc(&BTreeSet::new(), true).unwrap();
@@ -405,5 +688,107 @@ mod tests {
         let real = wm.gc(&BTreeSet::new(), false).unwrap();
         assert_eq!(real.removed_trees.len(), dry.removed_trees.len());
         assert!(!run_tree.exists());
+    }
+
+    #[test]
+    fn gc_preserves_nested_short_id_and_dirty_worktrees() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+        let base = wm.resolve_base(None).unwrap();
+
+        let active_id = "run12345abcdef";
+        let stale_id = "stale999000000";
+        let dirty_id = "dirty777000000";
+
+        let active_tree = wm
+            .prepare_named_run_tree("r/run12345", &base, Some("yunta/active"))
+            .unwrap();
+        let stale_tree = wm
+            .prepare_named_run_tree("r/stale999", &base, Some("yunta/stale"))
+            .unwrap();
+        let dirty_tree = wm
+            .prepare_named_run_tree("r/dirty777", &base, Some("yunta/dirty"))
+            .unwrap();
+        std::fs::write(dirty_tree.join("uncommitted.txt"), "keep me\n").unwrap();
+
+        let mut keep = BTreeSet::new();
+        keep.insert(active_id.to_string());
+
+        let report = wm.gc(&keep, false).unwrap();
+        assert!(
+            active_tree.exists(),
+            "active r/<short_id> must be preserved"
+        );
+        assert!(
+            dirty_tree.exists(),
+            "dirty worktree must never be deleted by gc"
+        );
+        assert!(
+            !stale_tree.exists(),
+            "clean stale r/<short_id> must be removed"
+        );
+        assert_eq!(report.removed_trees, vec![stale_tree]);
+
+        // Clean up dirty file, verify second gc removes dirty_tree while keeping active_tree.
+        let _ = std::fs::remove_file(dirty_tree.join("uncommitted.txt"));
+        let report2 = wm.gc(&keep, false).unwrap();
+        assert!(active_tree.exists());
+        assert!(!dirty_tree.exists());
+        assert_eq!(report2.removed_trees.len(), 1);
+        let _ = (stale_id, dirty_id);
+    }
+
+    #[test]
+    fn diff_files_and_proof_tree_and_push_branch_work() {
+        let (dir, repo) = init_temp_repo();
+        let bare = dir.path().join("remote.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+        wm.git().run(&bare, &["init", "--bare"]).unwrap();
+        wm.git()
+            .run(&repo, &["remote", "add", "origin", &bare.to_string_lossy()])
+            .unwrap();
+
+        let base = wm.resolve_base(None).unwrap();
+        let tree = wm
+            .prepare_named_run_tree("r/push0001", &base, Some("yunta/fix-1"))
+            .unwrap();
+        std::fs::write(tree.join("hello.txt"), "updated\n").unwrap();
+        let head = wm
+            .engine_commit(&tree, "push0001", "build", "update hello")
+            .unwrap()
+            .unwrap();
+
+        let diffs = wm.git().diff_files(&tree, &base, Some(&head)).unwrap();
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].0, "hello.txt");
+        assert!(diffs[0].1.contains("+updated"));
+
+        wm.git()
+            .push_branch(&tree, "origin", "yunta/fix-1")
+            .unwrap();
+        let remote_sha = wm.git().rev_parse(&bare, "refs/heads/yunta/fix-1").unwrap();
+        assert_eq!(remote_sha, head);
+
+        let proof_tree = wm
+            .prepare_proof_tree(
+                "proof-1",
+                &base,
+                None,
+                None,
+                &[],
+                &[("tests/p.txt".to_string(), "proof\n".to_string())],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(proof_tree.path.join("hello.txt")).unwrap(),
+            "base\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(proof_tree.path.join("tests/p.txt")).unwrap(),
+            "proof\n"
+        );
+        wm.remove_tree(&proof_tree.path).unwrap();
     }
 }

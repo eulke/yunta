@@ -10,11 +10,15 @@ use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
+use yunta_domain::document::TokenTotals;
 use yunta_sandbox::confinement::{Confinement, SandboxBackend, SandboxError};
 use yunta_sandbox::env::SecretRedactor;
+use yunta_sandbox::process::WatchdogViolation;
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderDeclaration, ProviderKind};
-use crate::skills::{compile_writable_globs, verify_write_target, SkillSpec};
+use crate::skills::{
+    compile_protected_globs, compile_writable_globs, verify_write_target_full, SkillSpec,
+};
 
 /// Heap-allocated [`Future`] returned by object-safe [`ProviderRuntime`] and [`SessionControl`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -41,14 +45,100 @@ pub struct Turn {
     pub prompt: String,
 }
 
-/// Token and cost usage reported by a provider (always monotonic deltas per event).
+/// Four-counter token and cost usage reported by a provider (always monotonic deltas per event).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
+    /// Fresh (uncached) input tokens billed at 1.0x.
+    pub uncached_input: u64,
+    /// Prompt cache creation (write) tokens billed at 1.25x.
+    pub cache_write: u64,
+    /// Prompt cache read tokens billed at 0.1x.
+    pub cache_read: u64,
+    /// Output (including reasoning/thought) tokens billed at 5.0x.
+    pub output: u64,
+    /// Cost-weighted normalized token units (`1.0*uncached + 1.25*cache_write + 0.1*cache_read + 5.0*output`).
+    pub weighted_tokens: u64,
     pub cost_usd: Option<f64>,
+}
+
+impl Usage {
+    /// Constructs a [`Usage`] snapshot from the four raw counters and computes `weighted_tokens`.
+    pub fn from_counters(
+        uncached_input: u64,
+        cache_write: u64,
+        cache_read: u64,
+        output: u64,
+        cost_usd: Option<f64>,
+    ) -> Self {
+        Self {
+            uncached_input,
+            cache_write,
+            cache_read,
+            output,
+            weighted_tokens: TokenTotals::compute_weighted(
+                uncached_input,
+                cache_write,
+                cache_read,
+                output,
+            ),
+            cost_usd,
+        }
+    }
+
+    /// Computes a monotonic non-negative delta from `prev` to `self`, advancing `prev` to the high-water mark.
+    pub fn delta_from(&self, prev: &mut Self) -> Self {
+        let du = self.uncached_input.saturating_sub(prev.uncached_input);
+        let dw = self.cache_write.saturating_sub(prev.cache_write);
+        let dr = self.cache_read.saturating_sub(prev.cache_read);
+        let do_ = self.output.saturating_sub(prev.output);
+        prev.uncached_input = prev.uncached_input.max(self.uncached_input);
+        prev.cache_write = prev.cache_write.max(self.cache_write);
+        prev.cache_read = prev.cache_read.max(self.cache_read);
+        prev.output = prev.output.max(self.output);
+        prev.weighted_tokens = TokenTotals::compute_weighted(
+            prev.uncached_input,
+            prev.cache_write,
+            prev.cache_read,
+            prev.output,
+        );
+        Self::from_counters(du, dw, dr, do_, self.cost_usd)
+    }
+
+    /// Adds `other` into `self` saturating on overflow.
+    pub fn saturating_add_assign(&mut self, other: Self) {
+        self.uncached_input = self.uncached_input.saturating_add(other.uncached_input);
+        self.cache_write = self.cache_write.saturating_add(other.cache_write);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+        self.output = self.output.saturating_add(other.output);
+        self.weighted_tokens = TokenTotals::compute_weighted(
+            self.uncached_input,
+            self.cache_write,
+            self.cache_read,
+            self.output,
+        );
+        if let Some(c) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+        }
+    }
+
+    /// Returns `true` when all four token counters are zero.
+    pub fn is_zero(&self) -> bool {
+        self.uncached_input == 0
+            && self.cache_write == 0
+            && self.cache_read == 0
+            && self.output == 0
+    }
+
+    /// Converts this usage delta into domain [`TokenTotals`].
+    pub fn to_token_totals(&self) -> TokenTotals {
+        TokenTotals {
+            uncached_input: self.uncached_input,
+            cache_write: self.cache_write,
+            cache_read: self.cache_read,
+            output: self.output,
+            weighted_tokens: self.weighted_tokens,
+        }
+    }
 }
 
 /// Lifecycle phase of an agent tool invocation observed on the protocol stream.
@@ -97,8 +187,10 @@ pub enum SessionFailureCause {
         exit_code: Option<i32>,
         stderr_tail: String,
     },
-    /// Child produced no output until watchdog timeout.
+    /// Child produced no output until watchdog idle timeout.
     Silent,
+    /// Child exceeded a watchdog resource limit (`wall_time`, `memory`, or `processes`).
+    CapExceeded { cap: String, used: u64, limit: u64 },
 }
 
 /// Terminal outcome of a closed session.
@@ -152,12 +244,18 @@ pub trait PolicyBroker: Send + Sync {
 }
 
 /// Standard [`PolicyBroker`] enforcing `tree` containment, writable globs,
-/// protected path carve-outs, and command allow/deny policy.
+/// protected path and glob carve-outs, and command allow/deny policy.
 pub struct DefaultPolicyBroker {
     tree: PathBuf,
-    writable_globs: GlobSet,
+    writable_patterns: Mutex<Vec<String>>,
+    writable_globs: Mutex<GlobSet>,
     protected: Vec<PathBuf>,
+    protected_globs: Option<GlobSet>,
+    judge_globs: Option<GlobSet>,
+    approved_judge_globs: Option<GlobSet>,
     allow_commands: bool,
+    commands_allow: Vec<String>,
+    commands_deny: Vec<String>,
     written_files: Mutex<Vec<PathBuf>>,
 }
 
@@ -173,11 +271,60 @@ impl DefaultPolicyBroker {
         let writable_globs = compile_writable_globs(writable_patterns)?;
         Ok(Self {
             tree,
-            writable_globs,
+            writable_patterns: Mutex::new(writable_patterns.to_vec()),
+            writable_globs: Mutex::new(writable_globs),
             protected,
+            protected_globs: None,
+            judge_globs: None,
+            approved_judge_globs: None,
             allow_commands,
+            commands_allow: Vec::new(),
+            commands_deny: Vec::new(),
             written_files: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Attaches `permissions.commands.allow` and `permissions.commands.deny` rules
+    /// (`deny` always takes precedence; a non-empty `allow` restricts execution to matches).
+    pub fn with_command_policy(mut self, allow: &[String], deny: &[String]) -> Self {
+        self.commands_allow = allow.to_vec();
+        self.commands_deny = deny.to_vec();
+        self
+    }
+
+    /// Attaches glob-based protected patterns (such as `.github/**`, `*.lock`, or
+    /// `permissions.paths.deny` entries) checked against tree-relative write targets.
+    pub fn with_protected_patterns(mut self, patterns: &[String]) -> Result<Self, ProviderError> {
+        self.protected_globs = compile_protected_globs(patterns)?;
+        Ok(self)
+    }
+
+    /// Attaches configured `judges` patterns and optional task-scoped approved judge paths
+    /// authorized by a resolved `JudgeChange` decision (never bypassing `protected` or `protected_globs`).
+    pub fn with_judge_patterns(
+        mut self,
+        judges: &[String],
+        approved: &[String],
+    ) -> Result<Self, ProviderError> {
+        self.judge_globs = compile_protected_globs(judges)?;
+        self.approved_judge_globs = compile_protected_globs(approved)?;
+        Ok(self)
+    }
+
+    /// Dynamically expands allowed write patterns when `request_scope` is granted mid-session.
+    pub fn add_writable_patterns(&self, extra: &[String]) -> Result<(), ProviderError> {
+        let mut pats = self
+            .writable_patterns
+            .lock()
+            .map_err(|_| ProviderError::Protocol("policy pattern lock poisoned".to_string()))?;
+        pats.extend(extra.iter().cloned());
+        let rebuilt = compile_writable_globs(&pats)?;
+        let mut globs = self
+            .writable_globs
+            .lock()
+            .map_err(|_| ProviderError::Protocol("policy glob lock poisoned".to_string()))?;
+        *globs = rebuilt;
+        Ok(())
     }
 
     /// Returns a snapshot of every file path recorded via [`PolicyBroker::on_file_written`].
@@ -191,20 +338,54 @@ impl DefaultPolicyBroker {
 
 impl PolicyBroker for DefaultPolicyBroker {
     fn authorize_write(&self, path: &Path) -> PermissionDecision {
-        match verify_write_target(&self.tree, path, &self.writable_globs, &self.protected) {
+        let Ok(globs) = self.writable_globs.lock() else {
+            return PermissionDecision::Deny {
+                reason: "policy broker lock poisoned".to_string(),
+            };
+        };
+        match verify_write_target_full(
+            &self.tree,
+            path,
+            &globs,
+            &self.protected,
+            self.protected_globs.as_ref(),
+            self.judge_globs.as_ref(),
+            self.approved_judge_globs.as_ref(),
+        ) {
             Ok(_) => PermissionDecision::Allow,
             Err(reason) => PermissionDecision::Deny { reason },
         }
     }
 
-    fn authorize_command(&self, _command: &str) -> PermissionDecision {
-        if self.allow_commands {
-            PermissionDecision::Allow
-        } else {
-            PermissionDecision::Deny {
+    fn authorize_command(&self, command: &str) -> PermissionDecision {
+        if !self.allow_commands {
+            return PermissionDecision::Deny {
                 reason: "shell commands are not permitted in this step".to_string(),
+            };
+        }
+        let trimmed = command.trim();
+        for rule in &self.commands_deny {
+            if command_matches_rule(trimmed, rule) {
+                return PermissionDecision::Deny {
+                    reason: format!(
+                        "shell command `{trimmed}` denied by permissions.commands.deny rule `{rule}`"
+                    ),
+                };
             }
         }
+        if !self.commands_allow.is_empty()
+            && !self
+                .commands_allow
+                .iter()
+                .any(|rule| command_matches_rule(trimmed, rule))
+        {
+            return PermissionDecision::Deny {
+                reason: format!(
+                    "shell command `{trimmed}` is not permitted by permissions.commands.allow"
+                ),
+            };
+        }
+        PermissionDecision::Allow
     }
 
     fn on_file_written(&self, path: &Path) {
@@ -233,6 +414,8 @@ pub struct SessionSpec {
     /// Path to the `yunta` executable invoked by provider MCP config for `session-bridge`.
     pub yunta_binary: Option<PathBuf>,
     pub skills: Vec<SkillSpec>,
+    /// When `true` (`loads: person`), allow the provider CLI to load personal settings alongside run skills.
+    pub load_person_config: bool,
     pub resume_handle: Option<String>,
     pub policy: Arc<dyn PolicyBroker>,
     pub redactor: SecretRedactor,
@@ -267,6 +450,7 @@ pub fn classify_provider_error(raw: &str) -> SessionFailureCause {
     if lower.contains("insufficient_quota")
         || lower.contains("quota_exhausted")
         || lower.contains("quota exceeded")
+        || (lower.contains("exceeded") && lower.contains("quota"))
         || lower.contains("weekly limit")
         || lower.contains("usage limit")
         || lower.contains("credit balance")
@@ -309,8 +493,65 @@ pub fn classify_provider_error(raw: &str) -> SessionFailureCause {
     }
 }
 
+/// Classifies a non-zero child exit using its redacted `stderr_tail` so quota,
+/// authentication, and rate-limit failures reported on stderr are never collapsed
+/// into a generic `Died` failure.
+pub fn classify_exit_failure(exit_code: Option<i32>, stderr_tail: String) -> SessionFailureCause {
+    if !stderr_tail.trim().is_empty() {
+        let classified = classify_provider_error(&stderr_tail);
+        if !matches!(classified, SessionFailureCause::ProtocolError { .. }) {
+            return classified;
+        }
+    }
+    SessionFailureCause::Died {
+        exit_code,
+        stderr_tail,
+    }
+}
+
+/// Converts a sandbox [`WatchdogViolation`] into a typed [`SessionFailureCause`].
+pub fn watchdog_violation_to_cause(violation: WatchdogViolation) -> SessionFailureCause {
+    match violation {
+        WatchdogViolation::IdleTimeout { .. } => SessionFailureCause::Silent,
+        WatchdogViolation::WallTimeout {
+            elapsed_ms,
+            limit_ms,
+        } => SessionFailureCause::CapExceeded {
+            cap: "wall_time".to_string(),
+            used: elapsed_ms,
+            limit: limit_ms,
+        },
+        WatchdogViolation::MemoryExceeded {
+            rss_bytes,
+            limit_bytes,
+        } => SessionFailureCause::CapExceeded {
+            cap: "memory".to_string(),
+            used: rss_bytes,
+            limit: limit_bytes,
+        },
+        WatchdogViolation::ProcessesExceeded { count, limit } => SessionFailureCause::CapExceeded {
+            cap: "processes".to_string(),
+            used: u64::from(count),
+            limit: u64::from(limit),
+        },
+    }
+}
+
+fn command_matches_rule(command: &str, rule: &str) -> bool {
+    let r = rule.trim();
+    if r.is_empty() {
+        return false;
+    }
+    if r.contains('*') || r.contains('?') || r.contains('[') {
+        if let Ok(glob) = globset::Glob::new(r) {
+            return glob.compile_matcher().is_match(command);
+        }
+    }
+    command == r || command.starts_with(&format!("{r} ")) || command.starts_with(&format!("{r}\t"))
+}
+
 fn extract_retry_hint(raw: &str) -> Option<String> {
-    for marker in ["retry-after:", "retry after ", "resets "] {
+    for marker in ["retry-after:", "retry after ", "try again in ", "resets "] {
         let lower = raw.to_ascii_lowercase();
         if let Some(pos) = lower.find(marker) {
             let tail = raw.get(pos + marker.len()..)?.trim();
@@ -341,6 +582,10 @@ mod tests {
             SessionFailureCause::QuotaExhausted { .. }
         ));
         assert!(matches!(
+            classify_provider_error("429 You have exceeded your current quota"),
+            SessionFailureCause::QuotaExhausted { .. }
+        ));
+        assert!(matches!(
             classify_provider_error("HTTP 429 rate limit exceeded, retry after 30s"),
             SessionFailureCause::Limit {
                 come_back_at: Some(_),
@@ -350,6 +595,32 @@ mod tests {
         assert!(matches!(
             classify_provider_error("401 Unauthorized: invalid api key"),
             SessionFailureCause::RefusedAuthentication { .. }
+        ));
+    }
+
+    #[test]
+    fn policy_broker_enforces_commands_allow_and_deny_with_deny_precedence() {
+        let broker = DefaultPolicyBroker::new(PathBuf::from("/tmp"), &[], Vec::new(), true)
+            .expect("broker")
+            .with_command_policy(
+                &["cargo test".to_string(), "git *".to_string()],
+                &["git push*".to_string(), "rm -rf".to_string()],
+            );
+        assert_eq!(
+            broker.authorize_command("cargo test --workspace"),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            broker.authorize_command("git status"),
+            PermissionDecision::Allow
+        );
+        assert!(matches!(
+            broker.authorize_command("git push origin main"),
+            PermissionDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            broker.authorize_command("curl https://example.com"),
+            PermissionDecision::Deny { .. }
         ));
     }
 }

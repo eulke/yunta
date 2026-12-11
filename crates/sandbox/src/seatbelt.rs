@@ -94,32 +94,54 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
         }
     }
 
-    // Reads: deny unreadable roots (e.g. $HOME, data dir), then allow declared readable,
-    // writable, tree, and executable binary paths.
-    for u in &confinement.unreadable {
-        let canon = canonicalize_best_effort(u);
-        lines.push(format!(
-            "(deny file-read-data (subpath \"{}\"))",
-            escape_scheme(&canon)
-        ));
-    }
+    // Reads: emit broad unreadable roots first, then allow `tree`, `readable`, `writable`,
+    // and executable binaries, and finally re-emit any `unreadable` path nested inside an
+    // allowed root so deeper `read.deny` / `loads: run` denies always win under last-match-wins.
     let canon_tree = canonicalize_best_effort(&confinement.tree);
+    let canon_readable: Vec<PathBuf> = confinement
+        .readable
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+    let canon_writable: Vec<PathBuf> = confinement
+        .writable
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+    let canon_unreadable: Vec<PathBuf> = confinement
+        .unreadable
+        .iter()
+        .map(|p| canonicalize_best_effort(p))
+        .collect();
+
+    let is_nested_in_allowed = |u: &Path| {
+        u.starts_with(&canon_tree)
+            || canon_readable.iter().any(|a| u.starts_with(a))
+            || canon_writable.iter().any(|a| u.starts_with(a))
+    };
+
+    for u in &canon_unreadable {
+        if !is_nested_in_allowed(u) {
+            lines.push(format!(
+                "(deny file-read-data (subpath \"{}\"))",
+                escape_scheme(u)
+            ));
+        }
+    }
     lines.push(format!(
         "(allow file-read-data (subpath \"{}\"))",
         escape_scheme(&canon_tree)
     ));
-    for r in &confinement.readable {
-        let canon = canonicalize_best_effort(r);
+    for r in &canon_readable {
         lines.push(format!(
             "(allow file-read-data (subpath \"{}\"))",
-            escape_scheme(&canon)
+            escape_scheme(r)
         ));
     }
-    for w in &confinement.writable {
-        let canon = canonicalize_best_effort(w);
+    for w in &canon_writable {
         lines.push(format!(
             "(allow file-read-data (subpath \"{}\"))",
-            escape_scheme(&canon)
+            escape_scheme(w)
         ));
     }
     for extra_bin in [program, confinement.helper_binary.as_deref()]
@@ -133,6 +155,17 @@ pub fn render_profile_for(confinement: &Confinement, program: Option<&Path>) -> 
                 escape_scheme(&canon)
             ));
         }
+    }
+    let mut nested_unreadable: Vec<&PathBuf> = canon_unreadable
+        .iter()
+        .filter(|u| is_nested_in_allowed(u))
+        .collect();
+    nested_unreadable.sort_by_key(|p| p.components().count());
+    for u in nested_unreadable {
+        lines.push(format!(
+            "(deny file-read-data (subpath \"{}\"))",
+            escape_scheme(u)
+        ));
     }
 
     lines.join("\n") + "\n"

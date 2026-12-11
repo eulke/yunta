@@ -1246,7 +1246,7 @@
       "params_schema": {
         "$defs": {
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "RunnerName": {
@@ -1369,7 +1369,7 @@
       "params_schema": {
         "$defs": {
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "RunnerName": {
@@ -1796,7 +1796,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -2936,7 +2936,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -4084,7 +4084,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -5245,7 +5245,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -6409,7 +6409,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -7549,7 +7549,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -8699,7 +8699,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -9839,7 +9839,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -13778,7 +13778,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "OutputName": {
@@ -15497,7 +15497,7 @@
             "type": "string"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Timestamp": {
@@ -15978,7 +15978,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -17506,7 +17506,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -18335,7 +18335,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "RunId": {
@@ -18742,7 +18742,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "Part": {
@@ -31431,7 +31431,7 @@
             "type": "object"
           },
           "OptionId": {
-            "description": "Identifier of a gate option.",
+            "description": "Identifier of a gate option (`[a-z][a-z0-9_-]*`, including `changes_requested` for external PR gates).",
             "type": "string"
           },
           "OutputName": {

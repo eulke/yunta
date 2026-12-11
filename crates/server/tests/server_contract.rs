@@ -107,6 +107,9 @@ fn setup_server_fixture() -> (TempDir, Arc<InMemoryForge>, Arc<Dispatcher>) {
         )
         .expect("engine open"),
     );
+    engine.set_provider_factory(
+        yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
+    );
     let socket_path = data.join("daemon.sock");
     let dispatcher = Arc::new(Dispatcher::new(engine, socket_path, "local-admin".into()));
     (tmp, forge, dispatcher)
