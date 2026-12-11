@@ -254,6 +254,21 @@ pub struct DaemonStartArgs {
     /// HTTP header carrying the upstream provider API key (defaults to `x-api-key`).
     #[arg(long, value_name = "HEADER", requires = "gateway_upstream")]
     pub gateway_header: Option<String>,
+    /// External OIDC issuer URL enabling JWKS JWT bearer authentication on `--listen`.
+    #[arg(long, value_name = "URL", requires = "listen")]
+    pub oidc_issuer: Option<String>,
+    /// Expected OIDC JWT `aud` claim (defaults to `--oidc-client-id` or `yunta`).
+    #[arg(long, value_name = "AUD", requires = "oidc_issuer")]
+    pub oidc_audience: Option<String>,
+    /// Public OIDC client identifier advertised by `/.well-known/yunta-oidc`.
+    #[arg(long, value_name = "ID", requires = "oidc_issuer")]
+    pub oidc_client_id: Option<String>,
+    /// JWT claim holding OIDC group memberships (defaults to `groups`).
+    #[arg(long, value_name = "CLAIM", requires = "oidc_issuer")]
+    pub oidc_groups_claim: Option<String>,
+    /// Comma-separated `group=role` entries mapping OIDC groups to Yunta roles.
+    #[arg(long, value_name = "MAP", requires = "oidc_issuer")]
+    pub oidc_role_map: Option<String>,
 }
 
 /// Subcommands under `yunta daemon`.

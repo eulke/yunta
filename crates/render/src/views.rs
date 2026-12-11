@@ -496,6 +496,9 @@ pub(crate) fn daemon_status_fields(status: &DaemonStatusView) -> Fields {
     if let Some(build_id) = &status.build_id {
         fields = fields.push_if("build", build_id);
     }
+    if status.failed_deliveries > 0 {
+        fields = fields.push_if("failed deliveries", status.failed_deliveries.to_string());
+    }
     fields
 }
 

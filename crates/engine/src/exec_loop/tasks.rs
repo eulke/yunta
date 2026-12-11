@@ -1127,7 +1127,7 @@ async fn verify_integrated_tasks_hold(
         })
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
 
-        let redactor = yunta_sandbox::env::SecretRedactor::default();
+        let redactor = engine.active_redactor();
         let report = judge_phase(
             JudgmentPhase::Work,
             &specs,

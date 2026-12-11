@@ -466,6 +466,8 @@ pub struct DaemonStatusView {
     pub exe_path: Option<String>,
     #[serde(default)]
     pub active_clients: usize,
+    #[serde(default)]
+    pub failed_deliveries: u64,
 }
 
 /// Installed pack summary returned by `pack.list` / `pack.audit`.

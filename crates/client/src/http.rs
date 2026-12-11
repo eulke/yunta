@@ -232,7 +232,7 @@ impl HttpClient {
     }
 }
 
-async fn load_env_pem(var_name: &str) -> Result<Option<Vec<u8>>, ProtocolError> {
+pub(crate) async fn load_env_pem(var_name: &str) -> Result<Option<Vec<u8>>, ProtocolError> {
     let Ok(raw_path) = std::env::var(var_name) else {
         return Ok(None);
     };
@@ -249,7 +249,7 @@ async fn load_env_pem(var_name: &str) -> Result<Option<Vec<u8>>, ProtocolError> 
     Ok(Some(bytes))
 }
 
-fn build_http_client(
+pub(crate) fn build_http_client(
     ca_pem: Option<&[u8]>,
     client_identity_pem: Option<&[u8]>,
 ) -> Result<reqwest::Client, ProtocolError> {
@@ -307,7 +307,7 @@ fn map_http_status_error(status: u16, body: &[u8]) -> ProtocolError {
     ProtocolError::new(code, Some("http_status"), msg)
 }
 
-fn normalize_base_url(raw: &str) -> Result<String, ProtocolError> {
+pub(crate) fn normalize_base_url(raw: &str) -> Result<String, ProtocolError> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(ProtocolError::invalid(

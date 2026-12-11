@@ -350,6 +350,7 @@ mod unix_contract {
         let proxy = EgressProxy::bind_tcp(ProxyConfig {
             token: token.clone(),
             allowed_hosts,
+            denied_hosts: BTreeSet::new(),
             allow_open_public: false,
             private_hosts,
             host_overrides,

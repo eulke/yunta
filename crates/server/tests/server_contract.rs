@@ -350,7 +350,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
 #[tokio::test]
 async fn schedules_are_idempotent_across_daemon_restarts() {
     let (_tmp, _forge, disp) = setup_server_fixture();
-    let schedules_path = disp.engine().data_dir().join("schedules.json");
+    let db_path = disp.engine().data_dir().join("yunta.db");
 
     let _: yunta_protocol::methods::ScheduleEntry = serde_json::from_value(
         disp.handle(
@@ -394,8 +394,11 @@ async fn schedules_are_idempotent_across_daemon_restarts() {
     assert!(first.fired);
     assert!(first.run_id.is_some());
 
-    // Simulate a daemon restart by opening a fresh ScheduleStore from the same JSON file.
-    let reopened = ScheduleStore::open(&schedules_path);
+    // Simulate a daemon restart by opening a fresh SqliteStore and ScheduleStore on the same database.
+    let reopened_store = std::sync::Arc::new(std::sync::Mutex::new(
+        yunta_store::sqlite::SqliteStore::open(&db_path).expect("reopen sqlite"),
+    ));
+    let reopened = ScheduleStore::with_store(reopened_store);
     assert!(
         reopened
             .claim_slot("nightly", slot_ts)

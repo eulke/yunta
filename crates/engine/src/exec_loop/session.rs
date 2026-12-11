@@ -39,8 +39,9 @@ use crate::exec_loop::closing::{
     evaluate_closing_judgment, run_live_check, ClosingVerdict,
 };
 use crate::exec_loop::confinement::{
-    bind_session_proxy, build_session_confinement, expand_protected_paths_with_judges,
-    resolve_declared_secrets, unconditional_protected_patterns, SessionConfinementInput,
+    bind_session_proxy_with_policy, build_session_confinement, expand_protected_paths_with_judges,
+    resolve_declared_secrets_with_patterns, unconditional_protected_patterns,
+    SessionConfinementInput,
 };
 use crate::exec_loop::judge::{emit_run_stopped, ensure_run_tree_leased};
 use crate::exec_loop::prompt::{
@@ -567,6 +568,23 @@ impl OpenTaskSession {
         let mut local_attempts = 0u32;
 
         loop {
+            let project_id = self
+                .inv
+                .state
+                .project
+                .as_ref()
+                .map_or("default", yunta_domain::id::ProjectId::as_str);
+            if engine
+                .check_turn_spend_ceiling(&self.inv.run_id, project_id)
+                .is_err()
+            {
+                return Ok((
+                    None,
+                    Some(VisitOutcome::Stopped(RunStopReason::Cap {
+                        cap: yunta_domain::event::CapKind::Tokens,
+                    })),
+                ));
+            }
             self.turn_ordinal = self.turn_ordinal.saturating_add(1);
             let drained_steers: Vec<(String, Digest)> = self
                 .steer_inbox
@@ -747,6 +765,15 @@ impl OpenTaskSession {
                     stop_reason: stop_str,
                 },
             )?;
+            engine.record_turn_spend(
+                &self.inv.run_id,
+                self.inv
+                    .state
+                    .project
+                    .as_ref()
+                    .map_or("default", yunta_domain::id::ProjectId::as_str),
+                turn_usage.weighted_tokens,
+            );
 
             if terminal_fail.is_none() {
                 while let Ok(buffered) = self.session.events.try_recv() {
@@ -1064,11 +1091,18 @@ pub(crate) async fn run_confined_session(
         .sources()
         .is_ok_and(|sources| !sources.is_empty());
 
+    let active_policy = engine.active_policy();
+    let redaction_patterns = active_policy
+        .as_ref()
+        .map_or(&[][..], |p| p.redaction_patterns.as_slice());
     for (runner_idx, runner) in inv.runners.iter().enumerate() {
         let mut all_secret_names = inv.secrets.clone();
         all_secret_names.extend(runner.provider_secrets.iter().cloned());
-        let (resolved_secrets, redactor) =
-            resolve_declared_secrets(&inv.state.config, &all_secret_names);
+        let (resolved_secrets, redactor) = resolve_declared_secrets_with_patterns(
+            &inv.state.config,
+            &all_secret_names,
+            redaction_patterns,
+        );
 
         let mut pending_native_handle: Option<String> = None;
         let mut pending_degraded_why: Option<String> = None;
@@ -1413,7 +1447,7 @@ pub(crate) async fn run_confined_session(
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("tools"), e.to_string()))?;
 
             // Bind per-session egress proxy.
-            let proxy = bind_session_proxy(
+            let proxy = bind_session_proxy_with_policy(
                 &sess_dir,
                 format!("px-{}-{runner_idx}", session_id.as_str()),
                 Some(&runner.declaration),
@@ -1421,6 +1455,7 @@ pub(crate) async fn run_confined_session(
                 &inv.state.config,
                 &inv.mcp_hosts,
                 engine.is_external_sandbox(),
+                active_policy.as_ref(),
             )
             .await
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;

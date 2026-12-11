@@ -340,9 +340,9 @@ async fn packs_require_signature_and_adoption_levels_0_to_1_enforce_policy_ceili
         untrusted_mode: UntrustedMode::GateBeforeAnyAgent,
         ..Default::default()
     };
-    dispatcher
-        .policy()
-        .save_policy(policy, 1_700_000_000_000, None, false)
+    let _: serde_json::Value = client
+        .call("policy.save", &serde_json::json!({ "policy": policy }))
+        .await
         .unwrap();
 
     // Unsigned pack MUST fail `pack.audit`!

@@ -310,6 +310,7 @@ async fn prepare_canary_session(
     let proxy_cfg = ProxyConfig {
         token,
         allowed_hosts,
+        denied_hosts: BTreeSet::new(),
         private_hosts: BTreeSet::new(),
         host_overrides: BTreeMap::new(),
         allow_open_public: false,

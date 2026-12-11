@@ -39,14 +39,26 @@ yunta resume <run-id>
 
 When a provider hits `quota_exhausted` or `authentication`, pass `--runner <alternate-runner>` to `yunta resume` to continue on another configured runner with the Handover Digest while preserving all completed tasks and worktree changes.
 
-## Garbage-collecting finished worktrees
+## Garbage-collecting finished worktrees and unreferenced blobs
 
-Inspect or prune stale worktree directories left by finished or closed runs:
+Inspect or prune stale worktree directories left by finished or closed runs along with unreferenced blobs not rooted in `object_refs` (serialized safely with `yunta backup`):
 
 ```sh
 yunta gc --dry-run
 yunta gc
 ```
+
+## Live backups and integrity-checked restore
+
+Back up the live SQLite database (`VACUUM INTO`, `0600`), content-addressed `objects/` tree, and `<data_dir>/signing.key` (when present for signed organization policies) while runs continue, and restore offline once the daemon is stopped:
+
+```sh
+yunta backup /path/to/backup-dir
+yunta daemon stop
+yunta restore /path/to/backup-dir
+```
+
+`yunta restore` checks `PRAGMA integrity_check` and required schema tables on the backup database before modifying live files, stages `yunta.db` into an owner-only (`0600`) temporary file, verifies and syncs the staged copy, removes any stale `yunta.db-wal` and `yunta.db-shm` sidecars, atomically renames the database into place, restores `signing.key` (`0600`) when present in the backup (alternatively supply `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE` when migrating hosts), and writes restored object blobs with `0600` permissions.
 
 ## Probing the session sandbox directly
 

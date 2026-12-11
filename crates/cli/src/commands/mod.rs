@@ -24,6 +24,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::views::WorkflowGraphView;
 
+pub use self::runs::open_in_system_browser;
 pub use crate::cli::{completions_script, GlobalFlags};
 use crate::cli::{Cli, Command, MetricsAction, ProviderAction};
 

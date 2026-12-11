@@ -435,7 +435,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 external_sandbox: engine.is_external_sandbox(),
                 helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
             });
-            let redactor = yunta_sandbox::env::SecretRedactor::default();
+            let redactor = engine.active_redactor();
             let judge_res = match conf_res {
                 Ok(conf) => judge_phase(
                     JudgmentPhase::Proof,
@@ -644,7 +644,7 @@ pub(crate) async fn evaluate_closing_judgment(
             })
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
 
-            let redactor = yunta_sandbox::env::SecretRedactor::default();
+            let redactor = engine.active_redactor();
             let report = judge_phase(
                 JudgmentPhase::Work,
                 &runnable_specs,
@@ -978,7 +978,7 @@ pub(crate) async fn eval_criterion_command(
     })
     .map_err(|e| format!("cannot build confinement: {e}"))?;
 
-    let redactor = yunta_sandbox::env::SecretRedactor::default();
+    let redactor = engine.active_redactor();
     let res = run_confined_command(
         &conf,
         cmd,
@@ -1287,7 +1287,7 @@ pub(crate) async fn run_live_check(
             helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
         })
         .map_err(|e| e.to_string())?;
-        let redactor = yunta_sandbox::env::SecretRedactor::default();
+        let redactor = engine.active_redactor();
         let report = judge_phase(
             JudgmentPhase::Work,
             &specs,

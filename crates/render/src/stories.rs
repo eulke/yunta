@@ -438,6 +438,7 @@ pub fn all_stories() -> Vec<Story> {
                 build_id: None,
                 exe_path: None,
                 active_clients: 1,
+                failed_deliveries: 0,
             }),
         },
         Story {

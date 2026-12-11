@@ -34,8 +34,9 @@ use yunta_workspace::lease::LeaseKind;
 use crate::engine::Engine;
 use crate::exec_loop::closing::{task_check_specs, task_gone_specs};
 use crate::exec_loop::confinement::{
-    bind_session_proxy, build_command_confinement, resolve_declared_secrets,
-    unconditional_protected_patterns, CommandConfinementInput,
+    bind_session_proxy_with_policy, build_command_confinement,
+    resolve_declared_secrets_with_patterns, unconditional_protected_patterns,
+    CommandConfinementInput,
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
@@ -303,7 +304,12 @@ pub async fn execute_run_command(
             }
         }
     }
-    let (secrets, redactor) = resolve_declared_secrets(&state.config, &merged_secrets);
+    let active_policy = engine.active_policy();
+    let redaction_patterns = active_policy
+        .as_ref()
+        .map_or(&[][..], |p| p.redaction_patterns.as_slice());
+    let (secrets, redactor) =
+        resolve_declared_secrets_with_patterns(&state.config, &merged_secrets, redaction_patterns);
 
     let timeout = wf_node
         .and_then(|n| n.common.timeout)
@@ -319,7 +325,7 @@ pub async fn execute_run_command(
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("io"), e.to_string()))?;
 
-    let proxy = bind_session_proxy(
+    let proxy = bind_session_proxy_with_policy(
         &sess_dir,
         format!("cmd-{run_id}-{visit}"),
         None,
@@ -327,6 +333,7 @@ pub async fn execute_run_command(
         &state.config,
         &[],
         engine.is_external_sandbox(),
+        active_policy.as_ref(),
     )
     .await
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
@@ -717,7 +724,7 @@ pub async fn execute_delivery_judge(
         })
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
 
-        let redactor = yunta_sandbox::env::SecretRedactor::default();
+        let redactor = engine.active_redactor();
         let report = judge_phase(
             JudgmentPhase::Delivery,
             &runnable_specs,

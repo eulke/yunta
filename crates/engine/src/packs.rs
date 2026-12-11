@@ -78,8 +78,35 @@ impl PackManager {
         source_dir: &Path,
         global: bool,
     ) -> Result<PackSummary, ProtocolError> {
+        self.add_from_dir_with_policy(source_dir, global, None)
+    }
+
+    /// Installs or updates a pack from a local directory path, enforcing any active
+    /// organization policy (`packs.publishers.allow`) before writing to disk.
+    pub fn add_from_dir_with_policy(
+        &self,
+        source_dir: &Path,
+        global: bool,
+        policy: Option<&yunta_domain::policy::OrgPolicy>,
+    ) -> Result<PackSummary, ProtocolError> {
         let manifest_path = source_dir.join("pack.yaml");
         let manifest = load_manifest(&manifest_path)?;
+        if let Some(org) = policy {
+            if !org.packs_publishers_allow.is_empty()
+                && !org
+                    .packs_publishers_allow
+                    .iter()
+                    .any(|allowed| allowed == &manifest.publisher)
+            {
+                return Err(ProtocolError::refused(
+                    "policy_pack_publisher_denied",
+                    format!(
+                        "pack publisher `{}` is not permitted by `packs.publishers.allow`",
+                        manifest.publisher
+                    ),
+                ));
+            }
+        }
         let rel_files = collect_relative_files(source_dir)?;
         let actual: BTreeSet<String> = rel_files.into_iter().collect();
         if let Err(issues) = check_pack_contents(&manifest, &actual, &[]) {
@@ -167,6 +194,19 @@ impl PackManager {
         let packs = self.list(global)?;
         let mut findings = Vec::new();
         for p in &packs {
+            if let Some(org) = policy {
+                if !org.packs_publishers_allow.is_empty()
+                    && !org
+                        .packs_publishers_allow
+                        .iter()
+                        .any(|allowed| allowed == &p.publisher)
+                {
+                    findings.push(format!(
+                        "{}: publisher `{}` is not permitted by `packs.publishers.allow`",
+                        p.name, p.publisher
+                    ));
+                }
+            }
             let dir = PathBuf::from(&p.source);
             let files: BTreeSet<String> = collect_relative_files(&dir)?.into_iter().collect();
             if let Err(issues) = check_pack_contents(&p.manifest, &files, &[]) {

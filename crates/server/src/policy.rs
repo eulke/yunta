@@ -9,16 +9,18 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use yunta_domain::config::Config;
 use yunta_domain::policy::{
-    verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, SignedPolicyBundle,
+    verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, PolicyVerifyError,
+    SignedPolicyBundle,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::PolicyStatusView;
+use yunta_store::sqlite::SqliteStore;
 
 use crate::auth::sha256_hex;
 
@@ -34,6 +36,10 @@ const SIGNING_SEED_BYTES: usize = 32;
 /// Number of hex characters of the SHA-256 public-key fingerprint embedded in generated key ids.
 const KEY_ID_FINGERPRINT_HEX_LEN: usize = 16;
 
+/// Default weighted tokens corresponding to 1 USD cent (`1_000` weighted tokens ≈ $0.01)
+/// when converting realized run token usage into spend ceiling accounting.
+pub const DEFAULT_WEIGHTED_TOKENS_PER_CENT: u64 = 1_000;
+
 /// Restrictive POSIX permission mode (`0600`) applied to persisted Ed25519 signing keys.
 #[cfg(unix)]
 const SIGNING_KEY_FILE_MODE: u32 = 0o600;
@@ -44,8 +50,9 @@ const SIGNING_KEY_FILENAME: &str = "signing.key";
 #[derive(Default)]
 struct PolicyInner {
     bundle: Option<SignedPolicyBundle>,
-    daily_spend_cents: u64,
-    monthly_spend_cents: u64,
+    store: Option<Arc<Mutex<SqliteStore>>>,
+    /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no SQLite store is attached.
+    spend_buckets: BTreeMap<(String, String, String), u64>,
     rate_windows: BTreeMap<String, Vec<i64>>,
 }
 
@@ -121,7 +128,60 @@ impl PolicyManager {
         self.step_network_calls.load(Ordering::Relaxed)
     }
 
-    /// Signs and installs a new in-memory policy bundle at `now_ms`.
+    /// Attaches a durable [`SqliteStore`] and rehydrates any previously persisted signed
+    /// policy bundle after verifying its Ed25519 signature against this server's public key.
+    pub fn attach_store(&self, store: Arc<Mutex<SqliteStore>>) -> Result<(), ProtocolError> {
+        let persisted_json = store
+            .lock()
+            .map_err(|_| lock_err())?
+            .load_policy_bundle_json()
+            .map_err(store_err)?;
+        let loaded_bundle = if let Some(raw) = persisted_json {
+            let bundle: SignedPolicyBundle = serde_json::from_str(&raw).map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("policy_bundle_corrupt"),
+                    format!("persisted organization policy bundle is invalid JSON: {err}"),
+                )
+            })?;
+            if bundle.issued_at_ms >= bundle.expires_at_ms {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_bundle_invalid"),
+                    "persisted organization policy bundle has invalid validity window",
+                ));
+            }
+            // Verify signature cryptographically (allowing expired bundles to reload so
+            // `check_run_start` refuses new runs with `policy_expired` until renewed).
+            match verify_policy_bundle(
+                &bundle,
+                &self.keypair.public_key_bytes(),
+                bundle.issued_at_ms,
+            ) {
+                Ok(()) | Err(PolicyVerifyError::Expired { .. }) => Some(bundle),
+                Err(err) => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("policy_bundle_invalid"),
+                        format!(
+                            "persisted organization policy signature verification failed: {err}"
+                        ),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        guard.store = Some(store);
+        if guard.bundle.is_none() {
+            guard.bundle = loaded_bundle;
+        }
+        Ok(())
+    }
+
+    /// Signs, installs, and durably persists a new policy bundle at `now_ms`.
     pub fn save_policy(
         &self,
         policy: OrgPolicy,
@@ -132,7 +192,15 @@ impl PolicyManager {
         let ttl = ttl_ms.unwrap_or(DEFAULT_POLICY_TTL_MS).max(1);
         let expires_at_ms = now_ms.saturating_add(ttl);
         let bundle = self.keypair.sign_bundle(policy, now_ms, expires_at_ms);
+        let bundle_json = serde_json::to_string(&bundle)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        if let Some(ref db) = guard.store {
+            db.lock()
+                .map_err(|_| lock_err())?
+                .save_policy_bundle_json(&bundle_json, now_ms)
+                .map_err(store_err)?;
+        }
         guard.bundle = Some(bundle);
         Ok(self.build_status_view(&guard, gateway_enabled))
     }
@@ -171,12 +239,61 @@ impl PolicyManager {
             .and_then(|g| g.bundle.as_ref().map(|b| b.policy.clone()))
     }
 
-    /// Records realized project spend in USD cents for ceiling enforcement.
+    /// Converts realized cost-weighted token usage into USD cents (rounded up when positive).
+    #[must_use]
+    pub fn estimate_spend_cents(weighted_tokens: u64) -> u64 {
+        weighted_tokens.div_ceil(DEFAULT_WEIGHTED_TOKENS_PER_CENT)
+    }
+
+    /// Records realized project spend in USD cents for `"default"` at the current UTC time.
     pub fn record_spend_cents(&self, cents: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.daily_spend_cents = guard.daily_spend_cents.saturating_add(cents);
-            guard.monthly_spend_cents = guard.monthly_spend_cents.saturating_add(cents);
+        // best-effort: record spend against default project at current wall clock.
+        let _ = self.record_spend_cents_for_project("default", cents, current_epoch_ms());
+    }
+
+    /// Records realized project spend in USD cents into UTC daily (`YYYY-MM-DD`) and monthly
+    /// (`YYYY-MM`) buckets, persisting to SQLite when attached and rolling over automatically
+    /// across UTC midnight and month boundaries.
+    pub fn record_spend_cents_for_project(
+        &self,
+        project_id: &str,
+        cents: u64,
+        now_ms: i64,
+    ) -> Result<(u64, u64), ProtocolError> {
+        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
+        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        if let Some(ref db) = guard.store {
+            return db
+                .lock()
+                .map_err(|_| lock_err())?
+                .record_spend_cents(project_id, &day_key, &month_key, cents)
+                .map_err(store_err);
         }
+        let day_entry = guard
+            .spend_buckets
+            .entry((project_id.to_string(), "day".to_string(), day_key))
+            .or_insert(0);
+        *day_entry = day_entry.saturating_add(cents);
+        let day_total = *day_entry;
+
+        let month_entry = guard
+            .spend_buckets
+            .entry((project_id.to_string(), "month".to_string(), month_key))
+            .or_insert(0);
+        *month_entry = month_entry.saturating_add(cents);
+        let month_total = *month_entry;
+        Ok((day_total, month_total))
+    }
+
+    /// Reads current UTC daily and monthly spend totals in USD cents for `project_id` at `now_ms`.
+    pub fn spend_cents_for_project(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<(u64, u64), ProtocolError> {
+        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        read_spend_totals(&guard, project_id, &day_key, &month_key)
     }
 
     /// Checks per-actor rate limiting when `policy.rate_limit_per_minute` is configured.
@@ -205,13 +322,102 @@ impl PolicyManager {
         Ok(())
     }
 
-    /// Evaluates active organization policy ceilings before starting a run (zero network calls).
+    /// Evaluates active organization policy ceilings for the default project before starting a run.
     pub fn check_run_start(
         &self,
         config: &Config,
         is_remote: bool,
         now_ms: i64,
     ) -> Result<(), ProtocolError> {
+        self.check_run_start_for_project("default", config, is_remote, now_ms)
+    }
+
+    /// Evaluates active organization spend ceilings for `project_id` at `now_ms`.
+    pub fn check_spend_ceiling_for_project(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(bundle) = &guard.bundle else {
+            return Ok(());
+        };
+        let policy = &bundle.policy;
+        let (daily_spend, monthly_spend) =
+            read_spend_totals(&guard, project_id, &day_key, &month_key)?;
+        if let Some(daily) = policy.daily_spend_ceiling_cents {
+            if daily_spend >= daily {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_spend_ceiling"),
+                    format!("daily spend ceiling reached ({daily_spend} / {daily} cents)"),
+                ));
+            }
+        }
+        if let Some(monthly) = policy.monthly_spend_ceiling_cents {
+            if monthly_spend >= monthly {
+                return Err(ProtocolError::new(
+                    ErrorCode::Refused,
+                    Some("policy_spend_ceiling"),
+                    format!("monthly spend ceiling reached ({monthly_spend} / {monthly} cents)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks whether `runner_name` (when declared in `config.runners`) satisfies
+    /// `providers_allow` and `models_allow` in the active organization policy.
+    pub fn check_runner_allowed(
+        &self,
+        config: &Config,
+        runner_name: &str,
+    ) -> Result<(), ProtocolError> {
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(bundle) = &guard.bundle else {
+            return Ok(());
+        };
+        if let Some((_, runner)) = config
+            .runners
+            .iter()
+            .find(|(k, _)| k.as_str() == runner_name)
+        {
+            if let Err((rule, msg)) = bundle
+                .policy
+                .check_provider_and_model(runner.provider.as_str(), &runner.model)
+            {
+                return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates active organization policy ceilings for `project_id` before starting a run (zero network calls).
+    pub fn check_run_start_for_project(
+        &self,
+        project_id: &str,
+        config: &Config,
+        is_remote: bool,
+        now_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        self.check_run_start_for_project_with_runners(project_id, config, None, is_remote, now_ms)
+    }
+
+    /// Evaluates active organization policy ceilings for `project_id` before starting or resuming a run.
+    ///
+    /// When `runner_names` is `Some(names)`, only the runners actually selected for the run
+    /// are validated against `providers_allow` and `models_allow` (preventing unrelated
+    /// configured runners from blocking valid runs).
+    pub fn check_run_start_for_project_with_runners(
+        &self,
+        project_id: &str,
+        config: &Config,
+        runner_names: Option<&[String]>,
+        is_remote: bool,
+        now_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        let (day_key, month_key) = utc_day_and_month_keys(now_ms);
         let guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(bundle) = &guard.bundle else {
             return Ok(());
@@ -233,36 +439,50 @@ impl PolicyManager {
             ));
         }
 
-        for runner in config.runners.values() {
-            if let Err((rule, msg)) =
-                policy.check_provider_and_model(runner.provider.as_str(), &runner.model)
-            {
-                return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+        match runner_names {
+            Some(names) => {
+                for name in names {
+                    if let Some((_, runner)) =
+                        config.runners.iter().find(|(k, _)| k.as_str() == name)
+                    {
+                        if let Err((rule, msg)) =
+                            policy.check_provider_and_model(runner.provider.as_str(), &runner.model)
+                        {
+                            return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+                        }
+                    }
+                }
+            }
+            None => {
+                for runner in config.runners.values() {
+                    if let Err((rule, msg)) =
+                        policy.check_provider_and_model(runner.provider.as_str(), &runner.model)
+                    {
+                        return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
+                    }
+                }
             }
         }
 
+        let (daily_spend, monthly_spend) =
+            read_spend_totals(&guard, project_id, &day_key, &month_key)?;
+
         if let Some(daily) = policy.daily_spend_ceiling_cents {
-            if guard.daily_spend_cents >= daily {
+            if daily_spend >= daily {
                 return Err(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("policy_spend_ceiling"),
-                    format!(
-                        "daily spend ceiling reached ({} / {daily} cents)",
-                        guard.daily_spend_cents
-                    ),
+                    format!("daily spend ceiling reached ({daily_spend} / {daily} cents)"),
                 ));
             }
         }
 
         if let Some(monthly) = policy.monthly_spend_ceiling_cents {
-            if guard.monthly_spend_cents >= monthly {
+            if monthly_spend >= monthly {
                 return Err(ProtocolError::new(
                     ErrorCode::Refused,
                     Some("policy_spend_ceiling"),
-                    format!(
-                        "monthly spend ceiling reached ({} / {monthly} cents)",
-                        guard.monthly_spend_cents
-                    ),
+                    format!("monthly spend ceiling reached ({monthly_spend} / {monthly} cents)"),
                 ));
             }
         }
@@ -319,6 +539,59 @@ impl PolicyManager {
             }
         }
     }
+}
+
+fn read_spend_totals(
+    guard: &PolicyInner,
+    project_id: &str,
+    day_key: &str,
+    month_key: &str,
+) -> Result<(u64, u64), ProtocolError> {
+    if let Some(ref db) = guard.store {
+        return db
+            .lock()
+            .map_err(|_| lock_err())?
+            .get_spend_cents(project_id, day_key, month_key)
+            .map_err(store_err);
+    }
+    let day = guard
+        .spend_buckets
+        .get(&(
+            project_id.to_string(),
+            "day".to_string(),
+            day_key.to_string(),
+        ))
+        .copied()
+        .unwrap_or(0);
+    let month = guard
+        .spend_buckets
+        .get(&(
+            project_id.to_string(),
+            "month".to_string(),
+            month_key.to_string(),
+        ))
+        .copied()
+        .unwrap_or(0);
+    Ok((day, month))
+}
+
+/// Computes UTC daily (`YYYY-MM-DD`) and monthly (`YYYY-MM`) bucket keys from Unix epoch milliseconds.
+#[must_use]
+pub fn utc_day_and_month_keys(epoch_ms: i64) -> (String, String) {
+    let ts = jiff::Timestamp::from_millisecond(epoch_ms).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let date = ts.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+    (
+        format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()),
+        format!("{:04}-{:02}", date.year(), date.month()),
+    )
+}
+
+fn current_epoch_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
+    ProtocolError::new(ErrorCode::Internal, Some("store"), err.to_string())
 }
 
 fn lock_err() -> ProtocolError {

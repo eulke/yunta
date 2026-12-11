@@ -1,0 +1,986 @@
+//! Durable SQLite persistence for server-managed operational state:
+//! hashed bearer tokens, protocol audit logs, registered projects, schedules
+//! and idempotent firing slots, webhook endpoints and delivery outbox,
+//! run starters, signed organization policy bundles, UTC spend buckets,
+//! incremental run state snapshots, and SQLite integrity verification.
+
+use std::path::Path;
+
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use yunta_domain::event::{Actor, Event};
+use yunta_domain::fold::RunState;
+use yunta_domain::id::{RunId, Seq, Timestamp};
+
+use crate::migrations::SCHEMA_VERSION;
+use crate::sqlite::{deserialize_event_body, SqliteStore};
+use crate::traits::StoreError;
+
+/// Durable bearer/web/gate_link token row persisted in the `tokens` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedTokenRow {
+    pub id: String,
+    pub name: String,
+    pub hash_hex: String,
+    pub role: String,
+    pub project: Option<String>,
+    pub purpose: String,
+    pub revoked: bool,
+    pub used_once: bool,
+    pub local_person: bool,
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Durable protocol audit row persisted in the `audit` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAuditRow {
+    pub seq: u64,
+    pub at_ms: i64,
+    pub actor_id: String,
+    pub method: String,
+    pub detail_json: String,
+}
+
+/// Durable webhook receiver configuration persisted in the `webhooks` table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWebhookRow {
+    pub name: String,
+    pub url: String,
+    pub secret: String,
+    pub failed_deliveries: u64,
+}
+
+/// Durable raw public event row queried from `public_events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedPublicEventRow {
+    pub position: u64,
+    pub at_ms: i64,
+    pub kind: String,
+    pub run_id: String,
+    pub body_json: String,
+}
+
+/// Durable pending or dead-lettered webhook delivery row from `outbox`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedOutboxDelivery {
+    pub id: i64,
+    pub webhook_name: String,
+    pub event_position: u64,
+    pub topic: String,
+    pub payload: String,
+    pub created_at_ms: i64,
+    pub attempts: u32,
+    pub next_attempt_at_ms: i64,
+    pub status: String,
+    pub last_error: Option<String>,
+}
+
+/// Durable queued schedule slot awaiting completion of a prior overlapping run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedScheduleSlot {
+    pub id: i64,
+    pub schedule_name: String,
+    pub fire_at_ms: i64,
+    pub queued_at_ms: i64,
+}
+
+/// Verifies read-only that the SQLite database file at `path` passes
+/// `PRAGMA integrity_check` and contains a valid Yunta schema (`meta`, `events`,
+/// and a supported `schema_version`).
+pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() == 0 {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "database file is empty (0 bytes)",
+        )));
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    run_integrity_check(&conn)?;
+
+    let has_events: Option<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'events'")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    if has_events.is_none() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "database is missing required Yunta `events` table",
+        )));
+    }
+    let version_raw: Option<String> = conn
+        .prepare("SELECT value FROM meta WHERE key = 'schema_version'")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    let version: u32 = version_raw
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "database is missing a valid `meta.schema_version` entry",
+            ))
+        })?;
+    if version == 0 {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "database has invalid `meta.schema_version` 0",
+        )));
+    }
+    if version > SCHEMA_VERSION {
+        return Err(StoreError::NewerDatabase {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn run_integrity_check(conn: &Connection) -> Result<(), StoreError> {
+    let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut problems = Vec::new();
+    for row in rows {
+        let line = row?;
+        if !line.eq_ignore_ascii_case("ok") {
+            problems.push(line);
+        }
+    }
+    if !problems.is_empty() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("sqlite integrity_check failed: {}", problems.join("; ")),
+        )));
+    }
+    Ok(())
+}
+
+impl SqliteStore {
+    /// Runs `PRAGMA integrity_check` on the live SQLite connection.
+    pub fn verify_integrity(&self) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        run_integrity_check(&conn)
+    }
+
+    // -------------------------------------------------------------------------
+    // Run snapshots & incremental replay
+    // -------------------------------------------------------------------------
+
+    /// Persists the folded [`RunState`] snapshot for `run_id` at `state.last_seq`.
+    pub fn save_run_snapshot(&self, run_id: &RunId, state: &RunState) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let state_json = serde_json::to_string(state)?;
+        conn.prepare(
+            "INSERT INTO run_snapshots (run_id, seq, state_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(run_id) DO UPDATE SET
+               seq = excluded.seq,
+               state_json = excluded.state_json
+             WHERE excluded.seq >= run_snapshots.seq",
+        )?
+        .execute(params![
+            run_id.as_str(),
+            i64::try_from(state.last_seq).unwrap_or(0),
+            state_json,
+        ])?;
+        Ok(())
+    }
+
+    /// Loads the latest persisted [`RunState`] snapshot for `run_id`, if present.
+    pub fn load_run_snapshot(&self, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
+        let conn = self.lock()?;
+        let raw: Option<String> = conn
+            .prepare("SELECT state_json FROM run_snapshots WHERE run_id = ?1")?
+            .query_row([run_id.as_str()], |row| row.get(0))
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads events for `run` strictly after `after_seq`, ordered by `seq ASC`.
+    pub fn events_for_run_after(
+        &self,
+        run: &RunId,
+        after_seq: u64,
+    ) -> Result<Vec<Event>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT seq, at_ms, actor_json, body_json
+             FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![run.as_str(), i64::try_from(after_seq).unwrap_or(i64::MAX)],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq_i, at_ms, actor_json, body_json) = row?;
+            let seq = Seq::new(u64::try_from(seq_i).unwrap_or(1))?;
+            let actor: Actor = serde_json::from_str(&actor_json)?;
+            let body = deserialize_event_body(&body_json)?;
+            out.push(Event {
+                run: run.clone(),
+                seq,
+                at: Timestamp::from_millis(at_ms),
+                actor,
+                body,
+            });
+        }
+        Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tokens
+    // -------------------------------------------------------------------------
+
+    /// Inserts a newly created hashed token record into `tokens`.
+    pub fn insert_token(&self, row: &PersistedTokenRow) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO tokens
+             (token_id, subject, purpose, expires_at_ms, hash_hex, role, project_id, revoked, used_once, local_person)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?
+        .execute(params![
+            row.id,
+            row.name,
+            row.purpose,
+            row.expires_at_ms,
+            row.hash_hex,
+            row.role,
+            row.project,
+            i64::from(row.revoked),
+            i64::from(row.used_once),
+            i64::from(row.local_person),
+        ])?;
+        Ok(())
+    }
+
+    /// Lists all persisted tokens ordered by `token_id ASC`.
+    pub fn list_tokens(&self) -> Result<Vec<PersistedTokenRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT token_id, subject, hash_hex, role, project_id, purpose, revoked, used_once, local_person, expires_at_ms
+             FROM tokens ORDER BY token_id ASC",
+        )?;
+        let rows = stmt.query_map([], map_token_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Finds a persisted token by its SHA-256 `hash_hex`.
+    pub fn find_token_by_hash(
+        &self,
+        hash_hex: &str,
+    ) -> Result<Option<PersistedTokenRow>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare(
+                "SELECT token_id, subject, hash_hex, role, project_id, purpose, revoked, used_once, local_person, expires_at_ms
+                 FROM tokens WHERE hash_hex = ?1",
+            )?
+            .query_row([hash_hex], map_token_row)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Marks token `id` revoked; returns `false` if no token matches `id`.
+    pub fn revoke_token(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare("UPDATE tokens SET revoked = 1 WHERE token_id = ?1")?
+            .execute([id])?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically marks single-use token `id` spent, returning `false` if already spent or missing.
+    pub fn mark_token_used_once(&self, id: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare("UPDATE tokens SET used_once = 1 WHERE token_id = ?1 AND used_once = 0")?
+            .execute([id])?;
+        Ok(changed > 0)
+    }
+
+    /// Returns the highest numeric suffix across `tok-<N>` ids so fresh tokens never collide across restarts.
+    pub fn max_token_seq(&self) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT token_id FROM tokens")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut max_n = 0u64;
+        for row in rows {
+            let id = row?;
+            if let Some(suffix) = id.strip_prefix("tok-") {
+                if let Ok(n) = suffix.parse::<u64>() {
+                    max_n = max_n.max(n);
+                }
+            }
+        }
+        Ok(max_n)
+    }
+
+    // -------------------------------------------------------------------------
+    // Audit log
+    // -------------------------------------------------------------------------
+
+    /// Appends one protocol audit record into `audit` and returns its monotonic `seq` (`id`).
+    pub fn append_audit(
+        &self,
+        at_ms: i64,
+        actor_id: &str,
+        method: &str,
+        detail_json: &str,
+    ) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO audit (at_ms, actor_json, action, detail_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![at_ms, actor_id, method, detail_json])?;
+        Ok(u64::try_from(conn.last_insert_rowid()).unwrap_or(1))
+    }
+
+    /// Lists persisted audit rows strictly after `since_seq`, ordered by `id ASC`.
+    pub fn list_audit_since(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<PersistedAuditRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, at_ms, actor_json, action, detail_json
+             FROM audit WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(since_seq).unwrap_or(i64::MAX),
+                i64::try_from(limit).unwrap_or(200),
+            ],
+            |r| {
+                Ok(PersistedAuditRow {
+                    seq: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    at_ms: r.get(1)?,
+                    actor_id: r.get(2)?,
+                    method: r.get(3)?,
+                    detail_json: r.get(4)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    // -------------------------------------------------------------------------
+    // Projects registry
+    // -------------------------------------------------------------------------
+
+    /// Lists all registered `(project_id, origin)` entries ordered by `project_id ASC`.
+    pub fn list_projects(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT project_id, origin FROM projects ORDER BY project_id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Registers or updates one project entry in `projects`.
+    pub fn upsert_project(&self, name: &str, origin: &str) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO projects (project_id, slug, origin)
+             VALUES (?1, ?1, ?2)
+             ON CONFLICT(project_id) DO UPDATE SET
+               slug = excluded.slug,
+               origin = excluded.origin",
+        )?
+        .execute(params![name, origin])?;
+        Ok(())
+    }
+
+    /// Removes a registered project by name; returns `false` if not found.
+    pub fn remove_project(&self, name: &str) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare("DELETE FROM projects WHERE project_id = ?1")?
+            .execute([name])?;
+        Ok(changed > 0)
+    }
+
+    /// Looks up one registered project's path/URL origin.
+    pub fn get_project(&self, name: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let origin = conn
+            .prepare("SELECT origin FROM projects WHERE project_id = ?1")?
+            .query_row([name], |r| r.get(0))
+            .optional()?;
+        Ok(origin)
+    }
+
+    // -------------------------------------------------------------------------
+    // Schedules, idempotent firings, and overlap queue
+    // -------------------------------------------------------------------------
+
+    /// Lists all persisted `(schedule_name, spec_json)` rows ordered by `id ASC`.
+    pub fn list_schedules(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT id, spec_json FROM schedules ORDER BY id ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Inserts or replaces a schedule specification in `schedules`.
+    pub fn upsert_schedule(
+        &self,
+        name: &str,
+        project_id: &str,
+        spec_json: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO schedules (id, project_id, spec_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET
+               project_id = excluded.project_id,
+               spec_json = excluded.spec_json",
+        )?
+        .execute(params![name, project_id, spec_json])?;
+        Ok(())
+    }
+
+    /// Removes a schedule and any pending queued slots for it; returns `false` if absent.
+    pub fn remove_schedule(&self, name: &str) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
+            .execute([name])?;
+        let changed = tx
+            .prepare("DELETE FROM schedules WHERE id = ?1")?
+            .execute([name])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically claims `(schedule_name, fire_at_ms)` in `schedule_firings`.
+    /// Returns `true` if newly claimed or `false` if that slot already fired before.
+    pub fn claim_schedule_slot(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare(
+                "INSERT OR IGNORE INTO schedule_firings (schedule_name, fire_at_ms, status)
+                 VALUES (?1, ?2, 'claimed')",
+            )?
+            .execute(params![schedule_name, fire_at_ms])?;
+        Ok(changed > 0)
+    }
+
+    /// Updates a claimed firing slot with its resulting `run_id` and `status`.
+    pub fn record_schedule_firing_run(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "UPDATE schedule_firings SET run_id = ?3, status = ?4
+             WHERE schedule_name = ?1 AND fire_at_ms = ?2",
+        )?
+        .execute(params![schedule_name, fire_at_ms, run_id, status])?;
+        Ok(())
+    }
+
+    /// Enqueues a deferred `overlap: queue` firing slot in `schedule_queue`.
+    pub fn enqueue_schedule_slot(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .prepare(
+                "INSERT OR IGNORE INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms)
+                 VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![schedule_name, fire_at_ms, queued_at_ms])?;
+        Ok(changed > 0)
+    }
+
+    /// Lists pending queued schedule slots ordered FIFO by `id ASC`.
+    pub fn list_queued_schedule_slots(&self) -> Result<Vec<QueuedScheduleSlot>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, schedule_name, fire_at_ms, queued_at_ms
+             FROM schedule_queue ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(QueuedScheduleSlot {
+                id: r.get(0)?,
+                schedule_name: r.get(1)?,
+                fire_at_ms: r.get(2)?,
+                queued_at_ms: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Removes one processed queued schedule slot by row id.
+    pub fn delete_queued_schedule_slot(&self, id: i64) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare("DELETE FROM schedule_queue WHERE id = ?1")?
+            .execute([id])?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Webhooks, public events, and persistent outbox deliveries
+    // -------------------------------------------------------------------------
+
+    /// Lists all configured webhooks ordered by `name ASC`.
+    pub fn list_webhooks(&self) -> Result<Vec<PersistedWebhookRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT name, url, secret, failed_deliveries FROM webhooks ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], map_webhook_row)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Fetches one configured webhook by name.
+    pub fn get_webhook(&self, name: &str) -> Result<Option<PersistedWebhookRow>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare("SELECT name, url, secret, failed_deliveries FROM webhooks WHERE name = ?1")?
+            .query_row([name], map_webhook_row)
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts or replaces a webhook endpoint in `webhooks`.
+    pub fn upsert_webhook(&self, name: &str, url: &str, secret: &str) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO webhooks (name, url, secret, failed_deliveries)
+             VALUES (?1, ?2, ?3, 0)
+             ON CONFLICT(name) DO UPDATE SET
+               url = excluded.url,
+               secret = excluded.secret",
+        )?
+        .execute(params![name, url, secret])?;
+        Ok(())
+    }
+
+    /// Removes a webhook endpoint and cancels its pending deliveries; returns `false` if absent.
+    pub fn remove_webhook(&self, name: &str) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare("DELETE FROM outbox WHERE webhook_name = ?1 AND status = 'pending'")?
+            .execute([name])?;
+        let changed = tx
+            .prepare("DELETE FROM webhooks WHERE name = ?1")?
+            .execute([name])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Increments `failed_deliveries` on `webhook_name` when retries are exhausted.
+    pub fn increment_webhook_failed_deliveries(
+        &self,
+        webhook_name: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "UPDATE webhooks SET failed_deliveries = failed_deliveries + 1 WHERE name = ?1",
+        )?
+        .execute([webhook_name])?;
+        Ok(())
+    }
+
+    /// Returns total dead-lettered webhook deliveries across all webhooks.
+    pub fn total_failed_webhook_deliveries(&self) -> Result<u64, StoreError> {
+        let conn = self.lock()?;
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(failed_deliveries), 0) FROM webhooks",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(total).unwrap_or(0))
+    }
+
+    /// Atomically appends a row into `public_events` and enqueues one `pending`
+    /// webhook delivery in `outbox` for every registered webhook.
+    pub fn append_public_event_and_enqueue_webhooks(
+        &self,
+        at_ms: i64,
+        kind: &str,
+        run_id: &str,
+        payload_json: &str,
+    ) -> Result<u64, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pos = append_public_event_in_tx(&tx, at_ms, kind, run_id, payload_json)?;
+        tx.commit()?;
+        Ok(pos)
+    }
+
+    /// Reads raw rows from `public_events` strictly after `since_position`.
+    pub fn list_public_event_records_since(
+        &self,
+        since_position: u64,
+        limit: usize,
+    ) -> Result<Vec<PersistedPublicEventRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT position, at_ms, kind, run_id, body_json
+             FROM public_events WHERE position > ?1 ORDER BY position ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(since_position).unwrap_or(i64::MAX),
+                i64::try_from(limit).unwrap_or(100),
+            ],
+            |r| {
+                Ok(PersistedPublicEventRow {
+                    position: u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    at_ms: r.get(1)?,
+                    kind: r.get(2)?,
+                    run_id: r.get(3)?,
+                    body_json: r.get(4)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists due `pending` webhook deliveries ready to send at `now_ms`.
+    pub fn due_webhook_deliveries(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<PersistedOutboxDelivery>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, webhook_name, event_position, topic, payload, created_at_ms, attempts, next_attempt_at_ms, status, last_error
+             FROM outbox
+             WHERE status = 'pending' AND webhook_name != '' AND next_attempt_at_ms <= ?1
+             ORDER BY id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![now_ms, i64::try_from(limit).unwrap_or(50)],
+            map_outbox_delivery_row,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Schedules a failed webhook delivery for retry after backoff.
+    pub fn reschedule_webhook_delivery(
+        &self,
+        id: i64,
+        attempts: u32,
+        next_attempt_at_ms: i64,
+        last_error: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "UPDATE outbox
+             SET attempts = ?2, next_attempt_at_ms = ?3, last_error = ?4
+             WHERE id = ?1",
+        )?
+        .execute(params![
+            id,
+            i64::from(attempts),
+            next_attempt_at_ms,
+            last_error
+        ])?;
+        Ok(())
+    }
+
+    /// Marks an exhausted webhook delivery as `dead_letter` and increments `webhooks.failed_deliveries`.
+    pub fn mark_webhook_delivery_dead_letter(
+        &self,
+        id: i64,
+        webhook_name: &str,
+        attempts: u32,
+        last_error: &str,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare(
+            "UPDATE outbox
+             SET status = 'dead_letter', attempts = ?2, last_error = ?3
+             WHERE id = ?1",
+        )?
+        .execute(params![id, i64::from(attempts), last_error])?;
+        tx.prepare(
+            "UPDATE webhooks SET failed_deliveries = failed_deliveries + 1 WHERE name = ?1",
+        )?
+        .execute([webhook_name])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Run starters (`no_self_approval` across restarts)
+    // -------------------------------------------------------------------------
+
+    /// Persists the actor and spend-accounting project key that started `run_id` in `run_starters`.
+    pub fn record_run_starter(
+        &self,
+        run_id: &str,
+        actor_id: &str,
+        project_id: &str,
+        created_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let project = if project_id.trim().is_empty() {
+            "default"
+        } else {
+            project_id.trim()
+        };
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT OR IGNORE INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![run_id, actor_id, project, created_at_ms])?;
+        Ok(())
+    }
+
+    /// Looks up the persisted starter actor id for `run_id`.
+    pub fn get_run_starter(&self, run_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let actor = conn
+            .prepare("SELECT actor_id FROM run_starters WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?;
+        Ok(actor)
+    }
+
+    /// Looks up the persisted spend-accounting project key for `run_id`.
+    pub fn get_run_project(&self, run_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let project = conn
+            .prepare("SELECT project_id FROM run_starters WHERE run_id = ?1")?
+            .query_row([run_id], |r| r.get(0))
+            .optional()?;
+        Ok(project)
+    }
+
+    // -------------------------------------------------------------------------
+    // Organization policy state & UTC daily/monthly spend buckets
+    // -------------------------------------------------------------------------
+
+    /// Persists the active signed organization policy bundle JSON.
+    pub fn save_policy_bundle_json(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        conn.prepare(
+            "INSERT INTO policy_state (id, bundle_json, updated_at_ms)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET
+               bundle_json = excluded.bundle_json,
+               updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![bundle_json, updated_at_ms])?;
+        Ok(())
+    }
+
+    /// Loads the persisted signed organization policy bundle JSON, if any.
+    pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let json = conn
+            .prepare("SELECT bundle_json FROM policy_state WHERE id = 1")?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        Ok(json)
+    }
+
+    /// Atomically increments daily and monthly UTC spend buckets for `project_id` and returns `(day_cents, month_cents)`.
+    pub fn record_spend_cents(
+        &self,
+        project_id: &str,
+        day_key: &str,
+        month_key: &str,
+        cents: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let add_i = i64::try_from(cents).unwrap_or(i64::MAX);
+        for (kind, key) in [("day", day_key), ("month", month_key)] {
+            tx.prepare(
+                "INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cents)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(project_id, bucket_kind, bucket_key) DO UPDATE SET
+                   cents = spend_totals.cents + excluded.cents",
+            )?
+            .execute(params![project_id, kind, key, add_i])?;
+        }
+        let day: i64 = tx.query_row(
+            "SELECT COALESCE(cents, 0) FROM spend_totals
+             WHERE project_id = ?1 AND bucket_kind = 'day' AND bucket_key = ?2",
+            params![project_id, day_key],
+            |r| r.get(0),
+        )?;
+        let month: i64 = tx.query_row(
+            "SELECT COALESCE(cents, 0) FROM spend_totals
+             WHERE project_id = ?1 AND bucket_kind = 'month' AND bucket_key = ?2",
+            params![project_id, month_key],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok((
+            u64::try_from(day).unwrap_or(0),
+            u64::try_from(month).unwrap_or(0),
+        ))
+    }
+
+    /// Reads current UTC daily and monthly spend totals in USD cents for `project_id`.
+    pub fn get_spend_cents(
+        &self,
+        project_id: &str,
+        day_key: &str,
+        month_key: &str,
+    ) -> Result<(u64, u64), StoreError> {
+        let conn = self.lock()?;
+        let day: i64 = conn
+            .prepare(
+                "SELECT cents FROM spend_totals
+                 WHERE project_id = ?1 AND bucket_kind = 'day' AND bucket_key = ?2",
+            )?
+            .query_row(params![project_id, day_key], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        let month: i64 = conn
+            .prepare(
+                "SELECT cents FROM spend_totals
+                 WHERE project_id = ?1 AND bucket_kind = 'month' AND bucket_key = ?2",
+            )?
+            .query_row(params![project_id, month_key], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok((
+            u64::try_from(day).unwrap_or(0),
+            u64::try_from(month).unwrap_or(0),
+        ))
+    }
+}
+
+/// Inserts a row into `public_events` inside an open write transaction and enqueues
+/// one pending `outbox` delivery for every registered webhook.
+pub(crate) fn append_public_event_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    at_ms: i64,
+    kind: &str,
+    run_id: &str,
+    body_json: &str,
+) -> Result<u64, StoreError> {
+    tx.prepare(
+        "INSERT INTO public_events (at_ms, kind, run_id, body_json)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![at_ms, kind, run_id, body_json])?;
+    let pos_i = tx.last_insert_rowid();
+    let pos = u64::try_from(pos_i).unwrap_or(0);
+
+    let webhook_names: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT name FROM webhooks ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if !webhook_names.is_empty() {
+        let mut payload_val: serde_json::Value =
+            serde_json::from_str(body_json).unwrap_or_else(|_| serde_json::json!({}));
+        mirror_decision_id_field(&mut payload_val);
+        let record_json = serde_json::to_string(&serde_json::json!({
+            "position": pos,
+            "kind": kind,
+            "run_id": run_id,
+            "payload": payload_val,
+        }))?;
+        let mut ins = tx.prepare(
+            "INSERT INTO outbox
+             (topic, payload, created_at_ms, attempts, webhook_name, event_position, next_attempt_at_ms, status)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?3, 'pending')",
+        )?;
+        for name in webhook_names {
+            ins.execute(params![kind, record_json, at_ms, name, pos_i])?;
+        }
+    }
+    Ok(pos)
+}
+
+/// Mirrors `"decision"` into `"decision_id"` when serialized from `PublicEvent` so
+/// bridges and webhook consumers reading either field name work consistently.
+pub fn mirror_decision_id_field(val: &mut serde_json::Value) {
+    if let Some(obj) = val.as_object_mut() {
+        if !obj.contains_key("decision_id") {
+            if let Some(dec) = obj.get("decision").cloned() {
+                obj.insert("decision_id".to_string(), dec);
+            }
+        }
+    }
+}
+
+fn map_token_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedTokenRow> {
+    Ok(PersistedTokenRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        hash_hex: r.get(2)?,
+        role: r.get(3)?,
+        project: r.get(4)?,
+        purpose: r.get(5)?,
+        revoked: r.get::<_, i64>(6)? != 0,
+        used_once: r.get::<_, i64>(7)? != 0,
+        local_person: r.get::<_, i64>(8)? != 0,
+        expires_at_ms: r.get(9)?,
+    })
+}
+
+fn map_webhook_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWebhookRow> {
+    Ok(PersistedWebhookRow {
+        name: r.get(0)?,
+        url: r.get(1)?,
+        secret: r.get(2)?,
+        failed_deliveries: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+    })
+}
+
+fn map_outbox_delivery_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedOutboxDelivery> {
+    Ok(PersistedOutboxDelivery {
+        id: r.get(0)?,
+        webhook_name: r.get(1)?,
+        event_position: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+        topic: r.get(3)?,
+        payload: r.get(4)?,
+        created_at_ms: r.get(5)?,
+        attempts: u32::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+        next_attempt_at_ms: r.get(7)?,
+        status: r.get(8)?,
+        last_error: r.get(9)?,
+    })
+}

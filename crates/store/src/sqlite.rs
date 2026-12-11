@@ -50,6 +50,12 @@ impl SqliteStore {
             std::fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // best-effort: restrict SQLite database file permissions at rest to owner read/write.
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
         configure_connection(&conn)?;
         migrate(&mut conn, Some(path))?;
         Ok(Self {
@@ -563,21 +569,26 @@ impl SqliteStore {
     }
 
     /// Publishes an out-of-band [`yunta_domain::event::PublicEvent`] (such as a merge queue
-    /// transition) onto the global `public_events` cursor without appending to a finished run.
+    /// transition) onto the global `public_events` cursor and atomically enqueues pending
+    /// webhook deliveries in `outbox`.
     pub fn publish_public_event(
         &self,
         at_ms: i64,
         run_id: &str,
         event: &yunta_domain::event::PublicEvent,
     ) -> Result<i64, StoreError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let body_json = serde_json::to_string(event)?;
-        conn.prepare(
-            "INSERT INTO public_events (at_ms, kind, run_id, body_json)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![at_ms, event.kind_name(), run_id, body_json])?;
-        Ok(conn.last_insert_rowid())
+        let pos = crate::server_state::append_public_event_in_tx(
+            &tx,
+            at_ms,
+            event.kind_name(),
+            run_id,
+            &body_json,
+        )?;
+        tx.commit()?;
+        Ok(i64::try_from(pos).unwrap_or(0))
     }
 
     /// Inserts or updates a merge queue item row in `merge_queue_items`.
@@ -1107,7 +1118,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.conn.lock().map_err(|_| {
             StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
                 "sqlite connection lock poisoned".to_string(),
@@ -1182,16 +1193,13 @@ impl EventStore for SqliteStore {
 
         if let Some(pub_ev) = event.body.to_public_event() {
             let pub_json = serde_json::to_string(&pub_ev)?;
-            tx.prepare(
-                "INSERT INTO public_events (at_ms, kind, run_id, body_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?
-            .execute(params![
+            crate::server_state::append_public_event_in_tx(
+                &tx,
                 event.at.as_millis(),
                 pub_ev.kind_name(),
                 event.run.as_str(),
-                pub_json,
-            ])?;
+                &pub_json,
+            )?;
         }
 
         apply_event_to_projections(&tx, event)?;
@@ -1501,7 +1509,7 @@ impl EventStore for SqliteStore {
     }
 }
 
-fn deserialize_event_body(json: &str) -> Result<EventBody, StoreError> {
+pub(crate) fn deserialize_event_body(json: &str) -> Result<EventBody, StoreError> {
     match serde_json::from_str::<EventBody>(json) {
         Ok(body) => Ok(body),
         Err(_) => {
@@ -1694,26 +1702,114 @@ fn insert_run_object_ref(
 }
 
 fn event_digests(body: &EventBody) -> Vec<&Digest> {
+    let mut out = Vec::new();
     match body {
-        EventBody::DocumentAccepted { digest, .. }
-        | EventBody::CheckpointSaved { digest }
-        | EventBody::PullRequestOpened {
-            receipt: digest, ..
-        } => vec![digest],
+        EventBody::RunCreated {
+            workflow_digest, ..
+        } => out.push(workflow_digest),
+        EventBody::RunFinished { receipt, .. } | EventBody::PullRequestOpened { receipt, .. } => {
+            out.push(receipt);
+        }
+        EventBody::NodeStarted {
+            reads,
+            run_changed_digest,
+            ..
+        } => {
+            for r in reads {
+                out.push(&r.digest);
+            }
+            if let Some(d) = run_changed_digest {
+                out.push(d);
+            }
+        }
+        EventBody::NodeFailed {
+            failure:
+                yunta_domain::event::Failure::Command {
+                    output: Some(d), ..
+                },
+            ..
+        } => out.push(d),
+        EventBody::NodeFailed { .. } => {}
+        EventBody::TurnStarted {
+            carried_messages, ..
+        } => {
+            for d in carried_messages {
+                out.push(d);
+            }
+        }
+        EventBody::DocumentAccepted { digest, .. } | EventBody::CheckpointSaved { digest } => {
+            out.push(digest);
+        }
+        EventBody::CriteriaJudged { results, .. } | EventBody::DeliveryJudged { results, .. } => {
+            for r in results {
+                if let Some(ref d) = r.output {
+                    out.push(d);
+                }
+            }
+        }
         EventBody::MessageAccepted { text, .. }
         | EventBody::FindingAnswered { answer: text, .. }
-        | EventBody::NoteAnswered { text, .. } => vec![text],
+        | EventBody::NoteAnswered { text, .. } => out.push(text),
         EventBody::DecisionNoted { text: Some(d), .. }
+        | EventBody::DecisionResolved { text: Some(d), .. }
         | EventBody::PullRequestChanged {
             receipt: Some(d), ..
-        } => vec![d],
+        } => out.push(d),
         EventBody::KnowledgeConsulted {
             query_digest,
             result_digest,
             ..
-        } => vec![query_digest, result_digest],
-        _ => Vec::new(),
+        } => {
+            out.push(query_digest);
+            out.push(result_digest);
+        }
+        EventBody::RunStopped { .. }
+        | EventBody::RunResumed { .. }
+        | EventBody::RunClosed
+        | EventBody::GrantRecorded { .. }
+        | EventBody::NodeFinished { .. }
+        | EventBody::NodeRouted { .. }
+        | EventBody::SessionOpened { .. }
+        | EventBody::TurnFinished { .. }
+        | EventBody::SessionClosed { .. }
+        | EventBody::SessionLost { .. }
+        | EventBody::CapabilityDegraded { .. }
+        | EventBody::ToolRefused { .. }
+        | EventBody::TaskStarted { .. }
+        | EventBody::JudgmentStarted { .. }
+        | EventBody::TaskClosed { .. }
+        | EventBody::CriterionContested { .. }
+        | EventBody::ContestResolved { .. }
+        | EventBody::ScopeRequested { .. }
+        | EventBody::ScopeDecided { .. }
+        | EventBody::TreeAudited { .. }
+        | EventBody::FindingPosted { .. }
+        | EventBody::FindingUpdated { .. }
+        | EventBody::FindingWithdrawn { .. }
+        | EventBody::FindingSettled { .. }
+        | EventBody::DecisionOpened { .. }
+        | EventBody::DecisionNoted { text: None, .. }
+        | EventBody::DecisionResolved { text: None, .. }
+        | EventBody::TreeLeased { .. }
+        | EventBody::TreeReleased { .. }
+        | EventBody::BranchBound { .. }
+        | EventBody::BranchRebound { .. }
+        | EventBody::CommitRecorded { .. }
+        | EventBody::WorkerLeased { .. }
+        | EventBody::WorkerReleased { .. }
+        | EventBody::WorkerLost { .. }
+        | EventBody::EnvironmentProvisioned { .. }
+        | EventBody::EnvironmentReleased { .. }
+        | EventBody::FlakeDiagnosed { .. }
+        | EventBody::PullRequestChanged { receipt: None, .. }
+        | EventBody::HookStarted { .. }
+        | EventBody::HookRan { .. }
+        | EventBody::HostSuspended { .. }
+        | EventBody::DeadlineReached { .. }
+        | EventBody::EngineFault { .. }
+        | EventBody::Unknown { .. } => {}
     }
+    out
 }
 
 fn parse_run_status(s: &str) -> RunStatus {
