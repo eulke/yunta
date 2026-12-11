@@ -549,23 +549,18 @@ fn compile_protected_globs(patterns: &[String]) -> Option<globset::GlobSet> {
 }
 
 fn read_fast_git_head(repo_root: &Path) -> Option<String> {
+    use gix_ref::file::ReferenceExt;
+
     let git_dir = repo_root.join(".git");
     if !git_dir.is_dir() {
         return None;
     }
-    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let trimmed = head_raw.trim();
-    let candidate = if let Some(ref_rel) = trimmed.strip_prefix("ref:") {
-        let ref_path = git_dir.join(ref_rel.trim());
-        std::fs::read_to_string(ref_path).ok()?.trim().to_string()
-    } else {
-        trimmed.to_string()
-    };
-    if candidate.len() == 40 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(candidate)
-    } else {
-        None
-    }
+    let store = gix_ref::file::Store::at(git_dir, Default::default());
+    let packed = store.cached_packed_buffer().ok().flatten();
+    let packed_ref = packed.as_ref().map(|b| &***b);
+    let mut head = store.try_find_packed("HEAD", packed_ref).ok()??;
+    let oid = head.follow_to_object_packed(&store, packed_ref).ok()?;
+    Some(oid.to_hex().to_string())
 }
 
 #[cfg(test)]
@@ -795,6 +790,137 @@ mod tests {
             "literal filename with brackets must still match protected paths: {:?}",
             audit.touched_protected
         );
+        wm.remove_tree(&tree).unwrap();
+    }
+
+    #[test]
+    fn handles_spaces_arrows_utf8_renames_packed_refs_and_ref_validation() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+
+        // Pack all refs and verify `gix-ref` resolves HEAD without spawning `git`.
+        wm.git().run(&repo, &["pack-refs", "--all"]).unwrap();
+        let packed_head = read_fast_git_head(&repo).expect("gix-ref must resolve packed HEAD");
+        let cli_head = wm.git().rev_parse(&repo, "HEAD").unwrap();
+        assert_eq!(packed_head, cli_head);
+
+        // Validate branch names and remote origins via `gix-validate` / `gix-url`.
+        for bad_branch in ["", "@", "HEAD", "--orphan", "foo..bar", "foo.lock", "a//b"] {
+            assert!(
+                wm.git()
+                    .create_branch(&repo, bad_branch, &cli_head)
+                    .is_err(),
+                "invalid branch `{bad_branch}` must be rejected"
+            );
+        }
+        for bad_origin in [
+            "--upload-pack=evil",
+            "ext::sh -c id",
+            "ext://sh -c id",
+            "custom::repo",
+        ] {
+            assert!(
+                wm.git()
+                    .sync_knowledge_mirror(bad_origin, None, &dir.path().join("m"))
+                    .is_err(),
+                "dangerous remote origin `{bad_origin}` must be rejected"
+            );
+        }
+        for bad_ref in ["-f", "--orphan=pwn", "--ours", "main..evil"] {
+            assert!(
+                wm.git()
+                    .sync_knowledge_mirror(
+                        &repo.to_string_lossy(),
+                        Some(bad_ref),
+                        &dir.path().join("m-ref"),
+                    )
+                    .is_err(),
+                "dangerous mirror ref `{bad_ref}` must be rejected"
+            );
+        }
+        for bad_base in ["--git-dir", "--show-toplevel", "-q"] {
+            assert!(
+                wm.resolve_base(Some(bad_base)).is_err(),
+                "CLI option `{bad_base}` must not be accepted as a git base revision"
+            );
+        }
+
+        // Exercise real `git` status, diff_name_only, changed_files_between, and diff_files
+        // on filenames with spaces, literal ` -> `, and non-ASCII UTF-8.
+        let tree = wm
+            .prepare_named_run_tree("r/utf8-spaces", &cli_head, Some("yunta/utf8-spaces"))
+            .unwrap();
+        let spaced = "my dir/file name.rs";
+        let utf8 = "src/café naïve.rs";
+        let arrow = "a -> b.txt";
+        std::fs::create_dir_all(tree.join("my dir")).unwrap();
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join(spaced), "fn a() {}\n").unwrap();
+        std::fs::write(tree.join(utf8), "pub fn café() {}\n").unwrap();
+        std::fs::write(tree.join(arrow), "arrow file\n").unwrap();
+
+        let (modified, untracked) = wm.git().status_paths(&tree).unwrap();
+        assert!(modified.is_empty());
+        assert!(untracked.contains(&spaced.to_string()), "got {untracked:?}");
+        assert!(untracked.contains(&utf8.to_string()), "got {untracked:?}");
+        assert!(untracked.contains(&arrow.to_string()), "got {untracked:?}");
+
+        let c1 = wm
+            .engine_commit(&tree, "utf8-1", "build", "add special filenames")
+            .unwrap()
+            .unwrap();
+
+        // Modify spaced + UTF-8 files and rename `a -> b.txt` -> `renamed dir/c -> d.txt`.
+        std::fs::write(tree.join(spaced), "fn a() { let _ = 1; }\n").unwrap();
+        std::fs::write(tree.join(utf8), "pub fn café() -> i32 { 42 }\n").unwrap();
+        std::fs::create_dir_all(tree.join("renamed dir")).unwrap();
+        wm.git()
+            .run(&tree, &["mv", arrow, "renamed dir/c -> d.txt"])
+            .unwrap();
+
+        let (mod2, untracked2) = wm.git().status_paths(&tree).unwrap();
+        assert!(untracked2.is_empty());
+        assert!(mod2.contains(&spaced.to_string()), "got {mod2:?}");
+        assert!(mod2.contains(&utf8.to_string()), "got {mod2:?}");
+        assert!(
+            mod2.contains(&"renamed dir/c -> d.txt".to_string()),
+            "renamed destination must be reported cleanly: {mod2:?}"
+        );
+        assert!(
+            !mod2.contains(&arrow.to_string()),
+            "old rename source must not be reported as a separate modified file: {mod2:?}"
+        );
+
+        let name_only = wm.git().diff_name_only(&tree, &c1).unwrap();
+        assert!(name_only.contains(&spaced.to_string()), "got {name_only:?}");
+        assert!(name_only.contains(&utf8.to_string()), "got {name_only:?}");
+
+        let diffs = wm.git().diff_files(&tree, &c1, None).unwrap();
+        let diff_paths: Vec<&str> = diffs.iter().map(|(p, _)| p.as_str()).collect();
+        assert!(diff_paths.contains(&spaced), "got {diff_paths:?}");
+        assert!(diff_paths.contains(&utf8), "got {diff_paths:?}");
+        assert!(
+            diff_paths.contains(&"renamed dir/c -> d.txt"),
+            "got {diff_paths:?}"
+        );
+
+        let unified = wm.git().diff_unified(&tree, &c1, None).unwrap();
+        let parsed_lines = crate::diff::parse_unified_diff_lines(&unified);
+        assert!(parsed_lines.contains_key(spaced));
+        assert!(parsed_lines.contains_key(utf8));
+
+        let c2 = wm
+            .engine_commit(&tree, "utf8-2", "build", "edit and rename special files")
+            .unwrap()
+            .unwrap();
+        let between = wm.git().changed_files_between(&tree, &c1, &c2).unwrap();
+        assert!(between.contains(&spaced.to_string()), "got {between:?}");
+        assert!(between.contains(&utf8.to_string()), "got {between:?}");
+        assert!(
+            between.contains(&"renamed dir/c -> d.txt".to_string()),
+            "got {between:?}"
+        );
+
         wm.remove_tree(&tree).unwrap();
     }
 }

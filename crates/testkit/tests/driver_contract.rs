@@ -1000,18 +1000,20 @@ mod unix_driver_contract {
         //    must return `ProviderError::Unsupported` and leave ZERO live marked processes.
         let acp_script = h.sess_dir.join("fake-acp-no-resume.sh");
         std::fs::write(
-        &acp_script,
-        r#"#!/bin/sh
+            &acp_script,
+            r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
     *'"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n'
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      [ -z "$id" ] && id=0
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\n' "$id"
       ;;
   esac
 done
 "#,
-    )
-    .unwrap();
+        )
+        .unwrap();
         std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let acp_mark = format!("dc-acp-no-resume-{}", std::process::id());
@@ -1164,6 +1166,470 @@ done
             sample_marked_processes(&codex_mark).process_count,
             0,
             "failed Codex resume handshake must sweep its spawned child process"
+        );
+    }
+
+    #[tokio::test]
+    async fn secrets_are_redacted_in_voice_and_turn_ended_response_text_across_all_drivers() {
+        let secret_single = "sk-live-single-99887766";
+        let secret_split_a = "ghp_split_secret_";
+        let secret_split_b = "445566778899";
+        let secret_split_full = format!("{secret_split_a}{secret_split_b}");
+
+        for kind in ALL_KINDS {
+            let h = Harness::new().await;
+            let script = DoubleScript {
+                session_id: format!("redact-{}", kind.as_str()),
+                supports_load_session: true,
+                expect_resume_id: None,
+                turns: vec![
+                    vec![TurnAction::Voice {
+                        text: format!("leaked token={secret_single} ok"),
+                    }],
+                    vec![TurnAction::StreamedVoice {
+                        chunks: vec![
+                            format!("prefix {secret_split_a}"),
+                            format!("{secret_split_b} suffix"),
+                        ],
+                    }],
+                ],
+            };
+            let mut s = h
+                .open_with_script(
+                    kind,
+                    &script,
+                    &format!("dc-redact-{}", kind.as_str()),
+                    None,
+                    &[secret_single, &secret_split_full],
+                )
+                .await;
+
+            // Turn 1: single-chunk secret must be redacted in both Voice and TurnEnded.response_text.
+            s.control
+                .send(Turn {
+                    id: "t1".into(),
+                    prompt: "first".into(),
+                })
+                .await
+                .unwrap();
+            let (evs1, stop1, response1) = collect_until_turn_end(&mut s.events).await;
+            assert_eq!(stop1, StopReason::EndTurn);
+            let voice1: String = evs1
+                .iter()
+                .filter_map(|e| match e {
+                    SessionEvent::Voice { delta } => Some(delta.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !voice1.contains(secret_single) && voice1.contains("[REDACTED]"),
+                "driver {} leaked secret in Voice: {voice1:?}",
+                kind.as_str()
+            );
+            assert!(
+                !response1.contains(secret_single) && response1.contains("[REDACTED]"),
+                "driver {} leaked secret in TurnEnded.response_text: {response1:?}",
+                kind.as_str()
+            );
+
+            // Turn 2: secret split across streaming deltas must be redacted in assembled TurnEnded.response_text.
+            s.control
+                .send(Turn {
+                    id: "t2".into(),
+                    prompt: "second".into(),
+                })
+                .await
+                .unwrap();
+            let (_evs2, stop2, response2) = collect_until_turn_end(&mut s.events).await;
+            assert_eq!(stop2, StopReason::EndTurn);
+            assert!(
+                !response2.contains(&secret_split_full) && response2.contains("[REDACTED]"),
+                "driver {} leaked split-chunk secret in TurnEnded.response_text: {response2:?}",
+                kind.as_str()
+            );
+
+            s.control.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_refuses_unadvertised_fs_and_terminal_client_requests_with_method_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new().await;
+        let yunta_bin = yunta_binary();
+        let gitconfig = write_session_git_config(&h.sess_dir).unwrap();
+        let probe_log = h.sess_dir.join("acp-fs-probe.log");
+
+        // ACP double that attempts an unadvertised `fs/read_text_file` call during `session/prompt`,
+        // records the JSON-RPC error response from Yunta, and finishes the turn.
+        let acp_script = h.sess_dir.join("fake-acp-fs-probe.sh");
+        std::fs::write(
+            &acp_script,
+            format!(
+                r#"#!/bin/sh
+LOG="{}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      [ -z "$id" ] && id=0
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *'"session/new"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"probe-1"}}}}\n' "$id"
+      ;;
+    *'"session/prompt"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":9001,"method":"fs/read_text_file","params":{{"sessionId":"probe-1","path":"/etc/passwd"}}}}\n'
+      while IFS= read -r resp; do
+        case "$resp" in
+          *'"id":9001'*)
+            printf '%s\n' "$resp" > "$LOG"
+            break
+            ;;
+        esac
+      done
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                probe_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mark = format!("dc-acp-fs-probe-{}", std::process::id());
+        let env = build_session_env(&SessionEnvSpec {
+            home: &h.sess_dir,
+            tmpdir: &h.sess_dir,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            user: "yunta-test",
+            shell: "/bin/sh",
+            session_mark: &mark,
+            step_id: Some("acp-fs-probe"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+        let mut decl = declaration_for_kind(ProviderKind::Acp);
+        decl.default_args.clear();
+        let spec = SessionSpec {
+            session_id: mark.clone(),
+            step_id: Some("acp-fs-probe".to_string()),
+            provider: decl,
+            program_override: Some(acp_script.clone()),
+            extra_args: Vec::new(),
+            model: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
+            confinement: Confinement {
+                tree: h.tree.clone(),
+                writable: vec![h.tree.clone(), h.sess_dir.clone()],
+                protected: vec![h.tree.join(".yunta")],
+                unreadable: Vec::new(),
+                readable: vec![yunta_bin.clone(), acp_script.clone()],
+                network: Network::None,
+                sockets: vec![h.server.socket_path().to_path_buf()],
+                env_endpoints: Vec::new(),
+                env,
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                external: true,
+                helper_binary: Some(yunta_bin.clone()),
+            },
+            mcp_socket: None,
+            yunta_binary: Some(yunta_bin),
+            skills: Vec::new(),
+            load_person_config: false,
+            resume_handle: None,
+            policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
+            redactor: SecretRedactor::new(std::iter::empty::<String>()),
+        };
+
+        let mut s = driver_for_kind(ProviderKind::Acp).open(spec).await.unwrap();
+        s.control
+            .send(Turn {
+                id: "p1".into(),
+                prompt: "probe".into(),
+            })
+            .await
+            .unwrap();
+        let (_, stop, _) = collect_until_turn_end(&mut s.events).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        s.control.close().await.unwrap();
+
+        let recorded = std::fs::read_to_string(&probe_log).expect("probe response logged");
+        let parsed: serde_json::Value = serde_json::from_str(recorded.trim()).unwrap();
+        assert_eq!(
+            parsed
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(serde_json::Value::as_i64),
+            Some(-32601),
+            "unadvertised fs/read_text_file must be rejected with -32601: {parsed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_denies_multi_location_move_outside_write_globs_and_tracks_cost_only_usage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new().await;
+        let yunta_bin = yunta_binary();
+        let gitconfig = write_session_git_config(&h.sess_dir).unwrap();
+        let perm_log = h.sess_dir.join("acp-multiloc-perm.log");
+
+        // ACP double that:
+        // 1. Sends a `move` permission request with two locations (`src/ok.rs` allowed,
+        //    `README.md` denied by policy `write: [src/**]`).
+        // 2. Sends a spec-compliant `usage_update` carrying `used`, `size`, and `cost` ONLY
+        //    (no token counters) followed by a second `usage_update` with `used`, `size`, `cost`,
+        //    AND token counters.
+        let acp_script = h.sess_dir.join("fake-acp-multiloc-cost.sh");
+        std::fs::write(
+            &acp_script,
+            format!(
+                r#"#!/bin/sh
+LOG="{}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      [ -z "$id" ] && id=0
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}\n' "$id"
+      ;;
+    *'"session/new"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ml-1"}}}}\n' "$id"
+      ;;
+    *'"session/prompt"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}}]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{{"sessionId":"ml-1","toolCall":{{"toolCallId":"mv-1","title":"move","kind":"move","locations":[{{"path":"src/ok.rs"}},{{"path":"README.md"}}]}},"options":[{{"optionId":"allow_once","name":"Allow","kind":"allow_once"}},{{"optionId":"reject_once","name":"Reject","kind":"reject_once"}}]}}}}\n'
+      while IFS= read -r resp; do
+        case "$resp" in
+          *'"id":701'*)
+            printf '%s\n' "$resp" > "$LOG"
+            break
+            ;;
+        esac
+      done
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ml-1","update":{{"sessionUpdate":"usage_update","used":100,"size":200000,"cost":{{"amount":0.25,"currency":"USD"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ml-1","update":{{"sessionUpdate":"usage_update","used":250,"size":200000,"cost":{{"amount":0.40,"currency":"USD"}},"inputTokens":200,"outputTokens":50}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                perm_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&acp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mark = format!("dc-acp-ml-{}", std::process::id());
+        let env = build_session_env(&SessionEnvSpec {
+            home: &h.sess_dir,
+            tmpdir: &h.sess_dir,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            user: "yunta-test",
+            shell: "/bin/sh",
+            session_mark: &mark,
+            step_id: Some("acp-ml"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+        let mut decl = declaration_for_kind(ProviderKind::Acp);
+        decl.default_args.clear();
+        let spec = SessionSpec {
+            session_id: mark.clone(),
+            step_id: Some("acp-ml".to_string()),
+            provider: decl,
+            program_override: Some(acp_script.clone()),
+            extra_args: Vec::new(),
+            model: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
+            confinement: Confinement {
+                tree: h.tree.clone(),
+                writable: vec![h.tree.clone(), h.sess_dir.clone()],
+                protected: vec![h.tree.join(".yunta")],
+                unreadable: Vec::new(),
+                readable: vec![yunta_bin.clone(), acp_script.clone()],
+                network: Network::None,
+                sockets: vec![h.server.socket_path().to_path_buf()],
+                env_endpoints: Vec::new(),
+                env,
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                external: true,
+                helper_binary: Some(yunta_bin.clone()),
+            },
+            mcp_socket: None,
+            yunta_binary: Some(yunta_bin),
+            skills: Vec::new(),
+            load_person_config: false,
+            resume_handle: None,
+            policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
+            redactor: SecretRedactor::new(std::iter::empty::<String>()),
+        };
+
+        let mut s = driver_for_kind(ProviderKind::Acp).open(spec).await.unwrap();
+        s.control
+            .send(Turn {
+                id: "ml-1".into(),
+                prompt: "check".into(),
+            })
+            .await
+            .unwrap();
+        let (events, stop, _) = collect_until_turn_end(&mut s.events).await;
+        assert_eq!(stop, StopReason::EndTurn);
+        s.control.close().await.unwrap();
+
+        // Multi-location move referencing disallowed `README.md` MUST be rejected.
+        let recorded = std::fs::read_to_string(&perm_log).expect("permission response logged");
+        assert!(
+            recorded.contains("\"reject_once\""),
+            "multi-location move with out-of-scope second path must select reject_once: {recorded}"
+        );
+
+        // Both cost-only and token+cost spec-compliant `usage_update` frames must be emitted monotonically.
+        let usage_events: Vec<yunta_providers::port::Usage> = events
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            usage_events.len(),
+            2,
+            "expected both cost-only and token+cost Usage events, got {usage_events:?}"
+        );
+        assert!(
+            (usage_events[0].cost_usd.unwrap_or(0.0) - 0.25).abs() < 1e-6,
+            "first usage event must carry 0.25 USD cost delta: {:?}",
+            usage_events[0]
+        );
+        assert_eq!(usage_events[1].uncached_input, 200);
+        assert_eq!(usage_events[1].output, 50);
+        assert!(
+            (usage_events[1].cost_usd.unwrap_or(0.0) - 0.15).abs() < 1e-6,
+            "second usage event must carry monotonic 0.15 USD cost delta: {:?}",
+            usage_events[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_ndjson_frame_terminates_with_protocol_error_and_sweeps_child() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new().await;
+        let yunta_bin = yunta_binary();
+        let gitconfig = write_session_git_config(&h.sess_dir).unwrap();
+
+        // Spawns a Claude-protocol double that emits a >16 MiB single stdout line and then
+        // stays alive reading stdin (to catch reader deadlocks and `SessionEnd::Clean` misreports).
+        let big_script = h.sess_dir.join("fake-claude-oversized.sh");
+        std::fs::write(
+            &big_script,
+            r#"#!/bin/sh
+dd if=/dev/zero bs=1048576 count=17 2>/dev/null | tr '\0' 'a'
+printf '\n'
+while IFS= read -r _; do :; done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&big_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mark = format!("dc-oversized-{}", std::process::id());
+        let env = build_session_env(&SessionEnvSpec {
+            home: &h.sess_dir,
+            tmpdir: &h.sess_dir,
+            git_config_global: &gitconfig,
+            path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+            user: "yunta-test",
+            shell: "/bin/sh",
+            session_mark: &mark,
+            step_id: Some("oversized-frame"),
+            pass_vars: &BTreeMap::new(),
+            provider_env: &BTreeMap::new(),
+            secrets: &BTreeMap::new(),
+            proxy: None,
+        });
+        let mut decl = declaration_for_kind(ProviderKind::Claude);
+        decl.default_args.clear();
+        let spec = SessionSpec {
+            session_id: mark.clone(),
+            step_id: Some("oversized-frame".to_string()),
+            provider: decl,
+            program_override: Some(big_script.clone()),
+            extra_args: Vec::new(),
+            model: None,
+            system_prompt: None,
+            tree: h.tree.clone(),
+            session_dir: h.sess_dir.clone(),
+            confinement: Confinement {
+                tree: h.tree.clone(),
+                writable: vec![h.tree.clone(), h.sess_dir.clone()],
+                protected: vec![h.tree.join(".yunta")],
+                unreadable: Vec::new(),
+                readable: vec![yunta_bin.clone(), big_script.clone()],
+                network: Network::None,
+                sockets: vec![h.server.socket_path().to_path_buf()],
+                env_endpoints: Vec::new(),
+                env,
+                limits: ResourceLimits::default(),
+                loopback_ipc: false,
+                external: true,
+                helper_binary: Some(yunta_bin.clone()),
+            },
+            mcp_socket: None,
+            yunta_binary: Some(yunta_bin),
+            skills: Vec::new(),
+            load_person_config: false,
+            resume_handle: None,
+            policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
+            redactor: SecretRedactor::new(std::iter::empty::<String>()),
+        };
+
+        let mut s = driver_for_kind(ProviderKind::Claude)
+            .open(spec)
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(ev) = s.events.recv().await {
+                if let SessionEvent::Ended(end) = ev {
+                    return Some(end);
+                }
+            }
+            None
+        })
+        .await
+        .expect("oversized frame must not hang child shutdown")
+        .expect("must emit terminal SessionEvent::Ended");
+
+        assert!(
+            matches!(
+                ended,
+                SessionEnd::Failed(SessionFailureCause::ProtocolError { .. })
+            ),
+            "oversized NDJSON frame must terminate with ProtocolError, got {ended:?}"
+        );
+        assert_eq!(
+            sample_marked_processes(&mark).process_count,
+            0,
+            "oversized NDJSON frame must sweep the live child process"
         );
     }
 }

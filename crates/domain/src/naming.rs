@@ -453,29 +453,19 @@ fn sanitize_branch_segment(seg: &str) -> String {
     trimmed
 }
 
-/// Checks git's `git check-ref-format --branch` structural rules in pure Rust.
+/// Checks git's `git check-ref-format --branch` structural rules via `gix-validate`.
 #[must_use]
 pub fn is_valid_git_branch_ref(name: &str) -> bool {
     if name.is_empty()
         || name == "@"
+        || name.starts_with('-')
         || name.starts_with('/')
         || name.ends_with('/')
-        || name.starts_with('-')
-        || name.ends_with('.')
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("@{")
-        || name.contains('\\')
     {
         return false;
     }
-    for seg in name.split('/') {
-        if seg.is_empty() || seg.starts_with('.') || seg.ends_with('.') || seg.ends_with(".lock") {
-            return false;
-        }
-    }
-    name.bytes()
-        .all(|b| b > 0x20 && b != 0x7f && !matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'['))
+    let full_ref = format!("refs/heads/{name}");
+    gix_validate::reference::branch_name(full_ref.as_bytes().into()).is_ok()
 }
 
 fn branch_collides(candidate: &str, active: &BTreeSet<String>) -> bool {
@@ -693,6 +683,29 @@ mod tests {
         assert!(third.used_fallback);
         assert!(third.used_tiebreaker);
         assert!(is_valid_git_branch_ref(&third.branch_name));
+    }
+
+    #[test]
+    fn validates_git_branch_refs_via_gix_validate() {
+        for good in ["feature/PROJ-123-fix", "yunta/run-1", "release/1.2.3"] {
+            assert!(is_valid_git_branch_ref(good), "expected valid: {good}");
+        }
+        for bad in [
+            "",
+            "@",
+            "HEAD",
+            "-flag",
+            "/leading",
+            "trailing/",
+            "foo..bar",
+            "foo.lock",
+            "a//b",
+            "foo@{1}",
+            r"foo\bar",
+            "foo bar",
+        ] {
+            assert!(!is_valid_git_branch_ref(bad), "expected invalid: {bad}");
+        }
     }
 
     proptest! {

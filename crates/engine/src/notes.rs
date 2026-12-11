@@ -10,65 +10,7 @@ use yunta_domain::workflow::{NodeKind, Workflow};
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::views::{NoteAnswerView, NoteDestination, NoteState, PartDiffState};
 
-/// Parses a standard unified git diff into per-file `(new_line_number, line_text)` entries
-/// for all context and added lines shown in each hunk.
-pub fn parse_unified_diff_lines(unified: &str) -> BTreeMap<String, Vec<(usize, String)>> {
-    let mut files: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
-    let mut current_file: Option<String> = None;
-    let mut next_new_line: usize = 0;
-    let mut in_hunk = false;
-
-    for line in unified.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let path = rest
-                .split_whitespace()
-                .nth(1)
-                .map(|p| p.strip_prefix("b/").unwrap_or(p))
-                .unwrap_or("")
-                .to_string();
-            current_file = (!path.is_empty()).then_some(path);
-            in_hunk = false;
-            continue;
-        }
-        if line.starts_with("+++ ") || line.starts_with("--- ") {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("@@ ") {
-            // Parse `+start[,count]` from `@@ -a,b +c,d @@`.
-            if let Some(plus_part) = rest.split_whitespace().find(|tok| tok.starts_with('+')) {
-                let num_str = plus_part
-                    .trim_start_matches('+')
-                    .split(',')
-                    .next()
-                    .unwrap_or("1");
-                next_new_line = num_str.parse::<usize>().unwrap_or(1);
-                in_hunk = true;
-            }
-            continue;
-        }
-        if !in_hunk {
-            continue;
-        }
-        let Some(path) = current_file.as_ref() else {
-            continue;
-        };
-        if let Some(added) = line.strip_prefix('+') {
-            files
-                .entry(path.clone())
-                .or_default()
-                .push((next_new_line, added.to_string()));
-            next_new_line = next_new_line.saturating_add(1);
-        } else if let Some(ctx) = line.strip_prefix(' ') {
-            files
-                .entry(path.clone())
-                .or_default()
-                .push((next_new_line, ctx.to_string()));
-            next_new_line = next_new_line.saturating_add(1);
-        }
-        // Removed lines (`-`) and `\ No newline at end of file` do not advance `next_new_line`.
-    }
-    files
-}
+pub use yunta_workspace::diff::parse_unified_diff_lines;
 
 /// Resolves the numbered lines or items of `part` from `plan`, `proof_files`, and `diff_files`.
 pub fn part_lines(
@@ -519,5 +461,31 @@ mod tests {
         );
 
         let _ = TaskItem::files;
+    }
+
+    #[test]
+    fn parse_unified_diff_lines_supports_spaces_and_c_quoted_utf8_paths() {
+        let diff = concat!(
+            "diff --git a/my dir/file name.rs b/my dir/file name.rs\n",
+            "--- a/my dir/file name.rs\n",
+            "+++ b/my dir/file name.rs\n",
+            "@@ -10,1 +10,2 @@\n",
+            " ctx\n",
+            "+added\n",
+            "diff --git \"a/src/caf\\303\\251.rs\" \"b/src/caf\\303\\251.rs\"\n",
+            "--- /dev/null\n",
+            "+++ \"b/src/caf\\303\\251.rs\"\n",
+            "@@ -0,0 +1,1 @@\n",
+            "+pub fn ok() {}\n",
+        );
+        let parsed = parse_unified_diff_lines(diff);
+        assert_eq!(
+            parsed.get("my dir/file name.rs"),
+            Some(&vec![(10, "ctx".to_string()), (11, "added".to_string())])
+        );
+        assert_eq!(
+            parsed.get("src/café.rs"),
+            Some(&vec![(1, "pub fn ok() {}".to_string())])
+        );
     }
 }

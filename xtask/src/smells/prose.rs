@@ -69,6 +69,21 @@ const VERSION_WORD_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "/rest/api/",
         "Jira external REST API route path",
     ),
+    (
+        "crates/providers/src/acp.rs",
+        "agent_client_protocol::v1",
+        "external agent-client-protocol SDK module path",
+    ),
+    (
+        "crates/providers/src/acp.rs",
+        "ProtocolVersion::V1",
+        "external ACP protocol version constant",
+    ),
+    (
+        "crates/providers/src/acp.rs",
+        ".v1()",
+        "external agent-client-protocol SDK client builder",
+    ),
 ];
 
 /// Counts whole-word occurrences of `v1`, `v2`, `legacy`, and `deprecated` across

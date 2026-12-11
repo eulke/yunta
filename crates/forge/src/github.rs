@@ -1,22 +1,28 @@
-//! Real GitHub REST API v3 [`ForgePort`] implementation over `reqwest` + `rustls`.
+//! Real GitHub REST API [`ForgePort`] implementation over `reqwest` + `rustls`,
+//! `backon`, `parse_link_header`, `httpdate`, and `gix-url`.
 //!
 //! Uses a dedicated internal single-threaded Tokio worker so synchronous [`ForgePort`]
 //! calls work safely from sync tests, single-threaded runtimes, and multi-threaded
 //! daemon workers without blocking caller threads or panicking on runtime drop.
-//! Implements ETag conditional polling (`If-None-Match` -> `304 Not Modified`),
-//! rate-limit and transient 5xx retry backoff, commit verification status publishing,
+//! Implements per-URL ETag conditional polling (`If-None-Match` -> `304 Not Modified`)
+//! across paginated review endpoints, RFC 8288 `Link` pagination with same-origin
+//! checks, jittered `backon` backoff honoring numeric and HTTP-date `Retry-After`
+//! and 403 secondary rate limits, strict non-retry semantics on non-idempotent
+//! `PUT /merge` and `PUT /update-branch`, commit verification check publishing,
 //! branch sync, and strict SHA-verified merges.
 
 use std::collections::BTreeMap;
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use backon::{ExponentialBuilder, Retryable};
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT,
 };
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::port::{
     CommitCheckSpec, ForgeError, ForgePort, PullRequestRecord, PullRequestSpec, PullRequestState,
@@ -28,10 +34,10 @@ pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 /// Default HTTP request timeout in seconds for GitHub API calls.
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
-/// Default maximum retry attempts for 429 rate-limit and 5xx transient responses.
+/// Default maximum retry attempts for rate-limit and idempotent transient responses.
 const DEFAULT_MAX_RETRIES: u32 = 3;
 
-/// Default base retry delay in milliseconds before exponential backoff.
+/// Default base retry delay in milliseconds before jittered exponential backoff.
 const DEFAULT_RETRY_BASE_MS: u64 = 500;
 
 /// Maximum retry delay in milliseconds honored from `Retry-After` to avoid indefinite stalls.
@@ -39,6 +45,12 @@ const MAX_RETRY_DELAY_MS: u64 = 30_000;
 
 /// GitHub commit status description maximum length in characters.
 const GITHUB_STATUS_DESC_MAX_CHARS: usize = 140;
+
+/// Upper bound on cached per-URL ETag entries kept in memory per forge client.
+const MAX_CACHED_PAGES: usize = 512;
+
+/// Upper bound on GitHub pagination hops when fetching pull-request reviews.
+const MAX_REVIEW_PAGES: usize = 50;
 
 /// Configuration for [`GitHubForge`].
 #[derive(Debug, Clone)]
@@ -84,24 +96,27 @@ impl GitHubForgeConfig {
     }
 }
 
-/// Parses `owner/repo`, HTTPS, or SSH GitHub remote URLs into `(owner, repo)`.
+/// Parses `owner/repo`, HTTPS, SSH, or SCP GitHub remote URLs into `(owner, repo)`
+/// via `gix-url`, rejecting non-network schemes and stripping query/fragment suffixes.
 pub fn parse_github_owner_repo(input: &str) -> Option<(String, String)> {
     let trimmed = input.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
     }
 
-    // Handle `git@host:owner/repo(.git)`
-    if let Some((_, rest)) = trimmed.split_once(':') {
-        if !trimmed.contains("://") && trimmed.contains('@') {
-            return split_owner_repo(rest);
+    // Parse full git URLs (HTTPS, SSH, git://, SCP `git@host:owner/repo.git`) with `gix-url`.
+    if trimmed.contains("://") || (trimmed.contains('@') && trimmed.contains(':')) {
+        let parsed = gix_url::parse(trimmed.as_bytes()).ok()?;
+        match parsed.scheme {
+            gix_url::Scheme::Https
+            | gix_url::Scheme::Http
+            | gix_url::Scheme::Ssh
+            | gix_url::Scheme::Git => {}
+            _ => return None,
         }
-    }
-
-    // Handle `https://host/owner/repo(.git)` or `ssh://git@host/owner/repo(.git)`
-    if trimmed.contains("://") {
-        let parsed = url::Url::parse(trimmed).ok()?;
-        return split_owner_repo(parsed.path());
+        let path = std::str::from_utf8(parsed.path.as_ref()).ok()?;
+        let path = path.split(['?', '#']).next()?;
+        return split_owner_repo(path);
     }
 
     // Bare `owner/repo`
@@ -117,28 +132,58 @@ fn split_owner_repo(raw_path: &str) -> Option<(String, String)> {
     if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
         return None;
     }
-    if owner.contains(' ') || repo.contains(' ') {
+    let invalid = |s: &str| {
+        s.chars()
+            .any(|c| c.is_whitespace() || matches!(c, ':' | '?' | '#'))
+    };
+    if invalid(owner) || invalid(repo) {
         return None;
     }
     Some((owner.to_string(), repo.to_string()))
 }
 
-#[derive(Debug, Clone)]
-struct CachedPr {
-    etag: String,
-    pr: GhPullRequest,
+/// Per-operation retry semantics preventing blind retries on non-idempotent mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPolicy {
+    /// Safe read (`GET`): retry on transport errors, 5xx, 429, and 403 rate limits.
+    IdempotentRead,
+    /// Pre-execution rejection only (`POST`/`PATCH`): retry only when GitHub explicitly
+    /// rejected the call with 429 or a 403 primary/secondary rate limit.
+    RateLimitOnly,
+    /// Non-idempotent state mutation (`PUT /merge`, `PUT /update-branch`): never retry automatically.
+    Never,
 }
 
 #[derive(Debug, Clone)]
-struct CachedReviews {
+struct CachedPage {
     etag: String,
-    reviews: Vec<GhReview>,
+    body: String,
+    next_url: Option<String>,
 }
 
+/// Bounded per-URL HTTP ETag cache so each paginated URL validates independently.
 #[derive(Debug, Default)]
-struct EtagCache {
-    prs: BTreeMap<u64, CachedPr>,
-    reviews: BTreeMap<u64, CachedReviews>,
+struct PerUrlEtagCache {
+    pages: BTreeMap<String, CachedPage>,
+}
+
+impl PerUrlEtagCache {
+    fn get(&self, url: &str) -> Option<&CachedPage> {
+        self.pages.get(url)
+    }
+
+    fn insert(&mut self, url: String, page: CachedPage) {
+        if self.pages.len() >= MAX_CACHED_PAGES && !self.pages.contains_key(&url) {
+            if let Some(oldest_key) = self.pages.keys().next().cloned() {
+                self.pages.remove(&oldest_key);
+            }
+        }
+        self.pages.insert(url, page);
+    }
+
+    fn remove(&mut self, url: &str) {
+        self.pages.remove(url);
+    }
 }
 
 enum ForgeCommand {
@@ -234,6 +279,13 @@ impl GitHubForge {
             default_headers.insert(AUTHORIZATION, hv);
         }
 
+        let api_base = Url::parse(&config.api_base_url).map_err(|e| {
+            ForgeError::Transport(format!(
+                "invalid GitHub API base URL `{}`: {e}",
+                config.api_base_url
+            ))
+        })?;
+
         let client = Client::builder()
             .default_headers(default_headers)
             .timeout(config.timeout)
@@ -251,12 +303,12 @@ impl GitHubForge {
                     return;
                 };
                 rt.block_on(async move {
-                    let runner = AsyncGitHubClient {
+                    let mut runner = AsyncGitHubClient {
                         client,
+                        api_base,
                         config,
-                        cache: EtagCache::default(),
+                        cache: PerUrlEtagCache::default(),
                     };
-                    let mut runner = runner;
                     while let Some(cmd) = rx.recv().await {
                         match cmd {
                             ForgeCommand::OpenPr {
@@ -437,10 +489,17 @@ impl ForgePort for GitHubForge {
     }
 }
 
+struct RetryAttemptError {
+    retryable: bool,
+    retry_after_ms: Option<u64>,
+    outcome: Result<(StatusCode, HeaderMap, String), ForgeError>,
+}
+
 struct AsyncGitHubClient {
     client: Client,
+    api_base: Url,
     config: GitHubForgeConfig,
-    cache: EtagCache,
+    cache: PerUrlEtagCache,
 }
 
 impl AsyncGitHubClient {
@@ -451,74 +510,132 @@ impl AsyncGitHubClient {
         )
     }
 
-    async fn send_with_retry(
+    async fn send_request(
         &self,
         method: Method,
         url: &str,
         body: Option<&Value>,
         if_none_match: Option<&str>,
+        policy: RetryPolicy,
     ) -> Result<(StatusCode, HeaderMap, String), ForgeError> {
-        let mut attempt = 0u32;
-        loop {
-            let mut req = self.client.request(method.clone(), url);
-            if let Some(etag) = if_none_match {
-                req = req.header(IF_NONE_MATCH, etag);
+        let max_times = match policy {
+            RetryPolicy::Never => 0,
+            RetryPolicy::IdempotentRead | RetryPolicy::RateLimitOnly => {
+                usize::try_from(self.config.max_retries).unwrap_or(0)
             }
-            if let Some(payload) = body {
-                req = req.json(payload);
-            }
+        };
+        let backoff = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(self.config.retry_base_ms.max(1)))
+            .with_max_delay(Duration::from_millis(MAX_RETRY_DELAY_MS))
+            .with_max_times(max_times)
+            .with_jitter();
 
-            let is_idempotent = method != Method::POST;
-            let resp = match req.send().await {
-                Ok(r) => r,
-                Err(err) => {
-                    if is_idempotent && attempt < self.config.max_retries {
-                        attempt += 1;
-                        let delay = self.backoff_delay(attempt, None);
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return Err(ForgeError::Transport(format!(
-                        "GitHub HTTP request to `{url}` failed: {err}"
-                    )));
+        let result = (|| {
+            let method = method.clone();
+            async move {
+                let mut req = self.client.request(method, url);
+                if let Some(etag) = if_none_match {
+                    req = req.header(IF_NONE_MATCH, etag);
                 }
-            };
+                if let Some(payload) = body {
+                    req = req.json(payload);
+                }
 
-            let status = resp.status();
-            let headers = resp.headers().clone();
-            let text = resp.text().await.unwrap_or_default();
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return Err(RetryAttemptError {
+                            retryable: policy == RetryPolicy::IdempotentRead,
+                            retry_after_ms: None,
+                            outcome: Err(ForgeError::Transport(format!(
+                                "GitHub HTTP request to `{url}` failed: {err}"
+                            ))),
+                        });
+                    }
+                };
 
-            let is_rate_limited = status == StatusCode::TOO_MANY_REQUESTS
-                || (status == StatusCode::FORBIDDEN
-                    && headers
-                        .get("x-ratelimit-remaining")
-                        .and_then(|v| v.to_str().ok())
-                        == Some("0"));
-            let is_transient = is_rate_limited || (is_idempotent && status.is_server_error());
+                let status = resp.status();
+                let headers = resp.headers().clone();
+                let text = resp.text().await.unwrap_or_default();
 
-            if is_transient && attempt < self.config.max_retries {
-                attempt += 1;
-                let retry_after_ms = parse_retry_after_ms(&headers);
-                let delay = self.backoff_delay(attempt, retry_after_ms);
-                tokio::time::sleep(delay).await;
-                continue;
+                let rate_limited = is_github_rate_limited(status, &headers, &text);
+                let retryable = match policy {
+                    RetryPolicy::Never => false,
+                    RetryPolicy::RateLimitOnly => rate_limited,
+                    RetryPolicy::IdempotentRead => rate_limited || status.is_server_error(),
+                };
+                if retryable {
+                    let retry_after_ms = parse_retry_after_ms(&headers);
+                    return Err(RetryAttemptError {
+                        retryable: true,
+                        retry_after_ms,
+                        outcome: Ok((status, headers, text)),
+                    });
+                }
+
+                Ok((status, headers, text))
             }
+        })
+        .retry(backoff)
+        .when(|err: &RetryAttemptError| err.retryable)
+        .adjust(|err: &RetryAttemptError, dur: Option<Duration>| {
+            let default_delay = dur?;
+            Some(match err.retry_after_ms {
+                Some(ms) => Duration::from_millis(ms.min(MAX_RETRY_DELAY_MS)),
+                None => default_delay,
+            })
+        })
+        .await;
 
-            return Ok((status, headers, text));
+        match result {
+            Ok(resp) => Ok(resp),
+            Err(err) => err.outcome,
         }
     }
 
-    fn backoff_delay(&self, attempt: u32, retry_after_ms: Option<u64>) -> Duration {
-        if let Some(ms) = retry_after_ms {
-            return Duration::from_millis(ms.min(MAX_RETRY_DELAY_MS));
+    /// Executes a conditional `GET` for `url` using per-URL ETag caching and RFC 8288
+    /// `Link` pagination parsing with same-origin validation.
+    async fn get_cached_page(
+        &mut self,
+        url: &str,
+        pr_number: Option<u64>,
+    ) -> Result<(String, Option<String>), ForgeError> {
+        let cached_etag = self.cache.get(url).map(|c| c.etag.clone());
+        let (status, headers, text) = self
+            .send_request(
+                Method::GET,
+                url,
+                None,
+                cached_etag.as_deref(),
+                RetryPolicy::IdempotentRead,
+            )
+            .await?;
+
+        if status == StatusCode::NOT_MODIFIED {
+            let cached = self.cache.get(url).ok_or_else(|| {
+                ForgeError::Transport(format!("304 Not Modified for uncached URL `{url}`"))
+            })?;
+            return Ok((cached.body.clone(), cached.next_url.clone()));
         }
-        let mult = 1u64.checked_shl(attempt.saturating_sub(1)).unwrap_or(1);
-        let ms = self
-            .config
-            .retry_base_ms
-            .saturating_mul(mult)
-            .min(MAX_RETRY_DELAY_MS);
-        Duration::from_millis(ms)
+
+        if !status.is_success() {
+            return Err(map_github_error(status, &headers, &text, pr_number));
+        }
+
+        let next_url = parse_next_link(&headers, &self.api_base);
+        if let Some(etag) = header_str(&headers, ETAG) {
+            self.cache.insert(
+                url.to_string(),
+                CachedPage {
+                    etag,
+                    body: text.clone(),
+                    next_url: next_url.clone(),
+                },
+            );
+        } else {
+            self.cache.remove(url);
+        }
+        Ok((text, next_url))
     }
 
     async fn open_pull_request(
@@ -535,7 +652,13 @@ impl AsyncGitHubClient {
             "draft": spec.draft,
         });
         let (status, headers, text) = self
-            .send_with_retry(Method::POST, &url, Some(&payload), None)
+            .send_request(
+                Method::POST,
+                &url,
+                Some(&payload),
+                None,
+                RetryPolicy::RateLimitOnly,
+            )
             .await?;
         if status == StatusCode::CREATED || status == StatusCode::OK {
             let mut pr: GhPullRequest = serde_json::from_str(&text).map_err(|e| {
@@ -545,17 +668,19 @@ impl AsyncGitHubClient {
                 pr.head.sha = head_sha.to_string();
             }
             if let Some(etag) = header_str(&headers, ETAG) {
-                self.cache.prs.insert(
-                    pr.number,
-                    CachedPr {
+                let pr_url = self.repo_url(&format!("/pulls/{}", pr.number));
+                self.cache.insert(
+                    pr_url,
+                    CachedPage {
                         etag,
-                        pr: pr.clone(),
+                        body: text,
+                        next_url: None,
                     },
                 );
             }
             return Ok(pr.into_record(&[]));
         }
-        Err(map_github_error(status, &text, None))
+        Err(map_github_error(status, &headers, &text, None))
     }
 
     async fn update_pull_request(
@@ -575,7 +700,13 @@ impl AsyncGitHubClient {
         }
         let payload = Value::Object(map);
         let (status, headers, text) = self
-            .send_with_retry(Method::PATCH, &url, Some(&payload), None)
+            .send_request(
+                Method::PATCH,
+                &url,
+                Some(&payload),
+                None,
+                RetryPolicy::RateLimitOnly,
+            )
             .await?;
         if status.is_success() {
             let mut pr: GhPullRequest = serde_json::from_str(&text).map_err(|e| {
@@ -587,51 +718,28 @@ impl AsyncGitHubClient {
                 }
             }
             if let Some(etag) = header_str(&headers, ETAG) {
-                self.cache.prs.insert(
-                    number,
-                    CachedPr {
+                self.cache.insert(
+                    url,
+                    CachedPage {
                         etag,
-                        pr: pr.clone(),
+                        body: text,
+                        next_url: None,
                     },
                 );
+            } else {
+                self.cache.remove(&url);
             }
             let reviews = self.fetch_reviews(number).await.unwrap_or_default();
             return Ok(pr.into_record(&reviews));
         }
-        Err(map_github_error(status, &text, Some(number)))
+        Err(map_github_error(status, &headers, &text, Some(number)))
     }
 
     async fn get_pull_request(&mut self, number: u64) -> Result<PullRequestRecord, ForgeError> {
         let url = self.repo_url(&format!("/pulls/{number}"));
-        let cached_etag = self.cache.prs.get(&number).map(|c| c.etag.clone());
-        let (status, headers, text) = self
-            .send_with_retry(Method::GET, &url, None, cached_etag.as_deref())
-            .await?;
-
-        let pr = if status == StatusCode::NOT_MODIFIED {
-            self.cache
-                .prs
-                .get(&number)
-                .map(|c| c.pr.clone())
-                .ok_or_else(|| {
-                    ForgeError::Transport(format!("304 Not Modified for uncached PR #{number}"))
-                })?
-        } else if status.is_success() {
-            let parsed: GhPullRequest = serde_json::from_str(&text)
-                .map_err(|e| ForgeError::Transport(format!("invalid GitHub PR JSON: {e}")))?;
-            if let Some(etag) = header_str(&headers, ETAG) {
-                self.cache.prs.insert(
-                    number,
-                    CachedPr {
-                        etag,
-                        pr: parsed.clone(),
-                    },
-                );
-            }
-            parsed
-        } else {
-            return Err(map_github_error(status, &text, Some(number)));
-        };
+        let (body, _) = self.get_cached_page(&url, Some(number)).await?;
+        let pr: GhPullRequest = serde_json::from_str(&body)
+            .map_err(|e| ForgeError::Transport(format!("invalid GitHub PR JSON: {e}")))?;
 
         let reviews = if pr.merged || pr.state == "closed" {
             Vec::new()
@@ -641,57 +749,23 @@ impl AsyncGitHubClient {
         Ok(pr.into_record(&reviews))
     }
 
+    /// Fetches all pages of reviews for PR `#number`, caching and conditionally validating
+    /// every page URL independently so updates on page 2+ are never masked by a `304` on page 1.
     async fn fetch_reviews(&mut self, number: u64) -> Result<Vec<GhReview>, ForgeError> {
-        /// Upper bound on GitHub pagination hops when fetching pull-request reviews.
-        const MAX_REVIEW_PAGES: usize = 50;
+        let mut all_reviews = Vec::new();
+        let mut current_url = Some(self.repo_url(&format!("/pulls/{number}/reviews?per_page=100")));
+        let mut page = 0usize;
 
-        let first_url = self.repo_url(&format!("/pulls/{number}/reviews?per_page=100"));
-        let cached_etag = self.cache.reviews.get(&number).map(|c| c.etag.clone());
-        let (status, headers, text) = self
-            .send_with_retry(Method::GET, &first_url, None, cached_etag.as_deref())
-            .await?;
-
-        if status == StatusCode::NOT_MODIFIED {
-            return Ok(self
-                .cache
-                .reviews
-                .get(&number)
-                .map(|c| c.reviews.clone())
-                .unwrap_or_default());
-        }
-        if !status.is_success() {
-            return Err(map_github_error(status, &text, Some(number)));
-        }
-
-        let first_etag = header_str(&headers, ETAG);
-        let mut all_reviews: Vec<GhReview> = serde_json::from_str(&text)
-            .map_err(|e| ForgeError::Transport(format!("invalid GitHub reviews JSON: {e}")))?;
-
-        let mut next_url = parse_next_link(&headers);
-        let mut page = 1usize;
-        while let Some(url) = next_url {
+        while let Some(url) = current_url {
             if page >= MAX_REVIEW_PAGES {
                 break;
             }
             page += 1;
-            let (st, hdrs, body) = self.send_with_retry(Method::GET, &url, None, None).await?;
-            if !st.is_success() {
-                return Err(map_github_error(st, &body, Some(number)));
-            }
+            let (body, next_url) = self.get_cached_page(&url, Some(number)).await?;
             let page_reviews: Vec<GhReview> = serde_json::from_str(&body)
                 .map_err(|e| ForgeError::Transport(format!("invalid GitHub reviews JSON: {e}")))?;
             all_reviews.extend(page_reviews);
-            next_url = parse_next_link(&hdrs);
-        }
-
-        if let Some(etag) = first_etag {
-            self.cache.reviews.insert(
-                number,
-                CachedReviews {
-                    etag,
-                    reviews: all_reviews.clone(),
-                },
-            );
+            current_url = next_url;
         }
         Ok(all_reviews)
     }
@@ -699,13 +773,19 @@ impl AsyncGitHubClient {
     async fn post_comment(&self, number: u64, body: &str) -> Result<(), ForgeError> {
         let url = self.repo_url(&format!("/issues/{number}/comments"));
         let payload = json!({ "body": body });
-        let (status, _, text) = self
-            .send_with_retry(Method::POST, &url, Some(&payload), None)
+        let (status, headers, text) = self
+            .send_request(
+                Method::POST,
+                &url,
+                Some(&payload),
+                None,
+                RetryPolicy::RateLimitOnly,
+            )
             .await?;
         if status.is_success() {
             Ok(())
         } else {
-            Err(map_github_error(status, &text, Some(number)))
+            Err(map_github_error(status, &headers, &text, Some(number)))
         }
     }
 
@@ -739,19 +819,22 @@ impl AsyncGitHubClient {
                 )
             }),
         );
-        let (status, _, text) = self
-            .send_with_retry(
+        let (status, headers, text) = self
+            .send_request(
                 Method::POST,
                 &check_url,
                 Some(&Value::Object(check_body)),
                 None,
+                RetryPolicy::RateLimitOnly,
             )
             .await?;
         if status.is_success() {
             return Ok(());
         }
-        if status != StatusCode::FORBIDDEN && status != StatusCode::NOT_FOUND {
-            return Err(map_github_error(status, &text, Some(number)));
+        if (status != StatusCode::FORBIDDEN || is_github_rate_limited(status, &headers, &text))
+            && status != StatusCode::NOT_FOUND
+        {
+            return Err(map_github_error(status, &headers, &text, Some(number)));
         }
 
         // Fallback: classic Commit Status API (`POST /repos/{owner}/{repo}/statuses/{sha}`).
@@ -772,13 +855,19 @@ impl AsyncGitHubClient {
             "context": spec.context,
             "description": desc,
         });
-        let (st2, _, text2) = self
-            .send_with_retry(Method::POST, &status_url, Some(&status_payload), None)
+        let (st2, headers2, text2) = self
+            .send_request(
+                Method::POST,
+                &status_url,
+                Some(&status_payload),
+                None,
+                RetryPolicy::RateLimitOnly,
+            )
             .await?;
         if st2.is_success() {
             Ok(())
         } else {
-            Err(map_github_error(st2, &text2, Some(number)))
+            Err(map_github_error(st2, &headers2, &text2, Some(number)))
         }
     }
 
@@ -790,30 +879,48 @@ impl AsyncGitHubClient {
         /// Maximum refresh polls after GitHub's asynchronous `202 Accepted` branch update.
         const MAX_UPDATE_BRANCH_POLLS: u32 = 3;
 
-        let prior_sha = self.cache.prs.get(&number).map(|c| c.pr.head.sha.clone());
+        let pr_url = self.repo_url(&format!("/pulls/{number}"));
+        let prior_sha = self
+            .cache
+            .get(&pr_url)
+            .and_then(|c| serde_json::from_str::<GhPullRequest>(&c.body).ok())
+            .map(|pr| pr.head.sha);
+
         let url = self.repo_url(&format!("/pulls/{number}/update-branch"));
-        let (status, _, text) = self
-            .send_with_retry(Method::PUT, &url, Some(&json!({})), None)
+        let (status, headers, text) = self
+            .send_request(
+                Method::PUT,
+                &url,
+                Some(&json!({})),
+                None,
+                RetryPolicy::Never,
+            )
             .await?;
         if !status.is_success() {
-            return Err(map_github_error(status, &text, Some(number)));
+            return Err(map_github_error(status, &headers, &text, Some(number)));
         }
+
         // Invalidate cached ETag and fetch fresh PR head SHA; when GitHub returns 202 Accepted,
         // wait briefly if the reported head SHA has not yet advanced past the cached SHA.
-        let mut refreshed = {
-            self.cache.prs.remove(&number);
-            self.get_pull_request(number).await?
-        };
+        self.cache.remove(&pr_url);
+        let mut refreshed = self.get_pull_request(number).await?;
         if status == StatusCode::ACCEPTED {
-            for attempt in 1..=MAX_UPDATE_BRANCH_POLLS {
-                if prior_sha
-                    .as_deref()
-                    .is_none_or(|prev| refreshed.head_sha != prev)
-                {
+            use backon::BackoffBuilder;
+            let mut poll_backoff = ExponentialBuilder::default()
+                .with_min_delay(Duration::from_millis(self.config.retry_base_ms.max(1)))
+                .with_max_delay(Duration::from_millis(MAX_RETRY_DELAY_MS))
+                .with_max_times(usize::try_from(MAX_UPDATE_BRANCH_POLLS).unwrap_or(3))
+                .with_jitter()
+                .build();
+            while prior_sha
+                .as_deref()
+                .is_some_and(|prev| refreshed.head_sha == prev)
+            {
+                let Some(delay) = poll_backoff.next() else {
                     break;
-                }
-                tokio::time::sleep(self.backoff_delay(attempt, None)).await;
-                self.cache.prs.remove(&number);
+                };
+                tokio::time::sleep(delay).await;
+                self.cache.remove(&pr_url);
                 refreshed = self.get_pull_request(number).await?;
             }
         }
@@ -830,17 +937,19 @@ impl AsyncGitHubClient {
             "sha": expected_head_sha,
             "merge_method": "merge",
         });
-        let (status, _, text) = self
-            .send_with_retry(Method::PUT, &url, Some(&payload), None)
+        // Non-idempotent state mutation: never automatically retry `PUT /merge`.
+        let (status, headers, text) = self
+            .send_request(Method::PUT, &url, Some(&payload), None, RetryPolicy::Never)
             .await?;
         if status.is_success() {
-            self.cache.prs.remove(&number);
+            let pr_url = self.repo_url(&format!("/pulls/{number}"));
+            self.cache.remove(&pr_url);
             let parsed: GhMergeResponse = serde_json::from_str(&text).map_err(|e| {
                 ForgeError::Transport(format!("invalid GitHub merge response JSON: {e}"))
             })?;
             return Ok(parsed.sha);
         }
-        Err(map_github_error(status, &text, Some(number)))
+        Err(map_github_error(status, &headers, &text, Some(number)))
     }
 }
 
@@ -951,25 +1060,59 @@ fn header_str(headers: &HeaderMap, key: reqwest::header::HeaderName) -> Option<S
         .map(String::from)
 }
 
-fn parse_next_link(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get("link")?.to_str().ok()?;
-    for part in raw.split(',') {
-        let mut sections = part.split(';');
-        let url_part = sections.next()?.trim();
-        let is_next = sections.any(|s| {
-            let trimmed = s.trim();
-            trimmed == r#"rel="next""# || trimmed == "rel=next"
-        });
-        if is_next {
-            let trimmed = url_part
-                .strip_prefix('<')
-                .and_then(|s| s.strip_suffix('>'))?;
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+/// Detects GitHub primary (`429` or `403` with `x-ratelimit-remaining: 0`) and
+/// secondary (`403` with `Retry-After` or secondary/abuse rate-limit error message)
+/// rate limits.
+fn is_github_rate_limited(status: StatusCode, headers: &HeaderMap, body: &str) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return true;
+    }
+    if status != StatusCode::FORBIDDEN {
+        return false;
+    }
+    if headers
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        == Some("0")
+    {
+        return true;
+    }
+    if headers.contains_key("retry-after") {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("secondary rate limit")
+        || lower.contains("api rate limit exceeded")
+        || lower.contains("abuse detection")
+}
+
+/// Parses RFC 8288 `Link` headers via `parse_link_header::parse` and returns the
+/// case-insensitive `rel="next"` URL only when its origin matches `api_base`
+/// (preventing cross-origin Bearer token leakage).
+fn parse_next_link(headers: &HeaderMap, api_base: &Url) -> Option<String> {
+    for value in headers.get_all("link") {
+        let Ok(raw) = value.to_str() else {
+            continue;
+        };
+        let Ok(links) = parse_link_header::parse(raw) else {
+            continue;
+        };
+        for link in links {
+            if link.rels().any(|rel| rel.eq_ignore_ascii_case("next"))
+                && is_same_origin(&link.uri, api_base)
+            {
+                return Some(link.uri.to_string());
             }
         }
     }
     None
+}
+
+fn is_same_origin(candidate: &Url, base: &Url) -> bool {
+    candidate.scheme() == base.scheme()
+        && candidate.host_str() == base.host_str()
+        && candidate.port_or_known_default() == base.port_or_known_default()
 }
 
 fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
@@ -987,30 +1130,46 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
                     .as_millisecond()
                     .saturating_sub(jiff::Timestamp::now().as_millisecond());
                 let wait_ms = u64::try_from(delta_ms.max(0)).unwrap_or(0);
-                return Some(wait_ms.max(1000));
+                return Some(wait_ms);
             }
         }
     }
-    if let Some(raw) = headers
-        .get("x-ratelimit-reset")
+    // Consult `X-RateLimit-Reset` only when primary quota is actually exhausted
+    // (`X-RateLimit-Remaining: 0`) so 5xx / secondary-403 retries use jittered backoff.
+    let primary_exhausted = headers
+        .get("x-ratelimit-remaining")
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    {
-        if let Ok(reset_epoch) = raw.parse::<i64>() {
-            let now_epoch = jiff::Timestamp::now().as_second();
-            let wait_secs =
-                u64::try_from(reset_epoch.saturating_sub(now_epoch).max(1)).unwrap_or(1);
-            return Some(wait_secs.saturating_mul(1000));
+        .is_some_and(|v| v.trim() == "0");
+    if primary_exhausted {
+        if let Some(raw) = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+        {
+            if let Ok(reset_epoch) = raw.parse::<i64>() {
+                let now_epoch = jiff::Timestamp::now().as_second();
+                let wait_secs =
+                    u64::try_from(reset_epoch.saturating_sub(now_epoch).max(1)).unwrap_or(1);
+                return Some(wait_secs.saturating_mul(1000));
+            }
         }
     }
     None
 }
 
-fn map_github_error(status: StatusCode, body: &str, number: Option<u64>) -> ForgeError {
+fn map_github_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+    number: Option<u64>,
+) -> ForgeError {
     let msg = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
         .unwrap_or_else(|| body.trim().to_string());
+    if status == StatusCode::FORBIDDEN && is_github_rate_limited(status, headers, body) {
+        return ForgeError::Transport(format!("GitHub HTTP 403 rate limited: {msg}"));
+    }
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
             ForgeError::AuthRefused(format!("HTTP {}: {msg}", status.as_u16()))
@@ -1053,6 +1212,12 @@ mod tests {
             parse_github_owner_repo("ssh://git@github.com/eulke/yunta.git"),
             Some(("eulke".to_string(), "yunta".to_string()))
         );
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/eulke/yunta.git?tab=code#readme"),
+            Some(("eulke".to_string(), "yunta".to_string()))
+        );
+        assert_eq!(parse_github_owner_repo("file:///eulke/yunta"), None);
+        assert_eq!(parse_github_owner_repo("ext::eulke/yunta"), None);
         assert_eq!(parse_github_owner_repo("not-a-repo"), None);
     }
 
@@ -1103,5 +1268,69 @@ mod tests {
         );
         let wait_ms = parse_retry_after_ms(&date_headers).expect("parsed HTTP-date");
         assert!((25_000..=35_000).contains(&wait_ms), "got {wait_ms}ms");
+
+        // `X-RateLimit-Reset` must be ignored when primary quota is NOT exhausted (`remaining != 0`).
+        let distant_reset = (jiff::Timestamp::now().as_second() + 3600).to_string();
+        let mut non_exhausted = HeaderMap::new();
+        non_exhausted.insert("x-ratelimit-remaining", HeaderValue::from_static("4999"));
+        non_exhausted.insert(
+            "x-ratelimit-reset",
+            HeaderValue::from_str(&distant_reset).expect("valid reset"),
+        );
+        assert_eq!(parse_retry_after_ms(&non_exhausted), None);
+
+        // When primary quota IS exhausted (`remaining == 0`), `X-RateLimit-Reset` applies.
+        non_exhausted.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        assert!(parse_retry_after_ms(&non_exhausted).is_some_and(|ms| ms >= 3_500_000));
+    }
+
+    #[test]
+    fn parse_next_link_uses_rfc8288_and_enforces_same_origin() {
+        let base = Url::parse("https://api.github.com").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "link",
+            HeaderValue::from_static(
+                r#"<https://api.github.com/meta>, <https://api.github.com/repos/a/b/pulls/1/reviews?page=2>; title="next, page"; rel="Next", <https://api.github.com/repos/a/b/pulls/1/reviews?page=5>; rel="last""#,
+            ),
+        );
+        assert_eq!(
+            parse_next_link(&headers, &base).as_deref(),
+            Some("https://api.github.com/repos/a/b/pulls/1/reviews?page=2")
+        );
+
+        let mut evil = HeaderMap::new();
+        evil.insert(
+            "link",
+            HeaderValue::from_static(r#"<https://evil.example/steal?page=2>; rel="next""#),
+        );
+        assert_eq!(
+            parse_next_link(&evil, &base),
+            None,
+            "cross-origin Link rel=next must be rejected to prevent Bearer token leakage"
+        );
+    }
+
+    #[test]
+    fn detects_secondary_403_rate_limits() {
+        let mut with_retry_after = HeaderMap::new();
+        with_retry_after.insert("retry-after", HeaderValue::from_static("1"));
+        assert!(is_github_rate_limited(
+            StatusCode::FORBIDDEN,
+            &with_retry_after,
+            r#"{"message":"You have exceeded a secondary rate limit"}"#,
+        ));
+
+        assert!(is_github_rate_limited(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            r#"{"message":"You have exceeded a secondary rate limit. Please wait."}"#,
+        ));
+
+        assert!(!is_github_rate_limited(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            r#"{"message":"Resource not accessible by personal access token"}"#,
+        ));
     }
 }

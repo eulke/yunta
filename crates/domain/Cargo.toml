@@ -13,6 +13,7 @@ brush-parser.workspace = true
 bytesize.workspace = true
 const-hex.workspace = true
 ed25519-compact.workspace = true
+gix-validate.workspace = true
 globset.workspace = true
 indexmap.workspace = true
 ipnet.workspace = true

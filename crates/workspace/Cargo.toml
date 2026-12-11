@@ -8,11 +8,16 @@ publish = false
 description = "Hermetic git operations, readers-writer worktree leases, warm and judgment trees, change auditing, engine commits, and workspace GC."
 
 [dependencies]
+gix-quote.workspace = true
+gix-ref.workspace = true
+gix-url.workspace = true
+gix-validate.workspace = true
 globset.workspace = true
 reflink-copy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+unidiff.workspace = true
 walkdir.workspace = true
 yunta-domain.workspace = true
 yunta-sandbox.workspace = true
