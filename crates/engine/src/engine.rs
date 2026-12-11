@@ -56,8 +56,8 @@ use yunta_sandbox::compose::{
 };
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::blobs::LocalBlobStore;
-use yunta_store::sqlite::{IncidentCheck, SqliteStore};
-use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner};
+use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, SqliteStore};
+use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorkspaceManager;
 
@@ -153,6 +153,13 @@ const COMMAND_NODE_TIMEOUT_SECS: u64 = DEFAULT_CMD_TIMEOUT_SECS;
 /// so replay and failover stay bounded without writing on every single event.
 const RUN_SNAPSHOT_INTERVAL: usize = 16;
 
+/// Bounded FIFO concurrency for blocking SQLite/FS ingestion work so bursts never
+/// stampede Tokio's blocking thread pool with dozens of simultaneous OS thread spawns.
+const INGEST_BLOCKING_PERMITS: usize = 4;
+
+/// Maximum number of `(project_id, pack_ref)` adoption entries retained in memory per [`Engine`].
+const MAX_ADOPTION_CACHE_ENTRIES: usize = 256;
+
 /// Safety grace window in seconds preserving recently written unreferenced blobs when
 /// live runs are executing concurrently during [`Engine::gc`].
 const INFLIGHT_BLOB_GC_GRACE_SECS: u64 = 60;
@@ -168,6 +175,60 @@ pub struct GcReport {
     pub removed_blobs: Vec<Digest>,
 }
 
+/// Byte-exact content-validated cache entry for the 3 configuration layers.
+struct CachedConfig {
+    machine: Option<Vec<u8>>,
+    person: Option<Vec<u8>>,
+    project: Option<Vec<u8>>,
+    config: Config,
+}
+
+#[derive(Default)]
+struct IngestGroupQueue {
+    flushing: bool,
+    pending: Vec<PendingIngestItem>,
+}
+
+type IngestCommitResult = Result<(IncidentCheck, Vec<Event>), StoreError>;
+
+struct PendingIngestItem {
+    prepared: PreparedIngestItem,
+    done: tokio::sync::oneshot::Sender<IngestCommitResult>,
+}
+
+struct IngestFlushingResetGuard {
+    queue: Arc<Mutex<IngestGroupQueue>>,
+    armed: bool,
+}
+
+impl IngestFlushingResetGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for IngestFlushingResetGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(mut q) = self.queue.lock() {
+                q.flushing = false;
+                q.pending.clear();
+            }
+        }
+    }
+}
+
+struct PreparedIngestion {
+    candidate_run_id: RunId,
+    prepared: PreparedIngestItem,
+    needs_drive: bool,
+    gated_untrusted: bool,
+    effective_level: AdoptionLevel,
+    request_text: Option<String>,
+    checked: CheckedWorkflow,
+    wf_path: PathBuf,
+}
+
 /// Event-sourced Yunta execution engine backing the local daemon and tests.
 pub struct Engine {
     project_root: PathBuf,
@@ -177,6 +238,10 @@ pub struct Engine {
     blobs: Arc<LocalBlobStore>,
     gc_backup_lock: Mutex<()>,
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
+    config_cache: Mutex<Option<CachedConfig>>,
+    adoption_levels: Mutex<BTreeMap<(String, String), u8>>,
+    ingest_permits: Arc<tokio::sync::Semaphore>,
+    ingest_queue: Arc<Mutex<IngestGroupQueue>>,
     spend_hook: Mutex<Option<SpendHook>>,
     workspace: WorkspaceManager,
     workflows: WorkflowStore,
@@ -250,6 +315,10 @@ impl Engine {
             blobs,
             gc_backup_lock: Mutex::new(()),
             active_policy: Arc::new(Mutex::new(None)),
+            config_cache: Mutex::new(None),
+            adoption_levels: Mutex::new(BTreeMap::new()),
+            ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
+            ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
             spend_hook: Mutex::new(None),
             workspace,
             workflows,
@@ -418,28 +487,27 @@ impl Engine {
                 return Some(p);
             }
         }
-        let events = self.events_for_run(run_id).ok()?;
-        let tree_from_log = events.iter().rev().find_map(|ev| match &ev.body {
-            EventBody::TreeLeased { tree, .. } => {
-                let p = PathBuf::from(tree);
-                p.is_dir().then_some(p)
-            }
-            _ => None,
-        });
+        let leased_trees = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.leased_trees_for_run(run_id).ok())
+            .unwrap_or_default();
+        let tree_from_log = leased_trees
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_dir());
         let short_candidate = self
             .workspace
             .worktrees_root()
             .join("r")
             .join(crate::exec_loop::short_run_id(run_id));
         let path = tree_from_log.or_else(|| short_candidate.is_dir().then_some(short_candidate))?;
-        let branch = events
-            .iter()
-            .rev()
-            .find_map(|ev| match &ev.body {
-                EventBody::BranchRebound { new_branch, .. } => Some(new_branch.clone()),
-                EventBody::BranchBound { branch_name, .. } => Some(branch_name.clone()),
-                _ => None,
-            })
+        let branch = self
+            .store
+            .lock()
+            .ok()
+            .and_then(|s| s.latest_branch_for_run(run_id).ok().flatten())
             .unwrap_or_default();
         self.register_run_worktree(run_id, path.clone(), branch);
         Some(path)
@@ -457,12 +525,10 @@ impl Engine {
         {
             return Some(branch);
         }
-        let events = self.events_for_run(run_id).ok()?;
-        events.iter().rev().find_map(|ev| match &ev.body {
-            EventBody::BranchRebound { new_branch, .. } => Some(new_branch.clone()),
-            EventBody::BranchBound { branch_name, .. } => Some(branch_name.clone()),
-            _ => None,
-        })
+        self.store
+            .lock()
+            .ok()
+            .and_then(|s| s.latest_branch_for_run(run_id).ok().flatten())
     }
 
     /// Resolves the best available tree for `run_id` (named run worktree, fallback project root).
@@ -616,6 +682,26 @@ impl Engine {
         self.append_next(run_id, actor, body).map(|_| ())
     }
 
+    /// Appends `items` sequentially inside one atomic SQLite transaction on `run_id`.
+    pub(crate) fn append_next_events(
+        &self,
+        run_id: &RunId,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Vec<Event>, ProtocolError> {
+        let at = (self.clock)();
+        let appended = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            store
+                .append_next_batch(run_id, at, items)
+                .map_err(store_err)?
+                .ok_or_else(|| ProtocolError::not_found("run", run_id.as_str()))?
+        };
+        if !appended.is_empty() {
+            self.emit_run_event(run_id);
+        }
+        Ok(appended)
+    }
+
     /// Allocates a new monotonic [`SessionId`].
     pub(crate) fn next_session_id(&self) -> SessionId {
         let ts = u64::try_from((self.clock)().as_millis())
@@ -722,7 +808,7 @@ impl Engine {
         let objects_src = self.data_dir.join("objects");
         let objects_dest = destination_dir.join("objects");
         if objects_src.exists() {
-            copy_dir_recursive(&objects_src, &objects_dest).map_err(io_err)?;
+            crate::packs::copy_dir_recursive(&objects_src, &objects_dest).map_err(io_err)?;
         }
         let signing_key_src = self.data_dir.join("signing.key");
         if signing_key_src.is_file() {
@@ -1063,17 +1149,9 @@ impl Engine {
                 skipped_cooldown += 1;
                 continue;
             }
-            let slug: String = cluster
-                .cluster_key
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
+            /// Maximum character length for generated learning rule filenames.
+            const MAX_LEARNING_SLUG_LEN: usize = 80;
+            let slug = yunta_domain::expr::slugify(&cluster.cluster_key, MAX_LEARNING_SLUG_LEN);
             let target_path = format!("rules/{slug}.md");
             let title = format!(
                 "Learning proposal: address {} ({})",
@@ -1310,11 +1388,24 @@ impl Engine {
             .pack_ref
             .clone()
             .unwrap_or_else(|| "project/default".to_string());
+        let cache_key = (project_id.clone(), pack_ref.clone());
         let current_u8 = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
-            store
-                .get_adoption_level(&project_id, &pack_ref)
-                .map_err(store_err)?
+            let mut cache = self.adoption_levels.lock().map_err(|_| lock_err())?;
+            if let Some(&level) = cache.get(&cache_key) {
+                level
+            } else {
+                let level = {
+                    let store = self.store.lock().map_err(|_| lock_err())?;
+                    store
+                        .get_adoption_level(&project_id, &pack_ref)
+                        .map_err(store_err)?
+                };
+                if cache.len() >= MAX_ADOPTION_CACHE_ENTRIES && !cache.contains_key(&cache_key) {
+                    cache.clear();
+                }
+                cache.insert(cache_key, level);
+                level
+            }
         };
         let policy_max_u8 = policy.map_or(3, |p| p.adoption_max_level);
         let effective = effective_adoption_level(current_u8, policy_max_u8, current_u8);
@@ -1375,10 +1466,20 @@ impl Engine {
         }
         let now_ms = (self.clock)().as_millis();
         {
-            let store = self.store.lock().map_err(|_| lock_err())?;
-            store
-                .set_adoption_level(&project_id, &params.pack_ref, params.target_level, now_ms)
-                .map_err(store_err)?;
+            // Keep `adoption_levels -> store` lock order matching `adoption_status` so SQLite write
+            // and in-memory cache update commit atomically without lost-update races.
+            let mut cache = self.adoption_levels.lock().map_err(|_| lock_err())?;
+            {
+                let store = self.store.lock().map_err(|_| lock_err())?;
+                store
+                    .set_adoption_level(&project_id, &params.pack_ref, params.target_level, now_ms)
+                    .map_err(store_err)?;
+            }
+            let key = (project_id.clone(), params.pack_ref.clone());
+            if cache.len() >= MAX_ADOPTION_CACHE_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, params.target_level);
         }
         self.adoption_status(
             &AdoptionStatusParams {
@@ -1393,11 +1494,150 @@ impl Engine {
     /// atomic `incidents` deduplication, `packs.require_signature`, `content_trust`
     /// (`gate_before_any_agent` or `untrusted-safe`), and frozen `effective_level`.
     pub async fn ingest_work_item(
-        &self,
+        self: &Arc<Self>,
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
         actor: Actor,
     ) -> Result<IngestionSubmitResult, ProtocolError> {
+        let permit = Arc::clone(&self.ingest_permits)
+            .acquire_owned()
+            .await
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string()))?;
+        let engine = Arc::clone(self);
+        let params_owned = params.clone();
+        let policy_owned = policy.cloned();
+        let actor_for_prep = actor.clone();
+        let prep = tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            engine.prepare_work_item_blocking(&params_owned, policy_owned.as_ref(), &actor_for_prep)
+        })
+        .await
+        .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string()))??;
+
+        let (dedup, _appended_follow_up) = self.commit_prepared_ingest_group(prep.prepared).await?;
+        if let IncidentCheck::Deduplicated {
+            active_run_id,
+            occurrence_count,
+        } = dedup
+        {
+            return Ok(IngestionSubmitResult {
+                accepted: false,
+                deduplicated: true,
+                occurrence_count,
+                run_id: active_run_id,
+                gated_untrusted: prep.gated_untrusted,
+                effective_level: prep.effective_level,
+            });
+        }
+
+        if let Some(req_txt) = prep.request_text {
+            if let Ok(mut map) = self.requests.lock() {
+                map.insert(prep.candidate_run_id.clone(), req_txt);
+            }
+        }
+        if let Ok(mut map) = self.run_workflows.lock() {
+            map.insert(prep.candidate_run_id.clone(), prep.checked);
+        }
+        if let Ok(mut map) = self.run_workflow_paths.lock() {
+            map.insert(prep.candidate_run_id.clone(), prep.wf_path);
+        }
+        self.emit_run_event(&prep.candidate_run_id);
+
+        if prep.needs_drive {
+            self.drive_run(&prep.candidate_run_id, actor).await?;
+        }
+
+        Ok(IngestionSubmitResult {
+            accepted: true,
+            deduplicated: false,
+            occurrence_count: 1,
+            run_id: Some(prep.candidate_run_id),
+            gated_untrusted: prep.gated_untrusted,
+            effective_level: prep.effective_level,
+        })
+    }
+
+    async fn commit_prepared_ingest_group(
+        &self,
+        prepared: PreparedIngestItem,
+    ) -> Result<(IncidentCheck, Vec<Event>), ProtocolError> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let spawn_flusher = {
+            let mut q = self.ingest_queue.lock().map_err(|_| lock_err())?;
+            q.pending.push(PendingIngestItem { prepared, done: tx });
+            if q.flushing {
+                false
+            } else {
+                q.flushing = true;
+                true
+            }
+        };
+        if spawn_flusher {
+            let store_arc = Arc::clone(&self.store);
+            let queue_arc = Arc::clone(&self.ingest_queue);
+            let mut guard = IngestFlushingResetGuard {
+                queue: Arc::clone(&queue_arc),
+                armed: true,
+            };
+            tokio::task::spawn_blocking(move || loop {
+                let batch = {
+                    let Ok(mut q) = queue_arc.lock() else {
+                        break;
+                    };
+                    if q.pending.is_empty() {
+                        q.flushing = false;
+                        guard.disarm();
+                        break;
+                    }
+                    std::mem::take(&mut q.pending)
+                };
+                let mut items = Vec::with_capacity(batch.len());
+                let mut waiters = Vec::with_capacity(batch.len());
+                for pending in batch {
+                    items.push(pending.prepared);
+                    waiters.push(pending.done);
+                }
+                let batch_res = store_arc
+                    .lock()
+                    .map_err(|_| {
+                        StoreError::Io(std::io::Error::other("sqlite store mutex poisoned"))
+                    })
+                    .and_then(|store| store.ingest_incident_and_create_run_batch(items));
+                match batch_res {
+                    Ok(outcomes) => {
+                        for (done, outcome) in waiters.into_iter().zip(outcomes) {
+                            // best-effort: deliver durable commit outcome to waiting caller.
+                            let _ = done.send(outcome);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        for done in waiters {
+                            // best-effort: deliver commit failure to waiting caller.
+                            let _ =
+                                done.send(Err(StoreError::Io(std::io::Error::other(msg.clone()))));
+                        }
+                    }
+                }
+            });
+        }
+        rx.await
+            .map_err(|_| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("store"),
+                    "ingestion group-commit task terminated unexpectedly",
+                )
+            })?
+            .map_err(store_err)
+    }
+
+    fn prepare_work_item_blocking(
+        &self,
+        params: &IngestionSubmitParams,
+        policy: Option<&OrgPolicy>,
+        actor: &Actor,
+    ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &params.envelope;
         let project_id = if env.target.project_id.trim().is_empty() {
             "default".to_string()
@@ -1493,32 +1733,8 @@ impl Engine {
             }
         }
 
-        // Atomic incident deduplication check.
-        let candidate_run_id = self.next_run_id();
-        let now_ms = (self.clock)().as_millis();
-        let cooldown = params.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
-        let dedup = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
-            store
-                .check_or_record_incident(&env.fingerprint, &candidate_run_id, now_ms, cooldown)
-                .map_err(store_err)?
-        };
-        if let IncidentCheck::Deduplicated {
-            active_run_id,
-            occurrence_count,
-        } = dedup
-        {
-            return Ok(IngestionSubmitResult {
-                accepted: false,
-                deduplicated: true,
-                occurrence_count,
-                run_id: active_run_id,
-                gated_untrusted,
-                effective_level: adoption.effective_level,
-            });
-        }
-
-        // Create run with frozen work_item_fingerprint and effective_level.
+        // Validate workflow, resolve base SHA, and persist workflow blob before claiming an
+        // incident slot so invalid workflows cannot leave phantom incident records.
         let check_ctx =
             self.workflows
                 .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
@@ -1541,10 +1757,16 @@ impl Engine {
         let inputs = env.to_workflow_inputs(&BTreeMap::new());
         let request_text = inputs.get("request").cloned();
 
+        // Build `RunCreated` and any deterministic pure-event initial step so incident dedup,
+        // run creation, `run_starters`, and initial gate opening commit in one SQLite transaction.
+        let candidate_run_id = self.next_run_id();
+        let now = (self.clock)();
+        let now_ms = now.as_millis();
+        let cooldown = params.cooldown_ms.unwrap_or(DEFAULT_INCIDENT_COOLDOWN_MS);
         let created = Event {
             run: candidate_run_id.clone(),
             seq: Seq::FIRST,
-            at: (self.clock)(),
+            at: now,
             actor: actor.clone(),
             body: EventBody::RunCreated {
                 project: project_typed,
@@ -1558,28 +1780,8 @@ impl Engine {
                 effective_level: Some(adoption.effective_level.as_u8()),
             },
         };
-        self.append_event(&created)?;
-        if let Ok(store) = self.store.lock() {
-            // best-effort: persist starter actor and spend project before first turn executes.
-            let _ = store.record_run_starter(
-                candidate_run_id.as_str(),
-                &actor.id,
-                &project_id,
-                created.at.as_millis(),
-            );
-        }
-        if let Some(req_txt) = request_text {
-            if let Ok(mut map) = self.requests.lock() {
-                map.insert(candidate_run_id.clone(), req_txt);
-            }
-        }
-        if let Ok(mut map) = self.run_workflows.lock() {
-            map.insert(candidate_run_id.clone(), checked);
-        }
-
-        if gated_untrusted {
-            // Prepend synthetic `gate_before_any_agent` decision so zero agent sessions open
-            // before human review of external untrusted content.
+        let initial_state = fold(RunState::default(), &created);
+        let (follow_up, needs_drive) = if gated_untrusted {
             let dec_id = self.next_decision_id();
             let node = NodePath::parse("untrusted-entry").unwrap_or_else(|_| NodePath::example());
             let menu = vec![
@@ -1598,37 +1800,122 @@ impl Engine {
                     to: None,
                 },
             ];
-            self.append_next(
-                &candidate_run_id,
-                Actor::engine(),
-                EventBody::DecisionOpened {
-                    decision: dec_id,
-                    decision_kind: DecisionKind::Gate,
-                    node,
-                    menu,
-                    commit: None,
-                    expires_at: None,
-                    parked_session: None,
-                    discarded_auto: None,
-                },
-            )?;
+            (
+                vec![(
+                    Actor::engine(),
+                    EventBody::DecisionOpened {
+                        decision: dec_id,
+                        decision_kind: DecisionKind::Gate,
+                        node,
+                        menu,
+                        commit: None,
+                        expires_at: None,
+                        parked_session: None,
+                        discarded_auto: None,
+                    },
+                )],
+                false,
+            )
         } else {
-            self.drive_run(&candidate_run_id, actor).await?;
-        }
+            let steps = next(&initial_state, &checked);
+            if steps.len() == 1 {
+                match steps.into_iter().next() {
+                    Some(Step::OpenGate {
+                        node,
+                        visit,
+                        menu,
+                        auto_answer,
+                        discarded_auto,
+                        ..
+                    }) if !initial_state.has_changes() => {
+                        let (batch, waited) = crate::exec_loop::judge::build_open_gate_events(
+                            self.next_decision_id(),
+                            actor,
+                            node,
+                            visit,
+                            initial_state.head_commit.clone(),
+                            None,
+                            menu,
+                            auto_answer,
+                            discarded_auto,
+                        );
+                        (batch, !waited)
+                    }
+                    _ => (Vec::new(), true),
+                }
+            } else {
+                (Vec::new(), true)
+            }
+        };
 
-        Ok(IngestionSubmitResult {
-            accepted: true,
-            deduplicated: false,
-            occurrence_count: 1,
-            run_id: Some(candidate_run_id),
+        let prepared = PreparedIngestItem::prepare(
+            env.fingerprint.clone(),
+            now_ms,
+            cooldown,
+            created,
+            &follow_up,
+            project_id,
+        )
+        .map_err(store_err)?;
+
+        Ok(PreparedIngestion {
+            candidate_run_id,
+            prepared,
+            needs_drive,
             gated_untrusted,
             effective_level: adoption.effective_level,
+            request_text,
+            checked,
+            wf_path,
         })
     }
 
     /// Returns the loaded project config clamped by any active organization policy ceilings.
     pub fn load_config(&self) -> Config {
-        let mut cfg = load_effective_config(&self.project_root, &self.person_root);
+        let machine = std::fs::read(Path::new("/etc/yunta/config.yaml")).ok();
+        let person = std::fs::read(self.person_root.join("config.yaml")).ok();
+        let project = std::fs::read(self.project_root.join(".yunta/config.yaml")).ok();
+
+        let mut cfg = {
+            let mut guard = self.config_cache.lock().ok();
+            let hit = guard.as_ref().and_then(|g| g.as_ref()).and_then(|cached| {
+                (cached.machine == machine && cached.person == person && cached.project == project)
+                    .then(|| cached.config.clone())
+            });
+            match hit {
+                Some(cached_cfg) => cached_cfg,
+                None => {
+                    let mut layers = Vec::new();
+                    for (raw_opt, scope) in [
+                        (&machine, ConfigScope::Machine),
+                        (&person, ConfigScope::Person),
+                        (&project, ConfigScope::Project),
+                    ] {
+                        if let Some(bytes) = raw_opt {
+                            if let Ok(raw) = std::str::from_utf8(bytes) {
+                                if let Ok(layer) = parse_config(raw, scope) {
+                                    layers.push(layer);
+                                }
+                            }
+                        }
+                    }
+                    let resolved = if layers.is_empty() {
+                        Config::default()
+                    } else {
+                        resolve_layers(&layers)
+                    };
+                    if let Some(slot) = guard.as_mut() {
+                        **slot = Some(CachedConfig {
+                            machine,
+                            person,
+                            project,
+                            config: resolved.clone(),
+                        });
+                    }
+                    resolved
+                }
+            }
+        };
         if let Some(pol) = self.active_policy() {
             apply_policy_to_config(&mut cfg, &pol);
         }
@@ -1637,15 +1924,10 @@ impl Engine {
 
     /// Lists provider status summaries for all built-in providers.
     pub fn provider_statuses(&self) -> Vec<ProviderStatusView> {
-        let path_env = std::env::var_os("PATH");
         yunta_providers::declaration::builtin_declarations()
             .into_iter()
             .map(|d| {
-                let available = path_env.as_ref().is_some_and(|paths| {
-                    std::env::split_paths(paths)
-                        .map(|dir| dir.join(&d.binary))
-                        .any(|p| p.is_file())
-                });
+                let available = which::which(&d.binary).is_ok();
                 ProviderStatusView {
                     id: d.id,
                     binary: d.binary,
@@ -3752,16 +4034,30 @@ impl Engine {
             outcome: params.outcome,
             recorded_at_ms: now_ms,
         };
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        store.record_deployment_event(&record).map_err(store_err)?;
-        let demoted_packs =
-            if params.outcome == yunta_domain::cluster::DeploymentOutcome::RolledBack {
-                store
-                    .demote_level_3_to_2(&project_id, now_ms)
-                    .map_err(store_err)?
-            } else {
-                0
+        let demoted_packs = {
+            // Keep `adoption_levels -> store` lock order matching `adoption_status` so SQLite
+            // demotion and cache invalidation execute atomically without lost-update races.
+            let mut cache = self.adoption_levels.lock().map_err(|_| lock_err())?;
+            let demoted = {
+                let store = self.store.lock().map_err(|_| lock_err())?;
+                store.record_deployment_event(&record).map_err(store_err)?;
+                if params.outcome == yunta_domain::cluster::DeploymentOutcome::RolledBack {
+                    store
+                        .demote_level_3_to_2(&project_id, now_ms)
+                        .map_err(store_err)?
+                } else {
+                    0
+                }
             };
+            if demoted > 0 {
+                for ((proj, _), level) in cache.iter_mut() {
+                    if proj == &project_id && *level >= 3 {
+                        *level = 2;
+                    }
+                }
+            }
+            demoted
+        };
         Ok(yunta_protocol::methods::DeploymentStatusResult {
             record,
             demoted_packs,
@@ -4066,21 +4362,6 @@ fn enforce_ask_floor(
             }
         }
     }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else {
-            std::fs::copy(&path, &target)?;
-        }
-    }
-    Ok(())
 }
 
 fn resolve_question_answers(
@@ -4413,5 +4694,119 @@ nodes:
 
         let verified = engine.verify_run(&run.id).unwrap();
         assert!(verified.ok, "receipt must verify cleanly");
+    }
+
+    fn open_test_engine() -> (TempDir, Engine, Arc<InMemoryForge>) {
+        let tmp = TempDir::new().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".yunta")).unwrap();
+        std::fs::write(proj.join("README.md"), "base\n").unwrap();
+        let git = yunta_workspace::git::HermeticGit::new(tmp.path().join("git-init")).unwrap();
+        git.run(&proj, &["init", "-b", "main"]).unwrap();
+        git.run(&proj, &["add", "."]).unwrap();
+        git.run(&proj, &["commit", "-m", "initial"]).unwrap();
+        let forge = Arc::new(InMemoryForge::new());
+        let engine = Engine::open(
+            proj,
+            tmp.path().join("person"),
+            tmp.path().join("data"),
+            forge.clone(),
+            fixed_clock(),
+            true,
+        )
+        .unwrap();
+        (tmp, engine, forge)
+    }
+
+    #[test]
+    fn config_cache_detects_same_millisecond_edits_and_policy_clamping() {
+        let (_dir, engine, _forge) = open_test_engine();
+        let cfg_path = engine.project_root().join(".yunta/config.yaml");
+        std::fs::write(
+            &cfg_path,
+            "version: 1\ncommands:\n  first:\n    cmd: \"echo first\"\n",
+        )
+        .unwrap();
+        let first = engine.load_config();
+        assert!(first.commands.keys().any(|k| k.as_str() == "first"));
+
+        // Overwrite immediately without sleeping: byte-exact cache must invalidate.
+        std::fs::write(
+            &cfg_path,
+            "version: 1\ncommands:\n  second:\n    cmd: \"echo second\"\n",
+        )
+        .unwrap();
+        let second = engine.load_config();
+        assert!(!second.commands.keys().any(|k| k.as_str() == "first"));
+        assert!(second.commands.keys().any(|k| k.as_str() == "second"));
+
+        // Updating active_policy must take effect immediately even while file bytes are unchanged.
+        let pol = OrgPolicy {
+            permissions_paths_deny: vec!["secrets/**".to_string()],
+            ..OrgPolicy::default()
+        };
+        engine.set_active_policy(Some(pol));
+        let clamped = engine.load_config();
+        assert!(
+            clamped
+                .permissions
+                .paths_deny
+                .iter()
+                .any(|p| p == "secrets/**"),
+            "active policy clamping must reflect immediately on cached config"
+        );
+    }
+
+    #[test]
+    fn adoption_cache_stays_consistent_across_promote_and_rollback_demotion() {
+        let (_dir, engine, _forge) = open_test_engine();
+        engine
+            .record_deployment_status(&yunta_protocol::methods::DeploymentStatusParams {
+                project_id: Some("default".into()),
+                environment: "prod".into(),
+                merge_sha: "abc123".into(),
+                outcome: yunta_domain::cluster::DeploymentOutcome::Deployed,
+            })
+            .unwrap();
+        engine
+            .set_clean_pr_streak("default", "project/fast", 30)
+            .unwrap();
+
+        let promoted = engine
+            .adoption_promote(
+                &AdoptionPromoteParams {
+                    project_id: Some("default".into()),
+                    pack_ref: "project/fast".into(),
+                    target_level: 3,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(promoted.current_level, AdoptionLevel::SelectiveAutoMerge);
+
+        let rolled_back = engine
+            .record_deployment_status(&yunta_protocol::methods::DeploymentStatusParams {
+                project_id: Some("default".into()),
+                environment: "prod".into(),
+                merge_sha: "def456".into(),
+                outcome: yunta_domain::cluster::DeploymentOutcome::RolledBack,
+            })
+            .unwrap();
+        assert_eq!(rolled_back.demoted_packs, 1);
+
+        let after = engine
+            .adoption_status(
+                &AdoptionStatusParams {
+                    project_id: Some("default".into()),
+                    pack_ref: Some("project/fast".into()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            after.current_level,
+            AdoptionLevel::FullEvidence,
+            "rollback demotion must immediately invalidate cached Level 3"
+        );
     }
 }

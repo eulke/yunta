@@ -857,19 +857,29 @@ pub struct LockedPack {
 }
 
 impl LockedPack {
-    /// Builds the canonical Ed25519 signature payload preventing cross-pack or cross-version replay.
+    /// Builds the RFC 8785 canonical JSON Ed25519 signature payload preventing
+    /// cross-pack, cross-version, or newline-delimited replay.
     pub fn canonical_signature_payload(&self, pack_ref: &PackRef) -> String {
+        #[derive(Serialize)]
+        struct CanonicalLockedPackPayload<'a> {
+            domain: &'static str,
+            pack_ref: &'a str,
+            version: &'a str,
+            origin: &'a str,
+            content_hash: &'a str,
+        }
         let origin_url = match &self.origin {
             PackOrigin::Git { url, .. } => url.as_str(),
             PackOrigin::Local { path } => path.as_str(),
         };
-        format!(
-            "{}\n{}\n{}\n{}",
-            pack_ref.as_str(),
-            self.version,
-            origin_url,
-            self.content_hash.as_str()
-        )
+        let payload = CanonicalLockedPackPayload {
+            domain: "yunta-pack-lock",
+            pack_ref: pack_ref.as_str(),
+            version: &self.version,
+            origin: origin_url,
+            content_hash: self.content_hash.as_str(),
+        };
+        serde_json_canonicalizer::to_string(&payload).unwrap_or_default()
     }
 }
 

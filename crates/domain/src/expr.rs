@@ -1485,23 +1485,7 @@ pub fn eval_fits(expr: &Expr, env: &dyn ValueEnv) -> Result<FitsOutcome, ExprErr
 
 /// Converts arbitrary text into lowercase ASCII kebab-case safe for git refs and paths.
 pub fn slugify(input: &str, max_len: usize) -> String {
-    let mut out = String::new();
-    let mut last_dash = true;
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-        if out.len() >= max_len && max_len > 0 {
-            break;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
+    let mut out = slug::slugify(input);
     if max_len > 0 && out.len() > max_len {
         out.truncate(max_len);
         while out.ends_with('-') {

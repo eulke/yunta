@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
 
 use crate::config::Config;
 use crate::document::{FindingSeverity, TokenTotals};
@@ -17,35 +18,6 @@ use crate::id::{
     DecisionId, Digest, FindingId, GateId, LeaseId, NodePath, OptionId, OutputName, ProjectId,
     RunId, Seq, SessionId, StepId, Timestamp, WorkflowName,
 };
-
-/// Serializes `BTreeMap<K, V>` with non-string keys (such as [`NoteKey`] or [`Seq`])
-/// as a deterministic sorted JSON array of `[key, value]` pairs so `RunState` snapshots
-/// round-trip cleanly through JSON.
-mod btree_entries_serde {
-    use std::collections::BTreeMap;
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<K, V, S>(map: &BTreeMap<K, V>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        K: Serialize,
-        V: Serialize,
-        S: Serializer,
-    {
-        let entries: Vec<(&K, &V)> = map.iter().collect();
-        entries.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, K, V, D>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
-    where
-        K: Deserialize<'de> + Ord,
-        V: Deserialize<'de>,
-        D: Deserializer<'de>,
-    {
-        let entries = Vec::<(K, V)>::deserialize(deserializer)?;
-        Ok(entries.into_iter().collect())
-    }
-}
 
 /// Folded per-node visit state derived strictly from the event log.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -67,6 +39,7 @@ pub struct NodeVisitState {
 }
 
 /// Open decision tracked in folded state until `decision_resolved`.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDecision {
     pub decision: DecisionId,
@@ -78,11 +51,12 @@ pub struct OpenDecision {
     pub expires_at: Option<Timestamp>,
     pub expiry_spent: bool,
     pub parked_session: Option<SessionId>,
-    #[serde(with = "btree_entries_serde")]
+    #[serde_as(as = "Vec<(_, _)>")]
     pub notes: BTreeMap<NoteKey, Digest>,
 }
 
 /// Complete deterministic run state derived purely by folding recorded events.
+#[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunState {
     pub run_id: Option<RunId>,
@@ -106,7 +80,7 @@ pub struct RunState {
     pub parked_sessions: BTreeMap<SessionId, DecisionId>,
     pub active_sessions: BTreeMap<SessionId, NodePath>,
     pub active_leases: BTreeSet<LeaseId>,
-    #[serde(with = "btree_entries_serde")]
+    #[serde_as(as = "Vec<(_, _)>")]
     pub deadlines: BTreeMap<Seq, (DeadlineKind, Timestamp)>,
     pub tokens: TokenTotals,
     pub grants: BTreeMap<String, u64>,

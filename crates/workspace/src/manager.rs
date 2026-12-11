@@ -362,14 +362,8 @@ impl WorkspaceManager {
         for path in modified_files.iter().chain(untracked_files.iter()) {
             let norm = path.trim_start_matches("./");
             let prefix_hit = protected_patterns.iter().any(|pat| {
-                let p = pat.trim_start_matches("./").trim_end_matches('/');
-                !p.is_empty()
-                    && !p.contains('*')
-                    && !p.contains('?')
-                    && !p.contains('[')
-                    && !p.contains('{')
-                    && !p.contains('}')
-                    && (norm == p || norm.starts_with(&format!("{p}/")))
+                let p = pat.trim().trim_start_matches("./").trim_end_matches('/');
+                !p.is_empty() && (norm == p || norm.starts_with(&format!("{p}/")))
             });
             let glob_hit = glob_set.as_ref().is_some_and(|gs| gs.is_match(norm));
             if prefix_hit || glob_hit {
@@ -439,7 +433,7 @@ impl WorkspaceManager {
             return Ok(report);
         }
         let mut leaves = Vec::new();
-        collect_worktree_leaves(&self.worktrees_root, 0, &mut leaves)?;
+        collect_worktree_leaves(&self.worktrees_root, &mut leaves)?;
         leaves.sort();
 
         for path in leaves {
@@ -502,28 +496,30 @@ fn sanitize_tree_label(label: &str) -> String {
         .collect()
 }
 
-fn collect_worktree_leaves(
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<PathBuf>,
-) -> Result<(), WorkspaceError> {
-    if depth > MAX_WORKTREE_GC_DEPTH {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_dir() {
+fn collect_worktree_leaves(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), WorkspaceError> {
+    let mut it = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .min_depth(1)
+        .max_depth(MAX_WORKTREE_GC_DEPTH + 1)
+        .into_iter();
+    while let Some(entry) = it.next() {
+        let entry = entry.map_err(|err| {
+            WorkspaceError::Io(
+                err.into_io_error()
+                    .unwrap_or_else(|| std::io::Error::other("walkdir error")),
+            )
+        })?;
+        if !entry.file_type().is_dir() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name().to_string_lossy();
         if name.starts_with('.') {
+            it.skip_current_dir();
             continue;
         }
-        if path.join(".git").exists() {
-            out.push(path);
-        } else if depth < MAX_WORKTREE_GC_DEPTH {
-            collect_worktree_leaves(&path, depth + 1, out)?;
+        if entry.path().join(".git").exists() {
+            out.push(entry.path().to_path_buf());
+            it.skip_current_dir();
         }
     }
     Ok(())
@@ -549,34 +545,7 @@ fn prune_empty_ancestors(mut cur: Option<&Path>, root: &Path) {
 }
 
 fn compile_protected_globs(patterns: &[String]) -> Option<globset::GlobSet> {
-    let mut builder = globset::GlobSetBuilder::new();
-    let mut added = false;
-    for raw in patterns {
-        let trimmed = raw.trim().trim_start_matches("./");
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(g) = globset::GlobBuilder::new(trimmed)
-            .literal_separator(true)
-            .build()
-        {
-            builder.add(g);
-            added = true;
-        }
-        let dir_glob = format!("{}/**", trimmed.trim_end_matches('/'));
-        if let Ok(g) = globset::GlobBuilder::new(&dir_glob)
-            .literal_separator(true)
-            .build()
-        {
-            builder.add(g);
-            added = true;
-        }
-    }
-    if added {
-        builder.build().ok()
-    } else {
-        None
-    }
+    yunta_domain::config::compile_protected_globs_best_effort(patterns)
 }
 
 fn read_fast_git_head(repo_root: &Path) -> Option<String> {
@@ -790,5 +759,42 @@ mod tests {
             "proof\n"
         );
         wm.remove_tree(&proof_tree.path).unwrap();
+    }
+
+    #[test]
+    fn audit_tree_keeps_valid_protected_globs_and_literal_brackets_when_one_glob_is_invalid() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo, dir.path().join("wt")).unwrap();
+        let base = wm.resolve_base(None).unwrap();
+        let tree = wm
+            .prepare_named_run_tree("r/audit-invalid-glob", &base, None)
+            .unwrap();
+        std::fs::write(tree.join("Cargo.lock"), "lock\n").unwrap();
+        std::fs::write(tree.join("[bracket].txt"), "literal\n").unwrap();
+
+        let audit = wm
+            .audit_tree(
+                &tree,
+                &base,
+                &[
+                    "[unclosed-glob".to_string(),
+                    "*.lock".to_string(),
+                    "[bracket].txt".to_string(),
+                ],
+            )
+            .unwrap();
+        assert!(
+            audit.touched_protected.contains(&"Cargo.lock".to_string()),
+            "valid glob `*.lock` must remain active alongside an invalid glob: {:?}",
+            audit.touched_protected
+        );
+        assert!(
+            audit
+                .touched_protected
+                .contains(&"[bracket].txt".to_string()),
+            "literal filename with brackets must still match protected paths: {:?}",
+            audit.touched_protected
+        );
+        wm.remove_tree(&tree).unwrap();
     }
 }

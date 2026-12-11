@@ -146,40 +146,15 @@ pub fn parse_slash_command(body: &str) -> Result<Option<GitHubSlashCommand>, Pro
     }
 }
 
-/// Parses a note address (`plan`, `1-2@plan`, `4-6@task:id:path`) into `(Part, Option<Passage>)`.
+/// Parses a note address (`plan`, `4-6@task:id:path`) into `(Part, Option<Passage>)`.
 pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
-    let (passage, part_str) = if let Some((range_str, rest)) = raw.split_once('@') {
-        let passage = parse_passage(range_str)?;
-        (Some(passage), rest)
-    } else {
-        (None, raw)
-    };
-    let part = Part::parse(part_str).map_err(|e| {
+    let (passage, part) = Passage::parse_address(raw).map_err(|e| {
         ProtocolError::invalid(
-            "invalid_part",
-            format!("invalid note part `{part_str}`: {e}"),
+            "invalid_note_address",
+            format!("invalid note address `{raw}`: {e}"),
         )
     })?;
     Ok((part, passage))
-}
-
-fn parse_passage(raw: &str) -> Result<Passage, ProtocolError> {
-    let (start_s, end_s) = match raw.split_once('-') {
-        Some((a, b)) => (a, b),
-        None => (raw, raw),
-    };
-    let start: u32 = start_s.parse().map_err(|_| {
-        ProtocolError::invalid(
-            "invalid_passage",
-            format!("invalid line number `{start_s}`"),
-        )
-    })?;
-    let end: u32 = end_s.parse().map_err(|_| {
-        ProtocolError::invalid("invalid_passage", format!("invalid line number `{end_s}`"))
-    })?;
-    Passage::new(start, end).map_err(|e| {
-        ProtocolError::invalid("invalid_passage", format!("invalid passage `{raw}`: {e}"))
-    })
 }
 
 /// GitHub bridge client talking to a Yunta server over HTTP (`Surface::Bridge`)

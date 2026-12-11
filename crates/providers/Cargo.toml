@@ -8,9 +8,12 @@ publish = false
 description = "Provider declarations and persistent bidirectional protocol drivers for Claude Code, Codex app-server, and ACP agents under OS confinement."
 
 [dependencies]
+futures-util.workspace = true
 globset.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shellexpand.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 yunta-domain.workspace = true

@@ -29,9 +29,9 @@ use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::methods::{
-    AckResult, AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView,
-    IngestionSubmitParams, IngestionSubmitResult, PackParams, Role, TokenCreateParams,
-    TokenPurpose, WorkflowCheckParams,
+    AckResult, AdoptionPromoteParams, AdoptionStatusParams, AdoptionStatusView, AuditExportPage,
+    AuditExportParams, IngestionSubmitParams, IngestionSubmitResult, PackParams, Role,
+    TokenCreateParams, TokenPurpose, WorkflowCheckParams,
 };
 use yunta_protocol::views::WorkflowCheckView;
 use yunta_server::dispatch::Dispatcher;
@@ -118,7 +118,7 @@ async fn setup_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String, Stri
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
-    let (_tmp, _dispatcher, _server, endpoint, token) = setup_server().await;
+    let (_tmp, dispatcher, _server, endpoint, token) = setup_server().await;
     let barrier = Arc::new(tokio::sync::Barrier::new(50));
 
     let mut handles = Vec::with_capacity(50);
@@ -168,19 +168,146 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
                 .expect("ingest submit");
             assert!(res.accepted);
             assert!(!res.deduplicated);
-            t0.elapsed().as_millis()
+            (t0.elapsed().as_millis(), res.run_id.expect("run_id"))
         }));
     }
 
     let mut latencies_ms = Vec::with_capacity(50);
+    let mut created_runs = Vec::with_capacity(50);
     for h in handles {
-        latencies_ms.push(h.await.expect("join"));
+        let (elapsed, run_id) = h.await.expect("join");
+        latencies_ms.push(elapsed);
+        created_runs.push(run_id);
     }
     latencies_ms.sort_unstable();
     let p95_ms = latencies_ms[47];
     assert!(
         p95_ms < 150,
         "ingestion.submit p95 latency was {p95_ms} ms (budget < 150 ms)"
+    );
+
+    // Verify all 50 runs, their `run_starters`, and all 50 `ingestion.submit` audit records
+    // are durably persisted in SQLite immediately after the burst returns.
+    let mut verifier = HttpClient::connect(&endpoint, &token, "bridge", "0.1.0", Surface::Bridge)
+        .await
+        .expect("connect verifier");
+    let audit: AuditExportPage = verifier
+        .call(
+            "audit.export",
+            &AuditExportParams {
+                since_seq: Some(0),
+                limit: Some(500),
+            },
+        )
+        .await
+        .expect("audit.export");
+    let submit_audits = audit
+        .records
+        .iter()
+        .filter(|r| r.method == "ingestion.submit" && r.allowed)
+        .count();
+    assert_eq!(
+        submit_audits, 50,
+        "all 50 ingestion.submit RPCs must be durably audited before returning"
+    );
+    {
+        let store_arc = dispatcher.engine().store_arc();
+        let store = store_arc.lock().unwrap();
+        for rid in &created_runs {
+            assert_eq!(
+                store.get_run_starter(rid.as_str()).unwrap().as_deref(),
+                Some("admin-tok"),
+                "each ingested run must durably record its starter in run_starters"
+            );
+            assert_eq!(
+                store.get_run_project(rid.as_str()).unwrap().as_deref(),
+                Some("default"),
+                "each ingested run must durably record its spend project in run_starters"
+            );
+        }
+    }
+
+    // Verify concurrent duplicate burst on a shared fingerprint deduplicates atomically:
+    // strictly 1 accepted run and 9 deduplicated hits referencing that same run_id.
+    let dup_barrier = Arc::new(tokio::sync::Barrier::new(10));
+    let mut dup_handles = Vec::with_capacity(10);
+    for i in 0..10usize {
+        let ep = endpoint.clone();
+        let tok = token.clone();
+        let bar = Arc::clone(&dup_barrier);
+        dup_handles.push(tokio::spawn(async move {
+            let mut client = HttpClient::connect(&ep, &tok, "bridge", "0.1.0", Surface::Bridge)
+                .await
+                .expect("connect dup");
+            let env = WorkItemEnvelope {
+                source: WorkItemSource::Github,
+                external_id: "acme/app#9999".into(),
+                fingerprint: WorkItemEnvelope::github_fingerprint("acme", "app", 9999),
+                idempotency_key: format!("gh-dup-{i}"),
+                target: WorkItemTarget {
+                    project_id: "default".into(),
+                    workflow: "fast".into(),
+                    priority: WorkItemPriority::Normal,
+                },
+                trigger_actor: WorkItemTriggerActor {
+                    external_account_id: "octocat".into(),
+                },
+                content_trust: ContentTrust::Internal,
+                payload: WorkItemPayload {
+                    title: "Duplicate burst issue".into(),
+                    body_markdown: "Concurrent webhook redelivery".into(),
+                    issue_type: Some("Bug".into()),
+                    labels: vec!["ai-ready".into()],
+                    acceptance_criteria: Vec::new(),
+                    artifacts: Vec::new(),
+                },
+                callback: None,
+            };
+            bar.wait().await;
+            client
+                .call::<_, IngestionSubmitResult>(
+                    "ingestion.submit",
+                    &IngestionSubmitParams {
+                        envelope: env,
+                        cooldown_ms: None,
+                    },
+                )
+                .await
+                .expect("dup submit")
+        }));
+    }
+    let mut dup_results = Vec::with_capacity(10);
+    for h in dup_handles {
+        dup_results.push(h.await.expect("dup join"));
+    }
+    let accepted: Vec<_> = dup_results.iter().filter(|r| r.accepted).collect();
+    let deduplicated: Vec<_> = dup_results.iter().filter(|r| r.deduplicated).collect();
+    assert_eq!(
+        accepted.len(),
+        1,
+        "exactly 1 request in a 10-way duplicate burst must be accepted"
+    );
+    assert_eq!(
+        deduplicated.len(),
+        9,
+        "remaining 9 requests must be deduplicated"
+    );
+    let canonical_run = accepted[0].run_id.as_ref().expect("accepted run_id");
+    for d in &deduplicated {
+        assert_eq!(
+            d.run_id.as_ref(),
+            Some(canonical_run),
+            "every deduplicated reply must reference the canonical run_id"
+        );
+    }
+    let max_occ = dup_results
+        .iter()
+        .map(|r| r.occurrence_count)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(
+        max_occ, 10,
+        "occurrence_count must reach 10 across 1 accepted + 9 deduplicated hits"
     );
 }
 

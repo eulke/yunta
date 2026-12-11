@@ -69,6 +69,10 @@ fn collect_pass_vars(config: &Config) -> BTreeMap<String, String> {
 
 /// Expands leading `~/` relative to the host's `$HOME`.
 pub fn expand_home_path(raw: &str, host_home: &Path) -> PathBuf {
+    let expanded = shellexpand::tilde_with_context(raw, || host_home.to_str());
+    if expanded.as_ref() != raw {
+        return PathBuf::from(expanded.as_ref());
+    }
     if let Some(rest) = raw.strip_prefix("~/") {
         host_home.join(rest)
     } else if raw == "~" {
@@ -169,7 +173,7 @@ pub(crate) fn expand_protected_paths_with_judges(
     if has_globs {
         if let Ok(gs) = glob_builder.build() {
             let mut matched = BTreeSet::new();
-            collect_matching_paths(tree, tree, &gs, &mut matched);
+            collect_matching_paths(tree, &gs, &mut matched);
             for path in matched {
                 if let Ok(rel) = path.strip_prefix(tree) {
                     let rel_s = rel.to_string_lossy().replace('\\', "/");
@@ -197,9 +201,8 @@ pub(crate) fn expand_protected_paths_with_judges(
 
 /// Resolves the host's `$HOME` directory.
 pub fn host_home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
@@ -258,36 +261,38 @@ pub fn expand_protected_paths(tree: &Path, patterns: &[String]) -> Vec<PathBuf> 
 
     if has_globs {
         if let Ok(gs) = glob_builder.build() {
-            collect_matching_paths(tree, tree, &gs, &mut out);
+            collect_matching_paths(tree, &gs, &mut out);
         }
     }
 
     out.into_iter().collect()
 }
 
-fn collect_matching_paths(
-    root: &Path,
-    dir: &Path,
-    globs: &globset::GlobSet,
-    out: &mut BTreeSet<PathBuf>,
-) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
+fn collect_matching_paths(root: &Path, globs: &globset::GlobSet, out: &mut BTreeSet<PathBuf>) {
+    let mut it = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter();
+    while let Some(entry_res) = it.next() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
         let name = entry.file_name();
         if name == ".git" || name == "target" || name == "node_modules" {
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
             continue;
         }
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        let path = entry.path();
         if let Ok(rel) = path.strip_prefix(root) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             if globs.is_match(&rel_s) {
-                out.insert(path.clone());
+                out.insert(path.to_path_buf());
             }
-        }
-        if path.is_dir() {
-            collect_matching_paths(root, &path, globs, out);
         }
     }
 }
@@ -1200,5 +1205,19 @@ mod tests {
             resolve_helper_binary_from(&fake_test_exe),
             Some(sibling_yunta)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expand_protected_paths_ignores_symlink_directory_loops() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(td.path().join("tests")).unwrap();
+        let target = td.path().join("tests/spec.rs");
+        std::fs::write(&target, "fn t() {}").unwrap();
+        std::os::unix::fs::symlink(td.path(), td.path().join("tests/self-loop")).unwrap();
+
+        let matched = expand_protected_paths(td.path(), &["tests/**/*.rs".to_string()]);
+        assert!(matched.contains(&target));
+        assert!(!matched.iter().any(|p| p.ends_with("self-loop")));
     }
 }

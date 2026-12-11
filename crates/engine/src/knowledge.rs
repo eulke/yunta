@@ -493,68 +493,95 @@ fn scan_source_dir(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let inherited = KnowledgeMetadata::default();
-    walk_knowledge_dir(root, root, spec, &inherited, &mut out)?;
+    walk_knowledge_dir(root, spec, &mut out)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
 fn walk_knowledge_dir(
     root: &Path,
-    dir: &Path,
     spec: &KnowledgeSourceSpec,
-    inherited: &KnowledgeMetadata,
     out: &mut Vec<KnowledgeDocument>,
 ) -> Result<(), ProtocolError> {
-    let meta = std::fs::symlink_metadata(dir).map_err(io_err)?;
-    if meta.file_type().is_symlink() {
+    let root_meta = std::fs::symlink_metadata(root).map_err(io_err)?;
+    if root_meta.file_type().is_symlink() {
         // Security boundary: symlinks inside knowledge sources are never followed.
         return Ok(());
     }
 
-    let mut folder_meta = inherited.clone();
-    let index_path = dir.join("_index.yaml");
-    if let Ok(idx_meta) = std::fs::symlink_metadata(&index_path) {
-        if !idx_meta.file_type().is_symlink() && idx_meta.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&index_path) {
-                let parsed = parse_index_yaml(&raw);
-                folder_meta = merge_metadata(&folder_meta, &parsed);
+    let mut dir_meta: BTreeMap<PathBuf, KnowledgeMetadata> = BTreeMap::new();
+    let mut it = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter();
+    while let Some(entry_res) = it.next() {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if err.depth() == 0 {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Internal,
+                        Some("io"),
+                        err.to_string(),
+                    ));
+                }
+                continue;
+            }
+        };
+        let path = entry.path();
+        // Security boundary: symlinks inside knowledge sources are never followed.
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        if entry.depth() > 0 {
+            let Some(name) = entry.file_name().to_str() else {
+                if entry.file_type().is_dir() {
+                    it.skip_current_dir();
+                }
+                continue;
+            };
+            if name == ".git" {
+                if entry.file_type().is_dir() {
+                    it.skip_current_dir();
+                }
+                continue;
+            }
+            if name == "_index.yaml" {
+                continue;
             }
         }
-    }
-
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(io_err)?
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-
-    for path in entries {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        if entry.file_type().is_dir() {
+            let parent_meta = path
+                .parent()
+                .and_then(|p| dir_meta.get(p))
+                .cloned()
+                .unwrap_or_default();
+            let mut folder_meta = parent_meta;
+            let index_path = path.join("_index.yaml");
+            if let Ok(idx_meta) = std::fs::symlink_metadata(&index_path) {
+                if !idx_meta.file_type().is_symlink() && idx_meta.is_file() {
+                    if let Ok(raw) = std::fs::read_to_string(&index_path) {
+                        let parsed = parse_index_yaml(&raw);
+                        folder_meta = merge_metadata(&folder_meta, &parsed);
+                    }
+                }
+            }
+            dir_meta.insert(path.to_path_buf(), folder_meta);
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(entry_meta) = entry.metadata() else {
             continue;
         };
-        if name == ".git" || name == "_index.yaml" {
+        if entry_meta.len() > MAX_KNOWLEDGE_FILE_BYTES {
             continue;
         }
-        let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        // Security boundary: reject symlinks cleanly.
-        if entry_meta.file_type().is_symlink() {
+        if !is_text_knowledge_extension(path) {
             continue;
         }
-        if entry_meta.is_dir() {
-            walk_knowledge_dir(root, &path, spec, &folder_meta, out)?;
-            continue;
-        }
-        if !entry_meta.is_file() || entry_meta.len() > MAX_KNOWLEDGE_FILE_BYTES {
-            continue;
-        }
-        if !is_text_knowledge_extension(&path) {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
         // Security & quality boundary: reject binary files containing NUL bytes or non-UTF-8.
@@ -565,11 +592,16 @@ fn walk_knowledge_dir(
             continue;
         };
 
+        let folder_meta = path
+            .parent()
+            .and_then(|p| dir_meta.get(p))
+            .cloned()
+            .unwrap_or_default();
         let (fm, body) = parse_frontmatter(&raw_text);
         let merged_meta = merge_metadata(&folder_meta, &fm);
         let rel = path
             .strip_prefix(root)
-            .unwrap_or(&path)
+            .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
 
@@ -597,17 +629,31 @@ fn merge_metadata(parent: &KnowledgeMetadata, child: &KnowledgeMetadata) -> Know
     for (k, v) in &child.applies_when {
         applies_when.insert(k.clone(), v.clone());
     }
-    let visibility = if child.visibility == KnowledgeVisibility::AllowedProjects
-        || parent.visibility == KnowledgeVisibility::AllowedProjects
-    {
-        KnowledgeVisibility::AllowedProjects
-    } else {
-        KnowledgeVisibility::AllAuthorized
-    };
-    let allowed_projects = if !child.allowed_projects.is_empty() {
-        child.allowed_projects.clone()
-    } else {
-        parent.allowed_projects.clone()
+    let (visibility, allowed_projects) = match (parent.visibility, child.visibility) {
+        (KnowledgeVisibility::AllAuthorized, KnowledgeVisibility::AllAuthorized) => {
+            (KnowledgeVisibility::AllAuthorized, Vec::new())
+        }
+        (KnowledgeVisibility::AllowedProjects, KnowledgeVisibility::AllAuthorized) => {
+            if child.allowed_projects.is_empty() {
+                (
+                    KnowledgeVisibility::AllowedProjects,
+                    parent.allowed_projects.clone(),
+                )
+            } else {
+                (
+                    KnowledgeVisibility::AllowedProjects,
+                    narrow_allowed_projects(&parent.allowed_projects, &child.allowed_projects),
+                )
+            }
+        }
+        (KnowledgeVisibility::AllAuthorized, KnowledgeVisibility::AllowedProjects) => (
+            KnowledgeVisibility::AllowedProjects,
+            child.allowed_projects.clone(),
+        ),
+        (KnowledgeVisibility::AllowedProjects, KnowledgeVisibility::AllowedProjects) => (
+            KnowledgeVisibility::AllowedProjects,
+            narrow_allowed_projects(&parent.allowed_projects, &child.allowed_projects),
+        ),
     };
     KnowledgeMetadata {
         mode: child.mode.or(parent.mode),
@@ -616,6 +662,26 @@ fn merge_metadata(parent: &KnowledgeMetadata, child: &KnowledgeMetadata) -> Know
         area: child.area.clone().or_else(|| parent.area.clone()),
         applies_when,
     }
+}
+
+fn narrow_allowed_projects(parent: &[String], child: &[String]) -> Vec<String> {
+    use yunta_domain::knowledge::project_matches;
+
+    if parent.is_empty() || child.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for c in child {
+        if parent.iter().any(|p| project_matches(p, c)) && !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    for p in parent {
+        if child.iter().any(|c| project_matches(c, p)) && !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
 }
 
 fn is_text_knowledge_extension(path: &Path) -> bool {
@@ -700,4 +766,60 @@ fn lock_err() -> ProtocolError {
         Some("lock"),
         "knowledge registry lock poisoned",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_metadata_preserves_fail_closed_child_and_narrows_allowed_projects() {
+        let parent = KnowledgeMetadata {
+            mode: None,
+            visibility: KnowledgeVisibility::AllowedProjects,
+            allowed_projects: vec!["acme/finance".into(), "acme/ops".into()],
+            applies_when: BTreeMap::new(),
+            area: None,
+        };
+        // Malformed / fail-closed child MUST stay denied (`allowed_projects: []`).
+        let fail_closed_child = KnowledgeMetadata {
+            mode: None,
+            visibility: KnowledgeVisibility::AllowedProjects,
+            allowed_projects: Vec::new(),
+            applies_when: BTreeMap::new(),
+            area: None,
+        };
+        let merged_closed = merge_metadata(&parent, &fail_closed_child);
+        assert_eq!(
+            merged_closed.visibility,
+            KnowledgeVisibility::AllowedProjects
+        );
+        assert!(merged_closed.allowed_projects.is_empty());
+
+        // Disjoint child cannot widen parent allowlist.
+        let disjoint_child = KnowledgeMetadata {
+            mode: None,
+            visibility: KnowledgeVisibility::AllowedProjects,
+            allowed_projects: vec!["acme/marketing".into()],
+            applies_when: BTreeMap::new(),
+            area: None,
+        };
+        let merged_disjoint = merge_metadata(&parent, &disjoint_child);
+        assert_eq!(
+            merged_disjoint.visibility,
+            KnowledgeVisibility::AllowedProjects
+        );
+        assert!(merged_disjoint.allowed_projects.is_empty());
+
+        // Narrowing subset succeeds.
+        let subset_child = KnowledgeMetadata {
+            mode: None,
+            visibility: KnowledgeVisibility::AllowedProjects,
+            allowed_projects: vec!["acme/finance".into()],
+            applies_when: BTreeMap::new(),
+            area: None,
+        };
+        let merged_subset = merge_metadata(&parent, &subset_child);
+        assert_eq!(merged_subset.allowed_projects, vec!["acme/finance"]);
+    }
 }

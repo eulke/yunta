@@ -1,11 +1,10 @@
 //! Provider runtime port, session control handle, event stream, policy broker,
 //! and error classification shared by all protocol drivers.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+pub use futures_util::future::BoxFuture;
 use globset::GlobSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -19,9 +18,6 @@ use crate::declaration::{CapabilitySet, DegradedCapability, ProviderDeclaration,
 use crate::skills::{
     compile_protected_globs, compile_writable_globs, verify_write_target_full, SkillSpec,
 };
-
-/// Heap-allocated [`Future`] returned by object-safe [`ProviderRuntime`] and [`SessionControl`] methods.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Error returned by a provider driver when opening or driving a session.
 #[derive(Debug, Error)]

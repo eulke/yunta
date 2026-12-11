@@ -201,11 +201,24 @@ pub fn check_learning_proposal_guard(
             requires_human_judge_review = true;
         }
 
-        // Strict rule: never alter `applies_when` or `visibility` on any existing required-source doc.
+        // Strict rule: never alter `applies_when`, `visibility`, or `allowed_projects`
+        // (or corrupt frontmatter) on any existing required-source doc.
         if ch.is_required_source_doc && !ch.before.is_empty() {
-            let before_sel = extract_selector_lines(&ch.before);
-            let after_sel = extract_selector_lines(&ch.after);
-            if before_sel != after_sel {
+            let before_meta = crate::knowledge::parse_frontmatter(&ch.before).0;
+            let Ok((after_meta, _)) = crate::knowledge::parse_frontmatter_checked(&ch.after) else {
+                return Err(LearningGuardError::RequiredSourceSelectorChanged(
+                    ch.path.clone(),
+                ));
+            };
+            if (
+                before_meta.visibility,
+                &before_meta.allowed_projects,
+                &before_meta.applies_when,
+            ) != (
+                after_meta.visibility,
+                &after_meta.allowed_projects,
+                &after_meta.applies_when,
+            ) {
                 return Err(LearningGuardError::RequiredSourceSelectorChanged(
                     ch.path.clone(),
                 ));
@@ -223,26 +236,60 @@ pub fn check_learning_proposal_guard(
     })
 }
 
-fn extract_selector_lines(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_applies = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("visibility:") {
-            out.push(trimmed.to_string());
-            in_applies = false;
-        } else if trimmed == "applies_when:" || trimmed.starts_with("applies_when:") {
-            out.push(trimmed.to_string());
-            in_applies = true;
-        } else if in_applies {
-            if line.starts_with(' ') || line.starts_with('\t') {
-                out.push(trimmed.to_string());
-            } else {
-                in_applies = false;
+fn parse_yaml_value(raw: &str) -> Result<serde_json::Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    serde_saphyr::from_str::<serde_json::Value>(raw).map_err(|e| e.to_string())
+}
+
+fn collect_key_values<'a>(
+    val: &'a serde_json::Value,
+    target_key: &str,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                if k == target_key {
+                    out.push(v);
+                }
+                collect_key_values(v, target_key, out);
             }
         }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_key_values(item, target_key, out);
+            }
+        }
+        _ => {}
     }
-    out
+}
+
+fn count_kv(val: &serde_json::Value, key: &str, expected: &serde_json::Value) -> usize {
+    let mut matches = Vec::new();
+    collect_key_values(val, key, &mut matches);
+    matches.into_iter().filter(|v| *v == expected).count()
+}
+
+fn flatten_control_items(val: &serde_json::Value) -> Vec<String> {
+    match val {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|i| serde_json_canonicalizer::to_string(i).unwrap_or_default())
+            .collect(),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{k}={}",
+                    serde_json_canonicalizer::to_string(v).unwrap_or_default()
+                )
+            })
+            .collect(),
+        serde_json::Value::Null => Vec::new(),
+        other => vec![serde_json_canonicalizer::to_string(other).unwrap_or_default()],
+    }
 }
 
 fn check_yaml_not_weakened(
@@ -250,89 +297,89 @@ fn check_yaml_not_weakened(
     before: &str,
     after: &str,
 ) -> Result<(), LearningGuardError> {
-    // 1. Existing commands.*, guards, silencers, and required_sources lines cannot disappear or shrink.
+    let before_doc = parse_yaml_value(before).map_err(|_| LearningGuardError::WeakenedControl {
+        path: path.to_string(),
+        key: "invalid_before_yaml".to_string(),
+    })?;
+    let after_doc = parse_yaml_value(after).map_err(|_| LearningGuardError::WeakenedControl {
+        path: path.to_string(),
+        key: "invalid_yaml".to_string(),
+    })?;
+
+    // 1. Existing control keys cannot disappear or drop occurrences across block or flow YAML.
     for key in [
-        "guards:",
-        "silencers:",
-        "required_sources:",
-        "commands:",
-        "no_self_approval:",
-        "packs_require_signature:",
+        "guards",
+        "silencers",
+        "required_sources",
+        "commands",
+        "no_self_approval",
+        "packs_require_signature",
     ] {
-        let before_count = before.lines().filter(|l| l.trim().starts_with(key)).count();
-        let after_count = after.lines().filter(|l| l.trim().starts_with(key)).count();
-        if after_count < before_count {
+        let mut before_vals = Vec::new();
+        let mut after_vals = Vec::new();
+        collect_key_values(&before_doc, key, &mut before_vals);
+        collect_key_values(&after_doc, key, &mut after_vals);
+        if after_vals.len() < before_vals.len() {
             return Err(LearningGuardError::WeakenedControl {
                 path: path.to_string(),
-                key: key.trim_end_matches(':').to_string(),
+                key: key.to_string(),
             });
         }
     }
 
-    // 2. Forbid flipping strict booleans to false or widening network/permissions/adoption.
-    for forbidden_after in [
-        "network: open",
-        "permissions: edit",
-        "no_self_approval: false",
-        "packs_require_signature: false",
-        "direct_push: true",
-    ] {
-        if after.contains(forbidden_after) && !before.contains(forbidden_after) {
+    // 2. Forbid flipping strict booleans or widening network/permissions/direct_push.
+    let forbidden: [(&str, serde_json::Value, &str); 5] = [
+        ("network", serde_json::json!("open"), "network: open"),
+        (
+            "permissions",
+            serde_json::json!("edit"),
+            "permissions: edit",
+        ),
+        (
+            "no_self_approval",
+            serde_json::json!(false),
+            "no_self_approval: false",
+        ),
+        (
+            "packs_require_signature",
+            serde_json::json!(false),
+            "packs_require_signature: false",
+        ),
+        ("direct_push", serde_json::json!(true), "direct_push: true"),
+    ];
+    for (key, bad_val, label) in forbidden {
+        if count_kv(&after_doc, key, &bad_val) > count_kv(&before_doc, key, &bad_val) {
             return Err(LearningGuardError::WeakenedControl {
                 path: path.to_string(),
-                key: forbidden_after.to_string(),
+                key: label.to_string(),
             });
         }
     }
 
-    // 3. Forbid removing any line under `guards:` or `commands:`.
-    let before_guards = extract_section_items(before, "guards:");
-    let after_guards = extract_section_items(after, "guards:");
-    for item in &before_guards {
-        if !after_guards.contains(item) {
-            return Err(LearningGuardError::WeakenedControl {
-                path: path.to_string(),
-                key: format!("guards ({item})"),
-            });
-        }
-    }
-    let before_cmds = extract_section_items(before, "commands:");
-    let after_cmds = extract_section_items(after, "commands:");
-    for item in &before_cmds {
-        if !after_cmds.contains(item) {
-            return Err(LearningGuardError::WeakenedControl {
-                path: path.to_string(),
-                key: format!("commands ({item})"),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn extract_section_items(yaml: &str, header: &str) -> Vec<String> {
-    let mut items = Vec::new();
-    let mut active = false;
-    let mut header_indent = 0usize;
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-        if trimmed == header {
-            active = true;
-            header_indent = indent;
-            continue;
-        }
-        if active {
-            if indent > header_indent {
-                items.push(trimmed.to_string());
-            } else {
-                active = false;
+    // 3. Forbid removing any element from `guards`, `commands`, `silencers`, or `required_sources`.
+    for section in ["guards", "commands", "silencers", "required_sources"] {
+        let mut before_vals = Vec::new();
+        let mut after_vals = Vec::new();
+        collect_key_values(&before_doc, section, &mut before_vals);
+        collect_key_values(&after_doc, section, &mut after_vals);
+        let before_items: Vec<String> = before_vals
+            .into_iter()
+            .flat_map(flatten_control_items)
+            .collect();
+        let after_items: Vec<String> = after_vals
+            .into_iter()
+            .flat_map(flatten_control_items)
+            .collect();
+        for item in &before_items {
+            if !after_items.contains(item) {
+                return Err(LearningGuardError::WeakenedControl {
+                    path: path.to_string(),
+                    key: format!("{section} ({item})"),
+                });
             }
         }
     }
-    items
+    Ok(())
 }
 
 #[cfg(test)]
@@ -372,5 +419,45 @@ mod tests {
         };
         let verdict = check_learning_proposal_guard(&[valid_rule]).unwrap();
         assert!(!verdict.requires_human_judge_review);
+
+        // Multi-node workflow widening a second node to `permissions: edit` must fail even when
+        // another node already had `permissions: edit`.
+        let widen_second_node = ProposedFileChange {
+            path: ".yunta/workflows/build.yaml".into(),
+            before: "nodes: { review: { permissions: read }, fix: { permissions: edit } }\n".into(),
+            after: "nodes: { review: { permissions: edit }, fix: { permissions: edit } }\n".into(),
+            is_required_source_doc: false,
+        };
+        assert!(check_learning_proposal_guard(&[widen_second_node]).is_err());
+
+        // Altering `allowed_projects` on a required-source doc must fail.
+        let widen_projects = ProposedFileChange {
+            path: "security/pay.md".into(),
+            before: "---\nvisibility: allowed_projects\nallowed_projects: [acme/pay]\n---\nBody\n"
+                .into(),
+            after: "---\nvisibility: allowed_projects\nallowed_projects: [acme/*]\n---\nBody\n"
+                .into(),
+            is_required_source_doc: true,
+        };
+        assert_eq!(
+            check_learning_proposal_guard(&[widen_projects]),
+            Err(LearningGuardError::RequiredSourceSelectorChanged(
+                "security/pay.md".into()
+            ))
+        );
+
+        // Corrupting `after` frontmatter on a required-source doc must also fail.
+        let corrupt_frontmatter = ProposedFileChange {
+            path: "security/pay.md".into(),
+            before: "---\nvisibility: allowed_projects\nallowed_projects: []\n---\nBody\n".into(),
+            after: "---\nvisibility: [unclosed\n---\nBody\n".into(),
+            is_required_source_doc: true,
+        };
+        assert_eq!(
+            check_learning_proposal_guard(&[corrupt_frontmatter]),
+            Err(LearningGuardError::RequiredSourceSelectorChanged(
+                "security/pay.md".into()
+            ))
+        );
     }
 }

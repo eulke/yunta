@@ -412,8 +412,9 @@ pub fn verify_locked_pack_signature(
     let Some(pk_hex) = publisher_keys.get(publisher) else {
         return Err(PackSignatureError::UnknownPublisher(publisher.to_string()));
     };
-    let pk_bytes = decode_hex_32(pk_hex)
-        .ok_or_else(|| PackSignatureError::InvalidPublicKey(publisher.to_string()))?;
+    let mut pk_bytes = [0u8; 32];
+    const_hex::decode_to_slice(pk_hex, &mut pk_bytes)
+        .map_err(|_| PackSignatureError::InvalidPublicKey(publisher.to_string()))?;
     let pk = PublicKey::from_slice(&pk_bytes)
         .map_err(|_| PackSignatureError::InvalidPublicKey(publisher.to_string()))?;
     let sig_bytes = URL_SAFE_NO_PAD
@@ -460,31 +461,6 @@ pub fn validate_adoption_level_2_tasks(
 fn is_doc_only_scope_pattern(pattern: &str) -> bool {
     let norm = pattern.trim().trim_start_matches("./");
     norm.ends_with(".md") || norm.starts_with("docs/") || norm == "docs"
-}
-
-fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(*bytes.get(i * 2)?)?;
-        let lo = hex_nibble(*bytes.get(i * 2 + 1)?)?;
-        if let Some(slot) = out.get_mut(i) {
-            *slot = (hi << 4) | lo;
-        }
-    }
-    Some(out)
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

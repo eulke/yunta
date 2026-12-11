@@ -526,6 +526,71 @@ pub struct OpenGateRequest<'a> {
     pub discarded_auto: Option<String>,
 }
 
+/// Builds the deterministic event sequence for opening a gate node (and resolving/finishing it
+/// inline when `auto_answer` applies). Returns `(events, waited)` where `waited` is `true` when
+/// the run must pause for a decision.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_open_gate_events(
+    dec_id: yunta_domain::id::DecisionId,
+    actor: &Actor,
+    node: NodePath,
+    visit: u32,
+    base_commit: String,
+    diff_digest: Option<Digest>,
+    menu: Vec<DecisionOption>,
+    auto_answer: Option<(OptionId, DecisionResolutionHow)>,
+    discarded_auto: Option<String>,
+) -> (Vec<(Actor, EventBody)>, bool) {
+    let mut batch = Vec::with_capacity(if auto_answer.is_some() { 4 } else { 2 });
+    batch.push((
+        Actor::engine(),
+        EventBody::NodeStarted {
+            node: node.clone(),
+            visit,
+            base_commit: base_commit.clone(),
+            reads: Vec::new(),
+            owed_by_route: None,
+            run_changed_digest: diff_digest,
+        },
+    ));
+    batch.push((
+        Actor::engine(),
+        EventBody::DecisionOpened {
+            decision: dec_id.clone(),
+            decision_kind: DecisionKind::Gate,
+            node: node.clone(),
+            menu,
+            commit: Some(base_commit),
+            expires_at: None,
+            parked_session: None,
+            discarded_auto,
+        },
+    ));
+    let waited = if let Some((opt, how)) = auto_answer {
+        batch.push((
+            actor.clone(),
+            EventBody::DecisionResolved {
+                decision: dec_id,
+                option: opt,
+                text: None,
+                how,
+            },
+        ));
+        batch.push((
+            Actor::engine(),
+            EventBody::NodeFinished {
+                node,
+                visit,
+                outputs: BTreeMap::new(),
+            },
+        ));
+        false
+    } else {
+        true
+    };
+    (batch, waited)
+}
+
 /// Executes `Step::OpenGate`, capturing and storing the unified diff snapshot for
 /// `changes:<path>` line notes before opening the gate decision.
 pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bool, ProtocolError> {
@@ -540,80 +605,46 @@ pub fn execute_open_gate(engine: &Engine, req: OpenGateRequest<'_>) -> Result<bo
         discarded_auto,
     } = req;
     let base_commit = state.head_commit.clone();
-    let tree = engine.resolve_tree_for_run(run_id);
-    let diff_digest = if (state.has_changes() || engine.run_worktree_path(run_id).is_some())
-        && tree.is_dir()
-        && tree.join(".git").exists()
-        && !state.base_sha.is_empty()
-    {
-        engine
-            .workspace()
-            .git()
-            .diff_unified(&tree, &state.base_sha, None)
-            .ok()
-            .filter(|d| !d.trim().is_empty())
-            .and_then(|unified| {
-                let parsed = parse_unified_diff_lines(&unified);
-                let raw = serde_json::to_vec(&parsed).ok()?;
-                engine.blobs().put(&raw, MAX_STORED_OUTPUT_BYTES).ok()
-            })
+    let diff_digest = if state.last_seq > 1 || state.has_changes() {
+        let worktree = engine.run_worktree_path(run_id);
+        let tree = worktree.as_deref().unwrap_or_else(|| engine.project_root());
+        if (state.has_changes() || worktree.is_some())
+            && tree.is_dir()
+            && tree.join(".git").exists()
+            && !state.base_sha.is_empty()
+        {
+            engine
+                .workspace()
+                .git()
+                .diff_unified(tree, &state.base_sha, None)
+                .ok()
+                .filter(|d| !d.trim().is_empty())
+                .and_then(|unified| {
+                    let parsed = parse_unified_diff_lines(&unified);
+                    let raw = serde_json::to_vec(&parsed).ok()?;
+                    engine.blobs().put(&raw, MAX_STORED_OUTPUT_BYTES).ok()
+                })
+        } else {
+            None
+        }
     } else {
         None
     };
 
-    engine.append_next_event(
-        run_id,
-        Actor::engine(),
-        EventBody::NodeStarted {
-            node: node.clone(),
-            visit,
-            base_commit: base_commit.clone(),
-            reads: Vec::new(),
-            owed_by_route: None,
-            run_changed_digest: diff_digest,
-        },
-    )?;
-
     let dec_id = engine.next_decision_id();
-    engine.append_next_event(
-        run_id,
-        Actor::engine(),
-        EventBody::DecisionOpened {
-            decision: dec_id.clone(),
-            decision_kind: DecisionKind::Gate,
-            node: node.clone(),
-            menu,
-            commit: Some(base_commit),
-            expires_at: None,
-            parked_session: None,
-            discarded_auto,
-        },
-    )?;
-
-    if let Some((opt, how)) = auto_answer {
-        engine.append_next_event(
-            run_id,
-            actor.clone(),
-            EventBody::DecisionResolved {
-                decision: dec_id,
-                option: opt,
-                text: None,
-                how,
-            },
-        )?;
-        engine.append_next_event(
-            run_id,
-            Actor::engine(),
-            EventBody::NodeFinished {
-                node,
-                visit,
-                outputs: BTreeMap::new(),
-            },
-        )?;
-        Ok(false)
-    } else {
-        Ok(true)
-    }
+    let (batch, waited) = build_open_gate_events(
+        dec_id,
+        actor,
+        node,
+        visit,
+        base_commit,
+        diff_digest,
+        menu,
+        auto_answer,
+        discarded_auto,
+    );
+    engine.append_next_events(run_id, batch)?;
+    Ok(waited)
 }
 
 /// Parameters for [`execute_delivery_judge`].
@@ -1353,39 +1384,38 @@ pub fn evaluate_gone_criterion(tree: &Path, needle: &str, in_glob: &str) -> bool
         .ok()
         .map(|g| g.compile_matcher());
 
-    fn walk(root: &Path, dir: &Path, needle: &str, matcher: Option<&globset::GlobMatcher>) -> bool {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return false;
+    let mut it = walkdir::WalkDir::new(tree)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter();
+    while let Some(entry_res) = it.next() {
+        let Ok(entry) = entry_res else {
+            continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            if name == ".git" || name == ".yunta" {
-                continue;
+        let name = entry.file_name();
+        if name == ".git" || name == ".yunta" {
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
             }
-            if path.is_dir() {
-                if walk(root, &path, needle, matcher) {
-                    return true;
-                }
-            } else if path.is_file() {
-                let rel = path
-                    .strip_prefix(root)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                let matches = matcher.is_none_or(|m| m.is_match(&rel));
-                if matches {
-                    if let Ok(content) = std::fs::read_to_string(&path) {
-                        if content.contains(needle) {
-                            return true;
-                        }
+            continue;
+        }
+        if entry.file_type().is_file() {
+            let rel = entry
+                .path()
+                .strip_prefix(tree)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let matches = matcher.as_ref().is_none_or(|m| m.is_match(&rel));
+            if matches {
+                if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                    if content.contains(needle) {
+                        return true;
                     }
                 }
             }
         }
-        false
     }
-
-    walk(tree, tree, needle, matcher.as_ref())
+    false
 }
 
 fn collect_delivery_checks(

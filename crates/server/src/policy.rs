@@ -646,7 +646,7 @@ fn load_from_file_or_data_dir(data_dir: &Path) -> Result<[u8; SIGNING_SEED_BYTES
     })?;
 
     let seed = random_signing_seed()?;
-    let encoded = format!("{}\n", encode_hex(&seed));
+    let encoded = format!("{}\n", const_hex::encode(seed));
     match write_signing_key_atomic(data_dir, &key_path, encoded.as_bytes()) {
         Ok(()) => Ok(seed),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -680,38 +680,20 @@ fn read_persisted_signing_key(key_path: &Path) -> Result<[u8; SIGNING_SEED_BYTES
 }
 
 fn write_signing_key_atomic(data_dir: &Path, key_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut nonce = [0u8; 8];
-    getrandom::fill(&mut nonce).map_err(|err| {
-        std::io::Error::other(format!("cannot generate temp filename nonce: {err}"))
-    })?;
-    let tmp_path = data_dir.join(format!(
-        "{SIGNING_KEY_FILENAME}.tmp.{}.{}",
-        std::process::id(),
-        encode_hex(&nonce)
-    ));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
+    let prefix = format!("{SIGNING_KEY_FILENAME}.tmp.");
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(&prefix);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(SIGNING_KEY_FILE_MODE);
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(SIGNING_KEY_FILE_MODE));
     }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        // best-effort: remove partially written temporary key file on error.
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+    let mut tmp = builder.tempfile_in(data_dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
     // Atomically publish only if `key_path` does not yet exist; never expose a 0-byte key file.
-    let link_res = std::fs::hard_link(&tmp_path, key_path);
-    // best-effort: always remove staging temp path after hard_link completes.
-    let _ = std::fs::remove_file(&tmp_path);
-    link_res
+    tmp.persist_noclobber(key_path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 fn random_signing_seed() -> Result<[u8; SIGNING_SEED_BYTES], ProtocolError> {
@@ -728,7 +710,8 @@ fn random_signing_seed() -> Result<[u8; SIGNING_SEED_BYTES], ProtocolError> {
 
 fn parse_signing_seed_text(text: &str) -> Option<[u8; SIGNING_SEED_BYTES]> {
     let trimmed = text.trim();
-    if let Some(hex_bytes) = decode_hex_32(trimmed) {
+    let mut hex_bytes = [0u8; SIGNING_SEED_BYTES];
+    if const_hex::decode_to_slice(trimmed, &mut hex_bytes).is_ok() {
         return Some(hex_bytes);
     }
     for bytes in [
@@ -761,37 +744,6 @@ fn parse_signing_seed_file(raw: &[u8]) -> Option<[u8; SIGNING_SEED_BYTES]> {
     None
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
-fn decode_hex_32(text: &str) -> Option<[u8; SIGNING_SEED_BYTES]> {
-    if text.len() != SIGNING_SEED_BYTES * 2 {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let mut out = [0u8; SIGNING_SEED_BYTES];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = from_hex_nibble(*bytes.get(idx * 2)?)?;
-        let lo = from_hex_nibble(*bytes.get(idx * 2 + 1)?)?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-fn from_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,7 +751,7 @@ mod tests {
     #[test]
     fn signing_seed_text_parser_accepts_hex_and_base64_and_rejects_32_char_ascii_typo() {
         let seed = [0x42u8; 32];
-        let hex = encode_hex(&seed);
+        let hex = const_hex::encode(seed);
         assert_eq!(parse_signing_seed_text(&hex), Some(seed));
 
         let b64_url = URL_SAFE_NO_PAD.encode(seed);

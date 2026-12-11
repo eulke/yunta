@@ -8,15 +8,27 @@ publish = false
 description = "Core workflow execution engine: event-sourced run lifecycle, notes routing and round diffs, tasks integration, run-tool socket server, packs, workflow CAS save, and RunView/DecisionView projections."
 
 [dependencies]
+const-hex.workspace = true
+directories.workspace = true
+futures-util.workspace = true
 globset.workspace = true
+httpdate.workspace = true
+jiff.workspace = true
+reflink-copy.workspace = true
 regex.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
+semver.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+shellexpand.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+walkdir.workspace = true
+which.workspace = true
 yunta-contract.workspace = true
 yunta-domain.workspace = true
 yunta-exec.workspace = true
@@ -28,7 +40,6 @@ yunta-store.workspace = true
 yunta-workspace.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 yunta-testkit.workspace = true
 
 [lints]

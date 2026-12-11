@@ -1817,65 +1817,80 @@ fn parse_source_ids_opt(
 /// Renders a valid starter workflow skeleton for `yunta new <name> --shape <shape>`.
 ///
 /// Single source of truth shared across CLI, engine, and tests.
+fn yaml_scalar(text: &str) -> String {
+    serde_saphyr::to_string(&text)
+        .map(|s| s.trim_end().to_string())
+        .unwrap_or_else(|_| serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string()))
+}
+
 #[must_use]
 pub fn workflow_skeleton(name: &str, shape: &str) -> String {
     match shape {
-        "lint-fix" => format!(
-            "version: 1\n\
-             description: Run check and fix failures ({name}).\n\
-             defaults:\n\
-             \x20 runner: builder\n\
-             \x20 on_failure: {{ \"*\": ask }}\n\
-             nodes:\n\
-             \x20 check:\n\
-             \x20   kind: command\n\
-             \x20   run: test\n\
-             \x20   on_failure:\n\
-             \x20     command: {{ to: fix, max: 3 }}\n\
-             \x20 fix:\n\
-             \x20   kind: agent\n\
-             \x20   standby: true\n\
-             \x20   permissions: edit\n\
-             \x20   scope: tree\n\
-             \x20   prompt: Fix the failing check.\n"
-        ),
-        "tasks" => format!(
-            "version: 1\n\
-             description: Plan, approve, and execute tasks ({name}).\n\
-             defaults:\n\
-             \x20 runner: builder\n\
-             \x20 on_failure: {{ \"*\": ask }}\n\
-             nodes:\n\
-             \x20 plan:\n\
-             \x20   kind: agent\n\
-             \x20   prompt: Write a verified task plan.\n\
-             \x20   outputs:\n\
-             \x20     tasks: tasks\n\
-             \x20 approve:\n\
-             \x20   kind: gate\n\
-             \x20   shows: [nodes.plan.tasks]\n\
-             \x20   options:\n\
-             \x20     - {{ id: approve, label: Approve plan }}\n\
-             \x20     - {{ id: adjust, label: Adjust plan, to: plan, max: 3 }}\n\
-             \x20 implement:\n\
-             \x20   kind: tasks\n\
-             \x20   plan: nodes.plan.tasks\n\
-             \x20   after: [approve]\n\
-             \x20   prompt: Implement the assigned task.\n"
-        ),
-        _ => format!(
-            "version: 1\n\
-             description: Single-node workflow ({name}).\n\
-             defaults:\n\
-             \x20 runner: builder\n\
-             \x20 on_failure: {{ \"*\": ask }}\n\
-             nodes:\n\
-             \x20 work:\n\
-             \x20   kind: agent\n\
-             \x20   permissions: edit\n\
-             \x20   scope: tree\n\
-             \x20   prompt: Complete the requested change.\n"
-        ),
+        "lint-fix" => {
+            let desc = yaml_scalar(&format!("Run check and fix failures ({name})."));
+            format!(
+                "version: 1\n\
+                 description: {desc}\n\
+                 defaults:\n\
+                 \x20 runner: builder\n\
+                 \x20 on_failure: {{ \"*\": ask }}\n\
+                 nodes:\n\
+                 \x20 check:\n\
+                 \x20   kind: command\n\
+                 \x20   run: test\n\
+                 \x20   on_failure:\n\
+                 \x20     command: {{ to: fix, max: 3 }}\n\
+                 \x20 fix:\n\
+                 \x20   kind: agent\n\
+                 \x20   standby: true\n\
+                 \x20   permissions: edit\n\
+                 \x20   scope: tree\n\
+                 \x20   prompt: Fix the failing check.\n"
+            )
+        }
+        "tasks" => {
+            let desc = yaml_scalar(&format!("Plan, approve, and execute tasks ({name})."));
+            format!(
+                "version: 1\n\
+                 description: {desc}\n\
+                 defaults:\n\
+                 \x20 runner: builder\n\
+                 \x20 on_failure: {{ \"*\": ask }}\n\
+                 nodes:\n\
+                 \x20 plan:\n\
+                 \x20   kind: agent\n\
+                 \x20   prompt: Write a verified task plan.\n\
+                 \x20   outputs:\n\
+                 \x20     tasks: tasks\n\
+                 \x20 approve:\n\
+                 \x20   kind: gate\n\
+                 \x20   shows: [nodes.plan.tasks]\n\
+                 \x20   options:\n\
+                 \x20     - {{ id: approve, label: Approve plan }}\n\
+                 \x20     - {{ id: adjust, label: Adjust plan, to: plan, max: 3 }}\n\
+                 \x20 implement:\n\
+                 \x20   kind: tasks\n\
+                 \x20   plan: nodes.plan.tasks\n\
+                 \x20   after: [approve]\n\
+                 \x20   prompt: Implement the assigned task.\n"
+            )
+        }
+        _ => {
+            let desc = yaml_scalar(&format!("Single-node workflow ({name})."));
+            format!(
+                "version: 1\n\
+                 description: {desc}\n\
+                 defaults:\n\
+                 \x20 runner: builder\n\
+                 \x20 on_failure: {{ \"*\": ask }}\n\
+                 nodes:\n\
+                 \x20 work:\n\
+                 \x20   kind: agent\n\
+                 \x20   permissions: edit\n\
+                 \x20   scope: tree\n\
+                 \x20   prompt: Complete the requested change.\n"
+            )
+        }
     }
 }
 

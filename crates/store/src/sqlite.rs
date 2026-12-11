@@ -37,6 +37,71 @@ pub enum IncidentCheck {
     },
 }
 
+/// Outcome for one item committed inside [`SqliteStore::ingest_incident_and_create_run_batch`].
+pub type IngestItemOutcome = Result<(IncidentCheck, Vec<Event>), StoreError>;
+
+/// Pre-serialized payload for one work item participating in a group-committed
+/// [`SqliteStore::ingest_incident_and_create_run_batch`] transaction.
+pub struct PreparedIngestItem {
+    fingerprint: String,
+    now_ms: i64,
+    cooldown_ms: i64,
+    created: Event,
+    created_ser: SerializedEvent,
+    follow_events: Vec<Event>,
+    follow_ser: Vec<SerializedEvent>,
+    starter_project_id: String,
+}
+
+impl PreparedIngestItem {
+    /// Validates follow-up event ordering and pre-serializes event JSON outside the
+    /// SQLite connection lock.
+    pub fn prepare(
+        fingerprint: String,
+        now_ms: i64,
+        cooldown_ms: i64,
+        created: Event,
+        follow_up: &[(Actor, EventBody)],
+        starter_project_id: String,
+    ) -> Result<Self, StoreError> {
+        let created_ser = SerializedEvent::from_event(&created)?;
+        let mut next_seq = created.seq.get().saturating_add(1);
+        let mut finalized = false;
+        let mut follow_events = Vec::with_capacity(follow_up.len());
+        let mut follow_ser = Vec::with_capacity(follow_up.len());
+        for (actor, body) in follow_up {
+            if finalized {
+                return Err(StoreError::RunFinalized {
+                    run: created.run.clone(),
+                });
+            }
+            if matches!(body, EventBody::RunFinished { .. } | EventBody::RunClosed) {
+                finalized = true;
+            }
+            let ev = Event {
+                run: created.run.clone(),
+                seq: Seq::new(next_seq)?,
+                at: created.at,
+                actor: actor.clone(),
+                body: body.clone(),
+            };
+            follow_ser.push(SerializedEvent::from_event(&ev)?);
+            follow_events.push(ev);
+            next_seq = next_seq.saturating_add(1);
+        }
+        Ok(Self {
+            fingerprint,
+            now_ms,
+            cooldown_ms,
+            created,
+            created_ser,
+            follow_events,
+            follow_ser,
+            starter_project_id,
+        })
+    }
+}
+
 /// SQLite-backed [`EventStore`] running in WAL mode with cached prepared statements.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -150,12 +215,55 @@ impl SqliteStore {
     pub fn last_seq_for_run(&self, run: &RunId) -> Result<Option<Seq>, StoreError> {
         let conn = self.lock()?;
         let row: Option<i64> = conn
-            .prepare("SELECT MAX(seq) FROM events WHERE run_id = ?1")?
+            .prepare_cached("SELECT MAX(seq) FROM events WHERE run_id = ?1")?
             .query_row([run.as_str()], |r| r.get(0))?;
         match row {
             Some(seq_i) if seq_i > 0 => Ok(Some(Seq::new(u64::try_from(seq_i).unwrap_or(1))?)),
             _ => Ok(None),
         }
+    }
+
+    /// Returns all leased worktree paths recorded for `run` from newest to oldest without
+    /// deserializing unrelated events or probing the host filesystem under the SQLite lock.
+    pub fn leased_trees_for_run(&self, run: &RunId) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT body_json FROM events
+             WHERE run_id = ?1 AND kind = 'tree_leased'
+             ORDER BY seq DESC",
+        )?;
+        let rows = stmt.query_map([run.as_str()], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let body = deserialize_event_body(&row?)?;
+            if let EventBody::TreeLeased { tree, .. } = body {
+                out.push(tree);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the latest bound or rebound branch name recorded for `run` without
+    /// deserializing unrelated events.
+    pub fn latest_branch_for_run(&self, run: &RunId) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        let row: Option<String> = conn
+            .prepare_cached(
+                "SELECT body_json FROM events
+                 WHERE run_id = ?1 AND kind IN ('branch_bound', 'branch_rebound')
+                 ORDER BY seq DESC LIMIT 1",
+            )?
+            .query_row([run.as_str()], |r| r.get(0))
+            .optional()?;
+        let Some(body_json) = row else {
+            return Ok(None);
+        };
+        let body = deserialize_event_body(&body_json)?;
+        Ok(match body {
+            EventBody::BranchRebound { new_branch, .. } => Some(new_branch),
+            EventBody::BranchBound { branch_name, .. } => Some(branch_name),
+            _ => None,
+        })
     }
 
     /// Atomically checks `incidents` for deduplication and either suppresses the duplicate
@@ -169,57 +277,94 @@ impl SqliteStore {
     ) -> Result<IncidentCheck, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let res = check_or_record_incident_in_tx(
+            &tx,
+            fingerprint,
+            candidate_run_id,
+            now_ms,
+            cooldown_ms,
+        )?;
+        tx.commit()?;
+        Ok(res)
+    }
 
-        let existing: Option<(Option<String>, i64, Option<i64>)> = tx
-            .prepare(
-                "SELECT active_run_id, occurrence_count, cooldown_until_ms
-                 FROM incidents WHERE fingerprint = ?1",
-            )?
-            .query_row([fingerprint], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-
-        if let Some((active_run, count, cooldown_until)) = existing {
-            let run_still_active = if let Some(ref rid) = active_run {
-                let status: Option<String> = tx
-                    .prepare("SELECT status FROM runs WHERE run_id = ?1")?
-                    .query_row([rid.as_str()], |r| r.get(0))
-                    .optional()?;
-                matches!(
-                    status.as_deref(),
-                    Some("running" | "waiting" | "stopped") | None
-                )
-            } else {
-                false
-            };
-            let within_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
-            if run_still_active || within_cooldown {
-                let next_count = count.saturating_add(1);
-                tx.prepare("UPDATE incidents SET occurrence_count = ?2 WHERE fingerprint = ?1")?
-                    .execute(params![fingerprint, next_count])?;
-                tx.commit()?;
-                let active_id = active_run.and_then(|s| RunId::parse(s).ok());
-                return Ok(IncidentCheck::Deduplicated {
-                    active_run_id: active_id,
-                    occurrence_count: u64::try_from(next_count).unwrap_or(1),
-                });
+    /// Commits a batch of pre-serialized ingestion items inside one immediate SQLite
+    /// transaction, using per-item savepoints for fault isolation while preserving exact
+    /// serializable deduplication order across items in the same batch.
+    pub fn ingest_incident_and_create_run_batch(
+        &self,
+        items: Vec<PreparedIngestItem>,
+    ) -> Result<Vec<IngestItemOutcome>, StoreError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock()?;
+        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut outcomes = Vec::with_capacity(items.len());
+        for item in items {
+            let sp = tx.savepoint()?;
+            match apply_prepared_ingest_in_tx(&sp, item) {
+                Ok(pair) => {
+                    sp.commit()?;
+                    outcomes.push(Ok(pair));
+                }
+                Err(err) => {
+                    sp.finish()?;
+                    outcomes.push(Err(err));
+                }
             }
-            let next_until = now_ms.saturating_add(cooldown_ms);
-            tx.prepare(
-                "UPDATE incidents
-                 SET active_run_id = ?2, occurrence_count = occurrence_count + 1, cooldown_until_ms = ?3
-                 WHERE fingerprint = ?1",
-            )?
-            .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
-        } else {
-            let next_until = now_ms.saturating_add(cooldown_ms);
-            tx.prepare(
-                "INSERT INTO incidents (fingerprint, active_run_id, active_pr_number, occurrence_count, cooldown_until_ms)
-                 VALUES (?1, ?2, NULL, 1, ?3)",
-            )?
-            .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
         }
         tx.commit()?;
-        Ok(IncidentCheck::Accepted)
+        Ok(outcomes)
+    }
+
+    /// Appends one or more consecutive events for an existing run inside a single immediate
+    /// transaction, assigning gap-free sequence numbers atomically. Returns `Ok(Some(Vec::new()))`
+    /// when `items` is empty, and `Ok(None)` when `run` does not exist yet.
+    pub fn append_next_batch(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        if items.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((status_s, last_seq_i)) = existing else {
+            return Ok(None);
+        };
+        if status_s == "finished" || status_s == "closed" {
+            return Err(StoreError::RunFinalized { run: run.clone() });
+        }
+        let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+        let mut finalized = false;
+        let mut appended = Vec::with_capacity(items.len());
+        for (actor, body) in items {
+            if finalized {
+                return Err(StoreError::RunFinalized { run: run.clone() });
+            }
+            if matches!(body, EventBody::RunFinished { .. } | EventBody::RunClosed) {
+                finalized = true;
+            }
+            let ev = Event {
+                run: run.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor,
+                body,
+            };
+            append_event_unchecked_in_tx(&tx, &ev)?;
+            appended.push(ev);
+            next_seq = next_seq.saturating_add(1);
+        }
+        tx.commit()?;
+        Ok(Some(appended))
     }
 
     /// Registers an immutable external-account -> OIDC subject mapping in `identity_mappings`.
@@ -275,7 +420,9 @@ impl SqliteStore {
     pub fn get_adoption_level(&self, project_id: &str, pack_ref: &str) -> Result<u8, StoreError> {
         let conn = self.lock()?;
         let val: Option<i64> = conn
-            .prepare("SELECT level FROM adoption_state WHERE project_id = ?1 AND pack_ref = ?2")?
+            .prepare_cached(
+                "SELECT level FROM adoption_state WHERE project_id = ?1 AND pack_ref = ?2",
+            )?
             .query_row(params![project_id, pack_ref], |r| r.get(0))
             .optional()?;
         Ok(val.and_then(|v| u8::try_from(v).ok()).unwrap_or(0))
@@ -1142,74 +1289,14 @@ impl EventStore for SqliteStore {
     fn append(&self, event: &Event) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        // Check existing run state (enforce gap-free seq and forbid appends to finished/closed runs).
-        let existing: Option<(String, i64)> = tx
-            .prepare("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
-            .query_row([event.run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-
-        let expected_seq = match existing {
-            Some((status_s, last_seq)) => {
-                if status_s == "finished" || status_s == "closed" {
-                    return Err(StoreError::RunFinalized {
-                        run: event.run.clone(),
-                    });
-                }
-                u64::try_from(last_seq).unwrap_or(0).saturating_add(1)
-            }
-            None => 1,
-        };
-        if event.seq.get() != expected_seq {
-            return Err(StoreError::SequenceMismatch {
-                run: event.run.clone(),
-                expected: expected_seq,
-                got: event.seq.get(),
-            });
-        }
-        if expected_seq == 1 && !matches!(event.body, EventBody::RunCreated { .. }) {
-            return Err(StoreError::SequenceMismatch {
-                run: event.run.clone(),
-                expected: 0,
-                got: event.seq.get(),
-            });
-        }
-
-        let actor_json = serde_json::to_string(&event.actor)?;
-        let body_json = serde_json::to_string(&event.body)?;
-
-        tx.prepare(
-            "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?
-        .execute(params![
-            event.run.as_str(),
-            i64::try_from(event.seq.get()).unwrap_or(i64::MAX),
-            event.at.as_millis(),
-            event.body.kind_name(),
-            actor_json,
-            body_json,
-        ])?;
-
-        if let Some(pub_ev) = event.body.to_public_event() {
-            let pub_json = serde_json::to_string(&pub_ev)?;
-            crate::server_state::append_public_event_in_tx(
-                &tx,
-                event.at.as_millis(),
-                pub_ev.kind_name(),
-                event.run.as_str(),
-                &pub_json,
-            )?;
-        }
-
-        apply_event_to_projections(&tx, event)?;
+        append_event_in_tx(&tx, event)?;
         tx.commit()?;
         Ok(())
     }
 
     fn events_for_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT seq, at_ms, actor_json, body_json
              FROM events WHERE run_id = ?1 ORDER BY seq ASC",
         )?;
@@ -1527,10 +1614,195 @@ pub(crate) fn deserialize_event_body(json: &str) -> Result<EventBody, StoreError
     }
 }
 
-fn apply_event_to_projections(
-    tx: &rusqlite::Transaction<'_>,
+fn apply_prepared_ingest_in_tx(
+    tx: &Connection,
+    item: PreparedIngestItem,
+) -> Result<(IncidentCheck, Vec<Event>), StoreError> {
+    let res = check_or_record_incident_in_tx(
+        tx,
+        &item.fingerprint,
+        &item.created.run,
+        item.now_ms,
+        item.cooldown_ms,
+    )?;
+    if res == IncidentCheck::Accepted {
+        append_preserialized_checked_in_tx(tx, &item.created, &item.created_ser)?;
+        for (ev, ser) in item.follow_events.iter().zip(item.follow_ser.iter()) {
+            append_preserialized_in_tx(tx, ev, ser)?;
+        }
+        crate::server_state::record_run_starter_in_conn(
+            tx,
+            item.created.run.as_str(),
+            &item.created.actor.id,
+            &item.starter_project_id,
+            item.created.at.as_millis(),
+        )?;
+        Ok((res, item.follow_events))
+    } else {
+        Ok((res, Vec::new()))
+    }
+}
+
+fn check_or_record_incident_in_tx(
+    tx: &Connection,
+    fingerprint: &str,
+    candidate_run_id: &RunId,
+    now_ms: i64,
+    cooldown_ms: i64,
+) -> Result<IncidentCheck, StoreError> {
+    let existing: Option<(Option<String>, i64, Option<i64>)> = tx
+        .prepare_cached(
+            "SELECT active_run_id, occurrence_count, cooldown_until_ms
+             FROM incidents WHERE fingerprint = ?1",
+        )?
+        .query_row([fingerprint], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+
+    if let Some((active_run, count, cooldown_until)) = existing {
+        let run_still_active = if let Some(ref rid) = active_run {
+            let status: Option<String> = tx
+                .prepare_cached("SELECT status FROM runs WHERE run_id = ?1")?
+                .query_row([rid.as_str()], |r| r.get(0))
+                .optional()?;
+            matches!(
+                status.as_deref(),
+                Some("running" | "waiting" | "stopped") | None
+            )
+        } else {
+            false
+        };
+        let within_cooldown = cooldown_until.is_some_and(|until| now_ms < until);
+        if run_still_active || within_cooldown {
+            let next_count = count.saturating_add(1);
+            tx.prepare_cached("UPDATE incidents SET occurrence_count = ?2 WHERE fingerprint = ?1")?
+                .execute(params![fingerprint, next_count])?;
+            let active_id = active_run.and_then(|s| RunId::parse(s).ok());
+            return Ok(IncidentCheck::Deduplicated {
+                active_run_id: active_id,
+                occurrence_count: u64::try_from(next_count).unwrap_or(1),
+            });
+        }
+        let next_until = now_ms.saturating_add(cooldown_ms);
+        tx.prepare_cached(
+            "UPDATE incidents
+             SET active_run_id = ?2, occurrence_count = occurrence_count + 1, cooldown_until_ms = ?3
+             WHERE fingerprint = ?1",
+        )?
+        .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
+    } else {
+        let next_until = now_ms.saturating_add(cooldown_ms);
+        tx.prepare_cached(
+            "INSERT INTO incidents (fingerprint, active_run_id, active_pr_number, occurrence_count, cooldown_until_ms)
+             VALUES (?1, ?2, NULL, 1, ?3)",
+        )?
+        .execute(params![fingerprint, candidate_run_id.as_str(), next_until])?;
+    }
+    Ok(IncidentCheck::Accepted)
+}
+
+struct SerializedEvent {
+    actor_json: String,
+    body_json: String,
+    public_event: Option<(&'static str, String)>,
+}
+
+impl SerializedEvent {
+    fn from_event(event: &Event) -> Result<Self, StoreError> {
+        let actor_json = serde_json::to_string(&event.actor)?;
+        let body_json = serde_json::to_string(&event.body)?;
+        let public_event = match event.body.to_public_event() {
+            Some(pub_ev) => Some((pub_ev.kind_name(), serde_json::to_string(&pub_ev)?)),
+            None => None,
+        };
+        Ok(Self {
+            actor_json,
+            body_json,
+            public_event,
+        })
+    }
+}
+
+fn append_event_in_tx(tx: &Connection, event: &Event) -> Result<(), StoreError> {
+    let ser = SerializedEvent::from_event(event)?;
+    append_preserialized_checked_in_tx(tx, event, &ser)
+}
+
+fn append_preserialized_checked_in_tx(
+    tx: &Connection,
     event: &Event,
+    ser: &SerializedEvent,
 ) -> Result<(), StoreError> {
+    // Check existing run state (enforce gap-free seq and forbid appends to finished/closed runs).
+    let existing: Option<(String, i64)> = tx
+        .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+        .query_row([event.run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+
+    let expected_seq = match existing {
+        Some((status_s, last_seq)) => {
+            if status_s == "finished" || status_s == "closed" {
+                return Err(StoreError::RunFinalized {
+                    run: event.run.clone(),
+                });
+            }
+            u64::try_from(last_seq).unwrap_or(0).saturating_add(1)
+        }
+        None => 1,
+    };
+    if event.seq.get() != expected_seq {
+        return Err(StoreError::SequenceMismatch {
+            run: event.run.clone(),
+            expected: expected_seq,
+            got: event.seq.get(),
+        });
+    }
+    if expected_seq == 1 && !matches!(event.body, EventBody::RunCreated { .. }) {
+        return Err(StoreError::SequenceMismatch {
+            run: event.run.clone(),
+            expected: 0,
+            got: event.seq.get(),
+        });
+    }
+    append_preserialized_in_tx(tx, event, ser)
+}
+
+fn append_event_unchecked_in_tx(tx: &Connection, event: &Event) -> Result<(), StoreError> {
+    let ser = SerializedEvent::from_event(event)?;
+    append_preserialized_in_tx(tx, event, &ser)
+}
+
+fn append_preserialized_in_tx(
+    tx: &Connection,
+    event: &Event,
+    ser: &SerializedEvent,
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        event.run.as_str(),
+        i64::try_from(event.seq.get()).unwrap_or(i64::MAX),
+        event.at.as_millis(),
+        event.body.kind_name(),
+        &ser.actor_json,
+        &ser.body_json,
+    ])?;
+
+    if let Some((pub_kind, ref pub_json)) = ser.public_event {
+        crate::server_state::append_public_event_in_tx(
+            tx,
+            event.at.as_millis(),
+            pub_kind,
+            event.run.as_str(),
+            pub_json,
+        )?;
+    }
+
+    apply_event_to_projections(tx, event)
+}
+
+fn apply_event_to_projections(tx: &Connection, event: &Event) -> Result<(), StoreError> {
     let run_id = event.run.as_str();
     let seq = i64::try_from(event.seq.get()).unwrap_or(i64::MAX);
     let at_ms = event.at.as_millis();
@@ -1542,7 +1814,7 @@ fn apply_event_to_projections(
             workflow_digest,
             ..
         } => {
-            tx.prepare(
+            tx.prepare_cached(
                 "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?5)",
             )?
@@ -1550,17 +1822,17 @@ fn apply_event_to_projections(
             insert_run_object_ref(tx, run_id, workflow_digest)?;
         }
         EventBody::RunStopped { .. } => {
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE runs SET status = 'stopped', last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;
         }
         EventBody::RunResumed { .. } => {
             let open_cnt: i64 = tx
-                .prepare("SELECT COUNT(*) FROM decisions WHERE run_id = ?1")?
+                .prepare_cached("SELECT COUNT(*) FROM decisions WHERE run_id = ?1")?
                 .query_row([run_id], |r| r.get(0))?;
             let status = if open_cnt == 0 { "running" } else { "waiting" };
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE runs SET status = ?2, last_seq = ?3, updated_at_ms = ?4 WHERE run_id = ?1",
             )?
             .execute(params![run_id, status, seq, at_ms])?;
@@ -1570,62 +1842,68 @@ fn apply_event_to_projections(
                 RunOutcome::Delivered => "delivered",
                 RunOutcome::NoChanges => "no_changes",
             };
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE runs SET status = 'finished', outcome = ?2, last_seq = ?3, updated_at_ms = ?4 WHERE run_id = ?1",
             )?
             .execute(params![run_id, outcome_s, seq, at_ms])?;
-            tx.prepare("DELETE FROM decisions WHERE run_id = ?1")?
+            tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare("DELETE FROM active_branches WHERE run_id = ?1")?
+            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare("DELETE FROM active_worktrees WHERE run_id = ?1")?
+            tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
                 .execute([run_id])?;
             insert_run_object_ref(tx, run_id, receipt)?;
         }
         EventBody::RunClosed => {
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE runs SET status = 'closed', last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;
-            tx.prepare("DELETE FROM decisions WHERE run_id = ?1")?
+            tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare("DELETE FROM active_branches WHERE run_id = ?1")?
+            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
                 .execute([run_id])?;
-            tx.prepare("DELETE FROM active_worktrees WHERE run_id = ?1")?
+            tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
                 .execute([run_id])?;
         }
         EventBody::BranchBound { branch_name, .. } => {
             let project_id: String = tx
-                .prepare("SELECT project_id FROM runs WHERE run_id = ?1")?
+                .prepare_cached("SELECT project_id FROM runs WHERE run_id = ?1")?
                 .query_row([run_id], |r| r.get(0))
                 .optional()?
                 .unwrap_or_else(|| "default".to_string());
-            tx.prepare(
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
                  VALUES (?1, ?2, ?3)",
             )?
             .execute(params![project_id, branch_name, run_id])?;
-            tx.prepare("UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1")?
-                .execute(params![run_id, seq, at_ms])?;
+            tx.prepare_cached(
+                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
         }
         EventBody::BranchRebound {
             old_branch,
             new_branch,
         } => {
             let project_id: String = tx
-                .prepare("SELECT project_id FROM runs WHERE run_id = ?1")?
+                .prepare_cached("SELECT project_id FROM runs WHERE run_id = ?1")?
                 .query_row([run_id], |r| r.get(0))
                 .optional()?
                 .unwrap_or_else(|| "default".to_string());
-            tx.prepare("DELETE FROM active_branches WHERE project_id = ?1 AND branch_name = ?2")?
-                .execute(params![project_id, old_branch])?;
-            tx.prepare(
+            tx.prepare_cached(
+                "DELETE FROM active_branches WHERE project_id = ?1 AND branch_name = ?2",
+            )?
+            .execute(params![project_id, old_branch])?;
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO active_branches (project_id, branch_name, run_id)
                  VALUES (?1, ?2, ?3)",
             )?
             .execute(params![project_id, new_branch, run_id])?;
-            tx.prepare("UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1")?
-                .execute(params![run_id, seq, at_ms])?;
+            tx.prepare_cached(
+                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
         }
         EventBody::DecisionOpened {
             decision,
@@ -1637,7 +1915,7 @@ fn apply_event_to_projections(
             let kind_s = serde_json::to_string(decision_kind)?
                 .trim_matches('"')
                 .to_string();
-            tx.prepare(
+            tx.prepare_cached(
                 "INSERT INTO decisions (decision_id, run_id, kind, node_path, opened_at_ms, expires_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
@@ -1649,20 +1927,20 @@ fn apply_event_to_projections(
                 at_ms,
                 expires_at.map(Timestamp::as_millis),
             ])?;
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE runs SET status = CASE WHEN status = 'running' THEN 'waiting' ELSE status END,
                  last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;
         }
         EventBody::DecisionResolved { decision, text, .. } => {
-            tx.prepare("DELETE FROM decisions WHERE decision_id = ?1")?
+            tx.prepare_cached("DELETE FROM decisions WHERE decision_id = ?1")?
                 .execute([decision.as_str()])?;
             let open_cnt: i64 = tx
-                .prepare("SELECT COUNT(*) FROM decisions WHERE run_id = ?1")?
+                .prepare_cached("SELECT COUNT(*) FROM decisions WHERE run_id = ?1")?
                 .query_row([run_id], |r| r.get(0))?;
             let next_status = if open_cnt == 0 { "running" } else { "waiting" };
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE runs SET status = CASE WHEN status = 'waiting' THEN ?2 ELSE status END,
                  last_seq = ?3, updated_at_ms = ?4 WHERE run_id = ?1",
             )?
@@ -1672,14 +1950,16 @@ fn apply_event_to_projections(
             }
         }
         EventBody::EngineFault { .. } => {
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE runs SET status = 'stopped', last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
             )?
             .execute(params![run_id, seq, at_ms])?;
         }
         other => {
-            tx.prepare("UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1")?
-                .execute(params![run_id, seq, at_ms])?;
+            tx.prepare_cached(
+                "UPDATE runs SET last_seq = ?2, updated_at_ms = ?3 WHERE run_id = ?1",
+            )?
+            .execute(params![run_id, seq, at_ms])?;
             for digest in event_digests(other) {
                 insert_run_object_ref(tx, run_id, digest)?;
             }
@@ -1688,12 +1968,8 @@ fn apply_event_to_projections(
     Ok(())
 }
 
-fn insert_run_object_ref(
-    tx: &rusqlite::Transaction<'_>,
-    run_id: &str,
-    digest: &Digest,
-) -> Result<(), StoreError> {
-    tx.prepare(
+fn insert_run_object_ref(tx: &Connection, run_id: &str, digest: &Digest) -> Result<(), StoreError> {
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO object_refs (owner_kind, owner_id, digest)
          VALUES ('run', ?1, ?2)",
     )?
@@ -2012,5 +2288,182 @@ mod tests {
                 supported: crate::migrations::SCHEMA_VERSION
             }
         ));
+    }
+
+    #[test]
+    fn ingest_batch_deduplicates_within_same_transaction_and_isolates_savepoint_errors() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let r1 = RunId::from_parts(1_700_000_000_000, 1);
+        let r2 = RunId::from_parts(1_700_000_000_000, 2);
+        let r3 = RunId::from_parts(1_700_000_000_000, 3);
+        let make_created = |run: &RunId, seq: u64| Event {
+            run: run.clone(),
+            seq: Seq::new(seq).unwrap(),
+            at: Timestamp::from_millis(1_700_000_000_000),
+            actor: Actor::person("alice", yunta_domain::event::Surface::Bridge),
+            body: EventBody::RunCreated {
+                project: ProjectId::example(),
+                workflow: WorkflowName::example(),
+                workflow_digest: Digest::of_bytes(b"wf"),
+                config: Box::new(Config::default()),
+                base_sha: "abc123".to_string(),
+                inputs: BTreeMap::new(),
+                given_gates: BTreeMap::new(),
+                work_item_fingerprint: Some("fp-shared".to_string()),
+                effective_level: Some(1),
+            },
+        };
+
+        let dec_id = DecisionId::from_parts(1_700_000_000_000, 10);
+        let follow = vec![(
+            Actor::engine(),
+            EventBody::DecisionOpened {
+                decision: dec_id,
+                decision_kind: DecisionKind::Gate,
+                node: NodePath::parse("gate-entry").unwrap(),
+                menu: vec![DecisionOption {
+                    id: OptionId::example(),
+                    label: "Approve".to_string(),
+                    offered: true,
+                    withheld_reason: None,
+                    to: None,
+                }],
+                commit: Some("abc123".to_string()),
+                expires_at: None,
+                parked_session: None,
+                discarded_auto: None,
+            },
+        )];
+
+        // Item 1 (accepted) + Item 2 (same fingerprint -> deduplicated in same tx)
+        // + Item 3 (invalid seq 2 -> savepoint rolled back without harming Item 1 or Item 2).
+        let items = vec![
+            PreparedIngestItem::prepare(
+                "fp-shared".to_string(),
+                1_700_000_000_000,
+                60_000,
+                make_created(&r1, 1),
+                &follow,
+                "proj-a".to_string(),
+            )
+            .unwrap(),
+            PreparedIngestItem::prepare(
+                "fp-shared".to_string(),
+                1_700_000_000_000,
+                60_000,
+                make_created(&r2, 1),
+                &[],
+                "proj-a".to_string(),
+            )
+            .unwrap(),
+            PreparedIngestItem::prepare(
+                "fp-bad-seq".to_string(),
+                1_700_000_000_000,
+                60_000,
+                make_created(&r3, 2),
+                &[],
+                "proj-a".to_string(),
+            )
+            .unwrap(),
+        ];
+
+        let outcomes = store.ingest_incident_and_create_run_batch(items).unwrap();
+        assert_eq!(outcomes.len(), 3);
+        let (c1, evs1) = outcomes[0].as_ref().unwrap();
+        assert_eq!(*c1, IncidentCheck::Accepted);
+        assert_eq!(evs1.len(), 1);
+        let (c2, evs2) = outcomes[1].as_ref().unwrap();
+        assert_eq!(
+            *c2,
+            IncidentCheck::Deduplicated {
+                active_run_id: Some(r1.clone()),
+                occurrence_count: 2,
+            }
+        );
+        assert!(evs2.is_empty());
+        assert!(matches!(
+            outcomes[2],
+            Err(StoreError::SequenceMismatch {
+                expected: 1,
+                got: 2,
+                ..
+            })
+        ));
+
+        // Verify persisted tables match: r1 has 2 events + run_starter, r2/r3 absent,
+        // and fp-bad-seq was rolled back by its savepoint.
+        assert_eq!(store.events_for_run(&r1).unwrap().len(), 2);
+        assert_eq!(
+            store.get_run_starter(r1.as_str()).unwrap().as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            store.get_run_project(r1.as_str()).unwrap().as_deref(),
+            Some("proj-a")
+        );
+        assert!(store.events_for_run(&r2).unwrap().is_empty());
+        assert!(store.events_for_run(&r3).unwrap().is_empty());
+        assert_eq!(
+            store
+                .check_or_record_incident("fp-bad-seq", &r3, 1_700_000_000_000, 60_000)
+                .unwrap(),
+            IncidentCheck::Accepted
+        );
+    }
+
+    #[test]
+    fn append_next_batch_assigns_sequential_seqs_and_enforces_finalization() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run = RunId::from_parts(1_700_000_000_000, 99);
+        let at = Timestamp::from_millis(1_700_000_000_000);
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::FIRST,
+                at,
+                actor: Actor::engine(),
+                body: EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::example(),
+                    workflow_digest: Digest::of_bytes(b"wf"),
+                    config: Box::new(Config::default()),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                },
+            })
+            .unwrap();
+
+        let appended = store
+            .append_next_batch(
+                &run,
+                at,
+                vec![
+                    (
+                        Actor::engine(),
+                        EventBody::NodeStarted {
+                            node: NodePath::parse("gate").unwrap(),
+                            visit: 1,
+                            base_commit: "abc".to_string(),
+                            reads: Vec::new(),
+                            owed_by_route: None,
+                            run_changed_digest: None,
+                        },
+                    ),
+                    (Actor::engine(), EventBody::RunClosed),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(appended.len(), 2);
+        assert_eq!(appended[0].seq.get(), 2);
+        assert_eq!(appended[1].seq.get(), 3);
+
+        let err = store
+            .append_next_batch(&run, at, vec![(Actor::engine(), EventBody::RunClosed)])
+            .unwrap_err();
+        assert!(matches!(err, StoreError::RunFinalized { .. }));
     }
 }

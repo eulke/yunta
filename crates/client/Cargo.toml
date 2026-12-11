@@ -9,7 +9,7 @@ description = "Transport-free Yunta protocol client core with optional Unix-sock
 
 [features]
 default = []
-socket = ["dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tokio-util"]
+socket = ["dep:directories", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tokio-util"]
 https = [
     "dep:axum",
     "dep:base64",

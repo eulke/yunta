@@ -3,10 +3,14 @@
 //! and bounded chunk filtering/deduplication (`wasm32`-ready).
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::LazyLock;
 
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use url::{Host, Url};
 
 /// Hard ceiling on `top_k` results requested from a RAG endpoint.
 pub const MAX_RAG_TOP_K: usize = 20;
@@ -136,54 +140,198 @@ pub enum RagError {
     Unauthorized(String, String),
 }
 
-/// Validates a RAG endpoint URL against anti-SSRF rules (HTTPS required unless
-/// an explicitly allowlisted internal/loopback CIDR matches; blocks cloud metadata `169.254.169.254`).
+/// Complete IANA / RFC 6890 non-global IPv4 CIDR ranges blocked unless explicitly allowed.
+static NON_GLOBAL_V4_NETS: LazyLock<Vec<Ipv4Net>> = LazyLock::new(|| {
+    [
+        // RFC 1122 "this network"
+        "0.0.0.0/8",
+        // RFC 1918 private
+        "10.0.0.0/8",
+        // RFC 6598 CGNAT / shared address space
+        "100.64.0.0/10",
+        // RFC 1122 loopback
+        "127.0.0.0/8",
+        // RFC 3927 link-local & cloud IMDS
+        "169.254.0.0/16",
+        // RFC 1918 private
+        "172.16.0.0/12",
+        // RFC 6890 IETF protocol assignments
+        "192.0.0.0/24",
+        // RFC 5737 TEST-NET-1
+        "192.0.2.0/24",
+        // RFC 7526 retired 6to4 relay anycast
+        "192.88.99.0/24",
+        // RFC 1918 private
+        "192.168.0.0/16",
+        // RFC 2544 benchmarking
+        "198.18.0.0/15",
+        // RFC 5737 TEST-NET-2
+        "198.51.100.0/24",
+        // RFC 5737 TEST-NET-3
+        "203.0.113.0/24",
+        // RFC 5771 multicast
+        "224.0.0.0/4",
+        // RFC 1112 reserved & limited broadcast 255.255.255.255/32
+        "240.0.0.0/4",
+    ]
+    .iter()
+    .filter_map(|cidr| cidr.parse().ok())
+    .collect()
+});
+
+/// Complete IANA / RFC 6890 non-global IPv6 CIDR ranges blocked unless explicitly allowed.
+static NON_GLOBAL_V6_NETS: LazyLock<Vec<Ipv6Net>> = LazyLock::new(|| {
+    [
+        // RFC 4291 unspecified
+        "::/128",
+        // RFC 4291 loopback
+        "::1/128",
+        // RFC 4291 retired IPv4-compatible addresses
+        "::/96",
+        // RFC 4291 IPv4-mapped (also unwrapped to IPv4 check)
+        "::ffff:0:0/96",
+        // RFC 6890 IPv4-translated non-global prefix
+        "::ffff:0:0:0/96",
+        // RFC 6052 IPv4-IPv6 NAT64 well-known prefix
+        "64:ff9b::/96",
+        // RFC 8215 IPv4-IPv6 local-use NAT64
+        "64:ff9b:1::/48",
+        // RFC 6666 discard-only
+        "100::/64",
+        // RFC 3849 documentation
+        "2001:db8::/32",
+        // RFC 2928 IETF protocol assignments (incl. Teredo)
+        "2001::/23",
+        // RFC 3056 6to4 (can embed private IPv4)
+        "2002::/16",
+        // RFC 4193 Unique Local Addresses (ULA)
+        "fc00::/7",
+        // RFC 4291 link-local unicast
+        "fe80::/10",
+        // RFC 3879 retired site-local
+        "fec0::/10",
+        // RFC 4291 multicast
+        "ff00::/8",
+    ]
+    .iter()
+    .filter_map(|cidr| cidr.parse().ok())
+    .collect()
+});
+
+/// Returns `true` if `ip` lies in any IANA/RFC 6890 non-global IPv4 or IPv6 range
+/// (private, loopback, link-local, IMDS, CGNAT, NAT64, IPv4-mapped, ULA, multicast, etc.).
+#[must_use]
+pub fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => NON_GLOBAL_V4_NETS.iter().any(|net| net.contains(&v4)),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return NON_GLOBAL_V4_NETS.iter().any(|net| net.contains(&v4));
+            }
+            NON_GLOBAL_V6_NETS.iter().any(|net| net.contains(&v6))
+        }
+    }
+}
+
+/// Returns `true` if `ip` is a cloud instance metadata address (`169.254.0.0/16`,
+/// IPv4-mapped `::ffff:169.254.0.0/112`, or AWS EC2 IPv6 IMDS `fd00:ec2::254`).
+#[must_use]
+pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 169 && v4.octets()[1] == 254,
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.octets()[0] == 169 && v4.octets()[1] == 254;
+            }
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+/// Validates a RAG endpoint URL using `url::Url` and `ipnet::IpNet` against anti-SSRF
+/// rules (HTTPS required unless an explicitly allowlisted internal/loopback CIDR matches;
+/// unconditionally blocks cloud metadata endpoints).
 pub fn validate_rag_endpoint(
     endpoint: &str,
     allowed_hosts: &[String],
     allowed_internal_cidrs: &[String],
 ) -> Result<(), RagError> {
     let trimmed = endpoint.trim();
-    let (scheme, rest) = trimmed.split_once("://").ok_or_else(|| {
-        RagError::SsrfBlocked(trimmed.to_string(), "endpoint must include URL scheme")
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        RagError::SsrfBlocked(
+            trimmed.to_string(),
+            "endpoint must be a valid URL with scheme",
+        )
     })?;
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority
-        .split('@')
-        .next_back()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if host.is_empty() {
-        return Err(RagError::SsrfBlocked(trimmed.to_string(), "empty host"));
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(RagError::SsrfBlocked(
+            trimmed.to_string(),
+            "unsupported URL scheme",
+        ));
     }
+    let Some(host) = parsed.host() else {
+        return Err(RagError::SsrfBlocked(trimmed.to_string(), "empty host"));
+    };
 
-    // Cloud metadata endpoint is ALWAYS blocked regardless of allowlists.
-    if host == "169.254.169.254" || host == "metadata.google.internal" {
+    let (host_str, ip_opt) = match host {
+        Host::Ipv4(v4) => (v4.to_string(), Some(IpAddr::V4(v4))),
+        Host::Ipv6(v6) => (v6.to_string(), Some(IpAddr::V6(v6))),
+        Host::Domain(dom) => {
+            let lower = dom.trim_end_matches('.').to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err(RagError::SsrfBlocked(trimmed.to_string(), "empty host"));
+            }
+            (lower, None)
+        }
+    };
+
+    // Cloud metadata endpoints are ALWAYS blocked regardless of allowlists.
+    if host_str == "metadata.google.internal"
+        || host_str == "metadata.goog"
+        || ip_opt.is_some_and(is_cloud_metadata_ip)
+    {
         return Err(RagError::SsrfBlocked(
             trimmed.to_string(),
             "cloud metadata IP/host is unconditionally blocked",
         ));
     }
 
-    let is_internal = is_internal_or_loopback_host(&host);
+    let is_localhost = host_str == "localhost" || host_str.ends_with(".localhost");
+    let is_internal = is_localhost || ip_opt.is_some_and(is_non_global_ip);
     if is_internal {
-        let permitted_internal = allowed_internal_cidrs.iter().any(|cidr| {
-            let prefix = cidr.split('/').next().unwrap_or(cidr);
-            host == prefix || (prefix == "127.0.0.0" && host.starts_with("127."))
+        let permitted_internal = allowed_internal_cidrs.iter().any(|entry| {
+            let trimmed_cidr = entry.trim();
+            if trimmed_cidr.eq_ignore_ascii_case(&host_str) {
+                return true;
+            }
+            let Ok(net) = trimmed_cidr
+                .parse::<IpNet>()
+                .or_else(|_| trimmed_cidr.parse::<IpAddr>().map(IpNet::from))
+            else {
+                return false;
+            };
+            if let Some(ip) = ip_opt {
+                if net.contains(&ip) {
+                    return true;
+                }
+                if let IpAddr::V6(v6) = ip {
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        return net.contains(&IpAddr::V4(v4));
+                    }
+                }
+                false
+            } else if is_localhost {
+                net.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    || net.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST))
+            } else {
+                false
+            }
         });
         if !permitted_internal {
             return Err(RagError::SsrfBlocked(
                 trimmed.to_string(),
                 "loopback/private IP blocked unless explicitly listed in allowed_internal_cidrs",
-            ));
-        }
-        if scheme != "https" && scheme != "http" {
-            return Err(RagError::SsrfBlocked(
-                trimmed.to_string(),
-                "unsupported URL scheme",
             ));
         }
     } else if scheme != "https" {
@@ -193,7 +341,15 @@ pub fn validate_rag_endpoint(
         ));
     }
 
-    if !allowed_hosts.is_empty() && !allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+    if !allowed_hosts.is_empty()
+        && !allowed_hosts.iter().any(|h| {
+            h.trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(&host_str)
+        })
+    {
         return Err(RagError::SsrfBlocked(
             trimmed.to_string(),
             "host is outside policy allowed_hosts",
@@ -261,23 +417,6 @@ pub fn filter_and_cap_rag_chunks(
     out
 }
 
-fn is_internal_or_loopback_host(host: &str) -> bool {
-    host == "localhost"
-        || host == "::1"
-        || host == "[::1]"
-        || host.starts_with("127.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("169.254.")
-        || host.starts_with("172.16.")
-        || host.starts_with("172.17.")
-        || host.starts_with("172.18.")
-        || host.starts_with("172.19.")
-        || host.starts_with("172.2")
-        || host.starts_with("172.30.")
-        || host.starts_with("172.31.")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,6 +441,27 @@ mod tests {
             "http://127.0.0.1:8080/search",
             &[],
             &["127.0.0.0/8".into()]
+        )
+        .is_ok());
+        // IPv4-mapped IPv6 IMDS, AWS IPv6 IMDS, and decimal-encoded IMDS are always blocked.
+        assert!(validate_rag_endpoint(
+            "https://[::ffff:169.254.169.254]/latest",
+            &[],
+            &["::ffff:169.254.0.0/112".into()]
+        )
+        .is_err());
+        assert!(validate_rag_endpoint(
+            "https://[fd00:ec2::254]/latest",
+            &[],
+            &["fd00:ec2::/32".into()]
+        )
+        .is_err());
+        assert!(validate_rag_endpoint("https://2852039166/latest", &[], &[]).is_err());
+        // Bracketed IPv6 allowed_hosts matches cleanly.
+        assert!(validate_rag_endpoint(
+            "http://[::1]:8080/search",
+            &["[::1]".into()],
+            &["::1/128".into()]
         )
         .is_ok());
     }

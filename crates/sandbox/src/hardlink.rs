@@ -32,34 +32,54 @@ pub fn verify_no_hardlink_aliases(protected: &[PathBuf]) -> Result<(), SandboxEr
 fn check_path(path: &Path) -> Result<(), SandboxError> {
     use std::os::unix::fs::MetadataExt;
 
-    // Git packs/loose objects legitimately share hardlinks across clones.
-    if is_git_objects_path(path) {
-        return Ok(());
-    }
+    let mut it = walkdir::WalkDir::new(path).follow_links(false).into_iter();
+    while let Some(entry_res) = it.next() {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                if err
+                    .io_error()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                return Err(SandboxError::Io(
+                    err.into_io_error()
+                        .unwrap_or_else(|| std::io::Error::other("walkdir error")),
+                ));
+            }
+        };
 
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(SandboxError::Io(err)),
-    };
-
-    if meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    if meta.is_file() {
+        // Git packs/loose objects legitimately share hardlinks across clones.
+        if is_git_objects_path(entry.path()) {
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                if err
+                    .io_error()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+                return Err(SandboxError::Io(err.into_io_error().unwrap_or_else(|| {
+                    std::io::Error::other("walkdir metadata error")
+                })));
+            }
+        };
         let nlink = meta.nlink();
         if nlink > 1 {
             return Err(SandboxError::HardlinkAlias {
-                path: path.to_path_buf(),
+                path: entry.path().to_path_buf(),
                 nlink,
             });
-        }
-        return Ok(());
-    }
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            let child = entry?.path();
-            check_path(&child)?;
         }
     }
     Ok(())

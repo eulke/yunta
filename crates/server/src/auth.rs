@@ -726,10 +726,7 @@ pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str>
 }
 
 fn current_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn csprng_hex() -> Result<String, ProtocolError> {
@@ -741,26 +738,13 @@ fn csprng_hex() -> Result<String, ProtocolError> {
             format!("OS cryptographic randomness unavailable: {err}"),
         )
     })?;
-    Ok(encode_hex(&rnd))
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    Ok(const_hex::encode(rnd))
 }
 
 /// Computes lowercase hex SHA-256 of `bytes`.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    const_hex::encode(Sha256::digest(bytes))
 }
 
 /// Returns the lowercase wire name for `role`.

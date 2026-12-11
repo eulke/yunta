@@ -250,38 +250,7 @@ pub fn verify_write_target_full(
 /// Builds a protected [`GlobSet`] matching literal entries, directory subtrees (`entry/**`),
 /// and glob expressions using `literal_separator(true)`.
 pub fn compile_protected_globs(patterns: &[String]) -> Result<Option<GlobSet>, ProviderError> {
-    let mut builder = globset::GlobSetBuilder::new();
-    let mut added = false;
-    for raw in patterns {
-        let trimmed = raw.trim().trim_start_matches("./");
-        if trimmed.is_empty() {
-            continue;
-        }
-        let glob = globset::GlobBuilder::new(trimmed)
-            .literal_separator(true)
-            .build()
-            .map_err(|e| {
-                ProviderError::Protocol(format!("invalid protected glob `{trimmed}`: {e}"))
-            })?;
-        builder.add(glob);
-        added = true;
-        if !trimmed.ends_with("/**") {
-            let sub = format!("{}/**", trimmed.trim_end_matches('/'));
-            if let Ok(g) = globset::GlobBuilder::new(&sub)
-                .literal_separator(true)
-                .build()
-            {
-                builder.add(g);
-            }
-        }
-    }
-    if !added {
-        return Ok(None);
-    }
-    builder
-        .build()
-        .map(Some)
-        .map_err(|e| ProviderError::Protocol(format!("failed building protected globs: {e}")))
+    yunta_domain::config::compile_protected_globs(patterns).map_err(ProviderError::Protocol)
 }
 
 /// Builds a [`GlobSet`] using `literal_separator(true)` so `*` never crosses `/`.

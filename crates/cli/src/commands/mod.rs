@@ -12,10 +12,9 @@ mod tests;
 mod workflows;
 
 use std::ffi::OsString;
-use std::future::Future;
 use std::io::IsTerminal;
-use std::pin::Pin;
 
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use surco_cli::{ColorWhen, EnvNames, Paint, Terminal, TerminalEnv};
 use surco_core::Doc;
@@ -97,7 +96,7 @@ pub trait CliTransport: Send + Sync {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>>;
 }
 
 /// Captured CLI invocation result for both `main()` and in-process parity tests.
@@ -327,38 +326,13 @@ fn parse_color_value(val: &str) -> ColorWhen {
 /// Parses a `--note` address such as `task:global-flag` or
 /// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
 pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
-    let (passage, part_str) = if let Some((range_str, rest)) = raw.split_once('@') {
-        let passage = parse_passage(range_str)?;
-        (Some(passage), rest)
-    } else {
-        (None, raw)
-    };
-    let part = Part::parse(part_str).map_err(|e| {
+    let (passage, part) = Passage::parse_address(raw).map_err(|e| {
         ProtocolError::invalid(
-            "invalid_part",
-            format!("invalid note part `{part_str}`: {e}"),
+            "invalid_note_address",
+            format!("invalid note address `{raw}`: {e}"),
         )
     })?;
     Ok((part, passage))
-}
-
-fn parse_passage(raw: &str) -> Result<Passage, ProtocolError> {
-    let (start_s, end_s) = match raw.split_once('-') {
-        Some((a, b)) => (a, b),
-        None => (raw, raw),
-    };
-    let start: u32 = start_s.parse().map_err(|_| {
-        ProtocolError::invalid(
-            "invalid_passage",
-            format!("invalid line number `{start_s}`"),
-        )
-    })?;
-    let end: u32 = end_s.parse().map_err(|_| {
-        ProtocolError::invalid("invalid_passage", format!("invalid line number `{end_s}`"))
-    })?;
-    Passage::new(start, end).map_err(|e| {
-        ProtocolError::invalid("invalid_passage", format!("invalid passage `{raw}`: {e}"))
-    })
 }
 
 /// Parses `raw_args` (without `argv[0]`) through `clap` and executes the command

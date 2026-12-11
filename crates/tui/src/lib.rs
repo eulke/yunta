@@ -6,11 +6,10 @@
 //! drawing: `surco-tui` owns the terminal host and `yunta-ui` owns application
 //! state and screens.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use surco_cli::{ColorWhen, EnvNames, TerminalEnv};
 use surco_core::{Leaving, Mailbox, Performs};
@@ -29,22 +28,19 @@ pub trait TuiTransport: Send + Sync {
         &'a self,
         method: Method,
         params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>>;
+    ) -> BoxFuture<'a, Result<Value, ProtocolError>>;
 
     /// Subscribes the underlying transport to server push notifications on `topic`.
     fn subscribe<'a>(
         &'a self,
         _topic: &'a str,
         _since_revision: Option<u64>,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
         Box::pin(async { Ok(()) })
     }
 
     /// Unsubscribes the underlying transport from server push notifications on `topic`.
-    fn unsubscribe<'a>(
-        &'a self,
-        _topic: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+    fn unsubscribe<'a>(&'a self, _topic: &'a str) -> BoxFuture<'a, Result<(), ProtocolError>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -274,7 +270,7 @@ mod tests {
             &'a self,
             _method: Method,
             _params: Value,
-        ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+        ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
             Box::pin(async { Ok(json!({ "items": [], "next_cursor": null })) })
         }
     }

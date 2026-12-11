@@ -16,8 +16,6 @@
     clippy::panic
 )]
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -42,7 +40,7 @@ impl DesktopTransport for MockDesktopTransport {
         &'a self,
         method: Method,
         _params: Value,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>> {
+    ) -> futures_util::future::BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move {
             match method {
                 Method::RunList => Ok(json!({ "items": [], "next_cursor": null })),

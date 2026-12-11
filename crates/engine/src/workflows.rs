@@ -2,23 +2,31 @@
 //! graph construction, and project initialization.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use sha2::{Digest as Sha2Digest, Sha256};
 use yunta_domain::check::{check_workflow, CheckContext};
 use yunta_domain::config::Config;
 use yunta_domain::workflow::{parse_workflow, FailureRoute, NodeKind, ReadKind, Workflow};
-use yunta_domain::yaml::{parse_yaml, YamlValue};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     ExpectedRevision, GraphEdgeView, GraphNodeView, WorkflowCheckView, WorkflowDiagnosticView,
     WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
-/// Monotonic per-process sequence preventing temp-file collisions during concurrent workflow saves.
-static WORKFLOW_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Maximum number of parsed workflow files retained in memory per [`WorkflowStore`].
+const MAX_WORKFLOW_CACHE_ENTRIES: usize = 256;
+
+struct CachedWorkflow {
+    raw: Vec<u8>,
+    source: String,
+    revision: String,
+    inputs: Vec<String>,
+    gates: BTreeMap<String, Vec<String>>,
+    workflow: Workflow,
+}
 
 /// Manages reading, checking, and compare-and-swap saving of workflow YAML files
 /// across project and person layers.
@@ -26,6 +34,7 @@ pub struct WorkflowStore {
     project_root: PathBuf,
     person_root: PathBuf,
     write_lock: Mutex<()>,
+    parse_cache: Mutex<BTreeMap<PathBuf, CachedWorkflow>>,
 }
 
 impl WorkflowStore {
@@ -36,6 +45,7 @@ impl WorkflowStore {
             project_root,
             person_root,
             write_lock: Mutex::new(()),
+            parse_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -351,15 +361,29 @@ impl WorkflowStore {
         let (chosen_place, path) = self.resolve_path(name, place)?;
 
         let bytes = std::fs::read(&path).map_err(|_| ProtocolError::not_found("workflow", name))?;
+        let mut cache_guard = self.parse_cache.lock().ok();
+        if let Some(entry) = cache_guard.as_ref().and_then(|c| c.get(&path)) {
+            if entry.raw == bytes {
+                let view = WorkflowSourceView {
+                    name: name.to_string(),
+                    place: chosen_place,
+                    source: entry.source.clone(),
+                    revision: entry.revision.clone(),
+                    inputs: entry.inputs.clone(),
+                    gates: entry.gates.clone(),
+                };
+                return Ok((view, entry.workflow.clone(), path));
+            }
+        }
         let revision = sha256_hex(&bytes);
-        let source = String::from_utf8(bytes).map_err(|e| {
+        let source = String::from_utf8(bytes.clone()).map_err(|e| {
             ProtocolError::invalid("utf8", format!("workflow file must be UTF-8: {e}"))
         })?;
         let wf = parse_workflow(&source)
             .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
 
-        let inputs = wf.inputs.keys().map(ToString::to_string).collect();
-        let mut gates = BTreeMap::new();
+        let inputs: Vec<String> = wf.inputs.keys().map(ToString::to_string).collect();
+        let mut gates: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (nid, node) in &wf.nodes {
             if let NodeKind::Gate(g) = &node.kind {
                 gates.insert(
@@ -367,6 +391,23 @@ impl WorkflowStore {
                     g.options.iter().map(|o| o.id.to_string()).collect(),
                 );
             }
+        }
+
+        if let Some(cache) = cache_guard.as_mut() {
+            if cache.len() >= MAX_WORKFLOW_CACHE_ENTRIES && !cache.contains_key(&path) {
+                cache.clear();
+            }
+            cache.insert(
+                path.clone(),
+                CachedWorkflow {
+                    raw: bytes,
+                    source: source.clone(),
+                    revision: revision.clone(),
+                    inputs: inputs.clone(),
+                    gates: gates.clone(),
+                    workflow: wf.clone(),
+                },
+            );
         }
 
         let view = WorkflowSourceView {
@@ -442,29 +483,43 @@ impl WorkflowStore {
             }
         }
 
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                format!("cannot create workflow dir: {e}"),
+            )
+        })?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".workflow.yaml.tmp.")
+            .tempfile_in(parent)
+            .map_err(|e| {
                 ProtocolError::new(
                     ErrorCode::Internal,
                     Some("io"),
-                    format!("cannot create workflow dir: {e}"),
+                    format!("cannot create temp workflow file: {e}"),
                 )
             })?;
-        }
-        let seq = WORKFLOW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = target.with_extension(format!("yaml.tmp.{}.{seq}", std::process::id()));
-        std::fs::write(&tmp, source.as_bytes()).map_err(|e| {
+        tmp.write_all(source.as_bytes()).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("io"),
                 format!("cannot write temp workflow file: {e}"),
             )
         })?;
-        std::fs::rename(&tmp, &target).map_err(|e| {
+        tmp.as_file().sync_all().map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Internal,
                 Some("io"),
-                format!("cannot rename workflow file into place: {e}"),
+                format!("cannot sync temp workflow file: {e}"),
+            )
+        })?;
+        tmp.persist(&target).map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("io"),
+                format!("cannot persist workflow file into place: {}", e.error),
             )
         })?;
 
@@ -698,14 +753,14 @@ pub struct InitSummary {
 }
 
 fn read_pack_publisher(pack_dir: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct PackPublisherDoc {
+        publisher: Option<String>,
+    }
     let raw = std::fs::read_to_string(pack_dir.join("pack.yaml")).ok()?;
-    let parsed = parse_yaml(&raw).ok()?;
-    let YamlValue::Mapping(map) = parsed.value else {
-        return None;
-    };
-    map.get("publisher")
-        .and_then(|(_, v)| v.as_str("publisher").ok())
-        .map(ToString::to_string)
+    serde_saphyr::from_str::<PackPublisherDoc>(&raw)
+        .ok()
+        .and_then(|doc| doc.publisher)
 }
 
 fn default_provider_profile(id: &str) -> (String, String, String) {
@@ -729,13 +784,9 @@ fn default_provider_profile(id: &str) -> (String, String, String) {
 }
 
 fn probe_installed_providers() -> Vec<(String, String, String)> {
-    let Some(path_env) = std::env::var_os("PATH") else {
-        return Vec::new();
-    };
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
     let mut found = Vec::new();
     for decl in yunta_providers::declaration::builtin_declarations() {
-        if dirs.iter().any(|dir| dir.join(&decl.binary).is_file()) {
+        if which::which(&decl.binary).is_ok() {
             found.push(default_provider_profile(&decl.id));
         }
     }
@@ -783,38 +834,92 @@ fn render_starter_config(
     secondary_model: &str,
     test_cmd: &str,
 ) -> String {
-    format!(
-        "version: 1\n\
-         runners:\n\
-         \x20 builder:\n\
-         \x20   provider: {primary_provider}\n\
-         \x20   model: {primary_model}\n\
-         \x20 reviewer:\n\
-         \x20   provider: {primary_provider}\n\
-         \x20   model: {primary_model}\n\
-         \x20 reviewer-alt:\n\
-         \x20   provider: {secondary_provider}\n\
-         \x20   model: {secondary_model}\n\
-         \x20 triage:\n\
-         \x20   provider: {primary_provider}\n\
-         \x20   model: {fast_model}\n\
-         \x20   effort: low\n\
-         \x20 fixer:\n\
-         \x20   provider: {primary_provider}\n\
-         \x20   model: {primary_model}\n\
-         \x20   effort: medium\n\
-         commands:\n\
-         \x20 test:\n\
-         \x20   cmd: \"{test_cmd}\"\n{}",
-        render_detected_toolchain_read_allow()
-    )
+    #[derive(serde::Serialize)]
+    struct StarterRunner<'a> {
+        provider: &'a str,
+        model: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<&'a str>,
+    }
+    #[derive(serde::Serialize)]
+    struct StarterRunners<'a> {
+        builder: StarterRunner<'a>,
+        reviewer: StarterRunner<'a>,
+        #[serde(rename = "reviewer-alt")]
+        reviewer_alt: StarterRunner<'a>,
+        triage: StarterRunner<'a>,
+        fixer: StarterRunner<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct StarterCommand<'a> {
+        cmd: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct StarterCommands<'a> {
+        test: StarterCommand<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct StarterReadPermissions {
+        allow: Vec<String>,
+    }
+    #[derive(serde::Serialize)]
+    struct StarterPermissions {
+        read: StarterReadPermissions,
+    }
+    #[derive(serde::Serialize)]
+    struct StarterConfig<'a> {
+        version: u32,
+        runners: StarterRunners<'a>,
+        commands: StarterCommands<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        permissions: Option<StarterPermissions>,
+    }
+
+    let allow = detect_toolchain_read_allow();
+    let doc = StarterConfig {
+        version: 1,
+        runners: StarterRunners {
+            builder: StarterRunner {
+                provider: primary_provider,
+                model: primary_model,
+                effort: None,
+            },
+            reviewer: StarterRunner {
+                provider: primary_provider,
+                model: primary_model,
+                effort: None,
+            },
+            reviewer_alt: StarterRunner {
+                provider: secondary_provider,
+                model: secondary_model,
+                effort: None,
+            },
+            triage: StarterRunner {
+                provider: primary_provider,
+                model: fast_model,
+                effort: Some("low"),
+            },
+            fixer: StarterRunner {
+                provider: primary_provider,
+                model: primary_model,
+                effort: Some("medium"),
+            },
+        },
+        commands: StarterCommands {
+            test: StarterCommand { cmd: test_cmd },
+        },
+        permissions: (!allow.is_empty()).then_some(StarterPermissions {
+            read: StarterReadPermissions { allow },
+        }),
+    };
+    serde_saphyr::to_string(&doc).unwrap_or_default()
 }
 
-fn render_detected_toolchain_read_allow() -> String {
-    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
-        return String::new();
+fn detect_toolchain_read_allow() -> Vec<String> {
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return Vec::new();
     };
-    let home_path = PathBuf::from(home);
+    let home_path = dirs.home_dir();
     const KNOWN_TOOLCHAIN_DIRS: &[&str] = &[
         ".cargo",
         ".rustup",
@@ -826,19 +931,11 @@ fn render_detected_toolchain_read_allow() -> String {
         ".asdf",
         ".local/share/mise",
     ];
-    let found: Vec<String> = KNOWN_TOOLCHAIN_DIRS
+    KNOWN_TOOLCHAIN_DIRS
         .iter()
         .filter(|rel| home_path.join(rel).is_dir())
         .map(|rel| format!("~/{rel}"))
-        .collect();
-    if found.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("permissions:\n  read:\n    allow:\n");
-    for entry in found {
-        out.push_str(&format!("      - \"{entry}\"\n"));
-    }
-    out
+        .collect()
 }
 
 fn validate_qualified_workflow_name(name: &str) -> Result<(), ProtocolError> {
@@ -857,12 +954,7 @@ fn validate_qualified_workflow_name(name: &str) -> Result<(), ProtocolError> {
 
 /// Computes lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
+    const_hex::encode(Sha256::digest(bytes))
 }
 
 fn validate_workflow_filename(name: &str) -> Result<(), ProtocolError> {
@@ -1136,5 +1228,56 @@ mod tests {
             "publisher match must beat directory name hijack: {}",
             resolved.source
         );
+    }
+
+    #[test]
+    fn starter_config_quotes_boolean_like_test_command_as_string() {
+        let yaml = render_starter_config(
+            "claude",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+            "codex",
+            "gpt-5.3-codex",
+            "true",
+        );
+        let parsed =
+            yunta_domain::config::parse_config(&yaml, yunta_domain::config::ConfigScope::Project)
+                .expect("starter config with `true` test command must parse");
+        assert_eq!(
+            parsed
+                .config
+                .commands
+                .iter()
+                .find(|(k, _)| k.as_str() == "test")
+                .map(|(_, c)| c.cmd.as_str()),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn workflow_parse_cache_detects_same_millisecond_byte_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let person = dir.path().join("person");
+        let wf_path = project.join(".yunta/workflows/demo.yaml");
+        std::fs::create_dir_all(wf_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+
+        let src_a = "version: 1\ndescription: first\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: ok, label: Ok }\n";
+        let src_b = "version: 1\ndescription: second\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: ok, label: Ok }\n";
+        std::fs::write(&wf_path, src_a).unwrap();
+
+        let store = WorkflowStore::new(project, person);
+        let (first_view, wf1, _) = store.get_with_path("demo", None).unwrap();
+        let (cached_view, wf1_cached, _) = store.get_with_path("demo", None).unwrap();
+        assert_eq!(first_view.revision, cached_view.revision);
+        assert_eq!(wf1.description.as_deref(), Some("first"));
+        assert_eq!(wf1_cached.description.as_deref(), Some("first"));
+
+        // Overwrite immediately without sleeping (potentially identical mtime): cache must invalidate on byte mismatch.
+        std::fs::write(&wf_path, src_b).unwrap();
+        let (second_view, wf2, _) = store.get_with_path("demo", None).unwrap();
+        assert_ne!(first_view.revision, second_view.revision);
+        assert_eq!(wf2.description.as_deref(), Some("second"));
     }
 }

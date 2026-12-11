@@ -299,12 +299,10 @@ pub fn resolve_secret_source(source: &SecretSource) -> Result<String, String> {
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
+    let expanded = shellexpand::tilde_with_context(raw, || {
+        directories::BaseDirs::new().and_then(|dirs| dirs.home_dir().to_str().map(str::to_owned))
+    });
+    PathBuf::from(expanded.as_ref())
 }
 
 #[cfg(test)]

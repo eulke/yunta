@@ -8,6 +8,7 @@ publish = false
 description = "Thin terminal host running yunta-ui over surco-tui with protocol performers."
 
 [dependencies]
+futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-cli.workspace = true

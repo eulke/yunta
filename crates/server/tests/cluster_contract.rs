@@ -390,10 +390,13 @@ async fn leader_failover_under_15s_wfq_fairness_and_k8s_ephemeral_env_contract()
         .engine()
         .provision_k8s_environment(&run.id, &k8s_spec, Some(&policy))
         .unwrap();
-    assert!(prov
-        .manifests
-        .namespace_yaml
-        .contains("pod-security.kubernetes.io/enforce: \"restricted\""));
+    let ns_doc: serde_json::Value =
+        yunta_domain::yaml::parse_typed_document(&prov.manifests.namespace_yaml)
+            .expect("valid K8s namespace YAML");
+    assert_eq!(
+        ns_doc["metadata"]["labels"]["pod-security.kubernetes.io/enforce"],
+        "restricted"
+    );
     assert!(prov.manifests.network_policy_yaml.contains("egress: []"));
     assert!(!prov.manifests.pod_yaml.contains("docker.sock"));
 

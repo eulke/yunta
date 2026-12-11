@@ -95,6 +95,7 @@ backon = { version = "1", default-features = false, features = ["std", "tokio-sl
 base64 = "0.23"
 brush-parser = "0.5"
 bytes = "1"
+bytesize = "2"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context", "suggestions", "color"] }
 clap_complete = "4"
 const-hex = "1"
@@ -109,18 +110,22 @@ globset = "0.4.22"
 hmac = { version = "0.13", features = ["zeroize"] }
 http = "1"
 http-body-util = "0.1"
+httpdate = "1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server", "server-auto", "tokio"] }
 indexmap = { version = "2", features = ["serde"] }
 ipnet = "2"
-jiff = "1"
+jiff = { version = "1", default-features = false, features = ["std", "serde"] }
 js-sys = "0.3.107"
 jsonrpsee-types = "0.26"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 nix = { version = "0.32", features = ["signal", "process", "socket"] }
+oci-spec = { version = "0.10", default-features = false, features = ["distribution", "image"] }
 path-clean = "1"
 proptest = "1"
+quick-xml = { version = "0.42", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+reflink-copy = "0.1"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls", "stream"] }
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io", "transport-async-rw"] }
@@ -129,9 +134,15 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-pki-types = { version = "1", features = ["std"] }
 saphyr-parser = "0.4"
 schemars = "1"
+semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"] }
 serde_json = "1"
+serde_json_canonicalizer = "0.4"
+serde_with = { version = "3", default-features = false, features = ["std", "macros"] }
 sha2 = "0.11"
+shellexpand = "3"
+slug = "0.1"
 subtle = "2"
 surco-tokens = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
 surco-core = { git = "https://github.com/eulke/surco", tag = "v0.2.1" }
@@ -150,9 +161,13 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = { version = "1", default-features = false, features = ["display", "serde"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
+ulid = { version = "3", default-features = false }
 url = "2"
+walkdir = "2"
 wasm-bindgen = "0.2.130"
 web-sys = { version = "0.3.107", features = ["CloseEvent", "ErrorEvent", "Event", "Headers", "Location", "MessageEvent", "Request", "RequestCredentials", "RequestInit", "Response", "WebSocket", "Window"] }
+which = "8"
+yaml-edit = { version = "0.3", default-features = false }
 zeroize = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]

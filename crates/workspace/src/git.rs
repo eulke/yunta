@@ -516,27 +516,64 @@ impl HermeticGit {
 }
 
 fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dst)?;
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            copy_path_recursive(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-    } else if src.is_file() {
+    let root_meta = std::fs::symlink_metadata(src)?;
+    if root_meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if root_meta.is_file() {
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(src, dst)?;
+        remove_existing_file(dst)?;
+        reflink_copy::reflink_or_copy(src, dst)?;
+        return Ok(());
+    }
+    if !root_meta.is_dir() {
+        return Ok(());
+    }
+    for entry in walkdir::WalkDir::new(src).follow_links(false) {
+        let entry = entry.map_err(|err| {
+            err.into_io_error()
+                .unwrap_or_else(|| std::io::Error::other("walkdir error"))
+        })?;
+        let rel = entry
+            .path()
+            .strip_prefix(src)
+            .map_err(std::io::Error::other)?;
+        let target = if rel.as_os_str().is_empty() {
+            dst.to_path_buf()
+        } else {
+            dst.join(rel)
+        };
+        if entry.file_type().is_symlink() {
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_file() {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            remove_existing_file(&target)?;
+            reflink_copy::reflink_or_copy(entry.path(), &target)?;
+        }
     }
     Ok(())
 }
 
-fn count_files(path: &Path) -> usize {
-    if path.is_file() {
-        return 1;
+fn remove_existing_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries.flatten().map(|e| count_files(&e.path())).sum()
+}
+
+fn count_files(path: &Path) -> usize {
+    walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+        .count()
 }

@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use semver::{Comparator, Op, Prerelease, VersionReq};
 use serde::{Deserialize, Serialize};
 
 /// Protocol family spoken by a provider driver.
@@ -78,8 +79,8 @@ pub struct ProviderDeclaration {
     pub binary: String,
     /// Default command arguments placed before driver-managed protocol flags.
     pub default_args: Vec<String>,
-    /// Verified CLI version range string.
-    pub versions: String,
+    /// Verified CLI semantic version requirement.
+    pub versions: VersionReq,
     /// Minimal external HTTPS hosts required by the provider API.
     pub hosts: Vec<String>,
     /// Relative paths under `$HOME` where the provider stores writable session state.
@@ -111,7 +112,7 @@ pub fn claude_declaration() -> ProviderDeclaration {
         kind: ProviderKind::Claude,
         binary: "claude".to_string(),
         default_args: Vec::new(),
-        versions: ">=2.1.0".to_string(),
+        versions: min_version_req(2, 1, 0),
         hosts: vec!["api.anthropic.com".to_string()],
         state: vec![".claude/projects".to_string(), ".claude.json".to_string()],
         readable,
@@ -129,7 +130,7 @@ pub fn codex_declaration() -> ProviderDeclaration {
         kind: ProviderKind::Codex,
         binary: "codex".to_string(),
         default_args: Vec::new(),
-        versions: ">=0.115.0".to_string(),
+        versions: min_version_req(0, 115, 0),
         hosts: vec!["chatgpt.com".to_string()],
         state: vec![".codex".to_string()],
         readable: vec![".codex".to_string()],
@@ -167,7 +168,7 @@ pub fn antigravity_declaration() -> ProviderDeclaration {
         kind: ProviderKind::Acp,
         binary: "agy".to_string(),
         default_args: vec!["acp".to_string()],
-        versions: ">=1.0.0".to_string(),
+        versions: min_version_req(1, 0, 0),
         hosts: vec!["daily-cloudcode-pa.googleapis.com".to_string()],
         state: vec![
             ".config/antigravity".to_string(),
@@ -206,20 +207,31 @@ pub fn declaration_for(id: &str) -> Option<ProviderDeclaration> {
     }
 }
 
+fn min_version_req(major: u64, minor: u64, patch: u64) -> VersionReq {
+    VersionReq {
+        comparators: vec![Comparator {
+            op: Op::GreaterEq,
+            major,
+            minor: Some(minor),
+            patch: Some(patch),
+            pre: Prerelease::EMPTY,
+        }],
+    }
+}
+
 /// Expands one `$HOME`-relative entry (or leading `~/` / `~` path) against `home`,
 /// preserving already-absolute paths.
 pub fn expand_home_path(home: &Path, entry: &str) -> PathBuf {
-    if let Some(rest) = entry.strip_prefix("~/") {
+    let expanded = shellexpand::tilde_with_context(entry, || home.to_str());
+    let p = Path::new(expanded.as_ref());
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else if let Some(rest) = entry.strip_prefix("~/") {
         home.join(rest)
     } else if entry == "~" {
         home.to_path_buf()
     } else {
-        let p = Path::new(entry);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            home.join(p)
-        }
+        home.join(p)
     }
 }
 
@@ -251,5 +263,9 @@ mod tests {
         assert_eq!(agy.hosts, vec!["daily-cloudcode-pa.googleapis.com"]);
         assert!(agy.loopback_ipc);
         assert_eq!(agy.skills, SkillDelivery::AcpAddDir);
+        assert!(claude.versions.matches(&semver::Version::new(2, 1, 0)));
+        assert!(!claude.versions.matches(&semver::Version::new(2, 0, 9)));
+        assert!(codex.versions.matches(&semver::Version::new(0, 115, 0)));
+        assert!(agy.versions.matches(&semver::Version::new(1, 0, 0)));
     }
 }
