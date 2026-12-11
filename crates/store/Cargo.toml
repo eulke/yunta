@@ -9,7 +9,7 @@ description = "Append-only event log, transactional SQLite projections, content-
 
 [dependencies]
 const-hex.workspace = true
-rusqlite = { workspace = true, features = ["bundled"] }
+rusqlite = { workspace = true, features = ["bundled", "cache"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

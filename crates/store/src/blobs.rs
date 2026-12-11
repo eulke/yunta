@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use yunta_domain::id::Digest;
@@ -15,14 +16,11 @@ use crate::traits::{BlobStore, StoreError};
 /// Prefix shard length (`objects/<aa>/<sha256>`).
 const SHARD_PREFIX_LEN: usize = 2;
 
-/// Restrictive POSIX file mode (`0600`) applied to stored content-addressed blobs at rest.
-#[cfg(unix)]
-const BLOB_FILE_MODE: u32 = 0o600;
-
 /// Local filesystem implementation of [`BlobStore`].
 #[derive(Debug, Clone)]
 pub struct LocalBlobStore {
     root: PathBuf,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl LocalBlobStore {
@@ -30,7 +28,10 @@ impl LocalBlobStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     fn path_for(&self, digest: &Digest) -> PathBuf {
@@ -62,18 +63,16 @@ impl BlobStore for LocalBlobStore {
         if target.is_file() {
             return Ok(digest);
         }
+        let _guard = self.write_lock.lock().ok();
+        if target.is_file() {
+            return Ok(digest);
+        }
         let parent = target.parent().unwrap_or(&self.root);
         fs::create_dir_all(parent)?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".blob.tmp.");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(BLOB_FILE_MODE));
-        }
-        let mut tmp = builder.tempfile_in(parent)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".blob.tmp.")
+            .tempfile_in(parent)?;
         tmp.write_all(bytes)?;
-        tmp.flush()?;
         tmp.persist(&target).map_err(|err| err.error)?;
         Ok(digest)
     }
@@ -149,6 +148,16 @@ mod tests {
         let d2 = store.put(b"hello world", 1024).unwrap();
         assert_eq!(d1, d2);
         assert!(store.exists(&d1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(store.path_for(&d1))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "stored blobs must remain owner-only (0600)");
+        }
         assert_eq!(store.get(&d1).unwrap(), b"hello world");
         assert_eq!(store.list().unwrap(), vec![d1.clone()]);
 

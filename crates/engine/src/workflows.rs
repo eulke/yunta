@@ -16,12 +16,25 @@ use yunta_protocol::views::{
     WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
 
+/// Maximum number of parsed workflow files retained in memory per [`WorkflowStore`].
+const MAX_WORKFLOW_CACHE_ENTRIES: usize = 256;
+
+struct CachedWorkflow {
+    raw: Vec<u8>,
+    source: String,
+    revision: String,
+    inputs: Vec<String>,
+    gates: BTreeMap<String, Vec<String>>,
+    workflow: Workflow,
+}
+
 /// Manages reading, checking, and compare-and-swap saving of workflow YAML files
 /// across project and person layers.
 pub struct WorkflowStore {
     project_root: PathBuf,
     person_root: PathBuf,
     write_lock: Mutex<()>,
+    parse_cache: Mutex<BTreeMap<PathBuf, CachedWorkflow>>,
 }
 
 impl WorkflowStore {
@@ -32,6 +45,7 @@ impl WorkflowStore {
             project_root,
             person_root,
             write_lock: Mutex::new(()),
+            parse_cache: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -347,15 +361,29 @@ impl WorkflowStore {
         let (chosen_place, path) = self.resolve_path(name, place)?;
 
         let bytes = std::fs::read(&path).map_err(|_| ProtocolError::not_found("workflow", name))?;
+        let mut cache_guard = self.parse_cache.lock().ok();
+        if let Some(entry) = cache_guard.as_ref().and_then(|c| c.get(&path)) {
+            if entry.raw == bytes {
+                let view = WorkflowSourceView {
+                    name: name.to_string(),
+                    place: chosen_place,
+                    source: entry.source.clone(),
+                    revision: entry.revision.clone(),
+                    inputs: entry.inputs.clone(),
+                    gates: entry.gates.clone(),
+                };
+                return Ok((view, entry.workflow.clone(), path));
+            }
+        }
         let revision = sha256_hex(&bytes);
-        let source = String::from_utf8(bytes).map_err(|e| {
+        let source = String::from_utf8(bytes.clone()).map_err(|e| {
             ProtocolError::invalid("utf8", format!("workflow file must be UTF-8: {e}"))
         })?;
         let wf = parse_workflow(&source)
             .map_err(|e| ProtocolError::invalid("workflow_parse", e.to_string()))?;
 
-        let inputs = wf.inputs.keys().map(ToString::to_string).collect();
-        let mut gates = BTreeMap::new();
+        let inputs: Vec<String> = wf.inputs.keys().map(ToString::to_string).collect();
+        let mut gates: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (nid, node) in &wf.nodes {
             if let NodeKind::Gate(g) = &node.kind {
                 gates.insert(
@@ -363,6 +391,23 @@ impl WorkflowStore {
                     g.options.iter().map(|o| o.id.to_string()).collect(),
                 );
             }
+        }
+
+        if let Some(cache) = cache_guard.as_mut() {
+            if cache.len() >= MAX_WORKFLOW_CACHE_ENTRIES && !cache.contains_key(&path) {
+                cache.clear();
+            }
+            cache.insert(
+                path.clone(),
+                CachedWorkflow {
+                    raw: bytes,
+                    source: source.clone(),
+                    revision: revision.clone(),
+                    inputs: inputs.clone(),
+                    gates: gates.clone(),
+                    workflow: wf.clone(),
+                },
+            );
         }
 
         let view = WorkflowSourceView {
@@ -1207,5 +1252,32 @@ mod tests {
                 .map(|(_, c)| c.cmd.as_str()),
             Some("true")
         );
+    }
+
+    #[test]
+    fn workflow_parse_cache_detects_same_millisecond_byte_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let person = dir.path().join("person");
+        let wf_path = project.join(".yunta/workflows/demo.yaml");
+        std::fs::create_dir_all(wf_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&person).unwrap();
+
+        let src_a = "version: 1\ndescription: first\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: ok, label: Ok }\n";
+        let src_b = "version: 1\ndescription: second\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    options:\n      - { id: ok, label: Ok }\n";
+        std::fs::write(&wf_path, src_a).unwrap();
+
+        let store = WorkflowStore::new(project, person);
+        let (first_view, wf1, _) = store.get_with_path("demo", None).unwrap();
+        let (cached_view, wf1_cached, _) = store.get_with_path("demo", None).unwrap();
+        assert_eq!(first_view.revision, cached_view.revision);
+        assert_eq!(wf1.description.as_deref(), Some("first"));
+        assert_eq!(wf1_cached.description.as_deref(), Some("first"));
+
+        // Overwrite immediately without sleeping (potentially identical mtime): cache must invalidate on byte mismatch.
+        std::fs::write(&wf_path, src_b).unwrap();
+        let (second_view, wf2, _) = store.get_with_path("demo", None).unwrap();
+        assert_ne!(first_view.revision, second_view.revision);
+        assert_eq!(wf2.description.as_deref(), Some("second"));
     }
 }

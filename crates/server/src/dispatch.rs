@@ -627,6 +627,32 @@ impl Dispatcher {
         self.handle_with_auth(req, surface, &auth).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn record_audit(
+        &self,
+        timestamp_ms: i64,
+        actor_id: &str,
+        role: yunta_protocol::methods::Role,
+        surface: Surface,
+        method: &str,
+        allowed: bool,
+        error_code: Option<ErrorCode>,
+        rule: Option<String>,
+    ) {
+        self.audit
+            .record_async(
+                timestamp_ms,
+                actor_id,
+                role,
+                surface,
+                method,
+                allowed,
+                error_code,
+                rule,
+            )
+            .await;
+    }
+
     /// Handles one [`RpcRequest`] under explicit [`AuthContext`] privileges.
     pub async fn handle_with_auth(
         &self,
@@ -639,7 +665,7 @@ impl Dispatcher {
         let now_ms = now_epoch_ms();
         if let Some(m) = yunta_protocol::methods::Method::parse(&req.method) {
             if let Err(err) = auth.authorize(m) {
-                self.audit.record(
+                self.record_audit(
                     now_ms,
                     &auth.actor_id,
                     auth.role,
@@ -648,13 +674,14 @@ impl Dispatcher {
                     false,
                     Some(err.code),
                     err.rule.clone(),
-                );
+                )
+                .await;
                 return RpcResponse::err(id, err);
             }
         }
         if req.method != "initialize" {
             if let Err(err) = self.policy.check_rate_limit(&auth.actor_id, now_ms) {
-                self.audit.record(
+                self.record_audit(
                     now_ms,
                     &auth.actor_id,
                     auth.role,
@@ -663,13 +690,14 @@ impl Dispatcher {
                     false,
                     Some(err.code),
                     err.rule.clone(),
-                );
+                )
+                .await;
                 return RpcResponse::err(id, err);
             }
         }
         match Box::pin(self.dispatch(&req.method, req.params, surface, auth)).await {
             Ok(val) => {
-                self.audit.record(
+                self.record_audit(
                     now_ms,
                     &auth.actor_id,
                     auth.role,
@@ -678,11 +706,12 @@ impl Dispatcher {
                     true,
                     None,
                     None,
-                );
+                )
+                .await;
                 RpcResponse::ok(id, val)
             }
             Err(err) => {
-                self.audit.record(
+                self.record_audit(
                     now_ms,
                     &auth.actor_id,
                     auth.role,
@@ -691,7 +720,8 @@ impl Dispatcher {
                     false,
                     Some(err.code),
                     err.rule.clone(),
-                );
+                )
+                .await;
                 RpcResponse::err(id, err)
             }
         }
@@ -1920,16 +1950,6 @@ impl Dispatcher {
                     .engine
                     .ingest_work_item(&p, active_policy.as_ref(), actor)
                     .await?;
-                if res.accepted {
-                    self.outbox.notify_deliveries();
-                    if self.events_tx.receiver_count() > 0 {
-                        if let Some(ref rid) = res.run_id {
-                            if let Ok(run) = self.engine.get_run(rid) {
-                                self.publish_run_change(&run);
-                            }
-                        }
-                    }
-                }
                 to_val(res)
             }
             "adoption.status" => {

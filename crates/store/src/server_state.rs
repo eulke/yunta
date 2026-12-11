@@ -193,7 +193,7 @@ impl SqliteStore {
     pub fn load_run_snapshot(&self, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
         let conn = self.lock()?;
         let raw: Option<String> = conn
-            .prepare("SELECT state_json FROM run_snapshots WHERE run_id = ?1")?
+            .prepare_cached("SELECT state_json FROM run_snapshots WHERE run_id = ?1")?
             .query_row([run_id.as_str()], |row| row.get(0))
             .optional()?;
         match raw {
@@ -209,7 +209,7 @@ impl SqliteStore {
         after_seq: u64,
     ) -> Result<Vec<Event>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT seq, at_ms, actor_json, body_json
              FROM events WHERE run_id = ?1 AND seq > ?2 ORDER BY seq ASC",
         )?;
@@ -335,21 +335,27 @@ impl SqliteStore {
     // Audit log
     // -------------------------------------------------------------------------
 
-    /// Appends one protocol audit record into `audit` and returns its monotonic `seq` (`id`).
-    pub fn append_audit(
+    /// Appends a batch of protocol audit records inside one immediate SQLite transaction.
+    pub fn append_audit_batch(
         &self,
-        at_ms: i64,
-        actor_id: &str,
-        method: &str,
-        detail_json: &str,
-    ) -> Result<u64, StoreError> {
-        let conn = self.lock()?;
-        conn.prepare(
-            "INSERT INTO audit (at_ms, actor_json, action, detail_json)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![at_ms, actor_id, method, detail_json])?;
-        Ok(u64::try_from(conn.last_insert_rowid()).unwrap_or(1))
+        rows: &[(i64, String, String, String)],
+    ) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO audit (at_ms, actor_json, action, detail_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (at_ms, actor_id, method, detail_json) in rows {
+                stmt.execute(params![at_ms, actor_id, method, detail_json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Lists persisted audit rows strictly after `since_seq`, ordered by `id ASC`.
@@ -359,7 +365,7 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<Vec<PersistedAuditRow>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, at_ms, actor_json, action, detail_json
              FROM audit WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
         )?;
@@ -754,18 +760,8 @@ impl SqliteStore {
         project_id: &str,
         created_at_ms: i64,
     ) -> Result<(), StoreError> {
-        let project = if project_id.trim().is_empty() {
-            "default"
-        } else {
-            project_id.trim()
-        };
         let conn = self.lock()?;
-        conn.prepare(
-            "INSERT OR IGNORE INTO run_starters (run_id, actor_id, project_id, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![run_id, actor_id, project, created_at_ms])?;
-        Ok(())
+        record_run_starter_in_conn(&conn, run_id, actor_id, project_id, created_at_ms)
     }
 
     /// Looks up the persisted starter actor id for `run_id`.
@@ -890,16 +886,38 @@ impl SqliteStore {
     }
 }
 
+/// Persists the actor and spend-accounting project key into `run_starters` on an open connection
+/// or transaction.
+pub(crate) fn record_run_starter_in_conn(
+    conn: &Connection,
+    run_id: &str,
+    actor_id: &str,
+    project_id: &str,
+    created_at_ms: i64,
+) -> Result<(), StoreError> {
+    let project = if project_id.trim().is_empty() {
+        "default"
+    } else {
+        project_id.trim()
+    };
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO run_starters (run_id, actor_id, project_id, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![run_id, actor_id, project, created_at_ms])?;
+    Ok(())
+}
+
 /// Inserts a row into `public_events` inside an open write transaction and enqueues
 /// one pending `outbox` delivery for every registered webhook.
 pub(crate) fn append_public_event_in_tx(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     at_ms: i64,
     kind: &str,
     run_id: &str,
     body_json: &str,
 ) -> Result<u64, StoreError> {
-    tx.prepare(
+    tx.prepare_cached(
         "INSERT INTO public_events (at_ms, kind, run_id, body_json)
          VALUES (?1, ?2, ?3, ?4)",
     )?
@@ -908,7 +926,7 @@ pub(crate) fn append_public_event_in_tx(
     let pos = u64::try_from(pos_i).unwrap_or(0);
 
     let webhook_names: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT name FROM webhooks ORDER BY name ASC")?;
+        let mut stmt = tx.prepare_cached("SELECT name FROM webhooks ORDER BY name ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
@@ -922,7 +940,7 @@ pub(crate) fn append_public_event_in_tx(
             "run_id": run_id,
             "payload": payload_val,
         }))?;
-        let mut ins = tx.prepare(
+        let mut ins = tx.prepare_cached(
             "INSERT INTO outbox
              (topic, payload, created_at_ms, attempts, webhook_name, event_position, next_attempt_at_ms, status)
              VALUES (?1, ?2, ?3, 0, ?4, ?5, ?3, 'pending')",
