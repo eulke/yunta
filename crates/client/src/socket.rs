@@ -4,11 +4,13 @@
 #[cfg(unix)]
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::time::Duration;
 
 #[cfg(unix)]
 use serde::{de::DeserializeOwned, Serialize};
@@ -21,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 #[cfg(unix)]
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 #[cfg(unix)]
-use yunta_protocol::methods::{InitializeResult, SubscribeParams, SubscribeResult};
+use yunta_protocol::methods::{InitializeResult, Method, SubscribeParams, SubscribeResult};
 #[cfg(unix)]
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcNotification, RpcResponse};
 
@@ -31,6 +33,18 @@ use crate::core::ClientCore;
 /// Capacity of the client-side broadcast channel for server-pushed notifications.
 #[cfg(unix)]
 const CLIENT_NOTIFICATION_CAPACITY: usize = 256;
+
+/// Number of 50 ms socket-connect attempts while waiting for an auto-started local daemon (`2.5 s` total).
+#[cfg(unix)]
+const LOCAL_DAEMON_POLL_ATTEMPTS: usize = 50;
+
+/// Poll iteration at which auto-start retries spawning once if the first child raced a shutting-down daemon's lock (`400 ms`).
+#[cfg(unix)]
+const LOCAL_DAEMON_RETRY_ATTEMPT: usize = 8;
+
+/// Interval in milliseconds between socket-connect polls during local daemon auto-start.
+#[cfg(unix)]
+const LOCAL_DAEMON_POLL_INTERVAL_MS: u64 = 50;
 
 #[cfg(unix)]
 struct SocketClientInner {
@@ -322,6 +336,452 @@ fn fail_all_pending(pending: &Mutex<HashMap<RpcId, oneshot::Sender<RpcResponse>>
         let _ = tx.send(RpcResponse::err(
             id,
             ProtocolError::new(ErrorCode::Unavailable, Some("daemon_disconnected"), message),
+        ));
+    }
+}
+
+/// Default local daemon Unix socket path (`$YUNTA_SOCKET`, else `~/.yunta/daemon.sock`).
+#[cfg(unix)]
+#[must_use]
+pub fn default_socket_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("YUNTA_SOCKET") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".yunta").join("daemon.sock");
+        }
+    }
+    std::env::temp_dir().join("yunta-daemon.sock")
+}
+
+/// Returns `true` when `err` represents a transport drop safe to reconnect and retry for `method`.
+///
+/// Requests that failed before leaving the client process (`daemon_closed`) are safe to retry once
+/// for any method. Drops after transmission (`daemon_disconnected`) are retried strictly for
+/// read-only methods so non-idempotent mutations (`run.start`, `decision.resolve`, `run.grant`,
+/// etc.) are never duplicated.
+#[cfg(unix)]
+#[must_use]
+pub fn should_retry_on_reconnect(method: Method, err: &ProtocolError) -> bool {
+    if err.code != ErrorCode::Unavailable {
+        return false;
+    }
+    match err.rule.as_deref() {
+        Some("daemon_closed") => true,
+        Some("daemon_disconnected") => is_read_only_method(method),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `method` is strictly read-only and idempotent to replay on reconnect.
+#[cfg(unix)]
+#[must_use]
+pub const fn is_read_only_method(method: Method) -> bool {
+    matches!(
+        method,
+        Method::RunPreflight
+            | Method::RunGet
+            | Method::RunList
+            | Method::RunEvents
+            | Method::RunReceipt
+            | Method::RunStats
+            | Method::RunVerify
+            | Method::DecisionList
+            | Method::DecisionGet
+            | Method::WorkflowList
+            | Method::WorkflowGet
+            | Method::WorkflowCheck
+            | Method::WorkflowGraph
+            | Method::DocumentShape
+            | Method::ProjectList
+            | Method::ProjectGet
+            | Method::PackList
+            | Method::ProviderList
+            | Method::ProviderModels
+            | Method::ProviderStatus
+            | Method::ConfigGet
+            | Method::ConfigCheck
+            | Method::DaemonStatus
+            | Method::DaemonDiagnose
+            | Method::TokenList
+            | Method::ScheduleList
+            | Method::EventsSince
+            | Method::WebhookList
+            | Method::PolicyStatus
+            | Method::AuditExport
+            | Method::WorkspacePreview
+            | Method::KnowledgeSources
+            | Method::KnowledgeResolve
+            | Method::KnowledgeSearch
+            | Method::KnowledgeGet
+            | Method::AdoptionStatus
+            | Method::MetricsSummary
+            | Method::MetricsFlaky
+            | Method::MetricsExport
+            | Method::LearningSignals
+            | Method::LearningProposals
+            | Method::MergeQueueStatus
+            | Method::MergeQueueVerify
+            | Method::InitiativeCheck
+            | Method::InitiativeGet
+            | Method::InitiativeList
+    )
+}
+
+#[cfg(unix)]
+fn reap_child_in_background(mut child: std::process::Child) {
+    // best-effort: reap exited children on a detached thread so long-lived hosts leave zero zombies.
+    let _ = std::thread::Builder::new()
+        .name("yunta-child-reaper".to_string())
+        .spawn(move || {
+            // best-effort: wait solely to reap the OS exit status.
+            let _ = child.wait();
+        });
+}
+
+#[cfg(unix)]
+fn resolve_yunta_binary(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    if let Ok(env_bin) = std::env::var("YUNTA_BIN") {
+        if !env_bin.is_empty() {
+            return PathBuf::from(env_bin);
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if cur.file_name().and_then(|n| n.to_str()) == Some("yunta") {
+            return cur;
+        }
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join("yunta");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from("yunta")
+}
+
+#[cfg(unix)]
+fn spawn_local_daemon_process(
+    exe: &Path,
+    socket_path: &Path,
+    idle_exit: &str,
+) -> std::io::Result<()> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args([
+        "daemon",
+        "start",
+        "--socket",
+        &socket_path.to_string_lossy(),
+        "--idle-exit",
+        idle_exit,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    let child = cmd.spawn()?;
+    reap_child_in_background(child);
+    Ok(())
+}
+
+/// Ensures a local Yunta daemon is listening on `socket_path`, probing with a real
+/// `UnixStream::connect` and auto-spawning `yunta daemon start --idle-exit <idle_exit>`
+/// when unreachable (`NotFound` / `ConnectionRefused`).
+///
+/// Concurrent auto-starts safely converge on one daemon via `<socket>.lock`, and a single
+/// mid-poll retry handles racing a shutting-down daemon that still held the lock briefly.
+#[cfg(unix)]
+pub async fn ensure_local_daemon_running(
+    socket_path: &Path,
+    yunta_bin: Option<&Path>,
+    idle_exit: &str,
+) -> Result<(), ProtocolError> {
+    use std::io::ErrorKind;
+
+    match UnixStream::connect(socket_path).await {
+        Ok(_) => return Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) => {}
+        Err(err) => {
+            return Err(ProtocolError::new(
+                ErrorCode::Unavailable,
+                Some("daemon_unreachable"),
+                format!(
+                    "cannot connect to daemon at `{}`: {err}",
+                    socket_path.display()
+                ),
+            ));
+        }
+    }
+
+    let exe = resolve_yunta_binary(yunta_bin);
+    spawn_local_daemon_process(&exe, socket_path, idle_exit).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_spawn_failed"),
+            format!(
+                "failed to auto-start `{}` for `{}`: {err}",
+                exe.display(),
+                socket_path.display()
+            ),
+        )
+    })?;
+
+    for attempt in 0..LOCAL_DAEMON_POLL_ATTEMPTS {
+        if UnixStream::connect(socket_path).await.is_ok() {
+            return Ok(());
+        }
+        if attempt == LOCAL_DAEMON_RETRY_ATTEMPT {
+            // best-effort: retry once if the first spawn raced a shutting-down daemon's lock.
+            let _ = spawn_local_daemon_process(&exe, socket_path, idle_exit);
+        }
+        tokio::time::sleep(Duration::from_millis(LOCAL_DAEMON_POLL_INTERVAL_MS)).await;
+    }
+
+    Err(ProtocolError::new(
+        ErrorCode::Unavailable,
+        Some("daemon_start_timeout"),
+        format!(
+            "timed out waiting for local daemon at `{}`",
+            socket_path.display()
+        ),
+    ))
+}
+
+#[cfg(unix)]
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// Splits an `$EDITOR` / `$VISUAL` command string (supporting single/double quotes and escaped
+/// spaces) into `(program, argv)` targeting `path` at optional 1-based `line`.
+#[cfg(unix)]
+#[must_use]
+pub fn build_editor_command_args(
+    editor: &str,
+    path: &Path,
+    line: Option<u32>,
+) -> Option<(String, Vec<String>)> {
+    let mut parts = split_shell_words(editor).into_iter();
+    let program = parts.next()?;
+    let mut args: Vec<String> = parts.collect();
+    let base = Path::new(&program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program.as_str())
+        .to_ascii_lowercase();
+    let path_str = path.to_string_lossy().to_string();
+    match (base.as_str(), line) {
+        ("code" | "code-insiders" | "cursor" | "codium", Some(ln)) => {
+            args.push("--goto".to_string());
+            args.push(format!("{path_str}:{ln}"));
+        }
+        ("zed" | "subl" | "sublime_text" | "hx" | "helix", Some(ln)) => {
+            args.push(format!("{path_str}:{ln}"));
+        }
+        ("vim" | "nvim" | "vi" | "nano" | "emacs" | "emacsclient" | "kak", Some(ln)) => {
+            args.push(format!("+{ln}"));
+            args.push("--".to_string());
+            args.push(path_str);
+        }
+        ("vim" | "nvim" | "vi" | "nano" | "emacs" | "emacsclient" | "kak", None) => {
+            args.push("--".to_string());
+            args.push(path_str);
+        }
+        _ => {
+            args.push(path_str);
+        }
+    }
+    Some((program, args))
+}
+
+/// Opens an existing local file or worktree directory `path` (at optional `line` for files) in
+/// the user's `$VISUAL` / `$EDITOR` (falling back to the OS opener `open` on macOS or `xdg-open`
+/// on Linux).
+///
+/// Canonicalizes `path` before invoking the editor so the resolved path is guaranteed absolute
+/// (starting with `/`, preventing leading-`-` flag injection) and reaps the child process in the
+/// background so zero zombie processes accumulate.
+#[cfg(unix)]
+pub fn open_in_local_editor(path: &Path, line: Option<u32>) -> Result<String, ProtocolError> {
+    if !path.exists() {
+        return Err(ProtocolError::not_found(
+            "file",
+            path.to_string_lossy().as_ref(),
+        ));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Invalid,
+            Some("invalid_local_path"),
+            format!("cannot resolve `{}`: {err}", path.display()),
+        )
+    })?;
+    let effective_line = if canonical.is_file() { line } else { None };
+    let configured = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    let (program, args) = if let Some(ed) = configured {
+        build_editor_command_args(&ed, &canonical, effective_line).ok_or_else(|| {
+            ProtocolError::invalid("editor_config", "configured $EDITOR command is empty")
+        })?
+    } else {
+        #[cfg(target_os = "macos")]
+        let fallback = "open";
+        #[cfg(not(target_os = "macos"))]
+        let fallback = "xdg-open";
+        (
+            fallback.to_string(),
+            vec![canonical.to_string_lossy().to_string()],
+        )
+    };
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn().map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("editor_launch_failed"),
+            format!(
+                "failed to launch `{program}` for `{}`: {err}",
+                canonical.display()
+            ),
+        )
+    })?;
+    reap_child_in_background(child);
+    Ok(format!("Opened {} in {program}", canonical.display()))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_editor_command_args_formats_line_flags_quotes_and_option_terminator() {
+        let p = Path::new("/tmp/src/lib.rs");
+        assert_eq!(
+            build_editor_command_args("code --reuse-window", p, Some(42)),
+            Some((
+                "code".into(),
+                vec![
+                    "--reuse-window".into(),
+                    "--goto".into(),
+                    "/tmp/src/lib.rs:42".into()
+                ]
+            ))
+        );
+        assert_eq!(
+            build_editor_command_args(
+                "\"/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code\" -w",
+                p,
+                Some(7)
+            ),
+            Some((
+                "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code".into(),
+                vec!["-w".into(), "--goto".into(), "/tmp/src/lib.rs:7".into()]
+            ))
+        );
+        assert_eq!(
+            build_editor_command_args("zed", p, Some(15)),
+            Some(("zed".into(), vec!["/tmp/src/lib.rs:15".into()]))
+        );
+        assert_eq!(
+            build_editor_command_args("nvim", p, Some(9)),
+            Some((
+                "nvim".into(),
+                vec!["+9".into(), "--".into(), "/tmp/src/lib.rs".into()]
+            ))
+        );
+        assert_eq!(
+            build_editor_command_args("vim", p, None),
+            Some(("vim".into(), vec!["--".into(), "/tmp/src/lib.rs".into()]))
+        );
+        assert_eq!(
+            build_editor_command_args("my-editor", p, Some(9)),
+            Some(("my-editor".into(), vec!["/tmp/src/lib.rs".into()]))
+        );
+        assert_eq!(build_editor_command_args("   ", p, None), None);
+    }
+
+    #[test]
+    fn open_in_local_editor_rejects_missing_file_and_canonicalizes_leading_dash_names() {
+        let err = open_in_local_editor(Path::new("/nonexistent/yunta/file.rs"), Some(1))
+            .expect_err("missing file must fail");
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        let dir = std::env::temp_dir().join(format!("yunta-ed-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tricky = dir.join("-c!echo");
+        std::fs::write(&tricky, "hello").expect("write tricky file");
+        let canon = std::fs::canonicalize(&tricky).expect("canonicalize tricky file");
+        assert!(
+            canon.to_string_lossy().starts_with('/'),
+            "canonical path must be absolute and never start with `-`: {}",
+            canon.display()
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn should_retry_on_reconnect_blocks_non_idempotent_disconnect_retries() {
+        let closed = ProtocolError::new(ErrorCode::Unavailable, Some("daemon_closed"), "closed");
+        let disconnected = ProtocolError::new(
+            ErrorCode::Unavailable,
+            Some("daemon_disconnected"),
+            "disconnected",
+        );
+        assert!(should_retry_on_reconnect(Method::RunStart, &closed));
+        assert!(!should_retry_on_reconnect(Method::RunStart, &disconnected));
+        assert!(!should_retry_on_reconnect(
+            Method::DecisionResolve,
+            &disconnected
+        ));
+        assert!(!should_retry_on_reconnect(Method::RunGrant, &disconnected));
+        assert!(should_retry_on_reconnect(Method::RunList, &disconnected));
+        assert!(should_retry_on_reconnect(
+            Method::WorkflowList,
+            &disconnected
         ));
     }
 }

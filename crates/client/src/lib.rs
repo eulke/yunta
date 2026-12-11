@@ -15,3 +15,17 @@ pub mod core;
 pub mod http;
 #[cfg(feature = "socket")]
 pub mod socket;
+
+/// Default auto-idle timeout passed when CLI, TUI, MCP, or Desktop auto-starts a local daemon (`15m`).
+pub const DEFAULT_AUTO_SPAWN_IDLE_EXIT: &str = "15m";
+
+/// Returns the configured `--idle-exit` duration string for auto-spawned local daemons
+/// (`YUNTA_DAEMON_IDLE_EXIT`, defaulting to `15m`).
+#[must_use]
+pub fn default_auto_spawn_idle_exit() -> String {
+    std::env::var("YUNTA_DAEMON_IDLE_EXIT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_AUTO_SPAWN_IDLE_EXIT.to_string())
+}

@@ -2,16 +2,27 @@
 //! - Single-foreground session/worktree focus (`Payments -> API -> Payments` continuity
 //!   via `Cmd+K` switcher preserving open file, scroll offset, focused `PartId`, and
 //!   unsent draft across live incoming `News`).
-//! - Evidence drawer invocation with exact origin `PartId` focus restoration.
-//! - Non-destructive notification routing (`Ask::Notify` ALWAYS opens Layer 2 evidence
-//!   confirmation and never approves a decision directly).
-//! - Unobtrusive title-bar pending-decision count and local vs remote `Link::file` handoff.
+//! - Non-destructive notification routing (`Ask::Notify` always opens evidence review
+//!   and never approves a decision directly).
+//! - Unobtrusive title-bar pending-decision count, multi-daemon selector popover, and
+//!   local `$EDITOR` vs remote read-only file handoff.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use surco_core::components::{Fields, Heading, Prose};
-use surco_core::{Doc, PartId, Route};
+use surco_core::components::Prose;
+use surco_core::{Doc, Route, Stroke, Tone};
+use yunta_protocol::views::RunView;
+
+use crate::controls::{ActionBar, ActionButton, NamedField, PickItem, PickList};
+
+/// One selectable daemon target surfaced in the desktop title-bar daemon switcher popover.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopDaemonOption {
+    pub id: String,
+    pub label: String,
+    pub is_remote: bool,
+}
 
 /// Per-session UI continuity snapshot preserved when switching foreground worktrees/sessions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,14 +37,8 @@ pub struct DesktopSessionFocus {
     pub focused_part_id: Option<String>,
     #[serde(default)]
     pub unsent_draft: String,
-}
-
-/// Active invoked evidence drawer state tracking the exact triggering [`PartId`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesktopDrawerState {
-    pub title: String,
-    pub origin_part_id: PartId,
-    pub split_ratio_pct: u8,
+    #[serde(default)]
+    pub route: Option<String>,
 }
 
 /// Action returned when activating a native OS notification or system-tray decision item.
@@ -53,13 +58,25 @@ pub enum FileHandoff {
     RemoteReadOnlyDrawer { path: String, line: Option<u32> },
 }
 
+/// One selectable entry produced by the `Cmd+K` session/destination switcher so rendering
+/// and keyboard `Enter` execution share the exact same ordered list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitcherTarget {
+    Session(String),
+    Destination {
+        part_id: &'static str,
+        label: &'static str,
+        route: &'static str,
+    },
+}
+
 /// Desktop continuity manager preserving single-foreground session state across switches and live updates.
 #[derive(Debug, Clone, Default)]
 pub struct DesktopContinuityState {
     pub active_session: String,
     pub sessions: BTreeMap<String, DesktopSessionFocus>,
-    pub drawer: Option<DesktopDrawerState>,
     pub pending_decisions: usize,
+    pub active_daemon_id: String,
     pub active_daemon_label: String,
     pub live_news_received: u64,
 }
@@ -68,6 +85,7 @@ impl DesktopContinuityState {
     /// Initializes desktop continuity state with `daemon_label` and an initial foreground session.
     #[must_use]
     pub fn new(daemon_label: impl Into<String>, initial_session: impl Into<String>) -> Self {
+        let label = daemon_label.into();
         let sid = initial_session.into();
         let mut sessions = BTreeMap::new();
         sessions.insert(
@@ -81,11 +99,17 @@ impl DesktopContinuityState {
         Self {
             active_session: sid,
             sessions,
-            drawer: None,
             pending_decisions: 0,
-            active_daemon_label: daemon_label.into(),
+            active_daemon_id: label.clone(),
+            active_daemon_label: label,
             live_news_received: 0,
         }
+    }
+
+    /// Sets the active daemon identifier and human-readable label.
+    pub fn set_active_daemon(&mut self, id: impl Into<String>, label: impl Into<String>) {
+        self.active_daemon_id = id.into();
+        self.active_daemon_label = label.into();
     }
 
     /// Returns a reference to the active foreground session's preserved continuity state.
@@ -127,20 +151,6 @@ impl DesktopContinuityState {
         self.pending_decisions = pending_decisions;
     }
 
-    /// Opens an invoked evidence drawer while recording the exact `origin_part_id` for focus restoration.
-    pub fn open_drawer(&mut self, title: impl Into<String>, origin_part_id: PartId) {
-        self.drawer = Some(DesktopDrawerState {
-            title: title.into(),
-            origin_part_id,
-            split_ratio_pct: 42,
-        });
-    }
-
-    /// Closes the evidence drawer and returns the exact [`PartId`] that must regain focus.
-    pub fn close_drawer(&mut self) -> Option<PartId> {
-        self.drawer.take().map(|d| d.origin_part_id)
-    }
-
     /// Formats the unobtrusive title-bar label including pending decision count when non-zero.
     #[must_use]
     pub fn window_title(&self) -> String {
@@ -158,7 +168,7 @@ impl DesktopContinuityState {
     }
 
     /// Routes an activated OS notification (`Ask::Notify`) or tray decision entry strictly to
-    /// Layer 2 evidence confirmation; never approves a decision directly.
+    /// evidence confirmation; never approves a decision directly.
     #[must_use]
     pub fn activate_notification(&self, decision_id: &str) -> NotificationActivation {
         NotificationActivation {
@@ -190,40 +200,278 @@ pub fn build_desktop_file_handoff(
     }
 }
 
-/// Renders a summary Surco [`Doc`] of the active desktop session focus and pending queue.
+/// Renders the calm focus-first desktop title-bar `Screen.chrome`:
+/// active foreground session switcher (`Cmd+K`), unobtrusive pending-decision count,
+/// daemon selector popover anchor, and quick workspace access.
 #[must_use]
-pub fn render_desktop_session_doc(state: &DesktopContinuityState) -> Doc {
-    let mut fields = Fields::new()
-        .push_if("Daemon", state.active_daemon_label.clone())
-        .push_if("Foreground session", state.active_session.clone())
-        .push_if("Pending decisions", state.pending_decisions.to_string());
-    if let Some(cur) = state.current() {
-        if let Some(ref file) = cur.open_file {
-            fields = fields.push_if(
-                "Open file",
-                format!("{file} (scroll {})", cur.scroll_offset),
-            );
-        }
-        if !cur.unsent_draft.is_empty() {
-            fields = fields.push_if("Draft", cur.unsent_draft.clone());
+pub fn render_desktop_chrome(
+    desktop: &DesktopContinuityState,
+    active_route: &str,
+    metrics_allowed: bool,
+) -> Doc {
+    let today_label = if desktop.pending_decisions > 0 {
+        format!("Today ({} pending)", desktop.pending_decisions)
+    } else {
+        "Today".to_string()
+    };
+    let mut buttons = vec![
+        ActionButton::new(
+            "desktop-open-switcher",
+            format!("{} (Cmd+K)", desktop.active_session),
+            Stroke::Char('k'),
+        )
+        .primary(true),
+        ActionButton::new("desktop-pending-decisions", today_label, Stroke::Char('1'))
+            .primary(active_route == "/today" || active_route == "/"),
+        ActionButton::new("nav-work", "Work", Stroke::Char('2'))
+            .primary(active_route == "/work" || active_route.starts_with("/runs")),
+    ];
+    if metrics_allowed {
+        buttons.push(
+            ActionButton::new("nav-health", "Health", Stroke::Char('3'))
+                .primary(active_route == "/health"),
+        );
+    }
+    buttons.push(
+        ActionButton::new("nav-knowledge", "Knowledge", Stroke::Char('4'))
+            .primary(active_route == "/knowledge"),
+    );
+    buttons.push(
+        ActionButton::new("nav-editor", "Editor", Stroke::Char('e'))
+            .primary(active_route == "/editor"),
+    );
+    buttons.push(ActionButton::new(
+        "desktop-daemon-anchor",
+        format!("Daemon: {}", desktop.active_daemon_label),
+        Stroke::Char('d'),
+    ));
+    buttons.push(
+        ActionButton::new("nav-settings", "Settings", Stroke::Char(','))
+            .primary(active_route == "/settings"),
+    );
+    Doc::new().with(ActionBar::new(buttons))
+}
+
+/// Returns the filtered ordered session/run ids shown in the `Cmd+K` switcher so both
+/// rendering and indexed pick resolution (`desktop-session-{idx}`) agree identically.
+#[must_use]
+pub fn switcher_session_targets(
+    desktop: &DesktopContinuityState,
+    runs: &[RunView],
+    query: &str,
+) -> Vec<String> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    for (sid, focus) in &desktop.sessions {
+        if q.is_empty()
+            || sid.to_ascii_lowercase().contains(&q)
+            || focus.worktree_label.to_ascii_lowercase().contains(&q)
+        {
+            out.push(sid.clone());
         }
     }
+    for run in runs {
+        let sid = run.id.as_str();
+        if desktop.sessions.contains_key(sid) {
+            continue;
+        }
+        let title = format!("Run: {} ({})", run.workflow, sid);
+        if q.is_empty()
+            || title.to_ascii_lowercase().contains(&q)
+            || run
+                .branch
+                .as_deref()
+                .is_some_and(|b| b.to_ascii_lowercase().contains(&q))
+        {
+            out.push(sid.to_string());
+        }
+    }
+    out
+}
+
+/// Returns the complete ordered `Cmd+K` switcher candidate list (matching sessions/runs first,
+/// followed by matching destinations) so `render_session_switcher_doc` and keyboard `Enter`
+/// always agree identically.
+#[must_use]
+pub fn switcher_targets(
+    desktop: &DesktopContinuityState,
+    runs: &[RunView],
+    query: &str,
+    metrics_allowed: bool,
+) -> Vec<SwitcherTarget> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut targets: Vec<SwitcherTarget> = switcher_session_targets(desktop, runs, query)
+        .into_iter()
+        .map(SwitcherTarget::Session)
+        .collect();
+
+    let destinations: &[(&str, &str, &str, bool)] = &[
+        (
+            "nav-today",
+            "Today (Glance & waiting decisions)",
+            "/today",
+            true,
+        ),
+        (
+            "nav-work",
+            "Work (Runs, Merge Queue, Initiatives)",
+            "/work",
+            true,
+        ),
+        (
+            "nav-health",
+            "Health (Metrics & flaky tests)",
+            "/health",
+            metrics_allowed,
+        ),
+        (
+            "nav-knowledge",
+            "Knowledge & learning proposals",
+            "/knowledge",
+            true,
+        ),
+        (
+            "nav-editor",
+            "Workflow editor (Canvas & YAML)",
+            "/editor",
+            true,
+        ),
+        (
+            "nav-settings",
+            "Settings (Person, Project, Organization)",
+            "/settings",
+            true,
+        ),
+    ];
+    for &(part_id, label, route, allowed) in destinations {
+        if !allowed {
+            continue;
+        }
+        if q.is_empty()
+            || label.to_ascii_lowercase().contains(&q)
+            || route.to_ascii_lowercase().contains(&q)
+        {
+            targets.push(SwitcherTarget::Destination {
+                part_id,
+                label,
+                route,
+            });
+        }
+    }
+    targets
+}
+
+/// Renders the `Cmd+K` session/worktree switcher and destination jump palette overlay.
+#[must_use]
+pub fn render_session_switcher_doc(
+    desktop: &DesktopContinuityState,
+    runs: &[RunView],
+    query: &str,
+    metrics_allowed: bool,
+) -> Doc {
+    let mut items = Vec::new();
+    let mut session_idx = 0usize;
+    for target in switcher_targets(desktop, runs, query, metrics_allowed) {
+        match target {
+            SwitcherTarget::Session(sid) => {
+                if let Some(focus) = desktop.sessions.get(&sid) {
+                    let detail = if !focus.unsent_draft.is_empty() {
+                        format!("draft saved ({})", focus.unsent_draft)
+                    } else if let Some(ref f) = focus.open_file {
+                        format!("{f} (scroll {})", focus.scroll_offset)
+                    } else {
+                        "foreground session".to_string()
+                    };
+                    items.push(
+                        PickItem::new(
+                            format!("desktop-session-{session_idx}"),
+                            format!("Session: {}", focus.worktree_label),
+                            detail,
+                            desktop.active_session == sid,
+                        )
+                        .tone(Tone::Running),
+                    );
+                } else if let Some(run) = runs.iter().find(|r| r.id.as_str() == sid) {
+                    let detail = run
+                        .branch
+                        .clone()
+                        .unwrap_or_else(|| format!("rev {}", run.revision));
+                    items.push(PickItem::new(
+                        format!("desktop-session-{session_idx}"),
+                        format!("Run: {} ({})", run.workflow, sid),
+                        detail,
+                        desktop.active_session == sid,
+                    ));
+                }
+                session_idx += 1;
+            }
+            SwitcherTarget::Destination { part_id, label, .. } => {
+                items.push(PickItem::new(part_id, label, "destination", false));
+            }
+        }
+    }
+
     let mut doc = Doc::new()
-        .with(Heading::new("Desktop Workspace"))
-        .with(fields);
-    if let Some(ref drawer) = state.drawer {
-        doc = doc.with(Prose::new(format!(
-            "Evidence drawer open: {} (split {}%)",
-            drawer.title, drawer.split_ratio_pct
-        )));
+        .with(NamedField::new(
+            "desktop-switcher-query",
+            "Filter",
+            query,
+            "Type session, worktree, run, or destination",
+        ))
+        .with(ActionBar::new([ActionButton::new(
+            "desktop-switcher-close",
+            "Close",
+            Stroke::Decline,
+        )]));
+    if items.is_empty() {
+        doc = doc.with(Prose::new("No sessions or destinations match the query."));
+    } else {
+        doc = doc.with(PickList::new(items));
     }
     doc
+}
+
+/// Renders the multi-daemon selector popover anchored to the title bar daemon control.
+#[must_use]
+pub fn render_daemon_popover_doc(
+    daemons: &[DesktopDaemonOption],
+    active_daemon_id: &str,
+    active_label: &str,
+) -> Doc {
+    let items: Vec<PickItem> = daemons
+        .iter()
+        .enumerate()
+        .map(|(idx, opt)| {
+            let kind = if opt.is_remote { "remote" } else { "local" };
+            PickItem::new(
+                format!("desktop-daemon-pick-{idx}"),
+                opt.label.clone(),
+                kind,
+                opt.id == active_daemon_id,
+            )
+            .tone(if opt.is_remote {
+                Tone::Muted
+            } else {
+                Tone::Done
+            })
+        })
+        .collect();
+    let mut doc = Doc::new();
+    if items.is_empty() {
+        doc = doc.with(Prose::new(format!("Connected to `{active_label}`.")));
+    } else {
+        doc = doc.with(PickList::new(items));
+    }
+    doc.with(ActionBar::new([ActionButton::new(
+        "desktop-daemon-close",
+        "Close",
+        Stroke::Decline,
+    )]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use surco_test::check_plain;
 
     #[test]
     fn switching_sessions_a_to_b_to_a_under_live_news_preserves_file_scroll_focus_and_draft() {
@@ -236,7 +484,6 @@ mod tests {
             cur.unsent_draft = "Check idempotency key header".into();
         }
 
-        // Switch Payments -> API via Cmd+K.
         desk.switch_session("API");
         {
             let api = desk.current_mut();
@@ -245,11 +492,9 @@ mod tests {
             api.unsent_draft = "Verify rate limiter".into();
         }
 
-        // Background live News arrive while viewing API!
         desk.record_live_news(2);
         assert!(desk.window_title().contains("(2 pending)"));
 
-        // Switch back API -> Payments and confirm EVERY field survived intact!
         let restored = desk.switch_session("Payments").clone();
         assert_eq!(
             restored.open_file.as_deref(),
@@ -264,22 +509,12 @@ mod tests {
     }
 
     #[test]
-    fn evidence_drawer_restores_exact_origin_part_and_notify_routes_to_layer2() {
-        let mut desk = DesktopContinuityState::new("team-server", "Payments");
-        let origin = PartId::new("decision:plan:4-6");
-        desk.open_drawer("Plan Diff Evidence", origin.clone());
-        let doc = render_desktop_session_doc(&desk);
-        assert!(check_plain(&doc).is_ok());
-
-        let restored_focus = desk.close_drawer();
-        assert_eq!(restored_focus, Some(origin));
-
-        // Activating Ask::Notify routes strictly to Layer 2 confirmation (never direct approve).
+    fn notification_activation_and_file_handoff_rules_hold() {
+        let desk = DesktopContinuityState::new("team-server", "Payments");
         let act = desk.activate_notification("DEC-99");
         assert_eq!(act.route.path, "/decisions/DEC-99");
         assert!(act.requires_layer2_confirmation);
 
-        // Local vs remote file handoff.
         assert_eq!(
             build_desktop_file_handoff("src/lib.rs", Some(42), false),
             FileHandoff::LocalEditor {
@@ -294,5 +529,20 @@ mod tests {
                 line: Some(42),
             }
         );
+    }
+
+    #[test]
+    fn switcher_targets_include_filtered_destinations_and_sessions() {
+        let desk = DesktopContinuityState::new("local-daemon", "Payments");
+        let hits = switcher_targets(&desk, &[], "health", true);
+        assert!(hits.iter().any(|t| matches!(
+            t,
+            SwitcherTarget::Destination {
+                route: "/health",
+                ..
+            }
+        )));
+        let hidden = switcher_targets(&desk, &[], "health", false);
+        assert!(hidden.is_empty());
     }
 }

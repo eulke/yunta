@@ -14,6 +14,7 @@ use yunta_protocol::methods::{
 use yunta_protocol::views::ExpectedRevision;
 
 use super::{ScreenId, YuntaApp};
+use crate::desktop_state::switcher_session_targets;
 use crate::editor::{default_detail_for_kind, WorkflowEditorState};
 use crate::intent::Effect;
 use crate::plan_review::PlanAction;
@@ -24,11 +25,16 @@ use crate::workspace_views::{
 
 impl YuntaApp {
     pub(super) fn handle_navigate(&mut self, route: Route) -> Step<Effect> {
+        self.session_switcher_open = false;
+        self.session_switcher_query.clear();
+        self.daemon_popover_anchor = None;
+        self.drawer = None;
         let path = route.path.trim().to_string();
         if let Some(raw_id) = path.strip_prefix("/runs/") {
             if let Ok(run_id) = RunId::parse(raw_id) {
                 self.current_route = path;
                 self.screen = ScreenId::RunMap;
+                self.pending_open_run = Some(run_id.clone());
                 return Step::handled().with_effect(Effect::GetRun { run_id });
             }
         }
@@ -36,11 +42,24 @@ impl YuntaApp {
             self.current_route = path.clone();
             let target_dec_id = path.strip_prefix("/decisions/");
             if let Some((run_id, decision_id)) = self.find_open_decision(target_dec_id) {
+                let mut step = Step::handled();
                 if let Some(run) = self.runs.iter().find(|r| r.id == run_id).cloned() {
                     self.active_run = Some(run);
+                } else {
+                    if self.active_run.as_ref().is_some_and(|r| r.id != run_id) {
+                        self.active_run = None;
+                    }
+                    step = step.with_effect(Effect::ListRuns { all: true });
+                }
+                if self
+                    .plan_review
+                    .as_ref()
+                    .is_some_and(|pr| pr.decision.id != decision_id)
+                {
+                    self.plan_review = None;
                 }
                 self.screen = ScreenId::PlanReview;
-                return Step::handled().with_effect(Effect::GetDecision(DecisionGetParams {
+                return step.with_effect(Effect::GetDecision(DecisionGetParams {
                     run_id,
                     decision_id,
                 }));
@@ -52,6 +71,10 @@ impl YuntaApp {
     }
 
     pub(super) fn navigate_with_effects(&mut self, route: &str, emit_ask: bool) -> Step<Effect> {
+        self.session_switcher_open = false;
+        self.session_switcher_query.clear();
+        self.daemon_popover_anchor = None;
+        self.drawer = None;
         let normalized = match route.trim() {
             "" | "/" => "/today",
             other => other,
@@ -129,10 +152,49 @@ impl YuntaApp {
     pub(super) fn handle_pick(&mut self, part: PartId) -> Step<Effect> {
         let full_id = part.as_str().to_string();
         let leaf = part_leaf(&part);
-        if leaf != "drawer-close" {
+        if !matches!(
+            leaf,
+            "drawer-close"
+                | "desktop-switcher-close"
+                | "desktop-daemon-close"
+                | "desktop-open-switcher"
+                | "desktop-daemon-anchor"
+        ) {
             self.focused_part_id = Some(full_id.clone());
         }
         match leaf {
+            "desktop-open-switcher" => {
+                self.daemon_popover_anchor = None;
+                self.session_switcher_open = !self.session_switcher_open;
+                if !self.session_switcher_open {
+                    self.session_switcher_query.clear();
+                }
+                Step::handled()
+            }
+            "desktop-switcher-close" => {
+                self.session_switcher_open = false;
+                self.session_switcher_query.clear();
+                if let Some(orig) = self.focused_part_id.clone() {
+                    self.restore_focus_part = Some(orig);
+                }
+                Step::handled()
+            }
+            "desktop-pending-decisions" => self.navigate_with_effects("/today", true),
+            "desktop-daemon-anchor" => {
+                self.session_switcher_open = false;
+                if self.daemon_popover_anchor.is_some() {
+                    self.daemon_popover_anchor = None;
+                } else {
+                    self.daemon_popover_anchor = Some(part);
+                }
+                Step::handled()
+            }
+            "desktop-daemon-close" => {
+                if let Some(anchor) = self.daemon_popover_anchor.take() {
+                    self.restore_focus_part = Some(anchor.as_str().to_string());
+                }
+                Step::handled()
+            }
             "nav-today" => self.navigate_with_effects("/today", true),
             "nav-work" => self.navigate_with_effects("/work", true),
             "nav-health" => self.navigate_with_effects("/health", true),
@@ -222,6 +284,56 @@ impl YuntaApp {
             "editor-set-route" => self.handle_editor_key(Stroke::Char('t')),
             "editor-remove-route" => self.handle_editor_key(Stroke::Char('T')),
             _ => {
+                if let Some(idx_s) = leaf.strip_prefix("desktop-session-") {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        let targets = switcher_session_targets(
+                            &self.desktop,
+                            &self.runs,
+                            &self.session_switcher_query,
+                        );
+                        if let Some(target_id) = targets.get(idx).cloned() {
+                            return self.switch_desktop_session(&target_id);
+                        }
+                    }
+                }
+                if let Some(idx_s) = leaf.strip_prefix("desktop-daemon-pick-") {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        if let Some(opt) = self.available_daemons.get(idx).cloned() {
+                            self.daemon_popover_anchor = None;
+                            return Step::handled()
+                                .with_effect(Effect::SwitchDaemon { target_id: opt.id });
+                        }
+                    }
+                }
+                if let Some(idx_s) = leaf.strip_prefix("desktop-proof-file-") {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        let path = self
+                            .plan_review
+                            .as_ref()
+                            .and_then(|pr| pr.decision.proof_files.keys().nth(idx).cloned());
+                        if let Some(p) = path {
+                            let resolved = if !self.desktop_is_remote && !p.starts_with('/') {
+                                self.selected_run_view()
+                                    .and_then(|r| r.trees.first())
+                                    .map(|t| format!("{}/{p}", t.path.trim_end_matches('/')))
+                                    .unwrap_or(p)
+                            } else {
+                                p
+                            };
+                            return self.trigger_desktop_file_handoff(&resolved, None, full_id);
+                        }
+                    }
+                }
+                if let Some(idx_s) = leaf.strip_prefix("desktop-tree-file-") {
+                    if let Ok(idx) = idx_s.parse::<usize>() {
+                        let path = self
+                            .selected_run_view()
+                            .and_then(|r| r.trees.get(idx).map(|t| t.path.clone()));
+                        if let Some(p) = path {
+                            return self.trigger_desktop_file_handoff(&p, None, full_id);
+                        }
+                    }
+                }
                 if let Some(cohort) = leaf.strip_prefix("health-cohort-") {
                     self.work_filter = cohort.to_string();
                     self.work_selected = 0;
@@ -262,6 +374,7 @@ impl YuntaApp {
                                 self.active_run = Some(run);
                                 self.screen = ScreenId::RunMap;
                                 self.current_route = format!("/runs/{run_id}");
+                                self.pending_open_run = Some(run_id.clone());
                                 return Step::handled()
                                     .with_ask(Ask::Navigate(Route::push(
                                         self.current_route.clone(),
@@ -309,6 +422,10 @@ impl YuntaApp {
 
     pub(super) fn handle_edit(&mut self, field: PartId, value: String) -> Step<Effect> {
         match part_leaf(&field) {
+            "desktop-switcher-query" => {
+                self.session_switcher_query = value;
+                Step::handled()
+            }
             "work-filter" => {
                 self.work_filter = value;
                 self.work_selected = 0;
@@ -1226,6 +1343,11 @@ impl YuntaApp {
                 }
             }
         }
+        for (dec_id, run_id) in &self.pushed_open_decisions {
+            if specific_id.is_none_or(|id| dec_id.as_str() == id) {
+                return Some((run_id.clone(), dec_id.clone()));
+            }
+        }
         None
     }
 
@@ -1299,6 +1421,7 @@ impl YuntaApp {
             self.active_run = Some(run.clone());
             self.screen = ScreenId::RunMap;
             self.current_route = format!("/runs/{run_id}");
+            self.pending_open_run = Some(run_id.clone());
             return Step::handled()
                 .with_ask(Ask::Navigate(Route::push(self.current_route.clone())))
                 .with_effect(Effect::GetRun { run_id });

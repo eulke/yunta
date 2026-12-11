@@ -130,11 +130,32 @@ mod tests {
             Effect::ListProjects,
         ];
         for eff in sample_effects {
-            let method = eff.method();
+            let method = eff
+                .method()
+                .expect("protocol UI effect must map to a protocol method");
             assert!(
                 !method.is_internal(),
                 "UI effect {eff:?} must not target internal transport method `{}`",
                 method.name()
+            );
+        }
+        // Host-local desktop effects do not map to RPC protocol methods.
+        for local_eff in [
+            Effect::OpenLocalFile {
+                path: "/tmp/file.rs".into(),
+                line: Some(12),
+            },
+            Effect::SwitchDaemon {
+                target_id: "local:/tmp/daemon.sock".into(),
+            },
+            Effect::SyncTray {
+                pending_decisions: 1,
+                title: "Yunta".into(),
+            },
+        ] {
+            assert!(
+                local_eff.method().is_none(),
+                "host-local desktop effect {local_eff:?} must not claim a protocol RPC method"
             );
         }
     }
@@ -1733,5 +1754,290 @@ mod tests {
             .effects
             .iter()
             .any(|e| matches!(e, Effect::DismissLearningProposal(p) if p.proposal_id == "prop-1")));
+    }
+
+    #[test]
+    fn desktop_posture_continuity_menus_notifications_daemon_popover_and_file_handoff() {
+        use surco_core::{Ask, Key, Mods, NotifyAction};
+
+        let daemons = vec![
+            crate::desktop_state::DesktopDaemonOption {
+                id: "local:/tmp/a.sock".into(),
+                label: "local-daemon".into(),
+                is_remote: false,
+            },
+            crate::desktop_state::DesktopDaemonOption {
+                id: "remote:https://team.example:8443".into(),
+                label: "team.example:8443".into(),
+                is_remote: true,
+            },
+        ];
+        let mut app = YuntaApp::new_desktop("local-daemon", false, daemons);
+        let desktop_view = View {
+            glyphs: Glyphs::Unicode,
+            motion: Motion::Still,
+            posture: Posture::Desktop,
+            beside: true,
+        };
+
+        // 1. Desktop chrome renders calmly with Element::Pick and passes Surco desktop box checks.
+        let boot_step = app.update(Input::Posture(Posture::Desktop));
+        assert!(boot_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::ListRuns { all: true })));
+        let boot_screen = app.view(&desktop_view);
+        assert!(check_screen_boxes(&boot_screen, Posture::Desktop).is_ok());
+
+        // 2. Establish `Payments` foreground state, switch via Cmd+K to `API`, receive live
+        //    background `News::DecisionRequested` + `News::RunUpdated`, verify non-destructive
+        //    `Ask::Notify` + `SyncTray` without stealing focus/draft, then switch back to `Payments`.
+        app.switch_desktop_session("Payments");
+        app.desktop.current_mut().open_file = Some("crates/payments/src/charge.rs".into());
+        app.focused_part_id = Some("main/0/plan-task-1".into());
+        app.live_session.draft = "Check idempotency header".into();
+        let mut seeded_pr = crate::plan_review::PlanReviewState::open(
+            yunta_render::stories::sample_plan_review_decision(),
+        );
+        seeded_pr.scroll = 148;
+        app.plan_review = Some(seeded_pr);
+        app.screen = ScreenId::PlanReview;
+
+        // Open Cmd+K switcher overlay and switch to `API`.
+        let open_k = app.update(Input::Key(Stroke::Chord(Mods::CMD, Key::Char('k'))));
+        assert!(open_k.handled);
+        assert!(app.session_switcher_open);
+        assert!(check_screen_boxes(&app.view(&desktop_view), Posture::Desktop).is_ok());
+        let switch_api = app.switch_desktop_session("API");
+        assert!(switch_api
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::SyncTray { .. })));
+        assert_eq!(app.desktop.active_session, "API");
+        assert!(app.live_session.draft.is_empty());
+
+        // Live DecisionRequested arrives while viewing `API`: must emit non-destructive `Ask::Notify`
+        // + `SyncTray` (`pending_decisions == 1`) without stealing active session or screen!
+        let live_run_id = RunId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAW").unwrap();
+        let live_dec_id = DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FB1").unwrap();
+        let notify_step = app.update(Input::News(News::DecisionRequested {
+            run_id: live_run_id.clone(),
+            decision_id: live_dec_id.clone(),
+        }));
+        assert_eq!(app.desktop.active_session, "API");
+        assert!(notify_step.asks.iter().any(|ask| matches!(
+            ask,
+            Ask::Notify {
+                id,
+                action: Some(NotifyAction::Navigate(route)),
+                ..
+            } if id == live_dec_id.as_str() && route.path == format!("/decisions/{live_dec_id}")
+        )));
+        assert!(notify_step.effects.iter().any(|e| matches!(
+            e,
+            Effect::SyncTray {
+                pending_decisions: 1,
+                title
+            } if title.contains("(1 pending)")
+        )));
+        // Duplicate push for the same decision must NOT re-emit a duplicate OS notification.
+        let dup_step = app.update(Input::News(News::DecisionRequested {
+            run_id: live_run_id.clone(),
+            decision_id: live_dec_id.clone(),
+        }));
+        assert!(dup_step.asks.is_empty());
+
+        // Activating the OS notification route `/decisions/<id>` while viewing a DIFFERENT
+        // active run and while a modal drawer is open MUST close the drawer, clear stale
+        // `active_run`, emit `GetDecision` + `ListRuns`, and accept `DecisionLoaded(Dec B)`!
+        let run_a = seeded_app().runs[0].clone();
+        app.active_run = Some(run_a.clone());
+        app.runs.push(run_a.clone());
+        app.open_drawer("Stale drawer", "main/0/btn", "old evidence");
+        let click_notif = app.update(Input::Navigate(surco_core::Route::push(format!(
+            "/decisions/{live_dec_id}"
+        ))));
+        assert!(app.drawer.is_none(), "navigation must close open drawer");
+        assert!(
+            app.active_run.is_none(),
+            "navigating to a decision on an unloaded run must clear stale active_run"
+        );
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(click_notif.effects.iter().any(|e| matches!(
+            e,
+            Effect::GetDecision(p) if p.run_id == live_run_id && p.decision_id == live_dec_id
+        )));
+        let mut dec_b = yunta_render::stories::sample_plan_review_decision();
+        dec_b.run = live_run_id.clone();
+        dec_b.id = live_dec_id.clone();
+        let _ = app.update(Input::News(News::DecisionLoaded(dec_b)));
+        assert_eq!(
+            app.plan_review.as_ref().map(|p| &p.decision.id),
+            Some(&live_dec_id),
+            "DecisionLoaded for notified decision must NOT be dropped"
+        );
+
+        // Switch back `API -> Payments` via Cmd+K (testing Backspace + Char typing + Enter)
+        // and confirm EVERY continuity field AND `Screen.focus` survived!
+        let _ = app.update(Input::Key(Stroke::Chord(Mods::CMD, Key::Char('k'))));
+        for ch in "PaymentsX".chars() {
+            assert!(app.update(Input::Key(Stroke::Char(ch))).handled);
+        }
+        assert!(app.update(Input::Key(Stroke::Backspace)).handled);
+        assert_eq!(app.session_switcher_query, "Payments");
+        let restored_step = app.update(Input::Key(Stroke::Enter));
+        assert!(restored_step.handled);
+        assert_eq!(app.desktop.active_session, "Payments");
+        assert_eq!(
+            app.desktop.current().and_then(|c| c.open_file.as_deref()),
+            Some("crates/payments/src/charge.rs")
+        );
+        assert_eq!(app.focused_part_id.as_deref(), Some("main/0/plan-task-1"));
+        assert_eq!(app.live_session.draft, "Check idempotency header");
+        assert_eq!(app.plan_review.as_ref().unwrap().scroll, 148);
+        assert_eq!(
+            app.view(&desktop_view).focus.as_ref().map(|p| p.as_str()),
+            Some("main/0/plan-task-1"),
+            "session switch must restore Screen.focus to the saved PartId"
+        );
+
+        // Typing a destination (`Health`) in Cmd+K and pressing Enter jumps directly to Health!
+        let _ = app.update(Input::Key(Stroke::Chord(Mods::CMD, Key::Char('k'))));
+        for ch in "Health".chars() {
+            assert!(app.update(Input::Key(Stroke::Char(ch))).handled);
+        }
+        let jump_health = app.update(Input::Key(Stroke::Enter));
+        assert!(jump_health.handled);
+        assert_eq!(app.screen, ScreenId::Health);
+
+        // Real run switch `Run A (PlanReview with note_draft + Input::Laid scroll) -> Run B -> Run A`
+        // preserves PlanReview note draft and scroll across live `RunLoaded`!
+        let mut run_b = run_a.clone();
+        run_b.id = live_run_id.clone();
+        app.runs = vec![run_a.clone(), run_b.clone()];
+        let _ = app.switch_desktop_session(run_a.id.as_str());
+        app.plan_review = Some(crate::plan_review::PlanReviewState::open(
+            yunta_render::stories::sample_plan_review_decision(),
+        ));
+        app.screen = ScreenId::PlanReview;
+        assert!(app.update(Input::Key(Stroke::Char('n'))).handled);
+        for ch in "Keep note across run switch".chars() {
+            assert!(app.update(Input::Key(Stroke::Char(ch))).handled);
+        }
+        let _ = app.update(Input::Laid(surco_core::ScreenLaid {
+            main: surco_core::Laid::new(42, 20, 100),
+            side: None,
+            overlay: None,
+        }));
+        app.plan_review.as_mut().unwrap().scroll = 42;
+        let _ = app.switch_desktop_session(run_b.id.as_str());
+        assert_eq!(app.desktop.active_session, run_b.id.as_str());
+        let _ = app.switch_desktop_session(run_a.id.as_str());
+        // Simulate `GetRun` response arriving after switching back to Run A.
+        let _ = app.update(Input::News(News::RunLoaded(run_a.clone())));
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(app
+            .plan_review
+            .as_ref()
+            .and_then(|pr| pr.note_draft.as_ref())
+            .is_some_and(|d| d.text.contains("Keep note across run switch")));
+
+        // `Cmd+R` refresh while on PlanReview with an active note draft MUST preserve PlanReview & draft!
+        let refresh_step = app.update(Input::Key(Stroke::Chord(Mods::CMD, Key::Char('r'))));
+        assert!(refresh_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetRun { .. })));
+        let _ = app.update(Input::News(News::RunLoaded(run_a.clone())));
+        assert_eq!(app.screen, ScreenId::PlanReview);
+        assert!(app
+            .plan_review
+            .as_ref()
+            .and_then(|pr| pr.note_draft.as_ref())
+            .is_some_and(|d| d.text.contains("Keep note across run switch")));
+        // Cancel draft so subsequent PlanReview checks start clean.
+        assert!(app.update(Input::Key(Stroke::Decline)).handled);
+
+        // 3. Command-chord menu shortcuts (Cmd+1..4, Cmd+,, Cmd+E, Cmd+R) work cleanly on PlanReview
+        //    without triggering PlanReview decision option digits `1`..`4`!
+        app.screen = ScreenId::PlanReview;
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
+        let cmd_1 = app.update(Input::Key(Stroke::Chord(Mods::CMD, Key::Char('1'))));
+        assert!(cmd_1.handled);
+        assert_eq!(app.screen, ScreenId::Today);
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
+        let cmd_comma = app.update(Input::Key(Stroke::Chord(Mods::CMD, Key::Char(','))));
+        assert!(cmd_comma.handled);
+        assert_eq!(app.screen, ScreenId::Settings);
+
+        // 4. Multi-daemon popover anchored to exact `desktop-daemon-anchor` PartId passes
+        //    `check_screen_boxes` and picking remote daemon emits `Effect::SwitchDaemon`.
+        let anchor_part = find_pick_part(&app.view(&desktop_view), "desktop-daemon-anchor");
+        assert!(app.update(Input::Pick(anchor_part)).handled);
+        let popover_screen = app.view(&desktop_view);
+        assert!(
+            check_screen_boxes(&popover_screen, Posture::Desktop).is_ok(),
+            "desktop daemon popover overlay must anchor cleanly to rendered PartId"
+        );
+        let pick_remote = find_pick_part(&popover_screen, "desktop-daemon-pick-1");
+        let switch_step = app.update(Input::Pick(pick_remote));
+        assert!(switch_step.effects.iter().any(|e| matches!(
+            e,
+            Effect::SwitchDaemon { target_id } if target_id == "remote:https://team.example:8443"
+        )));
+
+        // 5. Local file handoff emits `Effect::OpenLocalFile`; after switching to remote server,
+        //    clicking the same proof file opens read-only `OverlayKind::Drawer` with `Code`,
+        //    modal Drawer traps non-Decline keys (`q`, `1`), and closing restores exact `PartId`!
+        app.screen = ScreenId::PlanReview;
+        let local_proof = find_pick_part(&app.view(&desktop_view), "desktop-proof-file-0");
+        let local_step = app.update(Input::Pick(local_proof));
+        assert!(local_step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::OpenLocalFile { .. })));
+
+        let switched_news = app.update(Input::News(News::DaemonSwitched {
+            target_id: "remote:https://team.example:8443".into(),
+            label: "team.example:8443".into(),
+            is_remote: true,
+        }));
+        assert!(app.desktop_is_remote);
+        assert_eq!(app.desktop.active_daemon_label, "team.example:8443");
+        assert_eq!(
+            app.desktop.active_daemon_id,
+            "remote:https://team.example:8443"
+        );
+        assert!(app.pushed_open_decisions.is_empty());
+        assert!(switched_news
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::ListRuns { all: true })));
+
+        app.plan_review = Some(crate::plan_review::PlanReviewState::open(
+            yunta_render::stories::sample_plan_review_decision(),
+        ));
+        app.screen = ScreenId::PlanReview;
+        let remote_proof = find_pick_part(&app.view(&desktop_view), "desktop-proof-file-0");
+        let remote_origin = remote_proof.as_str().to_string();
+        let remote_step = app.update(Input::Pick(remote_proof));
+        assert!(remote_step.effects.is_empty());
+        assert!(app.drawer.is_some());
+        let drawer_screen = app.view(&desktop_view);
+        assert!(check_screen_boxes(&drawer_screen, Posture::Desktop).is_ok());
+        // Modal Drawer MUST block `q` (no Ask::Leave) and `1` (no PlanReview confirm)!
+        let blocked_q = app.update(Input::Key(Stroke::Char('q')));
+        assert!(!blocked_q.handled);
+        assert!(blocked_q.asks.is_empty());
+        let blocked_1 = app.update(Input::Key(Stroke::Char('1')));
+        assert!(!blocked_1.handled);
+        assert!(app.plan_review.as_ref().unwrap().confirm.is_none());
+        // `Decline` closes the drawer and restores focus to exact origin `PartId`.
+        assert!(app.update(Input::Key(Stroke::Decline)).handled);
+        assert!(app.drawer.is_none());
+        assert_eq!(
+            app.restore_focus_part.as_deref(),
+            Some(remote_origin.as_str())
+        );
     }
 }

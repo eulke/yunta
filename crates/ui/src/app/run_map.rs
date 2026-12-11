@@ -1,13 +1,14 @@
 //! `RunMap`, `LiveSession`, and `DaemonStatus` screens and input handlers.
 
 use surco_core::components::{Fields, Heading, Legend, Note as SurcoNote, Prose, Section};
-use surco_core::{Doc, Leaving, Line, Region, Screen, Side, Step, Stroke, Tone, View};
+use surco_core::{Doc, Leaving, Line, Posture, Region, Screen, Side, Step, Stroke, Tone, View};
 use yunta_domain::id::RunnerName;
 use yunta_protocol::methods::{
     DecisionGetParams, RunGrantParams, RunResumeParams, SessionMessageParams,
 };
 
 use super::{ScreenId, YuntaApp};
+use crate::controls::{ActionBar, ActionButton};
 use crate::intent::Effect;
 use crate::workspace_views::render_checkpoint_recovery_banner;
 
@@ -238,6 +239,21 @@ impl YuntaApp {
                         &rec.checkpoint_digest,
                         rec.interrupted_non_repeatable,
                     ));
+                }
+                if on.posture == Posture::Desktop && !run.trees.is_empty() {
+                    let buttons: Vec<ActionButton> = run
+                        .trees
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, tree)| {
+                            ActionButton::new(
+                                format!("desktop-tree-file-{idx}"),
+                                format!("Open {}", tree.path),
+                                Stroke::Enter,
+                            )
+                        })
+                        .collect();
+                    d = d.with(ActionBar::new(buttons));
                 }
                 if !on.beside {
                     if let Some(node) = selected.and_then(|i| run.route.nodes.get(i)) {
