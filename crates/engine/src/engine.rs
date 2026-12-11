@@ -61,7 +61,7 @@ use yunta_workspace::manager::WorkspaceManager;
 
 use crate::exec_loop::{
     default_provider_factory, next_temp_nonce, EngineRuntimeHandle, LiveSessionHandle,
-    ProviderFactory, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
+    ProviderFactory, RunEventSink, VoiceSink, DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::knowledge::KnowledgeRegistry;
 use crate::notes::extract_passage;
@@ -167,6 +167,7 @@ pub struct Engine {
     live_sessions: Mutex<BTreeMap<SessionId, LiveSessionHandle>>,
     provider_factory: Mutex<ProviderFactory>,
     voice_sink: Mutex<Option<VoiceSink>>,
+    run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     run_prs: Mutex<BTreeMap<RunId, u64>>,
     external_sandbox: bool,
 }
@@ -236,6 +237,7 @@ impl Engine {
             live_sessions: Mutex::new(BTreeMap::new()),
             provider_factory: Mutex::new(default_provider_factory()),
             voice_sink: Mutex::new(None),
+            run_event_sink: Arc::new(Mutex::new(None)),
             run_prs: Mutex::new(BTreeMap::new()),
             external_sandbox,
         })
@@ -254,6 +256,20 @@ impl Engine {
     pub fn set_voice_sink(&self, sink: VoiceSink) {
         if let Ok(mut guard) = self.voice_sink.lock() {
             *guard = Some(sink);
+        }
+    }
+
+    /// Registers a live run-event sink invoked after each durable event commit.
+    pub fn set_run_event_sink(&self, sink: RunEventSink) {
+        if let Ok(mut guard) = self.run_event_sink.lock() {
+            *guard = Some(sink);
+        }
+    }
+
+    fn emit_run_event(&self, run_id: &RunId) {
+        let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = sink {
+            f(run_id);
         }
     }
 
@@ -283,6 +299,7 @@ impl Engine {
             workspace: self.workspace.clone(),
             clock: Arc::clone(&self.clock),
             id_counter: Arc::clone(&self.id_counter),
+            run_event_sink: Arc::clone(&self.run_event_sink),
             external_sandbox: self.external_sandbox,
         }
     }
@@ -3445,11 +3462,15 @@ impl Engine {
     }
 
     fn append_event(&self, event: &Event) -> Result<(), ProtocolError> {
-        self.store
-            .lock()
-            .map_err(|_| lock_err())?
-            .append(event)
-            .map_err(store_err)
+        {
+            self.store
+                .lock()
+                .map_err(|_| lock_err())?
+                .append(event)
+                .map_err(store_err)?;
+        }
+        self.emit_run_event(&event.run);
+        Ok(())
     }
 
     fn append_next(
@@ -3458,18 +3479,22 @@ impl Engine {
         actor: Actor,
         body: EventBody,
     ) -> Result<Event, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        let Some(last_seq) = store.last_seq_for_run(run_id).map_err(store_err)? else {
-            return Err(ProtocolError::not_found("run", run_id.as_str()));
+        let ev = {
+            let store = self.store.lock().map_err(|_| lock_err())?;
+            let Some(last_seq) = store.last_seq_for_run(run_id).map_err(store_err)? else {
+                return Err(ProtocolError::not_found("run", run_id.as_str()));
+            };
+            let ev = Event {
+                run: run_id.clone(),
+                seq: last_seq.next(),
+                at: (self.clock)(),
+                actor,
+                body,
+            };
+            store.append(&ev).map_err(store_err)?;
+            ev
         };
-        let ev = Event {
-            run: run_id.clone(),
-            seq: last_seq.next(),
-            at: (self.clock)(),
-            actor,
-            body,
-        };
-        store.append(&ev).map_err(store_err)?;
+        self.emit_run_event(run_id);
         Ok(ev)
     }
 

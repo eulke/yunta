@@ -13,8 +13,8 @@ use yunta_protocol::methods::{
     SessionMessageParams, WorkflowSaveParams, WorkflowSaveResult,
 };
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionView, ProviderStatusView, RunView, VoiceMessage, WorkflowSourceView,
-    WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionView, ProviderStatusView, RunView, VoiceMessage,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
 /// Declarative side-effect request emitted by [`crate::app::YuntaApp`].
@@ -37,6 +37,7 @@ pub enum Effect {
     SyncRun { run_id: RunId },
     GetDaemonStatus,
     GetProviderStatus,
+    GetConfig { scope: Option<String> },
     SaveWorkflow(WorkflowSaveParams),
     SaveConfig(ConfigSaveParams),
     GetPolicyStatus,
@@ -66,6 +67,7 @@ impl Effect {
             Self::SyncRun { .. } => Method::RunSync,
             Self::GetDaemonStatus => Method::DaemonStatus,
             Self::GetProviderStatus => Method::ProviderStatus,
+            Self::GetConfig { .. } => Method::ConfigGet,
             Self::SaveWorkflow(_) => Method::WorkflowSave,
             Self::SaveConfig(_) => Method::ConfigSave,
             Self::GetPolicyStatus => Method::PolicyStatus,
@@ -82,6 +84,7 @@ pub enum News {
     WorkflowsLoaded(Vec<WorkflowSummaryView>),
     WorkflowLoaded(WorkflowSourceView),
     RunLoaded(RunView),
+    RunUpdated(RunView),
     RunStarted(RunView),
     DecisionLoaded(DecisionView),
     NoteSaved(DecisionView),
@@ -98,7 +101,10 @@ pub enum News {
         decision_id: DecisionId,
     },
     WorkflowSaved(WorkflowSaveResult),
-    ConfigSaved,
+    ConfigLoaded(ConfigSourceView),
+    ConfigSaved {
+        scope: String,
+    },
     PolicyStatusLoaded(Box<PolicyStatusView>),
     KnowledgeSourcesLoaded(Vec<KnowledgeSourceSpec>),
     Error(ProtocolError),

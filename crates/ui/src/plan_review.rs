@@ -1,19 +1,20 @@
 //! Interactive Plan Review Desk state machine for [`crate::app::YuntaApp`].
 //!
 //! Manages place selection in canonical index order (`the change`, numbered
-//! tasks, `decided for you`, `out of scope`, `risks`, `findings`, `your notes`),
-//! tracks unopened places for 2-step confirmation, supports inline note mode
-//! with `↑`/`↓` mark movement and `tab`/`shift+tab` passage stretching, and
-//! emits [`DecisionNoteParams`] / [`DecisionResolveParams`] identical to CLI.
+//! tasks, `decided for you`, `out of scope`, `risks`, `findings`, `questions`,
+//! `your notes`), tracks unopened places for 2-step confirmation, supports
+//! inline note mode with `↑`/`↓` mark movement, existing-note prefill, and
+//! `tab`/`shift+tab` passage stretching, supports structured question answers,
+//! and emits [`DecisionNoteParams`] / [`DecisionResolveParams`] identical to CLI.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use surco_core::{Doc, Line, Stroke, Tone};
-use yunta_domain::document::{Part, Passage};
+use surco_core::{Doc, Stroke};
+use yunta_domain::document::{FindingSeverity, Part, Passage, QuestionType, TaskItem};
 use yunta_protocol::methods::{DecisionNoteParams, DecisionResolveParams};
-use yunta_protocol::views::DecisionView;
+use yunta_protocol::views::{DecisionView, FindingView};
 use yunta_render::pieces::PlanDesk;
-use yunta_render::plan::format_menu_entry;
+use yunta_render::plan::{format_menu_entry, render_decision_place, NoteHighlight, PlanPlaceKind};
 
 /// Maximum lines retained in the local note-mark cursor target table per place.
 const MAX_NOTE_TARGETS: usize = 512;
@@ -27,7 +28,23 @@ pub enum PlaceKind {
     OutOfScope,
     Risks,
     Findings,
+    Questions,
     YourNotes,
+}
+
+impl PlaceKind {
+    const fn to_render_kind(&self) -> PlanPlaceKind {
+        match self {
+            Self::TheChange => PlanPlaceKind::TheChange,
+            Self::Task(i) => PlanPlaceKind::Task(*i),
+            Self::DecidedForYou => PlanPlaceKind::DecidedForYou,
+            Self::OutOfScope => PlanPlaceKind::OutOfScope,
+            Self::Risks => PlanPlaceKind::Risks,
+            Self::Findings => PlanPlaceKind::Findings,
+            Self::Questions => PlanPlaceKind::Questions,
+            Self::YourNotes => PlanPlaceKind::YourNotes,
+        }
+    }
 }
 
 /// A place entry shown in the index rail (wide) or top strip (narrow).
@@ -74,6 +91,10 @@ pub struct PlanReviewState {
     pub scroll: usize,
     pub note_draft: Option<NoteDraft>,
     pub confirm: Option<ConfirmPick>,
+    pub question_answers: BTreeMap<String, String>,
+    pub active_question: usize,
+    pub typing_question: bool,
+    pub prior_question_answer: Option<Option<String>>,
 }
 
 /// Result of handling one key stroke inside [`PlanReviewState`].
@@ -87,12 +108,21 @@ pub enum PlanAction {
 }
 
 impl PlanReviewState {
-    /// Initializes Plan Review state opening on `the change` (index 0).
+    /// Initializes Plan Review state opening on `the change` (or `questions` when
+    /// the decision carries structured questions without a plan).
     #[must_use]
     pub fn open(decision: DecisionView) -> Self {
         let places = build_places(&decision);
         let mut opened_places = BTreeSet::new();
         opened_places.insert(0);
+        let mut question_answers = BTreeMap::new();
+        if let Some(qdoc) = &decision.questions {
+            for q in &qdoc.questions {
+                if let Some(assumed) = &q.assumes {
+                    question_answers.insert(q.id.to_string(), assumed.clone());
+                }
+            }
+        }
         Self {
             decision,
             places,
@@ -102,17 +132,28 @@ impl PlanReviewState {
             scroll: 0,
             note_draft: None,
             confirm: None,
+            question_answers,
+            active_question: 0,
+            typing_question: false,
+            prior_question_answer: None,
         }
     }
 
-    /// Replaces the hydrated [`DecisionView`] (for example after saving a note)
-    /// while preserving the active place and unopened-places tracking.
-    pub fn refresh(&mut self, decision: DecisionView) {
+    /// Replaces the hydrated [`DecisionView`] during background refreshes while
+    /// preserving any active note draft, confirmation prompt, question typing,
+    /// active place, and unopened-places tracking.
+    pub fn refresh_preserving_draft(&mut self, decision: DecisionView) {
         self.places = build_places(&decision);
         self.decision = decision;
         if self.selected_place >= self.places.len() && !self.places.is_empty() {
             self.selected_place = self.places.len() - 1;
         }
+    }
+
+    /// Replaces the hydrated [`DecisionView`] after saving a note and clears
+    /// the submitted note draft.
+    pub fn apply_note_saved(&mut self, decision: DecisionView) {
+        self.refresh_preserving_draft(decision);
         self.note_draft = None;
     }
 
@@ -123,6 +164,7 @@ impl PlanReviewState {
         let Some(place) = self.places.get(self.selected_place) else {
             return out;
         };
+        let max_lines = u32::try_from(MAX_NOTE_TARGETS).unwrap_or(512);
         match place.kind {
             PlaceKind::TheChange => {
                 out.push(NoteTarget {
@@ -144,21 +186,52 @@ impl PlanReviewState {
                             label: format!("task:{}", task.id.as_str()),
                         });
                         if self.show_proof {
-                            for (path, content) in &self.decision.proof_files {
-                                let total =
-                                    u32::try_from(content.lines().count()).unwrap_or(1).max(1);
-                                for ln in
-                                    1..=total.min(u32::try_from(MAX_NOTE_TARGETS).unwrap_or(512))
-                                {
-                                    out.push(NoteTarget {
-                                        part: Part::ProofFile {
-                                            task: task.id.clone(),
-                                            path: path.clone(),
-                                        },
-                                        line: Some(ln),
-                                        max_line: Some(total),
-                                        label: format!("{ln}@proof:{}:{path}", task.id.as_str()),
-                                    });
+                            out.push(NoteTarget {
+                                part: Part::Proof {
+                                    task: task.id.clone(),
+                                },
+                                line: None,
+                                max_line: None,
+                                label: format!("proof:{}", task.id.as_str()),
+                            });
+                            let mut proof_paths = BTreeSet::new();
+                            for c in &task.criteria {
+                                let paths: &[String] = match c {
+                                    yunta_domain::document::TaskCriterion::Cmd {
+                                        proof, ..
+                                    }
+                                    | yunta_domain::document::TaskCriterion::Run {
+                                        proof, ..
+                                    } => proof,
+                                    yunta_domain::document::TaskCriterion::Gone { .. } => &[],
+                                };
+                                for p in paths {
+                                    proof_paths.insert(p.clone());
+                                }
+                            }
+                            if proof_paths.is_empty() {
+                                for p in self.decision.proof_files.keys() {
+                                    proof_paths.insert(p.clone());
+                                }
+                            }
+                            for path in proof_paths {
+                                if let Some(content) = self.decision.proof_files.get(&path) {
+                                    let total =
+                                        u32::try_from(content.lines().count()).unwrap_or(1).max(1);
+                                    for ln in 1..=total.min(max_lines) {
+                                        out.push(NoteTarget {
+                                            part: Part::ProofFile {
+                                                task: task.id.clone(),
+                                                path: path.clone(),
+                                            },
+                                            line: Some(ln),
+                                            max_line: Some(total),
+                                            label: format!(
+                                                "{ln}@proof:{}:{path}",
+                                                task.id.as_str()
+                                            ),
+                                        });
+                                    }
                                 }
                             }
                         } else {
@@ -175,9 +248,7 @@ impl PlanReviewState {
                                     max_line: (total > 0).then_some(total),
                                     label: format!("task:{}:{}", task.id.as_str(), ch.at),
                                 });
-                                for ln in
-                                    1..=total.min(u32::try_from(MAX_NOTE_TARGETS).unwrap_or(512))
-                                {
+                                for ln in 1..=total.min(max_lines) {
                                     out.push(NoteTarget {
                                         part: part.clone(),
                                         line: Some(ln),
@@ -210,10 +281,18 @@ impl PlanReviewState {
                     .map_or(0, |p| u32::try_from(p.out_of_scope.len()).unwrap_or(0));
                 out.push(NoteTarget {
                     part: Part::OutOfScope,
-                    line: (total > 0).then_some(1),
+                    line: None,
                     max_line: (total > 0).then_some(total),
                     label: "out_of_scope".into(),
                 });
+                for ln in 1..=total.min(max_lines) {
+                    out.push(NoteTarget {
+                        part: Part::OutOfScope,
+                        line: Some(ln),
+                        max_line: Some(total),
+                        label: format!("{ln}@out_of_scope"),
+                    });
+                }
             }
             PlaceKind::Risks => {
                 let total = self
@@ -223,10 +302,18 @@ impl PlanReviewState {
                     .map_or(0, |p| u32::try_from(p.risks.len()).unwrap_or(0));
                 out.push(NoteTarget {
                     part: Part::Risks,
-                    line: (total > 0).then_some(1),
+                    line: None,
                     max_line: (total > 0).then_some(total),
                     label: "risks".into(),
                 });
+                for ln in 1..=total.min(max_lines) {
+                    out.push(NoteTarget {
+                        part: Part::Risks,
+                        line: Some(ln),
+                        max_line: Some(total),
+                        label: format!("{ln}@risks"),
+                    });
+                }
             }
             PlaceKind::Findings => {
                 for f in &self.decision.findings {
@@ -240,7 +327,7 @@ impl PlanReviewState {
                     }
                 }
             }
-            PlaceKind::YourNotes => {
+            PlaceKind::Questions | PlaceKind::YourNotes => {
                 out.push(NoteTarget {
                     part: Part::Plan,
                     line: None,
@@ -252,10 +339,58 @@ impl PlanReviewState {
         out
     }
 
-    /// Handles one keyboard [`Stroke`] in Plan Review, note mode, or 2-step confirm.
+    fn target_passage(target: &NoteTarget, span_len: u32) -> Option<Passage> {
+        target.line.and_then(|start| {
+            let end = start.saturating_add(span_len.saturating_sub(1));
+            let capped = target.max_line.map_or(end, |m| end.min(m));
+            Passage::new(start, capped).ok()
+        })
+    }
+
+    fn find_existing_note_starting_at(
+        &self,
+        target: &NoteTarget,
+    ) -> Option<&yunta_protocol::views::NoteView> {
+        self.decision.notes.iter().find(|n| {
+            n.part == target.part
+                && match (target.line, n.passage) {
+                    (None, None) => true,
+                    (Some(ln), Some(p)) => p.start == ln,
+                    _ => false,
+                }
+        })
+    }
+
+    fn find_existing_note_exact(
+        &self,
+        target: &NoteTarget,
+        span_len: u32,
+    ) -> Option<&yunta_protocol::views::NoteView> {
+        let passage = Self::target_passage(target, span_len);
+        self.decision
+            .notes
+            .iter()
+            .find(|n| n.part == target.part && n.passage == passage)
+    }
+
+    /// Returns `true` when the active place displays structured questions.
+    #[must_use]
+    pub fn is_on_questions_place(&self) -> bool {
+        self.decision.questions.is_some()
+            && self.places.get(self.selected_place).is_some_and(|p| {
+                p.kind == PlaceKind::Questions
+                    || (p.kind == PlaceKind::TheChange && self.decision.plan.is_none())
+            })
+    }
+
+    /// Handles one keyboard [`Stroke`] in Plan Review, note mode, question editing,
+    /// or 2-step confirmation.
     pub fn handle_key(&mut self, stroke: Stroke) -> PlanAction {
         if self.note_draft.is_some() {
             return self.handle_note_key(stroke);
+        }
+        if self.typing_question {
+            return self.handle_question_typing_key(stroke);
         }
         if self.confirm.is_some() {
             return self.handle_confirm_key(stroke);
@@ -285,11 +420,27 @@ impl PlanReviewState {
                 PlanAction::Handled
             }
             Stroke::Down | Stroke::Char('j') => {
-                self.scroll = self.scroll.saturating_add(1);
+                if self.is_on_questions_place() {
+                    if let Some(qdoc) = &self.decision.questions {
+                        if self.active_question + 1 < qdoc.questions.len() {
+                            self.active_question += 1;
+                        }
+                    }
+                } else {
+                    self.scroll = self.scroll.saturating_add(1);
+                }
                 PlanAction::Handled
             }
             Stroke::Up | Stroke::Char('k') => {
-                self.scroll = self.scroll.saturating_sub(1);
+                if self.is_on_questions_place() {
+                    self.active_question = self.active_question.saturating_sub(1);
+                } else {
+                    self.scroll = self.scroll.saturating_sub(1);
+                }
+                PlanAction::Handled
+            }
+            Stroke::Char('a') | Stroke::Char(' ') if self.is_on_questions_place() => {
+                self.activate_current_question();
                 PlanAction::Handled
             }
             Stroke::Char('p') => {
@@ -324,10 +475,24 @@ impl PlanReviewState {
             Stroke::Char('n') => {
                 let targets = self.note_targets();
                 if !targets.is_empty() {
+                    // Start on the first existing note in this place (with its text pre-filled)
+                    // if one exists; otherwise start on the place heading itself.
+                    let existing = targets.iter().enumerate().find_map(|(idx, t)| {
+                        self.find_existing_note_starting_at(t)
+                            .map(|note| (idx, note))
+                    });
+                    let (target_index, span_len, text) = if let Some((idx, note)) = existing {
+                        let span = note
+                            .passage
+                            .map_or(1, |p| p.end.saturating_sub(p.start).saturating_add(1));
+                        (idx, span.max(1), note.text.clone())
+                    } else {
+                        (0, 1, String::new())
+                    };
                     self.note_draft = Some(NoteDraft {
-                        target_index: 0,
-                        span_len: 1,
-                        text: String::new(),
+                        target_index,
+                        span_len,
+                        text,
                     });
                 }
                 PlanAction::Handled
@@ -350,24 +515,109 @@ impl PlanReviewState {
         }
     }
 
-    fn handle_note_key(&mut self, stroke: Stroke) -> PlanAction {
-        let targets = self.note_targets();
-        let Some(draft) = self.note_draft.as_mut() else {
-            return PlanAction::Ignored;
+    fn activate_current_question(&mut self) {
+        let Some(qdoc) = &self.decision.questions else {
+            return;
+        };
+        let Some(q) = qdoc.questions.get(self.active_question) else {
+            return;
+        };
+        let key = q.id.to_string();
+        match q.kind {
+            QuestionType::Bool => {
+                let next = match self.question_answers.get(&key).map(String::as_str) {
+                    Some("true") => "false",
+                    _ => "true",
+                };
+                self.question_answers.insert(key, next.to_string());
+            }
+            QuestionType::Choice => {
+                if !q.values.is_empty() {
+                    let cur_idx = self
+                        .question_answers
+                        .get(&key)
+                        .and_then(|cur| q.values.iter().position(|v| v == cur));
+                    let next_idx = cur_idx.map_or(0, |i| (i + 1) % q.values.len());
+                    if let Some(val) = q.values.get(next_idx) {
+                        self.question_answers.insert(key, val.clone());
+                    }
+                } else {
+                    self.prior_question_answer = Some(self.question_answers.get(&key).cloned());
+                    self.typing_question = true;
+                }
+            }
+            QuestionType::Text => {
+                self.prior_question_answer = Some(self.question_answers.get(&key).cloned());
+                self.typing_question = true;
+            }
+        }
+    }
+
+    fn handle_question_typing_key(&mut self, stroke: Stroke) -> PlanAction {
+        let Some(key) = self
+            .decision
+            .questions
+            .as_ref()
+            .and_then(|q| q.questions.get(self.active_question))
+            .map(|q| q.id.to_string())
+        else {
+            self.typing_question = false;
+            self.prior_question_answer = None;
+            return PlanAction::Handled;
         };
         match stroke {
             Stroke::Decline => {
-                self.note_draft = None;
+                self.typing_question = false;
+                if let Some(prev) = self.prior_question_answer.take() {
+                    match prev {
+                        Some(val) => {
+                            self.question_answers.insert(key, val);
+                        }
+                        None => {
+                            self.question_answers.remove(&key);
+                        }
+                    }
+                }
                 PlanAction::Handled
+            }
+            Stroke::Enter => {
+                self.typing_question = false;
+                self.prior_question_answer = None;
+                PlanAction::Handled
+            }
+            Stroke::Backspace => {
+                if let Some(entry) = self.question_answers.get_mut(&key) {
+                    entry.pop();
+                }
+                PlanAction::Handled
+            }
+            Stroke::Char(c) => {
+                self.question_answers.entry(key).or_default().push(c);
+                PlanAction::Handled
+            }
+            _ => PlanAction::Ignored,
+        }
+    }
+
+    fn handle_note_key(&mut self, stroke: Stroke) -> PlanAction {
+        let targets = self.note_targets();
+        let Some(mut draft) = self.note_draft.take() else {
+            return PlanAction::Ignored;
+        };
+        let action = match stroke {
+            Stroke::Decline => {
+                return PlanAction::Handled;
             }
             Stroke::Up => {
                 draft.target_index = draft.target_index.saturating_sub(1);
+                self.sync_note_draft_on_move(&mut draft, &targets);
                 PlanAction::Handled
             }
             Stroke::Down => {
                 if draft.target_index + 1 < targets.len() {
                     draft.target_index += 1;
                 }
+                self.sync_note_draft_on_move(&mut draft, &targets);
                 PlanAction::Handled
             }
             Stroke::Tab => {
@@ -395,12 +645,9 @@ impl PlanReviewState {
                 PlanAction::Handled
             }
             Stroke::Enter => {
-                let target_idx = draft.target_index;
-                let span_len = draft.span_len;
-                let text = draft.text.clone();
-                if let Some(target) = targets.get(target_idx) {
+                if let Some(target) = targets.get(draft.target_index) {
                     let passage = target.line.and_then(|start| {
-                        let end = start.saturating_add(span_len.saturating_sub(1));
+                        let end = start.saturating_add(draft.span_len.saturating_sub(1));
                         let capped = target.max_line.map_or(end, |m| end.min(m));
                         Passage::new(start, capped).ok()
                     });
@@ -409,16 +656,60 @@ impl PlanReviewState {
                         decision_id: self.decision.id.clone(),
                         part: target.part.clone(),
                         passage,
-                        text,
+                        text: draft.text,
                     };
-                    self.note_draft = None;
                     return PlanAction::SaveNote(params);
                 }
-                self.note_draft = None;
-                PlanAction::Handled
+                return PlanAction::Handled;
             }
             _ => PlanAction::Ignored,
+        };
+        self.note_draft = Some(draft);
+        action
+    }
+
+    fn sync_note_draft_on_move(&self, draft: &mut NoteDraft, targets: &[NoteTarget]) {
+        if let Some(target) = targets.get(draft.target_index) {
+            if let (Some(line), Some(max_line)) = (target.line, target.max_line) {
+                let max_span = max_line.saturating_sub(line).saturating_add(1).max(1);
+                if draft.span_len > max_span {
+                    draft.span_len = max_span;
+                }
+            } else {
+                draft.span_len = 1;
+            }
+            if draft.text.is_empty() {
+                if let Some(note) = self.find_existing_note_starting_at(target) {
+                    draft.text = note.text.clone();
+                    if let Some(p) = note.passage {
+                        draft.span_len = p.end.saturating_sub(p.start).saturating_add(1).max(1);
+                    }
+                }
+            }
         }
+    }
+
+    fn encoded_question_answers(&self) -> BTreeMap<String, serde_json::Value> {
+        let mut out = BTreeMap::new();
+        let Some(qdoc) = &self.decision.questions else {
+            return out;
+        };
+        for q in &qdoc.questions {
+            if let Some(raw) = self.question_answers.get(q.id.as_str()) {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let val = match q.kind {
+                    QuestionType::Bool => serde_json::Value::Bool(trimmed == "true"),
+                    QuestionType::Choice | QuestionType::Text => {
+                        serde_json::Value::String(trimmed.to_string())
+                    }
+                };
+                out.insert(q.id.to_string(), val);
+            }
+        }
+        out
     }
 
     fn handle_confirm_key(&mut self, stroke: Stroke) -> PlanAction {
@@ -442,6 +733,7 @@ impl PlanReviewState {
                 let idx = confirm.option_index;
                 let text =
                     (!confirm.answer_text.trim().is_empty()).then(|| confirm.answer_text.clone());
+                let answers = self.encoded_question_answers();
                 self.confirm = None;
                 if let Some(entry) = self.decision.menu.get(idx) {
                     return PlanAction::Resolve(DecisionResolveParams {
@@ -449,7 +741,7 @@ impl PlanReviewState {
                         decision_id: self.decision.id.clone(),
                         option: entry.option.clone(),
                         text,
-                        answers: BTreeMap::new(),
+                        answers,
                         delegated_actor: None,
                     });
                 }
@@ -470,7 +762,9 @@ impl PlanReviewState {
             .collect()
     }
 
-    /// Renders this Plan Review Desk as a [`Doc`] using [`PlanDesk`] + [`yunta_render`].
+    /// Renders this Plan Review Desk as a [`Doc`] using [`PlanDesk`] + [`yunta_render`],
+    /// displaying only the selected place with preserved [`surco_core::Tone`] styling, side rail
+    /// on wide viewports, proof toggle, active note highlight, and 2-step confirmation.
     #[must_use]
     pub fn render_doc(&self, beside: bool) -> Doc {
         let rail: Vec<(String, bool)> = self
@@ -479,6 +773,11 @@ impl PlanReviewState {
             .enumerate()
             .map(|(i, p)| {
                 let mut text = p.label.clone();
+                if p.kind == PlaceKind::DecidedForYou {
+                    text.push_str(" [d]");
+                } else if p.kind == PlaceKind::Findings {
+                    text.push_str(" [f]");
+                }
                 if p.caution {
                     text.push_str(" !");
                 }
@@ -489,37 +788,36 @@ impl PlanReviewState {
             })
             .collect();
 
-        let mut body = Vec::new();
-        if !beside {
-            let strip: String = rail
-                .iter()
-                .map(|(label, active)| {
-                    if *active {
-                        format!("[{label}]")
-                    } else {
-                        label.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" | ");
-            body.push(strip);
-        }
+        let targets = self.note_targets();
+        let active_passage = self.note_draft.as_ref().and_then(|draft| {
+            targets
+                .get(draft.target_index)
+                .map(|t| (t.part.clone(), Self::target_passage(t, draft.span_len)))
+        });
+        let highlight = active_passage
+            .as_ref()
+            .map(|(part, passage)| NoteHighlight {
+                part,
+                passage: *passage,
+            });
 
-        // Render the active place's content via `yunta-render` decision doc lines.
-        let full_doc = yunta_render::plan::render_decision(&self.decision);
-        let cells = surco_core::Cells::unicode(100);
-        let rendered_lines: Vec<String> = full_doc
-            .cells(&cells)
-            .into_iter()
-            .map(|l| l.text())
-            .skip(self.scroll)
-            .collect();
-        body.extend(rendered_lines);
+        let place_kind = self
+            .places
+            .get(self.selected_place)
+            .map_or(PlanPlaceKind::TheChange, |p| p.kind.to_render_kind());
+        let active_q = self.is_on_questions_place().then_some(self.active_question);
+        let place_doc = render_decision_place(
+            &self.decision,
+            place_kind,
+            self.show_proof,
+            highlight,
+            &self.question_answers,
+            active_q,
+        );
 
         let foot_prompt = if let Some(draft) = &self.note_draft {
-            let targets = self.note_targets();
-            let target_desc = targets
-                .get(draft.target_index)
+            let target_opt = targets.get(draft.target_index);
+            let target_desc = target_opt
                 .map(|t| {
                     if let Some(ln) = t.line {
                         let end = ln.saturating_add(draft.span_len.saturating_sub(1));
@@ -533,10 +831,28 @@ impl PlanReviewState {
                     }
                 })
                 .unwrap_or_else(|| "plan".to_string());
+            let replace_hint = target_opt
+                .and_then(|t| self.find_existing_note_exact(t, draft.span_len))
+                .map(|_| " (replaces existing note)")
+                .unwrap_or("");
             format!(
-                "Note on {target_desc}: {}_ [enter save, tab stretch, esc cancel]",
+                "Note on {target_desc}{replace_hint}: {}_ [enter save, tab stretch, esc cancel]",
                 draft.text
             )
+        } else if self.typing_question {
+            let qid = self
+                .decision
+                .questions
+                .as_ref()
+                .and_then(|q| q.questions.get(self.active_question))
+                .map(|q| q.id.as_str())
+                .unwrap_or("question");
+            let current = self
+                .question_answers
+                .get(qid)
+                .map(String::as_str)
+                .unwrap_or("");
+            format!("Answer {qid}: {current}_ [enter done, esc cancel]")
         } else if let Some(confirm) = &self.confirm {
             let opt_line = self
                 .decision
@@ -550,8 +866,17 @@ impl PlanReviewState {
             } else {
                 format!("not opened: {}", unopened.join(", "))
             };
+            let q_summary = self
+                .decision
+                .questions
+                .as_ref()
+                .map(|qdoc| {
+                    let answered = self.encoded_question_answers().len();
+                    format!(" | answers: {answered}/{}", qdoc.questions.len())
+                })
+                .unwrap_or_default();
             format!(
-                "Confirm {opt_line} ({unopened_text}) | text: {} [enter confirm, esc back]",
+                "Confirm {opt_line} ({unopened_text}{q_summary}) | text: {} [enter confirm, esc back]",
                 confirm.answer_text
             )
         } else {
@@ -570,28 +895,67 @@ impl PlanReviewState {
             self.decision.id.as_str(),
             self.decision.node.as_str()
         );
-        let desk_rail = if beside { rail } else { Vec::new() };
-        let _header_line = Line::new().push(Tone::Strong, &title);
         Doc::new().with(PlanDesk {
             title,
-            rail: desk_rail,
-            body,
+            beside,
+            rail,
+            body: place_doc,
+            scroll: self.scroll,
             foot_prompt,
         })
     }
 }
 
+fn finding_relates_to_task(finding: &FindingView, task: &TaskItem) -> bool {
+    let Some(loc) = finding.location.as_deref() else {
+        return false;
+    };
+    let task_prefix = format!("task:{}", task.id.as_str());
+    let proof_prefix = format!("proof:{}", task.id.as_str());
+    if loc == task_prefix
+        || loc.starts_with(&format!("{task_prefix}:"))
+        || loc == proof_prefix
+        || loc.starts_with(&format!("{proof_prefix}:"))
+    {
+        return true;
+    }
+    task.changes
+        .iter()
+        .any(|ch| loc == ch.at || loc.starts_with(&format!("{}:", ch.at)))
+}
+
 fn build_places(decision: &DecisionView) -> Vec<PlaceEntry> {
-    let mut places = vec![PlaceEntry {
-        kind: PlaceKind::TheChange,
-        label: "the change".into(),
-        caution: !decision.findings.is_empty(),
-        note_count: decision
-            .notes
-            .iter()
-            .filter(|n| matches!(n.part, Part::Plan))
-            .count(),
-    }];
+    let open_major_findings: Vec<&FindingView> = decision
+        .findings
+        .iter()
+        .filter(|f| !f.settled && f.severity >= FindingSeverity::Major)
+        .collect();
+    let has_open_major = !open_major_findings.is_empty();
+
+    let mut places = Vec::new();
+    if decision.plan.is_some() || decision.questions.is_none() {
+        places.push(PlaceEntry {
+            kind: PlaceKind::TheChange,
+            label: "the change".into(),
+            caution: has_open_major,
+            note_count: decision
+                .notes
+                .iter()
+                .filter(|n| matches!(n.part, Part::Plan))
+                .count(),
+        });
+    }
+
+    if let Some(qdoc) = &decision.questions {
+        if !qdoc.questions.is_empty() {
+            places.push(PlaceEntry {
+                kind: PlaceKind::Questions,
+                label: format!("questions ({})", qdoc.questions.len()),
+                caution: true,
+                note_count: 0,
+            });
+        }
+    }
 
     if let Some(plan) = &decision.plan {
         for (idx, task) in plan.tasks.iter().enumerate() {
@@ -606,10 +970,13 @@ fn build_places(decision: &DecisionView) -> Vec<PlaceEntry> {
                     _ => false,
                 })
                 .count();
+            let task_has_major = open_major_findings
+                .iter()
+                .any(|f| finding_relates_to_task(f, task));
             places.push(PlaceEntry {
                 kind: PlaceKind::Task(idx),
                 label: format!("{}. {}", idx + 1, task.title),
-                caution: task.unproven.is_some(),
+                caution: task.unproven.is_some() || task_has_major,
                 note_count,
             });
         }
@@ -655,7 +1022,7 @@ fn build_places(decision: &DecisionView) -> Vec<PlaceEntry> {
         places.push(PlaceEntry {
             kind: PlaceKind::Findings,
             label: format!("findings ({})", decision.findings.len()),
-            caution: decision.findings.iter().any(|f| !f.settled),
+            caution: has_open_major,
             note_count: decision
                 .notes
                 .iter()
@@ -669,7 +1036,7 @@ fn build_places(decision: &DecisionView) -> Vec<PlaceEntry> {
             kind: PlaceKind::YourNotes,
             label: format!("your notes ({})", decision.notes.len()),
             caution: false,
-            note_count: decision.notes.len(),
+            note_count: 0,
         });
     }
 

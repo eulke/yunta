@@ -11,14 +11,8 @@ use std::pin::Pin;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use yunta_domain::document::Receipt;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{Method, Role};
-use yunta_protocol::views::{
-    DaemonStatusView, DecisionView, PackSummary, Page, PreflightReport, ProviderStatusView,
-    RunView, StatsView, VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowSourceView,
-    WorkflowSummaryView,
-};
+use yunta_protocol::methods::{methods_document, Method, Role};
 
 /// MCP protocol version advertised during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -57,26 +51,57 @@ pub fn exposed_methods() -> Vec<Method> {
         .collect()
 }
 
-/// Builds the MCP `tools/list` descriptor array for all exposed protocol methods.
+/// Builds the MCP `tools/list` descriptor array for all exposed protocol methods,
+/// embedding the real `schemars`-generated parameter schema from `yunta-protocol`.
 #[must_use]
 pub fn tool_descriptors() -> Vec<Value> {
-    exposed_methods()
+    let doc = methods_document();
+    doc.methods
         .into_iter()
-        .map(|m| {
-            json!({
-                "name": tool_name(m),
-                "description": format!(
-                    "Yunta protocol method `{}` (minimum role: `{}`).",
-                    m.name(),
-                    role_label(m.min_role())
+        .filter(|spec| !spec.internal)
+        .filter_map(|spec| {
+            let name = spec.mcp_tool?;
+            let schema_desc = spec
+                .params_schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let description = match schema_desc {
+                Some(summary) => format!(
+                    "{summary} (protocol method `{}`, minimum role: `{}`)",
+                    spec.method,
+                    role_label(spec.min_role)
                 ),
-                "inputSchema": {
-                    "type": "object",
-                    "additionalProperties": true
-                }
-            })
+                None => format!(
+                    "Yunta protocol method `{}` (minimum role: `{}`).",
+                    spec.method,
+                    role_label(spec.min_role)
+                ),
+            };
+            let input_schema = normalize_mcp_input_schema(spec.params_schema);
+            Some(json!({
+                "name": name,
+                "description": description,
+                "inputSchema": input_schema
+            }))
         })
         .collect()
+}
+
+fn normalize_mcp_input_schema(mut schema: Value) -> Value {
+    if let Some(obj) = schema.as_object_mut() {
+        obj.entry("type".to_string())
+            .or_insert_with(|| Value::String("object".to_string()));
+        obj.entry("properties".to_string())
+            .or_insert_with(|| json!({}));
+        return schema;
+    }
+    json!({
+        "type": "object",
+        "properties": {}
+    })
 }
 
 fn role_label(role: Role) -> &'static str {
@@ -91,101 +116,12 @@ fn role_label(role: Role) -> &'static str {
     }
 }
 
-/// Renders the protocol JSON result of `method` into Markdown through `yunta-render`.
+/// Renders the protocol JSON result of `method` into Markdown through
+/// `yunta-render::method_views` and `surco-markdown`.
 #[must_use]
 pub fn render_result_markdown(method: Method, result: &Value) -> String {
-    match method {
-        Method::RunGet
-        | Method::RunStart
-        | Method::RunStop
-        | Method::RunResume
-        | Method::RunGrant
-        | Method::RunClose
-        | Method::RunSync => {
-            if let Ok(run) = serde_json::from_value::<RunView>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_run_status(&run));
-            }
-        }
-        Method::RunList => {
-            if let Ok(page) = serde_json::from_value::<Page<RunView>>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_run_list(&page.items));
-            }
-            if let Ok(runs) = serde_json::from_value::<Vec<RunView>>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_run_list(&runs));
-            }
-        }
-        Method::RunPreflight => {
-            if let Ok(rep) = serde_json::from_value::<PreflightReport>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_preflight(&rep));
-            }
-        }
-        Method::RunReceipt => {
-            if let Ok(receipt) = serde_json::from_value::<Receipt>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_receipt(&receipt));
-            }
-        }
-        Method::RunVerify => {
-            if let Ok(rep) = serde_json::from_value::<VerifyReport>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_verify(&rep));
-            }
-        }
-        Method::RunStats => {
-            if let Ok(stats) = serde_json::from_value::<StatsView>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_stats(&stats));
-            }
-        }
-        Method::DecisionGet | Method::DecisionNote | Method::DecisionResolve => {
-            if let Ok(view) = serde_json::from_value::<DecisionView>(result.clone()) {
-                return surco_markdown::page(&yunta_render::plan::render_decision(&view));
-            }
-        }
-        Method::WorkflowList => {
-            if let Ok(page) = serde_json::from_value::<Page<WorkflowSummaryView>>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_workflow_list(
-                    &page.items,
-                ));
-            }
-            if let Ok(items) = serde_json::from_value::<Vec<WorkflowSummaryView>>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_workflow_list(&items));
-            }
-        }
-        Method::WorkflowGet => {
-            if let Ok(view) = serde_json::from_value::<WorkflowSourceView>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_workflow_show(&view));
-            }
-        }
-        Method::WorkflowCheck => {
-            if let Ok(view) = serde_json::from_value::<WorkflowCheckView>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_workflow_check(&view));
-            }
-        }
-        Method::WorkflowGraph => {
-            if let Ok(view) = serde_json::from_value::<WorkflowGraphView>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_workflow_graph(&view));
-            }
-        }
-        Method::DaemonStatus => {
-            if let Ok(view) = serde_json::from_value::<DaemonStatusView>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_daemon_status(&view));
-            }
-        }
-        Method::PackList => {
-            if let Ok(page) = serde_json::from_value::<Page<PackSummary>>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_pack_list(&page.items));
-            }
-            if let Ok(packs) = serde_json::from_value::<Vec<PackSummary>>(result.clone()) {
-                return surco_markdown::page(&yunta_render::views::render_pack_list(&packs));
-            }
-        }
-        Method::ProviderList | Method::ProviderStatus => {
-            if let Ok(providers) = serde_json::from_value::<Vec<ProviderStatusView>>(result.clone())
-            {
-                return surco_markdown::page(&yunta_render::views::render_provider_list(
-                    &providers,
-                ));
-            }
-        }
-        _ => {}
+    if let Some(doc) = yunta_render::method_views::render_method_result(method, result) {
+        return surco_markdown::page(&doc);
     }
     let pretty = serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
     format!("```json\n{pretty}\n```")
@@ -363,6 +299,48 @@ mod tests {
         // Internal transport methods are never exposed as MCP tools.
         assert_eq!(method_for_tool("hello"), None);
         assert_eq!(method_for_tool("subscribe"), None);
+
+        // Every tool must carry a real schemars-derived object inputSchema (never blank additionalProperties stubs).
+        for tool in &tools {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "tool {tool} missing object type");
+            assert!(
+                schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some(),
+                "tool {tool} missing schema properties"
+            );
+            assert_ne!(
+                schema.get("additionalProperties"),
+                Some(&Value::Bool(true)),
+                "tool {tool} must not use untyped additionalProperties stub"
+            );
+        }
+        let run_start = tools
+            .iter()
+            .find(|t| t["name"] == "run_start")
+            .expect("run_start descriptor");
+        assert!(run_start["inputSchema"]["properties"]
+            .get("workflow")
+            .is_some());
+        let decision_note = tools
+            .iter()
+            .find(|t| t["name"] == "decision_note")
+            .expect("decision_note descriptor");
+        assert!(decision_note["inputSchema"]["properties"]
+            .get("part")
+            .is_some());
+        assert!(decision_note["inputSchema"]["properties"]
+            .get("text")
+            .is_some());
+        let config_save = tools
+            .iter()
+            .find(|t| t["name"] == "config_save")
+            .expect("config_save descriptor");
+        assert!(config_save["inputSchema"]["properties"]
+            .get("expected")
+            .is_some());
     }
 
     #[tokio::test]
@@ -390,5 +368,39 @@ mod tests {
         let parsed: Value = serde_json::from_str(&call).unwrap();
         assert_eq!(parsed["result"]["isError"], Value::Bool(false));
         assert_eq!(parsed["result"]["structuredContent"]["method"], "run.start");
+    }
+
+    #[test]
+    fn decision_resolve_renders_run_view_markdown_not_json_fence() {
+        let run = yunta_protocol::views::RunView {
+            id: yunta_domain::id::RunId::example(),
+            revision: 3,
+            workflow: "fragua".into(),
+            status: yunta_domain::event::RunStatus::Running,
+            stop_reason: None,
+            outcome: None,
+            request: Some("Ship feature".into()),
+            base_sha: "abc1234".into(),
+            head_commit: "def5678".into(),
+            branch: Some("feature/demo".into()),
+            route: yunta_protocol::views::RouteView { nodes: Vec::new() },
+            tasks: Vec::new(),
+            decisions: Vec::new(),
+            findings: Vec::new(),
+            sessions: Vec::new(),
+            usage: yunta_protocol::views::UsageView::default(),
+            trees: Vec::new(),
+            delivery: Vec::new(),
+            pull_request: None,
+            receipt: None,
+        };
+        let val = serde_json::to_value(&run).unwrap();
+        let md = render_result_markdown(Method::DecisionResolve, &val);
+        assert!(
+            !md.trim_start().starts_with("```json"),
+            "decision.resolve must render RunView Markdown via yunta-render, got:\n{md}"
+        );
+        assert!(md.contains(run.id.as_str()));
+        assert!(md.contains(&run.workflow));
     }
 }

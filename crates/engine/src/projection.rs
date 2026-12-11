@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use yunta_domain::document::{
-    DocumentKind, Receipt, RecommendationDocument, SpecDocument, TasksDocument,
+    DocumentKind, QuestionsDocument, Receipt, RecommendationDocument, SpecDocument, TasksDocument,
 };
 use yunta_domain::event::{
     CriterionPhase, CriterionVerdict, DecisionKind, Event, EventBody, NoteKey, RunOutcome,
@@ -357,6 +357,8 @@ pub fn project_decision_view<B: BlobStore>(
     let mut latest_spec_digest: Option<Digest> = None;
     let mut spec_writer_node: Option<NodePath> = None;
     let mut latest_recommendation_digest: Option<Digest> = None;
+    let mut latest_questions_digest: Option<Digest> = None;
+    let mut target_questions_digest: Option<Digest> = None;
     let mut node_diff_digests: BTreeMap<NodePath, Digest> = BTreeMap::new();
     let mut target_diff_digest: Option<Digest> = None;
     let mut document_deliverers: BTreeMap<String, DocumentDelivererView> = BTreeMap::new();
@@ -424,6 +426,8 @@ pub fn project_decision_view<B: BlobStore>(
                     spec_writer_node = Some(node.clone());
                 } else if *doc_kind == DocumentKind::Recommendation {
                     latest_recommendation_digest = Some(digest.clone());
+                } else if *doc_kind == DocumentKind::Questions {
+                    latest_questions_digest = Some(digest.clone());
                 }
                 let info = sessions_by_node_visit.get(&(node.clone(), *visit));
                 document_deliverers.insert(
@@ -493,6 +497,7 @@ pub fn project_decision_view<B: BlobStore>(
                     target_node = Some(node.clone());
                     raw_menu = menu.clone();
                     target_diff_digest = node_diff_digests.get(node).cloned();
+                    target_questions_digest = latest_questions_digest.clone();
                     open = true;
                 }
             }
@@ -756,16 +761,40 @@ pub fn project_decision_view<B: BlobStore>(
         }
     });
 
+    let questions: Option<QuestionsDocument> = if kind == DecisionKind::Questions {
+        target_questions_digest
+            .as_ref()
+            .or(latest_questions_digest.as_ref())
+            .and_then(|d| blobs.get(d).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+    } else {
+        None
+    };
+
+    let question = if let Some(qdoc) = &questions {
+        if qdoc.questions.len() == 1 {
+            qdoc.questions
+                .first()
+                .map(|q| q.text.clone())
+                .unwrap_or_else(|| format!("Questions on `{node}`"))
+        } else {
+            format!("{} questions on `{node}`", qdoc.questions.len())
+        }
+    } else {
+        format!("Decision on `{node}`")
+    };
+
     Ok(DecisionView {
         id: decision_id.clone(),
         run: run_id.clone(),
         kind,
         node: node.clone(),
         open,
-        question: format!("Decision on `{node}`"),
+        question,
         menu: menu_entries,
         recommendation,
         plan,
+        questions,
         document_deliverers,
         base_criteria,
         proof_files,

@@ -980,6 +980,17 @@ pub struct PackParams {
     pub run_id: Option<RunId>,
 }
 
+/// Parameters for `config.get`.
+///
+/// When `scope` is omitted, returns the merged resolved [`yunta_domain::config::Config`].
+/// When `scope` is `"project"` or `"person"`, returns [`crate::views::ConfigSourceView`]
+/// holding the exact YAML text and SHA-256 revision of that layer for checked editing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfigGetParams {
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
 /// Parameters for `config.check`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigCheckParams {
@@ -1174,7 +1185,7 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
             schema_val::<BTreeMap<String, Vec<String>>>(),
         ),
         Method::ConfigGet => (
-            schema_val::<EmptyParams>(),
+            schema_val::<ConfigGetParams>(),
             schema_val::<serde_json::Value>(),
         ),
         Method::ConfigCheck => (

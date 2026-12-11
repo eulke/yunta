@@ -243,7 +243,7 @@ async fn transport_contract_matches_unix_socket_and_http() {
         })
         .unwrap();
 
-    let mut unix = UnixSocketClient::connect(&sock_path, "test", "0.1.0", Surface::Cli)
+    let unix = UnixSocketClient::connect(&sock_path, "test", "0.1.0", Surface::Cli)
         .await
         .expect("unix connect");
     let mut http = HttpClient::connect(

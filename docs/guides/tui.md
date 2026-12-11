@@ -8,12 +8,13 @@ When stdout is redirected or `--json` is supplied, `yunta` prints stream output 
 
 | Screen | Purpose | Key shortcuts |
 |---|---|---|
-| **Runs** | Grouped runs (`needs you`, `running`, `finished`) with a side glance panel from 102 columns (`View.beside`) | `↑`/`↓` select, `enter` open, `s` start, `h` daemon, `r` refresh, `q` quit |
-| **Start form** | Lists available workflows with their declared inputs and gates plus an inline request editor | `↑`/`↓` workflow, `i` edit request, `enter` start, `esc` back |
-| **Run map** | Derived walk nodes with visit counts, status, waiting decisions, and delivery judgment | `d` decision, `v` live session, `x` stop, `r` refresh, `esc` back |
-| **Plan review** | Full review desk (`the change`, numbered tasks, `decided for you`, `out of scope`, `risks`, `findings`, `your notes`) with rail at >= 102 columns and single-row strip below | `tab` next place, `↑`/`↓` scroll, `p` proof, `d` choices, `f` findings, `n` leave note, `1..9` pick option, `esc` back |
-| **Live session** | Ephemeral session voice and tool activity ring (`run:<id>/voice`) with message steering and interrupt | `m` send message, `!` interrupt, `esc` back |
+| **Runs** | Grouped runs (`needs you`, `running`, `finished`) loaded automatically on startup with live push updates and a side glance panel from 102 columns (`View.beside`) | `↑`/`↓` select, `enter` open, `s` start, `t` workspace, `e` editor, `h` daemon, `r` refresh, `q` quit |
+| **Start form** | Lists all discovered workflows (project, person, and installed packs) with selectable gate options and declared inputs | `↑`/`↓` select, `tab` next field, `g` cycle gate, `i` edit text (`enter` done), `enter` start, `esc` back |
+| **Run map** | Derived walk nodes with node cursor and live detail panel, waiting decisions, delivery judgment, and run lifecycle actions | `↑`/`↓` inspect node, `d` decision, `v` live session, `u` resume, `o` runner override, `g` grant, `y` sync, `x` stop, `c` close, `r` refresh, `esc` back |
+| **Plan review** | Per-place review desk (`the change`, numbered tasks, `decided for you`, `out of scope`, `risks`, `findings`, `questions`, `your notes`) with side rail at >= 102 columns and single-row strip below | `tab` next place, `↑`/`↓` scroll/select, `p` proof, `d` choices, `f` findings, `n` leave note, `a` answer question (on `questions`), `1..9` pick option, `esc` back |
+| **Live session** | Ephemeral session voice and tool activity ring (`run:<id>/voice`) updated via push subscription with message steering and interrupt | `m` send message, `!` interrupt, `esc` back |
 | **Daemon status** | Daemon version, uptime, OS confinement backend, live/waiting run counts, and provider status | `r` refresh, `esc` back |
+| **Settings** | Scoped `Person · Project · Organization` configuration (open via `t` → `,`) backed by `config.get` and compare-and-swap `config.save` | `tab` scope, `i` append YAML line, `w` save, `r` refresh, `esc` back |
 
 ## Leaving inline notes and confirming decisions
 
@@ -23,7 +24,7 @@ Press `n` on any place in Plan Review to open the single-line note editor:
 - Press `tab` to stretch the passage over additional lines and `shift+tab` to shrink it, writing the exact same `decision_noted` passage as `yunta decide <run-id> --note <start>-<end>@<part> "<text>"`.
 - Press `enter` to save the note to the daemon immediately or `esc` to discard the draft.
 
-Pressing an option number (`1..9`) enters a mandatory two-step confirmation showing where the option leads, how notes route, which findings settle, and which places have not yet been opened during this visit. Press `enter` to confirm or `esc` to return without resolving.
+Pressing an option number (`1..9`) enters a mandatory two-step confirmation showing the selected option summary, which places have not yet been opened during this visit, and answered question counts when present. Press `enter` to confirm or `esc` to return without resolving.
 
 ## Environment variables
 

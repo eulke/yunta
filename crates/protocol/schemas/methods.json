@@ -16321,6 +16321,70 @@
             ],
             "type": "object"
           },
+          "QuestionItem": {
+            "additionalProperties": false,
+            "description": "Single structured question inside a [`QuestionsDocument`].",
+            "properties": {
+              "assumes": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "$ref": "#/$defs/TaskId"
+              },
+              "required": {
+                "default": true,
+                "type": "boolean"
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "$ref": "#/$defs/QuestionType"
+              },
+              "values": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "text",
+              "type"
+            ],
+            "type": "object"
+          },
+          "QuestionType": {
+            "description": "Input type of a question presented to a person via `ask`.",
+            "enum": [
+              "text",
+              "choice",
+              "bool"
+            ],
+            "type": "string"
+          },
+          "QuestionsDocument": {
+            "additionalProperties": false,
+            "description": "Questions document asking a person for clarification.",
+            "properties": {
+              "questions": {
+                "items": {
+                  "$ref": "#/$defs/QuestionItem"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "type": "object"
+          },
           "RecommendationView": {
             "description": "Recommendation banner on a decision.",
             "properties": {
@@ -16724,6 +16788,16 @@
           },
           "question": {
             "type": "string"
+          },
+          "questions": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QuestionsDocument"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "recommendation": {
             "anyOf": [
@@ -17849,6 +17923,70 @@
             ],
             "type": "object"
           },
+          "QuestionItem": {
+            "additionalProperties": false,
+            "description": "Single structured question inside a [`QuestionsDocument`].",
+            "properties": {
+              "assumes": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "$ref": "#/$defs/TaskId"
+              },
+              "required": {
+                "default": true,
+                "type": "boolean"
+              },
+              "text": {
+                "type": "string"
+              },
+              "type": {
+                "$ref": "#/$defs/QuestionType"
+              },
+              "values": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "text",
+              "type"
+            ],
+            "type": "object"
+          },
+          "QuestionType": {
+            "description": "Input type of a question presented to a person via `ask`.",
+            "enum": [
+              "text",
+              "choice",
+              "bool"
+            ],
+            "type": "string"
+          },
+          "QuestionsDocument": {
+            "additionalProperties": false,
+            "description": "Questions document asking a person for clarification.",
+            "properties": {
+              "questions": {
+                "items": {
+                  "$ref": "#/$defs/QuestionItem"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "questions"
+            ],
+            "type": "object"
+          },
           "RecommendationView": {
             "description": "Recommendation banner on a decision.",
             "properties": {
@@ -18252,6 +18390,16 @@
           },
           "question": {
             "type": "string"
+          },
+          "questions": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/QuestionsDocument"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "recommendation": {
             "anyOf": [
@@ -20389,8 +20537,17 @@
       ],
       "params_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Empty parameter object for parameterless methods.",
-        "title": "EmptyParams",
+        "description": "Parameters for `config.get`.\n\nWhen `scope` is omitted, returns the merged resolved [`yunta_domain::config::Config`].\nWhen `scope` is `\"project\"` or `\"person\"`, returns [`crate::views::ConfigSourceView`]\nholding the exact YAML text and SHA-256 revision of that layer for checked editing.",
+        "properties": {
+          "scope": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "ConfigGetParams",
         "type": "object"
       },
       "result_schema": {

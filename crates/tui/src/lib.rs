@@ -1,5 +1,6 @@
 //! Thin terminal host running [`yunta_ui::app::YuntaApp`] through
-//! [`surco_tui::run`] and a protocol [`DaemonPerformer`].
+//! [`surco_tui::run`] and a protocol [`DaemonPerformer`] with live push
+//! subscriptions (`runs`, `run:<id>`, `run:<id>/voice`, `decisions`).
 //!
 //! This crate owns no event loop, no terminal input reader, and no cell
 //! drawing: `surco-tui` owns the terminal host and `yunta-ui` owns application
@@ -7,15 +8,20 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use surco_cli::{ColorWhen, EnvNames, TerminalEnv};
 use surco_core::{Leaving, Mailbox, Performs};
+use tokio::sync::broadcast;
+use yunta_client::core::ClientCore;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::{Method, PolicyStatusView, WorkflowSaveResult};
+use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    DaemonStatusView, DecisionView, Page, ProviderStatusView, RunView, WorkflowSourceView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, Page,
+    ProviderStatusView, RunChange, RunView, RunViewSurface, VoiceMessage, WorkflowSourceView,
     WorkflowSummaryView,
 };
 use yunta_ui::app::YuntaApp;
@@ -28,28 +34,152 @@ pub trait TuiTransport: Send + Sync {
         method: Method,
         params: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, ProtocolError>> + Send + 'a>>;
+
+    /// Subscribes the underlying transport to server push notifications on `topic`.
+    fn subscribe<'a>(
+        &'a self,
+        _topic: &'a str,
+        _since_revision: Option<u64>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Unsubscribes the underlying transport from server push notifications on `topic`.
+    fn unsubscribe<'a>(
+        &'a self,
+        _topic: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Returns a live notification broadcast receiver when the transport supports push events.
+    fn notifications(&self) -> Option<broadcast::Receiver<RpcNotification>> {
+        None
+    }
 }
 
 /// Bridges [`yunta_ui::intent::Effect`] requests to any [`TuiTransport`] and
-/// delivers typed [`News`] responses back into Surco's [`Mailbox`].
+/// delivers typed [`News`] responses and live server pushes into Surco's [`Mailbox`].
 pub struct DaemonPerformer<T: TuiTransport + 'static> {
     transport: Arc<T>,
     runtime: tokio::runtime::Handle,
+    pump_started: AtomicBool,
+    watched_run: Arc<Mutex<Option<String>>>,
 }
 
 impl<T: TuiTransport + 'static> DaemonPerformer<T> {
-    /// Creates a new performer running async RPC calls on `runtime`.
+    /// Creates a new performer running async RPC calls and push subscriptions on `runtime`.
     #[must_use]
-    pub const fn new(transport: Arc<T>, runtime: tokio::runtime::Handle) -> Self {
-        Self { transport, runtime }
+    pub fn new(transport: Arc<T>, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            transport,
+            runtime,
+            pump_started: AtomicBool::new(false),
+            watched_run: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn ensure_subscription_pump(&self, mailbox: &Mailbox<News>) {
+        if self
+            .pump_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Some(mut rx) = self.transport.notifications() else {
+            return;
+        };
+        let tx = Arc::clone(&self.transport);
+        let mail = mailbox.clone();
+        self.runtime.spawn(async move {
+            // Subscribe to global run and decision streams over the persistent socket.
+            // best-effort: transports without live push or offline targets still function.
+            let _ = tx.subscribe("runs", None).await;
+            // best-effort: subscribe to decision updates if supported by transport.
+            let _ = tx.subscribe("decisions", None).await;
+
+            let mut core =
+                ClientCore::new("yunta-tui", env!("CARGO_PKG_VERSION"), RunViewSurface::Tui);
+            loop {
+                match rx.recv().await {
+                    Ok(notif) => {
+                        forward_notification(tx.as_ref(), &mut core, &mail, notif).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Ok(val) = tx.invoke(Method::RunList, json!({ "all": true })).await {
+                            let news =
+                                decode_news::<Page<RunView>>(val, |p| News::RunsLoaded(p.items));
+                            // best-effort: mailbox may be closed during shutdown.
+                            let _ = mail.send(news);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    fn watch_run_topics(&self, run_id: String) {
+        let prev = match self.watched_run.lock() {
+            Ok(mut guard) => {
+                if guard.as_deref() == Some(run_id.as_str()) {
+                    return;
+                }
+                guard.replace(run_id.clone())
+            }
+            Err(_) => return,
+        };
+        let tx = Arc::clone(&self.transport);
+        self.runtime.spawn(async move {
+            if let Some(old_id) = prev {
+                // best-effort: unsubscribe previous run topic when focusing another run.
+                let _ = tx.unsubscribe(&format!("run:{old_id}")).await;
+                // best-effort: unsubscribe previous voice topic when focusing another run.
+                let _ = tx.unsubscribe(&format!("run:{old_id}/voice")).await;
+            }
+            // best-effort: subscribe to live run changes.
+            let _ = tx.subscribe(&format!("run:{run_id}"), None).await;
+            // best-effort: subscribe to ephemeral voice stream.
+            let _ = tx.subscribe(&format!("run:{run_id}/voice"), None).await;
+        });
     }
 
     /// Executes `effect` asynchronously on the performer's runtime, delivering
     /// the resulting [`News`] into `mailbox`.
     pub fn dispatch_effect(&self, effect: Effect, mailbox: Mailbox<News>) {
+        self.ensure_subscription_pump(&mailbox);
+        if let Some(run_id) = effect_run_id(&effect) {
+            self.watch_run_topics(run_id);
+        }
         let tx = Arc::clone(&self.transport);
+        let watched = Arc::clone(&self.watched_run);
         self.runtime.spawn(async move {
             let news = execute_effect(tx.as_ref(), effect).await;
+            if let News::RunStarted(ref run) | News::RunLoaded(ref run) = news {
+                let new_id = run.id.as_str().to_string();
+                let transition = watched.lock().ok().and_then(|mut g| {
+                    if g.as_deref() == Some(new_id.as_str()) {
+                        None
+                    } else {
+                        Some(g.replace(new_id.clone()))
+                    }
+                });
+                if let Some(prev) = transition {
+                    if let Some(old_id) = prev {
+                        // best-effort: unsubscribe previous run topic when focusing another run.
+                        let _ = tx.unsubscribe(&format!("run:{old_id}")).await;
+                        // best-effort: unsubscribe previous voice topic when focusing another run.
+                        let _ = tx.unsubscribe(&format!("run:{old_id}/voice")).await;
+                    }
+                    // best-effort: attach live run topic immediately for started/loaded runs.
+                    let _ = tx
+                        .subscribe(&format!("run:{new_id}"), Some(run.revision))
+                        .await;
+                    // best-effort: attach ephemeral voice topic immediately for started/loaded runs.
+                    let _ = tx.subscribe(&format!("run:{new_id}/voice"), None).await;
+                }
+            }
             // best-effort: host mailbox may already be closed during shutdown.
             let _ = mailbox.send(news);
         });
@@ -62,8 +192,90 @@ impl<T: TuiTransport + 'static> Performs<YuntaApp> for DaemonPerformer<T> {
     }
 }
 
-/// Executes one [`Effect`] synchronously/asynchronously against `transport` and
-/// decodes its protocol response into [`News`].
+fn effect_run_id(effect: &Effect) -> Option<String> {
+    match effect {
+        Effect::GetRun { run_id }
+        | Effect::StopRun { run_id }
+        | Effect::CloseRun { run_id }
+        | Effect::SyncRun { run_id } => Some(run_id.as_str().to_string()),
+        Effect::LeaveNote(p) => Some(p.run_id.as_str().to_string()),
+        Effect::ResolveDecision(p) => Some(p.run_id.as_str().to_string()),
+        Effect::SteerSession(p) | Effect::InterruptSession(p) => {
+            Some(p.run_id.as_str().to_string())
+        }
+        Effect::ResumeRun(p) => Some(p.run_id.as_str().to_string()),
+        Effect::GrantRun(p) => Some(p.run_id.as_str().to_string()),
+        _ => None,
+    }
+}
+
+async fn forward_notification(
+    transport: &dyn TuiTransport,
+    core: &mut ClientCore,
+    mailbox: &Mailbox<News>,
+    notif: RpcNotification,
+) {
+    if notif.method == "subscription.event" {
+        let Some(topic) = notif.params.get("topic").and_then(Value::as_str) else {
+            return;
+        };
+        if topic.starts_with("run:") && !topic.ends_with("/voice") {
+            if let Some(change_val) = notif.params.get("change") {
+                if let Ok(change) = serde_json::from_value::<RunChange>(change_val.clone()) {
+                    let gap = core.record_revision(change.run_id.as_str(), change.revision);
+                    let run = if gap {
+                        match transport
+                            .invoke(Method::RunGet, json!({ "run_id": change.run_id }))
+                            .await
+                            .ok()
+                            .and_then(|v| serde_json::from_value::<RunView>(v).ok())
+                        {
+                            Some(fresh) => {
+                                // best-effort: refresh revision baseline after recovery snapshot.
+                                let _ = core.record_revision(fresh.id.as_str(), fresh.revision);
+                                fresh
+                            }
+                            None => change.snapshot,
+                        }
+                    } else {
+                        change.snapshot
+                    };
+                    // best-effort: mailbox may be closed during shutdown.
+                    let _ = mailbox.send(News::RunUpdated(run));
+                }
+            }
+        } else if topic == "decisions" {
+            let Some(run_id) = notif
+                .params
+                .get("run_id")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+            else {
+                return;
+            };
+            if let Some(decs) = notif
+                .params
+                .get("decisions")
+                .and_then(|v| serde_json::from_value::<Vec<DecisionSummaryView>>(v.clone()).ok())
+            {
+                if let Some(open) = decs.into_iter().find(|d| d.open) {
+                    // best-effort: notify UI that an open decision is available.
+                    let _ = mailbox.send(News::DecisionRequested {
+                        run_id,
+                        decision_id: open.id,
+                    });
+                }
+            }
+        }
+    } else if notif.method.starts_with("run:") && notif.method.ends_with("/voice") {
+        if let Ok(msg) = serde_json::from_value::<VoiceMessage>(notif.params) {
+            // best-effort: deliver live voice frame into UI mailbox.
+            let _ = mailbox.send(News::VoiceReceived(msg));
+        }
+    }
+}
+
+/// Executes one [`Effect`] asynchronously against `transport` and decodes its
+/// protocol response into [`News`].
 pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> News {
     let method = effect.method();
     match effect {
@@ -168,6 +380,16 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             Ok(val) => decode_news::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded),
             Err(e) => News::Error(e),
         },
+        Effect::GetConfig { scope } => {
+            let scope_name = scope.unwrap_or_else(|| "project".to_string());
+            match transport
+                .invoke(method, json!({ "scope": scope_name }))
+                .await
+            {
+                Ok(val) => decode_news::<ConfigSourceView>(val, News::ConfigLoaded),
+                Err(e) => News::Error(e),
+            }
+        }
         Effect::SaveWorkflow(p) => {
             let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
             match transport.invoke(method, params).await {
@@ -176,9 +398,10 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             }
         }
         Effect::SaveConfig(p) => {
+            let scope = p.scope.clone();
             let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
             match transport.invoke(method, params).await {
-                Ok(_) => News::ConfigSaved,
+                Ok(_) => News::ConfigSaved { scope },
                 Err(e) => News::Error(e),
             }
         }

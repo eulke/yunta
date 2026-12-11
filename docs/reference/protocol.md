@@ -38,7 +38,7 @@ Closed error codes: `invalid`, `not_found`, `conflict`, `refused`, `forbidden`, 
 
 ## Control MCP parity
 
-`yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`). Each call returns:
+`yunta mcp` exposes every non-internal method in the catalog as an MCP tool named `<group>_<action>` (for example `run_start`, `decision_note`, `decision_resolve`). Every tool advertises its generated JSON Schema parameter contract in `tools/list`, and calls share a single persistent daemon connection across invocations. Each call returns:
 
 - `structuredContent` — the exact protocol JSON view.
 - `content` — Markdown prose rendered from the same `yunta-render` `Doc` via `surco-markdown`.

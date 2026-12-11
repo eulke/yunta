@@ -176,6 +176,7 @@ fn verifies_total() {
             reason: "All criteria fail red on base and scope is bounded.".into(),
         }),
         plan: Some(plan),
+        questions: None,
         document_deliverers: deliverers,
         base_criteria: vec![BaseCriterionView {
             task_id: "global-flag".into(),
@@ -332,7 +333,7 @@ pub fn all_stories() -> Vec<Story> {
             doc: Doc::new().with(Ribbon {
                 title: "run R-001".into(),
                 state: "waiting".into(),
-                tone: Tone::Caution,
+                tone: Tone::NeedsYou,
                 edge: "1/2".into(),
             }),
         },
@@ -344,6 +345,7 @@ pub fn all_stories() -> Vec<Story> {
                     status: "done".into(),
                     tone: Tone::Done,
                     elapsed: "visit 1".into(),
+                    pointed: true,
                 }],
             }),
         },
@@ -367,11 +369,15 @@ pub fn all_stories() -> Vec<Story> {
             name: "piece/plan-desk",
             doc: Doc::new().with(PlanDesk {
                 title: "Plan review".into(),
+                beside: true,
                 rail: vec![
                     ("the change".into(), true),
                     ("1. global-flag".into(), false),
                 ],
-                body: vec!["Add deterministic plan review rendering.".into()],
+                body: Doc::new().with(surco_core::components::Prose::new(
+                    "Add deterministic plan review rendering.",
+                )),
+                scroll: 0,
                 foot_prompt: "Approve? [approve / adjust]".into(),
             }),
         },
