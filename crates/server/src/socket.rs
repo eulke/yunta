@@ -189,6 +189,15 @@ impl DaemonLock {
     }
 }
 
+impl Drop for DaemonLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the descriptor so a
+        // concurrently forked child awaiting `exec` cannot keep the lock held.
+        // best-effort: release kernel advisory lock immediately on drop.
+        let _ = self._file.unlock();
+    }
+}
+
 /// Runtime lifecycle options for [`LocalDaemon`].
 #[derive(Debug, Clone, Copy)]
 pub struct LocalDaemonOptions {

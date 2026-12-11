@@ -171,6 +171,8 @@ impl RemoteServer {
                     _ = shutdown_rx.recv() => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break; };
+                        // best-effort: disable Nagle buffering to avoid Delayed-ACK stalls on keep-alive RPCs.
+                        let _ = stream.set_nodelay(true);
                         let r = router.clone();
                         let d = Arc::clone(&disp);
                         let acceptor = tls_acceptor.clone();

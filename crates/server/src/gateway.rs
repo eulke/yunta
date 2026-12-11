@@ -700,6 +700,7 @@ impl GatewayState {
 fn build_gateway_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, ProtocolError> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(GATEWAY_CONNECT_TIMEOUT_SECS))
+        .tcp_nodelay(true)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy();
     if let Some(pem) = ca_pem {
