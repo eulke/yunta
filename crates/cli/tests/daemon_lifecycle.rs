@@ -70,17 +70,38 @@ impl Drop for DaemonCleanupGuard {
 /// and removed on drop so a test assertion failure can never hang a worker task.
 struct FifoHoldGuard {
     path: PathBuf,
+    ready_path: PathBuf,
     released: bool,
 }
 
 impl FifoHoldGuard {
     fn create(path: PathBuf) -> Self {
+        let ready_path = path.with_extension("ready");
         let status = Command::new("mkfifo").arg(&path).status().expect("mkfifo");
         assert!(status.success(), "mkfifo failed for {}", path.display());
         Self {
             path,
+            ready_path,
             released: false,
         }
+    }
+
+    fn ready_path(&self) -> &Path {
+        &self.ready_path
+    }
+
+    async fn wait_until_held(&self) {
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.ready_path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "hold command never reached FIFO wait marker {}",
+            self.ready_path.display()
+        );
     }
 
     fn release(&mut self) {
@@ -100,6 +121,7 @@ impl FifoHoldGuard {
             let _ = f.write_all(b"go\n");
         }
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(&self.ready_path);
     }
 }
 
@@ -115,7 +137,7 @@ fn init_temp_repo(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
 
 fn init_temp_repo_with_hold(
     tmp: &Path,
-    fifo_path: Option<&Path>,
+    fifo_hold: Option<(&Path, &Path)>,
 ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let repo = tmp.join("repo");
     let home = tmp.join("home");
@@ -123,12 +145,13 @@ fn init_temp_repo_with_hold(
     std::fs::create_dir_all(repo.join(".yunta/workflows")).unwrap();
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(repo.join("README.md"), "demo\n").unwrap();
-    if let Some(fifo) = fifo_path {
+    if let Some((fifo, ready)) = fifo_hold {
         std::fs::write(
             repo.join(".yunta/config.yaml"),
             format!(
-                "commands:\n  hold: \"sh -c 'if [ -p \\\"{0}\\\" ]; then read _ < \\\"{0}\\\"; fi'\"\n",
-                fifo.display()
+                "commands:\n  hold: \"sh -c 'if [ -p \\\"{0}\\\" ]; then : > \\\"{1}\\\"; read _ < \\\"{0}\\\"; fi'\"\n",
+                fifo.display(),
+                ready.display()
             ),
         )
         .unwrap();
@@ -332,12 +355,13 @@ async fn daemon_restart_replaces_live_daemon_with_fresh_process() {
     assert!(old_exit.success(), "previous daemon must exit cleanly");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_restart_parks_and_resumes_running_run() {
     let tmp = TempDir::new().unwrap();
     let fifo_path = tmp.path().join("restart-hold.fifo");
     let mut fifo = FifoHoldGuard::create(fifo_path.clone());
-    let (repo, home, data, sock) = init_temp_repo_with_hold(tmp.path(), Some(&fifo_path));
+    let (repo, home, data, sock) =
+        init_temp_repo_with_hold(tmp.path(), Some((&fifo_path, fifo.ready_path())));
     let _guard = DaemonCleanupGuard {
         socket: sock.clone(),
         home: home.clone(),
@@ -396,6 +420,7 @@ async fn daemon_restart_parks_and_resumes_running_run() {
     })
     .await;
     assert!(became_running.is_ok(), "run must enter Running state");
+    fifo.wait_until_held().await;
     let run_id = engine.list_runs().unwrap()[0].id.clone();
 
     // When `yunta daemon restart` sends `daemon.stop`, unblock the old hold FIFO and stop the old daemon.
@@ -594,14 +619,15 @@ async fn sigkill_stale_socket_recovery_duplicate_start_and_cli_idle_exit() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_build_handoff_respects_exe_path_and_active_clients() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new().unwrap();
     let fifo_path = tmp.path().join("handoff-hold.fifo");
     let mut fifo = FifoHoldGuard::create(fifo_path.clone());
-    let (repo, home, data, sock) = init_temp_repo_with_hold(tmp.path(), Some(&fifo_path));
+    let (repo, home, data, sock) =
+        init_temp_repo_with_hold(tmp.path(), Some((&fifo_path, fifo.ready_path())));
     let _guard = DaemonCleanupGuard {
         socket: sock.clone(),
         home: home.clone(),
@@ -726,6 +752,7 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
     })
     .await;
     assert!(became_running.is_ok());
+    fifo.wait_until_held().await;
 
     let live_run_tx = SocketRpcTransport::new(sock.clone(), Surface::Cli, true)
         .with_quiet_notices(true)
