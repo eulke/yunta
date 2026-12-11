@@ -44,7 +44,9 @@ use yunta_protocol::views::{
 use yunta_sandbox::env::SecretRedactor;
 
 use crate::audit::AuditLog;
-use crate::auth::{AuthContext, TokenStore, WebSessionStore, WEB_TOKEN_TTL_MS};
+use crate::auth::{
+    AuthContext, TokenStore, WebSessionStore, GATE_LINK_TOKEN_TTL_MS, WEB_TOKEN_TTL_MS,
+};
 use crate::gateway::GatewayState;
 use crate::http::RemoteServer;
 use crate::outbox::OutboxHub;
@@ -57,9 +59,6 @@ const BROADCAST_CAPACITY: usize = 256;
 
 /// Maximum daemon log lines kept in the in-memory diagnostic ring.
 const MAX_DIAGNOSE_LOG_LINES: usize = 200;
-
-/// Default Ed25519 signing seed byte used for deterministic server key initialization.
-const DEFAULT_POLICY_KEY_SEED_BYTE: u8 = 0x59;
 
 /// Poll interval in milliseconds for closing the on-demand loopback web listener once idle.
 const LOCAL_WEB_REAPER_POLL_MS: u64 = 250;
@@ -118,11 +117,31 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// Creates a new [`Dispatcher`] around `engine`.
+    /// Creates a new [`Dispatcher`] around `engine`, loading or persisting an OS-random
+    /// Ed25519 signing key under `engine.data_dir()`.
+    ///
+    /// Fails closed if `YUNTA_SIGNING_KEY`, `YUNTA_SIGNING_KEY_FILE`, or `<data_dir>/signing.key`
+    /// is invalid or unreadable, or if OS cryptographic entropy is unavailable.
     pub fn new(
         engine: Arc<yunta_engine::engine::Engine>,
         socket_path: PathBuf,
         actor_id: String,
+    ) -> Result<Self, ProtocolError> {
+        let policy = PolicyManager::load_or_create(engine.data_dir())?;
+        Ok(Self::with_policy_manager(
+            engine,
+            socket_path,
+            actor_id,
+            Arc::new(policy),
+        ))
+    }
+
+    /// Creates a new [`Dispatcher`] with an explicitly loaded [`PolicyManager`].
+    pub fn with_policy_manager(
+        engine: Arc<yunta_engine::engine::Engine>,
+        socket_path: PathBuf,
+        actor_id: String,
+        policy: Arc<PolicyManager>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         let (shutdown_tx, _) = broadcast::channel(8);
@@ -166,10 +185,7 @@ impl Dispatcher {
             local_web_addr: Mutex::new(None),
             schedules: Arc::new(ScheduleStore::open(&schedules_path)),
             outbox: Arc::new(OutboxHub::new()),
-            policy: Arc::new(PolicyManager::new(
-                "yunta-org-key-1",
-                [DEFAULT_POLICY_KEY_SEED_BYTE; 32],
-            )),
+            policy,
             gateway: Arc::new(GatewayState::new()),
             audit: Arc::new(AuditLog::new()),
             projects: Mutex::new(projects),
@@ -519,6 +535,21 @@ impl Dispatcher {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         let id = req.id.clone();
         let now_ms = now_epoch_ms();
+        if let Some(m) = yunta_protocol::methods::Method::parse(&req.method) {
+            if let Err(err) = auth.authorize(m) {
+                self.audit.record(
+                    now_ms,
+                    &auth.actor_id,
+                    auth.role,
+                    surface,
+                    &req.method,
+                    false,
+                    Some(err.code),
+                    err.rule.clone(),
+                );
+                return RpcResponse::err(id, err);
+            }
+        }
         if req.method != "initialize" {
             if let Err(err) = self.policy.check_rate_limit(&auth.actor_id, now_ms) {
                 self.audit.record(
@@ -628,6 +659,7 @@ impl Dispatcher {
             }
             "subscribe" => {
                 let p: SubscribeParams = parse_params(params)?;
+                authorize_subscription_topic(auth, &p.topic)?;
                 to_val(SubscribeResult {
                     subscription_id: format!("sub-{}", p.topic),
                     topic: p.topic,
@@ -1513,44 +1545,94 @@ impl Dispatcher {
             }
             "token.create" => {
                 let mut p: TokenCreateParams = parse_params(params)?;
-                if p.purpose == yunta_protocol::methods::TokenPurpose::Web {
-                    if auth.remote {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Forbidden,
-                            Some("local_only"),
-                            "single-use web login tokens can only be minted locally",
-                        ));
-                    }
-                    let now_ms = now_epoch_ms();
-                    let max_exp = now_ms.saturating_add(WEB_TOKEN_TTL_MS);
-                    if let Some(req_exp) = p.expires_at_ms {
-                        if req_exp > max_exp {
-                            return Err(ProtocolError::invalid(
-                                "web_token_ttl",
-                                "single-use web tokens cannot exceed the 60-second lifetime",
+                match p.purpose {
+                    yunta_protocol::methods::TokenPurpose::Web => {
+                        if auth.remote || auth.role != yunta_protocol::methods::Role::Admin {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("local_only"),
+                                "single-use web login tokens can only be minted locally",
                             ));
                         }
-                    } else {
-                        p.expires_at_ms = Some(max_exp);
-                    }
-                    let mut created = self.tokens.create_with_locality(&p, true)?;
-                    self.register_secret(created.token.clone());
-                    match self.ensure_local_web_listener().await {
-                        Ok(Some(addr)) => {
-                            created.web_url = Some(format!("http://{addr}/?t={}", created.token));
+                        let now_ms = now_epoch_ms();
+                        let max_exp = now_ms.saturating_add(WEB_TOKEN_TTL_MS);
+                        if let Some(req_exp) = p.expires_at_ms {
+                            if req_exp > max_exp {
+                                return Err(ProtocolError::invalid(
+                                    "web_token_ttl",
+                                    "single-use web tokens cannot exceed the 60-second lifetime",
+                                ));
+                            }
+                        } else {
+                            p.expires_at_ms = Some(max_exp);
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            // best-effort: revoke unissued web token when loopback bind fails.
-                            let _ = self.tokens.revoke(&created.meta.id);
-                            return Err(err);
+                        let mut created = self.tokens.create_with_locality(&p, true)?;
+                        self.register_secret(created.token.clone());
+                        match self.ensure_local_web_listener().await {
+                            Ok(Some(addr)) => {
+                                created.web_url =
+                                    Some(format!("http://{addr}/?t={}", created.token));
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                // best-effort: revoke unissued web token when loopback bind fails.
+                                let _ = self.tokens.revoke(&created.meta.id);
+                                return Err(err);
+                            }
                         }
+                        to_val(created)
                     }
-                    to_val(created)
-                } else {
-                    let created = self.tokens.create(&p)?;
-                    self.register_secret(created.token.clone());
-                    to_val(created)
+                    yunta_protocol::methods::TokenPurpose::Service => {
+                        if auth.role != yunta_protocol::methods::Role::Admin {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("admin_only"),
+                                "service tokens can only be created by an admin",
+                            ));
+                        }
+                        enforce_token_project_scope(auth, &mut p.project)?;
+                        let created = self.tokens.create(&p)?;
+                        self.register_secret(created.token.clone());
+                        to_val(created)
+                    }
+                    yunta_protocol::methods::TokenPurpose::GateLink => {
+                        if !matches!(
+                            auth.role,
+                            yunta_protocol::methods::Role::Admin
+                                | yunta_protocol::methods::Role::BridgeRelay
+                        ) {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("role_denied"),
+                                "gate_link tokens require `bridge_relay` or `admin` role",
+                            ));
+                        }
+                        if auth.role == yunta_protocol::methods::Role::BridgeRelay
+                            && p.role != yunta_protocol::methods::Role::Viewer
+                        {
+                            return Err(ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("role_escalation"),
+                                "bridge_relay can only mint viewer-scoped gate_link tokens",
+                            ));
+                        }
+                        enforce_token_project_scope(auth, &mut p.project)?;
+                        let now_ms = now_epoch_ms();
+                        let max_exp = now_ms.saturating_add(GATE_LINK_TOKEN_TTL_MS);
+                        if let Some(req_exp) = p.expires_at_ms {
+                            if req_exp > max_exp {
+                                return Err(ProtocolError::invalid(
+                                    "gate_link_token_ttl",
+                                    "single-use gate_link tokens cannot exceed the 15-minute lifetime",
+                                ));
+                            }
+                        } else {
+                            p.expires_at_ms = Some(max_exp);
+                        }
+                        let created = self.tokens.create(&p)?;
+                        self.register_secret(created.token.clone());
+                        to_val(created)
+                    }
                 }
             }
             "token.list" => {
@@ -2182,6 +2264,60 @@ pub(crate) fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNoti
         return false;
     }
     subscribed.contains(&notif.method)
+}
+
+fn enforce_token_project_scope(
+    auth: &AuthContext,
+    target: &mut Option<String>,
+) -> Result<(), ProtocolError> {
+    if let Some(ref scoped_project) = auth.project {
+        match target.as_deref() {
+            None => *target = Some(scoped_project.clone()),
+            Some(req_proj) if req_proj == scoped_project.as_str() => {}
+            Some(other) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "caller scoped to project `{scoped_project}` cannot mint a token for `{other}`"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn authorize_subscription_topic(auth: &AuthContext, topic: &str) -> Result<(), ProtocolError> {
+    use yunta_protocol::methods::{Method, Role};
+
+    let required = if topic == "runs" || topic.starts_with("run:") {
+        Method::RunGet
+    } else if topic == "decisions" {
+        Method::DecisionList
+    } else if topic == "merge_queue" {
+        Method::MergeQueueStatus
+    } else if topic == "initiatives" {
+        Method::InitiativeList
+    } else if topic == "workers" {
+        if matches!(
+            auth.role,
+            Role::Viewer | Role::Runner | Role::Approver | Role::Admin | Role::Worker
+        ) {
+            return Ok(());
+        }
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("role_denied"),
+            "role cannot subscribe to `workers`",
+        ));
+    } else {
+        return Err(ProtocolError::invalid(
+            "unknown_topic",
+            format!("unknown subscription topic `{topic}`"),
+        ));
+    };
+    auth.authorize(required)
 }
 
 fn to_val<T: Serialize>(v: T) -> Result<Value, ProtocolError> {

@@ -433,6 +433,18 @@ pub fn verify_policy_bundle(
     Ok(())
 }
 
+/// Verifies a raw 64-byte Ed25519 signature over `message` against `public_key_bytes`.
+pub fn verify_ed25519_raw(
+    message: &[u8],
+    signature_bytes: &[u8],
+    public_key_bytes: &[u8; 32],
+) -> Result<bool, PolicyVerifyError> {
+    let sig =
+        Signature::from_slice(signature_bytes).map_err(|_| PolicyVerifyError::InvalidEncoding)?;
+    let pk = PublicKey::new(*public_key_bytes);
+    Ok(pk.verify(message, &sig).is_ok())
+}
+
 /// Verifies a hex-encoded Ed25519 signature over `message` against `public_key_bytes`.
 pub fn verify_ed25519_hex(
     message: &[u8],
@@ -440,9 +452,7 @@ pub fn verify_ed25519_hex(
     public_key_bytes: &[u8; 32],
 ) -> Result<bool, PolicyVerifyError> {
     let sig_bytes = decode_hex(signature_hex).ok_or(PolicyVerifyError::InvalidEncoding)?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|_| PolicyVerifyError::InvalidEncoding)?;
-    let pk = PublicKey::new(*public_key_bytes);
-    Ok(pk.verify(message, &sig).is_ok())
+    verify_ed25519_raw(message, &sig_bytes, public_key_bytes)
 }
 
 fn canonical_bundle_payload(

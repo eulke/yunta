@@ -175,15 +175,25 @@ pub(crate) fn compute_run_changed_paths(
     tree: &std::path::Path,
     base_sha: &str,
 ) -> Vec<String> {
+    compute_run_changed_paths_with_git(engine.workspace().git(), tree, base_sha)
+}
+
+/// Computes changed repository-relative paths using an owned/borrowed [`yunta_workspace::git::HermeticGit`]
+/// so async callers can run blocking `git` subprocesses on Tokio's blocking pool.
+pub(crate) fn compute_run_changed_paths_with_git(
+    git: &yunta_workspace::git::HermeticGit,
+    tree: &std::path::Path,
+    base_sha: &str,
+) -> Vec<String> {
     if !tree.join(".git").exists() || base_sha.is_empty() {
         return Vec::new();
     }
     let mut set = BTreeSet::new();
-    if let Ok(paths) = engine.workspace().git().diff_name_only(tree, base_sha) {
+    if let Ok(paths) = git.diff_name_only(tree, base_sha) {
         set.extend(paths);
     }
     let ignored_markers = yunta_sandbox::bwrap::active_markers_under(tree);
-    if let Ok((modified, untracked)) = engine.workspace().git().status_paths(tree) {
+    if let Ok((modified, untracked)) = git.status_paths(tree) {
         for p in modified.into_iter().chain(untracked) {
             if !ignored_markers.contains(p.trim_start_matches("./")) {
                 set.insert(p);

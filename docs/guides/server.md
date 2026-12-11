@@ -2,23 +2,31 @@
 
 Yunta runs both as a local Unix-socket daemon (`0600`) and as an authenticated remote HTTP JSON-RPC 2.0 team server serving CLI, MCP, TUI, and bridge clients across macOS, Linux, and Windows.
 
-## Starting the remote HTTP listener
+## Starting the remote HTTP/HTTPS listener
 
-Pass `--listen <host:port>` when starting the daemon on a Unix host:
+Pass `--listen <host:port>` when starting the daemon on a Unix host. Provide `--tls-cert` and `--tls-key` to terminate TLS 1.3 directly, and optionally `--tls-client-ca` to require mutual TLS (mTLS) from remote clients and bridges:
 
 ```bash
-yunta daemon start --listen 127.0.0.1:8443
+yunta daemon start --listen 0.0.0.0:8443 \
+  --tls-cert /etc/yunta/server.pem \
+  --tls-key /etc/yunta/server.key \
+  --tls-client-ca /etc/yunta/bridge-ca.pem
 ```
 
-The server exposes three HTTP endpoints:
+The server exposes HTTP/HTTPS and WebSocket endpoints:
 
 - `POST /rpc` — authenticated JSON-RPC 2.0 endpoint (`Authorization: Bearer <token>`, `X-Yunta-Surface`).
+- `GET /ws` — authenticated WebSocket endpoint (`wss://` over TLS) for live `subscribe` push updates.
 - `GET /healthz` — JSON readiness check reporting server version and dead-lettered webhook deliveries.
 - `GET /metrics` — OpenMetrics 0.0.4 telemetry covering RPC totals, active/waiting runs, and failed webhook deliveries.
+- `GET /.well-known/jwks.json` — RFC 8037 Ed25519 public key for verifying signed policy bundles and gateway run tokens.
+- `POST /gateway/messages` — optional streaming model gateway endpoint (enabled with `--gateway-upstream` or `YUNTA_GATEWAY_UPSTREAM`).
+
+The daemon persists its Ed25519 signing seed at `<data_dir>/signing.key` (`0600`) on first startup unless overridden by `YUNTA_SIGNING_KEY` or `YUNTA_SIGNING_KEY_FILE`.
 
 ## Bearer tokens and role-based access control
 
-Tokens are stored strictly as SHA-256 hashes; raw token values are shown only once on creation and registered with the secret redactor so they never appear in logs or diagnostic bundles.
+Tokens draw 256 bits of OS cryptographic randomness and are stored strictly as SHA-256 hashes; raw token values are shown only once on creation and registered with the secret redactor so they never appear in logs or diagnostic bundles.
 
 ```bash
 yunta token create ci-reader --role viewer
@@ -26,16 +34,16 @@ yunta token list
 yunta token revoke tok-1
 ```
 
-Every remote RPC call enforces the closed role matrix (`viewer`, `runner`, `approver`, `admin`, `worker`, `bridge_relay`, `deployer`). Single-use `web` tokens redeem once and reject subsequent requests with `unauthenticated`.
+Every remote RPC call enforces the closed role matrix (`viewer`, `runner`, `approver`, `admin`, `worker`, `bridge_relay`, `deployer`). Service tokens require `admin`, `bridge_relay` may only mint single-use viewer-scoped `gate_link` tokens (`15m` max lifetime), and single-use `web` and `gate_link` tokens cannot authenticate as persistent Bearer API tokens.
 
 ## Connecting from remote hosts and Windows
 
-On macOS, Linux, and Windows, pass `--server <host:port>` and `--token <tok>` (or set `YUNTA_SERVER` and `YUNTA_TOKEN`) to use CLI, `yunta mcp`, or `yunta tui` over the cross-platform HTTP transport:
+On macOS, Linux, and Windows, pass `--server https://<host:port>` and `--token <tok>` (or set `YUNTA_SERVER` and `YUNTA_TOKEN`) to use CLI, `yunta mcp`, or `yunta tui` over the cross-platform HTTPS/TLS 1.3 transport. Set `YUNTA_CA_CERT` to trust a private enterprise CA bundle and `YUNTA_CLIENT_IDENTITY_PEM` when connecting to an mTLS listener:
 
 ```bash
-yunta --server 127.0.0.1:8443 --token "$YUNTA_TOKEN" list --runs
-yunta --server 127.0.0.1:8443 --token "$YUNTA_TOKEN" tui
-yunta --server 127.0.0.1:8443 --token "$YUNTA_TOKEN" mcp
+yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" list --runs
+yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" tui
+yunta --server https://yunta.internal:8443 --token "$YUNTA_TOKEN" mcp
 ```
 
 ## Remote workflow edits

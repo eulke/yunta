@@ -14,6 +14,12 @@ use yunta_protocol::methods::{
 /// Single-use local `web` token lifetime in milliseconds (`60` seconds).
 pub const WEB_TOKEN_TTL_MS: i64 = 60_000;
 
+/// Single-use OIDC `gate_link` deep-link token default and maximum lifetime in milliseconds (`15` minutes).
+pub const GATE_LINK_TOKEN_TTL_MS: i64 = 15 * 60 * 1_000;
+
+/// Number of cryptographically random OS bytes drawn for every bearer token and web session (256 bits).
+const TOKEN_ENTROPY_BYTES: usize = 32;
+
 /// Web session inactivity timeout in milliseconds after the last browser connection closes (`10` minutes).
 pub const DEFAULT_WEB_SESSION_IDLE_MS: i64 = 10 * 60 * 1_000;
 
@@ -100,23 +106,10 @@ impl TokenStore {
         local_person: bool,
     ) -> Result<TokenCreatedView, ProtocolError> {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        let entropy = csprng_hex()?;
         guard.next_id = guard.next_id.saturating_add(1);
         let id = format!("tok-{}", guard.next_id);
-        let entropy = session_entropy_hex();
-        let secret = format!(
-            "ytk_{}_{}_{}",
-            id,
-            params.name.replace(' ', "_"),
-            sha256_hex(
-                format!(
-                    "{}:{}:{}:{entropy}",
-                    id,
-                    params.name,
-                    role_name(params.role)
-                )
-                .as_bytes()
-            )
-        );
+        let secret = format!("ytk_{id}_{entropy}");
         let hash_hex = sha256_hex(secret.as_bytes());
         let view = TokenView {
             id: id.clone(),
@@ -173,9 +166,9 @@ impl TokenStore {
         Ok(())
     }
 
-    /// Authenticates a bearer API token (`TokenPurpose::Service` or `GateLink`) at `now_ms`.
-    /// Rejects `TokenPurpose::Web` tokens so single-use web login tokens can only be
-    /// redeemed through the cookie-exchange endpoint (`GET /?t=<token>`).
+    /// Authenticates a bearer API service token (`TokenPurpose::Service`) at `now_ms`.
+    /// Rejects single-use `TokenPurpose::Web` and `TokenPurpose::GateLink` tokens so they
+    /// cannot be replayed as persistent API credentials.
     pub fn authenticate(&self, raw_token: &str, now_ms: i64) -> Result<AuthContext, ProtocolError> {
         let hash = sha256_hex(raw_token.as_bytes());
         let guard = self.inner.lock().map_err(|_| lock_err())?;
@@ -186,14 +179,63 @@ impl TokenStore {
                 "provide a valid bearer token via `Authorization: Bearer <token>`",
             ));
         };
-        if entry.view.purpose == TokenPurpose::Web {
+        match entry.view.purpose {
+            TokenPurpose::Service => {}
+            TokenPurpose::Web => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("invalid_token_purpose"),
+                    "single-use web tokens must be redeemed at `/?t=<token>`, not sent as Bearer tokens",
+                ));
+            }
+            TokenPurpose::GateLink => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some("invalid_token_purpose"),
+                    "single-use gate_link tokens must be redeemed via the gate link flow, not sent as Bearer API tokens",
+                ));
+            }
+        }
+        check_token_active(entry, now_ms)?;
+        Ok(AuthContext {
+            actor_id: entry.view.name.clone(),
+            role: entry.view.role,
+            project: entry.view.project.clone(),
+            remote: true,
+        })
+    }
+
+    /// Redeems a single-use `TokenPurpose::GateLink` deep-link token at `now_ms`, marking it spent atomically.
+    pub fn authenticate_gate_link(
+        &self,
+        raw_token: &str,
+        now_ms: i64,
+    ) -> Result<AuthContext, ProtocolError> {
+        let hash = sha256_hex(raw_token.as_bytes());
+        let mut guard = self.inner.lock().map_err(|_| lock_err())?;
+        let Some(entry) = guard.tokens.values_mut().find(|t| t.hash_hex == hash) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("invalid_token"),
+                "invalid gate_link token",
+            ));
+        };
+        if entry.view.purpose != TokenPurpose::GateLink {
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("invalid_token_purpose"),
-                "single-use web tokens must be redeemed at `/?t=<token>`, not sent as Bearer tokens",
+                "expected a single-use `gate_link` token",
             ));
         }
         check_token_active(entry, now_ms)?;
+        if entry.used_once {
+            return Err(ProtocolError::new(
+                ErrorCode::Unauthenticated,
+                Some("token_spent"),
+                "single-use gate_link token was already redeemed",
+            ));
+        }
+        entry.used_once = true;
         Ok(AuthContext {
             actor_id: entry.view.name.clone(),
             role: entry.view.role,
@@ -232,6 +274,13 @@ impl TokenStore {
                 ErrorCode::Forbidden,
                 Some("local_only"),
                 "local web sessions require a token minted over the local daemon socket",
+            ));
+        }
+        if !require_local && entry.local_person {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("local_only"),
+                "local web login tokens can only be redeemed on the local loopback web listener",
             ));
         }
         check_token_active(entry, now_ms)?;
@@ -341,7 +390,7 @@ impl WebSessionStore {
     /// Creates a new browser session for `auth`, storing only its SHA-256 hash
     /// and returning the plaintext cookie value once.
     pub fn create_session(&self, auth: AuthContext, now_ms: i64) -> Result<String, ProtocolError> {
-        let secret = format!("yws_{}", session_entropy_hex());
+        let secret = format!("yws_{}", csprng_hex()?);
         let hash = sha256_hex(secret.as_bytes());
         let mut guard = self.sessions.lock().map_err(|_| lock_err())?;
         guard.insert(
@@ -439,24 +488,24 @@ fn current_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn session_entropy_hex() -> String {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut seed = Vec::with_capacity(64);
-    seed.extend_from_slice(&current_epoch_ms().to_le_bytes());
-    seed.extend_from_slice(&seq.to_le_bytes());
-    seed.extend_from_slice(&std::process::id().to_le_bytes());
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let mut rnd = [0u8; 32];
-            if f.read_exact(&mut rnd).is_ok() {
-                seed.extend_from_slice(&rnd);
-            }
-        }
+fn csprng_hex() -> Result<String, ProtocolError> {
+    let mut rnd = [0u8; TOKEN_ENTROPY_BYTES];
+    getrandom::fill(&mut rnd).map_err(|err| {
+        ProtocolError::new(
+            ErrorCode::Internal,
+            Some("entropy_unavailable"),
+            format!("OS cryptographic randomness unavailable: {err}"),
+        )
+    })?;
+    Ok(encode_hex(&rnd))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
     }
-    sha256_hex(&seed)
+    out
 }
 
 /// Computes lowercase hex SHA-256 of `bytes`.

@@ -8,12 +8,24 @@ publish = false
 description = "Local Unix-socket JSON-RPC 2.0 daemon, method dispatcher, in-memory voice ring, subscription fan-out, and graceful restart."
 
 [dependencies]
+axum.workspace = true
 base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+http.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
 yunta-domain.workspace = true
 yunta-engine.workspace = true
 yunta-forge.workspace = true
@@ -24,7 +36,9 @@ yunta-store.workspace = true
 yunta-workspace.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile.workspace = true
+tokio-tungstenite.workspace = true
 yunta-client = { workspace = true, features = ["socket", "https"] }
 yunta-testkit.workspace = true
 yunta-worker.workspace = true

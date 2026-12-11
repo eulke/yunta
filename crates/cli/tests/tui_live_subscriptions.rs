@@ -110,11 +110,8 @@ nodes:
         let forge = Arc::new(InMemoryForge::new());
         let engine =
             Arc::new(Engine::open(proj.clone(), person, data, forge, fixed_clock(), true).unwrap());
-        let dispatcher = Arc::new(Dispatcher::new(
-            engine.clone(),
-            sock.clone(),
-            "alice".to_string(),
-        ));
+        let dispatcher =
+            Arc::new(Dispatcher::new(engine.clone(), sock.clone(), "alice".to_string()).unwrap());
         let daemon = LocalDaemon::bind(sock, dispatcher).await.unwrap();
         (daemon, engine, proj)
     }

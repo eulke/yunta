@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use clap::Args;
 use clap::Subcommand;
 
 use super::args::{
@@ -221,6 +223,39 @@ pub enum AuditAction {
     },
 }
 
+/// Options for `yunta daemon start`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Args)]
+pub struct DaemonStartArgs {
+    /// Optional HTTP or HTTPS bind address (`host:port`) for remote mode.
+    #[arg(long, value_name = "ADDR")]
+    pub listen: Option<String>,
+    /// Exit cleanly after this continuous idle window (for example `15m`, `2s`, or `0` to disable).
+    #[arg(long, value_name = "DURATION", conflicts_with = "listen")]
+    pub idle_exit: Option<String>,
+    /// PEM certificate chain file enabling TLS 1.3 on the remote listener.
+    #[arg(long, value_name = "PATH", requires_all = ["listen", "tls_key"])]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key file enabling TLS 1.3 on the remote listener.
+    #[arg(long, value_name = "PATH", requires_all = ["listen", "tls_cert"])]
+    pub tls_key: Option<PathBuf>,
+    /// Optional PEM client CA bundle enabling mutual TLS on the remote listener.
+    #[arg(long, value_name = "PATH", requires_all = ["tls_cert", "tls_key"])]
+    pub tls_client_ca: Option<PathBuf>,
+    /// Enable the included model gateway forwarding to this upstream HTTP or HTTPS base URL.
+    #[arg(long, value_name = "URL", requires = "listen")]
+    pub gateway_upstream: Option<String>,
+    /// Upstream path appended to `--gateway-upstream` (defaults to `/messages`).
+    #[arg(long, value_name = "PATH", requires = "gateway_upstream")]
+    pub gateway_path: Option<String>,
+    /// Environment variable name holding the upstream provider API key injected by the gateway.
+    #[arg(long, value_name = "ENV", requires = "gateway_upstream")]
+    pub gateway_api_key_env: Option<String>,
+    /// HTTP header carrying the upstream provider API key (defaults to `x-api-key`).
+    #[arg(long, value_name = "HEADER", requires = "gateway_upstream")]
+    pub gateway_header: Option<String>,
+}
+
 /// Subcommands under `yunta daemon`.
 #[derive(Debug, Clone, Subcommand)]
 pub enum DaemonAction {
@@ -232,14 +267,7 @@ pub enum DaemonAction {
     Restart,
     /// Start the local daemon process in the foreground.
     #[cfg(unix)]
-    Start {
-        /// Optional HTTP bind address (`host:port`) for remote mode.
-        #[arg(long, value_name = "ADDR")]
-        listen: Option<String>,
-        /// Exit cleanly after this continuous idle window (for example `15m`, `2s`, or `0` to disable).
-        #[arg(long, value_name = "DURATION", conflicts_with = "listen")]
-        idle_exit: Option<String>,
-    },
+    Start(Box<DaemonStartArgs>),
     /// Print launchd or systemd service definition.
     #[cfg(unix)]
     Install,

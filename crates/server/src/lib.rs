@@ -9,7 +9,7 @@
 //! - `auth`: SHA-256 hashed [`auth::TokenStore`], [`auth::WebSessionStore`], and [`auth::AuthContext`] RBAC enforcement.
 //! - `dispatch`: [`dispatch::Dispatcher`] mapping every protocol method to `yunta-engine`.
 //! - `gateway`: Included key-through-gateway proxy, signed run tokens, and JWKS ([`gateway::GatewayState`]).
-//! - `http`: Local loopback web and remote HTTP/1.1 [`http::RemoteServer`] serving `/`, static assets, `/ws`, `/rpc`, `/healthz`, `/metrics`, `/.well-known/jwks.json`, and `/gateway/messages`.
+//! - `http`: Local loopback web and remote HTTP/HTTPS (TLS 1.3 + optional mTLS) [`http::RemoteServer`] serving `/`, static assets, `/ws`, `/rpc`, `/healthz`, `/metrics`, `/.well-known/jwks.json`, and `/gateway/messages`.
 //! - `outbox`: Outward public event stream and HMAC-SHA256 webhook delivery ([`outbox::OutboxHub`]).
 //! - `policy`: In-memory verified [`policy::PolicyManager`], spend ceilings, and rate limits.
 //! - `schedules`: Restart-idempotent cron schedule registry ([`schedules::ScheduleStore`]).

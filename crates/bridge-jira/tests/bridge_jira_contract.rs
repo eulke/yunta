@@ -82,11 +82,8 @@ async fn setup_jira_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String,
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
     );
-    let dispatcher = Arc::new(Dispatcher::new(
-        engine,
-        data.join("daemon.sock"),
-        "admin".into(),
-    ));
+    let dispatcher =
+        Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
 
     // Enable trusted_identity_mapping + no_self_approval in org policy.
     let policy = OrgPolicy {

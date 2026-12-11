@@ -705,6 +705,49 @@ async fn clap_rejects_contradictory_and_dangling_flags() {
             "--idle-exit",
             "5m",
         ][..],
+        #[cfg(unix)]
+        &[
+            "daemon",
+            "start",
+            "--listen",
+            "127.0.0.1:8443",
+            "--tls-cert",
+            "server.pem",
+        ][..],
+        #[cfg(unix)]
+        &[
+            "daemon",
+            "start",
+            "--tls-cert",
+            "server.pem",
+            "--tls-key",
+            "server.key",
+        ][..],
+        #[cfg(unix)]
+        &[
+            "daemon",
+            "start",
+            "--listen",
+            "127.0.0.1:8443",
+            "--tls-client-ca",
+            "ca.pem",
+        ][..],
+        #[cfg(unix)]
+        &[
+            "daemon",
+            "start",
+            "--listen",
+            "127.0.0.1:8443",
+            "--gateway-path",
+            "/api/messages",
+        ][..],
+        #[cfg(unix)]
+        &[
+            "daemon",
+            "start",
+            "--gateway-upstream",
+            "https://api.anthropic.com",
+        ][..],
     ] {
         let out = run_cli_with_context(&argv(bad), &tx, StreamContext::non_tty()).await;
         assert_eq!(
@@ -712,5 +755,64 @@ async fn clap_rejects_contradictory_and_dangling_flags() {
             "expected clap refusal (exit 2) for {bad:?}, got exit {} stdout={} stderr={}",
             out.exit_code, out.stdout, out.stderr
         );
+    }
+
+    #[cfg(unix)]
+    {
+        use crate::cli::{Cli, Command, DaemonAction};
+        use clap::Parser;
+
+        let parsed = Cli::try_parse_from([
+            "yunta",
+            "daemon",
+            "start",
+            "--listen",
+            "127.0.0.1:8443",
+            "--tls-cert",
+            "/etc/yunta/server.pem",
+            "--tls-key",
+            "/etc/yunta/server.key",
+            "--tls-client-ca",
+            "/etc/yunta/ca.pem",
+            "--gateway-upstream",
+            "https://api.anthropic.com",
+            "--gateway-path",
+            "/api/messages",
+            "--gateway-api-key-env",
+            "ANTHROPIC_API_KEY",
+            "--gateway-header",
+            "x-api-key",
+        ])
+        .expect("valid TLS + gateway daemon start flags must parse");
+        match parsed.command {
+            Some(Command::Daemon {
+                action: DaemonAction::Start(opts),
+            }) => {
+                assert_eq!(opts.listen.as_deref(), Some("127.0.0.1:8443"));
+                assert_eq!(
+                    opts.tls_cert.as_deref(),
+                    Some(std::path::Path::new("/etc/yunta/server.pem"))
+                );
+                assert_eq!(
+                    opts.tls_key.as_deref(),
+                    Some(std::path::Path::new("/etc/yunta/server.key"))
+                );
+                assert_eq!(
+                    opts.tls_client_ca.as_deref(),
+                    Some(std::path::Path::new("/etc/yunta/ca.pem"))
+                );
+                assert_eq!(
+                    opts.gateway_upstream.as_deref(),
+                    Some("https://api.anthropic.com")
+                );
+                assert_eq!(opts.gateway_path.as_deref(), Some("/api/messages"));
+                assert_eq!(
+                    opts.gateway_api_key_env.as_deref(),
+                    Some("ANTHROPIC_API_KEY")
+                );
+                assert_eq!(opts.gateway_header.as_deref(), Some("x-api-key"));
+            }
+            other => panic!("unexpected parsed command: {other:?}"),
+        }
     }
 }

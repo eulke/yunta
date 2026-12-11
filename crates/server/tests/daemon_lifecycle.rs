@@ -65,7 +65,7 @@ fn setup_dispatcher(tmp: &Path, sock_name: &str) -> (std::path::PathBuf, Arc<Dis
         .unwrap(),
     );
     let sock = tmp.join(sock_name);
-    let disp = Arc::new(Dispatcher::new(engine, sock.clone(), "alice".to_string()));
+    let disp = Arc::new(Dispatcher::new(engine, sock.clone(), "alice".to_string()).unwrap());
     (sock, disp)
 }
 
@@ -355,11 +355,8 @@ nodes:
         .unwrap(),
     );
     let sock = tmp.path().join("run-idle.sock");
-    let disp = Arc::new(Dispatcher::new(
-        Arc::clone(&engine),
-        sock.clone(),
-        "alice".to_string(),
-    ));
+    let disp =
+        Arc::new(Dispatcher::new(Arc::clone(&engine), sock.clone(), "alice".to_string()).unwrap());
     let mut shut = disp.subscribe_shutdown();
     let daemon = LocalDaemon::bind_with_options(
         sock.clone(),

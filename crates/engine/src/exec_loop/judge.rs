@@ -39,9 +39,9 @@ use crate::exec_loop::confinement::{
 };
 use crate::exec_loop::prompt::resolve_scope_patterns;
 use crate::exec_loop::{
-    collect_accepted_contested_criteria, compute_run_changed_paths, effective_inline_limit,
-    is_non_contestable_criterion, next_temp_nonce, short_run_id, DEFAULT_CMD_TIMEOUT_SECS,
-    MAX_STORED_OUTPUT_BYTES,
+    collect_accepted_contested_criteria, compute_run_changed_paths_with_git,
+    effective_inline_limit, is_non_contestable_criterion, next_temp_nonce, short_run_id,
+    DEFAULT_CMD_TIMEOUT_SECS, MAX_STORED_OUTPUT_BYTES,
 };
 use crate::notes::parse_unified_diff_lines;
 use crate::tools::validate::path_in_scope_list;
@@ -333,7 +333,18 @@ pub async fn execute_run_command(
     let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
     let tree = engine.resolve_tree_for_run(run_id);
-    let run_changed_before = compute_run_changed_paths(engine, &tree, &state.base_sha);
+    let run_changed_before = if writable && tree.join(".git").exists() {
+        let git = engine.workspace().git().clone();
+        let tree_for_git = tree.clone();
+        let base_for_git = state.base_sha.clone();
+        tokio::task::spawn_blocking(move || {
+            compute_run_changed_paths_with_git(&git, &tree_for_git, &base_for_git)
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let helper = super::confinement::resolve_helper_binary();
     let conf = build_command_confinement(&CommandConfinementInput {
         tree: &tree,
