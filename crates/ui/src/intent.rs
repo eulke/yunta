@@ -34,24 +34,38 @@ use yunta_protocol::views::{
 /// Declarative side-effect request emitted by [`crate::app::YuntaApp`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    ListRuns { all: bool },
+    ListRuns {
+        all: bool,
+    },
     ListWorkflows,
-    GetWorkflow { name: String },
-    GetRun { run_id: RunId },
+    GetWorkflow {
+        name: String,
+    },
+    GetRun {
+        run_id: RunId,
+    },
     StartRun(RunRequest),
     GetDecision(DecisionGetParams),
     LeaveNote(DecisionNoteParams),
     ResolveDecision(DecisionResolveParams),
     SteerSession(SessionMessageParams),
     InterruptSession(SessionMessageParams),
-    StopRun { run_id: RunId },
+    StopRun {
+        run_id: RunId,
+    },
     ResumeRun(RunResumeParams),
-    CloseRun { run_id: RunId },
+    CloseRun {
+        run_id: RunId,
+    },
     GrantRun(RunGrantParams),
-    SyncRun { run_id: RunId },
+    SyncRun {
+        run_id: RunId,
+    },
     GetDaemonStatus,
     GetProviderStatus,
-    GetConfig { scope: Option<String> },
+    GetConfig {
+        scope: Option<String>,
+    },
     SaveWorkflow(WorkflowSaveParams),
     SaveConfig(ConfigSaveParams),
     GetPolicyStatus,
@@ -67,46 +81,62 @@ pub enum Effect {
     GetMergeQueueStatus(MergeQueueStatusParams),
     ListInitiatives,
     ListProjects,
+    /// Host-local desktop handoff opening a local worktree file in `$EDITOR` / terminal.
+    OpenLocalFile {
+        path: String,
+        line: Option<u32>,
+    },
+    /// Host-local desktop multi-daemon switch targeting a configured daemon profile.
+    SwitchDaemon {
+        target_id: String,
+    },
+    /// Host-local desktop system-tray badge and title synchronization.
+    SyncTray {
+        pending_decisions: usize,
+        title: String,
+    },
 }
 
 impl Effect {
-    /// Returns the exact protocol [`Method`] executed by this UI effect.
+    /// Returns the exact protocol [`Method`] executed by this UI effect, or `None`
+    /// for host-local desktop presentation actions (`OpenLocalFile`, `SwitchDaemon`, `SyncTray`).
     #[must_use]
-    pub const fn method(&self) -> Method {
+    pub const fn method(&self) -> Option<Method> {
         match self {
-            Self::ListRuns { .. } => Method::RunList,
-            Self::ListWorkflows => Method::WorkflowList,
-            Self::GetWorkflow { .. } => Method::WorkflowGet,
-            Self::GetRun { .. } => Method::RunGet,
-            Self::StartRun(_) => Method::RunStart,
-            Self::GetDecision(_) => Method::DecisionGet,
-            Self::LeaveNote(_) => Method::DecisionNote,
-            Self::ResolveDecision(_) => Method::DecisionResolve,
-            Self::SteerSession(_) => Method::SessionSteer,
-            Self::InterruptSession(_) => Method::SessionInterrupt,
-            Self::StopRun { .. } => Method::RunStop,
-            Self::ResumeRun(_) => Method::RunResume,
-            Self::CloseRun { .. } => Method::RunClose,
-            Self::GrantRun(_) => Method::RunGrant,
-            Self::SyncRun { .. } => Method::RunSync,
-            Self::GetDaemonStatus => Method::DaemonStatus,
-            Self::GetProviderStatus => Method::ProviderStatus,
-            Self::GetConfig { .. } => Method::ConfigGet,
-            Self::SaveWorkflow(_) => Method::WorkflowSave,
-            Self::SaveConfig(_) => Method::ConfigSave,
-            Self::GetPolicyStatus => Method::PolicyStatus,
-            Self::SavePolicy(_) => Method::PolicySave,
-            Self::ListKnowledgeSources => Method::KnowledgeSources,
-            Self::GetMetricsSummary => Method::MetricsSummary,
-            Self::GetMetricsFlaky => Method::MetricsFlaky,
-            Self::SearchKnowledge(_) => Method::KnowledgeSearch,
-            Self::GetKnowledge(_) => Method::KnowledgeGet,
-            Self::SyncKnowledge(_) => Method::KnowledgeSync,
-            Self::ListLearningProposals => Method::LearningProposals,
-            Self::DismissLearningProposal(_) => Method::LearningDismiss,
-            Self::GetMergeQueueStatus(_) => Method::MergeQueueStatus,
-            Self::ListInitiatives => Method::InitiativeList,
-            Self::ListProjects => Method::ProjectList,
+            Self::ListRuns { .. } => Some(Method::RunList),
+            Self::ListWorkflows => Some(Method::WorkflowList),
+            Self::GetWorkflow { .. } => Some(Method::WorkflowGet),
+            Self::GetRun { .. } => Some(Method::RunGet),
+            Self::StartRun(_) => Some(Method::RunStart),
+            Self::GetDecision(_) => Some(Method::DecisionGet),
+            Self::LeaveNote(_) => Some(Method::DecisionNote),
+            Self::ResolveDecision(_) => Some(Method::DecisionResolve),
+            Self::SteerSession(_) => Some(Method::SessionSteer),
+            Self::InterruptSession(_) => Some(Method::SessionInterrupt),
+            Self::StopRun { .. } => Some(Method::RunStop),
+            Self::ResumeRun(_) => Some(Method::RunResume),
+            Self::CloseRun { .. } => Some(Method::RunClose),
+            Self::GrantRun(_) => Some(Method::RunGrant),
+            Self::SyncRun { .. } => Some(Method::RunSync),
+            Self::GetDaemonStatus => Some(Method::DaemonStatus),
+            Self::GetProviderStatus => Some(Method::ProviderStatus),
+            Self::GetConfig { .. } => Some(Method::ConfigGet),
+            Self::SaveWorkflow(_) => Some(Method::WorkflowSave),
+            Self::SaveConfig(_) => Some(Method::ConfigSave),
+            Self::GetPolicyStatus => Some(Method::PolicyStatus),
+            Self::SavePolicy(_) => Some(Method::PolicySave),
+            Self::ListKnowledgeSources => Some(Method::KnowledgeSources),
+            Self::GetMetricsSummary => Some(Method::MetricsSummary),
+            Self::GetMetricsFlaky => Some(Method::MetricsFlaky),
+            Self::SearchKnowledge(_) => Some(Method::KnowledgeSearch),
+            Self::GetKnowledge(_) => Some(Method::KnowledgeGet),
+            Self::SyncKnowledge(_) => Some(Method::KnowledgeSync),
+            Self::ListLearningProposals => Some(Method::LearningProposals),
+            Self::DismissLearningProposal(_) => Some(Method::LearningDismiss),
+            Self::GetMergeQueueStatus(_) => Some(Method::MergeQueueStatus),
+            Self::ListInitiatives => Some(Method::InitiativeList),
+            Self::ListProjects => Some(Method::ProjectList),
+            Self::OpenLocalFile { .. } | Self::SwitchDaemon { .. } | Self::SyncTray { .. } => None,
         }
     }
 
@@ -143,7 +173,10 @@ impl Effect {
             | Self::GetMetricsFlaky
             | Self::ListLearningProposals
             | Self::ListInitiatives
-            | Self::ListProjects => json!({}),
+            | Self::ListProjects
+            | Self::OpenLocalFile { .. }
+            | Self::SwitchDaemon { .. }
+            | Self::SyncTray { .. } => json!({}),
             Self::GetWorkflow { name } => json!({ "name": name, "place": null }),
             Self::GetRun { run_id }
             | Self::StopRun { run_id }
@@ -251,6 +284,20 @@ impl Effect {
             Self::ListProjects => {
                 decode_news::<Page<String>>(val, |p| News::ProjectsLoaded(p.items))
             }
+            Self::OpenLocalFile { path, .. } => News::LocalFileOpened {
+                summary: format!("Opened {path}"),
+                path: path.clone(),
+            },
+            Self::SwitchDaemon { target_id } => News::DaemonSwitched {
+                label: target_id.clone(),
+                target_id: target_id.clone(),
+                is_remote: false,
+            },
+            Self::SyncTray { .. } => News::Error(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("host_action"),
+                "SyncTray is handled locally by the desktop host",
+            )),
         }
     }
 }
@@ -358,5 +405,14 @@ pub enum News {
     MergeQueueLoaded(MergeQueueStatusView),
     InitiativesLoaded(Vec<InitiativeView>),
     ProjectsLoaded(Vec<String>),
+    DaemonSwitched {
+        target_id: String,
+        label: String,
+        is_remote: bool,
+    },
+    LocalFileOpened {
+        path: String,
+        summary: String,
+    },
     Error(ProtocolError),
 }

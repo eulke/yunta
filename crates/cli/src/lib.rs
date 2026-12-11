@@ -37,21 +37,13 @@ use yunta_protocol::rpc::RpcNotification;
 pub const CLIENT_BUILD_ID: &str = env!("YUNTA_BUILD_ID");
 
 /// Default idle-exit duration passed when CLI/TUI/MCP auto-starts a local daemon.
-pub const DEFAULT_AUTO_SPAWN_IDLE_EXIT: &str = "15m";
-
-/// Maximum poll iterations waiting for a freshly auto-started local daemon socket (50 * 50ms = 2.5s).
-#[cfg(unix)]
-const DAEMON_START_POLL_ATTEMPTS: usize = 50;
-
-/// Poll iteration at which auto-start retries spawning once if the first child raced a shutting-down daemon's lock (8 * 50ms = 400ms).
-#[cfg(unix)]
-const DAEMON_START_RETRY_ATTEMPT: usize = 8;
+pub const DEFAULT_AUTO_SPAWN_IDLE_EXIT: &str = yunta_client::DEFAULT_AUTO_SPAWN_IDLE_EXIT;
 
 /// Maximum poll iterations waiting for a stopping local daemon to release `<socket>.lock` (80 * 50ms = 4s).
 #[cfg(unix)]
 const DAEMON_STOP_POLL_ATTEMPTS: usize = 80;
 
-/// Milliseconds between polls when waiting for an auto-started or stopping local daemon socket.
+/// Milliseconds between polls when waiting for a stopping local daemon socket.
 #[cfg(unix)]
 const DAEMON_START_POLL_MS: u64 = 50;
 
@@ -78,11 +70,7 @@ pub fn canonical_exe_path(path: &Path) -> String {
 /// (`YUNTA_DAEMON_IDLE_EXIT`, defaulting to `15m`).
 #[must_use]
 pub fn default_auto_spawn_idle_exit() -> String {
-    std::env::var("YUNTA_DAEMON_IDLE_EXIT")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_AUTO_SPAWN_IDLE_EXIT.to_string())
+    yunta_client::default_auto_spawn_idle_exit()
 }
 
 /// Parses an `--idle-exit` duration string (`0`, `off`, `500ms`, `2s`, `15m`, `1h`, or integer seconds).
@@ -136,15 +124,19 @@ pub fn parse_idle_exit_duration(raw: &str) -> Result<Option<Duration>, String> {
 /// Default local daemon socket path inside the user's home directory (`~/.yunta/daemon.sock`).
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("YUNTA_SOCKET") {
-        if !explicit.is_empty() {
-            return PathBuf::from(explicit);
+    #[cfg(unix)]
+    {
+        yunta_client::socket::default_socket_path()
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(explicit) = std::env::var("YUNTA_SOCKET") {
+            if !explicit.is_empty() {
+                return PathBuf::from(explicit);
+            }
         }
+        std::env::temp_dir().join("yunta-daemon.sock")
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".yunta").join("daemon.sock");
-    }
-    std::env::temp_dir().join("yunta-daemon.sock")
 }
 
 /// Default person configuration/workflow layer directory (`~/.yunta`).
@@ -311,17 +303,6 @@ impl SocketRpcTransport {
     /// on-demand local daemon with `--idle-exit` only when unreachable (`NotFound` / `ConnectionRefused`)
     /// and `auto_start` is enabled.
     async fn ensure_daemon_running(&self) -> Result<(), ProtocolError> {
-        use std::io::ErrorKind;
-
-        match tokio::net::UnixStream::connect(&self.socket_path).await {
-            Ok(_) => return Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    ErrorKind::NotFound | ErrorKind::ConnectionRefused
-                ) => {}
-            Err(_) => return Ok(()),
-        }
         if !self.auto_start {
             return Ok(());
         }
@@ -329,37 +310,13 @@ impl SocketRpcTransport {
             .daemon_exe
             .clone()
             .or_else(|| std::env::current_exe().ok());
-        if let Some(exe) = exe_opt {
-            let spawn_once = || {
-                // best-effort: spawn local daemon on demand; exclusive `<socket>.lock` deduplicates races.
-                let _ = std::process::Command::new(&exe)
-                    .args([
-                        "daemon",
-                        "start",
-                        "--socket",
-                        &self.socket_path.to_string_lossy(),
-                        "--idle-exit",
-                        &self.auto_spawn_idle_exit,
-                    ])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-            };
-            spawn_once();
-            for attempt in 0..DAEMON_START_POLL_ATTEMPTS {
-                if tokio::net::UnixStream::connect(&self.socket_path)
-                    .await
-                    .is_ok()
-                {
-                    break;
-                }
-                if attempt == DAEMON_START_RETRY_ATTEMPT {
-                    spawn_once();
-                }
-                tokio::time::sleep(Duration::from_millis(DAEMON_START_POLL_MS)).await;
-            }
-        }
+        // best-effort: fall through to connect so callers get uniform errors if auto-spawn fails.
+        let _ = yunta_client::socket::ensure_local_daemon_running(
+            &self.socket_path,
+            exe_opt.as_deref(),
+            &self.auto_spawn_idle_exit,
+        )
+        .await;
         Ok(())
     }
 
@@ -514,7 +471,7 @@ impl SocketRpcTransport {
         let client = self.get_or_connect(false).await?;
         match client.call_raw(method.name(), params.clone()).await {
             Ok(val) => Ok(val),
-            Err(err) if should_retry_on_reconnect(method, &err) => {
+            Err(err) if yunta_client::socket::should_retry_on_reconnect(method, &err) => {
                 let fresh = self.get_or_connect(true).await?;
                 fresh.call_raw(method.name(), params).await
             }
@@ -560,73 +517,6 @@ impl SocketRpcTransport {
         let client = self.get_or_connect(false).await?;
         client.unsubscribe(topic).await.map(|_| ())
     }
-}
-
-#[cfg(unix)]
-fn should_retry_on_reconnect(method: Method, err: &ProtocolError) -> bool {
-    if err.code != ErrorCode::Unavailable {
-        return false;
-    }
-    match err.rule.as_deref() {
-        // Request failed before leaving the client process — safe to reconnect and send once.
-        Some("daemon_closed") => true,
-        // Connection dropped after sending — only retry read-only methods, never non-idempotent writes.
-        Some("daemon_disconnected") => is_read_only_method(method),
-        _ => false,
-    }
-}
-
-#[cfg(unix)]
-const fn is_read_only_method(method: Method) -> bool {
-    matches!(
-        method,
-        Method::RunPreflight
-            | Method::RunGet
-            | Method::RunList
-            | Method::RunEvents
-            | Method::RunReceipt
-            | Method::RunStats
-            | Method::RunVerify
-            | Method::DecisionList
-            | Method::DecisionGet
-            | Method::WorkflowList
-            | Method::WorkflowGet
-            | Method::WorkflowCheck
-            | Method::WorkflowGraph
-            | Method::DocumentShape
-            | Method::ProjectList
-            | Method::ProjectGet
-            | Method::PackList
-            | Method::ProviderList
-            | Method::ProviderModels
-            | Method::ProviderStatus
-            | Method::ConfigGet
-            | Method::ConfigCheck
-            | Method::DaemonStatus
-            | Method::DaemonDiagnose
-            | Method::TokenList
-            | Method::ScheduleList
-            | Method::EventsSince
-            | Method::WebhookList
-            | Method::PolicyStatus
-            | Method::AuditExport
-            | Method::WorkspacePreview
-            | Method::KnowledgeSources
-            | Method::KnowledgeResolve
-            | Method::KnowledgeSearch
-            | Method::KnowledgeGet
-            | Method::AdoptionStatus
-            | Method::MetricsSummary
-            | Method::MetricsFlaky
-            | Method::MetricsExport
-            | Method::LearningSignals
-            | Method::LearningProposals
-            | Method::MergeQueueStatus
-            | Method::MergeQueueVerify
-            | Method::InitiativeCheck
-            | Method::InitiativeGet
-            | Method::InitiativeList
-    )
 }
 
 #[cfg(unix)]

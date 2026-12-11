@@ -7,21 +7,24 @@
 //! host performers.
 //!
 //! Its map:
+//! - `desktop`: Desktop continuity, `Cmd+K` session switcher, OS notifications, and file handoff.
 //! - `runs`: Runs list with canonical visual-order selection and Start Form (workflow, gates, inputs).
 //! - `run_map`: Run Map node inspection and lifecycle actions, Live Session, and Daemon Status.
 //! - `workspace`: 3-layer workspace destinations (`Today`, `Work`, `Health`, `Knowledge`, `Settings`) and Workflow Editor.
 
+mod desktop;
 mod run_map;
 mod runs;
 mod workspace;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use surco_core::components::{Legend, Overlay, Prose};
+use surco_core::components::{Code, Legend, Overlay, Prose, Sight};
 use surco_core::{
-    App, Doc, Input, Leaving, Mark, Noted, PartId, Posture, Region, Screen, Step, Stroke, View,
+    App, Ask, Doc, Input, Key, Leaving, Mark, Noted, NotifyAction, PartId, Posture, Region, Screen,
+    Step, Stroke, View,
 };
-use yunta_domain::id::RunId;
+use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
 use yunta_domain::learning::LearningProposal;
@@ -36,12 +39,17 @@ use yunta_protocol::views::{
 };
 
 use crate::controls::{ActionBar, ActionButton, NamedField};
+use crate::desktop_state::{
+    render_daemon_popover_doc, render_desktop_chrome, render_session_switcher_doc,
+    DesktopContinuityState, DesktopDaemonOption,
+};
 use crate::editor::WorkflowEditorState;
 use crate::intent::{Effect, News};
 use crate::plan_review::{PlanAction, PlanReviewState};
 use crate::workspace_views::{
     render_evidence_drawer_doc, render_workspace_chrome, EvidenceDrawerState, SettingsScope,
 };
+use desktop::DesktopSessionViewSnapshot;
 
 pub use run_map::LiveSessionState;
 pub use runs::{StartFormFocus, StartFormState};
@@ -115,7 +123,18 @@ pub struct YuntaApp {
     pub drawer: Option<EvidenceDrawerState>,
     pub focused_part_id: Option<String>,
     pub restore_focus_part: Option<String>,
+    pub main_scroll: usize,
     pub current_route: String,
+    pub desktop: DesktopContinuityState,
+    pub desktop_is_remote: bool,
+    pub available_daemons: Vec<DesktopDaemonOption>,
+    pub daemon_popover_anchor: Option<PartId>,
+    pub session_switcher_open: bool,
+    pub session_switcher_query: String,
+    pub notified_decisions: BTreeSet<DecisionId>,
+    pub pushed_open_decisions: BTreeMap<DecisionId, RunId>,
+    desktop_session_views: BTreeMap<String, DesktopSessionViewSnapshot>,
+    pub(super) pending_open_run: Option<RunId>,
     pub last_error: Option<ProtocolError>,
     pub notice: Option<String>,
 }
@@ -177,7 +196,18 @@ impl YuntaApp {
             drawer: None,
             focused_part_id: None,
             restore_focus_part: None,
+            main_scroll: 0,
             current_route: "/runs".to_string(),
+            desktop: DesktopContinuityState::new("local-daemon", "Today"),
+            desktop_is_remote: false,
+            available_daemons: Vec::new(),
+            daemon_popover_anchor: None,
+            session_switcher_open: false,
+            session_switcher_query: String::new(),
+            notified_decisions: BTreeSet::new(),
+            pushed_open_decisions: BTreeMap::new(),
+            desktop_session_views: BTreeMap::new(),
+            pending_open_run: None,
             last_error: None,
             notice: None,
         }
@@ -281,6 +311,11 @@ impl YuntaApp {
             News::RunsLoaded(runs) => {
                 let prev_selected_id = self.selected_list_run().map(|r| r.id.clone());
                 self.runs = runs;
+                self.pushed_open_decisions.retain(|dec_id, run_id| {
+                    self.runs.iter().any(|r| {
+                        &r.id == run_id && r.decisions.iter().any(|d| &d.id == dec_id && d.open)
+                    })
+                });
                 if let Some(prev_id) = prev_selected_id {
                     let ordered = self.ordered_run_ids();
                     if let Some(pos) = ordered.iter().position(|id| id == &prev_id) {
@@ -293,7 +328,7 @@ impl YuntaApp {
                 } else if self.selected_run >= self.runs.len() && !self.runs.is_empty() {
                     self.selected_run = self.runs.len() - 1;
                 }
-                Step::handled()
+                self.sync_desktop_pending_and_notify(Step::handled())
             }
             News::WorkflowsLoaded(wfs) => {
                 let target_name = wfs
@@ -331,15 +366,15 @@ impl YuntaApp {
                 }
                 Step::handled()
             }
-            News::RunLoaded(run) | News::RunStarted(run) | News::DecisionResolved(run) => {
+            News::RunStarted(run) | News::DecisionResolved(run) => {
                 let same_run = self.active_run.as_ref().is_some_and(|cur| cur.id == run.id);
                 if !same_run {
                     self.voice.clear();
-                    self.plan_review = None;
                     self.selected_node = 0;
                     self.resume_runner_index = None;
                 }
                 let run_id = run.id.clone();
+                self.pending_open_run = None;
                 self.upsert_run(run, true);
                 if let Some(active) = &self.active_run {
                     if self.selected_node >= active.route.nodes.len()
@@ -354,22 +389,51 @@ impl YuntaApp {
                     .and_then(|r| r.decisions.iter().find(|d| d.open).map(|d| d.id.clone()));
                 self.plan_review = None;
                 self.screen = ScreenId::RunMap;
+                let mut step = Step::handled();
                 if let Some(decision_id) = open_dec {
-                    return Step::handled().with_effect(Effect::GetDecision(DecisionGetParams {
+                    step = step.with_effect(Effect::GetDecision(DecisionGetParams {
                         run_id,
                         decision_id,
                     }));
                 }
-                Step::handled()
+                self.sync_desktop_pending_and_notify(step)
             }
-            News::RunUpdated(run) => {
-                // Live push update: preserve active screen, focus, and unsent drafts.
-                let is_active = self.active_run.as_ref().is_some_and(|cur| cur.id == run.id);
-                let open_dec = is_active
-                    .then(|| run.decisions.iter().find(|d| d.open).map(|d| d.id.clone()))
-                    .flatten();
+            News::RunLoaded(run) => {
+                let same_run = self.active_run.as_ref().is_some_and(|cur| cur.id == run.id);
+                let explicit_open = self.pending_open_run.as_ref() == Some(&run.id);
+                if explicit_open {
+                    self.pending_open_run = None;
+                }
+                let set_active = explicit_open || same_run || self.active_run.is_none();
+                if set_active && !same_run {
+                    self.voice.clear();
+                    self.plan_review = None;
+                    self.selected_node = 0;
+                    self.resume_runner_index = None;
+                }
                 let run_id = run.id.clone();
-                self.upsert_run(run, is_active);
+                self.upsert_run(run, set_active);
+                if let Some(active) = &self.active_run {
+                    if self.selected_node >= active.route.nodes.len()
+                        && !active.route.nodes.is_empty()
+                    {
+                        self.selected_node = active.route.nodes.len() - 1;
+                    }
+                }
+                if explicit_open {
+                    self.screen = ScreenId::RunMap;
+                    if !same_run {
+                        self.plan_review = None;
+                    }
+                }
+                let open_dec = set_active
+                    .then(|| {
+                        self.active_run
+                            .as_ref()
+                            .and_then(|r| r.decisions.iter().find(|d| d.open).map(|d| d.id.clone()))
+                    })
+                    .flatten();
+                let mut step = Step::handled();
                 if let Some(decision_id) = open_dec {
                     let already_loaded_same = self
                         .plan_review
@@ -379,15 +443,39 @@ impl YuntaApp {
                         pr.note_draft.is_some() || pr.confirm.is_some() || pr.typing_question
                     });
                     if !already_loaded_same && !editing_draft {
-                        return Step::handled().with_effect(Effect::GetDecision(
-                            DecisionGetParams {
-                                run_id,
-                                decision_id,
-                            },
-                        ));
+                        step = step.with_effect(Effect::GetDecision(DecisionGetParams {
+                            run_id,
+                            decision_id,
+                        }));
                     }
                 }
-                Step::handled()
+                self.sync_desktop_pending_and_notify(step)
+            }
+            News::RunUpdated(run) => {
+                // Live push update: preserve active screen, focus, and unsent drafts.
+                let is_active = self.active_run.as_ref().is_some_and(|cur| cur.id == run.id);
+                let open_dec = is_active
+                    .then(|| run.decisions.iter().find(|d| d.open).map(|d| d.id.clone()))
+                    .flatten();
+                let run_id = run.id.clone();
+                self.upsert_run(run, is_active);
+                let mut step = Step::handled();
+                if let Some(decision_id) = open_dec {
+                    let already_loaded_same = self
+                        .plan_review
+                        .as_ref()
+                        .is_some_and(|pr| pr.decision.id == decision_id);
+                    let editing_draft = self.plan_review.as_ref().is_some_and(|pr| {
+                        pr.note_draft.is_some() || pr.confirm.is_some() || pr.typing_question
+                    });
+                    if !already_loaded_same && !editing_draft {
+                        step = step.with_effect(Effect::GetDecision(DecisionGetParams {
+                            run_id,
+                            decision_id,
+                        }));
+                    }
+                }
+                self.sync_desktop_pending_and_notify(step)
             }
             News::DecisionLoaded(dec) => {
                 if self.active_run.as_ref().is_some_and(|r| r.id != dec.run) {
@@ -444,6 +532,28 @@ impl YuntaApp {
                 run_id,
                 decision_id,
             } => {
+                self.pushed_open_decisions
+                    .insert(decision_id.clone(), run_id.clone());
+                let mut step = Step::handled();
+                if self.posture == Posture::Desktop
+                    && self.notified_decisions.insert(decision_id.clone())
+                {
+                    let wf = self
+                        .runs
+                        .iter()
+                        .find(|r| r.id == run_id)
+                        .map_or("workflow", |r| r.workflow.as_str());
+                    let act = self.desktop.activate_notification(decision_id.as_str());
+                    step = step.with_ask(Ask::Notify {
+                        id: decision_id.to_string(),
+                        title: format!("Decision waiting: {wf}"),
+                        body: format!(
+                            "Run {} needs your review before confirming",
+                            run_id.as_str()
+                        ),
+                        action: Some(NotifyAction::Navigate(act.route)),
+                    });
+                }
                 let matches_active = self.active_run.as_ref().is_some_and(|r| r.id == run_id);
                 let already_loaded_same = self
                     .plan_review
@@ -452,13 +562,13 @@ impl YuntaApp {
                 let editing_draft = self.plan_review.as_ref().is_some_and(|pr| {
                     pr.note_draft.is_some() || pr.confirm.is_some() || pr.typing_question
                 });
-                if !matches_active || already_loaded_same || editing_draft {
-                    return Step::handled();
+                if matches_active && !already_loaded_same && !editing_draft {
+                    step = step.with_effect(Effect::GetDecision(DecisionGetParams {
+                        run_id,
+                        decision_id,
+                    }));
                 }
-                Step::handled().with_effect(Effect::GetDecision(DecisionGetParams {
-                    run_id,
-                    decision_id,
-                }))
+                self.sync_desktop_pending_and_notify(step)
             }
             News::WorkflowSaved(res) => {
                 if let Some(ed) = self.workflow_editor.as_mut() {
@@ -567,6 +677,60 @@ impl YuntaApp {
                 }
                 Step::handled()
             }
+            News::DaemonSwitched {
+                target_id,
+                label,
+                is_remote,
+            } => {
+                self.desktop.set_active_daemon(&target_id, label);
+                self.desktop_is_remote = is_remote;
+                self.daemon_popover_anchor = None;
+                self.drawer = None;
+                self.session_switcher_open = false;
+                self.session_switcher_query.clear();
+                self.runs.clear();
+                self.workflows.clear();
+                self.workflow_details.clear();
+                self.active_run = None;
+                self.plan_review = None;
+                self.voice.clear();
+                self.daemon_status = None;
+                self.providers.clear();
+                self.policy_status = None;
+                self.metrics_summary = None;
+                self.metrics_flaky.clear();
+                self.knowledge_sources.clear();
+                self.knowledge_hits.clear();
+                self.learning_proposals.clear();
+                self.merge_queue = None;
+                self.initiatives.clear();
+                self.projects.clear();
+                self.person_config_loaded = false;
+                self.project_config_loaded = false;
+                self.person_config_revision = None;
+                self.project_config_revision = None;
+                self.notified_decisions.clear();
+                self.pushed_open_decisions.clear();
+                self.desktop_session_views.clear();
+                self.pending_open_run = None;
+                self.notice = Some(format!("Switched daemon target to `{target_id}`."));
+                let mut step = Step::handled();
+                for eff in Self::initial_effects() {
+                    step = step.with_effect(eff);
+                }
+                step = step
+                    .with_effect(Effect::GetPolicyStatus)
+                    .with_effect(Effect::ListProjects)
+                    .with_effect(Effect::GetMergeQueueStatus(Default::default()))
+                    .with_effect(Effect::ListInitiatives)
+                    .with_effect(Effect::ListKnowledgeSources)
+                    .with_effect(Effect::ListLearningProposals);
+                self.sync_desktop_pending_and_notify(step)
+            }
+            News::LocalFileOpened { summary, .. } => {
+                self.notice = Some(summary);
+                Step::handled()
+            }
             News::Error(err) => {
                 if err.code == yunta_protocol::error::ErrorCode::Conflict {
                     let found = err
@@ -585,6 +749,12 @@ impl YuntaApp {
     }
 
     fn upsert_run(&mut self, run: RunView, set_active: bool) {
+        self.pushed_open_decisions.retain(|dec_id, run_id| {
+            if run_id != &run.id {
+                return true;
+            }
+            run.decisions.iter().any(|d| &d.id == dec_id && d.open)
+        });
         let prev_selected_id = self.selected_list_run().map(|r| r.id.clone());
         if let Some(slot) = self.runs.iter_mut().find(|r| r.id == run.id) {
             if run.revision < slot.revision {
@@ -616,9 +786,86 @@ impl YuntaApp {
     }
 
     fn handle_key(&mut self, stroke: Stroke) -> Step<Effect> {
-        if self.drawer.is_some() && stroke == Stroke::Decline {
-            self.close_drawer();
-            return Step::handled();
+        if let Stroke::Chord(mods, Key::Char(ch)) = stroke {
+            if (mods.command || mods.control) && !mods.alt {
+                match ch.to_ascii_lowercase() {
+                    'k' => {
+                        self.daemon_popover_anchor = None;
+                        self.session_switcher_open = !self.session_switcher_open;
+                        if !self.session_switcher_open {
+                            self.session_switcher_query.clear();
+                            if let Some(orig) = self.focused_part_id.clone() {
+                                self.restore_focus_part = Some(orig);
+                            }
+                        }
+                        return Step::handled();
+                    }
+                    ',' => {
+                        self.session_switcher_open = false;
+                        self.daemon_popover_anchor = None;
+                        return self.navigate_with_effects("/settings", true);
+                    }
+                    '1' => {
+                        self.session_switcher_open = false;
+                        self.daemon_popover_anchor = None;
+                        return self.navigate_with_effects("/today", true);
+                    }
+                    '2' => {
+                        self.session_switcher_open = false;
+                        self.daemon_popover_anchor = None;
+                        return self.navigate_with_effects("/work", true);
+                    }
+                    '3' => {
+                        self.session_switcher_open = false;
+                        self.daemon_popover_anchor = None;
+                        return self.navigate_with_effects("/health", true);
+                    }
+                    '4' => {
+                        self.session_switcher_open = false;
+                        self.daemon_popover_anchor = None;
+                        return self.navigate_with_effects("/knowledge", true);
+                    }
+                    'e' => {
+                        self.session_switcher_open = false;
+                        self.daemon_popover_anchor = None;
+                        return self.navigate_with_effects("/editor", true);
+                    }
+                    'r' => {
+                        let mut step = Step::handled()
+                            .with_effect(Effect::ListRuns { all: true })
+                            .with_effect(Effect::ListWorkflows)
+                            .with_effect(Effect::GetDaemonStatus)
+                            .with_effect(Effect::GetProviderStatus)
+                            .with_effect(Effect::GetPolicyStatus);
+                        if let Some(run) = self.active_run.as_ref() {
+                            step = step.with_effect(Effect::GetRun {
+                                run_id: run.id.clone(),
+                            });
+                        }
+                        return step;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if self.session_switcher_open {
+            return self.handle_session_switcher_key(stroke);
+        }
+        if self.daemon_popover_anchor.is_some() {
+            if stroke == Stroke::Decline {
+                if let Some(anchor) = self.daemon_popover_anchor.take() {
+                    self.restore_focus_part = Some(anchor.as_str().to_string());
+                }
+                return Step::handled();
+            }
+            return Step::ignored();
+        }
+        if self.drawer.is_some() {
+            if stroke == Stroke::Decline {
+                self.close_drawer();
+                return Step::handled();
+            }
+            return Step::ignored();
         }
         match self.screen {
             ScreenId::PlanReview => self.handle_plan_review_key(stroke),
@@ -706,6 +953,22 @@ impl YuntaApp {
                             doc = doc.with(ActionBar::new(buttons));
                         }
                     }
+                    if on.posture == Posture::Desktop && !pr.decision.proof_files.is_empty() {
+                        let file_buttons: Vec<ActionButton> = pr
+                            .decision
+                            .proof_files
+                            .keys()
+                            .enumerate()
+                            .map(|(idx, path)| {
+                                ActionButton::new(
+                                    format!("desktop-proof-file-{idx}"),
+                                    format!("Open {path}"),
+                                    Stroke::Enter,
+                                )
+                            })
+                            .collect();
+                        doc = doc.with(ActionBar::new(file_buttons));
+                    }
                 }
                 let legend = if pr.note_draft.is_some() {
                     Legend::new()
@@ -753,24 +1016,65 @@ impl YuntaApp {
     }
 
     fn decorate_screen(&self, mut screen: Screen, posture: Posture) -> Screen {
-        if posture != Posture::Terminal {
+        let metrics_allowed = self.metrics_allowed();
+        if posture == Posture::Desktop {
+            if self.main_scroll > 0 {
+                screen.main.sight = Sight::From(self.main_scroll);
+            }
+            screen = screen
+                .title(self.desktop.window_title())
+                .chrome(render_desktop_chrome(
+                    &self.desktop,
+                    &self.current_route,
+                    metrics_allowed,
+                ));
+        } else if posture != Posture::Terminal {
             let pending_decisions = self
                 .runs
                 .iter()
                 .filter(|r| r.decisions.iter().any(|d| d.open))
                 .count();
-            let metrics_allowed = self
-                .policy_status
-                .as_ref()
-                .is_none_or(|p| !p.active || p.policy.metrics_allowed);
             screen = screen.chrome(render_workspace_chrome(
                 &self.current_route,
                 pending_decisions,
                 metrics_allowed,
             ));
         }
-        if let Some(drawer) = &self.drawer {
-            let drawer_doc = render_evidence_drawer_doc(drawer);
+        if self.session_switcher_open {
+            let switcher_doc = render_session_switcher_doc(
+                &self.desktop,
+                &self.runs,
+                &self.session_switcher_query,
+                metrics_allowed,
+            );
+            let overlay = Overlay::new("Switch session & jump", switcher_doc)
+                .legend(Legend::new().key(Stroke::Decline, "close"));
+            screen = screen.overlay(overlay);
+        } else if let Some(anchor) = &self.daemon_popover_anchor {
+            let popover_doc = render_daemon_popover_doc(
+                &self.available_daemons,
+                &self.desktop.active_daemon_id,
+                &self.desktop.active_daemon_label,
+            );
+            let overlay = Overlay::popover(anchor.clone(), "Switch daemon", popover_doc)
+                .legend(Legend::new().key(Stroke::Decline, "close"));
+            screen = screen.overlay(overlay);
+        } else if let Some(drawer) = &self.drawer {
+            let drawer_doc = if drawer.title.starts_with("Read-only: ") {
+                Doc::new()
+                    .with(Code::whole(
+                        drawer.title.trim_start_matches("Read-only: "),
+                        None,
+                        drawer.body.as_str(),
+                    ))
+                    .with(ActionBar::new([ActionButton::new(
+                        "drawer-close",
+                        "Close drawer",
+                        Stroke::Decline,
+                    )]))
+            } else {
+                render_evidence_drawer_doc(drawer)
+            };
             let overlay = Overlay::drawer(drawer.title.clone(), drawer_doc)
                 .legend(Legend::new().key(Stroke::Decline, "close"));
             screen = screen.overlay(overlay);
@@ -813,7 +1117,11 @@ impl App for YuntaApp {
                 }
                 Step::handled()
             }
-            Input::Fits(_) | Input::Pulse(_) | Input::Laid(_) => Step::handled(),
+            Input::Fits(_) | Input::Pulse(_) => Step::handled(),
+            Input::Laid(laid) => {
+                self.main_scroll = laid.main.first;
+                Step::handled()
+            }
             Input::Focus(part) => {
                 self.focused_part_id = Some(part.as_str().to_string());
                 self.restore_focus_part = None;

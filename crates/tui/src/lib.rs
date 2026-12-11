@@ -143,6 +143,9 @@ impl<T: TuiTransport + 'static> DaemonPerformer<T> {
     /// Executes `effect` asynchronously on the performer's runtime, delivering
     /// the resulting [`News`] into `mailbox`.
     pub fn dispatch_effect(&self, effect: Effect, mailbox: Mailbox<News>) {
+        if effect.method().is_none() {
+            return;
+        }
         self.ensure_subscription_pump(&mailbox);
         if let Some(run_id) = effect.target_run_id() {
             self.watch_run_topics(run_id.as_str().to_string());
@@ -224,7 +227,13 @@ async fn forward_notification(
 /// Executes one [`Effect`] asynchronously against `transport` and decodes its
 /// protocol response into [`News`].
 pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> News {
-    let method = effect.method();
+    let Some(method) = effect.method() else {
+        return News::Error(ProtocolError::new(
+            yunta_protocol::error::ErrorCode::Invalid,
+            Some("unsupported_host_effect"),
+            "host-local desktop effect is not executed over RPC",
+        ));
+    };
     let params = effect.to_rpc_params();
     match transport.invoke(method, params).await {
         Ok(val) => effect.decode_response(val),

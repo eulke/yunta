@@ -60,6 +60,7 @@ impl YuntaApp {
                         self.resume_runner_index = None;
                     }
                     self.screen = ScreenId::RunMap;
+                    self.pending_open_run = Some(id.clone());
                     return Step::handled().with_effect(Effect::GetRun { run_id: id });
                 }
                 Step::handled()

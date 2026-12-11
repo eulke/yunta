@@ -153,17 +153,19 @@ impl WebPerformer {
             move |watched_run| {
                 let list_effect = Effect::ListRuns { all: true };
                 let params = list_effect.to_rpc_params();
-                if let Ok(req) = client_reconn
-                    .borrow_mut()
-                    .prepare_call(list_effect.method().name(), &params)
-                {
-                    let mail_c = mail_reconn.clone();
-                    yunta_client::browser::fetch_rpc_async(req, move |res| {
-                        if let Ok(val) = res {
-                            // best-effort: deliver post-reconnect run list refresh into UI mailbox.
-                            let _ = mail_c.send(list_effect.decode_response(val));
-                        }
-                    });
+                if let Some(method) = list_effect.method() {
+                    if let Ok(req) = client_reconn
+                        .borrow_mut()
+                        .prepare_call(method.name(), &params)
+                    {
+                        let mail_c = mail_reconn.clone();
+                        yunta_client::browser::fetch_rpc_async(req, move |res| {
+                            if let Ok(val) = res {
+                                // best-effort: deliver post-reconnect run list refresh into UI mailbox.
+                                let _ = mail_c.send(list_effect.decode_response(val));
+                            }
+                        });
+                    }
                 }
                 if let Some(run_id) = watched_run {
                     Self::fetch_run_catchup(
@@ -191,10 +193,12 @@ impl WebPerformer {
 impl Performs<YuntaApp> for WebPerformer {
     #[cfg(target_arch = "wasm32")]
     fn perform(&mut self, effect: Effect, news: &Mailbox<News>) {
+        let Some(method) = effect.method() else {
+            return;
+        };
         self.ensure_ws(news);
         self.watch_run_if_targeted(&effect);
 
-        let method = effect.method();
         let params = effect.to_rpc_params();
         let prepared = self
             .client
@@ -248,10 +252,13 @@ impl Performs<YuntaApp> for WebPerformer {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn perform(&mut self, effect: Effect, _news: &Mailbox<News>) {
+        let Some(method) = effect.method() else {
+            return;
+        };
         let mut client = BrowserClient::new("", "");
         let params = effect.to_rpc_params();
         // best-effort: validate framing on native hosts where no browser event loop runs.
-        let _ = client.prepare_call(effect.method().name(), &params);
+        let _ = client.prepare_call(method.name(), &params);
     }
 }
 
