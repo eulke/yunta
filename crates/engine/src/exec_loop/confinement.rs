@@ -282,8 +282,49 @@ fn collect_matching_paths(
     }
 }
 
-/// Binds a live per-session [`EgressProxy`] (loopback TCP on macOS, Unix socket on Linux)
-/// configured with the exact host allowlist computed for the node and provider.
+/// Resolves the `yunta` executable capable of serving `yunta sandbox-helper` and
+/// `yunta session-bridge`.
+///
+/// Returns the current executable when it is `yunta`, or a sibling `yunta` binary
+/// in the same directory or parent Cargo profile directory (when invoked from a test
+/// binary under `target/<profile>/deps/`). Returns `None` when neither exists so Linux
+/// `bwrap` never invokes a test harness binary with `sandbox-helper` flags.
+pub(crate) fn resolve_helper_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    resolve_helper_binary_from(&exe)
+}
+
+fn resolve_helper_binary_from(exe: &Path) -> Option<PathBuf> {
+    if is_yunta_executable(exe) {
+        return Some(exe.to_path_buf());
+    }
+    let bin_name = format!("yunta{}", std::env::consts::EXE_SUFFIX);
+    if let Some(dir) = exe.parent() {
+        let direct = dir.join(&bin_name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if dir.file_name().and_then(|s| s.to_str()) == Some("deps") {
+            if let Some(profile_dir) = dir.parent() {
+                let sibling = profile_dir.join(&bin_name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_yunta_executable(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "yunta")
+}
+
+/// Binds a live per-session [`EgressProxy`] (loopback TCP on macOS or when `external_sandbox`
+/// is active without `bwrap --unshare-net`, Unix socket on confined Linux) configured with the
+/// exact host allowlist computed for the node and provider.
 ///
 /// Never auto-promotes arbitrary workflow `network:` hosts into `private_hosts`; private,
 /// loopback, and link-local/IMDS addresses remain blocked by the proxy's IP and port guards.
@@ -294,6 +335,7 @@ pub async fn bind_session_proxy(
     network_spec: Option<&NetworkSpec>,
     config: &Config,
     mcp_hosts: &[String],
+    external_sandbox: bool,
 ) -> Result<Option<EgressProxy>, String> {
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     let mut allow_open_public = false;
@@ -353,13 +395,19 @@ pub async fn bind_session_proxy(
     };
 
     #[cfg(target_os = "linux")]
-    let proxy = EgressProxy::bind_unix(&session_dir.join("proxy.sock"), proxy_cfg)
-        .await
-        .map_err(|e| format!("cannot bind unix egress proxy: {e}"))?;
+    let proxy = if external_sandbox {
+        EgressProxy::bind_tcp(proxy_cfg)
+            .await
+            .map_err(|e| format!("cannot bind loopback egress proxy: {e}"))?
+    } else {
+        EgressProxy::bind_unix(&session_dir.join("proxy.sock"), proxy_cfg)
+            .await
+            .map_err(|e| format!("cannot bind unix egress proxy: {e}"))?
+    };
 
     #[cfg(not(target_os = "linux"))]
     let proxy = {
-        let _unused = session_dir;
+        let _unused = (session_dir, external_sandbox);
         EgressProxy::bind_tcp(proxy_cfg)
             .await
             .map_err(|e| format!("cannot bind loopback egress proxy: {e}"))?
@@ -988,10 +1036,18 @@ mod tests {
             "metadata.google.internal".to_string(),
             "127.0.0.1".to_string(),
         ]);
-        let proxy = bind_session_proxy(&sess, "tok123".to_string(), None, Some(&spec), &cfg, &[])
-            .await
-            .expect("bind proxy")
-            .expect("proxy present");
+        let proxy = bind_session_proxy(
+            &sess,
+            "tok123".to_string(),
+            None,
+            Some(&spec),
+            &cfg,
+            &[],
+            false,
+        )
+        .await
+        .expect("bind proxy")
+        .expect("proxy present");
 
         // `base64("yunta:tok123") == "eXVudGE6dG9rMTIz"`.
         let auth = "eXVudGE6dG9rMTIz";
@@ -1022,7 +1078,11 @@ mod tests {
             #[cfg(unix)]
             ProxyEndpoint::UnixSocket { socket_path, .. } => {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                for target in ["169.254.169.254:443", "127.0.0.1:443"] {
+                for target in [
+                    "169.254.169.254:443",
+                    "127.0.0.1:443",
+                    "config-only.example:443",
+                ] {
                     let mut stream = tokio::net::UnixStream::connect(socket_path)
                         .await
                         .expect("connect unix proxy");
@@ -1043,5 +1103,47 @@ mod tests {
             ProxyEndpoint::UnixSocket { .. } => {}
         }
         proxy.close().await;
+
+        // 3. External sandbox mode always binds loopback TCP so processes without
+        // `bwrap --unshare-net` + `sandbox-helper` receive `HTTPS_PROXY` in their env.
+        let ext_proxy = bind_session_proxy(
+            &sess,
+            "tok456".to_string(),
+            None,
+            Some(&NetworkSpec::Hosts(vec!["example.com".to_string()])),
+            &cfg,
+            &[],
+            true,
+        )
+        .await
+        .expect("bind external proxy")
+        .expect("external proxy present");
+        assert!(
+            matches!(ext_proxy.endpoint(), ProxyEndpoint::LoopbackTcp { .. }),
+            "external_sandbox must bind LoopbackTcp, got {:?}",
+            ext_proxy.endpoint()
+        );
+        ext_proxy.close().await;
+
+        // 4. `resolve_helper_binary_from` accepts `yunta` binaries and rejects unrelated test
+        // harness binaries when no sibling `yunta` exists.
+        assert!(is_yunta_executable(Path::new("/usr/local/bin/yunta")));
+        assert!(is_yunta_executable(Path::new("C:/bin/yunta.exe")));
+        assert!(!is_yunta_executable(Path::new(
+            "/tmp/target/debug/deps/real_exec_loop-0123456789abcdef"
+        )));
+        let empty_deps = td.path().join("fake-target/debug/deps");
+        std::fs::create_dir_all(&empty_deps).expect("create deps");
+        let fake_test_exe = empty_deps.join("real_exec_loop-deadbeef");
+        assert_eq!(resolve_helper_binary_from(&fake_test_exe), None);
+        let sibling_yunta = td.path().join(format!(
+            "fake-target/debug/yunta{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::write(&sibling_yunta, b"").expect("write sibling");
+        assert_eq!(
+            resolve_helper_binary_from(&fake_test_exe),
+            Some(sibling_yunta)
+        );
     }
 }

@@ -1914,7 +1914,7 @@ impl Engine {
                 secrets: &BTreeMap::new(),
                 proxy: None,
                 external_sandbox: self.external_sandbox,
-                helper_binary: std::env::current_exe().ok(),
+                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
             },
         )
         .map_err(io_err)?;

@@ -1331,12 +1331,13 @@ pub(crate) async fn run_confined_session(
             inv.network.as_ref(),
             &inv.state.config,
             &inv.mcp_hosts,
+            engine.is_external_sandbox(),
         )
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
         let proxy_ep = proxy.as_ref().map(|p| p.endpoint().clone());
 
-        let helper_bin = std::env::current_exe().ok();
+        let helper_bin = super::confinement::resolve_helper_binary();
         let confinement = build_session_confinement(&SessionConfinementInput {
             tree: &inv.tree,
             project_root: engine.project_root(),

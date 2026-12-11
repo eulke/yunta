@@ -722,7 +722,7 @@ pub(crate) async fn resolve_context_reads(
                     secrets: &BTreeMap::new(),
                     proxy: None,
                     external_sandbox: engine.is_external_sandbox(),
-                    helper_binary: std::env::current_exe().ok(),
+                    helper_binary: super::confinement::resolve_helper_binary(),
                 }) else {
                     continue;
                 };

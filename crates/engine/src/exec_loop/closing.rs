@@ -425,7 +425,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 secrets: &BTreeMap::new(),
                 proxy: None,
                 external_sandbox: engine.is_external_sandbox(),
-                helper_binary: std::env::current_exe().ok(),
+                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
             });
             let redactor = yunta_sandbox::env::SecretRedactor::default();
             let judge_res = match conf_res {
@@ -631,7 +631,7 @@ pub(crate) async fn evaluate_closing_judgment(
                 secrets: &BTreeMap::new(),
                 proxy: None,
                 external_sandbox: engine.is_external_sandbox(),
-                helper_binary: std::env::current_exe().ok(),
+                helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
             })
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
 
@@ -963,7 +963,7 @@ pub(crate) async fn eval_criterion_command(
         secrets: &BTreeMap::new(),
         proxy: None,
         external_sandbox: engine.external_sandbox,
-        helper_binary: std::env::current_exe().ok(),
+        helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
     })
     .map_err(|e| format!("cannot build confinement: {e}"))?;
 
@@ -1272,7 +1272,7 @@ pub(crate) async fn run_live_check(
             secrets: &BTreeMap::new(),
             proxy: None,
             external_sandbox: engine.external_sandbox,
-            helper_binary: std::env::current_exe().ok(),
+            helper_binary: crate::exec_loop::confinement::resolve_helper_binary(),
         })
         .map_err(|e| e.to_string())?;
         let redactor = yunta_sandbox::env::SecretRedactor::default();

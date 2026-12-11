@@ -1117,7 +1117,7 @@ async fn verify_integrated_tasks_hold(
             secrets: &BTreeMap::new(),
             proxy: None,
             external_sandbox: engine.is_external_sandbox(),
-            helper_binary: std::env::current_exe().ok(),
+            helper_binary: super::confinement::resolve_helper_binary(),
         })
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("sandbox"), e.to_string()))?;
 

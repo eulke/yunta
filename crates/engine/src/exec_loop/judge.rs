@@ -326,6 +326,7 @@ pub async fn execute_run_command(
         merged_network.as_ref(),
         &state.config,
         &[],
+        engine.is_external_sandbox(),
     )
     .await
     .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("proxy"), e))?;
@@ -333,7 +334,7 @@ pub async fn execute_run_command(
 
     let tree = engine.resolve_tree_for_run(run_id);
     let run_changed_before = compute_run_changed_paths(engine, &tree, &state.base_sha);
-    let helper = std::env::current_exe().ok();
+    let helper = super::confinement::resolve_helper_binary();
     let conf = build_command_confinement(&CommandConfinementInput {
         tree: &tree,
         project_root: engine.project_root(),
@@ -683,7 +684,7 @@ pub async fn execute_delivery_judge(
             .join("r")
             .join(short_run_id(run_id))
             .join(format!("judge-{delivery_point}-{nonce}"));
-        let helper = std::env::current_exe().ok();
+        let helper = super::confinement::resolve_helper_binary();
         let conf = build_command_confinement(&CommandConfinementInput {
             tree: &judge_tree_path,
             project_root: engine.project_root(),
