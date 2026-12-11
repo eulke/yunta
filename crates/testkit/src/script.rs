@@ -111,9 +111,23 @@ pub fn invoke_bridge_tool(
     } else {
         serde_json::json!({ "message": arg })
     };
-    let req = serde_json::json!({
+    let init = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "yunta-test-bridge", "version": "0.1.0" }
+        }
+    });
+    let initialized = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
         "method": "tools/call",
         "params": {
             "name": tool,
@@ -122,9 +136,9 @@ pub fn invoke_bridge_tool(
     });
 
     if let Some(mut stdin) = child.stdin.take() {
-        let line = format!("{req}\n");
+        let payload = format!("{init}\n{initialized}\n{req}\n");
         stdin
-            .write_all(line.as_bytes())
+            .write_all(payload.as_bytes())
             .map_err(|e| format!("write bridge stdin: {e}"))?;
     }
 
@@ -139,10 +153,12 @@ pub fn invoke_bridge_tool(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let first_line = stdout.lines().next().unwrap_or("");
-    let resp: serde_json::Value =
-        serde_json::from_str(first_line).map_err(|e| format!("bad bridge JSON: {e}"))?;
-    let text = resp
+    let call_line = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .find(|v| v.get("id").and_then(serde_json::Value::as_u64) == Some(2))
+        .ok_or_else(|| format!("missing tools/call response (id=2) in bridge output: {stdout}"))?;
+    let text = call_line
         .get("result")
         .and_then(|r| r.get("content"))
         .and_then(|c| c.as_array())

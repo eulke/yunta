@@ -586,14 +586,16 @@ mod unix_contract {
             &sess,
         );
 
-        // Spawn a parent shell that starts a background sleeper carrying YUNTA_SESSION,
-        // prints "ready", and waits. Synchronization uses stdout readiness (no wall-clock sleep).
+        // Spawn a confined Python parent that forks a background Python sleeper carrying
+        // `YUNTA_SESSION` (avoiding macOS SIP `/bin/sh` & `/bin/sleep`, whose `environ` is
+        // hidden by `KERN_PROCARGS2`), prints "ready", and waits.
         let wrapped = wrap_command(
             &conf,
-            Path::new("/bin/sh"),
+            Path::new("/usr/bin/env"),
             &[
+                "python3".into(),
                 "-c".into(),
-                "sleep 300 </dev/null >/dev/null 2>&1 & echo ready; wait".into(),
+                "import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print('ready', flush=True); p.wait()".into(),
             ],
         )
         .expect("wrap");
@@ -605,12 +607,95 @@ mod unix_contract {
         reader.read_line(&mut line).await.unwrap();
         assert_eq!(line.trim(), "ready");
 
+        // Verify `sysinfo` actually detects the live confined marked processes and reports RSS before teardown.
+        let live_sample = sample_marked_processes(&mark);
+        assert!(
+            live_sample.process_count >= 2,
+            "expected sysinfo to detect confined parent and child marked processes, got {live_sample:?}"
+        );
+        assert!(
+            live_sample.rss_bytes > 0,
+            "expected live marked process RSS > 0, got {live_sample:?}"
+        );
+
         child.terminate_and_sweep().await;
         let sample = sample_marked_processes(&mark);
         assert_eq!(
             sample.process_count, 0,
             "zero processes carrying YUNTA_SESSION may survive teardown"
         );
+    }
+
+    #[tokio::test]
+    async fn process_sweep_kills_setsid_survivor_and_ignores_argv_only_decoy() {
+        use std::process::Stdio;
+        use yunta_sandbox::process::sweep_marked_processes;
+
+        let mark = format!("contract-setsid-{}", std::process::id());
+        let env_marker = format!("YUNTA_SESSION={mark}");
+
+        // 1. Spawn a setsid-detached process carrying `YUNTA_SESSION=<mark>` in its environment,
+        // holding its stdout pipe open until killed so EOF proves termination with zero wall-clock sleeps.
+        let mut survivor = tokio::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, sys, time; os.setsid(); print('survivor-ready', flush=True); time.sleep(300)",
+            ])
+            .env("YUNTA_SESSION", &mark)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn setsid survivor");
+        let mut surv_reader = BufReader::new(survivor.stdout.take().unwrap());
+        let mut ready_line = String::new();
+        surv_reader.read_line(&mut ready_line).await.unwrap();
+        assert_eq!(ready_line.trim(), "survivor-ready");
+
+        // 2. Spawn an unrelated process whose *argv* contains `YUNTA_SESSION=<mark>` but whose
+        // environment does NOT carry it — `sysinfo` environ matching must ignore it completely.
+        let mut decoy = tokio::process::Command::new("python3")
+            .args([
+                "-c",
+                "import sys, time; print('decoy-ready', flush=True); time.sleep(300)",
+                &env_marker,
+            ])
+            .env_remove("YUNTA_SESSION")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn argv-only decoy");
+        let mut decoy_reader = BufReader::new(decoy.stdout.take().unwrap());
+        let mut decoy_line = String::new();
+        decoy_reader.read_line(&mut decoy_line).await.unwrap();
+        assert_eq!(decoy_line.trim(), "decoy-ready");
+
+        let before = sample_marked_processes(&mark);
+        assert_eq!(
+            before.process_count, 1,
+            "must count strictly the env-marked setsid survivor (not the argv-only decoy), got {before:?}"
+        );
+        assert!(before.rss_bytes > 0);
+
+        // Sweep must kill the setsid survivor outside any process group.
+        let killed = sweep_marked_processes(&mark);
+        assert_eq!(killed, 1, "sweep must signal the setsid survivor");
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), survivor.wait())
+            .await
+            .expect("setsid survivor must terminate promptly after sweep")
+            .expect("wait survivor");
+        assert!(!status.success(), "survivor must be terminated by signal");
+
+        // Negative control: argv-only decoy MUST still be alive!
+        assert!(
+            decoy.try_wait().unwrap().is_none(),
+            "argv-only decoy carrying YUNTA_SESSION in argv must never be killed by sweep"
+        );
+        let _ = decoy.kill().await;
+        let _ = decoy.wait().await;
+
+        assert_eq!(sample_marked_processes(&mark).process_count, 0);
     }
 
     #[tokio::test]

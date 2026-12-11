@@ -342,6 +342,22 @@ async fn git_knowledge_mirror_pins_sha_rejects_symlinks_and_binary_and_records_r
     let (rh, mut wh) = stream.into_split();
     let mut reader = BufReader::new(rh).lines();
 
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": "knowledge-test", "version": "0.1.0" }
+        }
+    });
+    wh.write_all(format!("{init}\n").as_bytes()).await.unwrap();
+    let _init_resp = reader.next_line().await.unwrap().unwrap();
+    wh.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+
     let call_read = json!({
         "jsonrpc": "2.0",
         "id": 1,

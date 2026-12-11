@@ -328,9 +328,6 @@ fn send_group_signal(pgid: u32, signal: nix::sys::signal::Signal) {
     }
 }
 
-/// Bytes per kibibyte when converting `ps` or `/proc` RSS figures to bytes.
-const BYTES_PER_KIB: u64 = 1024;
-
 /// Sweeps any live host process whose environment contains `YUNTA_SESSION=<session_mark>`.
 /// Returns the number of processes killed.
 pub fn sweep_marked_processes(session_mark: &str) -> usize {
@@ -374,103 +371,44 @@ pub fn sample_marked_processes(session_mark: &str) -> WatchdogSample {
     }
 }
 
-/// Lists `(pid, rss_bytes)` for every live host process carrying `YUNTA_SESSION=<session_mark>`.
-#[cfg(target_os = "linux")]
+/// Lists `(pid, rss_bytes)` for every live host process whose OS environment carries
+/// `YUNTA_SESSION=<session_mark>` (never matching argv strings).
+#[cfg(unix)]
 fn list_marked_processes(session_mark: &str) -> Vec<(u32, u64)> {
+    use std::ffi::OsString;
+    use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+
     if session_mark.is_empty() {
         return Vec::new();
     }
-    let needle = format!("YUNTA_SESSION={session_mark}").into_bytes();
+    let needle = OsString::from(format!("YUNTA_SESSION={session_mark}"));
     let self_pid = std::process::id();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
+
+    let Ok(mut sys) = System::new() else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-        let Ok(env_bytes) = std::fs::read(entry.path().join("environ")) else {
-            continue;
-        };
-        let has_mark = env_bytes
-            .split(|&b| b == 0)
-            .any(|item| item == needle.as_slice());
-        if !has_mark {
-            continue;
-        }
-        let Some(rss_bytes) = read_linux_live_rss_bytes(&entry.path().join("status")) else {
-            continue;
-        };
-        found.push((pid, rss_bytes));
-    }
-    found
-}
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_environ(UpdateKind::Always),
+    );
 
-/// Returns `Some(rss_bytes)` for live Linux processes, or `None` for zombie (`Z`) / dead (`X`) entries.
-#[cfg(target_os = "linux")]
-fn read_linux_live_rss_bytes(status_path: &std::path::Path) -> Option<u64> {
-    let text = std::fs::read_to_string(status_path).ok()?;
-    let mut rss = 0u64;
-    for line in text.lines() {
-        if let Some(state) = line.strip_prefix("State:") {
-            let code = state.trim().chars().next()?;
-            if matches!(code, 'Z' | 'X' | 'x') {
-                return None;
-            }
-        } else if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kib) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                rss = kib.saturating_mul(BYTES_PER_KIB);
-            }
-        }
-    }
-    Some(rss)
-}
-
-/// Lists `(pid, rss_bytes)` for every live host process carrying `YUNTA_SESSION=<session_mark>`.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn list_marked_processes(session_mark: &str) -> Vec<(u32, u64)> {
-    if session_mark.is_empty() {
-        return Vec::new();
-    }
-    let needle = format!("YUNTA_SESSION={session_mark}");
-    let self_pid = std::process::id();
-    let Ok(output) = std::process::Command::new("/bin/ps")
-        .args(["eww", "-o", "pid=,rss=,command="])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let mut found = Vec::new();
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(pid_s), Some(rss_s)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        let Ok(pid) = pid_s.parse::<u32>() else {
-            continue;
-        };
-        if pid == self_pid {
+    for (pid, proc_info) in sys.processes() {
+        let raw_pid = pid.as_u32();
+        if raw_pid == self_pid {
             continue;
         }
-        if parts.any(|tok| tok == needle) {
-            let rss_kib = rss_s.parse::<u64>().unwrap_or(0);
-            found.push((pid, rss_kib.saturating_mul(BYTES_PER_KIB)));
+        if matches!(
+            proc_info.status(),
+            ProcessStatus::Zombie | ProcessStatus::Dead
+        ) {
+            continue;
+        }
+        if proc_info.environ().iter().any(|var| var == &needle) {
+            found.push((raw_pid, proc_info.memory()));
         }
     }
     found

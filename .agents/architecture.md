@@ -24,7 +24,7 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-tui` | Thin terminal host (`surco_tui::run` + `DaemonPerformer`) | `protocol`, `client`, `ui` |
 | `yunta-web` | WASM browser host over `surco-web` (`wasm32`) | `domain`, `protocol`, `client`, `render`, `ui` |
 | `yunta-desktop` | Native desktop host over `surco-desktop` (separate sub-workspace) | `domain`, `protocol`, `client`, `render`, `ui` |
-| `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `client`, `render` |
+| `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `render` |
 | `yunta-bridge-github` | GitHub issue/PR bridge (`events.since`/`ingestion.submit`, `surco-markdown`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
 | `yunta-bridge-jira` | Jira issue bridge (HMAC/JWT, `ingestion.submit`, ADF+Markdown, transitions, delegated `/yunta`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-bridge-slack` | Slack decision card and slash-command bridge with user allowlist over `Surface::Bridge` | `domain`, `protocol`, `client`, `render` |

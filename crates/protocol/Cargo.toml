@@ -8,6 +8,7 @@ publish = false
 description = "Daemon-to-client JSON-RPC 2.0 protocol, closed method and role tables, snapshot views, errors, and schema registry."
 
 [dependencies]
+jsonrpsee-types.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -517,19 +517,55 @@ nodes:
 
     #[tokio::test]
     async fn mcp_server_returns_real_schemas_and_reuses_persistent_socket() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let tmp = TempDir::new().unwrap();
         let (daemon, _engine, _proj) = setup_daemon_with_global_pack(tmp.path()).await;
 
         let transport =
             SocketRpcTransport::new(daemon.socket_path().to_path_buf(), Surface::Mcp, false);
-        let server = McpServer::new(transport);
+        let (client_io, server_io) = tokio::io::duplex(128 * 1024);
+        let (server_rd, server_wr) = tokio::io::split(server_io);
+        let (client_rd, mut client_wr) = tokio::io::split(client_io);
+        let mut reader = tokio::io::BufReader::new(client_rd);
+        let srv_task = tokio::spawn(async move {
+            McpServer::new(transport)
+                .serve_transport(server_rd, server_wr)
+                .await
+        });
 
-        // 1. tools/list returns real schemars schemas (properties/required, not blank stubs).
-        let list_raw = server
-            .handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#)
+        // 0. Complete MCP initialize + notifications/initialized handshake.
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "tui-sub-test", "version": "0.1.0" }
+            }
+        });
+        client_wr
+            .write_all(format!("{init}\n").as_bytes())
             .await
             .unwrap();
-        let list_json: Value = serde_json::from_str(&list_raw).unwrap();
+        client_wr.flush().await.unwrap();
+        let mut init_raw = String::new();
+        assert!(reader.read_line(&mut init_raw).await.unwrap() > 0);
+        client_wr
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+        client_wr.flush().await.unwrap();
+
+        // 1. tools/list returns real schemars schemas (properties/required, not blank stubs).
+        client_wr
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        client_wr.flush().await.unwrap();
+        let mut list_raw = String::new();
+        assert!(reader.read_line(&mut list_raw).await.unwrap() > 0);
+        let list_json: Value = serde_json::from_str(list_raw.trim()).unwrap();
         let tools = list_json["result"]["tools"].as_array().unwrap();
         let run_start = tools.iter().find(|t| t["name"] == "run_start").unwrap();
         assert!(run_start["inputSchema"]["properties"]
@@ -552,10 +588,21 @@ nodes:
                 "method": "tools/call",
                 "params": { "name": tool, "arguments": {} }
             });
-            let resp_raw = server.handle_line(&req.to_string()).await.unwrap();
-            let resp: Value = serde_json::from_str(&resp_raw).unwrap();
+            client_wr
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .unwrap();
+            client_wr.flush().await.unwrap();
+            let mut resp_raw = String::new();
+            assert!(reader.read_line(&mut resp_raw).await.unwrap() > 0);
+            let resp: Value = serde_json::from_str(resp_raw.trim()).unwrap();
             assert_eq!(resp["result"]["isError"], Value::Bool(false));
         }
+
+        client_wr.shutdown().await.unwrap();
+        drop(client_wr);
+        drop(reader);
+        srv_task.await.unwrap().unwrap();
 
         let audit = daemon
             .dispatcher()

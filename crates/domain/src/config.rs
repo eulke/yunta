@@ -1601,40 +1601,14 @@ fn normalize_allow_path(raw: &str) -> Option<String> {
 }
 
 fn has_glob_meta(s: &str) -> bool {
-    s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{') || s.contains('}')
+    crate::shell::has_glob_meta(s)
 }
 
 /// Returns `true` if `candidate` is equal to or strictly narrower than `upper`
-/// for command allowlist rules, rejecting wildcard widening (e.g. `cargo ?` -> `cargo *`).
+/// for command allowlist rules, rejecting shell chaining/substitutions and
+/// wildcard widening (e.g. `cargo ?` -> `cargo *`).
 fn command_rule_subsumed_by(candidate: &str, upper: &str) -> bool {
-    let c = candidate.trim();
-    let u = upper.trim();
-    if c.is_empty() || u.is_empty() || c.chars().any(|ch| ch.is_control()) {
-        return false;
-    }
-    if c == u {
-        return true;
-    }
-    if !has_glob_meta(c) {
-        if has_glob_meta(u) {
-            if let Ok(glob) = globset::Glob::new(u) {
-                return glob.compile_matcher().is_match(c);
-            }
-            return false;
-        }
-        return c.starts_with(&format!("{u} ")) || c.starts_with(&format!("{u}\t"));
-    }
-    // Candidate itself contains wildcards: only allow narrowing under an equal/broader
-    // prefix (`cargo *` -> `cargo test*`, or plain `cargo test` -> `cargo test *`).
-    if let Some(prefix) = u.strip_suffix('*') {
-        if !has_glob_meta(prefix) {
-            return c.starts_with(prefix);
-        }
-    }
-    if !has_glob_meta(u) {
-        return c.starts_with(&format!("{u} ")) || c.starts_with(&format!("{u}\t"));
-    }
-    false
+    crate::shell::command_rule_subsumed_by(candidate, upper)
 }
 
 /// Returns `true` if `candidate` path/glob is equal to or strictly inside `upper`
