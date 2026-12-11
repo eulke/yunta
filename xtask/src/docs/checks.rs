@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde::Deserialize;
 
 use super::agents::{self, Docs, Tag, AGENT_DOCS, INDEX, MAP, RULE_SETS};
 use super::repo::Repo;
@@ -401,49 +402,43 @@ fn crate_table(repo: &Repo, docs: &Docs) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
+#[derive(Deserialize)]
+struct CrateManifest {
+    package: PackageMeta,
+    #[serde(default)]
+    dependencies: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Deserialize)]
+struct PackageMeta {
+    name: String,
+}
+
 fn members(repo: &Repo) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let manifests: Vec<(String, String)> = repo
-        .tracked()
-        .iter()
-        .filter(|path| {
-            path.as_str() == "xtask/Cargo.toml"
-                || (path.starts_with("crates/")
-                    && path.ends_with("/Cargo.toml")
-                    && path.matches('/').count() == 2)
-        })
-        .map(|path| Ok((package_name(&repo.read(path)?), repo.read(path)?)))
-        .collect::<Result<_, String>>()?;
+    let mut manifests: Vec<(String, Vec<String>)> = Vec::new();
+    for path in repo.tracked().iter().filter(|path| {
+        path.as_str() == "xtask/Cargo.toml"
+            || (path.starts_with("crates/")
+                && path.ends_with("/Cargo.toml")
+                && path.matches('/').count() == 2)
+    }) {
+        let raw = repo.read(path)?;
+        let parsed: CrateManifest =
+            toml::from_str(&raw).map_err(|err| format!("cannot parse `{path}` as TOML: {err}"))?;
+        let deps = parsed.dependencies.into_keys().collect();
+        manifests.push((parsed.package.name, deps));
+    }
     let names: BTreeSet<String> = manifests.iter().map(|(n, _)| n.clone()).collect();
     Ok(manifests
-        .iter()
-        .map(|(name, text)| {
-            let depends = dependency_keys(text)
+        .into_iter()
+        .map(|(name, dep_keys)| {
+            let depends = dep_keys
                 .into_iter()
                 .filter(|key| names.contains(key))
                 .collect();
-            (name.clone(), depends)
+            (name, depends)
         })
         .collect())
-}
-
-fn package_name(manifest: &str) -> String {
-    manifest
-        .lines()
-        .find_map(|line| line.strip_prefix("name = "))
-        .map(|name| name.trim().trim_matches('"').to_string())
-        .unwrap_or_default()
-}
-
-fn dependency_keys(manifest: &str) -> Vec<String> {
-    manifest
-        .lines()
-        .skip_while(|line| line.trim() != "[dependencies]")
-        .skip(1)
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, _)| key.trim().trim_end_matches(".workspace").to_string())
-        .collect()
 }
 
 fn said_dependencies(cell: &str) -> BTreeSet<String> {
@@ -626,13 +621,12 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    fn make_repo(name: &str, files: &[(&str, &str)]) -> Repo {
-        let root = std::env::temp_dir().join(format!(
-            "yunta-docs-chk-{name}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
+    fn make_repo(files: &[(&str, &str)]) -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::Builder::new()
+            .prefix("yunta-docs-chk-")
+            .tempdir()
+            .unwrap();
+        let root = dir.path().to_path_buf();
         for (rel, body) in files {
             let full = root.join(rel);
             if let Some(p) = full.parent() {
@@ -663,29 +657,26 @@ mod tests {
             "-m",
             "init",
         ]);
-        Repo::at(root).unwrap()
+        (dir, Repo::at(root).unwrap())
     }
 
     #[test]
     fn planted_missing_agent_doc_and_design_record_fail_check() {
-        let repo = make_repo(
-            "planted",
-            &[
-                (
-                    "AGENTS.md",
-                    "# Map\nSee `.agents/traps.md`.\n## Rules\n- Untagged rule.\n",
-                ),
-                (".agents/README.md", "# Index\n"),
-                (
-                    ".agents/architecture.md",
-                    "# Arch\n| Crate | Owns | Depends on |\n|---|---|---|\n",
-                ),
-                (".agents/choices.md", "# Choices\n"),
-                (".agents/open.md", "# Open\n"),
-                ("docs/design/old.md", "# Old\n"),
-                ("xtask/smells.baseline", "doc_reference 0\n"),
-            ],
-        );
+        let (_tmp, repo) = make_repo(&[
+            (
+                "AGENTS.md",
+                "# Map\nSee `.agents/traps.md`.\n## Rules\n- Untagged rule.\n",
+            ),
+            (".agents/README.md", "# Index\n"),
+            (
+                ".agents/architecture.md",
+                "# Arch\n| Crate | Owns | Depends on |\n|---|---|---|\n",
+            ),
+            (".agents/choices.md", "# Choices\n"),
+            (".agents/open.md", "# Open\n"),
+            ("docs/design/old.md", "# Old\n"),
+            ("xtask/smells.baseline", "doc_reference 0\n"),
+        ]);
         let docs = Docs::read(&repo).unwrap();
         let problems = all(&repo, &docs).unwrap();
         assert!(problems

@@ -23,24 +23,20 @@ fn collect_markdown_files(root: &Path) -> Vec<PathBuf> {
     let mut out = vec![root.join("README.md")];
     let docs_dir = root.join("docs");
     if docs_dir.is_dir() {
-        walk_md(&docs_dir, &mut out);
+        for entry in walkdir::WalkDir::new(&docs_dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_file()
+                && entry.path().extension().and_then(|e| e.to_str()) == Some("md")
+            {
+                out.push(entry.into_path());
+            }
+        }
     }
     out.sort();
     out
-}
-
-fn walk_md(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_md(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            out.push(path);
-        }
-    }
 }
 
 fn is_shell_fence(lang: &str) -> bool {
@@ -50,74 +46,23 @@ fn is_shell_fence(lang: &str) -> bool {
     )
 }
 
-/// Splits a single shell command line into tokens, respecting single/double quotes
-/// and stopping at an unquoted `#` comment or unquoted `|` pipeline operator.
+/// Splits a single shell command line via `shlex`, stopping at an unquoted `#`
+/// comment or `|` pipeline operator.
 fn split_shell_tokens(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut has_token = false;
-
-    for ch in line.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            has_token = true;
-            continue;
+    let mut out = Vec::new();
+    for tok in shlex::split(line).unwrap_or_default() {
+        if tok == "|" || tok.starts_with('#') {
+            break;
         }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
+        if let Some((before, _)) = tok.split_once('|') {
+            if !before.is_empty() {
+                out.push(before.to_string());
             }
-            has_token = true;
-            continue;
+            break;
         }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            } else {
-                current.push(ch);
-            }
-            has_token = true;
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                has_token = true;
-            }
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
-            }
-            '#' if !has_token => break,
-            '|' => break,
-            c if c.is_whitespace() => {
-                if has_token {
-                    tokens.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            _ => {
-                current.push(ch);
-                has_token = true;
-            }
-        }
+        out.push(tok);
     }
-    if has_token {
-        tokens.push(current);
-    }
-    tokens
+    out
 }
 
 /// Replaces `<placeholder>` tokens, `--flag=<placeholder>`, and `$ENV_VAR` references

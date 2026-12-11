@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
-use crate::deps::{self, Metadata};
+use cargo_metadata::{Metadata, Package, PackageId};
+
+use crate::deps;
 use crate::{docs, smells, workspace_root};
 
 /// Heavy host crates excluded from transitive fan-out unless directly edited.
@@ -48,32 +50,32 @@ pub fn run() -> Result<(), String> {
 
 /// Computes the sorted list of workspace crates to verify for `changed` relative paths.
 pub(crate) fn affected_crates(root: &Path, meta: &Metadata, changed: &[String]) -> Vec<String> {
-    let ws_ids: BTreeSet<&str> = meta.workspace_members.iter().map(String::as_str).collect();
-    let ws_pkgs: Vec<&deps::Package> = meta
+    let ws_ids: BTreeSet<&PackageId> = meta.workspace_members.iter().collect();
+    let ws_pkgs: Vec<&Package> = meta
         .packages
         .iter()
-        .filter(|pkg| ws_ids.contains(pkg.id.as_str()))
+        .filter(|pkg| ws_ids.contains(&pkg.id))
         .collect();
 
     let mut crate_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let ws_names: BTreeSet<String> = ws_pkgs.iter().map(|p| p.name.clone()).collect();
+    let ws_names: BTreeSet<String> = ws_pkgs.iter().map(|p| p.name.to_string()).collect();
 
     for pkg in &ws_pkgs {
-        if let Some(manifest_dir) = Path::new(&pkg.manifest_path).parent() {
+        if let Some(manifest_dir) = pkg.manifest_path.as_std_path().parent() {
             let rel = manifest_dir
                 .strip_prefix(root)
                 .unwrap_or(manifest_dir)
                 .to_string_lossy()
                 .replace('\\', "/");
-            crate_dirs.insert(pkg.name.clone(), rel);
+            crate_dirs.insert(pkg.name.to_string(), rel);
         }
         for dep in &pkg.dependencies {
             if ws_names.contains(&dep.name) {
                 reverse_deps
                     .entry(dep.name.clone())
                     .or_default()
-                    .insert(pkg.name.clone());
+                    .insert(pkg.name.to_string());
             }
         }
     }
@@ -226,39 +228,30 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deps::{Dep, Metadata, Package};
-
-    fn pkg(name: &str, dir: &str, deps: &[&str]) -> Package {
-        Package {
-            id: format!("path+file:///repo/{dir}#{name}@0.1.0"),
-            name: name.to_string(),
-            manifest_path: format!("/repo/{dir}/Cargo.toml"),
-            dependencies: deps
-                .iter()
-                .map(|d| Dep {
-                    name: (*d).to_string(),
-                    kind: None,
-                    optional: false,
-                    target: None,
-                })
-                .collect(),
-            features: BTreeMap::new(),
-        }
-    }
+    use crate::deps::test_support::{dep_json, metadata_from_packages, pkg_json};
+    use serde_json::json;
 
     #[test]
     fn reverse_dependents_include_light_crates_and_skip_untouched_heavy_hosts() {
-        let pkgs = vec![
-            pkg("yunta-domain", "crates/domain", &[]),
-            pkg("yunta-ui", "crates/ui", &["yunta-domain"]),
-            pkg("yunta-desktop", "crates/desktop", &["yunta-ui"]),
-            pkg("xtask", "xtask", &[]),
-        ];
-        let meta = Metadata {
-            workspace_members: pkgs.iter().map(|p| p.id.clone()).collect(),
-            packages: pkgs,
-            resolve: None,
-        };
+        let meta = metadata_from_packages(
+            vec![
+                pkg_json("yunta-domain", "crates/domain", vec![], json!({})),
+                pkg_json(
+                    "yunta-ui",
+                    "crates/ui",
+                    vec![dep_json("yunta-domain", false, None)],
+                    json!({}),
+                ),
+                pkg_json(
+                    "yunta-desktop",
+                    "crates/desktop",
+                    vec![dep_json("yunta-ui", false, None)],
+                    json!({}),
+                ),
+                pkg_json("xtask", "xtask", vec![], json!({})),
+            ],
+            None,
+        );
         let affected = affected_crates(
             Path::new("/repo"),
             &meta,

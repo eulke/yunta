@@ -135,15 +135,13 @@ fn collect_pack_files(
     dir: &std::path::Path,
     out: &mut std::collections::BTreeSet<String>,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_pack_files(root, &path, out);
-        } else if path.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
+    for entry in walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_file() {
+            if let Ok(rel) = entry.path().strip_prefix(root) {
                 out.insert(rel.to_string_lossy().replace('\\', "/"));
             }
         }

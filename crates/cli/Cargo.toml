@@ -10,15 +10,21 @@ description = "Yunta command-line client, local daemon launcher, control MCP ser
 [dependencies]
 clap.workspace = true
 clap_complete.workspace = true
+const-hex.workspace = true
 directories.workspace = true
+flate2.workspace = true
 futures-util.workspace = true
 jiff.workspace = true
+open.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 surco-cli = { workspace = true, features = ["clap"] }
 surco-core.workspace = true
 surco-markdown.workspace = true
 surco-tty.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
 yunta-client = { workspace = true, features = ["https"] }
@@ -30,17 +36,21 @@ yunta-tui.workspace = true
 yunta-ui.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-tempfile.workspace = true
-walkdir.workspace = true
+plist.workspace = true
+service-manager.workspace = true
 yunta-client = { workspace = true, features = ["socket"] }
 yunta-engine.workspace = true
 yunta-forge.workspace = true
 yunta-sandbox.workspace = true
 yunta-server.workspace = true
 
+[build-dependencies]
+vergen-gitcl.workspace = true
+
 [dev-dependencies]
+shlex.workspace = true
 surco-test.workspace = true
-tempfile.workspace = true
+walkdir.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 yunta-testkit.workspace = true

@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clap::Args;
 use tempfile::TempDir;
 use yunta_providers::declaration::{declaration_for, expand_home_paths, ProviderDeclaration};
 use yunta_providers::driver_for_kind;
@@ -29,48 +30,29 @@ use crate::workspace_root;
 /// Per-turn timeout in seconds during live canary checks so a stalled provider never hangs forever.
 const CANARY_TURN_TIMEOUT_SECS: u64 = 90;
 
+/// Arguments for `cargo xtask canary`.
+#[derive(Debug, Args)]
+pub(crate) struct CanaryArgs {
+    /// Provider identifier (`claude`, `codex`, or `antigravity`).
+    #[arg(long, value_name = "PROVIDER")]
+    pub(crate) provider: String,
+    /// Run a startup latency benchmark for this many iterations instead of a full canary.
+    #[arg(long, value_name = "N")]
+    pub(crate) bench: Option<usize>,
+}
+
 /// Entry point for `cargo xtask canary --provider <name> [--bench <N>]`.
-pub fn run(args: &[&str]) -> Result<(), String> {
-    let mut provider_id: Option<&str> = None;
-    let mut bench_runs: Option<usize> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args.get(i).copied() {
-            Some("--provider") => {
-                provider_id = args.get(i + 1).copied();
-                i += 2;
-            }
-            Some("--bench") => {
-                let raw = args
-                    .get(i + 1)
-                    .copied()
-                    .ok_or_else(|| "missing iteration count for `--bench`".to_string())?;
-                bench_runs = Some(
-                    raw.parse::<usize>()
-                        .map_err(|_| format!("invalid `--bench` count `{raw}`"))?,
-                );
-                i += 2;
-            }
-            Some(other) => {
-                return Err(format!(
-                    "unknown `canary` flag `{other}`; expected `--provider <claude|codex|antigravity> [--bench <N>]`"
-                ));
-            }
-            None => break,
-        }
-    }
-
-    let id = provider_id.ok_or_else(|| {
-        "usage: cargo xtask canary --provider <claude|codex|antigravity> [--bench <N>]".to_string()
-    })?;
-    let decl = declaration_for(id).ok_or_else(|| {
-        format!("unknown provider `{id}`; expected `claude`, `codex`, or `antigravity`")
+pub(crate) fn run(args: &CanaryArgs) -> Result<(), String> {
+    let decl = declaration_for(&args.provider).ok_or_else(|| {
+        format!(
+            "unknown provider `{}`; expected `claude`, `codex`, or `antigravity`",
+            args.provider
+        )
     })?;
 
     let root = workspace_root()?;
     let yunta_bin = ensure_yunta_binary(&root)?;
-    let cli_bin = find_on_path(&decl.binary).ok_or_else(|| {
+    let cli_bin = which::which(&decl.binary).map_err(|_| {
         format!(
             "provider binary `{}` not found on PATH; install it before running canary",
             decl.binary
@@ -82,7 +64,7 @@ pub fn run(args: &[&str]) -> Result<(), String> {
         .build()
         .map_err(|e| format!("cannot start tokio runtime: {e}"))?;
 
-    if let Some(iters) = bench_runs {
+    if let Some(iters) = args.bench {
         rt.block_on(run_startup_bench(&decl, &cli_bin, &yunta_bin, iters))
     } else {
         rt.block_on(run_live_canary(&decl, &cli_bin, &yunta_bin))
@@ -430,17 +412,6 @@ fn ensure_yunta_binary(root: &Path) -> Result<PathBuf, String> {
     } else {
         Err(format!("expected `yunta` binary at {}", bin.display()))
     }
-}
-
-fn find_on_path(binary: &str) -> Option<PathBuf> {
-    let direct = PathBuf::from(binary);
-    if direct.is_absolute() && direct.is_file() {
-        return Some(direct);
-    }
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
-        .map(|d| d.join(binary))
-        .find(|p| p.is_file())
 }
 
 fn stop_reason_label(sr: &StopReason) -> &'static str {

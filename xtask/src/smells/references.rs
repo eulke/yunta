@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use super::corpus::{entries, is_asset};
+use super::corpus::{is_asset, walk_files};
 use super::read_corpus;
 
 /// Files whose own subject is checking documentation references or agent docs.
@@ -124,16 +124,7 @@ fn document_names(docs: &Path) -> Vec<String> {
 }
 
 fn every_file(dir: &Path) -> Vec<PathBuf> {
-    entries(dir)
-        .into_iter()
-        .flat_map(|path| {
-            if path.is_dir() {
-                every_file(&path)
-            } else {
-                vec![path]
-            }
-        })
-        .collect()
+    walk_files(dir, |_| true)
 }
 
 #[cfg(test)]
@@ -154,7 +145,6 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(count_doc_references(&root).unwrap(), 1);
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(count_doc_references(root.path()).unwrap(), 1);
     }
 }

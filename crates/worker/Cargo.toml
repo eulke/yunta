@@ -12,6 +12,7 @@ name = "yunta-worker"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -1,9 +1,14 @@
 //! Operational CLI handlers: packs, configuration, schedules, webhooks,
 //! organization policy, audit export, doctor health checks, daemon, and tokens.
 
+use std::path::{Path, PathBuf};
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use yunta_protocol::error::ErrorCode;
-use yunta_protocol::methods::Method;
+use yunta_protocol::methods::{DiagnoseBundle, Method};
 use yunta_protocol::views::{
     DaemonStatusView, ExpectedRevision, ProviderStatusView, WorkflowCheckView,
 };
@@ -316,13 +321,144 @@ pub(super) async fn handle_doctor(
     ctx.format_output(Method::DaemonStatus, &daemon_val, None)
 }
 
+pub(super) async fn handle_diagnose(
+    ctx: &CommandCtx<'_>,
+    run: Option<String>,
+    output: Option<PathBuf>,
+) -> CliOutput {
+    let val = match ctx
+        .invoke(Method::DaemonDiagnose, json!({ "run_id": run }))
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return ctx.render_error(&err),
+    };
+    let Some(output_path) = output else {
+        return ctx.format_output(Method::DaemonDiagnose, &val, None);
+    };
+
+    let bundle: DiagnoseBundle = match serde_json::from_value(val.clone()) {
+        Ok(b) => b,
+        Err(err) => {
+            return CliOutput::err(
+                format!("yunta diagnose: invalid diagnostic payload from daemon: {err}\n"),
+                1,
+            );
+        }
+    };
+    if let Err(err) = write_diagnose_archive(&output_path, &bundle) {
+        return CliOutput::err(
+            format!(
+                "yunta diagnose: failed writing archive `{}`: {err}\n",
+                output_path.display()
+            ),
+            1,
+        );
+    }
+
+    if ctx.flags.json {
+        let out = json!({
+            "ok": true,
+            "output": output_path.display().to_string(),
+            "bundle": bundle,
+        });
+        let pretty = serde_json::to_string_pretty(&out).unwrap_or_default();
+        return CliOutput::ok(format!("{pretty}\n"));
+    }
+    CliOutput::ok(format!(
+        "wrote redacted diagnostic archive to {}\n",
+        output_path.display()
+    ))
+}
+
+fn write_diagnose_archive(dest: &Path, bundle: &DiagnoseBundle) -> std::io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let mut bundle_bytes = serde_json::to_vec_pretty(bundle).map_err(std::io::Error::other)?;
+    bundle_bytes.push(b'\n');
+    let config_bytes = bundle.config_redacted.as_bytes();
+    let log_text = if bundle.daemon_log_tail.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", bundle.daemon_log_tail.join("\n"))
+    };
+    let log_bytes = log_text.as_bytes();
+
+    let payload_files: [(&str, &[u8]); 3] = [
+        ("bundle.json", &bundle_bytes),
+        ("config.yaml", config_bytes),
+        ("daemon.log", log_bytes),
+    ];
+    let manifest_entries: Vec<Value> = payload_files
+        .iter()
+        .map(|(name, bytes)| {
+            let digest = const_hex::encode(Sha256::digest(bytes));
+            json!({
+                "path": name,
+                "sha256": digest,
+                "bytes": bytes.len(),
+            })
+        })
+        .collect();
+    let manifest = json!({
+        "schema": "yunta.diagnose.manifest",
+        "created_at": jiff::Timestamp::now().to_string(),
+        "files": manifest_entries,
+    });
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
+    manifest_bytes.push(b'\n');
+
+    let mut tmp_builder = tempfile::Builder::new();
+    tmp_builder.prefix(".yunta-diagnose.tmp.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp_builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let tmp = tmp_builder.tempfile_in(parent)?;
+    {
+        let file = tmp.as_file().try_clone()?;
+        let encoder = GzEncoder::new(file, Compression::default());
+        let mut tar_builder = tar::Builder::new(encoder);
+
+        append_bytes_entry(&mut tar_builder, "manifest.json", &manifest_bytes)?;
+        for (name, bytes) in payload_files {
+            append_bytes_entry(&mut tar_builder, name, bytes)?;
+        }
+
+        let encoder = tar_builder.into_inner()?;
+        let file = encoder.finish()?;
+        file.sync_all()?;
+    }
+    tmp.persist(dest).map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn append_bytes_entry<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    path: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+    header.set_mode(0o600);
+    header.set_mtime(0);
+    header.set_cksum();
+    builder.append_data(&mut header, path, bytes)
+}
+
 pub(super) async fn handle_daemon(ctx: &CommandCtx<'_>, action: DaemonAction) -> CliOutput {
     match action {
         DaemonAction::Status => ctx.exec(Method::DaemonStatus, json!({})).await,
         DaemonAction::Stop => ctx.exec(Method::DaemonStop, json!({})).await,
         DaemonAction::Restart => ctx.exec(Method::DaemonRestart, json!({})).await,
         #[cfg(unix)]
-        DaemonAction::Start(_) | DaemonAction::Install => CliOutput::err(
+        DaemonAction::Start(_) | DaemonAction::Install { .. } => CliOutput::err(
             "daemon start and install run locally via the `yunta` binary\n".into(),
             2,
         ),

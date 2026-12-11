@@ -488,8 +488,11 @@ impl SocketRpcTransport {
         if let Ok(mut set) = self.subscribed_topics.lock() {
             set.remove(topic);
         }
-        let client = self.get_or_connect(false).await?;
-        client.unsubscribe(topic).await.map(|_| ())
+        let existing = self.client.lock().await.clone();
+        if let Some(client) = existing.filter(|c| !c.is_closed()) {
+            client.unsubscribe(topic).await.map(|_| ())?;
+        }
+        Ok(())
     }
 }
 
@@ -501,6 +504,25 @@ impl commands::CliTransport for SocketRpcTransport {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
+    }
+
+    fn subscribe_topic<'a>(
+        &'a self,
+        topic: &'a str,
+        since_revision: Option<u64>,
+    ) -> BoxFuture<'a, Result<Option<broadcast::Receiver<RpcNotification>>, ProtocolError>> {
+        Box::pin(async move {
+            let rx = self.notifications_tx.subscribe();
+            self.subscribe_inner(topic, since_revision).await?;
+            Ok(Some(rx))
+        })
+    }
+
+    fn unsubscribe_topic<'a>(&'a self, topic: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // best-effort: release run follow subscription once the command finishes.
+            let _ = self.unsubscribe_inner(topic).await;
+        })
     }
 }
 

@@ -13,8 +13,11 @@ use yunta_protocol::views::{DecisionSummaryView, Page, PreflightReport, RunView}
 use super::{parse_note_address, CliOutput, CommandCtx};
 use crate::cli::{AskArg, CapArg, DecideArgs, EventsAction, EventsArgs, RunArgs};
 
-/// Polling cadence while following an active run via `yunta run` or `yunta status --follow`.
+/// Fallback polling cadence when the active transport does not support push subscriptions.
 const FOLLOW_POLL_INTERVAL_MS: u64 = 150;
+
+/// Safety resync timeout while awaiting daemon push notifications on a followed run.
+const FOLLOW_PUSH_RESYNC_MS: u64 = 2_000;
 
 pub(super) async fn handle_run(ctx: &CommandCtx<'_>, args: RunArgs) -> CliOutput {
     let mut inputs: BTreeMap<String, String> = BTreeMap::new();
@@ -148,6 +151,68 @@ async fn follow_until_settled(
     ctx: &CommandCtx<'_>,
     mut current: Value,
 ) -> Result<Value, ProtocolError> {
+    let Ok(initial_view) = serde_json::from_value::<RunView>(current.clone()) else {
+        return Ok(current);
+    };
+    if initial_view.status != RunStatus::Running {
+        return Ok(current);
+    }
+
+    let run_id = initial_view.id.as_str().to_string();
+    let topic = format!("run:{run_id}");
+    if let Ok(Some(mut rx)) = ctx
+        .transport
+        .subscribe_topic(&topic, Some(initial_view.revision))
+        .await
+    {
+        let settled = loop {
+            match tokio::time::timeout(Duration::from_millis(FOLLOW_PUSH_RESYNC_MS), rx.recv())
+                .await
+            {
+                Ok(Ok(notif)) => {
+                    if let Some(snapshot_val) = extract_run_topic_snapshot(&notif.params, &topic) {
+                        current = snapshot_val;
+                        let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
+                            break Some(Ok(current));
+                        };
+                        if view.status != RunStatus::Running {
+                            break Some(Ok(current));
+                        }
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {
+                    match ctx
+                        .invoke(Method::RunGet, json!({ "run_id": run_id }))
+                        .await
+                    {
+                        Ok(next) => {
+                            current = next;
+                            let Ok(view) = serde_json::from_value::<RunView>(current.clone())
+                            else {
+                                break Some(Ok(current));
+                            };
+                            if view.status != RunStatus::Running {
+                                break Some(Ok(current));
+                            }
+                        }
+                        Err(err) => break Some(Err(err)),
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    break None;
+                }
+            }
+        };
+        ctx.transport.unsubscribe_topic(&topic).await;
+        if let Some(done) = settled {
+            return done;
+        }
+        // Push channel closed before the run settled; resync once and fall through to polling.
+        current = ctx
+            .invoke(Method::RunGet, json!({ "run_id": run_id }))
+            .await?;
+    }
+
     loop {
         let Ok(view) = serde_json::from_value::<RunView>(current.clone()) else {
             return Ok(current);
@@ -160,6 +225,13 @@ async fn follow_until_settled(
             .invoke(Method::RunGet, json!({ "run_id": view.id.as_str() }))
             .await?;
     }
+}
+
+fn extract_run_topic_snapshot(params: &Value, expected_topic: &str) -> Option<Value> {
+    if params.get("topic").and_then(Value::as_str) != Some(expected_topic) {
+        return None;
+    }
+    params.get("change")?.get("snapshot").cloned()
 }
 
 pub(super) async fn handle_say(
@@ -487,34 +559,6 @@ pub fn open_in_system_browser(url: &str) {
     {
         return;
     }
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(trimmed);
-        c
-    };
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(trimmed);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        // Use `rundll32 url.dll,FileProtocolHandler` directly rather than `cmd /C start`
-        // so `&` query parameters in OAuth2 redirect URLs are never parsed by `cmd.exe`.
-        let mut c = std::process::Command::new("rundll32");
-        c.args(["url.dll,FileProtocolHandler", trimmed]);
-        c
-    };
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-    {
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        // best-effort: launching the system browser is advisory; the URL is always printed.
-        let _ = cmd.spawn();
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    drop(trimmed);
+    // best-effort: launching the system browser is advisory; the URL is always printed.
+    let _ = open::that_detached(parsed.as_str());
 }
