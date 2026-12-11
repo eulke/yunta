@@ -2,18 +2,260 @@
 //!
 //! Forbids `unsafe_code` and holds zero direct `wasm-bindgen`, `web-sys`, or
 //! `wasm-bindgen-futures` dependencies; `surco-web` owns the browser mount,
-//! VDOM patching, CSP HTML wrapper, and `wasm-bindgen` entrypoint.
-
-use surco_core::diagram::Diagram;
-use surco_core::{App, Boxes, Doc, Glyphs, Motion, Posture, View};
-use surco_web::{render_element, render_screen, Page};
-use yunta_ui::app::YuntaApp;
-use yunta_ui::editor::WorkflowEditorState;
+//! VDOM patching, CSP HTML wrapper, and `wasm-bindgen` entrypoint, while
+//! `yunta-client` (`browser` feature) executes same-origin `POST /rpc` calls and
+//! live `/ws` push subscriptions for [`WebPerformer`].
 
 #[cfg(target_arch = "wasm32")]
-use surco_core::NoopPerformer;
+use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc;
 
-surco_web::export_web_app!(YuntaApp::new_web(), NoopPerformer);
+use surco_core::diagram::Diagram;
+use surco_core::{App, Boxes, Doc, Glyphs, Mailbox, Motion, Performs, Posture, View};
+use surco_web::{render_element, render_screen, Page};
+use yunta_client::browser::BrowserClient;
+#[cfg(target_arch = "wasm32")]
+use yunta_client::core::ClientCore;
+#[cfg(target_arch = "wasm32")]
+use yunta_protocol::views::{RunView, RunViewSurface};
+use yunta_ui::app::YuntaApp;
+use yunta_ui::editor::WorkflowEditorState;
+#[cfg(target_arch = "wasm32")]
+use yunta_ui::intent::{decode_push_notification, PushOutcome};
+use yunta_ui::intent::{Effect, News};
+
+/// Browser [`Performs`] implementation wiring every [`Effect`] from [`YuntaApp`]
+/// to same-origin `POST /rpc` and live `/ws` push notifications (`runs`, `decisions`,
+/// `run:<id>`, `run:<id>/voice`) with revision-gap and reconnect catch-up.
+pub struct WebPerformer {
+    #[cfg(target_arch = "wasm32")]
+    client: Rc<RefCell<BrowserClient>>,
+    #[cfg(target_arch = "wasm32")]
+    core: Rc<RefCell<ClientCore>>,
+    #[cfg(target_arch = "wasm32")]
+    ws: Rc<RefCell<Option<yunta_client::browser::BrowserWsHandle>>>,
+}
+
+impl Default for WebPerformer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebPerformer {
+    /// Creates a new same-origin cookie-authenticated browser performer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_arch = "wasm32")]
+            client: Rc::new(RefCell::new(BrowserClient::new("", ""))),
+            #[cfg(target_arch = "wasm32")]
+            core: Rc::new(RefCell::new(ClientCore::new(
+                "yunta-web",
+                env!("CARGO_PKG_VERSION"),
+                RunViewSurface::Web,
+            ))),
+            #[cfg(target_arch = "wasm32")]
+            ws: Rc::new(RefCell::new(None)),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn fetch_run_catchup(
+        client: &Rc<RefCell<BrowserClient>>,
+        core: &Rc<RefCell<ClientCore>>,
+        ws_slot: &Rc<RefCell<Option<yunta_client::browser::BrowserWsHandle>>>,
+        mail: &Mailbox<News>,
+        run_id: &str,
+        fallback: Option<RunView>,
+    ) {
+        let params = serde_json::json!({ "run_id": run_id });
+        let prepared = client
+            .borrow_mut()
+            .prepare_call(yunta_protocol::methods::Method::RunGet.name(), &params);
+        match prepared {
+            Ok(req) => {
+                let core_c = Rc::clone(core);
+                let ws_c = Rc::clone(ws_slot);
+                let mail_c = mail.clone();
+                yunta_client::browser::fetch_rpc_async(req, move |res| {
+                    let fresh = res
+                        .ok()
+                        .and_then(|v| serde_json::from_value::<RunView>(v).ok());
+                    if let Some(run) = fresh {
+                        // best-effort: refresh revision baseline after gap/reconnect catch-up.
+                        let _ = core_c
+                            .borrow_mut()
+                            .record_revision(run.id.as_str(), run.revision);
+                        if let Some(ws) = ws_c.borrow().as_ref() {
+                            ws.record_run_revision(run.id.as_str(), run.revision);
+                        }
+                        // best-effort: deliver catch-up run snapshot into UI mailbox.
+                        let _ = mail_c.send(News::RunUpdated(run));
+                    } else if let Some(fb) = fallback {
+                        // best-effort: deliver fallback run snapshot if catch-up fetch failed.
+                        let _ = mail_c.send(News::RunUpdated(fb));
+                    }
+                });
+            }
+            Err(_) => {
+                if let Some(fb) = fallback {
+                    // best-effort: deliver fallback run snapshot when catch-up call cannot be framed.
+                    let _ = mail.send(News::RunUpdated(fb));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn ensure_ws(&mut self, news: &Mailbox<News>) {
+        if self.ws.borrow().is_some() {
+            return;
+        }
+        let mail_notif = news.clone();
+        let client_notif = Rc::clone(&self.client);
+        let core_notif = Rc::clone(&self.core);
+        let ws_notif = Rc::clone(&self.ws);
+
+        let mail_reconn = news.clone();
+        let client_reconn = Rc::clone(&self.client);
+        let core_reconn = Rc::clone(&self.core);
+        let ws_reconn = Rc::clone(&self.ws);
+
+        let handle = yunta_client::browser::BrowserWsHandle::connect(
+            vec!["runs".to_string(), "decisions".to_string()],
+            move |notif| {
+                let outcome = decode_push_notification(&mut core_notif.borrow_mut(), notif);
+                match outcome {
+                    Some(PushOutcome::Deliver(msg)) => {
+                        if let News::RunUpdated(ref run) = *msg {
+                            if let Some(ws) = ws_notif.borrow().as_ref() {
+                                ws.record_run_revision(run.id.as_str(), run.revision);
+                            }
+                        }
+                        // best-effort: deliver live WebSocket push into UI mailbox.
+                        let _ = mail_notif.send(*msg);
+                    }
+                    Some(PushOutcome::RefreshRun { run_id, fallback }) => {
+                        Self::fetch_run_catchup(
+                            &client_notif,
+                            &core_notif,
+                            &ws_notif,
+                            &mail_notif,
+                            run_id.as_str(),
+                            Some(*fallback),
+                        );
+                    }
+                    None => {}
+                }
+            },
+            move |watched_run| {
+                let list_effect = Effect::ListRuns { all: true };
+                let params = list_effect.to_rpc_params();
+                if let Ok(req) = client_reconn
+                    .borrow_mut()
+                    .prepare_call(list_effect.method().name(), &params)
+                {
+                    let mail_c = mail_reconn.clone();
+                    yunta_client::browser::fetch_rpc_async(req, move |res| {
+                        if let Ok(val) = res {
+                            // best-effort: deliver post-reconnect run list refresh into UI mailbox.
+                            let _ = mail_c.send(list_effect.decode_response(val));
+                        }
+                    });
+                }
+                if let Some(run_id) = watched_run {
+                    Self::fetch_run_catchup(
+                        &client_reconn,
+                        &core_reconn,
+                        &ws_reconn,
+                        &mail_reconn,
+                        &run_id,
+                        None,
+                    );
+                }
+            },
+        );
+        *self.ws.borrow_mut() = Some(handle);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn watch_run_if_targeted(&self, effect: &Effect) {
+        if let (Some(ws), Some(run_id)) = (self.ws.borrow().as_ref(), effect.target_run_id()) {
+            ws.watch_run(run_id.as_str());
+        }
+    }
+}
+
+impl Performs<YuntaApp> for WebPerformer {
+    #[cfg(target_arch = "wasm32")]
+    fn perform(&mut self, effect: Effect, news: &Mailbox<News>) {
+        self.ensure_ws(news);
+        self.watch_run_if_targeted(&effect);
+
+        let method = effect.method();
+        let params = effect.to_rpc_params();
+        let prepared = self
+            .client
+            .borrow_mut()
+            .prepare_call(method.name(), &params);
+        match prepared {
+            Ok(req) => {
+                let mail = news.clone();
+                let core_c = Rc::clone(&self.core);
+                let ws_c = Rc::clone(&self.ws);
+                yunta_client::browser::fetch_rpc_async(req, move |res| {
+                    let msg = match res {
+                        Ok(val) => {
+                            let decoded = effect.decode_response(val);
+                            match &decoded {
+                                News::RunStarted(run) => {
+                                    // best-effort: seed revision tracker on newly started run.
+                                    let _ = core_c
+                                        .borrow_mut()
+                                        .record_revision(run.id.as_str(), run.revision);
+                                    if let Some(ws) = ws_c.borrow().as_ref() {
+                                        ws.record_run_revision(run.id.as_str(), run.revision);
+                                        ws.watch_run(run.id.as_str());
+                                    }
+                                }
+                                News::RunLoaded(run) | News::DecisionResolved(run) => {
+                                    // best-effort: track revision of loaded run snapshot.
+                                    let _ = core_c
+                                        .borrow_mut()
+                                        .record_revision(run.id.as_str(), run.revision);
+                                    if let Some(ws) = ws_c.borrow().as_ref() {
+                                        ws.record_run_revision(run.id.as_str(), run.revision);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            decoded
+                        }
+                        Err(err) => News::Error(err),
+                    };
+                    // best-effort: deliver RPC response into UI mailbox.
+                    let _ = mail.send(msg);
+                });
+            }
+            Err(err) => {
+                // best-effort: report serialization error into UI mailbox.
+                let _ = news.send(News::Error(err));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn perform(&mut self, effect: Effect, _news: &Mailbox<News>) {
+        let mut client = BrowserClient::new("", "");
+        let params = effect.to_rpc_params();
+        // best-effort: validate framing on native hosts where no browser event loop runs.
+        let _ = client.prepare_call(effect.method().name(), &params);
+    }
+}
+
+surco_web::export_web_app!(YuntaApp::new_web(), WebPerformer::new());
 
 /// Renders the active screen of `app` as a standalone CSP-protected HTML5 page
 /// via [`surco_web::Page`].
@@ -44,6 +286,8 @@ pub fn render_fragua_drawing_html() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use yunta_domain::id::{DecisionId, NodePath, RunId, SessionId};
     use yunta_ui::stories::{all_screen_stories, seeded_app};
 
     #[test]
@@ -80,5 +324,89 @@ mod tests {
         assert!(html_a.contains("approve-plan"));
         assert!(html_a.contains("implement"));
         let _ = render_app_page(&seeded_app(), "Yunta", false);
+    }
+
+    #[test]
+    fn decode_push_notification_maps_run_gap_decisions_and_voice_frames() {
+        use yunta_client::core::ClientCore;
+        use yunta_protocol::rpc::RpcNotification;
+        use yunta_protocol::views::{DecisionSummaryView, RunViewSurface};
+        use yunta_ui::intent::{decode_push_notification, PushOutcome};
+
+        let mut core = ClientCore::new("yunta-web", "0.1.0", RunViewSurface::Web);
+        let app = seeded_app();
+        let run = app.runs[0].clone();
+        let run_notif = RpcNotification::new(
+            "subscription.event",
+            json!({
+                "topic": format!("run:{}", run.id),
+                "change": {
+                    "run_id": run.id,
+                    "revision": run.revision,
+                    "snapshot": run,
+                }
+            }),
+        );
+        assert!(matches!(
+            decode_push_notification(&mut core, run_notif),
+            Some(PushOutcome::Deliver(ref m)) if matches!(**m, News::RunUpdated(_))
+        ));
+
+        // Skipping ahead by > 1 revision triggers RefreshRun gap recovery.
+        let mut gapped = run.clone();
+        gapped.revision = run.revision + 3;
+        let gap_notif = RpcNotification::new(
+            "subscription.event",
+            json!({
+                "topic": format!("run:{}", gapped.id),
+                "change": {
+                    "run_id": gapped.id,
+                    "revision": gapped.revision,
+                    "snapshot": gapped,
+                }
+            }),
+        );
+        assert!(matches!(
+            decode_push_notification(&mut core, gap_notif),
+            Some(PushOutcome::RefreshRun { .. })
+        ));
+
+        let dec_id = DecisionId::example();
+        let summary = DecisionSummaryView {
+            id: dec_id,
+            node: NodePath::parse("approve-plan").unwrap(),
+            kind: yunta_domain::event::DecisionKind::Gate,
+            open: true,
+            resolved_option: None,
+            note_count: 0,
+            expires_at: None,
+        };
+        let dec_notif = RpcNotification::new(
+            "subscription.event",
+            json!({
+                "topic": "decisions",
+                "run_id": RunId::example(),
+                "decisions": [summary]
+            }),
+        );
+        assert!(matches!(
+            decode_push_notification(&mut core, dec_notif),
+            Some(PushOutcome::Deliver(ref m)) if matches!(**m, News::DecisionRequested { .. })
+        ));
+
+        let voice_notif = RpcNotification::new(
+            format!("run:{}/voice", RunId::example()),
+            json!({
+                "run_id": RunId::example(),
+                "session_id": SessionId::example(),
+                "seq": 1,
+                "kind": "voice",
+                "text": "checking tests"
+            }),
+        );
+        assert!(matches!(
+            decode_push_notification(&mut core, voice_notif),
+            Some(PushOutcome::Deliver(ref m)) if matches!(**m, News::VoiceReceived(_))
+        ));
     }
 }

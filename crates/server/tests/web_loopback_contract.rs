@@ -1,6 +1,5 @@
-//! Loopback web listener security contract: refuses foreign `Host` and `Origin`
-//! headers, serves strict CSP headers, enforces single-use `web` token redemption,
-//! and verifies workflow editor save + conflict text preservation.
+//! Loopback web listener security, WebSocket live subscription, on-demand
+//! lifecycle, and cross-project workflow save contract tests.
 
 #![allow(
     clippy::unwrap_used,
@@ -11,30 +10,30 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use yunta_domain::event::Surface;
 use yunta_domain::id::Timestamp;
 use yunta_engine::engine::{Clock, Engine};
 use yunta_forge::port::InMemoryForge;
 use yunta_protocol::methods::{Role, TokenCreateParams, TokenPurpose};
+use yunta_protocol::rpc::{RpcId, RpcRequest};
+use yunta_server::auth::AuthContext;
 use yunta_server::dispatch::Dispatcher;
 use yunta_server::http::RemoteServer;
+use yunta_server::ws::ws_accept_key;
 
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
 }
 
-#[tokio::test]
-async fn loopback_web_refuses_foreign_host_origin_and_reused_web_tokens() {
-    let tmp = TempDir::new().unwrap();
-    let project = tmp.path().join("project");
-    let person = tmp.path().join("person");
-    let data = tmp.path().join("data");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::create_dir_all(&person).unwrap();
-    std::fs::write(project.join("README.md"), "web\n").unwrap();
+fn setup_git_project(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("README.md"), "web\n").unwrap();
     for args in [
         &["init", "-b", "main"][..],
         &["config", "user.email", "test@yunta.invalid"][..],
@@ -43,12 +42,22 @@ async fn loopback_web_refuses_foreign_host_origin_and_reused_web_tokens() {
         &["commit", "-m", "init"][..],
     ] {
         let st = std::process::Command::new("git")
-            .current_dir(&project)
+            .current_dir(dir)
             .args(args)
             .status()
             .unwrap();
         assert!(st.success());
     }
+}
+
+#[tokio::test]
+async fn loopback_web_enforces_host_origin_csp_cookie_and_single_use_tokens() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project(&project);
+    std::fs::create_dir_all(&person).unwrap();
 
     let forge = Arc::new(InMemoryForge::new());
     let engine =
@@ -64,7 +73,7 @@ async fn loopback_web_refuses_foreign_host_origin_and_reused_web_tokens() {
     let addr = srv.local_addr();
 
     // 1. Foreign Host header must be refused with 403 Forbidden.
-    let (st_host, _) = send_req(
+    let (st_host, _, _) = send_req(
         addr,
         "GET / HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
     )
@@ -72,7 +81,7 @@ async fn loopback_web_refuses_foreign_host_origin_and_reused_web_tokens() {
     assert_eq!(st_host, 403);
 
     // 2. Foreign Origin header must be refused with 403 Forbidden.
-    let (st_origin, _) = send_req(
+    let (st_origin, _, _) = send_req(
         addr,
         &format!(
             "GET / HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
@@ -81,46 +90,810 @@ async fn loopback_web_refuses_foreign_host_origin_and_reused_web_tokens() {
     .await;
     assert_eq!(st_origin, 403);
 
-    // 3. Valid loopback Host returns 200 OK with strict Content-Security-Policy.
-    let (st_ok, headers_ok) = send_req(
+    // 3. Valid loopback Host returns 200 OK with strict CSP naming exact ws://{addr}.
+    let (st_ok, headers_ok, _) = send_req(
         addr,
         &format!("GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
     )
     .await;
     assert_eq!(st_ok, 200);
+    let csp_lower = headers_ok.to_ascii_lowercase();
     assert!(
-        headers_ok
-            .to_ascii_lowercase()
-            .contains("content-security-policy: default-src 'none'"),
+        csp_lower.contains("content-security-policy: default-src 'none'"),
         "expected strict CSP header, got:\n{headers_ok}"
     );
+    assert!(
+        csp_lower.contains(&format!("connect-src 'self' ws://{addr}")),
+        "expected explicit ws:// connect-src in CSP, got:\n{headers_ok}"
+    );
 
-    // 4. Single-use `web` token works once and fails on second redemption (401).
+    // 4. Single-use `web` token redirects 303 with HttpOnly SameSite=Strict cookie; second use fails 401.
     let web_tok = disp
         .tokens()
+        .create_with_locality(
+            &TokenCreateParams {
+                name: "open-once".into(),
+                role: Role::Admin,
+                project: None,
+                purpose: TokenPurpose::Web,
+                expires_at_ms: None,
+            },
+            true,
+        )
+        .unwrap()
+        .token;
+    let first_req = format!(
+        "GET /?t={web_tok}&next=/work HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    let (st1, headers1, _) = send_req(addr, &first_req).await;
+    assert_eq!(st1, 303, "first single-use web token must redirect 303");
+    assert!(
+        headers1.contains("Location: /work"),
+        "expected safe next redirect, got:\n{headers1}"
+    );
+    assert!(
+        headers1.contains("HttpOnly; SameSite=Strict; Path=/"),
+        "expected HttpOnly SameSite=Strict cookie, got:\n{headers1}"
+    );
+    let cookie_pair = extract_set_cookie(&headers1).expect("Set-Cookie header present");
+
+    let (st2, _, _) = send_req(addr, &first_req).await;
+    assert_eq!(st2, 401, "second single-use web token redemption must fail");
+
+    // 5. Cookie-authenticated POST /rpc requires exact matching Origin (blocks CSRF).
+    let rpc_body = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "daemon.status",
+        "params": {}
+    }))
+    .unwrap();
+    let rpc_no_origin = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie_pair}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+        rpc_body.len()
+    );
+    let (st_csrf, _, _) = send_req(addr, &rpc_no_origin).await;
+    assert_eq!(
+        st_csrf, 403,
+        "cookie POST /rpc without Origin must be refused"
+    );
+
+    let rpc_with_origin = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie_pair}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+        rpc_body.len()
+    );
+    let (st_rpc, _, body_rpc) = send_req(addr, &rpc_with_origin).await;
+    assert_eq!(
+        st_rpc, 200,
+        "cookie POST /rpc with matching Origin must succeed"
+    );
+    let rpc_json: serde_json::Value = serde_json::from_slice(&body_rpc).unwrap();
+    assert!(
+        rpc_json.get("result").is_some(),
+        "expected RPC result: {rpc_json}"
+    );
+
+    // 6. Real RFC 6455 WebSocket upgrade + initialize + subscribe + live push on /ws.
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
+    // Foreign Origin on /ws must be refused 403.
+    let (st_ws_bad, _, _) = send_req(
+        addr,
+        &format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie_pair}\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_ws_bad, 403);
+
+    // Valid cookie + matching Origin upgrades to 101 Switching Protocols.
+    let mut ws = TcpStream::connect(addr).await.unwrap();
+    let upgrade_req = format!(
+        "GET /ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie_pair}\r\n\r\n"
+    );
+    ws.write_all(upgrade_req.as_bytes()).await.unwrap();
+    ws.flush().await.unwrap();
+
+    let mut ws_reader = BufReader::new(ws);
+    let mut status_line = String::new();
+    ws_reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got {status_line}"
+    );
+    let mut ws_headers = String::new();
+    loop {
+        let mut line = String::new();
+        ws_reader.read_line(&mut line).await.unwrap();
+        if line.trim().is_empty() {
+            break;
+        }
+        ws_headers.push_str(&line);
+    }
+    let expected_accept = ws_accept_key(ws_key);
+    assert!(
+        ws_headers.contains(&format!("Sec-WebSocket-Accept: {expected_accept}")),
+        "expected RFC 6455 Sec-WebSocket-Accept {expected_accept}, got:\n{ws_headers}"
+    );
+
+    // Send masked JSON-RPC `initialize` frame over WebSocket.
+    let init_frame = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "initialize",
+        "params": {
+            "protocol_version": 1,
+            "client_name": "yunta-web",
+            "client_version": "0.1.0",
+            "surface": "web"
+        }
+    }))
+    .unwrap();
+    write_masked_ws_text(ws_reader.get_mut(), &init_frame).await;
+    let init_resp_raw = read_server_ws_text(&mut ws_reader).await;
+    let init_resp: serde_json::Value = serde_json::from_slice(&init_resp_raw).unwrap();
+    let caps = init_resp["result"]["capabilities"].as_array().unwrap();
+    assert!(
+        caps.iter().any(|c| c.as_str() == Some("web")),
+        "expected `web` capability in initialize response: {init_resp}"
+    );
+
+    // Subscribe to `runs` and verify a newly published run arrives live over WebSocket.
+    let sub_frame = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "subscribe",
+        "params": { "topic": "runs" }
+    }))
+    .unwrap();
+    write_masked_ws_text(ws_reader.get_mut(), &sub_frame).await;
+    let sub_resp_raw = read_server_ws_text(&mut ws_reader).await;
+    let sub_resp: serde_json::Value = serde_json::from_slice(&sub_resp_raw).unwrap();
+    assert_eq!(sub_resp["result"]["topic"], "runs");
+
+    // Save a minimal workflow and start a run via dispatcher; WS must receive live push.
+    let wf_yaml = "version: 1\ndescription: ws smoke\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  step1:\n    kind: gate\n    options:\n      - id: ok\n        label: ok\n";
+    let save_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(12),
+                "workflow.save",
+                json!({
+                    "name": "ws-smoke",
+                    "place": yunta_protocol::views::WorkflowPlace::Project,
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(save_resp.error.is_none(), "save failed: {save_resp:?}");
+
+    let start_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(13),
+                "run.start",
+                json!({ "workflow": "ws-smoke" }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(
+        start_resp.error.is_none(),
+        "run.start failed: {start_resp:?}"
+    );
+
+    let pushed_raw =
+        tokio::time::timeout(Duration::from_secs(3), read_server_ws_text(&mut ws_reader))
+            .await
+            .expect("timed out waiting for live WS push");
+    let pushed: serde_json::Value = serde_json::from_slice(&pushed_raw).unwrap();
+    assert_eq!(pushed["method"], "subscription.event");
+    assert!(
+        pushed["params"]["topic"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("run:"),
+        "expected run change notification over WS, got: {pushed}"
+    );
+
+    drop(ws_reader);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn on_demand_local_web_starts_on_token_create_and_closes_when_idle() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let other_project = tmp.path().join("other-project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project(&project);
+    setup_git_project(&other_project);
+    std::fs::create_dir_all(&person).unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine =
+        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let disp = Arc::new(Dispatcher::new(
+        engine,
+        data.join("daemon.sock"),
+        "local-person".into(),
+    ));
+    disp.attach_self(&disp);
+    // Keep idle expiry short so the reaper closes the loopback listener quickly in tests.
+    disp.web_sessions().set_idle_timeout_ms(80);
+
+    // 0. Before `yunta open` (`token.create { purpose: "web" }`), NO loopback web listener exists.
+    assert!(disp.local_web_addr().is_none());
+
+    // Remote callers MUST NOT be able to mint a local `web` token.
+    let remote_auth = AuthContext {
+        actor_id: "remote-admin".into(),
+        role: Role::Admin,
+        project: None,
+        remote: true,
+    };
+    let denied = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "token.create",
+                json!({ "name": "nope", "role": "admin", "purpose": "web" }),
+            ),
+            Surface::Cli,
+            &remote_auth,
+        )
+        .await;
+    assert!(denied.error.is_some(), "remote web token must be denied");
+    assert!(disp.local_web_addr().is_none());
+
+    // Local `token.create { purpose: "web" }` starts the loopback listener and returns `web_url`.
+    let created_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(2),
+                "token.create",
+                json!({ "name": "web-open", "role": "admin", "purpose": "web" }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(
+        created_resp.error.is_none(),
+        "local token.create failed: {created_resp:?}"
+    );
+    let web_url = created_resp.result.unwrap()["web_url"]
+        .as_str()
+        .expect("local web_url must be populated")
+        .to_string();
+    let web_addr = disp.local_web_addr().expect("loopback web listener bound");
+    assert!(web_url.starts_with(&format!("http://{web_addr}/?t=")));
+
+    // Unauthenticated GET /today on LocalWeb must return 401 instructing `yunta open`.
+    let (st_unauth, _, body_unauth) = send_req(
+        web_addr,
+        &format!("GET /today HTTP/1.1\r\nHost: {web_addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_unauth, 401);
+    assert!(
+        String::from_utf8_lossy(&body_unauth).contains("yunta open"),
+        "expected expired-session prompt"
+    );
+
+    // Wrong port in Host must be refused 403.
+    let wrong_port = web_addr.port().wrapping_add(1).max(1);
+    let (st_wrong_port, _, _) = send_req(
+        web_addr,
+        &format!(
+            "GET /today HTTP/1.1\r\nHost: 127.0.0.1:{wrong_port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_wrong_port, 403);
+
+    // Redeem the single-use URL with `&next=/runs/run_demo`.
+    let path_and_query = web_url.strip_prefix(&format!("http://{web_addr}")).unwrap();
+    let (st_redeem, hdr_redeem, _) = send_req(
+        web_addr,
+        &format!(
+            "GET {path_and_query}&next=/runs/run_demo HTTP/1.1\r\nHost: {web_addr}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_redeem, 303);
+    assert!(hdr_redeem.contains("Location: /runs/run_demo"));
+    let cookie = extract_set_cookie(&hdr_redeem).expect("session cookie set");
+
+    // Authenticated GET /runs/run_demo succeeds with 200 OK and strict CSP.
+    let (st_page, hdr_page, _) = send_req(
+        web_addr,
+        &format!(
+            "GET /runs/run_demo HTTP/1.1\r\nHost: {web_addr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_page, 200);
+    assert!(
+        hdr_page
+            .to_ascii_lowercase()
+            .contains(&format!("connect-src 'self' ws://{web_addr}")),
+        "missing exact ws:// CSP on LocalWeb:\n{hdr_page}"
+    );
+
+    // Register another project and verify `workflow.save` + `workflow.get` with `other_project`.
+    let add_proj = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(3),
+                "project.add",
+                json!({ "name": "beta", "path": other_project.display().to_string() }),
+            ),
+            Surface::Web,
+        )
+        .await;
+    assert!(add_proj.error.is_none());
+    let save_other = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(4),
+                "workflow.save",
+                json!({
+                    "name": "cross",
+                    "place": yunta_protocol::views::WorkflowPlace::OtherProject { project: "beta".into() },
+                    "source": "version: 1\ndescription: cross\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  a:\n    kind: gate\n    options:\n      - id: go\n        label: go\n",
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Web,
+        )
+        .await;
+    assert!(
+        save_other.error.is_none(),
+        "other_project save failed: {save_other:?}"
+    );
+    assert!(other_project.join(".yunta/workflows/cross.yaml").is_file());
+
+    // Wait reactively for the idle reaper to close the loopback listener after the 80ms session timeout.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            if disp.local_web_addr().is_none() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "expected loopback web listener to auto-close after session idle timeout"
+    );
+    assert!(
+        TcpStream::connect(web_addr).await.is_err(),
+        "loopback port must refuse connections after idle close"
+    );
+}
+
+#[tokio::test]
+async fn local_web_enforces_purpose_separation_csrf_headers_ws_masking_and_remote_other_project_scope(
+) {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let other_project = tmp.path().join("other-project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project(&project);
+    setup_git_project(&other_project);
+    std::fs::create_dir_all(&person).unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine =
+        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let disp = Arc::new(Dispatcher::new(
+        engine,
+        data.join("daemon.sock"),
+        "local-person".into(),
+    ));
+    disp.attach_self(&disp);
+
+    // 1. `token.create { purpose: "web" }` rejects expires_at_ms beyond the 60s lifetime cap.
+    let far_future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        + 3_600_000;
+    let ttl_err = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(1),
+                "token.create",
+                json!({
+                    "name": "too-long",
+                    "role": "admin",
+                    "purpose": "web",
+                    "expires_at_ms": far_future
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert_eq!(
+        ttl_err.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::Invalid.json_rpc_code()),
+        "web token TTL beyond 60s must be rejected: {ttl_err:?}"
+    );
+
+    // 2. Mint a real local `web` token AND a `service` token.
+    let web_resp = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(2),
+                "token.create",
+                json!({ "name": "web-open", "role": "admin", "purpose": "web" }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    let web_tok = web_resp.result.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let web_addr = disp.local_web_addr().expect("local web bound");
+
+    let svc_tok = disp
+        .tokens()
         .create(&TokenCreateParams {
-            name: "open-once".into(),
-            role: Role::Approver,
+            name: "svc-api".into(),
+            role: Role::Admin,
             project: None,
-            purpose: TokenPurpose::Web,
+            purpose: TokenPurpose::Service,
             expires_at_ms: None,
         })
         .unwrap()
         .token;
-    let first_req =
-        format!("GET /?token={web_tok} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
-    let (st1, _) = send_req(addr, &first_req).await;
-    assert_eq!(
-        st1, 200,
-        "first single-use web token redemption must succeed"
-    );
-    let (st2, _) = send_req(addr, &first_req).await;
-    assert_eq!(st2, 401, "second single-use web token redemption must fail");
 
-    srv.stop().await;
+    // 3. `service` token MUST NOT be redeemable at `GET /?t=`.
+    let (st_svc_web, _, _) = send_req(
+        web_addr,
+        &format!("GET /?t={svc_tok} HTTP/1.1\r\nHost: {web_addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_svc_web, 401, "service token must not mint web cookie");
+
+    // 4. `web` token MUST NOT work as `Authorization: Bearer` on `POST /rpc`.
+    let rpc_body = r#"{"jsonrpc":"2.0","id":1,"method":"daemon.status","params":{}}"#;
+    let (st_web_bearer, _, _) = send_req(
+        web_addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: {web_addr}\r\nOrigin: http://{web_addr}\r\nAuthorization: Bearer {web_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+            rpc_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(st_web_bearer, 401, "web token must not work as Bearer");
+
+    // 5. Duplicate Host header returns 400; bad Host on unknown 404 route returns 403.
+    let (st_dup_host, _, _) = send_req(
+        web_addr,
+        &format!(
+            "GET /today HTTP/1.1\r\nHost: {web_addr}\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(st_dup_host, 400);
+    let (st_404_bad_host, _, _) = send_req(
+        web_addr,
+        "GET /no-such-asset.xyz HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_404_bad_host, 403);
+
+    // 6. Redeeming `GET /work?t=<tok>` without `&next=` preserves `/work`!
+    let (st_redeem, hdr_redeem, _) = send_req(
+        web_addr,
+        &format!("GET /work?t={web_tok} HTTP/1.1\r\nHost: {web_addr}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(st_redeem, 303);
+    assert!(
+        hdr_redeem.contains("Location: /work"),
+        "expected /work redirect, got:\n{hdr_redeem}"
+    );
+    let cookie = extract_set_cookie(&hdr_redeem).expect("session cookie set");
+
+    // 7. Cookie CSRF on LocalWeb `POST /rpc`: cross-origin or missing Origin -> 403; same-origin -> 200.
+    let (st_csrf_evil, _, _) = send_req(
+        web_addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: {web_addr}\r\nOrigin: https://evil.example\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+            rpc_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(st_csrf_evil, 403);
+    let (st_csrf_missing, _, _) = send_req(
+        web_addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: {web_addr}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+            rpc_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(st_csrf_missing, 403);
+    let (st_rpc_ok, _, body_rpc_ok) = send_req(
+        web_addr,
+        &format!(
+            "POST /rpc HTTP/1.1\r\nHost: {web_addr}\r\nOrigin: http://{web_addr}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
+            rpc_body.len()
+        ),
+    )
+    .await;
+    assert_eq!(st_rpc_ok, 200);
+    assert!(String::from_utf8_lossy(&body_rpc_ok).contains("\"result\""));
+
+    // 8. Live `/ws` on LocalWeb: valid masked RPC succeeds, then unmasked client frame is closed (0x88).
+    let mut ws_stream = TcpStream::connect(web_addr).await.unwrap();
+    let ws_req = format!(
+        "GET /ws HTTP/1.1\r\nHost: {web_addr}\r\nOrigin: http://{web_addr}\r\nCookie: {cookie}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws_stream.write_all(ws_req.as_bytes()).await.unwrap();
+    ws_stream.flush().await.unwrap();
+    let mut ws_reader = BufReader::new(ws_stream);
+    let mut upgrade_hdr = String::new();
+    loop {
+        let mut line = String::new();
+        ws_reader.read_line(&mut line).await.unwrap();
+        upgrade_hdr.push_str(&line);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    assert!(upgrade_hdr.starts_with("HTTP/1.1 101"));
+    write_masked_ws_text(
+        ws_reader.get_mut(),
+        br#"{"jsonrpc":"2.0","id":10,"method":"subscribe","params":{"topic":"runs"}}"#,
+    )
+    .await;
+    let sub_resp_raw = read_server_ws_text(&mut ws_reader).await;
+    let sub_resp: serde_json::Value = serde_json::from_slice(&sub_resp_raw).unwrap();
+    assert_eq!(sub_resp["result"]["topic"], "runs");
+
+    // Send an UNMASKED client text frame (RFC 6455 protocol violation) -> server must send Close (opcode 0x8).
+    let unmasked = [0x81u8, 0x02, b'h', b'i'];
+    ws_reader.get_mut().write_all(&unmasked).await.unwrap();
+    ws_reader.get_mut().flush().await.unwrap();
+    let mut close_head = [0u8; 2];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        ws_reader.read_exact(&mut close_head),
+    )
+    .await
+    .expect("expected Close frame after unmasked client frame")
+    .expect("read Close header");
+    assert_eq!(
+        close_head[0] & 0x0F,
+        0x08,
+        "expected WS Close opcode (0x08), got {:#x}",
+        close_head[0]
+    );
+    drop(ws_reader);
+
+    // 9. Remote `workflow.save` for `OtherProject` validates project existence & auth.project scope.
+    let wf_yaml = "version: 1\ndescription: scoped\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  a:\n    kind: gate\n    options:\n      - id: ok\n        label: ok\n";
+    let remote_admin = AuthContext {
+        actor_id: "remote-admin".into(),
+        role: Role::Admin,
+        project: Some("alpha".into()),
+        remote: true,
+    };
+    let missing_proj = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(20),
+                "workflow.save",
+                json!({
+                    "name": "scoped-wf",
+                    "place": yunta_protocol::views::WorkflowPlace::OtherProject { project: "nonexistent".into() },
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Web,
+            &remote_admin,
+        )
+        .await;
+    assert_eq!(
+        missing_proj.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::NotFound.json_rpc_code())
+    );
+
+    let add_proj = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(21),
+                "project.add",
+                json!({ "name": "beta", "path": other_project.display().to_string() }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(add_proj.error.is_none());
+
+    let wrong_scope = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(22),
+                "workflow.save",
+                json!({
+                    "name": "scoped-wf",
+                    "place": yunta_protocol::views::WorkflowPlace::OtherProject { project: "beta".into() },
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Web,
+            &remote_admin,
+        )
+        .await;
+    assert_eq!(
+        wrong_scope.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::Forbidden.json_rpc_code()),
+        "remote actor scoped to `alpha` must be refused on `beta`: {wrong_scope:?}"
+    );
+
+    // 10. Remote `workflow.get` enforces `auth.project` scope on `OtherProject` and refuses `Person` layer.
+    let save_beta_local = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(23),
+                "workflow.save",
+                json!({
+                    "name": "beta-secret",
+                    "place": yunta_protocol::views::WorkflowPlace::OtherProject { project: "beta".into() },
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(save_beta_local.error.is_none());
+
+    let save_person_local = disp
+        .handle(
+            RpcRequest::new(
+                RpcId::Number(24),
+                "workflow.save",
+                json!({
+                    "name": "host-personal",
+                    "place": yunta_protocol::views::WorkflowPlace::Person,
+                    "source": wf_yaml,
+                    "expected": yunta_protocol::views::ExpectedRevision::Absent
+                }),
+            ),
+            Surface::Cli,
+        )
+        .await;
+    assert!(save_person_local.error.is_none());
+
+    let remote_get_other = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(25),
+                "workflow.get",
+                json!({
+                    "name": "beta-secret",
+                    "place": yunta_protocol::views::WorkflowPlace::OtherProject { project: "beta".into() }
+                }),
+            ),
+            Surface::Web,
+            &remote_admin,
+        )
+        .await;
+    assert_eq!(
+        remote_get_other.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::Forbidden.json_rpc_code()),
+        "remote actor scoped to `alpha` must not read `beta` workflows: {remote_get_other:?}"
+    );
+
+    let remote_get_person_explicit = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(26),
+                "workflow.get",
+                json!({
+                    "name": "host-personal",
+                    "place": yunta_protocol::views::WorkflowPlace::Person
+                }),
+            ),
+            Surface::Web,
+            &remote_admin,
+        )
+        .await;
+    assert_eq!(
+        remote_get_person_explicit.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::Refused.json_rpc_code()),
+        "remote workflow.get on Person place must be refused: {remote_get_person_explicit:?}"
+    );
+
+    let remote_get_person_implicit = disp
+        .handle_with_auth(
+            RpcRequest::new(
+                RpcId::Number(27),
+                "workflow.get",
+                json!({
+                    "name": "host-personal",
+                    "place": null
+                }),
+            ),
+            Surface::Web,
+            &remote_admin,
+        )
+        .await;
+    assert_eq!(
+        remote_get_person_implicit.error.as_ref().map(|e| e.code),
+        Some(yunta_protocol::error::ErrorCode::NotFound.json_rpc_code()),
+        "remote workflow.get with place=null must never expose server host personal layer: {remote_get_person_implicit:?}"
+    );
 }
 
-async fn send_req(addr: SocketAddr, raw: &str) -> (u16, String) {
+fn extract_set_cookie(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("set-cookie") {
+                return v.trim().split(';').next().map(|s| s.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn write_masked_ws_text(stream: &mut TcpStream, payload: &[u8]) {
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x81); // FIN | Text
+    if payload.len() < 126 {
+        frame.push(0x80 | (payload.len() as u8));
+    } else {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (idx, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[idx % 4]);
+    }
+    stream.write_all(&frame).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+async fn read_server_ws_text(reader: &mut BufReader<TcpStream>) -> Vec<u8> {
+    let mut head = [0u8; 2];
+    reader.read_exact(&mut head).await.unwrap();
+    assert_eq!(head[0] & 0x0F, 0x01, "expected text frame");
+    assert_eq!(head[1] & 0x80, 0, "server frames must be unmasked");
+    let len_code = head[1] & 0x7F;
+    let len = match len_code {
+        0..=125 => usize::from(len_code),
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).await.unwrap();
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).await.unwrap();
+            usize::try_from(u64::from_be_bytes(ext)).unwrap()
+        }
+        _ => unreachable!(),
+    };
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await.unwrap();
+    payload
+}
+
+async fn send_req(addr: SocketAddr, raw: &str) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(raw.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
@@ -148,9 +921,9 @@ async fn send_req(addr: SocketAddr, raw: &str) -> (u16, String) {
         }
         headers.push_str(&line);
     }
+    let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        let mut discard = vec![0u8; content_len];
-        let _ = reader.read_exact(&mut discard).await;
+        let _ = reader.read_exact(&mut body).await;
     }
-    (status, headers)
+    (status, headers, body)
 }

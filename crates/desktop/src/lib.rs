@@ -16,13 +16,7 @@ use surco_desktop::{Menu, MenuItem, Tray, TrayAction, TrayItem, Window, WindowGe
 use yunta_client::http::HttpClient;
 use yunta_domain::event::Surface;
 use yunta_protocol::error::ProtocolError;
-use yunta_protocol::methods::{
-    KnowledgeSourcesResult, Method, PolicyStatusView, WorkflowSaveResult,
-};
-use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionView, Page, ProviderStatusView, RunView,
-    WorkflowSourceView, WorkflowSummaryView,
-};
+use yunta_protocol::methods::Method;
 use yunta_ui::app::YuntaApp;
 use yunta_ui::desktop_state::DesktopContinuityState;
 use yunta_ui::intent::{Effect, News};
@@ -294,165 +288,10 @@ impl<T: DesktopTransport + 'static> Performs<YuntaApp> for DesktopPerformer<T> {
 /// Executes one [`Effect`] against `transport` and decodes the protocol response into [`News`].
 pub async fn execute_desktop_effect(transport: &dyn DesktopTransport, effect: Effect) -> News {
     let method = effect.method();
-    match effect {
-        Effect::ListRuns { all } => match transport.invoke(method, json!({ "all": all })).await {
-            Ok(val) => decode_news::<Page<RunView>>(val, |p| News::RunsLoaded(p.items)),
-            Err(e) => News::Error(e),
-        },
-        Effect::ListWorkflows => match transport.invoke(method, json!({})).await {
-            Ok(val) => {
-                decode_news::<Page<WorkflowSummaryView>>(val, |p| News::WorkflowsLoaded(p.items))
-            }
-            Err(e) => News::Error(e),
-        },
-        Effect::GetWorkflow { name } => match transport
-            .invoke(method, json!({ "name": name, "place": null }))
-            .await
-        {
-            Ok(val) => decode_news::<WorkflowSourceView>(val, News::WorkflowLoaded),
-            Err(e) => News::Error(e),
-        },
-        Effect::GetRun { run_id } => {
-            match transport.invoke(method, json!({ "run_id": run_id })).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::StartRun(req) => {
-            let params = serde_json::to_value(req).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunStarted),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GetDecision(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<DecisionView>(val, News::DecisionLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::LeaveNote(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<DecisionView>(val, News::NoteSaved),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::ResolveDecision(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::DecisionResolved),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::SteerSession(p) => {
-            let run_id = p.run_id.clone();
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(_) => News::SessionSteered {
-                    run_id,
-                    interrupted: false,
-                },
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::InterruptSession(p) => {
-            let run_id = p.run_id.clone();
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(_) => News::SessionSteered {
-                    run_id,
-                    interrupted: true,
-                },
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GrantRun(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::StopRun { run_id } | Effect::CloseRun { run_id } | Effect::SyncRun { run_id } => {
-            match transport.invoke(method, json!({ "run_id": run_id })).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::ResumeRun(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<RunView>(val, News::RunLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GetDaemonStatus => match transport.invoke(method, json!({})).await {
-            Ok(val) => decode_news::<DaemonStatusView>(val, News::DaemonStatusLoaded),
-            Err(e) => News::Error(e),
-        },
-        Effect::GetProviderStatus => match transport.invoke(method, json!({})).await {
-            Ok(val) => decode_news::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded),
-            Err(e) => News::Error(e),
-        },
-        Effect::GetConfig { scope } => {
-            let scope_name = scope.unwrap_or_else(|| "project".to_string());
-            match transport
-                .invoke(method, json!({ "scope": scope_name }))
-                .await
-            {
-                Ok(val) => decode_news::<ConfigSourceView>(val, News::ConfigLoaded),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::SaveWorkflow(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => decode_news::<WorkflowSaveResult>(val, News::WorkflowSaved),
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::SaveConfig(p) => {
-            let scope = p.scope.clone();
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(_) => News::ConfigSaved { scope },
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::GetPolicyStatus => match transport.invoke(method, json!({})).await {
-            Ok(val) => {
-                decode_news::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
-            }
-            Err(e) => News::Error(e),
-        },
-        Effect::SavePolicy(p) => {
-            let params = serde_json::to_value(p).unwrap_or_else(|_| json!({}));
-            match transport.invoke(method, params).await {
-                Ok(val) => {
-                    decode_news::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
-                }
-                Err(e) => News::Error(e),
-            }
-        }
-        Effect::ListKnowledgeSources => match transport.invoke(method, json!({})).await {
-            Ok(val) => decode_news::<KnowledgeSourcesResult>(val, |r| {
-                News::KnowledgeSourcesLoaded(r.sources)
-            }),
-            Err(e) => News::Error(e),
-        },
-    }
-}
-
-fn decode_news<T: serde::de::DeserializeOwned>(val: Value, wrap: impl FnOnce(T) -> News) -> News {
-    match serde_json::from_value::<T>(val) {
-        Ok(parsed) => wrap(parsed),
-        Err(err) => News::Error(ProtocolError::new(
-            yunta_protocol::error::ErrorCode::Internal,
-            Some("decode"),
-            err.to_string(),
-        )),
+    let params = effect.to_rpc_params();
+    match transport.invoke(method, params).await {
+        Ok(val) => effect.decode_response(val),
+        Err(e) => News::Error(e),
     }
 }
 

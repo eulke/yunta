@@ -3,18 +3,32 @@
 //!
 //! Every [`Effect`] corresponds to exactly one protocol [`Method`] so an
 //! automated unit test verifies that no UI intent bypasses the protocol.
+//! Shared JSON parameter encoding (`to_rpc_params`) and response decoding
+//! (`decode_response`) live here so Terminal, Web, and Desktop hosts execute
+//! every effect identically with zero duplicated match tables.
 
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use yunta_client::core::ClientCore;
 use yunta_domain::id::{DecisionId, RunId};
+use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::KnowledgeSourceSpec;
-use yunta_protocol::error::ProtocolError;
+use yunta_domain::learning::LearningProposal;
+use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    ConfigSaveParams, DecisionGetParams, DecisionNoteParams, DecisionResolveParams, Method,
-    PolicySaveParams, PolicyStatusView, RunGrantParams, RunRequest, RunResumeParams,
-    SessionMessageParams, WorkflowSaveParams, WorkflowSaveResult,
+    ConfigSaveParams, DecisionGetParams, DecisionNoteParams, DecisionResolveParams,
+    InitiativeListResult, KnowledgeGetParams, KnowledgeGetResult, KnowledgeSearchHit,
+    KnowledgeSearchParams, KnowledgeSearchResult, KnowledgeSourcesResult, KnowledgeSyncParams,
+    KnowledgeSyncResult, LearningDismissParams, LearningProposalsResult, MergeQueueStatusParams,
+    MergeQueueStatusView, Method, MetricsFlakyResult, PolicySaveParams, PolicyStatusView,
+    RunGrantParams, RunRequest, RunResumeParams, SessionMessageParams, WorkflowSaveParams,
+    WorkflowSaveResult,
 };
+use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{
-    ConfigSourceView, DaemonStatusView, DecisionView, ProviderStatusView, RunView, VoiceMessage,
-    WorkflowSourceView, WorkflowSummaryView,
+    ConfigSourceView, DaemonStatusView, DecisionSummaryView, DecisionView, Page,
+    ProviderStatusView, RunChange, RunView, VoiceMessage, WorkflowSourceView, WorkflowSummaryView,
 };
 
 /// Declarative side-effect request emitted by [`crate::app::YuntaApp`].
@@ -43,6 +57,16 @@ pub enum Effect {
     GetPolicyStatus,
     SavePolicy(PolicySaveParams),
     ListKnowledgeSources,
+    GetMetricsSummary,
+    GetMetricsFlaky,
+    SearchKnowledge(KnowledgeSearchParams),
+    GetKnowledge(KnowledgeGetParams),
+    SyncKnowledge(KnowledgeSyncParams),
+    ListLearningProposals,
+    DismissLearningProposal(LearningDismissParams),
+    GetMergeQueueStatus(MergeQueueStatusParams),
+    ListInitiatives,
+    ListProjects,
 }
 
 impl Effect {
@@ -73,8 +97,225 @@ impl Effect {
             Self::GetPolicyStatus => Method::PolicyStatus,
             Self::SavePolicy(_) => Method::PolicySave,
             Self::ListKnowledgeSources => Method::KnowledgeSources,
+            Self::GetMetricsSummary => Method::MetricsSummary,
+            Self::GetMetricsFlaky => Method::MetricsFlaky,
+            Self::SearchKnowledge(_) => Method::KnowledgeSearch,
+            Self::GetKnowledge(_) => Method::KnowledgeGet,
+            Self::SyncKnowledge(_) => Method::KnowledgeSync,
+            Self::ListLearningProposals => Method::LearningProposals,
+            Self::DismissLearningProposal(_) => Method::LearningDismiss,
+            Self::GetMergeQueueStatus(_) => Method::MergeQueueStatus,
+            Self::ListInitiatives => Method::InitiativeList,
+            Self::ListProjects => Method::ProjectList,
         }
     }
+
+    /// Returns the run targeted by this effect when it focuses a single run, so
+    /// hosts can subscribe to that run's live update and voice topics.
+    #[must_use]
+    pub const fn target_run_id(&self) -> Option<&RunId> {
+        match self {
+            Self::GetRun { run_id }
+            | Self::StopRun { run_id }
+            | Self::CloseRun { run_id }
+            | Self::SyncRun { run_id } => Some(run_id),
+            Self::GetDecision(p) => Some(&p.run_id),
+            Self::LeaveNote(p) => Some(&p.run_id),
+            Self::ResolveDecision(p) => Some(&p.run_id),
+            Self::SteerSession(p) | Self::InterruptSession(p) => Some(&p.run_id),
+            Self::ResumeRun(p) => Some(&p.run_id),
+            Self::GrantRun(p) => Some(&p.run_id),
+            _ => None,
+        }
+    }
+
+    /// Encodes this effect's protocol request parameters as JSON.
+    #[must_use]
+    pub fn to_rpc_params(&self) -> Value {
+        match self {
+            Self::ListRuns { all } => json!({ "all": all }),
+            Self::ListWorkflows
+            | Self::GetDaemonStatus
+            | Self::GetProviderStatus
+            | Self::GetPolicyStatus
+            | Self::ListKnowledgeSources
+            | Self::GetMetricsSummary
+            | Self::GetMetricsFlaky
+            | Self::ListLearningProposals
+            | Self::ListInitiatives
+            | Self::ListProjects => json!({}),
+            Self::GetWorkflow { name } => json!({ "name": name, "place": null }),
+            Self::GetRun { run_id }
+            | Self::StopRun { run_id }
+            | Self::CloseRun { run_id }
+            | Self::SyncRun { run_id } => json!({ "run_id": run_id }),
+            Self::StartRun(req) => serde_json::to_value(req).unwrap_or_else(|_| json!({})),
+            Self::GetDecision(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::LeaveNote(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::ResolveDecision(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::SteerSession(p) | Self::InterruptSession(p) => {
+                serde_json::to_value(p).unwrap_or_else(|_| json!({}))
+            }
+            Self::ResumeRun(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::GrantRun(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::GetConfig { scope } => {
+                let scope_name = scope.as_deref().unwrap_or("project");
+                json!({ "scope": scope_name })
+            }
+            Self::SaveWorkflow(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::SaveConfig(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::SavePolicy(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::SearchKnowledge(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::GetKnowledge(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::SyncKnowledge(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+            Self::DismissLearningProposal(p) => {
+                serde_json::to_value(p).unwrap_or_else(|_| json!({}))
+            }
+            Self::GetMergeQueueStatus(p) => serde_json::to_value(p).unwrap_or_else(|_| json!({})),
+        }
+    }
+
+    /// Decodes a successful JSON-RPC result for this effect into the matching [`News`] update.
+    #[must_use]
+    pub fn decode_response(&self, val: Value) -> News {
+        match self {
+            Self::ListRuns { .. } => {
+                decode_news::<Page<RunView>>(val, |p| News::RunsLoaded(p.items))
+            }
+            Self::ListWorkflows => {
+                decode_news::<Page<WorkflowSummaryView>>(val, |p| News::WorkflowsLoaded(p.items))
+            }
+            Self::GetWorkflow { .. } => {
+                decode_news::<WorkflowSourceView>(val, News::WorkflowLoaded)
+            }
+            Self::GetRun { .. }
+            | Self::StopRun { .. }
+            | Self::CloseRun { .. }
+            | Self::SyncRun { .. }
+            | Self::ResumeRun(_)
+            | Self::GrantRun(_) => decode_news::<RunView>(val, News::RunLoaded),
+            Self::StartRun(_) => decode_news::<RunView>(val, News::RunStarted),
+            Self::GetDecision(_) => decode_news::<DecisionView>(val, News::DecisionLoaded),
+            Self::LeaveNote(_) => decode_news::<DecisionView>(val, News::NoteSaved),
+            Self::ResolveDecision(_) => decode_news::<RunView>(val, News::DecisionResolved),
+            Self::SteerSession(p) => News::SessionSteered {
+                run_id: p.run_id.clone(),
+                interrupted: false,
+            },
+            Self::InterruptSession(p) => News::SessionSteered {
+                run_id: p.run_id.clone(),
+                interrupted: true,
+            },
+            Self::GetDaemonStatus => decode_news::<DaemonStatusView>(val, News::DaemonStatusLoaded),
+            Self::GetProviderStatus => {
+                decode_news::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded)
+            }
+            Self::GetConfig { .. } => decode_news::<ConfigSourceView>(val, News::ConfigLoaded),
+            Self::SaveWorkflow(_) => decode_news::<WorkflowSaveResult>(val, News::WorkflowSaved),
+            Self::SaveConfig(p) => News::ConfigSaved {
+                scope: p.scope.clone(),
+            },
+            Self::GetPolicyStatus | Self::SavePolicy(_) => {
+                decode_news::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
+            }
+            Self::ListKnowledgeSources => decode_news::<KnowledgeSourcesResult>(val, |r| {
+                News::KnowledgeSourcesLoaded(r.sources)
+            }),
+            Self::GetMetricsSummary => {
+                decode_news::<MetricsSummaryView>(val, News::MetricsSummaryLoaded)
+            }
+            Self::GetMetricsFlaky => {
+                decode_news::<MetricsFlakyResult>(val, |r| News::MetricsFlakyLoaded(r.tests))
+            }
+            Self::SearchKnowledge(_) => {
+                decode_news::<KnowledgeSearchResult>(val, |r| News::KnowledgeSearchLoaded(r.hits))
+            }
+            Self::GetKnowledge(_) => {
+                decode_news::<KnowledgeGetResult>(val, News::KnowledgeDocLoaded)
+            }
+            Self::SyncKnowledge(_) => {
+                decode_news::<KnowledgeSyncResult>(val, News::KnowledgeSynced)
+            }
+            Self::ListLearningProposals => decode_news::<LearningProposalsResult>(val, |r| {
+                News::LearningProposalsLoaded(r.proposals)
+            }),
+            Self::DismissLearningProposal(_) => {
+                decode_news::<LearningProposal>(val, News::LearningProposalDismissed)
+            }
+            Self::GetMergeQueueStatus(_) => {
+                decode_news::<MergeQueueStatusView>(val, News::MergeQueueLoaded)
+            }
+            Self::ListInitiatives => {
+                decode_news::<InitiativeListResult>(val, |r| News::InitiativesLoaded(r.initiatives))
+            }
+            Self::ListProjects => {
+                decode_news::<Page<String>>(val, |p| News::ProjectsLoaded(p.items))
+            }
+        }
+    }
+}
+
+fn decode_news<T: DeserializeOwned>(val: Value, wrap: impl FnOnce(T) -> News) -> News {
+    match serde_json::from_value::<T>(val) {
+        Ok(parsed) => wrap(parsed),
+        Err(err) => News::Error(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("decode"),
+            err.to_string(),
+        )),
+    }
+}
+
+/// Outcome of decoding one server push notification against a host's [`ClientCore`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PushOutcome {
+    /// Ready to forward straight into the UI mailbox.
+    Deliver(Box<News>),
+    /// A revision gap was detected on `run_id`; the host should fetch a fresh
+    /// `run.get` snapshot and fall back to `fallback` if recovery fails.
+    RefreshRun {
+        run_id: RunId,
+        fallback: Box<RunView>,
+    },
+}
+
+/// Decodes one JSON-RPC push notification (`run:<id>`, `decisions`, `run:<id>/voice`)
+/// while tracking per-run revision continuity in `core`.
+#[must_use]
+pub fn decode_push_notification(
+    core: &mut ClientCore,
+    notif: RpcNotification,
+) -> Option<PushOutcome> {
+    if notif.method == "subscription.event" {
+        let topic = notif.params.get("topic").and_then(Value::as_str)?;
+        if topic.starts_with("run:") && !topic.ends_with("/voice") {
+            let change_val = notif.params.get("change")?.clone();
+            let change: RunChange = serde_json::from_value(change_val).ok()?;
+            if core.record_revision(change.run_id.as_str(), change.revision) {
+                return Some(PushOutcome::RefreshRun {
+                    run_id: change.run_id,
+                    fallback: Box::new(change.snapshot),
+                });
+            }
+            return Some(PushOutcome::Deliver(Box::new(News::RunUpdated(
+                change.snapshot,
+            ))));
+        }
+        if topic == "decisions" {
+            let run_id = serde_json::from_value(notif.params.get("run_id")?.clone()).ok()?;
+            let decs: Vec<DecisionSummaryView> =
+                serde_json::from_value(notif.params.get("decisions")?.clone()).ok()?;
+            let open = decs.into_iter().find(|d| d.open)?;
+            return Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
+                run_id,
+                decision_id: open.id,
+            })));
+        }
+    } else if notif.method.starts_with("run:") && notif.method.ends_with("/voice") {
+        let msg: VoiceMessage = serde_json::from_value(notif.params).ok()?;
+        return Some(PushOutcome::Deliver(Box::new(News::VoiceReceived(msg))));
+    }
+    None
 }
 
 /// Asynchronous updates delivered by a host performer back into [`crate::app::YuntaApp`].
@@ -107,5 +348,15 @@ pub enum News {
     },
     PolicyStatusLoaded(Box<PolicyStatusView>),
     KnowledgeSourcesLoaded(Vec<KnowledgeSourceSpec>),
+    MetricsSummaryLoaded(MetricsSummaryView),
+    MetricsFlakyLoaded(Vec<FlakyTestRecord>),
+    KnowledgeSearchLoaded(Vec<KnowledgeSearchHit>),
+    KnowledgeDocLoaded(KnowledgeGetResult),
+    KnowledgeSynced(KnowledgeSyncResult),
+    LearningProposalsLoaded(Vec<LearningProposal>),
+    LearningProposalDismissed(LearningProposal),
+    MergeQueueLoaded(MergeQueueStatusView),
+    InitiativesLoaded(Vec<InitiativeView>),
+    ProjectsLoaded(Vec<String>),
     Error(ProtocolError),
 }

@@ -9,6 +9,7 @@ use yunta_protocol::methods::{
 
 use super::{ScreenId, YuntaApp};
 use crate::intent::Effect;
+use crate::workspace_views::render_checkpoint_recovery_banner;
 
 /// Default weighted token cap increment emitted by `g` (grant) on the Run Map screen.
 const DEFAULT_RUN_GRANT_TOKENS: u64 = 500_000;
@@ -229,6 +230,15 @@ impl YuntaApp {
                 if let Some(runner) = self.selected_resume_runner() {
                     d = d.with(Fields::new().push_if("resume runner", runner.as_str()));
                 }
+                if let Some(rec) = &run.worker_recovery {
+                    d.extend(render_checkpoint_recovery_banner(
+                        run.id.as_str(),
+                        &rec.lost_worker,
+                        &rec.resumed_worker,
+                        &rec.checkpoint_digest,
+                        rec.interrupted_non_repeatable,
+                    ));
+                }
                 if !on.beside {
                     if let Some(node) = selected.and_then(|i| run.route.nodes.get(i)) {
                         d.extend(yunta_render::views::render_run_node_status(run, node));
@@ -268,7 +278,7 @@ impl YuntaApp {
                 }
             }
         }
-        self.decorate_screen(screen)
+        screen
     }
 
     pub(super) fn build_live_session_screen(&self) -> Screen {
@@ -306,11 +316,10 @@ impl YuntaApp {
                 .key(Stroke::Char('q'), "quit")
         };
 
-        let screen = Screen::new(Region::new(doc))
+        Screen::new(Region::new(doc))
             .title("Yunta")
             .trail(["Runs", "Map", "Session"])
-            .legend(legend);
-        self.decorate_screen(screen)
+            .legend(legend)
     }
 
     pub(super) fn build_daemon_status_screen(&self) -> Screen {
@@ -321,7 +330,7 @@ impl YuntaApp {
         if !self.providers.is_empty() {
             doc.extend(yunta_render::views::render_provider_list(&self.providers));
         }
-        let screen = Screen::new(Region::new(doc))
+        Screen::new(Region::new(doc))
             .title("Yunta")
             .trail(["Daemon"])
             .legend(
@@ -329,7 +338,6 @@ impl YuntaApp {
                     .key(Stroke::Char('r'), "refresh")
                     .key(Stroke::Decline, "back")
                     .key(Stroke::Char('q'), "quit"),
-            );
-        self.decorate_screen(screen)
+            )
     }
 }

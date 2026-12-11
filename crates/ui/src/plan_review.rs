@@ -832,6 +832,44 @@ impl PlanReviewState {
         }
     }
 
+    /// Selects place `index` directly (for pointer clicks on the `PlanDesk` rail/strip).
+    pub fn select_place(&mut self, index: usize) {
+        if index < self.places.len() {
+            self.selected_place = index;
+            self.opened_places.insert(index);
+            self.scroll = 0;
+            self.validation_error = None;
+        }
+    }
+
+    /// Initiates 2-step confirmation for decision menu entry `option_index` (step 1 of 2;
+    /// never resolves in a single click).
+    pub fn pick_decision_option(&mut self, option_index: usize) {
+        if let Some(entry) = self.decision.menu.get(option_index) {
+            if entry.offered {
+                self.confirm = Some(ConfirmPick {
+                    option_index,
+                    answer_text: String::new(),
+                });
+                self.validation_error = None;
+            }
+        }
+    }
+
+    /// Confirms the staged decision pick (step 2 of 2), enforcing required question answers.
+    pub fn confirm_decision(&mut self) -> PlanAction {
+        if self.confirm.is_none() {
+            return PlanAction::Handled;
+        }
+        self.handle_confirm_key(Stroke::Enter)
+    }
+
+    /// Cancels any staged decision confirmation without resolving.
+    pub fn cancel_confirm(&mut self) {
+        self.confirm = None;
+        self.validation_error = None;
+    }
+
     /// Names places not yet opened during this visit for the 2-step confirmation summary.
     #[must_use]
     pub fn unopened_place_labels(&self) -> Vec<String> {

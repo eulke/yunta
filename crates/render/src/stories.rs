@@ -291,6 +291,7 @@ pub fn all_stories() -> Vec<Story> {
         delivery: Vec::new(),
         pull_request: None,
         receipt: None,
+        worker_recovery: None,
     };
 
     let graph = WorkflowGraphView {

@@ -3096,9 +3096,12 @@ dependencies = [
 name = "yunta-client"
 version = "0.1.0"
 dependencies = [
+ "js-sys",
  "serde",
  "serde_json",
  "tokio",
+ "wasm-bindgen",
+ "web-sys",
  "yunta-protocol",
 ]
 
@@ -3337,6 +3340,7 @@ dependencies = [
 name = "yunta-web"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "surco-core",
  "surco-web",
  "yunta-client",

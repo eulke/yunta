@@ -2420,6 +2420,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2535,6 +2559,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -3560,6 +3594,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3675,6 +3733,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -4554,6 +4622,16 @@
               "usage": {
                 "$ref": "#/$defs/UsageView"
               },
+              "worker_recovery": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkerRecoveryView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "workflow": {
                 "type": "string"
               }
@@ -4842,6 +4920,30 @@
               "weighted_tokens",
               "cap",
               "cache_hit_rate"
+            ],
+            "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
             ],
             "type": "object"
           }
@@ -5869,6 +5971,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -5984,6 +6110,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -7033,6 +7169,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -7148,6 +7308,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -8173,6 +8343,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -8288,6 +8482,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -9323,6 +9527,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -9438,6 +9666,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -10463,6 +10701,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -10578,6 +10840,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -19520,6 +19792,30 @@
               "cache_hit_rate"
             ],
             "type": "object"
+          },
+          "WorkerRecoveryView": {
+            "description": "Folded summary of worker failover recovery after `worker_lost`.",
+            "properties": {
+              "checkpoint_digest": {
+                "type": "string"
+              },
+              "interrupted_non_repeatable": {
+                "type": "boolean"
+              },
+              "lost_worker": {
+                "type": "string"
+              },
+              "resumed_worker": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "lost_worker",
+              "resumed_worker",
+              "checkpoint_digest",
+              "interrupted_non_repeatable"
+            ],
+            "type": "object"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -19635,6 +19931,16 @@
           },
           "usage": {
             "$ref": "#/$defs/UsageView"
+          },
+          "worker_recovery": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerRecoveryView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "workflow": {
             "type": "string"
@@ -21314,6 +21620,13 @@
           },
           "token": {
             "type": "string"
+          },
+          "web_url": {
+            "description": "Optional loopback web URL returned when `purpose == web` starts the local web listener.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

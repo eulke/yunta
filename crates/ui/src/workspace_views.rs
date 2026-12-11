@@ -1,15 +1,33 @@
 //! 3-layer calm workspace destinations (`Today`, `Work`, `Health`, `Knowledge`,
-//! and 3-scope `Settings`) shared across Web, Desktop, and Terminal postures.
+//! and 3-scope `Settings`), calm graphical shell chrome, and Layer 3 evidence
+//! drawer rendering shared across Web, Desktop, and Terminal postures.
 
-use surco_core::components::{Code, Fields, Heading, Prose};
-use surco_core::Doc;
+use surco_core::boxes::ChartKind;
+use surco_core::components::{
+    Chart, ChartEntry, Code, Cohort, Fields, Heading, Prose, Section, SummaryStrip,
+};
+use surco_core::{Doc, Line, Stroke, Tone};
 use yunta_domain::event::RunStatus;
+use yunta_domain::initiative::InitiativeView;
 use yunta_domain::knowledge::{KnowledgeSourceKind, KnowledgeSourceSpec};
-use yunta_protocol::methods::PolicyStatusView;
+use yunta_domain::learning::{LearningProposal, LearningProposalStatus};
+use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView, PolicyStatusView};
 use yunta_protocol::views::RunView;
+
+use crate::controls::{ActionBar, ActionButton, NamedField, NamedTextArea, PickItem, PickList};
 
 /// Maximum immediate waiting decisions surfaced on `Today` (Layer 1 Glance).
 pub const MAX_TODAY_DECISIONS: usize = 3;
+
+/// Divisor converting basis points (`10_000` = `100.0%`) into whole percentage points.
+const BPS_PER_PERCENT: u32 = 100;
+
+/// Divisor converting integer cents into whole currency units for economics display.
+const CENTS_PER_DOLLAR: u64 = 100;
+
+/// Default multi-line height in rows for editable YAML configuration areas.
+const CONFIG_TEXTAREA_ROWS: usize = 10;
 
 /// Active scope inside the `Settings` destination (`Person · Project · Organization`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,10 +69,64 @@ pub struct EvidenceDrawerState {
     pub body: String,
 }
 
-/// Renders the `Today` destination (Layer 1 Glance): at most [`MAX_TODAY_DECISIONS`]
-/// waiting decisions plus one quiet activity line, or a calm `"All caught up"` state.
+/// Renders the calm single-row graphical navigation chrome bar (`Today`, `Work`,
+/// `Health`, `Knowledge`, `Editor`, `Settings`) mounted in `Screen.chrome` on Web
+/// and Desktop hosts. Hides `Health` when organization policy disables metrics.
 #[must_use]
-pub fn render_today_doc(runs: &[RunView]) -> Doc {
+pub fn render_workspace_chrome(
+    active_route: &str,
+    pending_decisions: usize,
+    metrics_allowed: bool,
+) -> Doc {
+    let today_label = if pending_decisions > 0 {
+        format!("Today ({pending_decisions})")
+    } else {
+        "Today".to_string()
+    };
+    let mut buttons = vec![
+        ActionButton::new("nav-today", today_label, Stroke::Char('1'))
+            .primary(active_route == "/today" || active_route == "/"),
+        ActionButton::new("nav-work", "Work", Stroke::Char('2'))
+            .primary(active_route == "/work" || active_route.starts_with("/runs")),
+    ];
+    if metrics_allowed {
+        buttons.push(
+            ActionButton::new("nav-health", "Health", Stroke::Char('3'))
+                .primary(active_route == "/health"),
+        );
+    }
+    buttons.push(
+        ActionButton::new("nav-knowledge", "Knowledge", Stroke::Char('4'))
+            .primary(active_route == "/knowledge"),
+    );
+    buttons.push(
+        ActionButton::new("nav-editor", "Editor", Stroke::Char('e'))
+            .primary(active_route == "/editor"),
+    );
+    buttons.push(
+        ActionButton::new("nav-settings", "Settings", Stroke::Char(','))
+            .primary(active_route == "/settings"),
+    );
+    Doc::new().with(ActionBar::new(buttons))
+}
+
+/// Renders the body of an active Layer 3 evidence drawer with an explicit close button.
+#[must_use]
+pub fn render_evidence_drawer_doc(drawer: &EvidenceDrawerState) -> Doc {
+    Doc::new()
+        .with(Prose::new(drawer.body.clone()))
+        .with(ActionBar::new([ActionButton::new(
+            "drawer-close",
+            "Close drawer",
+            Stroke::Decline,
+        )]))
+}
+
+/// Renders the `Today` destination (Layer 1 Glance): at most [`MAX_TODAY_DECISIONS`]
+/// selectable waiting decisions, an explicit `"Inspect evidence"` trigger for the
+/// Layer 3 drawer, plus one quiet activity line, or a calm `"All caught up"` state.
+#[must_use]
+pub fn render_today_doc(runs: &[RunView], selected_idx: usize) -> Doc {
     let waiting: Vec<&RunView> = runs
         .iter()
         .filter(|r| r.decisions.iter().any(|d| d.open))
@@ -71,29 +143,51 @@ pub fn render_today_doc(runs: &[RunView]) -> Doc {
     let mut doc = Doc::new().with(Heading::new("Today"));
 
     if waiting.is_empty() {
-        doc = doc.with(Prose::new(
-            "All caught up. Zero decisions wait on your review.",
-        ));
+        doc = doc
+            .with(Prose::new(
+                "All caught up. Zero decisions wait on your review.",
+            ))
+            .with(ActionBar::new([
+                ActionButton::new("nav-work", "Open work", Stroke::Char('2')),
+                ActionButton::new("nav-editor", "Edit workflow", Stroke::Char('e')),
+            ]));
     } else {
-        let mut fields = Fields::new();
-        for run in waiting.iter().take(MAX_TODAY_DECISIONS) {
+        let shown: Vec<&RunView> = waiting.iter().copied().take(MAX_TODAY_DECISIONS).collect();
+        let clamped_sel = selected_idx.min(shown.len().saturating_sub(1));
+        let mut items = Vec::with_capacity(shown.len());
+        for (idx, run) in shown.iter().enumerate() {
             let dec_summary = run
                 .decisions
                 .iter()
                 .find(|d| d.open)
-                .map(|d| format!("{} ({})", d.node, d.id))
-                .unwrap_or_else(|| "open decision".to_string());
-            fields = fields.push_if(
-                format!("{} - {}", run.workflow, run.id),
-                format!("waiting on {dec_summary}"),
+                .map(|d| format!("waiting on {} ({})", d.node, d.id))
+                .unwrap_or_else(|| "waiting on open decision".to_string());
+            items.push(
+                PickItem::new(
+                    format!("today-decision-{idx}"),
+                    format!("{} - {}", run.workflow, run.id),
+                    dec_summary,
+                    idx == clamped_sel,
+                )
+                .tone(Tone::NeedsYou),
             );
         }
-        doc = doc.with(Prose::new(format!(
-            "Decisions waiting on you (showing {} of {}):",
-            waiting.len().min(MAX_TODAY_DECISIONS),
-            waiting.len()
-        )));
-        doc = doc.with(fields);
+        doc = doc
+            .with(Prose::new(format!(
+                "Decisions waiting on you (showing {} of {}):",
+                shown.len(),
+                waiting.len()
+            )))
+            .with(PickList::new(items))
+            .with(ActionBar::new([
+                ActionButton::new("today-open-decision", "Review decision", Stroke::Enter)
+                    .primary(true),
+                ActionButton::new(
+                    "today-inspect-evidence",
+                    "Inspect evidence",
+                    Stroke::Char('i'),
+                ),
+            ]));
     }
 
     doc = doc.with(Prose::new(format!(
@@ -102,42 +196,119 @@ pub fn render_today_doc(runs: &[RunView]) -> Doc {
     doc
 }
 
-/// Renders the `Work` destination: flat filterable list of runs, initiatives, and merge queue.
+/// Filters `runs` for the `Work` destination matching workflow name, run id,
+/// run status label (`running`, `waiting`, `stopped`, `finished`, `closed`), or request text.
 #[must_use]
-pub fn render_work_doc(runs: &[RunView], filter: &str) -> Doc {
-    let mut doc = Doc::new().with(Heading::new("Work"));
+pub fn filter_work_runs<'a>(runs: &'a [RunView], filter: &str) -> Vec<&'a RunView> {
     let query = filter.trim().to_ascii_lowercase();
-    let filtered: Vec<&RunView> = runs
-        .iter()
+    runs.iter()
         .filter(|r| {
-            query.is_empty()
-                || r.workflow.as_str().to_ascii_lowercase().contains(&query)
-                || r.id.as_str().to_ascii_lowercase().contains(&query)
-        })
-        .collect();
-    if filtered.is_empty() {
-        doc = doc.with(Prose::new("No runs match the current filter."));
-    } else {
-        let mut fields = Fields::new();
-        for run in filtered {
-            let status_label = match run.status {
+            if query.is_empty() {
+                return true;
+            }
+            let status_s = match r.status {
                 RunStatus::Running => "running",
                 RunStatus::Waiting => "waiting",
                 RunStatus::Stopped => "stopped",
                 RunStatus::Finished => "finished",
                 RunStatus::Closed => "closed",
             };
-            fields = fields.push_if(format!("{} ({})", run.workflow, run.id), status_label);
+            r.workflow.as_str().to_ascii_lowercase().contains(&query)
+                || r.id.as_str().to_ascii_lowercase().contains(&query)
+                || status_s.contains(&query)
+                || r.request
+                    .as_deref()
+                    .is_some_and(|req| req.to_ascii_lowercase().contains(&query))
+        })
+        .collect()
+}
+
+/// Renders the `Work` destination: filterable selectable runs list, checkpoint recovery
+/// banners for recovered runs, PR-only Merge Queue, and multi-repository Initiatives.
+#[must_use]
+pub fn render_work_doc(
+    runs: &[RunView],
+    filter: &str,
+    selected_idx: usize,
+    merge_queue: Option<&MergeQueueStatusView>,
+    initiatives: &[InitiativeView],
+) -> Doc {
+    let mut doc = Doc::new().with(Heading::new("Work")).with(NamedField::new(
+        "work-filter",
+        "Filter",
+        filter,
+        "Filter by workflow, run id, status, or request",
+    ));
+
+    let filtered = filter_work_runs(runs, filter);
+
+    if filtered.is_empty() {
+        doc = doc.with(Prose::new("No runs match the current filter."));
+    } else {
+        let clamped_sel = selected_idx.min(filtered.len().saturating_sub(1));
+        let mut items = Vec::with_capacity(filtered.len());
+        for (idx, run) in filtered.iter().enumerate() {
+            let (status_label, tone) = match run.status {
+                RunStatus::Running => ("running", Tone::Running),
+                RunStatus::Waiting => ("waiting", Tone::NeedsYou),
+                RunStatus::Stopped => ("stopped", Tone::Caution),
+                RunStatus::Finished => ("finished", Tone::Done),
+                RunStatus::Closed => ("closed", Tone::Muted),
+            };
+            items.push(
+                PickItem::new(
+                    format!("work-run-{idx}"),
+                    format!("{} ({})", run.workflow, run.id),
+                    status_label,
+                    idx == clamped_sel,
+                )
+                .tone(tone),
+            );
         }
-        doc = doc.with(fields);
+        doc = doc.with(PickList::new(items));
+
+        for run in &filtered {
+            if let Some(rec) = &run.worker_recovery {
+                doc.extend(render_checkpoint_recovery_banner(
+                    run.id.as_str(),
+                    &rec.lost_worker,
+                    &rec.resumed_worker,
+                    &rec.checkpoint_digest,
+                    rec.interrupted_non_repeatable,
+                ));
+            }
+        }
     }
+
+    if let Some(mq) = merge_queue {
+        doc = doc.with(
+            Section::new(Line::new().push(Tone::Strong, "Merge Queue"))
+                .with_doc(render_merge_queue_doc(mq)),
+        );
+    }
+
+    if !initiatives.is_empty() {
+        doc = doc.with(
+            Section::new(Line::new().push(Tone::Strong, "Initiatives"))
+                .with_doc(render_initiatives_doc(initiatives)),
+        );
+    }
+
     doc
 }
 
-/// Renders the `Health` destination respecting `policy.metrics_allowed` and `policy.metrics_groups_deny`.
+/// Renders the `Health` destination with real Surco [`SummaryStrip`] and four-quadrant
+/// [`Chart`] visualizations driven exclusively by [`MetricsSummaryView`] and
+/// [`FlakyTestRecord`]s while respecting `policy.metrics_allowed` and
+/// `policy.metrics_groups_deny`.
 #[must_use]
-pub fn render_health_doc(policy: Option<&PolicyStatusView>, runs: &[RunView]) -> Doc {
-    let doc = Doc::new().with(Heading::new("Health"));
+pub fn render_health_doc(
+    policy: Option<&PolicyStatusView>,
+    runs: &[RunView],
+    summary: Option<&MetricsSummaryView>,
+    flaky: &[FlakyTestRecord],
+) -> Doc {
+    let mut doc = Doc::new().with(Heading::new("Health"));
     if policy.is_some_and(|p| p.active && !p.policy.metrics_allowed) {
         return doc.with(Prose::new(
             "Organization metrics are disabled by policy. Zero aggregate telemetry is collected.",
@@ -147,42 +318,251 @@ pub fn render_health_doc(policy: Option<&PolicyStatusView>, runs: &[RunView]) ->
         .filter(|p| p.active)
         .map(|p| p.policy.metrics_groups_deny.as_slice())
         .unwrap_or(&[]);
-    let total = runs.len();
+
+    let running = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Running)
+        .count() as u64;
+    let waiting = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Waiting)
+        .count() as u64;
     let finished = runs
         .iter()
         .filter(|r| r.status == RunStatus::Finished)
-        .count();
-    let mut fields = Fields::new();
+        .count() as u64;
+    let stopped = runs
+        .iter()
+        .filter(|r| r.status == RunStatus::Stopped)
+        .count() as u64;
+    let total_runs = runs.len() as u64;
+
+    if total_runs > 0 {
+        doc = doc.with(SummaryStrip::new(
+            total_runs,
+            "runs",
+            [
+                Cohort::new("running", running, Tone::Running).pick("health-cohort-running"),
+                Cohort::new("waiting", waiting, Tone::NeedsYou).pick("health-cohort-waiting"),
+                Cohort::new("finished", finished, Tone::Done).pick("health-cohort-finished"),
+                Cohort::new("stopped", stopped, Tone::Caution).pick("health-cohort-stopped"),
+            ],
+        ));
+    }
+
+    let Some(metrics) = summary else {
+        return doc.with(Prose::new("Loading metrics summary from the daemon..."));
+    };
+
+    let mut rendered_any = false;
+
     if !denied.iter().any(|g| g == "flow") {
-        fields = fields.push_if("Flow", format!("{finished} of {total} runs finished"));
+        if let Some(flow) = &metrics.flow {
+            rendered_any = true;
+            let flow_chart = Chart::new(
+                ChartKind::HorizontalBars,
+                "Flow",
+                "runs",
+                [
+                    ChartEntry::new(
+                        "Running",
+                        flow.running_runs as f64,
+                        format!("{}", flow.running_runs),
+                        Tone::Running,
+                    ),
+                    ChartEntry::new(
+                        "Waiting",
+                        flow.waiting_runs as f64,
+                        format!("{}", flow.waiting_runs),
+                        Tone::NeedsYou,
+                    ),
+                    ChartEntry::new(
+                        "Finished",
+                        flow.finished_runs as f64,
+                        format!("{}", flow.finished_runs),
+                        Tone::Done,
+                    ),
+                    ChartEntry::new(
+                        "Delivered",
+                        flow.delivered_runs as f64,
+                        format!("{}", flow.delivered_runs),
+                        Tone::Strong,
+                    ),
+                ],
+            )
+            .denominator(format!("{} total runs", flow.total_runs));
+            doc = doc.with(flow_chart).with(Fields::new().push_if(
+                "Median run duration",
+                format!("{} ms", flow.median_duration_ms),
+            ));
+        }
     }
+
     if !denied.iter().any(|g| g == "quality_rework") {
-        fields = fields.push_if("Quality & Rework", "0 unresolved flaky guards");
+        if let Some(qr) = &metrics.quality_rework {
+            rendered_any = true;
+            let clean_pct = qr.clean_delivery_rate_bps / BPS_PER_PERCENT;
+            let qr_chart = Chart::new(
+                ChartKind::HorizontalBars,
+                "Quality & Rework",
+                "count",
+                [
+                    ChartEntry::new(
+                        "Reroutes",
+                        qr.total_reroutes as f64,
+                        format!("{}", qr.total_reroutes),
+                        Tone::Caution,
+                    ),
+                    ChartEntry::new(
+                        "Open findings",
+                        qr.open_findings as f64,
+                        format!("{}", qr.open_findings),
+                        Tone::NeedsYou,
+                    ),
+                    ChartEntry::new(
+                        "Quarantined flaky",
+                        qr.quarantined_flaky_tests as f64,
+                        format!("{}", qr.quarantined_flaky_tests),
+                        Tone::Failed,
+                    ),
+                ],
+            )
+            .denominator(format!("{clean_pct}% clean delivery rate"));
+            doc = doc.with(qr_chart);
+            if !flaky.is_empty() {
+                let mut f_fields = Fields::new();
+                for rec in flaky {
+                    let pct = rec.failure_rate_bps / BPS_PER_PERCENT;
+                    let badge = if rec.quarantined {
+                        "quarantined"
+                    } else {
+                        "tracking"
+                    };
+                    f_fields = f_fields.push_if(
+                        format!("{}/{}", rec.project_id, rec.test_id),
+                        format!(
+                            "{}/{} failed ({pct}%, {badge})",
+                            rec.failures, rec.total_runs
+                        ),
+                    );
+                }
+                doc = doc.with(
+                    Section::new(Line::new().push(Tone::Strong, "Flaky Tests")).with(f_fields),
+                );
+            }
+        }
     }
+
     if !denied.iter().any(|g| g == "harness_health") {
-        fields = fields.push_if("Harness Health", "OS confinement verified");
+        if let Some(hh) = &metrics.harness_health {
+            rendered_any = true;
+            let hh_chart = Chart::new(
+                ChartKind::HorizontalBars,
+                "Harness Health",
+                "count",
+                [
+                    ChartEntry::new(
+                        "Confined runs",
+                        hh.confined_runs as f64,
+                        format!("{}", hh.confined_runs),
+                        Tone::Done,
+                    ),
+                    ChartEntry::new(
+                        "Untrusted gated",
+                        hh.untrusted_gated_runs as f64,
+                        format!("{}", hh.untrusted_gated_runs),
+                        Tone::NeedsYou,
+                    ),
+                    ChartEntry::new(
+                        "Policy refusals",
+                        hh.policy_refusals as f64,
+                        format!("{}", hh.policy_refusals),
+                        Tone::Caution,
+                    ),
+                    ChartEntry::new(
+                        "Engine faults",
+                        hh.engine_faults as f64,
+                        format!("{}", hh.engine_faults),
+                        Tone::Failed,
+                    ),
+                ],
+            );
+            doc = doc.with(hh_chart);
+        }
     }
+
     if !denied.iter().any(|g| g == "economics") {
-        fields = fields.push_if("Cost / Economics", "within configured ceilings");
+        if let Some(econ) = &metrics.economics {
+            rendered_any = true;
+            let dollars = econ.estimated_cost_cents / CENTS_PER_DOLLAR;
+            let cents = econ.estimated_cost_cents % CENTS_PER_DOLLAR;
+            let econ_chart = Chart::new(
+                ChartKind::HorizontalBars,
+                "Cost / Economics",
+                "tokens",
+                [
+                    ChartEntry::new(
+                        "Weighted tokens",
+                        econ.total_weighted_tokens as f64,
+                        format!("{}", econ.total_weighted_tokens),
+                        Tone::Strong,
+                    ),
+                    ChartEntry::new(
+                        "Cache read tokens",
+                        econ.total_cache_read_tokens as f64,
+                        format!("{}", econ.total_cache_read_tokens),
+                        Tone::Done,
+                    ),
+                    ChartEntry::new(
+                        "Avg per run",
+                        econ.avg_weighted_tokens_per_run as f64,
+                        format!("{}", econ.avg_weighted_tokens_per_run),
+                        Tone::Running,
+                    ),
+                ],
+            )
+            .denominator(format!("${dollars}.{cents:02} estimated"));
+            doc = doc.with(econ_chart);
+        }
     }
-    doc.with(fields)
+
+    if !rendered_any {
+        doc = doc.with(Prose::new(
+            "All metrics quadrants are restricted by organization policy.",
+        ));
+    }
+
+    doc
 }
 
-/// Renders the `Knowledge` destination (federated sources & learning proposals overview).
+/// Renders the `Knowledge` destination (federated sources, interactive search,
+/// clickable search hits opening in Layer 3 drawer, sync action, and learning
+/// proposals with live dismiss controls).
 #[must_use]
 pub fn render_knowledge_doc(
     policy: Option<&PolicyStatusView>,
     sources: &[KnowledgeSourceSpec],
+    search_query: &str,
+    hits: &[KnowledgeSearchHit],
+    proposals: &[LearningProposal],
+    selected_hit: usize,
 ) -> Doc {
-    let mut doc = Doc::new().with(Heading::new("Knowledge"));
-    let learning_state = if policy.is_some_and(|p| p.active && !p.policy.learning_allowed) {
-        "disabled by organization policy"
-    } else {
-        "ready (0 pending draft proposals)"
-    };
-    let mut fields = Fields::new().push_if("Learning loop", learning_state);
+    let mut doc = Doc::new()
+        .with(Heading::new("Knowledge"))
+        .with(NamedField::new(
+            "knowledge-search",
+            "Search knowledge",
+            search_query,
+            "Type query and pick Search",
+        ))
+        .with(ActionBar::new([
+            ActionButton::new("knowledge-search-go", "Search", Stroke::Enter).primary(true),
+            ActionButton::new("knowledge-sync", "Sync sources", Stroke::Char('s')),
+        ]));
+
+    let mut source_fields = Fields::new();
     if sources.is_empty() {
-        fields = fields.push_if("Mounted sources", "none configured yet");
+        source_fields = source_fields.push_if("Mounted sources", "none configured yet");
     } else {
         for src in sources {
             let kind = match src.kind {
@@ -199,17 +579,86 @@ pub fn render_knowledge_doc(
                 })
                 .unwrap_or_default();
             let req = if src.required { ", required" } else { "" };
-            fields = fields.push_if(
+            source_fields = source_fields.push_if(
                 src.source_id.clone(),
                 format!("{kind} (precedence {}{req}){pin}", src.precedence),
             );
         }
     }
-    doc = doc.with(fields);
+    doc = doc.with(Section::new(Line::new().push(Tone::Strong, "Sources")).with(source_fields));
+
+    if !hits.is_empty() {
+        let clamped = selected_hit.min(hits.len().saturating_sub(1));
+        let pick_items: Vec<PickItem> = hits
+            .iter()
+            .enumerate()
+            .map(|(idx, hit)| {
+                PickItem::new(
+                    format!("knowledge-hit-{idx}"),
+                    format!("{}:{}", hit.source_id, hit.path),
+                    hit.snippet.clone(),
+                    idx == clamped,
+                )
+            })
+            .collect();
+        doc = doc.with(
+            Section::new(Line::new().push(Tone::Strong, "Search Results"))
+                .with(PickList::new(pick_items)),
+        );
+    }
+
+    let learning_disabled = policy.is_some_and(|p| p.active && !p.policy.learning_allowed);
+    if learning_disabled {
+        doc = doc.with(
+            Section::new(Line::new().push(Tone::Strong, "Learning Proposals")).with(Prose::new(
+                "Learning loop is disabled by organization policy.",
+            )),
+        );
+    } else if proposals.is_empty() {
+        doc = doc.with(
+            Section::new(Line::new().push(Tone::Strong, "Learning Proposals"))
+                .with(Prose::new("Ready. Zero pending draft proposals.")),
+        );
+    } else {
+        let mut prop_fields = Fields::new();
+        let mut dismiss_buttons = Vec::new();
+        for (idx, prop) in proposals.iter().enumerate() {
+            let status_s = match prop.status {
+                LearningProposalStatus::DraftPrOpen => "draft_pr_open",
+                LearningProposalStatus::Merged => "merged",
+                LearningProposalStatus::Dismissed => "dismissed",
+                LearningProposalStatus::EvaluatedEffective => "effective",
+                LearningProposalStatus::EvaluatedConfounded => "confounded",
+                LearningProposalStatus::Reverted => "reverted",
+            };
+            prop_fields = prop_fields.push_if(
+                format!("{} ({})", prop.title, prop.proposal_id),
+                format!(
+                    "{}:{} [{status_s}]",
+                    prop.target_source_id, prop.target_path
+                ),
+            );
+            if prop.status == LearningProposalStatus::DraftPrOpen {
+                dismiss_buttons.push(ActionButton::new(
+                    format!("learning-dismiss-{idx}"),
+                    format!("Dismiss {}", prop.proposal_id),
+                    Stroke::Char('d'),
+                ));
+            }
+        }
+        let mut sec =
+            Section::new(Line::new().push(Tone::Strong, "Learning Proposals")).with(prop_fields);
+        if !dismiss_buttons.is_empty() {
+            sec = sec.with(ActionBar::new(dismiss_buttons));
+        }
+        doc = doc.with(sec);
+    }
+
     doc
 }
 
-/// Renders the 3-scope `Settings` destination (`Person · Project · Organization`).
+/// Renders the 3-scope `Settings` destination (`Person · Project · Organization`)
+/// with interactive scope buttons, editable YAML text area, and compare-and-swap save.
 #[must_use]
 pub fn render_settings_doc(
     scope: SettingsScope,
@@ -219,7 +668,17 @@ pub fn render_settings_doc(
     editing_line: Option<&str>,
     policy: Option<&PolicyStatusView>,
 ) -> Doc {
-    let mut doc = Doc::new().with(Heading::new(format!("Settings - {}", scope.label())));
+    let mut doc = Doc::new()
+        .with(Heading::new(format!("Settings - {}", scope.label())))
+        .with(ActionBar::new([
+            ActionButton::new("settings-scope-person", "Person", Stroke::Tab)
+                .primary(scope == SettingsScope::Person),
+            ActionButton::new("settings-scope-project", "Project", Stroke::Tab)
+                .primary(scope == SettingsScope::Project),
+            ActionButton::new("settings-scope-org", "Organization", Stroke::Tab)
+                .primary(scope == SettingsScope::Organization),
+        ]));
+
     let revision_display = if !config_loaded {
         "loading...".to_string()
     } else if let Some(rev) = config_revision {
@@ -227,6 +686,7 @@ pub fn render_settings_doc(
     } else {
         "absent (new file)".to_string()
     };
+
     match scope {
         SettingsScope::Person => {
             let mut fields = Fields::new()
@@ -237,7 +697,20 @@ pub fn render_settings_doc(
             if let Some(draft) = editing_line {
                 fields = fields.push_if("Append YAML line", format!("{draft}_"));
             }
-            doc = doc.with(fields);
+            doc = doc
+                .with(fields)
+                .with(ActionBar::new([
+                    ActionButton::new("settings-save", "Save config", Stroke::Char('w'))
+                        .primary(true),
+                    ActionButton::new("settings-refresh", "Refresh", Stroke::Char('r')),
+                ]))
+                .with(NamedTextArea::new(
+                    "settings-yaml",
+                    "Person config.yaml",
+                    config_source,
+                    "version: 1",
+                    CONFIG_TEXTAREA_ROWS,
+                ));
             if config_loaded && !config_source.trim().is_empty() {
                 doc = doc.with(Code::whole("config.yaml", None, config_source));
             }
@@ -261,7 +734,20 @@ pub fn render_settings_doc(
             if let Some(draft) = editing_line {
                 fields = fields.push_if("Append YAML line", format!("{draft}_"));
             }
-            doc = doc.with(fields);
+            doc = doc
+                .with(fields)
+                .with(ActionBar::new([
+                    ActionButton::new("settings-save", "Save config", Stroke::Char('w'))
+                        .primary(true),
+                    ActionButton::new("settings-refresh", "Refresh", Stroke::Char('r')),
+                ]))
+                .with(NamedTextArea::new(
+                    "settings-yaml",
+                    "Project .yunta/config.yaml",
+                    config_source,
+                    "version: 1",
+                    CONFIG_TEXTAREA_ROWS,
+                ));
             if config_loaded && !config_source.trim().is_empty() {
                 doc = doc.with(Code::whole(".yunta/config.yaml", None, config_source));
             }
@@ -286,6 +772,22 @@ pub fn render_settings_doc(
                             },
                         )
                         .push_if(
+                            "Metrics allowed",
+                            if p.policy.metrics_allowed {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                        )
+                        .push_if(
+                            "Learning allowed",
+                            if p.policy.learning_allowed {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                        )
+                        .push_if(
                             "Gateway",
                             if p.gateway_enabled {
                                 "enabled"
@@ -299,6 +801,11 @@ pub fn render_settings_doc(
                     "Organization policy is inactive. Administrators can install a signed policy via `policy.save`.",
                 ));
             }
+            doc = doc.with(ActionBar::new([ActionButton::new(
+                "settings-refresh",
+                "Refresh",
+                Stroke::Char('r'),
+            )]));
         }
     }
     doc
@@ -307,7 +814,7 @@ pub fn render_settings_doc(
 /// Renders the PR-only Merge Queue destination with target goldens for serialization state,
 /// mode (`pr_api_strict` / `external` / `manual_pr_merge`), re-judgment receipts, and re-approval status.
 #[must_use]
-pub fn render_merge_queue_doc(status: &yunta_protocol::methods::MergeQueueStatusView) -> Doc {
+pub fn render_merge_queue_doc(status: &MergeQueueStatusView) -> Doc {
     let mode_label = match status.mode {
         yunta_domain::merge_queue::MergeQueueMode::PrApiStrict => "pr_api_strict (PR-only)",
         yunta_domain::merge_queue::MergeQueueMode::External => "external (forge merge queue)",
@@ -385,7 +892,7 @@ pub fn render_checkpoint_recovery_banner(
 /// Renders the multi-repository `Initiatives` destination in `Work` showing stage DAG
 /// state, upstream skips, and compensation badges.
 #[must_use]
-pub fn render_initiatives_doc(initiatives: &[yunta_domain::initiative::InitiativeView]) -> Doc {
+pub fn render_initiatives_doc(initiatives: &[InitiativeView]) -> Doc {
     let mut doc = Doc::new().with(Heading::new("Initiatives"));
     if initiatives.is_empty() {
         return doc.with(Prose::new("No multi-repository initiatives defined."));
@@ -434,7 +941,6 @@ mod merge_queue_golden_tests {
     use surco_test::check_plain;
     use yunta_domain::id::Digest;
     use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueMode};
-    use yunta_protocol::methods::MergeQueueStatusView;
 
     #[test]
     fn merge_queue_view_golden_renders_mode_receipt_and_reapproval_badge() {

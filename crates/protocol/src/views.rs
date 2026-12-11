@@ -53,6 +53,17 @@ pub struct RunView {
     pub pull_request: Option<PullRequestView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_recovery: Option<WorkerRecoveryView>,
+}
+
+/// Folded summary of worker failover recovery after `worker_lost`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerRecoveryView {
+    pub lost_worker: String,
+    pub resumed_worker: String,
+    pub checkpoint_digest: String,
+    pub interrupted_non_repeatable: bool,
 }
 
 /// Derived walk graph of a run so interfaces render maps without evaluating expressions.

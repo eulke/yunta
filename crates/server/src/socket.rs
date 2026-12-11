@@ -11,14 +11,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use yunta_domain::event::Surface;
-use yunta_domain::id::RunId;
 use yunta_protocol::methods::{InitializeParams, SubscribeParams};
-use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcNotification, RpcResponse};
-use yunta_protocol::views::RunChange;
+use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcResponse};
 
-use crate::dispatch::Dispatcher;
+use crate::dispatch::{build_initial_subscription_frames, notification_matches, Dispatcher};
 
 /// Default interval between socket-inode liveness checks (5 seconds detects deleted temp dirs promptly without overhead).
 pub const DEFAULT_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -278,6 +275,7 @@ impl LocalDaemon {
         let bound_meta = tokio::fs::symlink_metadata(&socket_path).await?;
         let bound_inode = (bound_meta.dev(), bound_meta.ino());
 
+        dispatcher.attach_self(&dispatcher);
         let disp = Arc::clone(&dispatcher);
         let mut shutdown_rx = disp.subscribe_shutdown();
         let sock_clone = socket_path.clone();
@@ -330,7 +328,8 @@ impl LocalDaemon {
                         let is_idle = !saw_rpc
                             && disp.active_clients() == 0
                             && disp.live_running_count() == 0
-                            && !disp.has_active_schedules();
+                            && !disp.has_active_schedules()
+                            && !disp.has_active_web_sessions();
                         if is_idle {
                             let since = *idle_since.get_or_insert_with(Instant::now);
                             if let Some(window) = idle_window {
@@ -544,75 +543,6 @@ where
     out.push('\n');
     writer.write_all(out.as_bytes()).await?;
     writer.flush().await
-}
-
-#[cfg(unix)]
-fn build_initial_subscription_frames(
-    dispatcher: &Dispatcher,
-    sub: &SubscribeParams,
-) -> Vec<RpcNotification> {
-    let mut frames = Vec::new();
-    if let Some(raw_id) = sub
-        .topic
-        .strip_prefix("run:")
-        .and_then(|rest| rest.strip_suffix("/voice"))
-    {
-        if let Ok(run_id) = RunId::parse(raw_id) {
-            for msg in dispatcher.voice().snapshot(&run_id) {
-                frames.push(RpcNotification::new(
-                    sub.topic.clone(),
-                    serde_json::to_value(msg).unwrap_or_default(),
-                ));
-            }
-        }
-    } else if let Some(raw_id) = sub.topic.strip_prefix("run:") {
-        if !raw_id.contains('/') {
-            if let Ok(run_id) = RunId::parse(raw_id) {
-                if let Ok(run) = dispatcher.engine().get_run(&run_id) {
-                    if sub.since_revision.is_none_or(|since| run.revision > since) {
-                        let change = RunChange {
-                            run_id: run.id.clone(),
-                            revision: run.revision,
-                            snapshot: run,
-                        };
-                        frames.push(RpcNotification::new(
-                            "subscription.event",
-                            json!({
-                                "topic": sub.topic,
-                                "change": change,
-                            }),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    frames
-}
-
-#[cfg(unix)]
-fn notification_matches(subscribed: &HashSet<String>, notif: &RpcNotification) -> bool {
-    if subscribed.is_empty() {
-        return false;
-    }
-    if notif.method == "subscription.event" {
-        let Some(topic) = notif
-            .params
-            .get("topic")
-            .and_then(serde_json::Value::as_str)
-        else {
-            return false;
-        };
-        if subscribed.contains(topic) {
-            return true;
-        }
-        // `runs` receives state changes for every run topic (`run:<id>`, excluding `/voice`).
-        if topic.starts_with("run:") && !topic.ends_with("/voice") && subscribed.contains("runs") {
-            return true;
-        }
-        return false;
-    }
-    subscribed.contains(&notif.method)
 }
 
 #[cfg(unix)]

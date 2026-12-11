@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use sha2::{Digest as Sha2Digest, Sha256};
@@ -15,6 +16,9 @@ use yunta_protocol::views::{
     ExpectedRevision, GraphEdgeView, GraphNodeView, WorkflowCheckView, WorkflowDiagnosticView,
     WorkflowGraphView, WorkflowPlace, WorkflowSourceView, WorkflowSummaryView,
 };
+
+/// Monotonic per-process sequence preventing temp-file collisions during concurrent workflow saves.
+static WORKFLOW_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Manages reading, checking, and compare-and-swap saving of workflow YAML files
 /// across project and person layers.
@@ -447,7 +451,8 @@ impl WorkflowStore {
                 )
             })?;
         }
-        let tmp = target.with_extension("yaml.tmp");
+        let seq = WORKFLOW_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = target.with_extension(format!("yaml.tmp.{}.{seq}", std::process::id()));
         std::fs::write(&tmp, source.as_bytes()).map_err(|e| {
             ProtocolError::new(
                 ErrorCode::Internal,
