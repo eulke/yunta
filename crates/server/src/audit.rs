@@ -131,7 +131,7 @@ impl AuditLog {
 
     /// Enqueues one read-only allowed protocol audit record into the durable SQLite
     /// group-commit flusher without blocking the RPC response on the background thread
-    /// wake-up unless queued entries reach [`MAX_BUFFERED_AUDIT_ROWS`].
+    /// wake-up unless queued entries reach the bounded buffer ceiling.
     ///
     /// [`Self::export`], [`Self::flush`], [`Self::flush_async`], and [`Drop`] all drain
     /// pending rows to SQLite so exported logs, backups, and restarts remain linearizable.
