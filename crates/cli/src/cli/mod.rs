@@ -453,7 +453,7 @@ pub enum Command {
     #[cfg(unix)]
     Bridge {
         #[command(subcommand)]
-        target: BridgeTarget,
+        target: Box<BridgeTarget>,
     },
 
     /// Generate shell completion scripts.

@@ -1,0 +1,163 @@
+//! Real Slack Web API outbound HTTP client (`reqwest` + `slack-blocks` + jittered `backon`).
+
+use std::time::Duration;
+
+use backon::{BackoffBuilder, ExponentialBuilder};
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+use slack_blocks::Block;
+use url::Url;
+use yunta_protocol::error::ProtocolError;
+
+/// Default Slack Web API base URL.
+pub const DEFAULT_SLACK_API_URL: &str = "https://slack.com/api";
+
+/// Timeout for each Slack Web API HTTP request (`30` seconds).
+const SLACK_API_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum retry attempts on transient Slack 429 / 5xx responses (`3` attempts).
+const SLACK_API_MAX_RETRIES: usize = 3;
+
+/// Minimum backoff delay between Slack Web API retries (`200` ms).
+const SLACK_API_RETRY_MIN_MS: u64 = 200;
+
+/// Maximum backoff delay between Slack Web API retries (`4` seconds).
+const SLACK_API_RETRY_MAX_SECS: u64 = 4;
+
+/// Real Slack Web API client (`chat.postMessage`).
+#[derive(Clone)]
+pub struct SlackApiClient {
+    base_url: Url,
+    bot_token: String,
+    http: Client,
+}
+
+impl SlackApiClient {
+    /// Creates a validated [`SlackApiClient`] targeting `api_base_url` with `bot_token`.
+    pub fn new(api_base_url: &str, bot_token: impl Into<String>) -> Result<Self, ProtocolError> {
+        let base_url = Url::parse(api_base_url.trim()).map_err(|e| {
+            ProtocolError::invalid(
+                "invalid_slack_api_url",
+                format!("invalid Slack API URL `{api_base_url}`: {e}"),
+            )
+        })?;
+        if !matches!(base_url.scheme(), "http" | "https") {
+            return Err(ProtocolError::invalid(
+                "invalid_slack_api_url",
+                "Slack API URL must use http:// or https://",
+            ));
+        }
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(SLACK_API_TIMEOUT_SECS))
+            .build()
+            .map_err(|e| {
+                ProtocolError::internal(format!("failed to build Slack HTTP client: {e}"))
+            })?;
+        Ok(Self {
+            base_url,
+            bot_token: bot_token.into(),
+            http,
+        })
+    }
+
+    /// Posts a Block Kit message with plain-text notification fallback via `chat.postMessage`
+    /// and returns the resulting Slack message timestamp (`ts`).
+    pub async fn post_message(
+        &self,
+        channel: &str,
+        thread_ts: Option<&str>,
+        plain_fallback: &str,
+        blocks: &[Block<'_>],
+    ) -> Result<String, ProtocolError> {
+        let mut base = self.base_url.clone();
+        if !base.path().ends_with('/') {
+            let p = format!("{}/", base.path());
+            base.set_path(&p);
+        }
+        let url = base
+            .join("chat.postMessage")
+            .map_err(|e| ProtocolError::invalid("invalid_slack_api_url", e.to_string()))?;
+
+        let mut payload = json!({
+            "channel": channel,
+            "text": plain_fallback,
+            "blocks": blocks,
+        });
+        if let Some(ts) = thread_ts.filter(|s| !s.trim().is_empty()) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("thread_ts".to_string(), json!(ts));
+            }
+        }
+
+        let mut backoff = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_millis(SLACK_API_RETRY_MIN_MS))
+            .with_max_delay(Duration::from_secs(SLACK_API_RETRY_MAX_SECS))
+            .with_max_times(SLACK_API_MAX_RETRIES)
+            .with_jitter()
+            .build();
+
+        loop {
+            let resp = self
+                .http
+                .post(url.clone())
+                .bearer_auth(&self.bot_token)
+                .json(&payload)
+                .send()
+                .await;
+
+            match resp {
+                Ok(r) if r.status().is_success() => {
+                    let body: Value = r.json().await.map_err(|e| {
+                        ProtocolError::internal(format!("invalid Slack API JSON response: {e}"))
+                    })?;
+                    if body.get("ok").and_then(Value::as_bool) != Some(true) {
+                        let err_code = body
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown_error");
+                        return Err(ProtocolError::internal(format!(
+                            "Slack chat.postMessage returned ok=false: {err_code}"
+                        )));
+                    }
+                    let ts = body
+                        .get("ts")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    return Ok(ts);
+                }
+                Ok(r)
+                    if r.status() == StatusCode::TOO_MANY_REQUESTS
+                        || r.status().is_server_error() =>
+                {
+                    let status = r.status();
+                    if let Some(delay) = backoff.next() {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(ProtocolError::internal(format!(
+                        "Slack API request failed after retries ({status})"
+                    )));
+                }
+                Ok(r) => {
+                    let status = r.status();
+                    let text = r.text().await.unwrap_or_default();
+                    return Err(ProtocolError::internal(format!(
+                        "Slack API request rejected ({status}): {text}"
+                    )));
+                }
+                Err(err) => {
+                    if let Some(delay) = backoff.next() {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    return Err(ProtocolError::internal(format!(
+                        "Slack API network error: {err}"
+                    )));
+                }
+            }
+        }
+    }
+}

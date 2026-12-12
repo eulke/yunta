@@ -8,10 +8,12 @@ publish = false
 description = "GitHub pull request and comment bridge consuming Yunta public events and relaying /yunta commands over the daemon protocol."
 
 [dependencies]
+axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-markdown.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 yunta-client = { workspace = true, features = ["https"] }
 yunta-domain.workspace = true
 yunta-forge.workspace = true
@@ -19,6 +21,7 @@ yunta-protocol.workspace = true
 yunta-render.workspace = true
 
 [dev-dependencies]
+reqwest.workspace = true
 tempfile.workspace = true
 yunta-engine.workspace = true
 yunta-server.workspace = true

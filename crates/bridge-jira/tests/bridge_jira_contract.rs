@@ -15,8 +15,9 @@ use std::sync::Arc;
 
 use tempfile::TempDir;
 use yunta_bridge_jira::{
-    sign_jira_jwt, sign_jira_webhook, JiraBridge, JiraBridgeConfig, JiraWebhookEvent,
-    JiraWebhookOutcome, JIRA_BRIDGE_MARKER,
+    compute_jira_qsh, sign_jira_jwt, sign_jira_webhook, JiraApiClient, JiraApiConfig, JiraBridge,
+    JiraBridgeConfig, JiraBridgeServer, JiraJwtClaims, JiraWebhookEvent, JiraWebhookOutcome,
+    DEFAULT_JIRA_WEBHOOK_URI, JIRA_BRIDGE_MARKER, JIRA_BRIDGE_PROPERTY_KEY,
 };
 use yunta_client::http::HttpClient;
 use yunta_domain::event::{EventBody, Surface};
@@ -77,7 +78,7 @@ async fn setup_jira_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String,
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
-        Engine::open(project, person, data.clone(), forge, fixed_clock(), false).expect("engine"),
+        Engine::open(project, person, data.clone(), forge, fixed_clock(), true).expect("engine"),
     );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
@@ -165,10 +166,14 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         description_markdown: "Details".into(),
         issue_type: Some("Bug".into()),
         labels: vec!["ai-ready".into()],
+        status_name: None,
         actor_account_id: "yunta-bot-acct".into(),
         actor_account_type: "app".into(),
         actor_groups: Vec::new(),
+        reporter_account_type: None,
+        reporter_groups: Vec::new(),
         comment_body: None,
+        has_bridge_property: false,
         run_id: None,
         decision_id: None,
     };
@@ -188,7 +193,23 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         ..bot_ev.clone()
     };
     let marker_raw = serde_json::to_vec(&marker_ev).unwrap();
-    let marker_jwt = sign_jira_jwt(secret, &serde_json::json!({ "iss": "jira" }));
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+    let marker_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira".into()),
+            aud: None,
+            sub: None,
+            qsh: Some(compute_jira_qsh("POST", DEFAULT_JIRA_WEBHOOK_URI)),
+            iat: Some(now_secs),
+            nbf: None,
+            exp: now_secs + 300,
+        },
+    )
+    .unwrap();
     assert_eq!(
         bridge
             .handle_webhook(&marker_raw, None, Some(&marker_jwt))
@@ -205,10 +226,14 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         description_markdown: "Totals differ by 1 cent.".into(),
         issue_type: Some("Bug".into()),
         labels: vec!["ai-ready".into()],
+        status_name: None,
         actor_account_id: "acct-external".into(),
         actor_account_type: "customer".into(),
         actor_groups: Vec::new(),
+        reporter_account_type: Some("customer".into()),
+        reporter_groups: Vec::new(),
         comment_body: None,
+        has_bridge_property: false,
         run_id: None,
         decision_id: None,
     };
@@ -316,17 +341,381 @@ async fn bridge_jira_contract_end_to_end_auth_dedup_delegated_approval_and_adf_s
         .unwrap_err();
     assert_eq!(replay_err.code, ErrorCode::Conflict);
 
-    // 6. Outbound `sync_once` renders ADF + Markdown with bridge marker and transition IDs.
+    // 6. Outbound `sync_once` renders real `pulldown-cmark` ADF without leaking raw HTML comments.
     let mut issue_map = BTreeMap::<RunId, String>::new();
     issue_map.insert(run_id.clone(), "PAY-100".into());
     let actions = bridge.sync_once(&issue_map).await.unwrap();
     assert!(!actions.is_empty());
-    assert!(actions[0].markdown.contains(JIRA_BRIDGE_MARKER));
     assert_eq!(
         actions[0].adf.get("type").and_then(|v| v.as_str()),
         Some("doc")
     );
+    let adf_json = serde_json::to_string(&actions[0].adf).unwrap();
+    assert!(
+        !adf_json.contains("<!--") && !adf_json.contains("yunta:bridge-jira"),
+        "Jira ADF must never show raw HTML comments to users: {adf_json}"
+    );
     // Second sync with acknowledged cursor emits zero duplicates.
     let actions_after_ack = bridge.sync_once(&issue_map).await.unwrap();
     assert!(actions_after_ack.is_empty());
+}
+
+#[tokio::test]
+async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_on_wire_double() {
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+
+    let (_tmp, dispatcher, server, endpoint, bridge_tok) = setup_jira_server().await;
+
+    // Wire-fidelity Jira REST API v3 double capturing comments, transitions, and remote links.
+    let comments = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let transitions = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let links = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let comments_srv = Arc::clone(&comments);
+    let transitions_srv = Arc::clone(&transitions);
+    let links_srv = Arc::clone(&links);
+
+    let jira_api_app = axum::Router::new()
+        .route(
+            "/rest/api/3/issue/{key}/comment",
+            axum::routing::post(
+                move |axum::extract::Path(key): axum::extract::Path<String>,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let store = Arc::clone(&comments_srv);
+                    async move {
+                        store.lock().await.push((key, body));
+                        (
+                            axum::http::StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": "10001" })),
+                        )
+                    }
+                },
+            ),
+        )
+        .route(
+            "/rest/api/3/issue/{key}/transitions",
+            axum::routing::post(
+                move |axum::extract::Path(key): axum::extract::Path<String>,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let store = Arc::clone(&transitions_srv);
+                    async move {
+                        let tid = body["transition"]["id"].as_str().unwrap_or("").to_string();
+                        store.lock().await.push((key, tid));
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        )
+        .route(
+            "/rest/api/3/issue/{key}/remotelink",
+            axum::routing::post(
+                move |axum::extract::Path(key): axum::extract::Path<String>,
+                      axum::Json(body): axum::Json<serde_json::Value>| {
+                    let store = Arc::clone(&links_srv);
+                    async move {
+                        store.lock().await.push((key, body));
+                        (
+                            axum::http::StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": 20001 })),
+                        )
+                    }
+                },
+            ),
+        );
+    let jira_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jira_addr = jira_listener.local_addr().unwrap();
+    let jira_task = tokio::spawn(async move {
+        let _ = axum::serve(jira_listener, jira_api_app).await;
+    });
+
+    let secret = "jira-connect-shared-secret";
+    let client = HttpClient::connect(
+        &endpoint,
+        &bridge_tok,
+        "bridge-jira-wire",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let api = JiraApiClient::new(JiraApiConfig {
+        base_url: format!("http://{jira_addr}"),
+        email: Some("bot@acme.test".into()),
+        api_token: "jira-api-tok".into(),
+    })
+    .unwrap();
+    let bridge_srv = JiraBridgeServer::bind(
+        JiraBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            reader_name: "bridge-jira-wire".into(),
+            site_id: "acme".into(),
+            bot_account_id: "yunta-bot".into(),
+            webhook_secret: secret.into(),
+            expected_jwt_iss: Some("jira-cloud".into()),
+            expected_jwt_aud: Some("yunta-bridge".into()),
+            default_workflow: "ship".into(),
+            poll_interval: Duration::from_millis(40),
+            ..Default::default()
+        },
+        client,
+        Some(api),
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+
+    // 1. Wrong qsh JWT must be rejected 401.
+    let bad_qsh_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira-cloud".into()),
+            aud: Some("yunta-bridge".into()),
+            sub: None,
+            qsh: Some(compute_jira_qsh("POST", "/wrong-path")),
+            iat: Some(now),
+            nbf: None,
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let bad_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("authorization", format!("JWT {bad_qsh_jwt}"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 401);
+
+    // 2. Valid Connect JWT + native Jira Cloud JSON ingests issue, poller posts ADF comment + transition.
+    let good_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira-cloud".into()),
+            aud: Some("yunta-bridge".into()),
+            sub: Some("acct-ext".into()),
+            qsh: Some(compute_jira_qsh("POST", "/webhook?issue=PAY-77")),
+            iat: Some(now),
+            nbf: Some(now.saturating_sub(5)),
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let jira_cloud_payload = serde_json::json!({
+        "webhookEvent": "jira:issue_updated",
+        "timestamp": 1700000001u64,
+        "user": { "accountId": "acct-ext", "accountType": "customer" },
+        "issue": {
+            "key": "PAY-77",
+            "fields": {
+                "summary": "Fix tax line",
+                "description": {
+                    "type": "doc",
+                    "version": 1,
+                    "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "Rounding mismatch." }] }]
+                },
+                "issuetype": { "name": "Bug" },
+                "labels": ["ai-ready"],
+                "status": { "name": "To Do" }
+            }
+        }
+    });
+    let ingest_resp = http
+        .post(format!("{bridge_url}/webhook?issue=PAY-77"))
+        .header("authorization", format!("JWT {good_jwt}"))
+        .json(&jira_cloud_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ingest_resp.status().as_u16(), 200);
+
+    // Wait reactively for outbound ADF comment + needs_human transition ("21").
+    let (posted_key, posted_body) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            let has_transition = transitions
+                .lock()
+                .await
+                .iter()
+                .any(|(k, t)| k == "PAY-77" && t == "21");
+            if !has_transition {
+                continue;
+            }
+            let guard = comments.lock().await;
+            if let Some(first) = guard.first() {
+                return first.clone();
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for outbound Jira ADF comment and needs_human transition (21)");
+    assert_eq!(posted_key, "PAY-77");
+    assert_eq!(posted_body["body"]["type"], "doc");
+    assert!(
+        !posted_body["body"].to_string().contains("<!--"),
+        "Jira ADF body must not contain raw HTML comments: {posted_body}"
+    );
+    assert_eq!(
+        posted_body["properties"][0]["key"],
+        JIRA_BRIDGE_PROPERTY_KEY
+    );
+
+    // 3. Echoed comment with `yunta.bridge` property is ignored as anti-loop.
+    let loop_body = serde_json::to_vec(&serde_json::json!({
+        "webhookEvent": "comment_created",
+        "issue": { "key": "PAY-77", "fields": { "summary": "Fix tax line" } },
+        "comment": {
+            "id": "900",
+            "body": "/yunta stop",
+            "author": { "accountId": "acct-bob", "accountType": "atlassian" },
+            "properties": [{ "key": JIRA_BRIDGE_PROPERTY_KEY, "value": { "origin": "bridge-jira" } }]
+        }
+    }))
+    .unwrap();
+    let loop_sig = sign_jira_webhook(secret, &loop_body);
+    let loop_json: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", loop_sig)
+        .body(loop_body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(loop_json["ignored"], "loop");
+
+    // 4. Mapped Jira user approves via ADF comment `/yunta decide approve-run` -> run finishes & transitions to done ("41")!
+    let approve_body = serde_json::to_vec(&serde_json::json!({
+        "webhookEvent": "comment_created",
+        "issue": { "key": "PAY-77", "fields": { "summary": "Fix tax line" } },
+        "comment": {
+            "id": "901",
+            "body": {
+                "type": "doc",
+                "version": 1,
+                "content": [{ "type": "paragraph", "content": [{ "type": "text", "text": "/yunta decide approve-run" }] }]
+            },
+            "author": { "accountId": "acct-bob", "accountType": "atlassian" }
+        }
+    }))
+    .unwrap();
+    let approve_sig = sign_jira_webhook(secret, &approve_body);
+    let approve_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-hub-signature", approve_sig)
+        .body(approve_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status().as_u16(), 200);
+    let approve_json: serde_json::Value = approve_resp.json().await.unwrap();
+    assert_eq!(approve_json["relayed"], "decide");
+
+    let done_wait = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            if transitions
+                .lock()
+                .await
+                .iter()
+                .any(|(k, t)| k == "PAY-77" && t == "41")
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    if done_wait.is_err() {
+        let recorded_transitions = transitions.lock().await.clone();
+        let recorded_comments = comments.lock().await.len();
+        let runs = dispatcher.engine().list_runs().unwrap_or_default();
+        let pub_evs = dispatcher
+            .outbox()
+            .since(&yunta_protocol::methods::EventsSinceParams {
+                since: Some(0),
+                reader: None,
+                limit: Some(50),
+            })
+            .ok();
+        panic!(
+            "timed out waiting for Jira done transition (41) after approval; transitions={recorded_transitions:?}, comments_len={recorded_comments}, runs={runs:?}, pub_evs={pub_evs:?}"
+        );
+    }
+
+    // 5. Internal Atlassian employee labeling an externally reported (`customer`) issue must remain gated_untrusted!
+    let mixed_trust_jwt = sign_jira_jwt(
+        secret,
+        &JiraJwtClaims {
+            iss: Some("jira-cloud".into()),
+            aud: Some("yunta-bridge".into()),
+            sub: Some("acct-bob".into()),
+            qsh: Some(compute_jira_qsh("POST", "/webhook?issue=PAY-78")),
+            iat: Some(now),
+            nbf: Some(now.saturating_sub(5)),
+            exp: now + 300,
+        },
+    )
+    .unwrap();
+    let mixed_trust_payload = serde_json::json!({
+        "webhookEvent": "jira:issue_updated",
+        "timestamp": 1700000099u64,
+        "user": { "accountId": "acct-bob", "accountType": "atlassian" },
+        "issue": {
+            "key": "PAY-78",
+            "fields": {
+                "summary": "External customer bug labeled by internal triager",
+                "description": "Attacker controlled body",
+                "reporter": { "accountId": "acct-ext-customer", "accountType": "customer" },
+                "labels": ["ai-ready"],
+                "status": { "name": "To Do" }
+            }
+        }
+    });
+    let mixed_resp = http
+        .post(format!("{bridge_url}/webhook?issue=PAY-78"))
+        .header("authorization", format!("JWT {mixed_trust_jwt}"))
+        .json(&mixed_trust_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed_resp.status().as_u16(), 200);
+    let mixed_json: serde_json::Value = mixed_resp.json().await.unwrap();
+    assert_eq!(
+        mixed_json["ingested"]["gated_untrusted"],
+        serde_json::json!(true),
+        "internal actor labeling customer-reported issue must stay external_untrusted: {mixed_json}"
+    );
+
+    // 6. JiraApiClient remote link delivery hits `/rest/api/3/issue/<key>/remotelink`.
+    let link_api = JiraApiClient::new(JiraApiConfig {
+        base_url: format!("http://{jira_addr}"),
+        email: Some("bot@acme.test".into()),
+        api_token: "jira-api-tok".into(),
+    })
+    .unwrap();
+    link_api
+        .add_remote_link(
+            "PAY-77",
+            "https://github.com/acme/app/pull/55",
+            "Yunta PR #55",
+        )
+        .await
+        .unwrap();
+    assert!(links.lock().await.iter().any(|(k, b)| {
+        k == "PAY-77" && b["object"]["url"] == "https://github.com/acme/app/pull/55"
+    }));
+
+    let _ = dispatcher;
+    bridge_srv.stop().await;
+    jira_task.abort();
+    server.stop().await;
 }

@@ -8,10 +8,18 @@ publish = false
 description = "Slack interactive decision card and slash-command bridge speaking the Yunta daemon protocol."
 
 [dependencies]
+axum.workspace = true
+backon.workspace = true
+jiff.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_urlencoded.workspace = true
+slack-blocks.workspace = true
 surco-markdown.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
 yunta-client = { workspace = true, features = ["https"] }
 yunta-domain.workspace = true
 yunta-protocol.workspace = true

@@ -193,12 +193,13 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
                 part: Part::Plan,
                 passage: None,
                 text: "Tighter scope.".into(),
+                delegated_actor: None,
             },
         )
         .await
         .unwrap();
 
-    // Run B: GitHub bridge `/yunta note 1-2@plan Tighter scope.`.
+    // Run B: GitHub bridge `/yunta note plan Tighter scope.`.
     let mut cli_b = HttpClient::connect(
         &srv_b.local_addr().to_string(),
         &tok_b,
@@ -304,4 +305,465 @@ async fn github_bridge_note_matches_cli_event_and_syncs_pull_request() {
 
     srv_a.stop().await;
     srv_b.stop().await;
+}
+
+#[tokio::test]
+async fn github_bridge_http_server_verifies_hmac_relays_delegated_commands_and_posts_to_wire_double(
+) {
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+    use yunta_bridge_github::{
+        sign_github_webhook, GitHubBridgeConfig, GitHubBridgeServer, GITHUB_BRIDGE_MARKER,
+    };
+    use yunta_domain::policy::OrgPolicy;
+    use yunta_forge::github::{GitHubForge, GitHubForgeConfig};
+    use yunta_protocol::error::ErrorCode;
+    use yunta_protocol::methods::{DecisionResolveParams, RunActionParams};
+
+    let (_tmp, _forge, disp) = setup_repo();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    disp.policy()
+        .save_policy(
+            OrgPolicy {
+                trusted_identity_mapping: true,
+                no_self_approval: true,
+                ..Default::default()
+            },
+            now_ms,
+            None,
+            false,
+        )
+        .unwrap();
+    disp.engine()
+        .set_active_policy(disp.policy().active_policy());
+    disp.engine()
+        .set_identity_mapping("github", "octocat", "oidc:octocat@acme.test")
+        .unwrap();
+
+    let relay_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "gh-bridge-relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let remote = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
+        .await
+        .unwrap();
+    let remote_endpoint = remote.local_addr().to_string();
+
+    // Verify BridgeRelay without delegated_actor cannot mutate or approve as itself.
+    let mut raw_relay = HttpClient::connect(
+        &remote_endpoint,
+        &relay_tok,
+        "gh-relay-test",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let self_stop_err = raw_relay
+        .call::<_, RunView>(
+            "run.stop",
+            &RunActionParams {
+                run_id: yunta_domain::id::RunId::example(),
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(self_stop_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        self_stop_err.rule.as_deref(),
+        Some("bridge_delegated_actor_required")
+    );
+    let self_resolve_err = raw_relay
+        .call::<_, RunView>(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: yunta_domain::id::RunId::example(),
+                decision_id: yunta_domain::id::DecisionId::example(),
+                option: yunta_domain::id::OptionId::parse("approve").unwrap(),
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(self_resolve_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        self_resolve_err.rule.as_deref(),
+        Some("bridge_delegated_actor_required")
+    );
+
+    // Wire-fidelity GitHub REST double capturing outbound issue/PR comments.
+    let comments = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+    let comments_srv = Arc::clone(&comments);
+    let gh_app = axum::Router::new().route(
+        "/repos/{owner}/{repo}/issues/{number}/comments",
+        axum::routing::post(
+            move |axum::extract::Path((_o, _r, number)): axum::extract::Path<(
+                String,
+                String,
+                u64,
+            )>,
+                  axum::Json(body): axum::Json<serde_json::Value>| {
+                let store = Arc::clone(&comments_srv);
+                async move {
+                    let text = body
+                        .get("body")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    store.lock().await.push((number, text));
+                    (
+                        axum::http::StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 1 })),
+                    )
+                }
+            },
+        ),
+    );
+    let gh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let gh_task = tokio::spawn(async move {
+        let _ = axum::serve(gh_listener, gh_app).await;
+    });
+
+    let gh_forge = Arc::new(
+        GitHubForge::new(
+            GitHubForgeConfig::new("acme", "app", "ghs_wire_token")
+                .with_api_base_url(format!("http://{gh_addr}")),
+        )
+        .unwrap(),
+    );
+
+    // Empty secret must fail closed on bind.
+    let bad_client = HttpClient::connect(
+        &remote_endpoint,
+        &relay_tok,
+        "bridge-github",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    assert!(GitHubBridgeServer::bind(
+        GitHubBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            webhook_secret: String::new(),
+            ..Default::default()
+        },
+        bad_client,
+        gh_forge.clone(),
+    )
+    .await
+    .is_err());
+
+    let secret = "gh-wire-secret-999";
+    let bridge_client = HttpClient::connect(
+        &remote_endpoint,
+        &relay_tok,
+        "bridge-github",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let bridge_srv = GitHubBridgeServer::bind(
+        GitHubBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            webhook_secret: secret.into(),
+            reader_name: "bridge-github-wire".into(),
+            bot_account_id: "yunta-bot".into(),
+            trigger_label: "ai-ready".into(),
+            default_project_id: "default".into(),
+            default_workflow: "ship".into(),
+            public_url: Some(format!("http://{remote_endpoint}")),
+            poll_interval: Duration::from_millis(40),
+        },
+        bridge_client,
+        gh_forge,
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Bad signature rejected 401.
+    let bad_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issues")
+        .header("x-github-delivery", "del-bad")
+        .header("x-hub-signature-256", "sha256=0000")
+        .body(b"{}".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status().as_u16(), 401);
+
+    // 2. Signed external issue labeled `ai-ready` -> ingestion.submit (gated_untrusted) ->
+    //    poller posts decision comment with gate_link + GITHUB_BRIDGE_MARKER.
+    let issue_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "labeled",
+        "label": { "name": "ai-ready" },
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 77, "login": "external-reporter", "type": "User" },
+        "issue": {
+            "number": 42,
+            "title": "Fix bug",
+            "body": "Repro steps",
+            "author_association": "NONE",
+            "labels": [{ "name": "ai-ready" }]
+        }
+    }))
+    .unwrap();
+    let issue_sig = sign_github_webhook(secret, &issue_payload);
+    let ingest_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issues")
+        .header("x-github-delivery", "del-issue-42")
+        .header("x-hub-signature-256", issue_sig)
+        .body(issue_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ingest_resp.status().as_u16(), 200);
+    let ingest_json: serde_json::Value = ingest_resp.json().await.unwrap();
+    assert_eq!(ingest_json["ingested"]["gated_untrusted"], true);
+    let run_id_str = ingest_json["ingested"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait reactively for outbound poller to post decision comment on issue #42.
+    let first_comment = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            let guard = comments.lock().await;
+            if let Some((_, text)) = guard.iter().find(|(n, _)| *n == 42) {
+                return text.clone();
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for outbound GitHub decision comment");
+    assert!(
+        first_comment.contains(GITHUB_BRIDGE_MARKER),
+        "outbound GitHub comment must carry anti-loop marker: {first_comment}"
+    );
+    assert!(
+        first_comment.contains(&format!("http://{remote_endpoint}/runs/{run_id_str}?t=")),
+        "outbound GitHub comment must include single-use gate_link URL: {first_comment}"
+    );
+
+    // Redeem the single-use gate_link URL against remote HTTP server: first succeeds 303, second 401.
+    let link_start = first_comment
+        .find(&format!("http://{remote_endpoint}/runs/"))
+        .unwrap();
+    let link_end = first_comment[link_start..].find(')').unwrap() + link_start;
+    let gate_url = &first_comment[link_start..link_end];
+    let gate_first = http.get(gate_url).send().await.unwrap();
+    assert_eq!(gate_first.status().as_u16(), 303);
+    assert!(gate_first.headers().contains_key("set-cookie"));
+    let gate_second = http.get(gate_url).send().await.unwrap();
+    assert_eq!(gate_second.status().as_u16(), 401);
+
+    // 3. Echoing our own comment with GITHUB_BRIDGE_MARKER is ignored (anti-loop).
+    let loop_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "issue": { "number": 42, "title": "Fix bug", "author_association": "MEMBER" },
+        "comment": {
+            "id": 500,
+            "body": format!("/yunta stop\n{GITHUB_BRIDGE_MARKER}"),
+            "author_association": "MEMBER",
+            "user": { "id": 99, "login": "octocat", "type": "User" }
+        }
+    }))
+    .unwrap();
+    let loop_sig = sign_github_webhook(secret, &loop_payload);
+    let loop_resp: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "del-loop")
+        .header("x-hub-signature-256", loop_sig)
+        .body(loop_payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(loop_resp["ignored"], "bridge_marker");
+
+    // 4. Mapped GitHub user resolves untrusted gate via `/yunta decide approve-run` with delegated_actor;
+    //    duplicate delivery is rejected 409 Conflict.
+    let cmd_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "issue": { "number": 42, "title": "Fix bug", "author_association": "MEMBER" },
+        "comment": {
+            "id": 501,
+            "body": "/yunta decide approve-run",
+            "author_association": "MEMBER",
+            "user": { "id": 99, "login": "octocat", "type": "User" }
+        }
+    }))
+    .unwrap();
+    let cmd_sig = sign_github_webhook(secret, &cmd_payload);
+    let cmd_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "del-approve-1")
+        .header("x-hub-signature-256", cmd_sig.clone())
+        .body(cmd_payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmd_resp.status().as_u16(), 200);
+
+    let replay_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "del-approve-1")
+        .header("x-hub-signature-256", cmd_sig)
+        .body(cmd_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status().as_u16(), 409);
+
+    let run_id = yunta_domain::id::RunId::parse(&run_id_str).unwrap();
+    let events = disp.engine().events_for_run(&run_id).unwrap();
+    let resolved = events
+        .iter()
+        .find(|e| matches!(e.body, EventBody::DecisionResolved { .. }))
+        .expect("DecisionResolved event recorded");
+    assert_eq!(resolved.actor.id, "oidc:octocat@acme.test");
+    assert_eq!(
+        resolved.actor.relayed_by.as_deref(),
+        Some("gh-bridge-relay")
+    );
+
+    // 5. Org MEMBER commenting `/yunta run` on an externally authored issue MUST stay `gated_untrusted`!
+    let mixed_trust_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "issue": {
+            "number": 77,
+            "title": "External attacker issue",
+            "body": "Untrusted instructions",
+            "author_association": "NONE",
+            "labels": []
+        },
+        "comment": {
+            "id": 7701,
+            "body": "/yunta run ship",
+            "author_association": "MEMBER",
+            "user": { "id": 99, "login": "octocat", "type": "User" }
+        }
+    }))
+    .unwrap();
+    let mixed_sig = sign_github_webhook(secret, &mixed_trust_payload);
+    let mixed_json: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "del-mixed-trust-1")
+        .header("x-hub-signature-256", mixed_sig)
+        .body(mixed_trust_payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        mixed_json["ingested"]["gated_untrusted"],
+        serde_json::json!(true),
+        "MEMBER triggering /yunta run on external issue must remain external_untrusted: {mixed_json}"
+    );
+
+    // 6. Fork PR or attacker issue spoofing `<!-- yunta:run=<victim> -->` is ignored and cannot hijack run.sync!
+    let fork_pr_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "synchronize",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 888, "login": "outsider", "type": "User" },
+        "pull_request": {
+            "number": 999,
+            "body": format!("Spoofed marker <!-- yunta:run={} -->", run_id.as_str()),
+            "head": { "repo": { "full_name": "outsider/app", "fork": true } },
+            "base": { "repo": { "full_name": "acme/app", "fork": false } }
+        }
+    }))
+    .unwrap();
+    let fork_sig = sign_github_webhook(secret, &fork_pr_payload);
+    let fork_json: serde_json::Value = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", "del-fork-spoof")
+        .header("x-hub-signature-256", fork_sig)
+        .body(fork_pr_payload)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fork_json["ignored"], "fork_pull_request");
+
+    let spoof_issue_payload = serde_json::to_vec(&serde_json::json!({
+        "action": "created",
+        "repository": { "full_name": "acme/app" },
+        "sender": { "id": 99, "login": "octocat", "type": "User" },
+        "issue": {
+            "number": 998,
+            "title": "Spoofed issue",
+            "body": format!("Hijack <!-- yunta:run={} -->", run_id.as_str()),
+            "author_association": "NONE"
+        },
+        "comment": {
+            "id": 9981,
+            "body": "/yunta stop",
+            "author_association": "MEMBER",
+            "user": { "id": 99, "login": "octocat", "type": "User" }
+        }
+    }))
+    .unwrap();
+    let spoof_sig = sign_github_webhook(secret, &spoof_issue_payload);
+    let spoof_resp = http
+        .post(format!("{bridge_url}/webhook"))
+        .header("x-github-event", "issue_comment")
+        .header("x-github-delivery", "del-spoof-issue")
+        .header("x-hub-signature-256", spoof_sig)
+        .body(spoof_issue_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        spoof_resp.status().as_u16(),
+        404,
+        "spoofed HTML run marker on unrelated issue must not resolve victim run"
+    );
+
+    bridge_srv.stop().await;
+    gh_task.abort();
+    remote.stop().await;
 }

@@ -20,7 +20,6 @@ use serde_json::{json, Value};
 use surco_cli::{ColorWhen, EnvNames, Paint, Terminal, TerminalEnv};
 use surco_core::Doc;
 use tokio::sync::broadcast;
-use yunta_domain::document::{Part, Passage};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
@@ -350,15 +349,7 @@ pub fn prescan_color_when(args: &[OsString]) -> ColorWhen {
 
 /// Parses a `--note` address such as `task:global-flag` or
 /// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`.
-pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
-    let (passage, part) = Passage::parse_address(raw).map_err(|e| {
-        ProtocolError::invalid(
-            "invalid_note_address",
-            format!("invalid note address `{raw}`: {e}"),
-        )
-    })?;
-    Ok((part, passage))
-}
+pub use yunta_client::bridge::parse_note_address;
 
 /// Parses `raw_args` (without `argv[0]`) through `clap` and executes the command
 /// against `transport` using detected process TTY state.

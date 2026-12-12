@@ -4758,6 +4758,7 @@ nodes:
                     part: Part::Plan,
                     passage: None,
                     text: "Check edge case".into(),
+                    delegated_actor: None,
                 },
                 actor.clone(),
             )
@@ -4797,6 +4798,7 @@ nodes:
                     part: Part::Plan,
                     passage: None,
                     text: "should fail".into(),
+                    delegated_actor: None,
                 },
                 actor.clone(),
             )

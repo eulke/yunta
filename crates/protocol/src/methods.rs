@@ -103,6 +103,7 @@ impl Role {
                     | Method::RunSync
                     | Method::RunGet
                     | Method::RunList
+                    | Method::RunReceipt
                     | Method::DecisionList
                     | Method::DecisionGet
                     | Method::DecisionNote
@@ -803,10 +804,18 @@ pub struct RunRequest {
     pub idempotency_key: Option<String>,
 }
 
-/// Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.
+/// Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunIdParams {
     pub run_id: RunId,
+}
+
+/// Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunActionParams {
+    pub run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Parameters for `run.list`.
@@ -828,6 +837,8 @@ pub struct RunResumeParams {
     pub grant_tokens: Option<u64>,
     #[serde(default)]
     pub runner_override: Option<RunnerName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Parameters for `run.grant`.
@@ -836,6 +847,8 @@ pub struct RunGrantParams {
     pub run_id: RunId,
     pub cap: String,
     pub amount: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Parameters for `run.stats`.
@@ -872,6 +885,8 @@ pub struct DecisionNoteParams {
     #[serde(default)]
     pub passage: Option<Passage>,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Bridge-relayed external actor verified server-side via `identity_mappings`
@@ -905,6 +920,8 @@ pub struct SessionMessageParams {
     pub session_id: Option<SessionId>,
     #[serde(default)]
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_actor: Option<DelegatedActor>,
 }
 
 /// Parameters for `workflow.get`.
@@ -1141,8 +1158,9 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::RunPreflight => (schema_val::<RunRequest>(), schema_val::<PreflightReport>()),
         Method::RunStart => (schema_val::<RunRequest>(), schema_val::<RunView>()),
-        Method::RunGet | Method::RunStop | Method::RunClose | Method::RunSync => {
-            (schema_val::<RunIdParams>(), schema_val::<RunView>())
+        Method::RunGet | Method::RunSync => (schema_val::<RunIdParams>(), schema_val::<RunView>()),
+        Method::RunStop | Method::RunClose => {
+            (schema_val::<RunActionParams>(), schema_val::<RunView>())
         }
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
         Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),

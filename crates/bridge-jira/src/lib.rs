@@ -1,42 +1,77 @@
 //! Bidirectional Jira issue bridge consuming Yunta public events and relaying
-//! Jira webhooks, status transitions, PR link updates, and `/yunta` commands
+//! Jira webhooks, status transitions, PR remote links, and `/yunta` commands
 //! over the standard daemon protocol (`Surface::Bridge`).
 //!
-//! Enforces HMAC-SHA256 webhook signatures and HS256 JWT verification, ignores
-//! bot-authored events and Yunta bridge markers to guarantee zero webhook loops,
-//! classifies `ContentTrust` from Jira account type and group membership, and
-//! renders comments through `yunta-render` + `surco-markdown` wrapped in ADF.
+//! Enforces fail-closed HMAC-SHA256 webhook signatures and Atlassian Connect
+//! HS256 JWT verification (`alg`/`exp`/`nbf`/`iss`/`aud` + canonical `qsh`),
+//! converts Markdown into Atlassian Document Format (ADF) via `pulldown-cmark`
+//! without leaking raw HTML comments to users, ignores bot-authored events and
+//! Yunta comment properties/markers for zero webhook loops, classifies
+//! `ContentTrust` from Jira account type and group membership, and delivers
+//! outbound comments, transitions, and PR links via Jira REST API v3.
+//!
+//! Modules:
+//! - [`adf`]: Markdown to Atlassian Document Format conversion.
+//! - [`api`]: Jira REST API client for comments, transitions, and PR remote links.
+//! - [`auth`]: HMAC-SHA256 webhook signature and Atlassian Connect HS256 JWT / `qsh` verification.
+
+pub mod adf;
+pub mod api;
+pub mod auth;
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, Method as HttpMethod, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest as _, Sha256};
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+use yunta_client::bridge::{
+    execute_bridge_command, http_status_for_error, mint_gate_link, parse_bridge_command,
+    run_event_poller, BridgeCommand, DEFAULT_BRIDGE_POLL_LIMIT, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+};
 use yunta_client::http::HttpClient;
-use yunta_domain::document::{Part, Passage};
-use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::document::Receipt;
+use yunta_domain::id::{DecisionId, RunId};
 use yunta_domain::ingestion::{
-    WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
-    WorkItemTarget, WorkItemTriggerActor,
+    ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
+    WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionNoteParams, DecisionResolveParams, DelegatedActor, EventsAckParams,
-    EventsSincePage, EventsSinceParams, IngestionSubmitParams, IngestionSubmitResult, RunIdParams,
-    SessionMessageParams,
+    AckResult, DecisionGetParams, DelegatedActor, EventsAckParams, EventsSincePage,
+    EventsSinceParams, IngestionSubmitParams, IngestionSubmitResult, PublicEventRecord,
+    RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 
-/// Hidden marker appended to every bridge-authored comment to guarantee anti-loop immunity.
+pub use adf::markdown_to_adf;
+pub use api::{validate_issue_key, JiraApiClient, JiraApiConfig, JIRA_BRIDGE_PROPERTY_KEY};
+pub use auth::{
+    compute_jira_qsh, sign_jira_jwt, sign_jira_webhook, verify_jira_jwt, verify_jira_signature,
+    JiraJwtClaims,
+};
+
+/// Technical marker recognized in plain-text comments for anti-loop immunity.
 pub const JIRA_BRIDGE_MARKER: &str = "<!-- yunta:bridge-jira -->";
 
 /// Default Jira Cloud comment length ceiling (32,768 characters).
 pub const JIRA_COMMENT_LIMIT: usize = 32_768;
 
-/// HMAC-SHA256 block size in bytes (RFC 2104).
-const HMAC_BLOCK_BYTES: usize = 64;
+/// Default polling interval between `events.since` requests (`2` seconds).
+const DEFAULT_POLL_INTERVAL_SECS: u64 = 2;
+
+/// Default webhook request path used when direct callers omit an HTTP URI.
+pub const DEFAULT_JIRA_WEBHOOK_URI: &str = "/webhook";
 
 /// Jira workflow transition IDs mapped from Yunta run states.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,41 +81,53 @@ pub struct JiraTransitions {
     pub needs_human: Option<String>,
 }
 
-/// Configuration for [`JiraBridge`].
+/// Configuration for [`JiraBridge`] and [`JiraBridgeServer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JiraBridgeConfig {
+    pub listen: SocketAddr,
     pub reader_name: String,
     pub site_id: String,
     pub bot_account_id: String,
     pub webhook_secret: String,
+    pub expected_jwt_iss: Option<String>,
+    pub expected_jwt_aud: Option<String>,
     pub trigger_label: String,
+    pub trigger_status: Option<String>,
     pub default_project_id: String,
     pub default_workflow: String,
     pub allowed_org_groups: Vec<String>,
     pub transitions: JiraTransitions,
+    pub public_url: Option<String>,
+    pub poll_interval: Duration,
 }
 
 impl Default for JiraBridgeConfig {
     fn default() -> Self {
         Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8782)),
             reader_name: "bridge-jira".to_string(),
             site_id: "acme".to_string(),
             bot_account_id: "yunta-bot".to_string(),
             webhook_secret: String::new(),
+            expected_jwt_iss: None,
+            expected_jwt_aud: None,
             trigger_label: "ai-ready".to_string(),
+            trigger_status: None,
             default_project_id: "default".to_string(),
-            default_workflow: "fragua".to_string(),
+            default_workflow: "yunta/bugfix-repro".to_string(),
             allowed_org_groups: Vec::new(),
             transitions: JiraTransitions {
                 in_review: Some("31".to_string()),
                 done: Some("41".to_string()),
                 needs_human: Some("21".to_string()),
             },
+            public_url: None,
+            poll_interval: Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
         }
     }
 }
 
-/// Inbound Jira issue/comment webhook payload.
+/// Normalized inbound Jira issue or comment webhook payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JiraWebhookEvent {
     pub webhook_event_id: String,
@@ -92,21 +139,32 @@ pub struct JiraWebhookEvent {
     pub issue_type: Option<String>,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub status_name: Option<String>,
     pub actor_account_id: String,
     pub actor_account_type: String,
     #[serde(default)]
     pub actor_groups: Vec<String>,
+    /// Optional issue reporter account type (`atlassian`, `customer`, etc.) checked alongside the triggering actor.
+    #[serde(default)]
+    pub reporter_account_type: Option<String>,
+    /// Optional issue reporter org groups checked alongside the triggering actor.
+    #[serde(default)]
+    pub reporter_groups: Vec<String>,
     #[serde(default)]
     pub comment_body: Option<String>,
+    #[serde(default)]
+    pub has_bridge_property: bool,
     #[serde(default)]
     pub run_id: Option<RunId>,
     #[serde(default)]
     pub decision_id: Option<DecisionId>,
 }
 
-/// Outbound Jira comment and transition actions emitted by the bridge.
+/// Outbound Jira comment, remote link, and transition actions emitted by the bridge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JiraOutboundAction {
+    pub run_id: RunId,
     pub issue_key: String,
     pub markdown: String,
     pub adf: Value,
@@ -125,289 +183,288 @@ pub enum JiraWebhookOutcome {
     CommandRelayed { verb: String },
 }
 
-/// Computes RFC 2104 HMAC-SHA256 hex signature matching Jira webhook `X-Hub-Signature`.
+/// Formats a [`DecisionView`] as Jira Markdown (converted via [`markdown_to_adf`]).
 #[must_use]
-pub fn sign_jira_webhook(secret: &str, body: &[u8]) -> String {
-    let mac = hmac_sha256(secret.as_bytes(), body);
-    format!("sha256={}", const_hex::encode(mac))
+pub fn format_jira_decision_markdown(decision: &DecisionView, gate_link: Option<&str>) -> String {
+    let doc = yunta_render::plan::render_decision(decision);
+    let mut md = surco_markdown::description(&doc, JIRA_COMMENT_LIMIT);
+    if let Some(link) = gate_link {
+        md.push_str("\n\n[Review and decide in Yunta](");
+        md.push_str(link);
+        md.push(')');
+    }
+    md
 }
 
-/// Verifies a Jira `X-Hub-Signature` header in constant time.
+/// Formats a [`Receipt`] as Jira Markdown (converted via [`markdown_to_adf`]).
 #[must_use]
-pub fn verify_jira_signature(secret: &str, body: &[u8], header_value: &str) -> bool {
-    let expected = sign_jira_webhook(secret, body);
-    constant_time_eq(expected.as_bytes(), header_value.trim().as_bytes())
+pub fn format_jira_receipt_markdown(receipt: &Receipt) -> String {
+    let doc = yunta_render::views::render_receipt(receipt);
+    surco_markdown::description(&doc, JIRA_COMMENT_LIMIT)
 }
 
-/// Signs an HS256 JWT token for Jira Connect webhook authentication tests and helpers.
-#[must_use]
-pub fn sign_jira_jwt(secret: &str, claims: &Value) -> String {
-    let header_b64 = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
-    let claims_bytes = serde_json::to_vec(claims).unwrap_or_default();
-    let claims_b64 = URL_SAFE_NO_PAD.encode(&claims_bytes);
-    let signing_input = format!("{header_b64}.{claims_b64}");
-    let sig = hmac_sha256(secret.as_bytes(), signing_input.as_bytes());
-    let sig_b64 = URL_SAFE_NO_PAD.encode(sig);
-    format!("{signing_input}.{sig_b64}")
-}
-
-/// Verifies an HS256 Jira Connect JWT token and returns its parsed JSON claims.
-pub fn verify_jira_jwt(secret: &str, token: &str) -> Result<Value, ProtocolError> {
-    let mut parts = token.split('.');
-    let (Some(header_b64), Some(claims_b64), Some(sig_b64), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(ProtocolError::new(
-            ErrorCode::Unauthenticated,
-            Some("jira_jwt"),
-            "malformed JWT token",
+/// Parses either a normalized [`JiraWebhookEvent`] or a native Jira Cloud REST webhook JSON body.
+pub fn parse_jira_webhook_payload(raw_body: &[u8]) -> Result<JiraWebhookEvent, ProtocolError> {
+    if let Ok(normalized) = serde_json::from_slice::<JiraWebhookEvent>(raw_body) {
+        validate_issue_key(&normalized.issue_key)?;
+        return Ok(normalized);
+    }
+    let val: Value = serde_json::from_slice(raw_body).map_err(|e| {
+        ProtocolError::invalid("invalid_jira_payload", format!("malformed Jira JSON: {e}"))
+    })?;
+    let Some(issue) = val.get("issue") else {
+        return Err(ProtocolError::invalid(
+            "invalid_jira_payload",
+            "Jira webhook payload missing `issue` object",
         ));
     };
-    let signing_input = format!("{header_b64}.{claims_b64}");
-    let expected = URL_SAFE_NO_PAD.encode(hmac_sha256(secret.as_bytes(), signing_input.as_bytes()));
-    if !constant_time_eq(expected.as_bytes(), sig_b64.as_bytes()) {
-        return Err(ProtocolError::new(
-            ErrorCode::Unauthenticated,
-            Some("jira_jwt"),
-            "JWT signature verification failed",
-        ));
-    }
-    let claims_raw = URL_SAFE_NO_PAD.decode(claims_b64.as_bytes()).map_err(|_| {
-        ProtocolError::new(
-            ErrorCode::Unauthenticated,
-            Some("jira_jwt"),
-            "invalid JWT claims encoding",
-        )
-    })?;
-    serde_json::from_slice(&claims_raw).map_err(|_| {
-        ProtocolError::new(
-            ErrorCode::Unauthenticated,
-            Some("jira_jwt"),
-            "invalid JWT claims JSON",
-        )
-    })
-}
-
-/// Wraps rendered Markdown into a minimal Atlassian Document Format (ADF) comment document.
-#[must_use]
-pub fn markdown_to_adf(markdown: &str) -> Value {
-    let paragraphs: Vec<Value> = markdown
-        .split("\n\n")
-        .filter(|block| !block.trim().is_empty())
-        .map(|block| {
-            json!({
-                "type": "paragraph",
-                "content": [{ "type": "text", "text": block.trim() }]
-            })
+    let issue_key =
+        validate_issue_key(issue.get("key").and_then(Value::as_str).ok_or_else(|| {
+            ProtocolError::invalid("invalid_jira_payload", "Jira webhook missing `issue.key`")
+        })?)?
+        .to_string();
+    let fields = issue.get("fields").unwrap_or(&Value::Null);
+    let summary = fields
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let description_markdown = fields
+        .get("description")
+        .map(extract_jira_text)
+        .unwrap_or_default();
+    let issue_type = fields
+        .get("issuetype")
+        .and_then(|t| t.get("name"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let labels: Vec<String> = fields
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
         })
-        .collect();
-    json!({
-        "version": 1,
-        "type": "doc",
-        "content": paragraphs,
+        .unwrap_or_default();
+    let status_name = fields
+        .get("status")
+        .and_then(|s| s.get("name"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let comment = val.get("comment");
+    let comment_body = comment
+        .and_then(|c| c.get("body"))
+        .map(extract_jira_text)
+        .filter(|s| !s.trim().is_empty());
+    let has_bridge_property = comment
+        .and_then(|c| c.get("properties"))
+        .and_then(Value::as_array)
+        .is_some_and(|props| {
+            props
+                .iter()
+                .any(|p| p.get("key").and_then(Value::as_str) == Some(JIRA_BRIDGE_PROPERTY_KEY))
+        });
+
+    let actor_obj = comment
+        .and_then(|c| c.get("author"))
+        .or_else(|| val.get("user"))
+        .or_else(|| fields.get("reporter"))
+        .unwrap_or(&Value::Null);
+    let actor_account_id = actor_obj
+        .get("accountId")
+        .or_else(|| actor_obj.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let actor_account_type = actor_obj
+        .get("accountType")
+        .and_then(Value::as_str)
+        .unwrap_or("customer")
+        .to_string();
+    let actor_groups: Vec<String> = actor_obj
+        .get("groups")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let reporter_obj = fields.get("reporter");
+    let reporter_account_type = reporter_obj.map(|r| {
+        r.get("accountType")
+            .and_then(Value::as_str)
+            .unwrap_or("customer")
+            .to_string()
+    });
+    let reporter_groups: Vec<String> = reporter_obj
+        .and_then(|r| r.get("groups"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let webhook_event_id = val
+        .get("webhook_event_id")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .or_else(|| {
+            comment
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
+                .map(|cid| format!("jira-comment-{cid}"))
+        })
+        .or_else(|| {
+            val.get("timestamp")
+                .and_then(Value::as_u64)
+                .map(|ts| format!("jira-{issue_key}-{ts}"))
+        })
+        .unwrap_or_else(|| format!("jira-{issue_key}"));
+
+    Ok(JiraWebhookEvent {
+        webhook_event_id,
+        issue_key,
+        summary,
+        description_markdown,
+        issue_type,
+        labels,
+        status_name,
+        actor_account_id,
+        actor_account_type,
+        actor_groups,
+        reporter_account_type,
+        reporter_groups,
+        comment_body,
+        has_bridge_property,
+        run_id: None,
+        decision_id: None,
     })
 }
 
-/// Stateless Jira bridge polling public events and handling inbound webhooks over [`HttpClient`].
+fn extract_jira_text(val: &Value) -> String {
+    match val {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => {
+            if let Some(t) = map.get("text").and_then(Value::as_str) {
+                return t.to_string();
+            }
+            let Some(children) = map.get("content").and_then(Value::as_array) else {
+                return String::new();
+            };
+            let is_block = matches!(
+                map.get("type").and_then(Value::as_str),
+                Some("doc" | "bulletList" | "orderedList" | "listItem" | "blockquote")
+            );
+            let sep = if is_block { "\n" } else { "" };
+            children
+                .iter()
+                .map(extract_jira_text)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(sep)
+        }
+        Value::Array(items) => items
+            .iter()
+            .map(extract_jira_text)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Stateful Jira bridge consuming `events.since` and verifying/relaying Jira webhooks.
 pub struct JiraBridge {
     client: HttpClient,
     config: JiraBridgeConfig,
+    api: Option<JiraApiClient>,
+    issue_to_run: BTreeMap<String, RunId>,
+    run_to_issue: BTreeMap<RunId, String>,
+    last_handled_position: u64,
 }
 
 impl JiraBridge {
-    /// Creates a new Jira bridge bound to a remote Yunta HTTP client.
+    /// Creates a new [`JiraBridge`] over an authenticated `HttpClient` (`Surface::Bridge`).
     #[must_use]
     pub fn new(client: HttpClient, config: JiraBridgeConfig) -> Self {
-        Self { client, config }
+        Self {
+            client,
+            config,
+            api: None,
+            issue_to_run: BTreeMap::new(),
+            run_to_issue: BTreeMap::new(),
+            last_handled_position: 0,
+        }
     }
 
-    /// Processes an authenticated inbound Jira webhook (label trigger or `/yunta` comment).
+    /// Attaches a real [`JiraApiClient`] for outbound comment, transition, and PR link delivery.
+    #[must_use]
+    pub fn with_api(mut self, api: JiraApiClient) -> Self {
+        self.api = Some(api);
+        self
+    }
+
+    /// Authenticates and handles one inbound Jira webhook payload using the default
+    /// `POST /webhook` request URI for JWT `qsh` validation.
     pub async fn handle_webhook(
         &mut self,
         raw_body: &[u8],
-        signature_header: Option<&str>,
+        hmac_signature_header: Option<&str>,
         jwt_token: Option<&str>,
     ) -> Result<JiraWebhookOutcome, ProtocolError> {
-        if !self.config.webhook_secret.is_empty() {
-            let sig_ok = signature_header
-                .is_some_and(|h| verify_jira_signature(&self.config.webhook_secret, raw_body, h));
-            let jwt_ok = jwt_token
-                .is_some_and(|tok| verify_jira_jwt(&self.config.webhook_secret, tok).is_ok());
-            if !sig_ok && !jwt_ok {
-                return Err(ProtocolError::new(
-                    ErrorCode::Unauthenticated,
-                    Some("jira_webhook_auth"),
-                    "missing or invalid Jira webhook signature / JWT",
-                ));
-            }
-        }
-
-        let event: JiraWebhookEvent = serde_json::from_slice(raw_body).map_err(|e| {
-            ProtocolError::invalid("jira_payload", format!("invalid Jira webhook JSON: {e}"))
-        })?;
-
-        // Anti-loop protection: ignore bot-authored events and comments containing bridge marker.
-        if event.actor_account_id == self.config.bot_account_id {
-            return Ok(JiraWebhookOutcome::IgnoredLoop);
-        }
-        if event
-            .comment_body
-            .as_deref()
-            .is_some_and(|body| body.contains(JIRA_BRIDGE_MARKER))
-        {
-            return Ok(JiraWebhookOutcome::IgnoredLoop);
-        }
-
-        // Check `/yunta` slash commands in comments first.
-        if let Some(comment) = event.comment_body.as_deref() {
-            if let Some(cmd_line) = comment
-                .lines()
-                .map(str::trim)
-                .find(|l| l.starts_with("/yunta "))
-            {
-                let rest = cmd_line.trim_start_matches("/yunta").trim();
-                let mut parts = rest.splitn(2, char::is_whitespace);
-                let verb = parts.next().unwrap_or("");
-                let tail = parts.next().unwrap_or("").trim();
-
-                match verb {
-                    "run" => {
-                        let workflow = if tail.is_empty() {
-                            self.config.default_workflow.clone()
-                        } else {
-                            tail.split_whitespace()
-                                .next()
-                                .unwrap_or(&self.config.default_workflow)
-                                .to_string()
-                        };
-                        let res = self.submit_envelope(&event, workflow).await?;
-                        return Ok(JiraWebhookOutcome::Ingested(res));
-                    }
-                    "decide" => {
-                        let run_id = event.run_id.clone().ok_or_else(|| {
-                            ProtocolError::invalid(
-                                "missing_run_id",
-                                "missing bound run_id for Jira issue",
-                            )
-                        })?;
-                        let dec_id = self
-                            .resolve_decision_id(&run_id, event.decision_id.clone())
-                            .await?;
-                        let mut dec_parts = tail.splitn(2, char::is_whitespace);
-                        let opt_str = dec_parts.next().unwrap_or("").trim();
-                        let option = OptionId::parse(opt_str).map_err(|e| {
-                            ProtocolError::invalid(
-                                "invalid_option",
-                                format!("invalid option `{opt_str}`: {e}"),
-                            )
-                        })?;
-                        let text = dec_parts
-                            .next()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from);
-                        let _: RunView = self
-                            .client
-                            .call(
-                                "decision.resolve",
-                                &DecisionResolveParams {
-                                    run_id,
-                                    decision_id: dec_id,
-                                    option,
-                                    text,
-                                    answers: BTreeMap::new(),
-                                    delegated_actor: Some(DelegatedActor {
-                                        provider: "jira".to_string(),
-                                        external_account_id: event.actor_account_id.clone(),
-                                        webhook_event_id: event.webhook_event_id.clone(),
-                                    }),
-                                },
-                            )
-                            .await?;
-                        return Ok(JiraWebhookOutcome::CommandRelayed {
-                            verb: "decide".to_string(),
-                        });
-                    }
-                    "note" => {
-                        let run_id = event.run_id.clone().ok_or_else(|| {
-                            ProtocolError::invalid(
-                                "missing_run_id",
-                                "missing bound run_id for Jira issue",
-                            )
-                        })?;
-                        let dec_id = self
-                            .resolve_decision_id(&run_id, event.decision_id.clone())
-                            .await?;
-                        let mut note_parts = tail.splitn(2, char::is_whitespace);
-                        let addr = note_parts.next().unwrap_or("").trim();
-                        let note_text = note_parts.next().unwrap_or("").trim();
-                        let (passage, part) = Passage::parse_address(addr).map_err(|e| {
-                            ProtocolError::invalid(
-                                "invalid_part",
-                                format!("invalid note address `{addr}`: {e}"),
-                            )
-                        })?;
-                        let _: DecisionView = self
-                            .client
-                            .call(
-                                "decision.note",
-                                &DecisionNoteParams {
-                                    run_id,
-                                    decision_id: dec_id,
-                                    part: normalize_part(part),
-                                    passage,
-                                    text: note_text.to_string(),
-                                },
-                            )
-                            .await?;
-                        return Ok(JiraWebhookOutcome::CommandRelayed {
-                            verb: "note".to_string(),
-                        });
-                    }
-                    "say" => {
-                        let run_id = event.run_id.clone().ok_or_else(|| {
-                            ProtocolError::invalid(
-                                "missing_run_id",
-                                "missing bound run_id for Jira issue",
-                            )
-                        })?;
-                        let _: AckResult = self
-                            .client
-                            .call(
-                                "session.steer",
-                                &SessionMessageParams {
-                                    run_id,
-                                    session_id: None,
-                                    message: Some(tail.to_string()),
-                                },
-                            )
-                            .await?;
-                        return Ok(JiraWebhookOutcome::CommandRelayed {
-                            verb: "say".to_string(),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Check label trigger (`ai-ready` by default).
-        if event
-            .labels
-            .iter()
-            .any(|l| l.eq_ignore_ascii_case(&self.config.trigger_label))
-        {
-            let res = self
-                .submit_envelope(&event, self.config.default_workflow.clone())
-                .await?;
-            return Ok(JiraWebhookOutcome::Ingested(res));
-        }
-
-        Ok(JiraWebhookOutcome::IgnoredNoTrigger)
+        self.handle_webhook_for_request(
+            "POST",
+            DEFAULT_JIRA_WEBHOOK_URI,
+            raw_body,
+            hmac_signature_header,
+            jwt_token,
+        )
+        .await
     }
 
-    /// Polls `events.since`, renders status/receipt comments in Markdown + ADF with
-    /// configured Jira transitions, and acknowledges the cursor via `events.ack`.
+    /// Authenticates and handles one inbound Jira webhook payload against explicit
+    /// `(method, request_uri)` for Atlassian Connect `qsh` validation.
+    ///
+    /// Always fails closed if `config.webhook_secret` is empty or neither HMAC nor JWT validates.
+    pub async fn handle_webhook_for_request(
+        &mut self,
+        method: &str,
+        request_uri: &str,
+        raw_body: &[u8],
+        hmac_signature_header: Option<&str>,
+        jwt_token: Option<&str>,
+    ) -> Result<JiraWebhookOutcome, ProtocolError> {
+        authenticate_jira_request(
+            &self.config,
+            method,
+            request_uri,
+            raw_body,
+            hmac_signature_header,
+            jwt_token,
+        )?;
+        let ev = parse_jira_webhook_payload(raw_body)?;
+        dispatch_jira_event(
+            &mut self.client,
+            &self.config,
+            ev,
+            &mut self.issue_to_run,
+            &mut self.run_to_issue,
+        )
+        .await
+    }
+
+    /// Polls `events.since`, builds outbound ADF comments, remote links, and Jira transitions
+    /// for runs present in `issue_by_run` (or internally correlated runs), optionally delivers
+    /// them through [`JiraApiClient`] when configured, and calls `events.ack`.
     pub async fn sync_once(
         &mut self,
         issue_by_run: &BTreeMap<RunId, String>,
@@ -419,47 +476,31 @@ impl JiraBridge {
                 &EventsSinceParams {
                     since: None,
                     reader: Some(self.config.reader_name.clone()),
-                    limit: Some(100),
+                    limit: Some(DEFAULT_BRIDGE_POLL_LIMIT),
                 },
             )
             .await?;
 
         let mut actions = Vec::new();
         for ev in &page.events {
-            let Some(issue_key) = issue_by_run.get(&ev.run_id) else {
+            if ev.position <= self.last_handled_position {
                 continue;
-            };
-            let run: RunView = self
-                .client
-                .call(
-                    "run.get",
-                    &RunIdParams {
-                        run_id: ev.run_id.clone(),
-                    },
-                )
-                .await?;
-            let doc = yunta_render::views::render_run_status(&run);
-            let rendered = surco_markdown::description(&doc, JIRA_COMMENT_LIMIT);
-            let markdown = format!("{rendered}\n\n{JIRA_BRIDGE_MARKER}");
-            let (transition_id, pr_url) = match ev.kind.as_str() {
-                "decision_opened" => (self.config.transitions.needs_human.clone(), None),
-                "pull_request_opened" => (
-                    self.config.transitions.in_review.clone(),
-                    run.pull_request.as_ref().map(|p| p.url.clone()),
-                ),
-                "run_finished" => (
-                    self.config.transitions.done.clone(),
-                    run.pull_request.as_ref().map(|p| p.url.clone()),
-                ),
-                _ => (None, run.pull_request.as_ref().map(|p| p.url.clone())),
-            };
-            actions.push(JiraOutboundAction {
-                issue_key: issue_key.clone(),
-                adf: markdown_to_adf(&markdown),
-                markdown,
-                transition_id,
-                pr_url,
-            });
+            }
+            let issue_key = issue_by_run
+                .get(&ev.run_id)
+                .or_else(|| self.run_to_issue.get(&ev.run_id))
+                .cloned();
+            if let Some(key) = issue_key {
+                if let Some(action) =
+                    build_jira_outbound_action(&mut self.client, &self.config, ev, &key).await?
+                {
+                    if let Some(ref api) = self.api {
+                        deliver_jira_action(api, &action).await?;
+                    }
+                    actions.push(action);
+                }
+            }
+            self.last_handled_position = ev.position;
         }
 
         if !page.events.is_empty() {
@@ -476,161 +517,617 @@ impl JiraBridge {
         }
         Ok(actions)
     }
+}
 
-    async fn submit_envelope(
-        &mut self,
-        event: &JiraWebhookEvent,
-        workflow: String,
-    ) -> Result<IngestionSubmitResult, ProtocolError> {
-        let trust = WorkItemEnvelope::trust_from_jira_account(
-            &event.actor_account_type,
-            &event.actor_groups,
-            &self.config.allowed_org_groups,
+fn authenticate_jira_request(
+    config: &JiraBridgeConfig,
+    method: &str,
+    request_uri: &str,
+    raw_body: &[u8],
+    hmac_signature_header: Option<&str>,
+    jwt_token: Option<&str>,
+) -> Result<(), ProtocolError> {
+    if config.webhook_secret.trim().is_empty() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("missing_jira_secret"),
+            "Jira bridge webhook secret must be configured",
+        ));
+    }
+    let sig_ok = hmac_signature_header
+        .is_some_and(|sig| verify_jira_signature(&config.webhook_secret, raw_body, sig));
+    if sig_ok {
+        return Ok(());
+    }
+    if let Some(jwt) = jwt_token {
+        verify_jira_jwt(
+            &config.webhook_secret,
+            jwt,
+            method,
+            request_uri,
+            config.expected_jwt_iss.as_deref(),
+            config.expected_jwt_aud.as_deref(),
+        )?;
+        return Ok(());
+    }
+    Err(ProtocolError::new(
+        ErrorCode::Unauthenticated,
+        Some("invalid_jira_webhook_auth"),
+        "Jira webhook failed HMAC-SHA256 / Atlassian Connect JWT authentication",
+    ))
+}
+
+fn classify_jira_trust(config: &JiraBridgeConfig, ev: &JiraWebhookEvent) -> ContentTrust {
+    let actor_trust = WorkItemEnvelope::trust_from_jira_account(
+        &ev.actor_account_type,
+        &ev.actor_groups,
+        &config.allowed_org_groups,
+    );
+    if actor_trust != ContentTrust::Internal {
+        return ContentTrust::ExternalUntrusted;
+    }
+    if let Some(ref reporter_type) = ev.reporter_account_type {
+        let reporter_trust = WorkItemEnvelope::trust_from_jira_account(
+            reporter_type,
+            &ev.reporter_groups,
+            &config.allowed_org_groups,
         );
-        let envelope = WorkItemEnvelope {
-            source: WorkItemSource::Jira,
-            external_id: event.issue_key.clone(),
-            fingerprint: WorkItemEnvelope::jira_fingerprint(&self.config.site_id, &event.issue_key),
-            idempotency_key: format!(
-                "jira:{}:{}:{}",
-                self.config.site_id, event.issue_key, event.webhook_event_id
-            ),
-            target: WorkItemTarget {
-                project_id: self.config.default_project_id.clone(),
-                workflow,
-                priority: WorkItemPriority::Normal,
+        if reporter_trust != ContentTrust::Internal {
+            return ContentTrust::ExternalUntrusted;
+        }
+    }
+    ContentTrust::Internal
+}
+
+async fn dispatch_jira_event(
+    client: &mut HttpClient,
+    config: &JiraBridgeConfig,
+    ev: JiraWebhookEvent,
+    issue_to_run: &mut BTreeMap<String, RunId>,
+    run_to_issue: &mut BTreeMap<RunId, String>,
+) -> Result<JiraWebhookOutcome, ProtocolError> {
+    // Anti-loop immunity: ignore bot actor, Yunta comment properties, or raw bridge marker.
+    if ev.actor_account_id == config.bot_account_id || ev.has_bridge_property {
+        return Ok(JiraWebhookOutcome::IgnoredLoop);
+    }
+    if ev
+        .comment_body
+        .as_deref()
+        .is_some_and(|c| c.contains(JIRA_BRIDGE_MARKER))
+        || ev.description_markdown.contains(JIRA_BRIDGE_MARKER)
+    {
+        return Ok(JiraWebhookOutcome::IgnoredLoop);
+    }
+
+    let parsed_cmd = match ev.comment_body.as_deref() {
+        Some(comment) => parse_bridge_command(comment)?,
+        None => None,
+    };
+
+    if let Some(cmd) = parsed_cmd {
+        match cmd {
+            BridgeCommand::Run { workflow, prompt } => {
+                let wf = workflow.unwrap_or_else(|| config.default_workflow.clone());
+                let body_md = prompt.unwrap_or_else(|| ev.description_markdown.clone());
+                let res = submit_jira_envelope(client, config, &ev, wf, body_md).await?;
+                if let Some(ref rid) = res.run_id {
+                    issue_to_run.insert(ev.issue_key.clone(), rid.clone());
+                    run_to_issue.insert(rid.clone(), ev.issue_key.clone());
+                }
+                return Ok(JiraWebhookOutcome::Ingested(res));
+            }
+            live_cmd => {
+                let run_id = ev
+                    .run_id
+                    .clone()
+                    .or_else(|| issue_to_run.get(&ev.issue_key).cloned())
+                    .ok_or_else(|| {
+                        ProtocolError::invalid(
+                            "missing_run_id",
+                            format!("no Yunta run associated with Jira issue `{}`", ev.issue_key),
+                        )
+                    })?;
+                let verb = bridge_command_verb(&live_cmd).to_string();
+                let delegated = DelegatedActor {
+                    provider: "jira".to_string(),
+                    external_account_id: ev.actor_account_id.clone(),
+                    webhook_event_id: ev.webhook_event_id.clone(),
+                };
+                execute_bridge_command(
+                    client,
+                    &run_id,
+                    live_cmd,
+                    Some(delegated),
+                    ev.decision_id.clone(),
+                )
+                .await?;
+                return Ok(JiraWebhookOutcome::CommandRelayed { verb });
+            }
+        }
+    }
+
+    let has_label = ev
+        .labels
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case(&config.trigger_label));
+    let has_status = config.trigger_status.as_deref().is_some_and(|want| {
+        ev.status_name
+            .as_deref()
+            .is_some_and(|got| got.eq_ignore_ascii_case(want))
+    });
+    if !has_label && !has_status {
+        return Ok(JiraWebhookOutcome::IgnoredNoTrigger);
+    }
+
+    let res = submit_jira_envelope(
+        client,
+        config,
+        &ev,
+        config.default_workflow.clone(),
+        ev.description_markdown.clone(),
+    )
+    .await?;
+    if let Some(ref rid) = res.run_id {
+        issue_to_run.insert(ev.issue_key.clone(), rid.clone());
+        run_to_issue.insert(rid.clone(), ev.issue_key.clone());
+    }
+    Ok(JiraWebhookOutcome::Ingested(res))
+}
+
+async fn submit_jira_envelope(
+    client: &mut HttpClient,
+    config: &JiraBridgeConfig,
+    ev: &JiraWebhookEvent,
+    workflow: String,
+    body_markdown: String,
+) -> Result<IngestionSubmitResult, ProtocolError> {
+    let envelope = WorkItemEnvelope {
+        source: WorkItemSource::Jira,
+        external_id: ev.issue_key.clone(),
+        fingerprint: WorkItemEnvelope::jira_fingerprint(&config.site_id, &ev.issue_key),
+        idempotency_key: format!(
+            "jira:{}:{}:{}",
+            config.site_id, ev.issue_key, ev.webhook_event_id
+        ),
+        target: WorkItemTarget {
+            project_id: config.default_project_id.clone(),
+            workflow,
+            priority: WorkItemPriority::default(),
+        },
+        trigger_actor: WorkItemTriggerActor {
+            external_account_id: ev.actor_account_id.clone(),
+        },
+        content_trust: classify_jira_trust(config, ev),
+        payload: WorkItemPayload {
+            title: ev.summary.clone(),
+            body_markdown,
+            issue_type: ev.issue_type.clone(),
+            labels: ev.labels.clone(),
+            acceptance_criteria: Vec::new(),
+            artifacts: Vec::new(),
+        },
+        callback: Some(WorkItemCallback {
+            bridge: config.reader_name.clone(),
+            thread_ref: ev.issue_key.clone(),
+        }),
+    };
+    client
+        .call(
+            "ingestion.submit",
+            &IngestionSubmitParams {
+                envelope,
+                cooldown_ms: None,
             },
-            trigger_actor: WorkItemTriggerActor {
-                external_account_id: event.actor_account_id.clone(),
-            },
-            content_trust: trust,
-            payload: WorkItemPayload {
-                title: event.summary.clone(),
-                body_markdown: event.description_markdown.clone(),
-                issue_type: event.issue_type.clone(),
-                labels: event.labels.clone(),
-                acceptance_criteria: Vec::new(),
-                artifacts: Vec::new(),
-            },
-            callback: Some(WorkItemCallback {
-                bridge: self.config.reader_name.clone(),
-                thread_ref: event.issue_key.clone(),
-            }),
-        };
-        self.client
-            .call(
-                "ingestion.submit",
-                &IngestionSubmitParams {
-                    envelope,
-                    cooldown_ms: None,
+        )
+        .await
+}
+
+fn bridge_command_verb(cmd: &BridgeCommand) -> &'static str {
+    match cmd {
+        BridgeCommand::Run { .. } => "run",
+        BridgeCommand::Say { .. } => "say",
+        BridgeCommand::Decide { .. } => "decide",
+        BridgeCommand::Note { .. } => "note",
+        BridgeCommand::Stop => "stop",
+        BridgeCommand::Resume { .. } => "resume",
+        BridgeCommand::Close => "close",
+        BridgeCommand::Grant { .. } => "grant",
+    }
+}
+
+async fn build_jira_outbound_action(
+    client: &mut HttpClient,
+    config: &JiraBridgeConfig,
+    ev: &PublicEventRecord,
+    issue_key: &str,
+) -> Result<Option<JiraOutboundAction>, ProtocolError> {
+    let transition_id = match ev.kind.as_str() {
+        "pull_request_opened" => config.transitions.in_review.clone(),
+        "run_finished" | "merge_queue_merged" => config.transitions.done.clone(),
+        "decision_opened" | "run_stopped" | "merge_queue_evicted" => {
+            config.transitions.needs_human.clone()
+        }
+        _ => return Ok(None),
+    };
+
+    let pr_url = ev
+        .payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    let markdown = match ev.kind.as_str() {
+        "decision_opened" => {
+            let dec_id = ev
+                .payload
+                .get("decision")
+                .or_else(|| ev.payload.get("decision_id"))
+                .and_then(Value::as_str)
+                .and_then(|s| DecisionId::parse(s).ok());
+            if let Some(did) = dec_id {
+                let dec: DecisionView = client
+                    .call(
+                        "decision.get",
+                        &DecisionGetParams {
+                            run_id: ev.run_id.clone(),
+                            decision_id: did.clone(),
+                        },
+                    )
+                    .await?;
+                let gate_link = match config.public_url.as_deref() {
+                    Some(base) if !base.trim().is_empty() => mint_gate_link(
+                        client,
+                        base,
+                        &ev.run_id,
+                        &did,
+                        Some(config.default_project_id.clone()),
+                    )
+                    .await
+                    .ok(),
+                    _ => None,
+                };
+                format_jira_decision_markdown(&dec, gate_link.as_deref())
+            } else {
+                let run: RunView = client
+                    .call(
+                        "run.get",
+                        &RunIdParams {
+                            run_id: ev.run_id.clone(),
+                        },
+                    )
+                    .await?;
+                let doc = yunta_render::views::render_run_status(&run);
+                surco_markdown::description(&doc, JIRA_COMMENT_LIMIT)
+            }
+        }
+        "run_finished" => match client
+            .call::<_, Receipt>(
+                "run.receipt",
+                &RunIdParams {
+                    run_id: ev.run_id.clone(),
                 },
             )
             .await
-    }
-
-    async fn resolve_decision_id(
-        &mut self,
-        run_id: &RunId,
-        explicit: Option<DecisionId>,
-    ) -> Result<DecisionId, ProtocolError> {
-        if let Some(id) = explicit {
-            return Ok(id);
+        {
+            Ok(receipt) => format_jira_receipt_markdown(&receipt),
+            Err(_) => {
+                let run: RunView = client
+                    .call(
+                        "run.get",
+                        &RunIdParams {
+                            run_id: ev.run_id.clone(),
+                        },
+                    )
+                    .await?;
+                let doc = yunta_render::views::render_run_status(&run);
+                surco_markdown::description(&doc, JIRA_COMMENT_LIMIT)
+            }
+        },
+        _ => {
+            let run: RunView = client
+                .call(
+                    "run.get",
+                    &RunIdParams {
+                        run_id: ev.run_id.clone(),
+                    },
+                )
+                .await?;
+            let doc = yunta_render::views::render_run_status(&run);
+            let mut md = surco_markdown::description(&doc, JIRA_COMMENT_LIMIT);
+            if let Some(ref url) = pr_url {
+                md.push_str("\n\nPull Request: ");
+                md.push_str(url);
+            }
+            md
         }
-        let run: RunView = self
-            .client
-            .call(
-                "run.get",
-                &RunIdParams {
-                    run_id: run_id.clone(),
+    };
+
+    let adf = markdown_to_adf(&markdown);
+    Ok(Some(JiraOutboundAction {
+        run_id: ev.run_id.clone(),
+        issue_key: issue_key.to_string(),
+        markdown,
+        adf,
+        transition_id,
+        pr_url,
+    }))
+}
+
+async fn deliver_jira_action(
+    api: &JiraApiClient,
+    action: &JiraOutboundAction,
+) -> Result<(), ProtocolError> {
+    api.post_comment(&action.issue_key, &action.adf, action.run_id.as_str())
+        .await?;
+    if let Some(ref pr_url) = action.pr_url {
+        api.add_remote_link(
+            &action.issue_key,
+            pr_url,
+            &format!("Yunta PR ({})", action.run_id.as_str()),
+        )
+        .await?;
+    }
+    if let Some(ref tid) = action.transition_id {
+        if !tid.trim().is_empty() {
+            api.transition_issue(&action.issue_key, tid).await?;
+        }
+    }
+    Ok(())
+}
+
+struct JiraServerState {
+    config: JiraBridgeConfig,
+    client: Arc<Mutex<HttpClient>>,
+    issue_to_run: Mutex<BTreeMap<String, RunId>>,
+    run_to_issue: Arc<Mutex<BTreeMap<RunId, String>>>,
+}
+
+/// Running Jira bridge daemon (`axum` webhook listener + background `events.since` poller).
+pub struct JiraBridgeServer {
+    addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    http_task: Option<JoinHandle<()>>,
+    poll_task: Option<JoinHandle<()>>,
+}
+
+impl JiraBridgeServer {
+    /// Binds and starts the Jira webhook HTTP server and outbound event delivery poller.
+    ///
+    /// Fails closed immediately if `config.webhook_secret` is empty.
+    pub async fn bind(
+        config: JiraBridgeConfig,
+        client: HttpClient,
+        api: Option<JiraApiClient>,
+    ) -> Result<Self, ProtocolError> {
+        if config.webhook_secret.trim().is_empty() {
+            return Err(ProtocolError::invalid(
+                "missing_jira_secret",
+                "Jira bridge requires a non-empty webhook secret (`--webhook-secret` or `YUNTA_JIRA_WEBHOOK_SECRET`)",
+            ));
+        }
+
+        let listener = TcpListener::bind(config.listen).await.map_err(|e| {
+            ProtocolError::internal(format!(
+                "failed to bind Jira bridge listener on {}: {e}",
+                config.listen
+            ))
+        })?;
+        let addr = listener.local_addr().map_err(|e| {
+            ProtocolError::internal(format!("failed to read Jira bridge local addr: {e}"))
+        })?;
+
+        let client_arc = Arc::new(Mutex::new(client));
+        let run_to_issue = Arc::new(Mutex::new(BTreeMap::new()));
+        let state = Arc::new(JiraServerState {
+            config: config.clone(),
+            client: Arc::clone(&client_arc),
+            issue_to_run: Mutex::new(BTreeMap::new()),
+            run_to_issue: Arc::clone(&run_to_issue),
+        });
+
+        let app = Router::new()
+            .route("/healthz", get(handle_healthz))
+            .route("/webhook", post(handle_jira_http_webhook))
+            .route("/jira/webhook", post(handle_jira_http_webhook))
+            .layer(DefaultBodyLimit::max(MAX_BRIDGE_WEBHOOK_BODY_BYTES))
+            .with_state(state);
+
+        let (shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
+        let poll_shutdown_rx = shutdown_tx.subscribe();
+
+        let http_task = tokio::spawn(async move {
+            let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+                loop {
+                    if *http_shutdown_rx.borrow() || http_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            if let Err(err) = serve.await {
+                tracing::warn!(error = %err, "jira bridge HTTP server exited with error");
+            }
+        });
+
+        let poll_client = Arc::clone(&client_arc);
+        let poll_cfg = config.clone();
+        let poll_task = tokio::spawn(async move {
+            run_event_poller(
+                Arc::clone(&poll_client),
+                poll_cfg.reader_name.clone(),
+                poll_cfg.poll_interval,
+                poll_shutdown_rx,
+                move |ev| {
+                    let c = Arc::clone(&poll_client);
+                    let cfg = poll_cfg.clone();
+                    let map = Arc::clone(&run_to_issue);
+                    let api_c = api.clone();
+                    async move {
+                        let maybe_issue = map.lock().await.get(&ev.run_id).cloned();
+                        let Some(issue_key) = maybe_issue else {
+                            return Ok(());
+                        };
+                        let action = {
+                            let mut client_guard = c.lock().await;
+                            build_jira_outbound_action(&mut client_guard, &cfg, &ev, &issue_key)
+                                .await?
+                        };
+                        if let (Some(api_client), Some(act)) = (api_c.as_ref(), action.as_ref()) {
+                            deliver_jira_action(api_client, act).await?;
+                        }
+                        Ok(())
+                    }
                 },
             )
-            .await?;
-        run.decisions
-            .iter()
-            .find(|d| d.open)
-            .map(|d| d.id.clone())
-            .ok_or_else(|| ProtocolError::not_found("decision", run_id.as_str()))
+            .await;
+        });
+
+        Ok(Self {
+            addr,
+            shutdown_tx,
+            http_task: Some(http_task),
+            poll_task: Some(poll_task),
+        })
     }
-}
 
-fn normalize_part(part: Part) -> Part {
-    part
-}
+    /// Returns the bound HTTP socket address.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; HMAC_BLOCK_BYTES];
-    if key.len() > HMAC_BLOCK_BYTES {
-        let hashed = Sha256::digest(key);
-        if let Some(prefix) = k_block.get_mut(..32) {
-            prefix.copy_from_slice(&hashed);
+    /// Gracefully stops both the HTTP webhook listener and the background event poller.
+    pub async fn stop(mut self) {
+        // best-effort: notify background tasks to exit cleanly.
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.http_task.take() {
+            // best-effort: wait for webhook server drain.
+            let _ = h.await;
         }
-    } else if let Some(prefix) = k_block.get_mut(..key.len()) {
-        prefix.copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; HMAC_BLOCK_BYTES];
-    let mut opad = [0x5cu8; HMAC_BLOCK_BYTES];
-    for i in 0..HMAC_BLOCK_BYTES {
-        if let (Some(ip), Some(op), Some(&kb)) = (ipad.get_mut(i), opad.get_mut(i), k_block.get(i))
-        {
-            *ip ^= kb;
-            *op ^= kb;
+        if let Some(h) = self.poll_task.take() {
+            // best-effort: wait for poller exit.
+            let _ = h.await;
         }
     }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let out_hash = outer.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&out_hash);
-    out
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+impl Drop for JiraBridgeServer {
+    fn drop(&mut self) {
+        // best-effort: notify background tasks on drop.
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.http_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.poll_task.take() {
+            h.abort();
+        }
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Runs the Jira bridge server until `shutdown_rx` signals `true`.
+pub async fn run_jira_bridge_server(
+    config: JiraBridgeConfig,
+    client: HttpClient,
+    api: Option<JiraApiClient>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), ProtocolError> {
+    let srv = JiraBridgeServer::bind(config, client, api).await?;
+    tracing::info!(listen = %srv.local_addr(), "yunta Jira bridge started");
+    loop {
+        if *shutdown_rx.borrow() || shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+    srv.stop().await;
+    Ok(())
+}
 
-    #[test]
-    fn jira_signature_and_jwt_verification_reject_tampering() {
-        let secret = "jira-super-secret";
-        let body = br#"{"issue_key":"PAY-42"}"#;
-        let sig = sign_jira_webhook(secret, body);
-        assert!(verify_jira_signature(secret, body, &sig));
-        assert!(!verify_jira_signature(secret, b"tampered", &sig));
+#[derive(Debug, Default, Deserialize)]
+struct JiraJwtQuery {
+    jwt: Option<String>,
+}
 
-        let jwt = sign_jira_jwt(secret, &json!({ "iss": "jira-connect", "sub": "acct-1" }));
-        let claims = verify_jira_jwt(secret, &jwt).expect("valid jwt");
-        assert_eq!(
-            claims.get("iss").and_then(Value::as_str),
-            Some("jira-connect")
-        );
-        assert!(verify_jira_jwt("wrong-secret", &jwt).is_err());
+async fn handle_healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "bridge": "jira" })),
+    )
+}
+
+async fn handle_jira_http_webhook(
+    State(state): State<Arc<JiraServerState>>,
+    method: HttpMethod,
+    uri: Uri,
+    headers: HeaderMap,
+    query: Result<Query<JiraJwtQuery>, axum::extract::rejection::QueryRejection>,
+    body: Bytes,
+) -> Response {
+    let sig_header = headers
+        .get("x-hub-signature")
+        .or_else(|| headers.get("x-hub-signature-256"))
+        .and_then(|v| v.to_str().ok());
+    let query_jwt = query.ok().and_then(|Query(q)| q.jwt);
+    let auth_header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let jwt_token = auth_header.or(query_jwt.as_deref());
+
+    let request_uri = uri.path_and_query().map_or(
+        DEFAULT_JIRA_WEBHOOK_URI,
+        axum::http::uri::PathAndQuery::as_str,
+    );
+
+    if let Err(err) = authenticate_jira_request(
+        &state.config,
+        method.as_str(),
+        request_uri,
+        &body,
+        sig_header,
+        jwt_token,
+    ) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": err }))).into_response();
     }
 
-    #[test]
-    fn markdown_converts_to_valid_adf_document() {
-        let adf = markdown_to_adf("Summary heading\n\nSecond paragraph.");
-        assert_eq!(adf.get("type").and_then(Value::as_str), Some("doc"));
-        assert_eq!(
-            adf.get("content").and_then(Value::as_array).map(Vec::len),
-            Some(2)
-        );
+    let ev = match parse_jira_webhook_payload(&body) {
+        Ok(ev) => ev,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response();
+        }
+    };
+
+    let outcome = {
+        let mut client = state.client.lock().await;
+        let mut issue_to_run = state.issue_to_run.lock().await;
+        let mut run_to_issue = state.run_to_issue.lock().await;
+        dispatch_jira_event(
+            &mut client,
+            &state.config,
+            ev,
+            &mut issue_to_run,
+            &mut run_to_issue,
+        )
+        .await
+    };
+
+    match outcome {
+        Ok(JiraWebhookOutcome::IgnoredLoop) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "ignored": "loop" })),
+        )
+            .into_response(),
+        Ok(JiraWebhookOutcome::IgnoredNoTrigger) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "ignored": "no_trigger" })),
+        )
+            .into_response(),
+        Ok(JiraWebhookOutcome::Ingested(res)) => {
+            (StatusCode::OK, Json(json!({ "ok": true, "ingested": res }))).into_response()
+        }
+        Ok(JiraWebhookOutcome::CommandRelayed { verb }) => {
+            (StatusCode::OK, Json(json!({ "ok": true, "relayed": verb }))).into_response()
+        }
+        Err(err) => {
+            let status = http_status_for_error(err.code);
+            (status, Json(json!({ "error": err }))).into_response()
+        }
     }
 }

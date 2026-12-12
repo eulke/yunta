@@ -470,6 +470,7 @@ nodes:
                 part: Part::Plan,
                 passage: None,
                 text: "Tighten summary".into(),
+                delegated_actor: None,
             },
             actor.clone(),
         )
@@ -529,6 +530,7 @@ nodes:
                 part: Part::Plan,
                 passage: None,
                 text: "Cannot note external gate".into(),
+                delegated_actor: None,
             },
             actor.clone(),
         )

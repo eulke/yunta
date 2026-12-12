@@ -1,0 +1,1036 @@
+//! Shared bridge runtime primitives: `/yunta` command parser (`shlex` + `clap`),
+//! canonical `Passage::parse_address` wrapper, fail-closed HMAC-SHA256 verification
+//! (`hmac` + `sha2` + `subtle` + `const-hex`), single-use `gate_link` minting,
+//! multi-decision/session command dispatch, and idempotent `events.since`/`events.ack`
+//! polling with jittered `backon` retry and graceful shutdown.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use backon::{BackoffBuilder, ExponentialBuilder};
+use clap::{Parser, Subcommand};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use tokio::sync::{watch, Mutex};
+use url::Url;
+use yunta_domain::document::{Part, Passage};
+use yunta_domain::id::{DecisionId, OptionId, RunId, RunnerName, SessionId};
+use yunta_protocol::error::ProtocolError;
+use yunta_protocol::methods::{
+    AckResult, DecisionNoteParams, DecisionResolveParams, DelegatedActor, EventsAckParams,
+    EventsSincePage, EventsSinceParams, PublicEventRecord, Role, RunActionParams, RunGrantParams,
+    RunIdParams, RunResumeParams, SessionMessageParams, TokenCreateParams, TokenCreatedView,
+    TokenPurpose,
+};
+use yunta_protocol::views::RunView;
+
+use crate::http::HttpClient;
+
+/// Expected byte length of a SHA-256 HMAC digest.
+const SHA256_DIGEST_BYTES: usize = 32;
+
+/// Default page size requested per `events.since` bridge poll cycle.
+pub const DEFAULT_BRIDGE_POLL_LIMIT: usize = 50;
+
+/// Minimum backoff delay between transient bridge polling errors (`500` ms).
+const POLL_RETRY_MIN_MS: u64 = 500;
+
+/// Maximum backoff delay between transient bridge polling errors (`30` seconds).
+const POLL_RETRY_MAX_SECS: u64 = 30;
+
+/// Maximum webhook HTTP request body size accepted by bridge listeners (`4` MiB).
+pub const MAX_BRIDGE_WEBHOOK_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maps a [`yunta_protocol::error::ErrorCode`] to the corresponding HTTP status code
+/// returned by bridge webhook handlers.
+#[must_use]
+pub fn http_status_for_error(code: yunta_protocol::error::ErrorCode) -> axum::http::StatusCode {
+    use axum::http::StatusCode;
+    use yunta_protocol::error::ErrorCode;
+    match code {
+        ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+        ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        ErrorCode::Conflict => StatusCode::CONFLICT,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::Invalid | ErrorCode::Refused | ErrorCode::Incompatible => {
+            StatusCode::BAD_REQUEST
+        }
+        ErrorCode::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Parses a `--note` or `/yunta note` address such as `task:global-flag` or
+/// `4-6@task:global-flag:crates/cli/src/pack.rs` into `(Part, Option<Passage>)`
+/// using the canonical domain parser [`Passage::parse_address`].
+pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
+    let (passage, part) = Passage::parse_address(raw).map_err(|e| {
+        ProtocolError::invalid(
+            "invalid_note_address",
+            format!("invalid note address `{raw}`: {e}"),
+        )
+    })?;
+    Ok((part, passage))
+}
+
+/// Computes a lowercase hex HMAC-SHA256 digest over `payload` using `secret`.
+#[must_use]
+pub fn compute_hmac_sha256_hex(secret: &str, payload: &[u8]) -> String {
+    type HmacSha256 = Hmac<Sha256>;
+    // HMAC accepts any key length; `new_from_slice` cannot fail for `Hmac<Sha256>`.
+    let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
+        Ok(m) => m,
+        Err(_) => unreachable!("HMAC-SHA256 accepts keys of any length"),
+    };
+    mac.update(payload);
+    const_hex::encode(mac.finalize().into_bytes())
+}
+
+/// Verifies a hex-encoded HMAC-SHA256 digest in constant time.
+///
+/// Always fails closed (`false`) when `secret` or `provided_hex` is empty,
+/// non-hex, or not 32 bytes.
+#[must_use]
+pub fn verify_hmac_sha256_hex(secret: &str, payload: &[u8], provided_hex: &str) -> bool {
+    if secret.is_empty() || provided_hex.is_empty() {
+        return false;
+    }
+    let Ok(provided_bytes) = const_hex::decode(provided_hex.trim()) else {
+        return false;
+    };
+    if provided_bytes.len() != SHA256_DIGEST_BYTES {
+        return false;
+    }
+    type HmacSha256 = Hmac<Sha256>;
+    let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(payload);
+    let expected = mac.finalize().into_bytes();
+    bool::from(expected.as_slice().ct_eq(provided_bytes.as_slice()))
+}
+
+/// Verifies a prefixed HMAC-SHA256 header such as `sha256=<hex>` (GitHub/Jira)
+/// or `v0=<hex>` (Slack) in constant time. Always fails closed on empty secret.
+#[must_use]
+pub fn verify_prefixed_hmac_sha256(
+    secret: &str,
+    prefix: &str,
+    payload: &[u8],
+    header_value: &str,
+) -> bool {
+    let Some(hex_sig) = header_value.trim().strip_prefix(prefix) else {
+        return false;
+    };
+    verify_hmac_sha256_hex(secret, payload, hex_sig)
+}
+
+/// Canonical `/yunta` slash command parsed identically across GitHub, Jira, and Slack bridges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeCommand {
+    /// `/yunta run [workflow] [--prompt <text>] [prompt...]`
+    Run {
+        workflow: Option<String>,
+        prompt: Option<String>,
+    },
+    /// `/yunta say [--interrupt] [--session <node_or_id>] <message...>`
+    Say {
+        message: Option<String>,
+        interrupt: bool,
+        session: Option<String>,
+    },
+    /// `/yunta decide [--decision <id>] <option> [text...]`
+    Decide {
+        option: OptionId,
+        text: Option<String>,
+        decision: Option<DecisionId>,
+    },
+    /// `/yunta note [--decision <id>] <address> <text...>`
+    Note {
+        part: Part,
+        passage: Option<Passage>,
+        text: String,
+        decision: Option<DecisionId>,
+    },
+    /// `/yunta stop`
+    Stop,
+    /// `/yunta resume [--runner <name>]`
+    Resume { runner: Option<RunnerName> },
+    /// `/yunta close`
+    Close,
+    /// `/yunta grant <amount> [--cap <tokens|visits|wall_time>]`
+    Grant { amount: u64, cap: String },
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    no_binary_name = true,
+    disable_help_flag = true,
+    disable_help_subcommand = true,
+    disable_version_flag = true
+)]
+struct RawBridgeCli {
+    #[command(subcommand)]
+    cmd: RawBridgeSubcommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum RawBridgeSubcommand {
+    Run {
+        workflow: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
+    },
+    Say {
+        #[arg(long)]
+        interrupt: bool,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        message: Vec<String>,
+    },
+    Decide {
+        #[arg(long)]
+        decision: Option<String>,
+        option: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    Note {
+        #[arg(long)]
+        decision: Option<String>,
+        address: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        text: Vec<String>,
+    },
+    Stop,
+    Resume {
+        #[arg(long)]
+        runner: Option<String>,
+    },
+    Close,
+    Grant {
+        amount: u64,
+        #[arg(long, default_value = "tokens")]
+        cap: String,
+    },
+}
+
+/// Scans `body` for the first non-fenced `/yunta` command line and parses it
+/// via `shlex` + `clap` (`no_binary_name = true`).
+///
+/// Returns `Ok(None)` when no `/yunta` command line is present.
+pub fn parse_bridge_command(body: &str) -> Result<Option<BridgeCommand>, ProtocolError> {
+    let mut in_fence = false;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("/yunta ")
+            .or_else(|| trimmed.strip_prefix("/yunta\t"))
+        {
+            return parse_bridge_command_args(rest).map(Some);
+        }
+        if trimmed == "/yunta" {
+            return Err(ProtocolError::invalid(
+                "invalid_bridge_command",
+                "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Parses the argument string following `/yunta` (for example Slack's `text` form field)
+/// using `shlex` tokenization and `clap` (`no_binary_name = true`).
+pub fn parse_bridge_command_args(args_str: &str) -> Result<BridgeCommand, ProtocolError> {
+    let trimmed = args_str.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::invalid(
+            "invalid_bridge_command",
+            "missing subcommand after `/yunta` (expected run, say, decide, note, stop, resume, close, or grant)",
+        ));
+    }
+    let tokens = shlex::split(trimmed).ok_or_else(|| {
+        ProtocolError::invalid(
+            "invalid_bridge_command",
+            "unclosed quote in `/yunta` command arguments",
+        )
+    })?;
+    if tokens.is_empty() {
+        return Err(ProtocolError::invalid(
+            "invalid_bridge_command",
+            "missing subcommand after `/yunta`",
+        ));
+    }
+    let parsed = RawBridgeCli::try_parse_from(tokens).map_err(|err| {
+        ProtocolError::invalid(
+            "invalid_bridge_command",
+            err.render().to_string().trim().to_string(),
+        )
+    })?;
+
+    match parsed.cmd {
+        RawBridgeSubcommand::Run {
+            workflow,
+            prompt,
+            extra,
+        } => {
+            let mut prompt_parts = Vec::new();
+            if let Some(p) = prompt {
+                let t = p.trim();
+                if !t.is_empty() {
+                    prompt_parts.push(t.to_string());
+                }
+            }
+            if !extra.is_empty() {
+                let joined = extra.join(" ");
+                let t = joined.trim();
+                if !t.is_empty() {
+                    prompt_parts.push(t.to_string());
+                }
+            }
+            let combined_prompt = if prompt_parts.is_empty() {
+                None
+            } else {
+                Some(prompt_parts.join(" "))
+            };
+            Ok(BridgeCommand::Run {
+                workflow: workflow
+                    .map(|w| w.trim().to_string())
+                    .filter(|w| !w.is_empty()),
+                prompt: combined_prompt,
+            })
+        }
+        RawBridgeSubcommand::Say {
+            interrupt,
+            session,
+            message,
+        } => {
+            let joined = message.join(" ");
+            let msg = joined.trim().to_string();
+            if msg.is_empty() && !interrupt {
+                return Err(ProtocolError::invalid(
+                    "invalid_bridge_command",
+                    "`/yunta say` requires a non-empty message (or `--interrupt`)",
+                ));
+            }
+            Ok(BridgeCommand::Say {
+                message: (!msg.is_empty()).then_some(msg),
+                interrupt,
+                session: session
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            })
+        }
+        RawBridgeSubcommand::Decide {
+            decision,
+            option,
+            text,
+        } => {
+            let option_id = OptionId::parse(&option).map_err(|e| {
+                ProtocolError::invalid("invalid_option", format!("invalid option `{option}`: {e}"))
+            })?;
+            let decision_id = match decision {
+                Some(raw) => Some(DecisionId::parse(&raw).map_err(|e| {
+                    ProtocolError::invalid(
+                        "invalid_decision_id",
+                        format!("invalid decision id `{raw}`: {e}"),
+                    )
+                })?),
+                None => None,
+            };
+            let joined = text.join(" ");
+            let trimmed_text = joined.trim();
+            Ok(BridgeCommand::Decide {
+                option: option_id,
+                text: (!trimmed_text.is_empty()).then(|| trimmed_text.to_string()),
+                decision: decision_id,
+            })
+        }
+        RawBridgeSubcommand::Note {
+            decision,
+            address,
+            text,
+        } => {
+            let (part, passage) = parse_note_address(&address)?;
+            let is_explicit_retract = text.len() == 1 && text.first().is_some_and(String::is_empty);
+            let trimmed_text = if is_explicit_retract {
+                String::new()
+            } else {
+                let joined = text.join(" ");
+                let t = joined.trim().to_string();
+                if t.is_empty() {
+                    return Err(ProtocolError::invalid(
+                        "invalid_bridge_command",
+                        "`/yunta note` requires note text (or explicit `\"\"` to retract) after the address",
+                    ));
+                }
+                t
+            };
+            let decision_id = match decision {
+                Some(raw) => Some(DecisionId::parse(&raw).map_err(|e| {
+                    ProtocolError::invalid(
+                        "invalid_decision_id",
+                        format!("invalid decision id `{raw}`: {e}"),
+                    )
+                })?),
+                None => None,
+            };
+            Ok(BridgeCommand::Note {
+                part,
+                passage,
+                text: trimmed_text,
+                decision: decision_id,
+            })
+        }
+        RawBridgeSubcommand::Stop => Ok(BridgeCommand::Stop),
+        RawBridgeSubcommand::Resume { runner } => {
+            let runner_name = match runner {
+                Some(raw) => Some(RunnerName::parse(&raw).map_err(|e| {
+                    ProtocolError::invalid(
+                        "invalid_runner",
+                        format!("invalid runner name `{raw}`: {e}"),
+                    )
+                })?),
+                None => None,
+            };
+            Ok(BridgeCommand::Resume {
+                runner: runner_name,
+            })
+        }
+        RawBridgeSubcommand::Close => Ok(BridgeCommand::Close),
+        RawBridgeSubcommand::Grant { amount, cap } => {
+            if amount == 0 {
+                return Err(ProtocolError::invalid(
+                    "invalid_grant",
+                    "`/yunta grant` amount must be greater than zero",
+                ));
+            }
+            let cap_norm = match cap.trim().to_ascii_lowercase().as_str() {
+                "tokens" => "tokens".to_string(),
+                "visits" => "visits".to_string(),
+                "wall_time" | "wall-time" => "wall_time".to_string(),
+                _ => {
+                    return Err(ProtocolError::invalid(
+                        "invalid_cap",
+                        format!("unsupported cap `{cap}` (expected tokens, visits, or wall_time)"),
+                    ));
+                }
+            };
+            Ok(BridgeCommand::Grant {
+                amount,
+                cap: cap_norm,
+            })
+        }
+    }
+}
+
+/// Outcome returned after executing a live-run [`BridgeCommand`] against a Yunta server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BridgeCommandOutcome {
+    DecisionResolved { decision_id: DecisionId },
+    NoteAdded { decision_id: DecisionId },
+    SessionSteered { interrupted: bool },
+    RunStopped,
+    RunResumed,
+    RunClosed,
+    CapGranted { cap: String, amount: u64 },
+}
+
+/// Resolves the target open decision on `run_id`, refusing with a clear listing
+/// when more than one decision is open and neither `explicit` nor `--decision` was provided.
+pub async fn resolve_open_decision(
+    client: &mut HttpClient,
+    run_id: &RunId,
+    explicit: Option<DecisionId>,
+) -> Result<DecisionId, ProtocolError> {
+    if let Some(id) = explicit {
+        return Ok(id);
+    }
+    let run: RunView = client
+        .call(
+            "run.get",
+            &RunIdParams {
+                run_id: run_id.clone(),
+            },
+        )
+        .await?;
+    let open: Vec<DecisionId> = run
+        .decisions
+        .into_iter()
+        .filter(|d| d.open)
+        .map(|d| d.id)
+        .collect();
+    match open.as_slice() {
+        [] => Err(ProtocolError::invalid(
+            "no_open_decision",
+            format!("run `{}` has no open decision", run_id.as_str()),
+        )),
+        [only] => Ok(only.clone()),
+        many => {
+            let list = many
+                .iter()
+                .map(DecisionId::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(ProtocolError::invalid(
+                "ambiguous_decision",
+                format!(
+                    "run `{}` has multiple open decisions; specify `--decision <id>`: {list}",
+                    run_id.as_str()
+                ),
+            ))
+        }
+    }
+}
+
+/// Resolves the target live session on `run_id`, refusing with a clear listing
+/// when more than one live session is active and `--session` was omitted.
+pub async fn resolve_live_session(
+    client: &mut HttpClient,
+    run_id: &RunId,
+    selector: Option<&str>,
+) -> Result<Option<SessionId>, ProtocolError> {
+    let run: RunView = client
+        .call(
+            "run.get",
+            &RunIdParams {
+                run_id: run_id.clone(),
+            },
+        )
+        .await?;
+    let active: Vec<_> = run.sessions.iter().filter(|s| s.active).collect();
+    if let Some(sel) = selector {
+        if let Some(found) = active.iter().find(|s| s.id.as_str() == sel) {
+            return Ok(Some(found.id.clone()));
+        }
+        let by_node: Vec<_> = active.iter().filter(|s| s.node.as_str() == sel).collect();
+        match by_node.as_slice() {
+            [only] => return Ok(Some(only.id.clone())),
+            many if many.len() > 1 => {
+                let list = many
+                    .iter()
+                    .map(|s| format!("{} ({})", s.node.as_str(), s.id.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(ProtocolError::invalid(
+                    "ambiguous_session",
+                    format!(
+                        "multiple live sessions match `{sel}` on run `{}`; specify `--session <session_id>`: {list}",
+                        run_id.as_str()
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        let available = active
+            .iter()
+            .map(|s| format!("{} ({})", s.node.as_str(), s.id.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ProtocolError::invalid(
+            "unknown_session",
+            format!(
+                "no live session matching `{sel}` on run `{}` (active: {available})",
+                run_id.as_str()
+            ),
+        ));
+    }
+    match active.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.id.clone())),
+        many => {
+            let list = many
+                .iter()
+                .map(|s| format!("{} ({})", s.node.as_str(), s.id.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(ProtocolError::invalid(
+                "ambiguous_session",
+                format!(
+                    "run `{}` has multiple live sessions; specify `--session <node>`: {list}",
+                    run_id.as_str()
+                ),
+            ))
+        }
+    }
+}
+
+/// Executes any live-run [`BridgeCommand`] against `run_id` over `client`,
+/// attaching `delegated_actor` and enforcing single-decision / single-session disambiguation.
+pub async fn execute_bridge_command(
+    client: &mut HttpClient,
+    run_id: &RunId,
+    cmd: BridgeCommand,
+    delegated_actor: Option<DelegatedActor>,
+    explicit_decision_id: Option<DecisionId>,
+) -> Result<BridgeCommandOutcome, ProtocolError> {
+    match cmd {
+        BridgeCommand::Run { .. } => Err(ProtocolError::invalid(
+            "run_command_requires_ingestion",
+            "`/yunta run` starts a new run through bridge ingestion rather than mutating an existing run",
+        )),
+        BridgeCommand::Decide {
+            option,
+            text,
+            decision,
+        } => {
+            let decision_id =
+                resolve_open_decision(client, run_id, decision.or(explicit_decision_id)).await?;
+            let _: RunView = client
+                .call(
+                    "decision.resolve",
+                    &DecisionResolveParams {
+                        run_id: run_id.clone(),
+                        decision_id: decision_id.clone(),
+                        option,
+                        text,
+                        answers: BTreeMap::new(),
+                        delegated_actor,
+                    },
+                )
+                .await?;
+            Ok(BridgeCommandOutcome::DecisionResolved { decision_id })
+        }
+        BridgeCommand::Note {
+            part,
+            passage,
+            text,
+            decision,
+        } => {
+            let decision_id =
+                resolve_open_decision(client, run_id, decision.or(explicit_decision_id)).await?;
+            let _: serde_json::Value = client
+                .call(
+                    "decision.note",
+                    &DecisionNoteParams {
+                        run_id: run_id.clone(),
+                        decision_id: decision_id.clone(),
+                        part,
+                        passage,
+                        text,
+                        delegated_actor,
+                    },
+                )
+                .await?;
+            Ok(BridgeCommandOutcome::NoteAdded { decision_id })
+        }
+        BridgeCommand::Say {
+            message,
+            interrupt,
+            session,
+        } => {
+            let session_id = resolve_live_session(client, run_id, session.as_deref()).await?;
+            let method = if interrupt {
+                "session.interrupt"
+            } else {
+                "session.steer"
+            };
+            let _: AckResult = client
+                .call(
+                    method,
+                    &SessionMessageParams {
+                        run_id: run_id.clone(),
+                        session_id,
+                        message,
+                        delegated_actor,
+                    },
+                )
+                .await?;
+            Ok(BridgeCommandOutcome::SessionSteered {
+                interrupted: interrupt,
+            })
+        }
+        BridgeCommand::Stop => {
+            let _: RunView = client
+                .call(
+                    "run.stop",
+                    &RunActionParams {
+                        run_id: run_id.clone(),
+                        delegated_actor,
+                    },
+                )
+                .await?;
+            Ok(BridgeCommandOutcome::RunStopped)
+        }
+        BridgeCommand::Resume { runner } => {
+            let _: RunView = client
+                .call(
+                    "run.resume",
+                    &RunResumeParams {
+                        run_id: run_id.clone(),
+                        grant_tokens: None,
+                        runner_override: runner,
+                        delegated_actor,
+                    },
+                )
+                .await?;
+            Ok(BridgeCommandOutcome::RunResumed)
+        }
+        BridgeCommand::Close => {
+            let _: RunView = client
+                .call(
+                    "run.close",
+                    &RunActionParams {
+                        run_id: run_id.clone(),
+                        delegated_actor,
+                    },
+                )
+                .await?;
+            Ok(BridgeCommandOutcome::RunClosed)
+        }
+        BridgeCommand::Grant { amount, cap } => {
+            let _: RunView = client
+                .call(
+                    "run.grant",
+                    &RunGrantParams {
+                        run_id: run_id.clone(),
+                        cap: cap.clone(),
+                        amount,
+                        delegated_actor,
+                    },
+                )
+                .await?;
+            Ok(BridgeCommandOutcome::CapGranted { cap, amount })
+        }
+    }
+}
+
+/// Mints a short-lived single-use `gate_link` token (`Role::Viewer`, 15m TTL) and
+/// builds an encoded deep-link URL targeting `run_id` on `public_url`.
+pub async fn mint_gate_link(
+    client: &mut HttpClient,
+    public_url: &str,
+    run_id: &RunId,
+    decision_id: &DecisionId,
+    project: Option<String>,
+) -> Result<String, ProtocolError> {
+    let mut url = Url::parse(public_url.trim()).map_err(|e| {
+        ProtocolError::invalid(
+            "invalid_public_url",
+            format!("invalid bridge public_url `{public_url}`: {e}"),
+        )
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ProtocolError::invalid(
+            "invalid_public_url",
+            "bridge public_url must use http:// or https://",
+        ));
+    }
+    let created: TokenCreatedView = client
+        .call(
+            "token.create",
+            &TokenCreateParams {
+                name: format!("gate-{}", decision_id.as_str()),
+                role: Role::Viewer,
+                project,
+                purpose: TokenPurpose::GateLink,
+                expires_at_ms: None,
+            },
+        )
+        .await?;
+    let next_path = format!("/runs/{}", run_id.as_str());
+    url.set_path(&next_path);
+    url.query_pairs_mut()
+        .clear()
+        .append_pair("t", &created.token)
+        .append_pair("next", &next_path);
+    Ok(url.to_string())
+}
+
+/// Runs a resilient `events.since` / `events.ack` polling loop until `shutdown_rx`
+/// signals `true`.
+///
+/// Discards already-handled positions to keep redeliveries idempotent across restarts,
+/// only acknowledges positions after `on_event` succeeds, and backs off with jittered
+/// exponential retries via `backon` when transient errors occur.
+pub async fn run_event_poller<F, Fut>(
+    client: Arc<Mutex<HttpClient>>,
+    reader: String,
+    poll_interval: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut on_event: F,
+) where
+    F: FnMut(PublicEventRecord) -> Fut,
+    Fut: Future<Output = Result<(), ProtocolError>>,
+{
+    let mut cursor: Option<u64> = None;
+    let mut last_handled: u64 = 0;
+    let mut backoff = ExponentialBuilder::default()
+        .with_min_delay(Duration::from_millis(POLL_RETRY_MIN_MS))
+        .with_max_delay(Duration::from_secs(POLL_RETRY_MAX_SECS))
+        .with_jitter()
+        .without_max_times()
+        .build();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let page_res: Result<EventsSincePage, ProtocolError> = {
+            let mut guard = client.lock().await;
+            guard
+                .call(
+                    "events.since",
+                    &EventsSinceParams {
+                        since: cursor,
+                        reader: Some(reader.clone()),
+                        limit: Some(DEFAULT_BRIDGE_POLL_LIMIT),
+                    },
+                )
+                .await
+        };
+
+        let mut had_error = false;
+        match page_res {
+            Ok(page) => {
+                let mut batch_failed = false;
+                for ev in page.events {
+                    if ev.position <= last_handled {
+                        continue;
+                    }
+                    if on_event(ev.clone()).await.is_ok() {
+                        last_handled = ev.position;
+                    } else {
+                        batch_failed = true;
+                        had_error = true;
+                        break;
+                    }
+                }
+                let ack_target = if batch_failed {
+                    last_handled
+                } else {
+                    page.next_cursor.max(last_handled)
+                };
+                if ack_target > cursor.unwrap_or(0) {
+                    let ack_res: Result<AckResult, ProtocolError> = {
+                        let mut guard = client.lock().await;
+                        guard
+                            .call(
+                                "events.ack",
+                                &EventsAckParams {
+                                    reader: reader.clone(),
+                                    cursor: ack_target,
+                                },
+                            )
+                            .await
+                    };
+                    if ack_res.is_ok() {
+                        cursor = Some(ack_target);
+                    } else {
+                        had_error = true;
+                    }
+                }
+                if !had_error {
+                    backoff = ExponentialBuilder::default()
+                        .with_min_delay(Duration::from_millis(POLL_RETRY_MIN_MS))
+                        .with_max_delay(Duration::from_secs(POLL_RETRY_MAX_SECS))
+                        .with_jitter()
+                        .without_max_times()
+                        .build();
+                }
+            }
+            Err(_) => {
+                had_error = true;
+            }
+        }
+
+        let wait_dur = if had_error {
+            backoff.next().unwrap_or(poll_interval)
+        } else {
+            poll_interval
+        };
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(wait_dur) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bridge_command_supports_all_commands_quotes_and_flags() {
+        assert_eq!(
+            parse_bridge_command("/yunta run").unwrap(),
+            Some(BridgeCommand::Run {
+                workflow: None,
+                prompt: None
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta run yunta/bugfix-repro fix timeout on login").unwrap(),
+            Some(BridgeCommand::Run {
+                workflow: Some("yunta/bugfix-repro".into()),
+                prompt: Some("fix timeout on login".into()),
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta say --interrupt --session build hold everything").unwrap(),
+            Some(BridgeCommand::Say {
+                message: Some("hold everything".into()),
+                interrupt: true,
+                session: Some("build".into()),
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta say --interrupt").unwrap(),
+            Some(BridgeCommand::Say {
+                message: None,
+                interrupt: true,
+                session: None,
+            })
+        );
+        assert_eq!(
+            parse_bridge_command(
+                "/yunta decide --decision 01ARZ3NDEKTSV4RRFFQ69G5FAV approve \"ship it cleanly\""
+            )
+            .unwrap(),
+            Some(BridgeCommand::Decide {
+                option: OptionId::parse("approve").unwrap(),
+                text: Some("ship it cleanly".into()),
+                decision: Some(DecisionId::parse("01ARZ3NDEKTSV4RRFFQ69G5FAV").unwrap()),
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta note 4-6@task:t1:src/lib.rs tighten error handling")
+                .unwrap(),
+            Some(BridgeCommand::Note {
+                part: Part::Change {
+                    task: yunta_domain::id::TaskId::parse("t1").unwrap(),
+                    path: "src/lib.rs".into(),
+                },
+                passage: Some(Passage { start: 4, end: 6 }),
+                text: "tighten error handling".into(),
+                decision: None,
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta stop").unwrap(),
+            Some(BridgeCommand::Stop)
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta resume --runner backup").unwrap(),
+            Some(BridgeCommand::Resume {
+                runner: Some(RunnerName::parse("backup").unwrap())
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta close").unwrap(),
+            Some(BridgeCommand::Close)
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta grant 50000 --cap visits").unwrap(),
+            Some(BridgeCommand::Grant {
+                amount: 50_000,
+                cap: "visits".into(),
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta grant 120 --cap wall_time").unwrap(),
+            Some(BridgeCommand::Grant {
+                amount: 120,
+                cap: "wall_time".into(),
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta grant 90 --cap wall-time").unwrap(),
+            Some(BridgeCommand::Grant {
+                amount: 90,
+                cap: "wall_time".into(),
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta say fix --strict mode").unwrap(),
+            Some(BridgeCommand::Say {
+                message: Some("fix --strict mode".into()),
+                interrupt: false,
+                session: None,
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta say --interrupt --session dev fix --strict").unwrap(),
+            Some(BridgeCommand::Say {
+                message: Some("fix --strict".into()),
+                interrupt: true,
+                session: Some("dev".into()),
+            })
+        );
+        assert_eq!(
+            parse_bridge_command("/yunta note 4-6@task:t1:src/lib.rs \"\"").unwrap(),
+            Some(BridgeCommand::Note {
+                part: Part::Change {
+                    task: yunta_domain::id::TaskId::parse("t1").unwrap(),
+                    path: "src/lib.rs".into(),
+                },
+                passage: Some(Passage { start: 4, end: 6 }),
+                text: String::new(),
+                decision: None,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_bridge_command_ignores_code_fences_and_rejects_malformed_input() {
+        let fenced = "Example:\n```\n/yunta stop\n```\nNormal discussion.";
+        assert_eq!(parse_bridge_command(fenced).unwrap(), None);
+        assert!(parse_bridge_command("/yunta say \"unclosed quote").is_err());
+        assert!(parse_bridge_command("/yunta grant 0").is_err());
+        assert!(parse_bridge_command("/yunta grant 10 --cap cost").is_err());
+        assert!(parse_bridge_command("/yunta grant 10 --cap time").is_err());
+        assert!(parse_bridge_command("/yunta grant 10 --cap bananas").is_err());
+        assert!(parse_bridge_command("/yunta note plan").is_err());
+    }
+
+    #[test]
+    fn hmac_verification_is_constant_time_and_fails_closed_on_empty_secret() {
+        let body = br#"{"event":"opened"}"#;
+        let hex = compute_hmac_sha256_hex("top-secret", body);
+        let header = format!("sha256={hex}");
+        assert!(verify_prefixed_hmac_sha256(
+            "top-secret",
+            "sha256=",
+            body,
+            &header
+        ));
+        assert!(!verify_prefixed_hmac_sha256(
+            "wrong-secret",
+            "sha256=",
+            body,
+            &header
+        ));
+        assert!(!verify_prefixed_hmac_sha256("", "sha256=", body, &header));
+        let empty_hex = compute_hmac_sha256_hex("", body);
+        assert!(!verify_prefixed_hmac_sha256(
+            "",
+            "sha256=",
+            body,
+            &format!("sha256={empty_hex}")
+        ));
+        assert!(!verify_prefixed_hmac_sha256(
+            "top-secret",
+            "sha256=",
+            body,
+            &hex
+        ));
+    }
+}

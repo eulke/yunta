@@ -22,20 +22,20 @@ use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
     BoxRunParams, Capability, ConfigCheckParams, ConfigGetParams, ConfigSaveParams,
     DecisionGetParams, DecisionListParams, DecisionNoteParams, DecisionResolveParams,
-    DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams,
-    EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams, InitializeResult,
-    InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams,
-    KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams,
-    LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams,
-    MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams,
-    PackParams, PolicySaveParams, ProjectParams, RunGrantParams, RunIdParams, RunListParams,
-    RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
-    ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
-    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
-    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
-    WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams, WorkflowGetParams,
-    WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams,
-    PROTOCOL_VERSION,
+    DelegatedActor, DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams,
+    EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
+    InitializeResult, InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams,
+    KnowledgeResolveParams, KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams,
+    LearningDismissParams, LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams,
+    LearningTriggerParams, MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams,
+    MergeQueueStatusParams, PackParams, PolicySaveParams, ProjectParams, RunActionParams,
+    RunGrantParams, RunIdParams, RunListParams, RunRequest, RunResumeParams, RunStatsParams,
+    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap,
+    ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams,
+    TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams,
+    WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams,
+    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
+    WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -1174,14 +1174,18 @@ impl Dispatcher {
                 })
             }
             "run.stop" => {
-                let p: RunIdParams = parse_params(params)?;
-                let run = self.engine.stop_run(&p.run_id, actor)?;
+                let p: RunActionParams = parse_params(params)?;
+                let (effective_actor, _) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let run = self.engine.stop_run(&p.run_id, effective_actor)?;
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.resume" => {
                 let p: RunResumeParams = parse_params(params)?;
+                let (effective_actor, _) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let cfg = self.engine.load_config();
                 let existing = self.engine.get_run(&p.run_id).ok();
                 let project_id = self
@@ -1206,21 +1210,25 @@ impl Dispatcher {
                     auth.remote,
                     now_epoch_ms(),
                 )?;
-                let run = self.engine.resume_run(&p, actor).await?;
+                let run = self.engine.resume_run(&p, effective_actor).await?;
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.close" => {
-                let p: RunIdParams = parse_params(params)?;
-                let run = self.engine.close_run(&p.run_id, actor)?;
+                let p: RunActionParams = parse_params(params)?;
+                let (effective_actor, _) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let run = self.engine.close_run(&p.run_id, effective_actor)?;
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
             }
             "run.grant" => {
                 let p: RunGrantParams = parse_params(params)?;
-                let run = self.engine.grant_run(&p, actor)?;
+                let (effective_actor, _) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let run = self.engine.grant_run(&p, effective_actor)?;
                 self.publish_run_change(&run);
                 to_val(run)
             }
@@ -1283,7 +1291,9 @@ impl Dispatcher {
             }
             "decision.note" => {
                 let p: DecisionNoteParams = parse_params(params)?;
-                let dec = self.engine.note_decision(&p, actor)?;
+                let (effective_actor, _) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                let dec = self.engine.note_decision(&p, effective_actor)?;
                 if let Ok(run) = self.engine.get_run(&p.run_id) {
                     self.publish_run_change(&run);
                 }
@@ -1291,53 +1301,8 @@ impl Dispatcher {
             }
             "decision.resolve" => {
                 let p: DecisionResolveParams = parse_params(params)?;
-                let (effective_actor, approver_id) = if let Some(ref da) = p.delegated_actor {
-                    let active_policy = self.policy.active_policy();
-                    if !active_policy
-                        .as_ref()
-                        .is_some_and(|pol| pol.trusted_identity_mapping)
-                    {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Forbidden,
-                            Some("trusted_identity_mapping"),
-                            "delegated bridge approvals require `policy.trusted_identity_mapping: true`",
-                        ));
-                    }
-                    let first_seen = self
-                        .engine
-                        .record_delegated_approval_once(&da.webhook_event_id, now_epoch_ms())?;
-                    if !first_seen {
-                        return Err(ProtocolError::conflict(
-                            "delegated_approval_replay",
-                            json!({ "webhook_event_id": da.webhook_event_id }),
-                            "delegated approval webhook event was already processed",
-                        ));
-                    }
-                    let Some(oidc_subject) = self
-                        .engine
-                        .resolve_identity_mapping(&da.provider, &da.external_account_id)?
-                    else {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Forbidden,
-                            Some("unmapped_bridge_actor"),
-                            format!(
-                                "external account `{}` on `{}` is not mapped in `identity_mappings`",
-                                da.external_account_id, da.provider
-                            ),
-                        ));
-                    };
-                    (
-                        Actor {
-                            kind: ActorKind::Person,
-                            id: oidc_subject.clone(),
-                            via: Surface::Bridge,
-                            relayed_by: Some(auth.actor_id.clone()),
-                        },
-                        oidc_subject,
-                    )
-                } else {
-                    (actor, auth.actor_id.clone())
-                };
+                let (effective_actor, approver_id) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let starter = self.resolve_run_starter(&p.run_id)?;
                 self.policy
                     .check_decision_approver(starter.as_deref(), &approver_id)?;
@@ -1351,7 +1316,11 @@ impl Dispatcher {
             }
             "session.steer" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                self.engine.steer_session(&p, false, actor).await?;
+                let (effective_actor, _) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                self.engine
+                    .steer_session(&p, false, effective_actor)
+                    .await?;
                 to_val(AckResult {
                     ok: true,
                     detail: None,
@@ -1359,7 +1328,9 @@ impl Dispatcher {
             }
             "session.interrupt" => {
                 let p: SessionMessageParams = parse_params(params)?;
-                self.engine.steer_session(&p, true, actor).await?;
+                let (effective_actor, _) =
+                    self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
+                self.engine.steer_session(&p, true, effective_actor).await?;
                 to_val(AckResult {
                     ok: true,
                     detail: None,
@@ -2004,9 +1975,10 @@ impl Dispatcher {
                         now_epoch_ms(),
                     )?;
                 }
+                let ingest_actor = self.resolve_ingestion_actor(auth, actor, &p.envelope)?;
                 let res = self
                     .engine
-                    .ingest_work_item(&p, active_policy.as_ref(), actor)
+                    .ingest_work_item(&p, active_policy.as_ref(), ingest_actor)
                     .await?;
                 to_val(res)
             }
@@ -2281,6 +2253,148 @@ impl Dispatcher {
             // best-effort: persist run starter and spend project across restarts.
             let _ = db.record_run_starter(run_id.as_str(), actor_id, project_id, now_epoch_ms());
         }
+    }
+
+    /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
+    /// `bridge_relay` token, mapping `trigger_actor.external_account_id` through
+    /// `identity_mappings` so `run_starters` and `RunCreated.actor` record the human
+    /// initiator rather than the relay service account.
+    fn resolve_ingestion_actor(
+        &self,
+        auth: &AuthContext,
+        actor: Actor,
+        envelope: &yunta_domain::ingestion::WorkItemEnvelope,
+    ) -> Result<Actor, ProtocolError> {
+        if auth.role != yunta_protocol::methods::Role::BridgeRelay {
+            return Ok(actor);
+        }
+        let ext_id = envelope.trigger_actor.external_account_id.trim();
+        if ext_id.is_empty() {
+            return Ok(actor);
+        }
+        let provider = match envelope.source {
+            yunta_domain::ingestion::WorkItemSource::Schedule => {
+                if envelope.fingerprint.starts_with("slack:")
+                    || envelope.external_id.starts_with("slack:")
+                    || envelope
+                        .callback
+                        .as_ref()
+                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("slack"))
+                {
+                    "slack"
+                } else if envelope.fingerprint.starts_with("github:")
+                    || envelope
+                        .callback
+                        .as_ref()
+                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("github"))
+                {
+                    "github"
+                } else if envelope.fingerprint.starts_with("jira:")
+                    || envelope
+                        .callback
+                        .as_ref()
+                        .is_some_and(|c| c.bridge.to_ascii_lowercase().contains("jira"))
+                {
+                    "jira"
+                } else {
+                    envelope.source.as_str()
+                }
+            }
+            other => other.as_str(),
+        };
+        let resolved_id = match self.engine.resolve_identity_mapping(provider, ext_id)? {
+            Some(oidc_subject) => oidc_subject,
+            None => format!("{provider}:{ext_id}"),
+        };
+        Ok(Actor {
+            kind: ActorKind::Person,
+            id: resolved_id,
+            via: Surface::Bridge,
+            relayed_by: Some(auth.actor_id.clone()),
+        })
+    }
+
+    /// Enforces `bridge_relay` delegated-actor rules on human-triggered mutations:
+    /// only `Role::BridgeRelay` may supply `delegated_actor`, and `Role::BridgeRelay`
+    /// cannot act as itself and must carry a `DelegatedActor` verified against
+    /// `policy.trusted_identity_mapping`, `identity_mappings`, and provider-namespaced
+    /// `delegated_approvals` replay prevention.
+    fn resolve_delegated_bridge_actor(
+        &self,
+        auth: &AuthContext,
+        actor: Actor,
+        delegated: Option<&DelegatedActor>,
+    ) -> Result<(Actor, String), ProtocolError> {
+        if let Some(da) = delegated {
+            if auth.role != yunta_protocol::methods::Role::BridgeRelay {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("delegated_actor_bridge_only"),
+                    "only `bridge_relay` callers may supply `delegated_actor`",
+                ));
+            }
+            let provider = da.provider.trim();
+            let external_account_id = da.external_account_id.trim();
+            let webhook_event_id = da.webhook_event_id.trim();
+            if provider.is_empty() || external_account_id.is_empty() || webhook_event_id.is_empty()
+            {
+                return Err(ProtocolError::invalid(
+                    "invalid_delegated_actor",
+                    "delegated_actor requires non-empty provider, external_account_id, and webhook_event_id",
+                ));
+            }
+            let active_policy = self.policy.active_policy();
+            if !active_policy
+                .as_ref()
+                .is_some_and(|pol| pol.trusted_identity_mapping)
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("trusted_identity_mapping"),
+                    "delegated bridge actions require `policy.trusted_identity_mapping: true`",
+                ));
+            }
+            let Some(oidc_subject) = self
+                .engine
+                .resolve_identity_mapping(provider, external_account_id)?
+            else {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("unmapped_bridge_actor"),
+                    format!(
+                        "external account `{external_account_id}` on `{provider}` is not mapped in `identity_mappings`"
+                    ),
+                ));
+            };
+            let replay_key = format!("{}:{webhook_event_id}", provider.to_ascii_lowercase());
+            let first_seen = self
+                .engine
+                .record_delegated_approval_once(&replay_key, now_epoch_ms())?;
+            if !first_seen {
+                return Err(ProtocolError::conflict(
+                    "delegated_approval_replay",
+                    json!({ "webhook_event_id": webhook_event_id, "provider": provider }),
+                    "delegated bridge webhook event was already processed",
+                ));
+            }
+            return Ok((
+                Actor {
+                    kind: ActorKind::Person,
+                    id: oidc_subject.clone(),
+                    via: Surface::Bridge,
+                    relayed_by: Some(auth.actor_id.clone()),
+                },
+                oidc_subject,
+            ));
+        }
+        if auth.role == yunta_protocol::methods::Role::BridgeRelay {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("bridge_delegated_actor_required"),
+                "bridge_relay must supply `delegated_actor` and cannot approve or mutate runs as itself",
+            ));
+        }
+        Ok((actor, auth.actor_id.clone()))
     }
 
     /// Resolves who started `run_id` from durable SQLite `run_starters`, falling back

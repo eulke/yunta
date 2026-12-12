@@ -2614,7 +2614,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
+        "description": "Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
         "properties": {
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -4985,14 +4985,44 @@
       ],
       "params_schema": {
         "$defs": {
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
+        "description": "Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.",
         "properties": {
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "run_id": {
             "$ref": "#/$defs/RunId"
           }
@@ -5000,7 +5030,7 @@
         "required": [
           "run_id"
         ],
-        "title": "RunIdParams",
+        "title": "RunActionParams",
         "type": "object"
       },
       "result_schema": {
@@ -6159,6 +6189,26 @@
       ],
       "params_schema": {
         "$defs": {
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -6171,6 +6221,16 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `run.resume`.",
         "properties": {
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "grant_tokens": {
             "default": null,
             "format": "uint64",
@@ -7357,14 +7417,44 @@
       ],
       "params_schema": {
         "$defs": {
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
+        "description": "Parameters for `run.stop` and `run.close`, carrying an optional bridge-relayed actor.",
         "properties": {
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "run_id": {
             "$ref": "#/$defs/RunId"
           }
@@ -7372,7 +7462,7 @@
         "required": [
           "run_id"
         ],
-        "title": "RunIdParams",
+        "title": "RunActionParams",
         "type": "object"
       },
       "result_schema": {
@@ -8531,6 +8621,26 @@
       ],
       "params_schema": {
         "$defs": {
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -8546,6 +8656,16 @@
           },
           "cap": {
             "type": "string"
+          },
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -9721,7 +9841,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
+        "description": "Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
         "properties": {
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -10895,7 +11015,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
+        "description": "Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
         "properties": {
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -15003,7 +15123,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
+        "description": "Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
         "properties": {
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -15390,7 +15510,7 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Parameters for `run.get`, `run.stop`, `run.close`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
+        "description": "Parameters for `run.get`, `run.sync`, `run.receipt`, `run.verify`, `run.events`.",
         "properties": {
           "run_id": {
             "$ref": "#/$defs/RunId"
@@ -17150,6 +17270,26 @@
             "description": "Unique ULID identifier of a decision waiting on a person or rule.",
             "type": "string"
           },
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "FindingId": {
             "description": "Unique ULID identifier of a review finding.",
             "type": "string"
@@ -17430,6 +17570,16 @@
         "properties": {
           "decision_id": {
             "$ref": "#/$defs/DecisionId"
+          },
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "part": {
             "$ref": "#/$defs/Part"
@@ -19980,6 +20130,26 @@
       ],
       "params_schema": {
         "$defs": {
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -19992,6 +20162,16 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `session.steer` and `session.interrupt`.",
         "properties": {
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "message": {
             "default": null,
             "type": [
@@ -20055,6 +20235,26 @@
       ],
       "params_schema": {
         "$defs": {
+          "DelegatedActor": {
+            "description": "Bridge-relayed external actor verified server-side via `identity_mappings`\nand `delegated_approvals` when `policy.trusted_identity_mapping` is enabled.",
+            "properties": {
+              "external_account_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": "string"
+              },
+              "webhook_event_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "provider",
+              "external_account_id",
+              "webhook_event_id"
+            ],
+            "type": "object"
+          },
           "RunId": {
             "description": "Unique ULID identifier of a workflow run.",
             "type": "string"
@@ -20067,6 +20267,16 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "description": "Parameters for `session.steer` and `session.interrupt`.",
         "properties": {
+          "delegated_actor": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/DelegatedActor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "message": {
             "default": null,
             "type": [

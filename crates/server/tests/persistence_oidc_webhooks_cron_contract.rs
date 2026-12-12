@@ -1798,6 +1798,7 @@ runners:
             run_id: gated.id.clone(),
             runner_override: Some(RunnerName::parse("denied-r").unwrap()),
             grant_tokens: None,
+            delegated_actor: None,
         }),
     )
     .await;
@@ -1818,6 +1819,7 @@ runners:
             run_id: gated.id.clone(),
             runner_override: None,
             grant_tokens: None,
+            delegated_actor: None,
         }),
     )
     .await;
@@ -2463,6 +2465,7 @@ limits:
             run_id: acme_run.id.clone(),
             cap: "tokens".into(),
             amount: 10_000,
+            delegated_actor: None,
         }),
     )
     .await;
@@ -2508,6 +2511,7 @@ limits:
             run_id: acme_run.id.clone(),
             runner_override: None,
             grant_tokens: None,
+            delegated_actor: None,
         }),
     )
     .await;
@@ -2545,4 +2549,184 @@ limits:
         .await
         .expect_err("https:// server must refuse http:// OIDC issuer");
     assert_eq!(downgrade_err.rule.as_deref(), Some("oidc_invalid_url"));
+}
+
+#[tokio::test]
+async fn delegated_actor_rejects_non_bridge_roles_and_namespaces_replay_after_mapping_check() {
+    use yunta_domain::document::Part;
+    use yunta_protocol::methods::{DecisionNoteParams, DelegatedActor};
+    use yunta_protocol::views::DecisionView;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    let sock = tmp.path().join("yunta.sock");
+    std::fs::create_dir_all(&person).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    init_project_dir(&project, &[]);
+    let disp = open_dispatcher(&project, &person, &data, &sock, "admin");
+
+    disp.policy()
+        .save_policy(
+            OrgPolicy {
+                trusted_identity_mapping: true,
+                no_self_approval: true,
+                ..Default::default()
+            },
+            now_ms(),
+            None,
+            false,
+        )
+        .unwrap();
+    disp.engine()
+        .set_active_policy(disp.policy().active_policy());
+    disp.engine()
+        .set_identity_mapping("github", "octocat", "oidc:bob@acme.test")
+        .unwrap();
+    disp.engine()
+        .set_identity_mapping("jira", "acct-bob", "oidc:bob@acme.test")
+        .unwrap();
+
+    let approver_alice = AuthContext {
+        actor_id: "oidc:alice@acme.test".into(),
+        role: Role::Approver,
+        project: None,
+        remote: true,
+    };
+    let bridge_relay = AuthContext {
+        actor_id: "bridge-relay".into(),
+        role: Role::BridgeRelay,
+        project: None,
+        remote: true,
+    };
+
+    let run: RunView = rpc_ok(
+        &disp,
+        &approver_alice,
+        "run.start",
+        json!(RunRequest {
+            workflow: "gate-flow".into(),
+            request: None,
+            inputs: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            ask_always: false,
+            base: None,
+            with_changes: false,
+            runners: BTreeMap::new(),
+            idempotency_key: None,
+        }),
+    )
+    .await;
+    let dec_id = run.decisions.iter().find(|d| d.open).unwrap().id.clone();
+
+    // 1. Non-BridgeRelay Approver trying to forge `delegated_actor` to bypass `no_self_approval`
+    //    must be rejected with `Forbidden` (`delegated_actor_bridge_only`).
+    let spoof_err = rpc_err(
+        &disp,
+        &approver_alice,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: dec_id.clone(),
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: Some(DelegatedActor {
+                provider: "github".into(),
+                external_account_id: "octocat".into(),
+                webhook_event_id: "forged-ev-1".into(),
+            }),
+        }),
+    )
+    .await;
+    assert_eq!(spoof_err.code, ErrorCode::Forbidden);
+    assert_eq!(
+        spoof_err.rule.as_deref(),
+        Some("delegated_actor_bridge_only")
+    );
+
+    // 2. Unmapped external account on `bridge_relay` fails BEFORE burning `webhook_event_id`.
+    let unmapped_err = rpc_err(
+        &disp,
+        &bridge_relay,
+        "decision.note",
+        json!(DecisionNoteParams {
+            run_id: run.id.clone(),
+            decision_id: dec_id.clone(),
+            part: Part::Plan,
+            passage: None,
+            text: "unmapped note".into(),
+            delegated_actor: Some(DelegatedActor {
+                provider: "github".into(),
+                external_account_id: "ghost-unmapped".into(),
+                webhook_event_id: "shared-ev-42".into(),
+            }),
+        }),
+    )
+    .await;
+    assert_eq!(unmapped_err.code, ErrorCode::Forbidden);
+    assert_eq!(unmapped_err.rule.as_deref(), Some("unmapped_bridge_actor"));
+
+    // Because `shared-ev-42` was not pre-burned by the unmapped failure, mapped `github` actor succeeds!
+    let _: DecisionView = rpc_ok(
+        &disp,
+        &bridge_relay,
+        "decision.note",
+        json!(DecisionNoteParams {
+            run_id: run.id.clone(),
+            decision_id: dec_id.clone(),
+            part: Part::Plan,
+            passage: None,
+            text: "github note".into(),
+            delegated_actor: Some(DelegatedActor {
+                provider: "github".into(),
+                external_account_id: "octocat".into(),
+                webhook_event_id: "shared-ev-42".into(),
+            }),
+        }),
+    )
+    .await;
+
+    // 3. Same raw `webhook_event_id` (`shared-ev-42`) on a different provider (`jira`) does NOT collide
+    //    because replay keys are provider-namespaced, while replaying on `github` fails 409 Conflict.
+    let gh_replay = rpc_err(
+        &disp,
+        &bridge_relay,
+        "decision.note",
+        json!(DecisionNoteParams {
+            run_id: run.id.clone(),
+            decision_id: dec_id.clone(),
+            part: Part::Plan,
+            passage: None,
+            text: "duplicate github note".into(),
+            delegated_actor: Some(DelegatedActor {
+                provider: "github".into(),
+                external_account_id: "octocat".into(),
+                webhook_event_id: "shared-ev-42".into(),
+            }),
+        }),
+    )
+    .await;
+    assert_eq!(gh_replay.code, ErrorCode::Conflict);
+    assert_eq!(gh_replay.rule.as_deref(), Some("delegated_approval_replay"));
+
+    let _: RunView = rpc_ok(
+        &disp,
+        &bridge_relay,
+        "decision.resolve",
+        json!(DecisionResolveParams {
+            run_id: run.id.clone(),
+            decision_id: dec_id,
+            option: OptionId::parse("go").unwrap(),
+            text: None,
+            answers: BTreeMap::new(),
+            delegated_actor: Some(DelegatedActor {
+                provider: "jira".into(),
+                external_account_id: "acct-bob".into(),
+                webhook_event_id: "shared-ev-42".into(),
+            }),
+        }),
+    )
+    .await;
 }

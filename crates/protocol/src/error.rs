@@ -108,4 +108,9 @@ impl ProtocolError {
     pub fn refused(rule: &str, fix: impl Into<String>) -> Self {
         Self::new(ErrorCode::Refused, Some(rule), fix)
     }
+
+    /// Shorthand for an `internal` runtime error.
+    pub fn internal(fix: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, Some("internal"), fix)
+    }
 }

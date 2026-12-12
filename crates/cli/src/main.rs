@@ -88,7 +88,7 @@ async fn main() -> ExitCode {
         }
         #[cfg(unix)]
         Some(Command::Bridge { target }) => {
-            return run_bridge_cmd(target);
+            return run_bridge_cmd(&flags, target).await;
         }
         Some(Command::Mcp) => return run_mcp_stdio(&flags).await,
         Some(Command::Tui) => return run_tui_cmd(&flags).await,
@@ -404,16 +404,398 @@ async fn run_tui_cmd(flags: &GlobalFlags) -> ExitCode {
 }
 
 #[cfg(unix)]
-fn run_bridge_cmd(target: &yunta::cli::BridgeTarget) -> ExitCode {
-    let name = match target {
-        yunta::cli::BridgeTarget::Github { .. } => "github",
-        yunta::cli::BridgeTarget::Jira { .. } => "jira",
-        yunta::cli::BridgeTarget::Slack { .. } => "slack",
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(unix)]
+fn spawn_bridge_shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        use tokio::signal::unix::{signal as unix_signal, SignalKind};
+        let mut sigterm = unix_signal(SignalKind::terminate()).ok();
+        let wait_sigterm = async {
+            match sigterm.as_mut() {
+                Some(stream) => {
+                    // best-effort: wait for POSIX SIGTERM for graceful bridge exit.
+                    let _ = stream.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = wait_sigterm => {}
+        }
+        // best-effort: notify bridge server and event poller to shut down.
+        let _ = tx.send(true);
+    });
+    rx
+}
+
+#[cfg(unix)]
+async fn run_bridge_cmd(flags: &GlobalFlags, target: &yunta::cli::BridgeTarget) -> ExitCode {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use yunta_client::http::HttpClient;
+    use yunta_domain::event::Surface;
+
+    let Some((server, token)) = resolve_remote_target(flags) else {
+        eprintln!(
+            "yunta bridge: configure `--server <url>` (or `YUNTA_SERVER`) and `--token <service-token>` (or `YUNTA_TOKEN`)"
+        );
+        return ExitCode::from(2);
     };
-    eprintln!(
-        "yunta bridge {name}: configure `--server <url>`, `--token <service-token>`, and webhook secrets to start the {name} bridge daemon"
-    );
-    ExitCode::from(2)
+    if token.trim().is_empty() {
+        eprintln!(
+            "yunta bridge: a service bearer token (`--token` or `YUNTA_TOKEN`, role `bridge_relay`) is required"
+        );
+        return ExitCode::from(2);
+    }
+
+    let shutdown_rx = spawn_bridge_shutdown_signal();
+
+    match target {
+        yunta::cli::BridgeTarget::Github {
+            listen,
+            webhook_secret,
+            repo,
+            github_token,
+            github_api_url,
+            reader,
+            bot_account,
+            trigger_label,
+            project,
+            workflow,
+            public_url,
+            poll_interval_ms,
+        } => {
+            let listen_addr: SocketAddr = match listen.parse() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    eprintln!("yunta bridge github: invalid `--listen` address `{listen}`: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let secret = webhook_secret
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_GITHUB_WEBHOOK_SECRET"))
+                .unwrap_or_default();
+            if secret.trim().is_empty() {
+                eprintln!(
+                    "yunta bridge github: `--webhook-secret` (or `YUNTA_GITHUB_WEBHOOK_SECRET`) is required"
+                );
+                return ExitCode::from(2);
+            }
+            let repo_val = repo
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_GITHUB_REPO"));
+            let gh_token = github_token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("GITHUB_TOKEN"));
+            let api_url = github_api_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("GITHUB_API_URL"));
+
+            let forge: Arc<dyn yunta_forge::port::ForgePort> = match (repo_val, gh_token) {
+                (Some(repo_spec), Some(tok)) => {
+                    let Some((owner, name)) =
+                        yunta_forge::github::parse_github_owner_repo(&repo_spec)
+                    else {
+                        eprintln!(
+                            "yunta bridge github: invalid `--repo` `{repo_spec}` (expected `owner/repo`)"
+                        );
+                        return ExitCode::from(2);
+                    };
+                    let mut cfg = yunta_forge::github::GitHubForgeConfig::new(owner, name, tok);
+                    if let Some(base) = api_url {
+                        cfg = cfg.with_api_base_url(base);
+                    }
+                    match yunta_forge::github::GitHubForge::new(cfg) {
+                        Ok(gh) => Arc::new(gh),
+                        Err(err) => {
+                            eprintln!("yunta bridge github: failed to initialize GitHub API client: {err}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                (Some(_), None) => {
+                    eprintln!(
+                        "yunta bridge github: `--repo` requires `--github-token` (or `GITHUB_TOKEN`)"
+                    );
+                    return ExitCode::from(2);
+                }
+                (None, _) => Arc::new(yunta_forge::port::UnconfiguredForge::new(
+                    "configure `--repo <owner/repo>` and `--github-token` to post GitHub comments",
+                )),
+            };
+
+            let client = match HttpClient::connect(
+                &server,
+                &token,
+                "yunta-bridge-github",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Bridge,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("yunta bridge github: failed to connect to `{server}`: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+
+            let cfg = yunta_bridge_github::GitHubBridgeConfig {
+                listen: listen_addr,
+                webhook_secret: secret,
+                reader_name: reader.clone(),
+                bot_account_id: bot_account.clone(),
+                trigger_label: trigger_label.clone(),
+                default_project_id: project.clone(),
+                default_workflow: workflow.clone(),
+                public_url: public_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
+                poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
+            };
+            match yunta_bridge_github::run_github_bridge_server(cfg, client, forge, shutdown_rx)
+                .await
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("yunta bridge github: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        yunta::cli::BridgeTarget::Jira {
+            listen,
+            webhook_secret,
+            jira_url,
+            jira_email,
+            jira_api_token,
+            site_id,
+            jwt_issuer,
+            jwt_audience,
+            reader,
+            bot_account,
+            trigger_label,
+            trigger_status,
+            allowed_org_group,
+            project,
+            workflow,
+            transition_in_review,
+            transition_done,
+            transition_needs_human,
+            public_url,
+            poll_interval_ms,
+        } => {
+            let listen_addr: SocketAddr = match listen.parse() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    eprintln!("yunta bridge jira: invalid `--listen` address `{listen}`: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let secret = webhook_secret
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_JIRA_WEBHOOK_SECRET"))
+                .unwrap_or_default();
+            if secret.trim().is_empty() {
+                eprintln!(
+                    "yunta bridge jira: `--webhook-secret` (or `YUNTA_JIRA_WEBHOOK_SECRET`) is required"
+                );
+                return ExitCode::from(2);
+            }
+
+            let jira_base = jira_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_JIRA_URL"));
+            let api = if let Some(base_url) = jira_base {
+                let email = jira_email
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| env_non_empty("YUNTA_JIRA_EMAIL"));
+                let api_token = jira_api_token
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| env_non_empty("YUNTA_JIRA_API_TOKEN"))
+                    .unwrap_or_default();
+                match yunta_bridge_jira::JiraApiClient::new(yunta_bridge_jira::JiraApiConfig {
+                    base_url,
+                    email,
+                    api_token,
+                }) {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        eprintln!("yunta bridge jira: invalid Jira API configuration: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let client = match HttpClient::connect(
+                &server,
+                &token,
+                "yunta-bridge-jira",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Bridge,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("yunta bridge jira: failed to connect to `{server}`: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+
+            let cfg = yunta_bridge_jira::JiraBridgeConfig {
+                listen: listen_addr,
+                reader_name: reader.clone(),
+                site_id: site_id.clone(),
+                bot_account_id: bot_account.clone(),
+                webhook_secret: secret,
+                expected_jwt_iss: jwt_issuer.clone().filter(|s| !s.trim().is_empty()),
+                expected_jwt_aud: jwt_audience.clone().filter(|s| !s.trim().is_empty()),
+                trigger_label: trigger_label.clone(),
+                trigger_status: trigger_status.clone().filter(|s| !s.trim().is_empty()),
+                default_project_id: project.clone(),
+                default_workflow: workflow.clone(),
+                allowed_org_groups: allowed_org_group.clone(),
+                transitions: yunta_bridge_jira::JiraTransitions {
+                    in_review: transition_in_review.clone(),
+                    done: transition_done.clone(),
+                    needs_human: transition_needs_human.clone(),
+                },
+                public_url: public_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
+                poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
+            };
+            match yunta_bridge_jira::run_jira_bridge_server(cfg, client, api, shutdown_rx).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("yunta bridge jira: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        yunta::cli::BridgeTarget::Slack {
+            listen,
+            signing_secret,
+            bot_token,
+            channel,
+            slack_api_url,
+            reader,
+            bot_user,
+            allowed_user,
+            project,
+            workflow,
+            public_url,
+            poll_interval_ms,
+        } => {
+            let listen_addr: SocketAddr = match listen.parse() {
+                Ok(addr) => addr,
+                Err(err) => {
+                    eprintln!("yunta bridge slack: invalid `--listen` address `{listen}`: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let secret = signing_secret
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_SLACK_SIGNING_SECRET"))
+                .unwrap_or_default();
+            if secret.trim().is_empty() {
+                eprintln!(
+                    "yunta bridge slack: `--signing-secret` (or `YUNTA_SLACK_SIGNING_SECRET`) is required"
+                );
+                return ExitCode::from(2);
+            }
+
+            let slack_tok = bot_token
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_SLACK_BOT_TOKEN"));
+            let api_base = slack_api_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_SLACK_API_URL"))
+                .unwrap_or_else(|| yunta_bridge_slack::DEFAULT_SLACK_API_URL.to_string());
+            let api = if let Some(tok) = slack_tok {
+                match yunta_bridge_slack::SlackApiClient::new(&api_base, tok) {
+                    Ok(c) => Some(c),
+                    Err(err) => {
+                        eprintln!("yunta bridge slack: invalid Slack API configuration: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let client = match HttpClient::connect(
+                &server,
+                &token,
+                "yunta-bridge-slack",
+                env!("CARGO_PKG_VERSION"),
+                Surface::Bridge,
+            )
+            .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    eprintln!("yunta bridge slack: failed to connect to `{server}`: {err}");
+                    return ExitCode::from(1);
+                }
+            };
+
+            let default_channel = channel
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| env_non_empty("YUNTA_SLACK_CHANNEL"))
+                .unwrap_or_default();
+            let cfg = yunta_bridge_slack::SlackBridgeConfig {
+                listen: listen_addr,
+                signing_secret: secret,
+                reader_name: reader.clone(),
+                bot_user_id: bot_user.clone(),
+                default_channel,
+                allowed_users: allowed_user.iter().cloned().collect(),
+                default_project_id: project.clone(),
+                default_workflow: workflow.clone(),
+                public_url: public_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| env_non_empty("YUNTA_PUBLIC_URL")),
+                poll_interval: Duration::from_millis((*poll_interval_ms).max(50)),
+            };
+            match yunta_bridge_slack::run_slack_bridge_server(cfg, client, api, shutdown_rx).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("yunta bridge slack: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -625,6 +1007,7 @@ async fn run_local_daemon_restart(flags: &GlobalFlags, stream: StreamContext) ->
                 run_id: run_id.clone(),
                 runner_override: None,
                 grant_tokens: None,
+                delegated_actor: None,
             })
             .unwrap_or_else(|_| serde_json::json!({}));
             if let Err(err) = <yunta::SocketRpcTransport as yunta::commands::CliTransport>::invoke(

@@ -18,18 +18,18 @@ Yunta separates pure workflow semantics, OS confinement, provider drivers, daemo
 | `yunta-engine` | Run engine, gate notes, CAS `WorkflowStore`, `PackManager`, `KnowledgeRegistry`, `RagBroker`, metrics, learning loop, receipts | `domain`, `contract`, `store`, `sandbox`, `providers`, `workspace`, `exec`, `forge`, `protocol` |
 | `yunta-server` | Unix daemon, remote HTTP `/rpc`+`/healthz`+`/metrics`+JWKS+gateway, tokens/RBAC, policy, audit, schedules, outbox, `VoiceRing` | `domain`, `store`, `sandbox`, `providers`, `workspace`, `forge`, `protocol`, `engine` |
 | `yunta-worker` | Standalone Unix worker fenced by `lease_epoch`, zero DB/forge/engine links | `domain`, `exec`, `protocol`, `client` |
-| `yunta-client` | Transport-free `ClientCore` (`wasm32`), browser framing (`browser`), Unix socket (`socket`), and cross-platform HTTP (`https`) | `protocol` |
+| `yunta-client` | Transport-free `ClientCore` (`wasm32`), browser (`browser`), Unix socket (`socket`), HTTP and shared bridge helpers (`https`) | `domain`, `protocol` |
 | `yunta-render` | Single prose glossary, Yunta Surco pieces, proof-file folding, `Stories`, and `Doc` builders (`wasm32`-ready) | `domain`, `protocol` |
 | `yunta-ui` | Host-independent Surco `App` (`YuntaApp`, Plan Desk, Web/Desktop workspace, workflow editor, `Stories`, `wasm32`) | `domain`, `protocol`, `client`, `render` |
 | `yunta-tui` | Thin terminal host (`surco_tui::run` + `DaemonPerformer`) | `protocol`, `client`, `ui` |
 | `yunta-web` | WASM browser host over `surco-web` (`wasm32`) | `domain`, `protocol`, `client`, `render`, `ui` |
 | `yunta-desktop` | Native desktop host over `surco-desktop` (separate sub-workspace) | `domain`, `protocol`, `client`, `render`, `ui` |
 | `yunta-mcp` | Control MCP stdio server exposing non-internal methods as `<group>_<action>` with JSON and Markdown | `domain`, `protocol`, `render` |
-| `yunta-bridge-github` | GitHub issue/PR bridge (`events.since`/`ingestion.submit`, `surco-markdown`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
-| `yunta-bridge-jira` | Jira issue bridge (HMAC/JWT, `ingestion.submit`, ADF+Markdown, transitions, delegated `/yunta`) | `domain`, `protocol`, `client`, `render` |
-| `yunta-bridge-slack` | Slack decision card and slash-command bridge with user allowlist over `Surface::Bridge` | `domain`, `protocol`, `client`, `render` |
-| `yunta-testkit` | Compiled protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `TestToolServer`, and `DriverContract` | `domain`, `sandbox`, `providers` |
-| `yunta` | CLI binary, TUI/MCP launch (local Unix or remote HTTP on Windows), daemon start/restore, and session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `ui`, `tui`, `mcp` |
+| `yunta-bridge-github` | GitHub webhook and PR bridge (`X-Hub-Signature-256`, `yunta-forge`, `events.since`, `/yunta`) | `domain`, `forge`, `protocol`, `client`, `render` |
+| `yunta-bridge-jira` | Jira webhook and REST bridge (HMAC/Connect JWT `qsh`, ADF comments, transitions, `/yunta`) | `domain`, `protocol`, `client`, `render` |
+| `yunta-bridge-slack` | Slack Events, Slash Commands, Block Kit, and `events.since` bridge (`X-Slack-Signature`, `/yunta`) | `domain`, `protocol`, `client`, `render` |
+| `yunta-testkit` | Compiled protocol doubles (`fake-claude`, `fake-codex`, `fake-acp`), `ProtocolTestProvider`, `TestToolServer`, `DriverContract` | `domain`, `sandbox`, `providers` |
+| `yunta` | CLI binary, TUI/MCP launch, daemon start/restore, Unix bridges, and session/sandbox helpers | `domain`, `protocol`, `client`, `render`, `ui`, `tui`, `mcp` |
 | `xtask` | `deps`, `smells`, `docs`, `schema`, `packs`, `quick`, `phase`, `canary`, and `.github/workflows/ci.yml` generator | `domain`, `protocol`, `engine`, `sandbox`, `providers`, `testkit` |
 
 ## Architectural boundaries
