@@ -165,6 +165,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
                 part: Part::Plan,
                 passage: None,
                 text: "Tighter scope.".into(),
+                delegated_actor: None,
             },
         )
         .await
@@ -217,7 +218,7 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
         .unwrap_err();
     assert_eq!(denied.code, ErrorCode::Forbidden);
 
-    // Authorized user posts `/yunta note 1-2@plan Tighter scope.`.
+    // Authorized user posts `/yunta note plan Tighter scope.`.
     slack
         .handle_inbound(SlackInboundEvent::SlashCommand {
             slack_user: "U_ALICE".into(),
@@ -277,4 +278,321 @@ async fn slack_bridge_note_matches_cli_and_enforces_user_allowlist() {
 
     srv_a.stop().await;
     srv_b.stop().await;
+}
+
+#[tokio::test]
+async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_handles_interactions() {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
+    use tokio::sync::Mutex;
+    use yunta_bridge_slack::{
+        sign_slack_request, SlackApiClient, SlackBridgeConfig, SlackBridgeServer,
+    };
+    use yunta_domain::policy::OrgPolicy;
+
+    let (_tmp, disp) = setup_repo();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0);
+    disp.policy()
+        .save_policy(
+            OrgPolicy {
+                trusted_identity_mapping: true,
+                no_self_approval: true,
+                ..Default::default()
+            },
+            now_ms,
+            None,
+            false,
+        )
+        .unwrap();
+    disp.engine()
+        .set_active_policy(disp.policy().active_policy());
+    disp.engine()
+        .set_identity_mapping("slack", "U_ALICE", "oidc:alice@acme.test")
+        .unwrap();
+    disp.engine()
+        .set_identity_mapping("slack", "U_BOB", "oidc:bob@acme.test")
+        .unwrap();
+
+    let relay_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "slack-bridge-relay".into(),
+            role: Role::BridgeRelay,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    let remote = RemoteServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap(), disp.clone())
+        .await
+        .unwrap();
+    let remote_endpoint = remote.local_addr().to_string();
+
+    // Wire-fidelity Slack Web API double capturing `chat.postMessage`.
+    let posted = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let posted_srv = Arc::clone(&posted);
+    let slack_api_app = axum::Router::new().route(
+        "/api/chat.postMessage",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let store = Arc::clone(&posted_srv);
+            async move {
+                let mut guard = store.lock().await;
+                let idx = guard.len() + 1;
+                guard.push(body);
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "ts": format!("1700000000.{idx:06}")
+                    })),
+                )
+            }
+        }),
+    );
+    let slack_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slack_addr = slack_listener.local_addr().unwrap();
+    let slack_task = tokio::spawn(async move {
+        let _ = axum::serve(slack_listener, slack_api_app).await;
+    });
+
+    let signing_secret = "slack-wire-secret-555";
+    let client = HttpClient::connect(
+        &remote_endpoint,
+        &relay_tok,
+        "bridge-slack-wire",
+        "0.1.0",
+        Surface::Bridge,
+    )
+    .await
+    .unwrap();
+    let api = SlackApiClient::new(&format!("http://{slack_addr}/api"), "xoxb-wire-token").unwrap();
+    let bridge_srv = SlackBridgeServer::bind(
+        SlackBridgeConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            signing_secret: signing_secret.into(),
+            reader_name: "bridge-slack-wire".into(),
+            bot_user_id: "U_BOT".into(),
+            default_channel: "C_OPS".into(),
+            allowed_users: BTreeSet::from(["U_ALICE".to_string(), "U_BOB".to_string()]),
+            default_project_id: "default".into(),
+            default_workflow: "review".into(),
+            public_url: Some(format!("http://{remote_endpoint}")),
+            poll_interval: Duration::from_millis(40),
+        },
+        client,
+        Some(api),
+    )
+    .await
+    .unwrap();
+    let bridge_url = format!("http://{}", bridge_srv.local_addr());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let now_secs = jiff::Timestamp::now().as_second();
+
+    // 1. Stale timestamp (> 5m skew) rejected 401.
+    let challenge_body = br#"{"type":"url_verification","challenge":"hello-slack"}"#;
+    let stale_ts = now_secs - 400;
+    let stale_sig = sign_slack_request(signing_secret, stale_ts, challenge_body);
+    let stale_resp = http
+        .post(format!("{bridge_url}/slack/events"))
+        .header("x-slack-request-timestamp", stale_ts.to_string())
+        .header("x-slack-signature", stale_sig)
+        .body(challenge_body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_resp.status().as_u16(), 401);
+
+    // 2. Valid url_verification returns challenge.
+    let ok_sig = sign_slack_request(signing_secret, now_secs, challenge_body);
+    let challenge_json: serde_json::Value = http
+        .post(format!("{bridge_url}/slack/events"))
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", ok_sig)
+        .body(challenge_body.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(challenge_json["challenge"], "hello-slack");
+
+    // 3. Signed form-encoded `/yunta run review` starts run and poller posts Block Kit decision card.
+    let cmd_form = "command=%2Fyunta&text=run+review+Ship+from+Slack&user_id=U_ALICE&channel_id=C_OPS&trigger_id=trig-1";
+    let cmd_sig = sign_slack_request(signing_secret, now_secs, cmd_form.as_bytes());
+    let cmd_resp = http
+        .post(format!("{bridge_url}/slack/commands"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", cmd_sig)
+        .body(cmd_form.as_bytes().to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmd_resp.status().as_u16(), 200);
+    let cmd_json: serde_json::Value = cmd_resp.json().await.unwrap();
+    let run_id_str = cmd_json["run_id"].as_str().unwrap().to_string();
+
+    // Wait reactively for Block Kit decision card containing `actions` buttons + gate_link URL.
+    let card_msg = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        loop {
+            tick.tick().await;
+            let guard = posted.lock().await;
+            if let Some(m) = guard.iter().find(|m| {
+                m["blocks"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|b| b["type"] == "actions"))
+            }) {
+                return m.clone();
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Slack Block Kit decision card");
+    assert!(
+        !card_msg["text"].as_str().unwrap_or("").is_empty(),
+        "Slack card must carry plain-text notification fallback"
+    );
+    let actions_block = card_msg["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["type"] == "actions")
+        .unwrap();
+    let approve_btn = actions_block["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|el| el["action_id"].as_str().unwrap_or("").ends_with(":approve"))
+        .expect("approve button in Block Kit actions");
+    assert!(
+        actions_block["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|el| {
+                el["url"]
+                    .as_str()
+                    .is_some_and(|u| u.contains(&format!("/runs/{run_id_str}?t=")))
+            }),
+        "Slack decision card must include single-use gate_link URL button: {actions_block}"
+    );
+
+    // 4. Bot event in thread is ignored (anti-loop).
+    let bot_ev = serde_json::to_vec(&serde_json::json!({
+        "type": "event_callback",
+        "event_id": "EvBot1",
+        "event": {
+            "type": "message",
+            "bot_id": "B123",
+            "channel": "C_OPS",
+            "thread_ts": "1700000000.000001",
+            "text": "/yunta stop"
+        }
+    }))
+    .unwrap();
+    let bot_sig = sign_slack_request(signing_secret, now_secs, &bot_ev);
+    let bot_json: serde_json::Value = http
+        .post(format!("{bridge_url}/slack/events"))
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", bot_sig)
+        .body(bot_ev)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bot_json["ignored"], "bot");
+
+    // 5. Starter `U_ALICE` clicking Approve on her own run is rejected 403 (`no_self_approval`);
+    //    a distinct mapped approver (`U_BOB`) succeeds with `delegated_actor`!
+    let action_id = approve_btn["action_id"].as_str().unwrap();
+    let action_val = approve_btn["value"].as_str().unwrap();
+    let self_approve_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_ALICE" },
+        "trigger_id": "trig-click-self",
+        "actions": [{
+            "action_id": action_id,
+            "value": action_val,
+            "action_ts": "1700000001.000000"
+        }]
+    }))
+    .unwrap();
+    let self_approve_form =
+        serde_urlencoded::to_string([("payload", self_approve_payload.as_str())]).unwrap();
+    let self_sig = sign_slack_request(signing_secret, now_secs, self_approve_form.as_bytes());
+    let self_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", self_sig)
+        .body(self_approve_form.into_bytes())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        self_resp.status().as_u16(),
+        403,
+        "run starter U_ALICE must be blocked by no_self_approval"
+    );
+
+    let interaction_payload = serde_json::to_string(&serde_json::json!({
+        "type": "block_actions",
+        "user": { "id": "U_BOB" },
+        "trigger_id": "trig-click-1",
+        "actions": [{
+            "action_id": action_id,
+            "value": action_val,
+            "action_ts": "1700000001.000001"
+        }]
+    }))
+    .unwrap();
+    let interaction_form =
+        serde_urlencoded::to_string([("payload", interaction_payload.as_str())]).unwrap();
+    let inter_sig = sign_slack_request(signing_secret, now_secs, interaction_form.as_bytes());
+    let inter_resp = http
+        .post(format!("{bridge_url}/slack/interactions"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("x-slack-request-timestamp", now_secs.to_string())
+        .header("x-slack-signature", inter_sig)
+        .body(interaction_form.into_bytes())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inter_resp.status().as_u16(), 200);
+
+    let run_id = yunta_domain::id::RunId::parse(&run_id_str).unwrap();
+    let finished = disp.engine().get_run(&run_id).unwrap();
+    assert_eq!(finished.status, yunta_domain::event::RunStatus::Finished);
+    let events = disp.engine().events_for_run(&run_id).unwrap();
+    let created = events
+        .iter()
+        .find(|e| matches!(e.body, EventBody::RunCreated { .. }))
+        .expect("RunCreated event recorded");
+    assert_eq!(created.actor.id, "oidc:alice@acme.test");
+    assert_eq!(
+        created.actor.relayed_by.as_deref(),
+        Some("slack-bridge-relay")
+    );
+    let resolved = events
+        .iter()
+        .find(|e| matches!(e.body, EventBody::DecisionResolved { .. }))
+        .expect("DecisionResolved event recorded");
+    assert_eq!(resolved.actor.id, "oidc:bob@acme.test");
+    assert_eq!(
+        resolved.actor.relayed_by.as_deref(),
+        Some("slack-bridge-relay")
+    );
+
+    bridge_srv.stop().await;
+    slack_task.abort();
+    remote.stop().await;
 }

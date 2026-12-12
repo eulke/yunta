@@ -886,11 +886,14 @@ async fn handle_fallback(
 
     let raw_tok = q.t.or(q.token);
     if let Some(tok) = raw_tok {
-        let auth = match state.disp.tokens().authenticate_web_login(
-            &tok,
-            now_ms,
-            state.mode == ServerMode::LocalWeb,
-        ) {
+        let auth_res = match state.mode {
+            ServerMode::LocalWeb => state
+                .disp
+                .tokens()
+                .authenticate_web_login(&tok, now_ms, true),
+            ServerMode::Remote => state.disp.tokens().authenticate_gate_link(&tok, now_ms),
+        };
+        let auth = match auth_res {
             Ok(a) => a,
             Err(err) => {
                 let status = if err.code == ErrorCode::Forbidden {

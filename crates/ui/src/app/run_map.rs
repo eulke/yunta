@@ -95,6 +95,7 @@ impl YuntaApp {
                         run_id,
                         grant_tokens: None,
                         runner_override,
+                        delegated_actor: None,
                     }));
                 }
                 Step::handled()
@@ -105,6 +106,7 @@ impl YuntaApp {
                         run_id: run.id.clone(),
                         cap: "tokens".into(),
                         amount: DEFAULT_RUN_GRANT_TOKENS,
+                        delegated_actor: None,
                     }));
                 }
                 Step::handled()
@@ -173,6 +175,7 @@ impl YuntaApp {
                                 run_id: run.id.clone(),
                                 session_id: None,
                                 message: Some(msg),
+                                delegated_actor: None,
                             },
                         ));
                     }
@@ -199,6 +202,7 @@ impl YuntaApp {
                             run_id: run.id.clone(),
                             session_id: None,
                             message: Some("interrupt".into()),
+                            delegated_actor: None,
                         },
                     ));
                 }

@@ -12,18 +12,24 @@ default = []
 socket = ["dep:directories", "dep:futures-util", "dep:serde", "dep:serde_json", "dep:tokio", "dep:tokio-util"]
 https = [
     "dep:axum",
+    "dep:backon",
     "dep:base64",
+    "dep:clap",
+    "dep:const-hex",
     "dep:directories",
     "dep:getrandom",
+    "dep:hmac",
     "dep:jiff",
     "dep:reqwest",
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",
+    "dep:shlex",
     "dep:subtle",
     "dep:tempfile",
     "dep:tokio",
     "dep:url",
+    "dep:yunta-domain",
     "dep:zeroize",
 ]
 browser = [
@@ -43,19 +49,24 @@ yunta-protocol.workspace = true
 axum = { workspace = true, optional = true }
 backon = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+const-hex = { workspace = true, optional = true }
 directories = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+shlex = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+yunta-domain = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

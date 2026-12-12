@@ -333,26 +333,140 @@ pub enum BridgeTarget {
         /// Address to listen for GitHub webhooks.
         #[arg(long, default_value = "127.0.0.1:8781", value_name = "ADDR")]
         listen: String,
-        /// GitHub webhook HMAC-SHA256 secret.
+        /// GitHub webhook HMAC-SHA256 secret (or `YUNTA_GITHUB_WEBHOOK_SECRET`).
         #[arg(long, value_name = "SECRET")]
         webhook_secret: Option<String>,
+        /// Target repository `owner/repo` (or `YUNTA_GITHUB_REPO`).
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// GitHub API token for outbound comments (or `GITHUB_TOKEN`).
+        #[arg(long, value_name = "TOKEN")]
+        github_token: Option<String>,
+        /// GitHub API base URL (or `GITHUB_API_URL`).
+        #[arg(long, value_name = "URL")]
+        github_api_url: Option<String>,
+        /// Public event cursor reader name.
+        #[arg(long, default_value = "bridge-github", value_name = "NAME")]
+        reader: String,
+        /// Bot login or numeric account id ignored to prevent loops.
+        #[arg(long, default_value = "yunta-bot", value_name = "ACCOUNT")]
+        bot_account: String,
+        /// Issue label that starts a run.
+        #[arg(long, default_value = "ai-ready", value_name = "LABEL")]
+        trigger_label: String,
+        /// Target Yunta project id.
+        #[arg(long, default_value = "default", value_name = "PROJECT")]
+        project: String,
+        /// Default workflow invoked on ingested issues.
+        #[arg(long, default_value = "yunta/bugfix-repro", value_name = "WORKFLOW")]
+        workflow: String,
+        /// Public Yunta Web base URL for single-use gate links (or `YUNTA_PUBLIC_URL`).
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// Polling interval in milliseconds for `events.since`.
+        #[arg(long, default_value_t = 2_000, value_name = "MS")]
+        poll_interval_ms: u64,
     },
     /// Run the Jira bidirectional sync bridge.
     Jira {
         /// Address to listen for Jira webhooks.
         #[arg(long, default_value = "127.0.0.1:8782", value_name = "ADDR")]
         listen: String,
-        /// Jira webhook verification secret.
+        /// Jira webhook HMAC/JWT verification secret (or `YUNTA_JIRA_WEBHOOK_SECRET`).
         #[arg(long, value_name = "SECRET")]
         webhook_secret: Option<String>,
+        /// Jira REST API base URL for outbound comments and transitions (or `YUNTA_JIRA_URL`).
+        #[arg(long, value_name = "URL")]
+        jira_url: Option<String>,
+        /// Jira account email for Basic Auth (or `YUNTA_JIRA_EMAIL`).
+        #[arg(long, value_name = "EMAIL")]
+        jira_email: Option<String>,
+        /// Jira API token for outbound REST calls (or `YUNTA_JIRA_API_TOKEN`).
+        #[arg(long, value_name = "TOKEN")]
+        jira_api_token: Option<String>,
+        /// Jira site identifier used in deduplication fingerprints.
+        #[arg(long, default_value = "jira", value_name = "SITE")]
+        site_id: String,
+        /// Expected Atlassian Connect JWT `iss` claim.
+        #[arg(long, value_name = "ISSUER")]
+        jwt_issuer: Option<String>,
+        /// Expected Atlassian Connect JWT `aud` claim.
+        #[arg(long, value_name = "AUDIENCE")]
+        jwt_audience: Option<String>,
+        /// Public event cursor reader name.
+        #[arg(long, default_value = "bridge-jira", value_name = "NAME")]
+        reader: String,
+        /// Bot Jira account id ignored to prevent loops.
+        #[arg(long, default_value = "yunta-bot", value_name = "ACCOUNT")]
+        bot_account: String,
+        /// Issue label that starts a run.
+        #[arg(long, default_value = "ai-ready", value_name = "LABEL")]
+        trigger_label: String,
+        /// Optional Jira status column name that starts a run.
+        #[arg(long, value_name = "STATUS")]
+        trigger_status: Option<String>,
+        /// Allowed Jira organization group names required for internal content trust.
+        #[arg(long, value_name = "GROUP")]
+        allowed_org_group: Vec<String>,
+        /// Target Yunta project id.
+        #[arg(long, default_value = "default", value_name = "PROJECT")]
+        project: String,
+        /// Default workflow invoked on ingested issues.
+        #[arg(long, default_value = "yunta/bugfix-repro", value_name = "WORKFLOW")]
+        workflow: String,
+        /// Jira transition id applied when a pull request opens.
+        #[arg(long, value_name = "ID")]
+        transition_in_review: Option<String>,
+        /// Jira transition id applied when a run finishes or merges.
+        #[arg(long, value_name = "ID")]
+        transition_done: Option<String>,
+        /// Jira transition id applied when a decision waits on a person.
+        #[arg(long, value_name = "ID")]
+        transition_needs_human: Option<String>,
+        /// Public Yunta Web base URL for single-use gate links (or `YUNTA_PUBLIC_URL`).
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// Polling interval in milliseconds for `events.since`.
+        #[arg(long, default_value_t = 2_000, value_name = "MS")]
+        poll_interval_ms: u64,
     },
     /// Run the Slack events and thread bridge.
     Slack {
         /// Address to listen for Slack webhook events.
         #[arg(long, default_value = "127.0.0.1:8783", value_name = "ADDR")]
         listen: String,
-        /// Slack signing secret.
+        /// Slack signing secret (or `YUNTA_SLACK_SIGNING_SECRET`).
         #[arg(long, value_name = "SECRET")]
         signing_secret: Option<String>,
+        /// Slack bot token for `chat.postMessage` (or `YUNTA_SLACK_BOT_TOKEN`).
+        #[arg(long, value_name = "TOKEN")]
+        bot_token: Option<String>,
+        /// Default Slack channel id for outbound run notifications (or `YUNTA_SLACK_CHANNEL`).
+        #[arg(long, value_name = "CHANNEL")]
+        channel: Option<String>,
+        /// Slack Web API base URL (or `YUNTA_SLACK_API_URL`).
+        #[arg(long, value_name = "URL")]
+        slack_api_url: Option<String>,
+        /// Public event cursor reader name.
+        #[arg(long, default_value = "bridge-slack", value_name = "NAME")]
+        reader: String,
+        /// Bot Slack user id ignored to prevent loops.
+        #[arg(long, default_value = "yunta-bot", value_name = "USER")]
+        bot_user: String,
+        /// Authorized Slack user ids permitted to invoke bridge actions.
+        #[arg(long, value_name = "USER_ID")]
+        allowed_user: Vec<String>,
+        /// Target Yunta project id.
+        #[arg(long, default_value = "default", value_name = "PROJECT")]
+        project: String,
+        /// Default workflow invoked on `/yunta run`.
+        #[arg(long, default_value = "yunta/bugfix-repro", value_name = "WORKFLOW")]
+        workflow: String,
+        /// Public Yunta Web base URL for single-use gate links (or `YUNTA_PUBLIC_URL`).
+        #[arg(long, value_name = "URL")]
+        public_url: Option<String>,
+        /// Polling interval in milliseconds for `events.since`.
+        #[arg(long, default_value_t = 2_000, value_name = "MS")]
+        poll_interval_ms: u64,
     },
 }

@@ -1,10 +1,10 @@
 # Public Events, Webhooks, and External Bridges
 
-Yunta bridges sit outside the daemon and communicate strictly over the public JSON-RPC 2.0 protocol with `Surface::Bridge`.
+Yunta bridges sit outside the daemon and communicate strictly over the public JSON-RPC 2.0 protocol with `Surface::Bridge` using a `bridge_relay` service token.
 
 ## Outward public event stream and webhooks
 
-External consumers read outward run lifecycle events (`run_started`, `decision_opened`, `decision_resolved`, `pull_request_opened`, `pull_request_changed`, `run_stopped`, `run_finished`, `run_closed`) using named cursors:
+External consumers read outward run lifecycle events (`run_started`, `decision_opened`, `decision_resolved`, `pull_request_opened`, `pull_request_changed`, `run_stopped`, `run_finished`, `run_closed`, `merge_queue_merged`, `merge_queue_evicted`) using named cursors:
 
 ```bash
 yunta events --public --reader github-bridge
@@ -13,15 +13,54 @@ yunta events ack github-bridge 42
 
 Signed outbound webhooks are managed with `yunta webhook set <name> <url> <secret>`, `webhook list`, and `webhook remove <name>`. Every delivery signs `"{timestamp_ms}.{body}"` with RFC 2104 HMAC-SHA256, retries up to 3 attempts, and reports exhausted deliveries in `GET /healthz` and `GET /metrics`.
 
-## GitHub pull request bridge
+## Shared `/yunta` bridge commands and delegated identity
 
-`yunta-bridge-github` polls `events.since` with a named cursor, formats decision and receipt comments via `yunta-render` and `surco-markdown::description` within GitHub's character budget, and handles inbound pull request events:
+All three runnable bridges parse `/yunta` commands through one shared command parser:
 
-- Pull request reviews trigger `run.sync`.
-- `/yunta note <address> <text>` appends a structured `decision.note` event identical to `yunta decide --note` (recording `actor.via: bridge`).
-- `/yunta decide <option> [text]` resolves the open decision via `decision.resolve`.
-- `/yunta say <message>` steers the live session via `session.steer`.
+- `/yunta run [workflow] [prompt]` starts a new work item via `ingestion.submit`.
+- `/yunta note [--decision <id>] <address> <text>` appends a structured `decision.note` event identical to `yunta decide --note` (recording `actor.via: bridge`).
+- `/yunta decide [--decision <id>] <option> [text]` resolves the open decision via `decision.resolve`.
+- `/yunta say [--interrupt] [--session <node>] <message>` steers or interrupts the live session via `session.steer` / `session.interrupt`.
+- `/yunta stop`, `/yunta resume [--runner <name>]`, `/yunta close`, and `/yunta grant <amount> [--cap <cap>]` control the correlated run.
 
-## Slack decision card bridge
+When multiple decisions are open or multiple sessions are live, the bridge refuses ambiguous commands and lists the valid `--decision` or `--session` targets.
 
-`yunta-bridge-slack` formats decisions via `yunta-render` and `surco-markdown::chat` under Slack's `Limits::SLACK` budget with interactive option buttons, checks every inbound Slack user id against its allowlist (rejecting unauthorized users with `forbidden`), and forwards button clicks and `/yunta note|decide|say` slash commands to the daemon over `Surface::Bridge`.
+Every human-triggered mutation sent with a `bridge_relay` service token must carry `delegated_actor`. The server refuses self-acting `bridge_relay` mutations, verifies `policy.trusted_identity_mapping`, rejects replayed `webhook_event_id` values via `delegated_approvals`, resolves the human identity through `identity_mappings`, and records the bridge service account in `actor.relayed_by`. Without `trusted_identity_mapping`, bridge comments include single-use `gate_link` URLs (`token.create` with `purpose: gate_link`, 15-minute lifetime, `viewer` role) when `--public-url` is configured.
+
+## Running the GitHub bridge
+
+`yunta bridge github` runs an HTTP webhook listener (`POST /webhook`, `GET /healthz`) verifying `X-Hub-Signature-256` fail-closed with constant-time HMAC-SHA256, classifies `ContentTrust` from `author_association` and fork state, ignores bot accounts and the bridge anti-loop marker, translates pull request reviews into `run.sync`, and polls `events.since`/`events.ack` to post formatted decision comments, optional `gate_link` links, and receipts through `yunta-forge`:
+
+```bash
+yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge github \
+  --listen 127.0.0.1:8781 \
+  --webhook-secret "$YUNTA_GITHUB_WEBHOOK_SECRET" \
+  --repo owner/repo \
+  --github-token "$GITHUB_TOKEN"
+```
+
+## Running the Jira bridge
+
+`yunta bridge jira` runs an HTTP webhook listener (`POST /webhook`, `GET /healthz`) verifying either HMAC-SHA256 (`X-Hub-Signature`) or Atlassian Connect HS256 JWTs (`alg`, `exp`, `nbf`, `iss`, `aud`, and canonical `qsh`) fail-closed, accepts native Jira Cloud issue/comment webhooks, ignores bot accounts and comments carrying the hidden `yunta.bridge` property, converts Markdown into Atlassian Document Format (ADF) without exposing raw HTML comments, and polls `events.since`/`events.ack` to post ADF comments, pull request remote links, and configured workflow transitions:
+
+```bash
+yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge jira \
+  --listen 127.0.0.1:8782 \
+  --webhook-secret "$YUNTA_JIRA_WEBHOOK_SECRET" \
+  --jira-url https://acme.atlassian.net \
+  --jira-email bot@acme.example \
+  --jira-api-token "$YUNTA_JIRA_API_TOKEN" \
+  --allowed-org-group engineering
+```
+
+## Running the Slack bridge
+
+`yunta bridge slack` runs an HTTP receiver (`POST /slack/events`, `POST /slack/commands`, `POST /slack/interactions`, `GET /healthz`) verifying `X-Slack-Signature` and enforcing a 5-minute `X-Slack-Request-Timestamp` replay window fail-closed, responds to `url_verification` challenges, ignores bot messages, enforces `--allowed-user` allowlists, relays plain thread replies as `session.steer`, and polls `events.since`/`events.ack` to post Block Kit decision cards (with plain-text fallback, option buttons, and optional `gate_link` button) and receipts via `chat.postMessage`:
+
+```bash
+yunta --server https://yunta.example --token "$YUNTA_TOKEN" bridge slack \
+  --listen 127.0.0.1:8783 \
+  --signing-secret "$YUNTA_SLACK_SIGNING_SECRET" \
+  --bot-token "$YUNTA_SLACK_BOT_TOKEN" \
+  --channel C0123456789
+```

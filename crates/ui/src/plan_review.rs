@@ -708,6 +708,7 @@ impl PlanReviewState {
                         part: target.part.clone(),
                         passage,
                         text: draft.text,
+                        delegated_actor: None,
                     };
                     return PlanAction::SaveNote(params);
                 }

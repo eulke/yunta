@@ -1315,6 +1315,7 @@ nodes:
                 run_id: waiting2.id.clone(),
                 runner_override: Some(yunta_domain::id::RunnerName::parse("backup").unwrap()),
                 grant_tokens: None,
+                delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),
         )

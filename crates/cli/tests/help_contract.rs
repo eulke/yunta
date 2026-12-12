@@ -76,6 +76,22 @@ fn cli_help_version_schema_and_completions_stay_stable() {
         );
     }
 
+    #[cfg(unix)]
+    for sub_args in [
+        &["bridge", "--help"][..],
+        &["bridge", "github", "--help"][..],
+        &["bridge", "jira", "--help"][..],
+        &["bridge", "slack", "--help"][..],
+    ] {
+        let sub = Command::new(bin).args(sub_args).output().unwrap();
+        assert!(sub.status.success(), "bridge help failed: {sub_args:?}");
+        let sub_str = String::from_utf8(sub.stdout).unwrap();
+        assert!(
+            sub_str.contains("Usage: yunta bridge"),
+            "bridge help missing usage line for {sub_args:?}:\n{sub_str}"
+        );
+    }
+
     let unknown = Command::new(bin)
         .args(["list", "--not-a-real-flag"])
         .output()

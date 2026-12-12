@@ -39,6 +39,9 @@ yunta-ui.workspace = true
 plist.workspace = true
 service-manager.workspace = true
 tracing.workspace = true
+yunta-bridge-github.workspace = true
+yunta-bridge-jira.workspace = true
+yunta-bridge-slack.workspace = true
 yunta-client = { workspace = true, features = ["socket"] }
 yunta-engine.workspace = true
 yunta-forge.workspace = true

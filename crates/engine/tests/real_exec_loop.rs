@@ -1299,6 +1299,7 @@ nodes:
                 run_id: stopped.id.clone(),
                 grant_tokens: None,
                 runner_override: Some(RunnerName::parse("backup").unwrap()),
+                delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1396,6 +1397,7 @@ nodes:
                 run_id: run_id.clone(),
                 session_id: Some(session_id),
                 message: Some("use constant-time comparison".to_string()),
+                delegated_actor: None,
             },
             true,
             Actor::person("alice", Surface::Cli),
@@ -1534,6 +1536,7 @@ nodes:
                 },
                 passage: Some(Passage { start: 11, end: 11 }),
                 text: "Verify line 11 mutation".into(),
+                delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -1555,6 +1558,7 @@ nodes:
                 },
                 passage: Some(Passage { start: 1, end: 1 }),
                 text: "Not in diff hunk".into(),
+                delegated_actor: None,
             },
             Actor::person("alice", Surface::Cli),
         )
@@ -4857,6 +4861,7 @@ nodes:
                     run_id: run_id.clone(),
                     runner_override: None,
                     grant_tokens: None,
+                    delegated_actor: None,
                 },
                 Actor::person("alice", Surface::Cli),
             )

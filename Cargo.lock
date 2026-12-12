@@ -4561,6 +4561,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
+name = "slack-blocks"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fd18b936dc0a7717f7067adf4395faa138ab7bec355d26f6192edd8aa92d5b0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "slug"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6110,6 +6119,9 @@ dependencies = [
  "url",
  "vergen-gitcl",
  "walkdir",
+ "yunta-bridge-github",
+ "yunta-bridge-jira",
+ "yunta-bridge-slack",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
@@ -6128,11 +6140,14 @@ dependencies = [
 name = "yunta-bridge-github"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "reqwest",
  "serde",
  "serde_json",
  "surco-markdown",
  "tempfile",
  "tokio",
+ "tracing",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
@@ -6147,14 +6162,22 @@ dependencies = [
 name = "yunta-bridge-jira"
 version = "0.1.0"
 dependencies = [
- "base64 0.23.1",
+ "axum",
+ "backon",
  "const-hex",
+ "jsonwebtoken",
+ "percent-encoding",
+ "pulldown-cmark",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "surco-markdown",
  "tempfile",
  "tokio",
+ "tracing",
+ "url",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
@@ -6169,11 +6192,19 @@ dependencies = [
 name = "yunta-bridge-slack"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "backon",
+ "jiff 1.1.1",
+ "reqwest",
  "serde",
  "serde_json",
+ "serde_urlencoded",
+ "slack-blocks",
  "surco-markdown",
  "tempfile",
  "tokio",
+ "tracing",
+ "url",
  "yunta-client",
  "yunta-domain",
  "yunta-engine",
@@ -6191,16 +6222,20 @@ dependencies = [
  "axum",
  "backon",
  "base64 0.23.1",
+ "clap",
+ "const-hex",
  "directories",
  "futures-util",
  "getrandom 0.4.4",
  "gloo-net",
  "gloo-timers",
+ "hmac",
  "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "subtle",
  "tempfile",
  "tokio",
@@ -6208,6 +6243,7 @@ dependencies = [
  "url",
  "wasm-bindgen-futures",
  "web-sys",
+ "yunta-domain",
  "yunta-protocol",
  "zeroize",
 ]

@@ -1,28 +1,127 @@
-//! Slack interactive decision card and slash-command bridge speaking the
-//! Yunta daemon protocol.
+//! Slack Events API, Slash Command, Interactive Block Kit, and `events.since` bridge
+//! speaking the Yunta daemon protocol (`Surface::Bridge`).
 //!
-//! Renders decisions through `yunta-render` and `surco-markdown::Description`
-//! within Slack's message length budget, enforces an explicit Slack user
-//! allowlist, and translates button clicks and `/yunta` slash commands into
-//! `decision.note`, `decision.resolve`, and `session.steer` RPC calls with
-//! `Surface::Bridge`.
+//! Enforces fail-closed `X-Slack-Signature` (`v0=`) HMAC-SHA256 verification with a
+//! ±5 minute `X-Slack-Request-Timestamp` replay guard, parses form-encoded slash
+//! commands and Block Kit interactions via `serde_urlencoded`, renders validated
+//! Block Kit messages with `slack-blocks` + `surco-markdown::chat`,
+//! parses `/yunta` commands through the shared `shlex` + `clap` parser, ignores
+//! bot-authored events for zero loops, and relays human-triggered mutations with
+//! `delegated_actor`.
+//!
+//! Modules:
+//! - [`api`]: Slack Web API client (`chat.postMessage` with jittered retries).
+//! - [`blocks`]: validated Block Kit decision card, gate-link button, and receipt builders.
+
+pub mod api;
+pub mod blocks;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use surco_markdown::{Limits, Message};
+use serde_json::{json, Value};
+use slack_blocks::Block;
+use surco_markdown::Limits;
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex};
+use tokio::task::JoinHandle;
+use yunta_client::bridge::{
+    compute_hmac_sha256_hex, execute_bridge_command, http_status_for_error, mint_gate_link,
+    parse_bridge_command, parse_bridge_command_args, run_event_poller, verify_prefixed_hmac_sha256,
+    BridgeCommand, DEFAULT_BRIDGE_POLL_LIMIT, MAX_BRIDGE_WEBHOOK_BODY_BYTES,
+};
 use yunta_client::http::HttpClient;
-use yunta_domain::document::{Part, Passage};
+use yunta_domain::document::Receipt;
 use yunta_domain::event::Surface;
 use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::ingestion::{
+    ContentTrust, WorkItemCallback, WorkItemEnvelope, WorkItemPayload, WorkItemPriority,
+    WorkItemSource, WorkItemTarget, WorkItemTriggerActor,
+};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, DecisionNoteParams, DecisionResolveParams, RunIdParams, SessionMessageParams,
+    AckResult, DecisionGetParams, DecisionResolveParams, DelegatedActor, EventsAckParams,
+    EventsSincePage, EventsSinceParams, IngestionSubmitParams, IngestionSubmitResult,
+    PublicEventRecord, RunIdParams,
 };
 use yunta_protocol::views::{DecisionView, RunView};
 
+pub use api::{SlackApiClient, DEFAULT_SLACK_API_URL};
+pub use blocks::{
+    build_decision_card, build_receipt_blocks, build_run_status_blocks, markdown_section_block,
+};
+
 /// Slack Block Kit section Markdown character limit (matching [`Limits::SLACK`]).
 pub const SLACK_TEXT_LIMIT: usize = Limits::SLACK.markdown;
+
+/// Maximum permitted timestamp skew (`300` seconds = ±5 minutes) on `X-Slack-Request-Timestamp`
+/// per Slack webhook replay-protection specification.
+pub const SLACK_SIGNATURE_MAX_SKEW_SECS: i64 = 300;
+
+/// Default polling interval between `events.since` requests (`2` seconds).
+const DEFAULT_POLL_INTERVAL_SECS: u64 = 2;
+
+/// Computes a Slack `X-Slack-Signature` header (`v0=<hex>`) over `v0:{timestamp}:{body}`.
+#[must_use]
+pub fn sign_slack_request(signing_secret: &str, timestamp: i64, body: &[u8]) -> String {
+    let mut basestring = format!("v0:{timestamp}:").into_bytes();
+    basestring.extend_from_slice(body);
+    format!(
+        "v0={}",
+        compute_hmac_sha256_hex(signing_secret, &basestring)
+    )
+}
+
+/// Verifies a Slack `X-Slack-Signature` (`v0=<hex>`) and ±5 minute `X-Slack-Request-Timestamp`
+/// replay guard in constant time. Always fails closed when `signing_secret` is empty.
+pub fn verify_slack_signature(
+    signing_secret: &str,
+    timestamp_header: &str,
+    body: &[u8],
+    signature_header: &str,
+    now_epoch_secs: i64,
+) -> Result<(), ProtocolError> {
+    if signing_secret.trim().is_empty() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("missing_slack_signing_secret"),
+            "Slack bridge signing secret must be configured",
+        ));
+    }
+    let ts: i64 = timestamp_header.trim().parse().map_err(|_| {
+        ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("invalid_slack_timestamp"),
+            "missing or non-integer X-Slack-Request-Timestamp header",
+        )
+    })?;
+    if now_epoch_secs.abs_diff(ts) > SLACK_SIGNATURE_MAX_SKEW_SECS.unsigned_abs() {
+        return Err(ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("stale_slack_timestamp"),
+            "X-Slack-Request-Timestamp outside +/-5 minute replay window",
+        ));
+    }
+    let mut basestring = format!("v0:{}:", timestamp_header.trim()).into_bytes();
+    basestring.extend_from_slice(body);
+    if !verify_prefixed_hmac_sha256(signing_secret, "v0=", &basestring, signature_header) {
+        return Err(ProtocolError::new(
+            ErrorCode::Unauthenticated,
+            Some("invalid_slack_signature"),
+            "Slack request failed v0 HMAC-SHA256 signature verification",
+        ));
+    }
+    Ok(())
+}
 
 /// One interactive button in a Slack decision card.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,16 +132,56 @@ pub struct SlackButton {
 }
 
 /// Rendered Slack Block Kit decision payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct SlackDecisionCard {
     pub decision_id: DecisionId,
     pub markdown_body: String,
     pub plain_fallback: String,
     pub messages: Vec<String>,
     pub buttons: Vec<SlackButton>,
+    pub blocks: Vec<Block<'static>>,
 }
 
-/// Inbound Slack interactive action or `/yunta` slash command.
+/// Formats a [`DecisionView`] as a [`SlackDecisionCard`] using `yunta-render`,
+/// [`surco_markdown::chat`] with [`Limits::SLACK`], and `slack-blocks`.
+#[must_use]
+pub fn format_decision_card(decision: &DecisionView) -> SlackDecisionCard {
+    build_decision_card(decision, None)
+}
+
+/// Configuration for [`SlackBridgeServer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlackBridgeConfig {
+    pub listen: SocketAddr,
+    pub signing_secret: String,
+    pub reader_name: String,
+    pub bot_user_id: String,
+    pub default_channel: String,
+    pub allowed_users: BTreeSet<String>,
+    pub default_project_id: String,
+    pub default_workflow: String,
+    pub public_url: Option<String>,
+    pub poll_interval: Duration,
+}
+
+impl Default for SlackBridgeConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 8783)),
+            signing_secret: String::new(),
+            reader_name: "bridge-slack".to_string(),
+            bot_user_id: "yunta-bot".to_string(),
+            default_channel: String::new(),
+            allowed_users: BTreeSet::new(),
+            default_project_id: "default".to_string(),
+            default_workflow: "yunta/bugfix-repro".to_string(),
+            public_url: None,
+            poll_interval: Duration::from_secs(DEFAULT_POLL_INTERVAL_SECS),
+        }
+    }
+}
+
+/// Inbound Slack interactive action or `/yunta` slash command handled directly by [`SlackBridge`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlackInboundEvent {
     /// Interactive button click selecting a decision option.
@@ -61,46 +200,12 @@ pub enum SlackInboundEvent {
     },
 }
 
-/// Formats a [`DecisionView`] as a [`SlackDecisionCard`] using `yunta-render`
-/// and [`surco_markdown::chat`] with [`Limits::SLACK`].
-#[must_use]
-pub fn format_decision_card(decision: &DecisionView) -> SlackDecisionCard {
-    let doc = yunta_render::plan::render_decision(decision);
-    let rendered: Vec<Message> = surco_markdown::chat(&doc, Limits::SLACK);
-    let markdown_body = rendered
-        .first()
-        .map(|m| m.markdown.clone())
-        .unwrap_or_default();
-    let plain_fallback = rendered
-        .first()
-        .map(|m| m.plain.clone())
-        .unwrap_or_default();
-    let messages = rendered.into_iter().map(|m| m.markdown).collect();
-
-    let buttons = decision
-        .menu
-        .iter()
-        .filter(|entry| entry.offered)
-        .map(|entry| SlackButton {
-            action_id: format!("yunta:decide:{}:{}", decision.id, entry.option),
-            label: entry.option.to_string(),
-            value: entry.option.to_string(),
-        })
-        .collect();
-
-    SlackDecisionCard {
-        decision_id: decision.id.clone(),
-        markdown_body,
-        plain_fallback,
-        messages,
-        buttons,
-    }
-}
-
 /// Slack bridge client enforcing user authorization and forwarding actions over HTTP.
 pub struct SlackBridge {
     client: HttpClient,
     allowed_users: BTreeSet<String>,
+    reader_name: String,
+    last_handled_position: u64,
 }
 
 impl SlackBridge {
@@ -118,14 +223,34 @@ impl SlackBridge {
             Surface::Bridge,
         )
         .await?;
-        Ok(Self {
-            client,
-            allowed_users: allowed_users.into_iter().collect(),
-        })
+        Ok(Self::new(client, allowed_users))
     }
 
-    /// Handles one inbound Slack interaction, rejecting unauthorized users with `Forbidden`.
-    pub async fn handle_inbound(&mut self, event: SlackInboundEvent) -> Result<(), ProtocolError> {
+    /// Creates a [`SlackBridge`] from an existing [`HttpClient`].
+    #[must_use]
+    pub fn new(client: HttpClient, allowed_users: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            client,
+            allowed_users: allowed_users.into_iter().collect(),
+            reader_name: "bridge-slack".to_string(),
+            last_handled_position: 0,
+        }
+    }
+
+    /// Handles one inbound Slack interactive button click or `/yunta` slash command.
+    pub async fn handle_inbound(
+        &mut self,
+        event: SlackInboundEvent,
+    ) -> Result<bool, ProtocolError> {
+        self.handle_inbound_with_actor(event, None).await
+    }
+
+    /// Handles one inbound Slack event with an optional [`DelegatedActor`].
+    pub async fn handle_inbound_with_actor(
+        &mut self,
+        event: SlackInboundEvent,
+        delegated_actor: Option<DelegatedActor>,
+    ) -> Result<bool, ProtocolError> {
         match event {
             SlackInboundEvent::BlockAction {
                 slack_user,
@@ -133,7 +258,7 @@ impl SlackBridge {
                 decision_id,
                 option,
             } => {
-                self.check_user(&slack_user)?;
+                self.require_allowed(&slack_user)?;
                 let _: RunView = self
                     .client
                     .call(
@@ -144,11 +269,11 @@ impl SlackBridge {
                             option,
                             text: None,
                             answers: BTreeMap::new(),
-                            delegated_actor: None,
+                            delegated_actor,
                         },
                     )
                     .await?;
-                Ok(())
+                Ok(true)
             }
             SlackInboundEvent::SlashCommand {
                 slack_user,
@@ -156,146 +281,1016 @@ impl SlackBridge {
                 decision_id,
                 text,
             } => {
-                self.check_user(&slack_user)?;
-                let trimmed = text.trim();
-                let body = trimmed.strip_prefix("/yunta").unwrap_or(trimmed).trim();
-                let mut parts = body.splitn(2, char::is_whitespace);
-                let verb = parts.next().unwrap_or("");
-                let tail = parts.next().unwrap_or("").trim();
-
-                match verb {
-                    "note" => {
-                        let mut note_parts = tail.splitn(2, char::is_whitespace);
-                        let addr = note_parts.next().unwrap_or("").trim();
-                        let note_text = note_parts.next().unwrap_or("").trim();
-                        if addr.is_empty() || note_text.is_empty() {
-                            return Err(ProtocolError::invalid(
-                                "invalid_note_command",
-                                "usage: `/yunta note <address> <text>`",
-                            ));
-                        }
-                        let (part, passage) = parse_note_address(addr)?;
-                        let dec_id = self.resolve_decision_id(&run_id, decision_id).await?;
-                        let _: DecisionView = self
-                            .client
-                            .call(
-                                "decision.note",
-                                &DecisionNoteParams {
-                                    run_id,
-                                    decision_id: dec_id,
-                                    part,
-                                    passage,
-                                    text: note_text.to_string(),
-                                },
-                            )
-                            .await?;
-                        Ok(())
-                    }
-                    "decide" => {
-                        let mut dec_parts = tail.splitn(2, char::is_whitespace);
-                        let opt_str = dec_parts.next().unwrap_or("").trim();
-                        let option = OptionId::parse(opt_str).map_err(|e| {
-                            ProtocolError::invalid(
-                                "invalid_option",
-                                format!("invalid option `{opt_str}`: {e}"),
-                            )
-                        })?;
-                        let note_text = dec_parts
-                            .next()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let dec_id = self.resolve_decision_id(&run_id, decision_id).await?;
-                        let _: RunView = self
-                            .client
-                            .call(
-                                "decision.resolve",
-                                &DecisionResolveParams {
-                                    run_id,
-                                    decision_id: dec_id,
-                                    option,
-                                    text: note_text,
-                                    answers: BTreeMap::new(),
-                                    delegated_actor: None,
-                                },
-                            )
-                            .await?;
-                        Ok(())
-                    }
-                    "say" => {
-                        if tail.is_empty() {
-                            return Err(ProtocolError::invalid(
-                                "invalid_say_command",
-                                "usage: `/yunta say <message>`",
-                            ));
-                        }
-                        let _: AckResult = self
-                            .client
-                            .call(
-                                "session.steer",
-                                &SessionMessageParams {
-                                    run_id,
-                                    session_id: None,
-                                    message: Some(tail.to_string()),
-                                },
-                            )
-                            .await?;
-                        Ok(())
-                    }
-                    other => Err(ProtocolError::invalid(
-                        "unknown_slash_command",
-                        format!(
-                            "unknown `/yunta` command `{other}`; expected `note`, `decide`, or `say`"
-                        ),
-                    )),
+                self.require_allowed(&slack_user)?;
+                let Some(cmd) = parse_bridge_command(&text)? else {
+                    return Ok(false);
+                };
+                if matches!(cmd, BridgeCommand::Run { .. }) {
+                    return Ok(false);
                 }
+                execute_bridge_command(
+                    &mut self.client,
+                    &run_id,
+                    cmd,
+                    delegated_actor,
+                    decision_id,
+                )
+                .await?;
+                Ok(true)
             }
         }
     }
 
-    fn check_user(&self, slack_user: &str) -> Result<(), ProtocolError> {
-        if self.allowed_users.contains(slack_user) {
-            return Ok(());
-        }
-        Err(ProtocolError::new(
-            ErrorCode::Forbidden,
-            Some("slack_user_not_allowed"),
-            format!("Slack user `{slack_user}` is not authorized for Yunta bridge actions"),
-        ))
-    }
-
-    async fn resolve_decision_id(
+    /// Polls one page of `events.since` and delivers Block Kit cards via `api`.
+    pub async fn poll_once(
         &mut self,
-        run_id: &RunId,
-        provided: Option<DecisionId>,
-    ) -> Result<DecisionId, ProtocolError> {
-        if let Some(id) = provided {
-            return Ok(id);
-        }
-        let run: RunView = self
+        api: &SlackApiClient,
+        default_channel: &str,
+        thread_by_run: &mut BTreeMap<RunId, (String, Option<String>)>,
+        public_url: Option<&str>,
+    ) -> Result<usize, ProtocolError> {
+        let page: EventsSincePage = self
             .client
             .call(
-                "run.get",
-                &RunIdParams {
-                    run_id: run_id.clone(),
+                "events.since",
+                &EventsSinceParams {
+                    since: None,
+                    reader: Some(self.reader_name.clone()),
+                    limit: Some(DEFAULT_BRIDGE_POLL_LIMIT),
                 },
             )
             .await?;
-        run.decisions
-            .iter()
-            .find(|d| d.open)
-            .map(|d| d.id.clone())
-            .ok_or_else(|| ProtocolError::not_found("open_decision", run_id.as_str()))
+
+        let mut posted = 0usize;
+        for ev in &page.events {
+            if ev.position <= self.last_handled_position {
+                continue;
+            }
+            if deliver_slack_public_event(
+                &mut self.client,
+                api,
+                ev,
+                default_channel,
+                thread_by_run,
+                public_url,
+                "default",
+            )
+            .await?
+            {
+                posted += 1;
+            }
+            self.last_handled_position = ev.position;
+        }
+        if !page.events.is_empty() {
+            let _: AckResult = self
+                .client
+                .call(
+                    "events.ack",
+                    &EventsAckParams {
+                        reader: self.reader_name.clone(),
+                        cursor: page.next_cursor,
+                    },
+                )
+                .await?;
+        }
+        Ok(posted)
+    }
+
+    fn require_allowed(&self, slack_user: &str) -> Result<(), ProtocolError> {
+        if !self.allowed_users.is_empty() && !self.allowed_users.contains(slack_user) {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("slack_user_not_allowed"),
+                format!("Slack user `{slack_user}` is not authorized to operate Yunta"),
+            ));
+        }
+        Ok(())
     }
 }
 
-/// Parses a note address (`plan`, `4-6@task:id:path`) into `(Part, Option<Passage>)`.
-pub fn parse_note_address(raw: &str) -> Result<(Part, Option<Passage>), ProtocolError> {
-    let (passage, part) = Passage::parse_address(raw).map_err(|e| {
-        ProtocolError::invalid(
-            "invalid_note_address",
-            format!("invalid note address `{raw}`: {e}"),
+struct PreparedSlackPost {
+    channel: String,
+    thread_ts: Option<String>,
+    plain: String,
+    blocks: Vec<Block<'static>>,
+}
+
+async fn prepare_slack_public_event(
+    client: &mut HttpClient,
+    ev: &PublicEventRecord,
+    default_channel: &str,
+    thread_by_run: &BTreeMap<RunId, (String, Option<String>)>,
+    public_url: Option<&str>,
+    project_id: &str,
+) -> Result<Option<PreparedSlackPost>, ProtocolError> {
+    let target = thread_by_run.get(&ev.run_id).cloned().or_else(|| {
+        (!default_channel.trim().is_empty()).then(|| (default_channel.to_string(), None))
+    });
+    let Some((channel, thread_ts)) = target else {
+        return Ok(None);
+    };
+
+    match ev.kind.as_str() {
+        "decision_opened" => {
+            let Some(dec_id) = ev
+                .payload
+                .get("decision")
+                .or_else(|| ev.payload.get("decision_id"))
+                .and_then(Value::as_str)
+                .and_then(|s| DecisionId::parse(s).ok())
+            else {
+                return Ok(None);
+            };
+            let dec: DecisionView = client
+                .call(
+                    "decision.get",
+                    &DecisionGetParams {
+                        run_id: ev.run_id.clone(),
+                        decision_id: dec_id.clone(),
+                    },
+                )
+                .await?;
+            let gate_link = match public_url {
+                Some(base) if !base.trim().is_empty() => mint_gate_link(
+                    client,
+                    base,
+                    &ev.run_id,
+                    &dec_id,
+                    Some(project_id.to_string()),
+                )
+                .await
+                .ok(),
+                _ => None,
+            };
+            let card = build_decision_card(&dec, gate_link.as_deref());
+            Ok(Some(PreparedSlackPost {
+                channel,
+                thread_ts,
+                plain: card.plain_fallback,
+                blocks: card.blocks,
+            }))
+        }
+        "run_finished" | "run_stopped" | "run_closed" => {
+            let (plain, blocks) = if ev.kind == "run_finished" {
+                match client
+                    .call::<_, Receipt>(
+                        "run.receipt",
+                        &RunIdParams {
+                            run_id: ev.run_id.clone(),
+                        },
+                    )
+                    .await
+                {
+                    Ok(receipt) => build_receipt_blocks(&receipt),
+                    Err(_) => {
+                        let run: RunView = client
+                            .call(
+                                "run.get",
+                                &RunIdParams {
+                                    run_id: ev.run_id.clone(),
+                                },
+                            )
+                            .await?;
+                        build_run_status_blocks(&run)
+                    }
+                }
+            } else {
+                let run: RunView = client
+                    .call(
+                        "run.get",
+                        &RunIdParams {
+                            run_id: ev.run_id.clone(),
+                        },
+                    )
+                    .await?;
+                build_run_status_blocks(&run)
+            };
+            Ok(Some(PreparedSlackPost {
+                channel,
+                thread_ts,
+                plain,
+                blocks,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn deliver_slack_public_event(
+    client: &mut HttpClient,
+    api: &SlackApiClient,
+    ev: &PublicEventRecord,
+    default_channel: &str,
+    thread_by_run: &mut BTreeMap<RunId, (String, Option<String>)>,
+    public_url: Option<&str>,
+    project_id: &str,
+) -> Result<bool, ProtocolError> {
+    let Some(post) = prepare_slack_public_event(
+        client,
+        ev,
+        default_channel,
+        thread_by_run,
+        public_url,
+        project_id,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    let ts = api
+        .post_message(
+            &post.channel,
+            post.thread_ts.as_deref(),
+            &post.plain,
+            &post.blocks,
         )
-    })?;
-    Ok((part, passage))
+        .await?;
+    if post.thread_ts.is_none() && !ts.is_empty() {
+        thread_by_run.insert(ev.run_id.clone(), (post.channel, Some(ts)));
+    }
+    Ok(true)
+}
+
+type RunThreadMap = Arc<Mutex<BTreeMap<RunId, (String, Option<String>)>>>;
+
+struct SlackServerState {
+    config: SlackBridgeConfig,
+    client: Arc<Mutex<HttpClient>>,
+    api: Option<SlackApiClient>,
+    /// Maps `(channel_id, thread_ts)` -> `RunId`.
+    thread_to_run: Arc<Mutex<BTreeMap<(String, String), RunId>>>,
+    /// Maps `RunId` -> `(channel_id, Option<thread_ts>)`.
+    run_to_thread: RunThreadMap,
+}
+
+/// Running Slack bridge daemon (`axum` HTTP endpoints + background `events.since` poller).
+pub struct SlackBridgeServer {
+    addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    http_task: Option<JoinHandle<()>>,
+    poll_task: Option<JoinHandle<()>>,
+}
+
+impl SlackBridgeServer {
+    /// Binds and starts the Slack HTTP receiver (`/slack/events`, `/slack/commands`,
+    /// `/slack/interactions`) and background `events.since` poller.
+    ///
+    /// Fails closed immediately if `config.signing_secret` is empty.
+    pub async fn bind(
+        config: SlackBridgeConfig,
+        client: HttpClient,
+        api: Option<SlackApiClient>,
+    ) -> Result<Self, ProtocolError> {
+        if config.signing_secret.trim().is_empty() {
+            return Err(ProtocolError::invalid(
+                "missing_slack_signing_secret",
+                "Slack bridge requires a non-empty signing secret (`--signing-secret` or `YUNTA_SLACK_SIGNING_SECRET`)",
+            ));
+        }
+
+        let listener = TcpListener::bind(config.listen).await.map_err(|e| {
+            ProtocolError::internal(format!(
+                "failed to bind Slack bridge listener on {}: {e}",
+                config.listen
+            ))
+        })?;
+        let addr = listener.local_addr().map_err(|e| {
+            ProtocolError::internal(format!("failed to read Slack bridge local addr: {e}"))
+        })?;
+
+        let client_arc = Arc::new(Mutex::new(client));
+        let thread_to_run = Arc::new(Mutex::new(BTreeMap::new()));
+        let run_to_thread = Arc::new(Mutex::new(BTreeMap::new()));
+        let state = Arc::new(SlackServerState {
+            config: config.clone(),
+            client: Arc::clone(&client_arc),
+            api: api.clone(),
+            thread_to_run: Arc::clone(&thread_to_run),
+            run_to_thread: Arc::clone(&run_to_thread),
+        });
+
+        let app = Router::new()
+            .route("/healthz", get(handle_healthz))
+            .route("/slack/events", post(handle_slack_events))
+            .route("/slack/commands", post(handle_slack_commands))
+            .route("/slack/interactions", post(handle_slack_interactions))
+            .layer(DefaultBodyLimit::max(MAX_BRIDGE_WEBHOOK_BODY_BYTES))
+            .with_state(state);
+
+        let (shutdown_tx, mut http_shutdown_rx) = watch::channel(false);
+        let poll_shutdown_rx = shutdown_tx.subscribe();
+
+        let http_task = tokio::spawn(async move {
+            let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
+                loop {
+                    if *http_shutdown_rx.borrow() || http_shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            if let Err(err) = serve.await {
+                tracing::warn!(error = %err, "slack bridge HTTP server exited with error");
+            }
+        });
+
+        let poll_client = Arc::clone(&client_arc);
+        let poll_cfg = config.clone();
+        let poll_task = tokio::spawn(async move {
+            run_event_poller(
+                Arc::clone(&poll_client),
+                poll_cfg.reader_name.clone(),
+                poll_cfg.poll_interval,
+                poll_shutdown_rx,
+                move |ev| {
+                    let c = Arc::clone(&poll_client);
+                    let api_c = api.clone();
+                    let cfg = poll_cfg.clone();
+                    let r2t = Arc::clone(&run_to_thread);
+                    let t2r = Arc::clone(&thread_to_run);
+                    async move {
+                        let Some(api_client) = api_c.as_ref() else {
+                            return Ok(());
+                        };
+                        let prepared = {
+                            let map_guard = r2t.lock().await;
+                            let mut client_guard = c.lock().await;
+                            prepare_slack_public_event(
+                                &mut client_guard,
+                                &ev,
+                                &cfg.default_channel,
+                                &map_guard,
+                                cfg.public_url.as_deref(),
+                                &cfg.default_project_id,
+                            )
+                            .await?
+                        };
+                        if let Some(post) = prepared {
+                            let ts = api_client
+                                .post_message(
+                                    &post.channel,
+                                    post.thread_ts.as_deref(),
+                                    &post.plain,
+                                    &post.blocks,
+                                )
+                                .await?;
+                            if post.thread_ts.is_none() && !ts.is_empty() {
+                                r2t.lock().await.insert(
+                                    ev.run_id.clone(),
+                                    (post.channel.clone(), Some(ts.clone())),
+                                );
+                                t2r.lock()
+                                    .await
+                                    .insert((post.channel, ts), ev.run_id.clone());
+                            }
+                        }
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+        });
+
+        Ok(Self {
+            addr,
+            shutdown_tx,
+            http_task: Some(http_task),
+            poll_task: Some(poll_task),
+        })
+    }
+
+    /// Returns the bound HTTP socket address.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Gracefully stops both the HTTP webhook listener and the background event poller.
+    pub async fn stop(mut self) {
+        // best-effort: signal background tasks to exit cleanly.
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.http_task.take() {
+            // best-effort: wait for webhook server drain.
+            let _ = h.await;
+        }
+        if let Some(h) = self.poll_task.take() {
+            // best-effort: wait for poller exit.
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for SlackBridgeServer {
+    fn drop(&mut self) {
+        // best-effort: notify background tasks on drop.
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.http_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.poll_task.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Runs the Slack bridge server until `shutdown_rx` signals `true`.
+pub async fn run_slack_bridge_server(
+    config: SlackBridgeConfig,
+    client: HttpClient,
+    api: Option<SlackApiClient>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), ProtocolError> {
+    let srv = SlackBridgeServer::bind(config, client, api).await?;
+    tracing::info!(listen = %srv.local_addr(), "yunta Slack bridge started");
+    loop {
+        if *shutdown_rx.borrow() || shutdown_rx.changed().await.is_err() {
+            break;
+        }
+    }
+    srv.stop().await;
+    Ok(())
+}
+
+fn current_epoch_secs() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+fn verify_slack_headers(
+    state: &SlackServerState,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(), ProtocolError> {
+    let ts = headers
+        .get("x-slack-request-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let sig = headers
+        .get("x-slack-signature")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    verify_slack_signature(
+        &state.config.signing_secret,
+        ts,
+        body,
+        sig,
+        current_epoch_secs(),
+    )
+}
+
+fn check_allowed_slack_user(
+    config: &SlackBridgeConfig,
+    user_id: &str,
+) -> Result<(), ProtocolError> {
+    if !config.allowed_users.is_empty() && !config.allowed_users.contains(user_id) {
+        return Err(ProtocolError::new(
+            ErrorCode::Forbidden,
+            Some("slack_user_not_allowed"),
+            format!("Slack user `{user_id}` is not authorized to operate Yunta"),
+        ));
+    }
+    Ok(())
+}
+
+fn map_err_response(err: ProtocolError) -> Response {
+    let status = http_status_for_error(err.code);
+    (status, Json(json!({ "error": err }))).into_response()
+}
+
+async fn handle_healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "bridge": "slack" })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackEventEnvelope {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    challenge: Option<String>,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    event: Option<SlackInnerEvent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackInnerEvent {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    subtype: Option<String>,
+    #[serde(default)]
+    bot_id: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    thread_ts: Option<String>,
+    #[serde(default)]
+    ts: Option<String>,
+    #[serde(default)]
+    text: String,
+}
+
+async fn handle_slack_events(
+    State(state): State<Arc<SlackServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
+        return map_err_response(err);
+    }
+    let env: SlackEventEnvelope = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return map_err_response(ProtocolError::invalid(
+                "invalid_slack_event",
+                format!("malformed Slack event JSON: {e}"),
+            ));
+        }
+    };
+    if env.kind == "url_verification" {
+        return (
+            StatusCode::OK,
+            Json(json!({ "challenge": env.challenge.unwrap_or_default() })),
+        )
+            .into_response();
+    }
+    if env.kind != "event_callback" {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    }
+    let Some(ev) = env.event else {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    };
+    // Anti-loop: ignore bot messages and our own bot user ID.
+    if ev.bot_id.is_some()
+        || ev.subtype.as_deref() == Some("bot_message")
+        || ev.user.as_deref() == Some(state.config.bot_user_id.as_str())
+    {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "ignored": "bot" })),
+        )
+            .into_response();
+    }
+    if ev.kind != "message" && ev.kind != "app_mention" {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    }
+    let (Some(user), Some(channel)) = (ev.user, ev.channel) else {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    };
+    let Some(thread_ts) = ev.thread_ts else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "ignored": "non_thread" })),
+        )
+            .into_response();
+    };
+    let Some(run_id) = state
+        .thread_to_run
+        .lock()
+        .await
+        .get(&(channel.clone(), thread_ts.clone()))
+        .cloned()
+    else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "ignored": "untracked_thread" })),
+        )
+            .into_response();
+    };
+
+    if let Err(err) = check_allowed_slack_user(&state.config, &user) {
+        return map_err_response(err);
+    }
+
+    let event_id = env
+        .event_id
+        .or(ev.ts)
+        .unwrap_or_else(|| format!("slack-{channel}-{thread_ts}"));
+    let delegated = DelegatedActor {
+        provider: "slack".to_string(),
+        external_account_id: user,
+        webhook_event_id: format!("slack:{event_id}"),
+    };
+
+    let cmd = match parse_bridge_command(&ev.text) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            // Plain reply in a run's thread translates to `say`, preserving multi-session disambiguation.
+            let trimmed = ev.text.trim();
+            if trimmed.is_empty() {
+                return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+            }
+            let mut client = state.client.lock().await;
+            return match execute_bridge_command(
+                &mut client,
+                &run_id,
+                BridgeCommand::Say {
+                    message: Some(trimmed.to_string()),
+                    interrupt: false,
+                    session: None,
+                },
+                Some(delegated),
+                None,
+            )
+            .await
+            {
+                Ok(_) => (
+                    StatusCode::OK,
+                    Json(json!({ "ok": true, "steered": true, "run_id": run_id })),
+                )
+                    .into_response(),
+                Err(err) => map_err_response(err),
+            };
+        }
+        Err(err) => return map_err_response(err),
+    };
+
+    let mut client = state.client.lock().await;
+    match execute_bridge_command(&mut client, &run_id, cmd, Some(delegated), None).await {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "relayed": true, "run_id": run_id })),
+        )
+            .into_response(),
+        Err(err) => map_err_response(err),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackSlashForm {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    channel_id: String,
+    #[serde(default)]
+    trigger_id: String,
+    #[serde(default)]
+    thread_ts: Option<String>,
+}
+
+async fn handle_slack_commands(
+    State(state): State<Arc<SlackServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
+        return map_err_response(err);
+    }
+    let form: SlackSlashForm = match serde_urlencoded::from_bytes(&body) {
+        Ok(f) => f,
+        Err(e) => {
+            return map_err_response(ProtocolError::invalid(
+                "invalid_slack_form",
+                format!("malformed Slack slash command form body: {e}"),
+            ));
+        }
+    };
+    if let Err(err) = check_allowed_slack_user(&state.config, &form.user_id) {
+        return map_err_response(err);
+    }
+    let cmd = match parse_bridge_command_args(&form.text) {
+        Ok(c) => c,
+        Err(err) => return map_err_response(err),
+    };
+
+    match cmd {
+        BridgeCommand::Run { workflow, prompt } => {
+            let wf = workflow.unwrap_or_else(|| state.config.default_workflow.clone());
+            let title = prompt
+                .clone()
+                .unwrap_or_else(|| format!("Slack run ({wf})"));
+            let trigger_key = if form.trigger_id.trim().is_empty() {
+                format!("{}-{}", form.channel_id, current_epoch_secs())
+            } else {
+                form.trigger_id.clone()
+            };
+            let external_id = format!("slack:{}:{}", form.channel_id, trigger_key);
+            let content_trust = if !state.config.allowed_users.is_empty()
+                && state.config.allowed_users.contains(&form.user_id)
+            {
+                ContentTrust::Internal
+            } else {
+                ContentTrust::ExternalUntrusted
+            };
+            let envelope = WorkItemEnvelope {
+                source: WorkItemSource::Schedule,
+                external_id: external_id.clone(),
+                fingerprint: format!("slack:{}:{}", form.channel_id, trigger_key),
+                idempotency_key: format!("slack:{external_id}"),
+                target: WorkItemTarget {
+                    project_id: state.config.default_project_id.clone(),
+                    workflow: wf.clone(),
+                    priority: WorkItemPriority::default(),
+                },
+                trigger_actor: WorkItemTriggerActor {
+                    external_account_id: form.user_id.clone(),
+                },
+                content_trust,
+                payload: WorkItemPayload {
+                    title: title.clone(),
+                    body_markdown: prompt.unwrap_or_default(),
+                    issue_type: Some("SlackCommand".to_string()),
+                    labels: Vec::new(),
+                    acceptance_criteria: Vec::new(),
+                    artifacts: Vec::new(),
+                },
+                callback: Some(WorkItemCallback {
+                    bridge: state.config.reader_name.clone(),
+                    thread_ref: form.channel_id.clone(),
+                }),
+            };
+            let res: Result<IngestionSubmitResult, ProtocolError> = {
+                let mut client = state.client.lock().await;
+                client
+                    .call(
+                        "ingestion.submit",
+                        &IngestionSubmitParams {
+                            envelope,
+                            cooldown_ms: None,
+                        },
+                    )
+                    .await
+            };
+            match res {
+                Ok(ingested) => {
+                    if let Some(ref rid) = ingested.run_id {
+                        let posted_ts = if let Some(ref api) = state.api {
+                            let target_ch = if form.channel_id.trim().is_empty() {
+                                state.config.default_channel.as_str()
+                            } else {
+                                form.channel_id.as_str()
+                            };
+                            if !target_ch.is_empty() {
+                                let intro = format!(
+                                    "Started Yunta run `{}` (`{wf}`): {title}",
+                                    rid.as_str()
+                                );
+                                let blocks = vec![markdown_section_block(intro.clone())];
+                                api.post_message(
+                                    target_ch,
+                                    form.thread_ts.as_deref(),
+                                    &intro,
+                                    &blocks,
+                                )
+                                .await
+                                .ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let thread_ts = form
+                            .thread_ts
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| posted_ts.filter(|s| !s.is_empty()));
+                        let ch = if form.channel_id.is_empty() {
+                            state.config.default_channel.clone()
+                        } else {
+                            form.channel_id.clone()
+                        };
+                        if let Some(ref ts) = thread_ts {
+                            state
+                                .thread_to_run
+                                .lock()
+                                .await
+                                .insert((ch.clone(), ts.clone()), rid.clone());
+                        }
+                        state
+                            .run_to_thread
+                            .lock()
+                            .await
+                            .insert(rid.clone(), (ch, thread_ts));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "response_type": "ephemeral",
+                            "text": format!(
+                                "Run submitted ({}).",
+                                ingested
+                                    .run_id
+                                    .as_ref()
+                                    .map_or("queued", RunId::as_str)
+                            ),
+                            "run_id": ingested.run_id
+                        })),
+                    )
+                        .into_response()
+                }
+                Err(err) => map_err_response(err),
+            }
+        }
+        live_cmd => {
+            let run_id = if let Some(ref ts) = form.thread_ts {
+                state
+                    .thread_to_run
+                    .lock()
+                    .await
+                    .get(&(form.channel_id.clone(), ts.clone()))
+                    .cloned()
+            } else {
+                None
+            };
+            let Some(run_id) = run_id else {
+                return map_err_response(ProtocolError::not_found(
+                    "run_not_found",
+                    "no active Yunta run associated with this Slack thread",
+                ));
+            };
+            let req_ts = headers
+                .get("x-slack-request-timestamp")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("0");
+            let event_suffix = if !form.trigger_id.trim().is_empty() {
+                form.trigger_id.clone()
+            } else {
+                format!("{}-{}-{}", req_ts.trim(), form.channel_id, form.user_id)
+            };
+            let delegated = DelegatedActor {
+                provider: "slack".to_string(),
+                external_account_id: form.user_id,
+                webhook_event_id: format!("slack:cmd:{event_suffix}"),
+            };
+            let mut client = state.client.lock().await;
+            match execute_bridge_command(&mut client, &run_id, live_cmd, Some(delegated), None)
+                .await
+            {
+                Ok(_) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "response_type": "ephemeral",
+                        "text": format!("Relayed command for run `{}`.", run_id.as_str())
+                    })),
+                )
+                    .into_response(),
+                Err(err) => map_err_response(err),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackInteractionForm {
+    payload: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackInteractionPayload {
+    #[serde(rename = "type", default)]
+    kind: String,
+    user: SlackInteractionUser,
+    #[serde(default)]
+    trigger_id: Option<String>,
+    #[serde(default)]
+    actions: Vec<SlackInteractionAction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackInteractionUser {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SlackInteractionAction {
+    action_id: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    action_ts: Option<String>,
+}
+
+async fn handle_slack_interactions(
+    State(state): State<Arc<SlackServerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(err) = verify_slack_headers(&state, &headers, &body) {
+        return map_err_response(err);
+    }
+    let form: SlackInteractionForm = match serde_urlencoded::from_bytes(&body) {
+        Ok(f) => f,
+        Err(e) => {
+            return map_err_response(ProtocolError::invalid(
+                "invalid_slack_interaction",
+                format!("malformed Slack interaction form body: {e}"),
+            ));
+        }
+    };
+    let payload: SlackInteractionPayload = match serde_json::from_str(&form.payload) {
+        Ok(p) => p,
+        Err(e) => {
+            return map_err_response(ProtocolError::invalid(
+                "invalid_slack_interaction",
+                format!("malformed Slack interaction JSON payload: {e}"),
+            ));
+        }
+    };
+    if let Err(err) = check_allowed_slack_user(&state.config, &payload.user.id) {
+        return map_err_response(err);
+    }
+    if payload.kind != "block_actions" {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    }
+    let Some(action) = payload.actions.into_iter().next() else {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    };
+    if action.action_id.starts_with("yunta:gate_link:") {
+        return (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    }
+
+    let Some(rest) = action.action_id.strip_prefix("yunta:decide:") else {
+        return map_err_response(ProtocolError::invalid(
+            "unknown_slack_action",
+            format!("unsupported Slack action_id `{}`", action.action_id),
+        ));
+    };
+    let Some(raw_val) = action.value.as_deref() else {
+        return map_err_response(ProtocolError::invalid(
+            "invalid_slack_action_value",
+            "missing action value (`<run_id>:<decision_id>:<option>`)",
+        ));
+    };
+    let mut parts = raw_val.splitn(3, ':');
+    let (Some(run_str), Some(dec_str), Some(opt_str)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return map_err_response(ProtocolError::invalid(
+            "invalid_slack_action_value",
+            format!("invalid action value `{raw_val}` (action `{rest}`)"),
+        ));
+    };
+    let (Ok(run_id), Ok(decision_id), Ok(option)) = (
+        RunId::parse(run_str),
+        DecisionId::parse(dec_str),
+        OptionId::parse(opt_str),
+    ) else {
+        return map_err_response(ProtocolError::invalid(
+            "invalid_slack_action_value",
+            "action value carries invalid run_id, decision_id, or option",
+        ));
+    };
+
+    let event_id = action
+        .action_ts
+        .or(payload.trigger_id)
+        .unwrap_or_else(|| format!("{run_str}-{dec_str}-{opt_str}"));
+    let delegated = DelegatedActor {
+        provider: "slack".to_string(),
+        external_account_id: payload.user.id,
+        webhook_event_id: format!("slack:action:{event_id}"),
+    };
+    let mut client = state.client.lock().await;
+    let res: Result<RunView, ProtocolError> = client
+        .call(
+            "decision.resolve",
+            &DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+                option,
+                text: None,
+                answers: BTreeMap::new(),
+                delegated_actor: Some(delegated),
+            },
+        )
+        .await;
+    match res {
+        Ok(_) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "run_id": run_id,
+                "decision_id": decision_id
+            })),
+        )
+            .into_response(),
+        Err(err) => map_err_response(err),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slack_signature_enforces_hmac_replay_window_and_non_empty_secret() {
+        let secret = "slack-signing-secret-xyz";
+        let body = b"command=%2Fyunta&text=stop&user_id=U123";
+        let now = 1_700_000_000i64;
+        let sig = sign_slack_request(secret, now, body);
+
+        verify_slack_signature(secret, &now.to_string(), body, &sig, now + 60).unwrap();
+        assert!(verify_slack_signature(secret, &now.to_string(), body, &sig, now + 301).is_err());
+        assert!(verify_slack_signature(secret, &now.to_string(), body, &sig, now - 301).is_err());
+        assert!(verify_slack_signature("wrong", &now.to_string(), body, &sig, now).is_err());
+        assert!(verify_slack_signature("", &now.to_string(), body, &sig, now).is_err());
+        let empty_sig = sign_slack_request("", now, body);
+        assert!(verify_slack_signature("", &now.to_string(), body, &empty_sig, now).is_err());
+    }
 }

@@ -67,6 +67,7 @@ mod tests {
                 part: yunta_domain::document::Part::Plan,
                 passage: None,
                 text: "check".into(),
+                delegated_actor: None,
             }),
             Effect::ResolveDecision(DecisionResolveParams {
                 run_id: RunId::example(),
@@ -80,11 +81,13 @@ mod tests {
                 run_id: RunId::example(),
                 session_id: None,
                 message: Some("hi".into()),
+                delegated_actor: None,
             }),
             Effect::InterruptSession(SessionMessageParams {
                 run_id: RunId::example(),
                 session_id: None,
                 message: Some("stop".into()),
+                delegated_actor: None,
             }),
             Effect::StopRun {
                 run_id: RunId::example(),
@@ -93,6 +96,7 @@ mod tests {
                 run_id: RunId::example(),
                 grant_tokens: None,
                 runner_override: None,
+                delegated_actor: None,
             }),
             Effect::CloseRun {
                 run_id: RunId::example(),
@@ -101,6 +105,7 @@ mod tests {
                 run_id: RunId::example(),
                 cap: "tokens".into(),
                 amount: 100_000,
+                delegated_actor: None,
             }),
             Effect::SyncRun {
                 run_id: RunId::example(),
