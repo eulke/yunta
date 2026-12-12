@@ -7,12 +7,19 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use governor::clock::FakeRelativeClock;
+use governor::middleware::NoOpMiddleware;
+use governor::nanos::Nanos;
+use governor::state::keyed::DefaultKeyedStateStore;
+use governor::{Quota, RateLimiter};
 use yunta_domain::config::Config;
 use yunta_domain::policy::{
     verify_policy_bundle, ExecutionMode, OrgPolicy, PolicyKeyPair, PolicyVerifyError,
@@ -27,8 +34,9 @@ use crate::auth::sha256_hex;
 /// Default lifetime for newly signed policy bundles (1 hour in milliseconds).
 pub const DEFAULT_POLICY_TTL_MS: i64 = 3_600_000;
 
-/// Sliding window size for per-actor request rate limiting (60 seconds in milliseconds).
-const RATE_WINDOW_MS: i64 = 60_000;
+/// Maximum distinct actor keys retained inside the `governor` keyed rate limiter
+/// before expiring idle entries to bound memory under high-cardinality traffic.
+const MAX_TRACKED_RATE_ACTORS: usize = 1_024;
 
 /// Number of raw bytes in an Ed25519 private signing seed (256 bits).
 const SIGNING_SEED_BYTES: usize = 32;
@@ -47,13 +55,52 @@ const SIGNING_KEY_FILE_MODE: u32 = 0o600;
 /// Filename inside the daemon data directory storing the persisted Ed25519 signing seed.
 const SIGNING_KEY_FILENAME: &str = "signing.key";
 
+struct PolicyRateLimiter {
+    limit_per_minute: u32,
+    last_now_ms: i64,
+    clock: FakeRelativeClock,
+    limiter: RateLimiter<
+        String,
+        DefaultKeyedStateStore<String>,
+        FakeRelativeClock,
+        NoOpMiddleware<Nanos>,
+    >,
+}
+
+impl PolicyRateLimiter {
+    fn new(limit_per_minute: NonZeroU32, now_ms: i64) -> Self {
+        let clock = FakeRelativeClock::default();
+        let quota = Quota::per_minute(limit_per_minute);
+        let limiter = RateLimiter::new(quota, DefaultKeyedStateStore::default(), clock.clone());
+        Self {
+            limit_per_minute: limit_per_minute.get(),
+            last_now_ms: now_ms,
+            clock,
+            limiter,
+        }
+    }
+
+    fn check(&mut self, actor_id: &str, now_ms: i64) -> bool {
+        if now_ms > self.last_now_ms {
+            let delta = u64::try_from(now_ms.saturating_sub(self.last_now_ms)).unwrap_or(0);
+            self.clock.advance(Duration::from_millis(delta));
+            self.last_now_ms = now_ms;
+        }
+        if self.limiter.len() >= MAX_TRACKED_RATE_ACTORS {
+            self.limiter.retain_recent();
+            self.limiter.shrink_to_fit();
+        }
+        self.limiter.check_key(&actor_id.to_string()).is_ok()
+    }
+}
+
 #[derive(Default)]
 struct PolicyInner {
     bundle: Option<SignedPolicyBundle>,
     store: Option<Arc<Mutex<SqliteStore>>>,
     /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no SQLite store is attached.
     spend_buckets: BTreeMap<(String, String, String), u64>,
-    rate_windows: BTreeMap<String, Vec<i64>>,
+    rate_limiter: Option<PolicyRateLimiter>,
 }
 
 /// Manages the server's Ed25519 signing key, active in-memory policy bundle,
@@ -144,21 +191,23 @@ impl PolicyManager {
                     format!("persisted organization policy bundle is invalid JSON: {err}"),
                 )
             })?;
-            if bundle.issued_at_ms >= bundle.expires_at_ms {
-                return Err(ProtocolError::new(
-                    ErrorCode::Refused,
-                    Some("policy_bundle_invalid"),
-                    "persisted organization policy bundle has invalid validity window",
-                ));
-            }
-            // Verify signature cryptographically (allowing expired bundles to reload so
-            // `check_run_start` refuses new runs with `policy_expired` until renewed).
+            // Verify Ed25519 signature cryptographically first (allowing expired bundles to reload
+            // so `check_run_start` refuses new runs with `policy_expired` until renewed).
             match verify_policy_bundle(
                 &bundle,
                 &self.keypair.public_key_bytes(),
                 bundle.issued_at_ms,
             ) {
-                Ok(()) | Err(PolicyVerifyError::Expired { .. }) => Some(bundle),
+                Ok(()) | Err(PolicyVerifyError::Expired { .. }) => {
+                    if bundle.issued_at_ms >= bundle.expires_at_ms {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Refused,
+                            Some("policy_bundle_invalid"),
+                            "persisted organization policy bundle has invalid validity window",
+                        ));
+                    }
+                    Some(bundle)
+                }
                 Err(err) => {
                     return Err(ProtocolError::new(
                         ErrorCode::Refused,
@@ -296,7 +345,7 @@ impl PolicyManager {
         read_spend_totals(&guard, project_id, &day_key, &month_key)
     }
 
-    /// Checks per-actor rate limiting when `policy.rate_limit_per_minute` is configured.
+    /// Checks per-actor GCRA rate limiting via `governor` when `policy.rate_limit_per_minute` is configured.
     pub fn check_rate_limit(&self, actor_id: &str, now_ms: i64) -> Result<(), ProtocolError> {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         let Some(limit) = guard
@@ -304,12 +353,30 @@ impl PolicyManager {
             .as_ref()
             .and_then(|b| b.policy.rate_limit_per_minute)
         else {
+            guard.rate_limiter = None;
             return Ok(());
         };
-        let window_start = now_ms.saturating_sub(RATE_WINDOW_MS);
-        let stamps = guard.rate_windows.entry(actor_id.to_string()).or_default();
-        stamps.retain(|&ts| ts > window_start);
-        if stamps.len() >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        let Some(nz) = NonZeroU32::new(limit) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                Some("rate_limited"),
+                format!(
+                    "actor `{actor_id}` blocked by zero organization rate limit (0 requests/min)"
+                ),
+            ));
+        };
+        let needs_rebuild = guard
+            .rate_limiter
+            .as_ref()
+            .is_none_or(|rl| rl.limit_per_minute != limit);
+        if needs_rebuild {
+            guard.rate_limiter = Some(PolicyRateLimiter::new(nz, now_ms));
+        }
+        let allowed = guard
+            .rate_limiter
+            .as_mut()
+            .is_none_or(|rl| rl.check(actor_id, now_ms));
+        if !allowed {
             return Err(ProtocolError::new(
                 ErrorCode::Refused,
                 Some("rate_limited"),
@@ -318,7 +385,6 @@ impl PolicyManager {
                 ),
             ));
         }
-        stamps.push(now_ms);
         Ok(())
     }
 
@@ -362,32 +428,6 @@ impl PolicyManager {
                     Some("policy_spend_ceiling"),
                     format!("monthly spend ceiling reached ({monthly_spend} / {monthly} cents)"),
                 ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Checks whether `runner_name` (when declared in `config.runners`) satisfies
-    /// `providers_allow` and `models_allow` in the active organization policy.
-    pub fn check_runner_allowed(
-        &self,
-        config: &Config,
-        runner_name: &str,
-    ) -> Result<(), ProtocolError> {
-        let guard = self.inner.lock().map_err(|_| lock_err())?;
-        let Some(bundle) = &guard.bundle else {
-            return Ok(());
-        };
-        if let Some((_, runner)) = config
-            .runners
-            .iter()
-            .find(|(k, _)| k.as_str() == runner_name)
-        {
-            if let Err((rule, msg)) = bundle
-                .policy
-                .check_provider_and_model(runner.provider.as_str(), &runner.model)
-            {
-                return Err(ProtocolError::new(ErrorCode::Refused, Some(rule), msg));
             }
         }
         Ok(())
@@ -770,5 +810,47 @@ mod tests {
         // Raw 32-byte binary key files remain supported for YUNTA_SIGNING_KEY_FILE.
         assert_eq!(parse_signing_seed_file(&seed), Some(seed));
         assert_eq!(parse_signing_seed_file(hex.as_bytes()), Some(seed));
+    }
+
+    #[test]
+    fn governor_rate_limiter_enforces_quota_replenishes_and_adapts_limit() {
+        let mgr = PolicyManager::new("kid-rl", [3u8; 32]);
+        let pub_key = mgr.keypair().public_key_bytes();
+        let policy = OrgPolicy {
+            rate_limit_per_minute: Some(2),
+            ..Default::default()
+        };
+        let bundle = mgr.keypair().sign_bundle(policy, 1_000, 10_000_000);
+        mgr.install_verified_bundle(bundle, &pub_key, 2_000)
+            .expect("install");
+
+        // Burst of 2 allowed at t=10_000ms, 3rd rejected.
+        assert!(mgr.check_rate_limit("alice", 10_000).is_ok());
+        assert!(mgr.check_rate_limit("alice", 10_000).is_ok());
+        let err = mgr.check_rate_limit("alice", 10_000).unwrap_err();
+        assert_eq!(err.rule.as_deref(), Some("rate_limited"));
+
+        // Distinct actor has independent bucket.
+        assert!(mgr.check_rate_limit("bob", 10_000).is_ok());
+
+        // After 30s (half a minute for quota 2/min), one cell replenishes for alice.
+        assert!(mgr.check_rate_limit("alice", 40_000).is_ok());
+        assert!(mgr.check_rate_limit("alice", 40_000).is_err());
+
+        // Tightening policy limit to 0 immediately refuses all requests.
+        let zero_policy = OrgPolicy {
+            rate_limit_per_minute: Some(0),
+            ..Default::default()
+        };
+        let zero_bundle = mgr.keypair().sign_bundle(zero_policy, 1_000, 10_000_000);
+        mgr.install_verified_bundle(zero_bundle, &pub_key, 50_000)
+            .expect("install 0");
+        assert_eq!(
+            mgr.check_rate_limit("charlie", 50_000)
+                .unwrap_err()
+                .rule
+                .as_deref(),
+            Some("rate_limited")
+        );
     }
 }

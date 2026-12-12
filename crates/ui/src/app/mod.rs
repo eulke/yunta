@@ -225,30 +225,70 @@ impl YuntaApp {
 
     /// Navigates by browser/desktop URL route without loops.
     pub fn navigate_to_route(&mut self, route: &str) {
-        let normalized = route.trim();
-        if self.current_route == normalized {
+        let parsed = crate::router::parse_app_route(route);
+        let canonical = parsed.canonical_path();
+        if self.current_route == canonical
+            && !matches!(
+                parsed,
+                crate::router::AppRoute::Work { filter: Some(_) }
+                    | crate::router::AppRoute::Knowledge { query: Some(_) }
+                    | crate::router::AppRoute::Settings { scope: Some(_) }
+            )
+        {
             return;
         }
-        self.current_route = normalized.to_string();
-        match normalized {
-            "" | "/" | "/today" => self.screen = ScreenId::Today,
-            "/work" => self.screen = ScreenId::Work,
-            "/health" => self.screen = ScreenId::Health,
-            "/knowledge" => self.screen = ScreenId::Knowledge,
-            "/settings" => self.screen = ScreenId::Settings,
-            "/editor" => {
+        self.current_route = canonical;
+        match parsed {
+            crate::router::AppRoute::Today => {
+                self.pending_open_run = None;
+                self.screen = ScreenId::Today;
+            }
+            crate::router::AppRoute::Work { filter } => {
+                self.pending_open_run = None;
+                if let Some(f) = filter {
+                    self.work_filter = f;
+                }
+                self.screen = ScreenId::Work;
+            }
+            crate::router::AppRoute::Health => {
+                self.pending_open_run = None;
+                self.screen = ScreenId::Health;
+            }
+            crate::router::AppRoute::Knowledge { query } => {
+                self.pending_open_run = None;
+                if let Some(q) = query {
+                    self.knowledge_query = q;
+                }
+                self.screen = ScreenId::Knowledge;
+            }
+            crate::router::AppRoute::Settings { scope } => {
+                self.pending_open_run = None;
+                if let Some(s) = scope {
+                    self.settings_scope = s;
+                }
+                self.screen = ScreenId::Settings;
+            }
+            crate::router::AppRoute::Editor => {
+                self.pending_open_run = None;
                 drop(self.open_workflow_editor());
             }
-            "/daemon" => self.screen = ScreenId::DaemonStatus,
-            r if r.starts_with("/runs/") => self.screen = ScreenId::RunMap,
-            r if r == "/decisions" || r.starts_with("/decisions/") => {
+            crate::router::AppRoute::Daemon => {
+                self.pending_open_run = None;
+                self.screen = ScreenId::DaemonStatus;
+            }
+            crate::router::AppRoute::Run(_) => self.screen = ScreenId::RunMap,
+            crate::router::AppRoute::Decision(_) => {
+                self.pending_open_run = None;
                 self.screen = if self.plan_review.is_some() {
                     ScreenId::PlanReview
                 } else {
                     ScreenId::Today
                 };
             }
-            _ => self.screen = ScreenId::Runs,
+            crate::router::AppRoute::Runs => {
+                self.pending_open_run = None;
+                self.screen = ScreenId::Runs;
+            }
         }
     }
 
@@ -480,6 +520,9 @@ impl YuntaApp {
             News::DecisionLoaded(dec) => {
                 if self.active_run.as_ref().is_some_and(|r| r.id != dec.run) {
                     return Step::handled();
+                }
+                if self.active_run.is_none() {
+                    self.active_run = self.runs.iter().find(|r| r.id == dec.run).cloned();
                 }
                 if let Some(pr) = self.plan_review.as_mut() {
                     if pr.decision.id == dec.id {
@@ -1131,6 +1174,10 @@ impl App for YuntaApp {
             Input::Key(stroke) => {
                 self.restore_focus_part = None;
                 self.handle_key(stroke)
+            }
+            Input::Paste(text) => {
+                self.restore_focus_part = None;
+                self.handle_paste(&text)
             }
             Input::Navigate(route) => {
                 self.restore_focus_part = None;

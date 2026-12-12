@@ -648,20 +648,20 @@ impl WebSessionStore {
         Ok(secret)
     }
 
-    /// Validates a `Cookie` header containing `yunta_session=<sid>`, updates
+    /// Validates an already-extracted `yunta_session` cookie value, updates
     /// activity timestamp, and returns `(session_hash, AuthContext)`.
-    pub fn authenticate_cookie_header(
+    pub fn authenticate_session_id(
         &self,
-        cookie_header: &str,
+        raw_sid: &str,
         now_ms: i64,
     ) -> Result<(String, AuthContext), ProtocolError> {
-        let Some(raw_sid) = extract_cookie(cookie_header, WEB_SESSION_COOKIE_NAME) else {
+        if raw_sid.is_empty() {
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("missing_web_session"),
                 "web session missing; run `yunta open` to authenticate",
             ));
-        };
+        }
         let hash = sha256_hex(raw_sid.as_bytes());
         let timeout_ms = self.idle_timeout_ms();
         let mut guard = self.sessions.lock().map_err(|_| lock_err())?;
@@ -707,22 +707,6 @@ impl WebSessionStore {
             .retain(|_, s| s.active_ws > 0 || now_ms.saturating_sub(s.last_active_ms) < timeout_ms);
         guard.len()
     }
-}
-
-/// Extracts a named cookie value from an HTTP `Cookie` header string.
-#[must_use]
-pub fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
-    for part in cookie_header.split(';') {
-        if let Some((k, v)) = part.trim().split_once('=') {
-            if k.trim() == name {
-                let val = v.trim();
-                if !val.is_empty() {
-                    return Some(val);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn current_epoch_ms() -> i64 {

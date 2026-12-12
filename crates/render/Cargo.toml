@@ -8,10 +8,13 @@ publish = false
 description = "Yunta presentation glossary, product Surco pieces, and semantic Doc builders."
 
 [dependencies]
+dot-writer.workspace = true
+proc-macro2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-core.workspace = true
 surco-tokens.workspace = true
+syn.workspace = true
 yunta-domain.workspace = true
 yunta-protocol.workspace = true
 

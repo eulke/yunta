@@ -18,56 +18,97 @@ use crate::desktop_state::switcher_session_targets;
 use crate::editor::{default_detail_for_kind, WorkflowEditorState};
 use crate::intent::Effect;
 use crate::plan_review::PlanAction;
+use crate::router::{parse_app_route, AppRoute};
+use crate::text_edit::{pop_last_grapheme, push_pasted_line};
 use crate::workspace_views::{
     filter_work_runs, render_health_doc, render_knowledge_doc, render_settings_doc,
     render_today_doc, render_work_doc, SettingsScope, MAX_TODAY_DECISIONS,
 };
 
 impl YuntaApp {
+    pub(super) fn handle_paste(&mut self, text: &str) -> Step<Effect> {
+        if self.session_switcher_open {
+            push_pasted_line(&mut self.session_switcher_query, text);
+            return Step::handled();
+        }
+        if self.screen == ScreenId::Settings && self.settings_editing {
+            push_pasted_line(&mut self.settings_edit_line, text);
+            return Step::handled();
+        }
+        if self.screen == ScreenId::LiveSession && self.live_session.typing {
+            push_pasted_line(&mut self.live_session.draft, text);
+            return Step::handled();
+        }
+        if self.screen == ScreenId::StartForm {
+            if self.start_form.typing_request {
+                push_pasted_line(&mut self.start_form.request, text);
+                return Step::handled();
+            }
+            if let Some(key) = self.start_form.typing_input.clone() {
+                push_pasted_line(self.start_form.inputs.entry(key).or_default(), text);
+                return Step::handled();
+            }
+        }
+        if self.screen == ScreenId::PlanReview {
+            if let Some(pr) = self.plan_review.as_mut() {
+                if pr.paste_active_input(text) {
+                    return Step::handled();
+                }
+            }
+        }
+        Step::ignored()
+    }
+
     pub(super) fn handle_navigate(&mut self, route: Route) -> Step<Effect> {
         self.session_switcher_open = false;
         self.session_switcher_query.clear();
         self.daemon_popover_anchor = None;
         self.drawer = None;
-        let path = route.path.trim().to_string();
-        if let Some(raw_id) = path.strip_prefix("/runs/") {
-            if let Ok(run_id) = RunId::parse(raw_id) {
-                self.current_route = path;
-                self.screen = ScreenId::RunMap;
-                self.pending_open_run = Some(run_id.clone());
-                return Step::handled().with_effect(Effect::GetRun { run_id });
-            }
-        }
-        if path == "/decisions" || path.starts_with("/decisions/") {
-            self.current_route = path.clone();
-            let target_dec_id = path.strip_prefix("/decisions/");
-            if let Some((run_id, decision_id)) = self.find_open_decision(target_dec_id) {
-                let mut step = Step::handled();
-                if let Some(run) = self.runs.iter().find(|r| r.id == run_id).cloned() {
-                    self.active_run = Some(run);
-                } else {
-                    if self.active_run.as_ref().is_some_and(|r| r.id != run_id) {
-                        self.active_run = None;
-                    }
-                    step = step.with_effect(Effect::ListRuns { all: true });
+        let parsed = parse_app_route(&route.path);
+        match parsed {
+            AppRoute::Run(ref raw_id) => {
+                if let Ok(run_id) = RunId::parse(raw_id) {
+                    self.current_route = format!("/runs/{run_id}");
+                    self.screen = ScreenId::RunMap;
+                    self.pending_open_run = Some(run_id.clone());
+                    return Step::handled().with_effect(Effect::GetRun { run_id });
                 }
-                if self
-                    .plan_review
-                    .as_ref()
-                    .is_some_and(|pr| pr.decision.id != decision_id)
+                self.pending_open_run = None;
+                self.navigate_with_effects("/runs", false)
+            }
+            AppRoute::Decision(ref target_dec_id) => {
+                self.pending_open_run = None;
+                self.current_route = parsed.canonical_path();
+                if let Some((run_id, decision_id)) =
+                    self.find_open_decision(target_dec_id.as_deref())
                 {
-                    self.plan_review = None;
+                    let mut step = Step::handled();
+                    if let Some(run) = self.runs.iter().find(|r| r.id == run_id).cloned() {
+                        self.active_run = Some(run);
+                    } else {
+                        if self.active_run.as_ref().is_some_and(|r| r.id != run_id) {
+                            self.active_run = None;
+                        }
+                        step = step.with_effect(Effect::ListRuns { all: true });
+                    }
+                    if self
+                        .plan_review
+                        .as_ref()
+                        .is_some_and(|pr| pr.decision.id != decision_id)
+                    {
+                        self.plan_review = None;
+                    }
+                    self.screen = ScreenId::PlanReview;
+                    return step.with_effect(Effect::GetDecision(DecisionGetParams {
+                        run_id,
+                        decision_id,
+                    }));
                 }
-                self.screen = ScreenId::PlanReview;
-                return step.with_effect(Effect::GetDecision(DecisionGetParams {
-                    run_id,
-                    decision_id,
-                }));
+                self.screen = ScreenId::Today;
+                Step::handled().with_effect(Effect::ListRuns { all: true })
             }
-            self.screen = ScreenId::Today;
-            return Step::handled().with_effect(Effect::ListRuns { all: true });
+            _ => self.navigate_with_effects(&route.path, false),
         }
-        self.navigate_with_effects(&path, false)
     }
 
     pub(super) fn navigate_with_effects(&mut self, route: &str, emit_ask: bool) -> Step<Effect> {
@@ -75,22 +116,25 @@ impl YuntaApp {
         self.session_switcher_query.clear();
         self.daemon_popover_anchor = None;
         self.drawer = None;
-        let normalized = match route.trim() {
-            "" | "/" => "/today",
-            other => other,
-        };
+        self.pending_open_run = None;
+        let parsed = parse_app_route(route);
+        let normalized = parsed.canonical_path();
+        let route_changed = self.current_route != normalized;
         let mut step = Step::handled();
-        if emit_ask && self.current_route != normalized {
-            step = step.with_ask(Ask::Navigate(Route::push(normalized)));
+        if emit_ask && route_changed {
+            step = step.with_ask(Ask::Navigate(Route::push(normalized.clone())));
         }
-        self.current_route = normalized.to_string();
-        match normalized {
-            "/today" => {
+        self.current_route = normalized;
+        match parsed {
+            AppRoute::Today => {
                 self.screen = ScreenId::Today;
                 step.with_effect(Effect::ListRuns { all: true })
                     .with_effect(Effect::GetPolicyStatus)
             }
-            "/work" => {
+            AppRoute::Work { filter } => {
+                if let Some(f) = filter {
+                    self.work_filter = f;
+                }
                 self.screen = ScreenId::Work;
                 step.with_effect(Effect::ListRuns { all: true })
                     .with_effect(Effect::GetMergeQueueStatus(
@@ -98,7 +142,7 @@ impl YuntaApp {
                     ))
                     .with_effect(Effect::ListInitiatives)
             }
-            "/health" => {
+            AppRoute::Health => {
                 self.screen = ScreenId::Health;
                 let mut next = step.with_effect(Effect::GetPolicyStatus);
                 if self
@@ -112,13 +156,19 @@ impl YuntaApp {
                 }
                 next
             }
-            "/knowledge" => {
+            AppRoute::Knowledge { query } => {
+                if let Some(q) = query {
+                    self.knowledge_query = q;
+                }
                 self.screen = ScreenId::Knowledge;
                 step.with_effect(Effect::GetPolicyStatus)
                     .with_effect(Effect::ListKnowledgeSources)
                     .with_effect(Effect::ListLearningProposals)
             }
-            "/settings" => {
+            AppRoute::Settings { scope } => {
+                if let Some(s) = scope {
+                    self.settings_scope = s;
+                }
                 self.screen = ScreenId::Settings;
                 step.with_effect(Effect::GetPolicyStatus)
                     .with_effect(Effect::GetConfig {
@@ -128,21 +178,30 @@ impl YuntaApp {
                         scope: Some("person".into()),
                     })
             }
-            "/editor" => {
+            AppRoute::Editor => {
                 let mut ed_step = self.open_workflow_editor();
-                if emit_ask {
+                if emit_ask && route_changed {
                     ed_step = ed_step.with_ask(Ask::Navigate(Route::push("/editor")));
                 }
                 ed_step
                     .with_effect(Effect::ListProjects)
                     .with_effect(Effect::ListWorkflows)
             }
-            "/daemon" => {
+            AppRoute::Daemon => {
                 self.screen = ScreenId::DaemonStatus;
                 step.with_effect(Effect::GetDaemonStatus)
                     .with_effect(Effect::GetProviderStatus)
             }
-            _ => {
+            AppRoute::Run(ref raw_id) => {
+                if let Ok(run_id) = RunId::parse(raw_id) {
+                    self.screen = ScreenId::RunMap;
+                    self.pending_open_run = Some(run_id.clone());
+                    return step.with_effect(Effect::GetRun { run_id });
+                }
+                self.screen = ScreenId::Runs;
+                step.with_effect(Effect::ListRuns { all: true })
+            }
+            AppRoute::Decision(_) | AppRoute::Runs => {
                 self.screen = ScreenId::Runs;
                 step.with_effect(Effect::ListRuns { all: true })
             }
@@ -681,7 +740,7 @@ impl YuntaApp {
                     Step::handled()
                 }
                 Stroke::Backspace => {
-                    self.settings_edit_line.pop();
+                    pop_last_grapheme(&mut self.settings_edit_line);
                     Step::handled()
                 }
                 Stroke::Char(c) => {

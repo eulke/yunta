@@ -259,28 +259,20 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     let activity = ActivityTracker::new();
 
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-
-    let mut wd_handle = spawn_session_watchdog(
-        spec.session_id.clone(),
-        spec.confinement.limits.clone(),
-        activity.clone(),
-        writer.clone(),
-        None,
-        Arc::clone(&child_arc),
-        Arc::clone(&terminal_emitted_arc),
-        tx.clone(),
-    );
+    let wd_slot: Arc<Mutex<Option<Option<yunta_sandbox::process::WatchdogHandle>>>> =
+        Arc::new(Mutex::new(Some(None)));
 
     let stderr_handle = spawn_stderr_tail_task(stderr);
 
     // Spawn stdout JSON-RPC reader BEFORE handshake so RPC responses are routed.
-    let writer_bg = writer;
+    let writer_bg = writer.clone();
     let rpc_bg = rpc.clone();
     let child_bg = Arc::clone(&child_arc);
     let turn_state_bg = Arc::clone(&turn_state_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
     let activity_bg = activity.clone();
+    let wd_slot_bg = Arc::clone(&wd_slot);
     let policy = Arc::clone(&spec.policy);
     let redactor = spec.redactor.clone();
     let tx_bg = tx.clone();
@@ -505,7 +497,11 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             }
         }
 
-        wd_handle.stop();
+        if let Ok(mut slot) = wd_slot_bg.lock() {
+            if let Some(Some(mut h)) = slot.take() {
+                h.stop();
+            }
+        }
 
         let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
 
@@ -655,6 +651,24 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     if let Ok(mut guard) = thread_id_arc.lock() {
         *guard = Some(thread_id);
+    }
+
+    // Arm the resource/idle watchdog only after startup handshake finishes so
+    // an aggressive `limits.idle` never kills `initialize` under CPU contention.
+    activity.touch();
+    if let Ok(mut slot) = wd_slot.lock() {
+        if let Some(entry) = slot.as_mut() {
+            *entry = Some(spawn_session_watchdog(
+                spec.session_id.clone(),
+                spec.confinement.limits.clone(),
+                activity.clone(),
+                writer,
+                None,
+                Arc::clone(&child_arc),
+                Arc::clone(&terminal_emitted_arc),
+                tx,
+            ));
+        }
     }
 
     let control = Arc::new(CodexControl {

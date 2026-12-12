@@ -1,13 +1,17 @@
-//! Browser transport framing and `wasm32` runtime (`fetch()` JSON-RPC 2.0 over
-//! `/rpc` and live RFC 6455 `WebSocket` push over `/ws`) for
+//! Browser transport framing and `wasm32` runtime (`gloo-net` HTTP `fetch()` JSON-RPC 2.0
+//! over `/rpc` and `gloo-net` RFC 6455 `WebSocket` push over `/ws`) for
 //! [`crate::core::ClientCore`].
 //!
-//! Uses `js_sys::Reflect` Promise handlers with a deferred closure retirement
-//! queue (zero `wasm-bindgen-futures`, zero uninvoked-closure leaks) and wakes
-//! `surco-web::mount` asynchronously on settled responses and WebSocket pushes
-//! without ever re-entering `HostState` synchronously.
+//! Uses `wasm-bindgen-futures::spawn_local`, `gloo-net`, `gloo-timers`, `url`, and
+//! jittered `backon::ExponentialBuilder` backoff so Promise/WebSocket lifetimes stay
+//! leak-free and `surco-web::mount` is woken asynchronously without ever re-entering
+//! `HostState` synchronously.
 
+use std::time::Duration;
+
+use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use serde::{de::DeserializeOwned, Serialize};
+use url::Url;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::rpc::{parse_frame, RpcFrame};
 use yunta_protocol::views::RunViewSurface;
@@ -32,24 +36,53 @@ pub struct BrowserFetchRequest {
     pub body_json: String,
 }
 
-/// Computes the same-origin WebSocket URL (`/ws`) from `location.protocol` and `location.host`.
+/// Computes the same-origin WebSocket URL (`/ws`) from `location.protocol` and `location.host`
+/// using `url::Url` validation and normalization.
 #[must_use]
 pub fn build_ws_url(protocol: &str, host: &str) -> String {
-    let scheme = if protocol.eq_ignore_ascii_case("https:") {
+    let scheme = if protocol.trim().eq_ignore_ascii_case("https:")
+        || protocol.trim().eq_ignore_ascii_case("https")
+    {
         "wss"
     } else {
         "ws"
     };
     let clean_host = host.trim().trim_end_matches('/');
-    format!("{scheme}://{clean_host}/ws")
+    let raw = format!("{scheme}://{clean_host}/ws");
+    match Url::parse(&raw) {
+        Ok(mut parsed) => {
+            parsed.set_path("/ws");
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        Err(_) => raw,
+    }
 }
 
-/// Computes bounded exponential reconnect delay in milliseconds for `attempt` (`1`-based).
+/// Builds the bounded `backon` exponential reconnect schedule (optionally with jitter).
+#[must_use]
+pub fn ws_reconnect_backoff(with_jitter: bool) -> ExponentialBackoff {
+    let mut builder = ExponentialBuilder::new()
+        .with_min_delay(Duration::from_millis(u64::from(WS_RECONNECT_BASE_MS)))
+        .with_max_delay(Duration::from_millis(u64::from(WS_RECONNECT_MAX_MS)))
+        .with_max_times(usize::try_from(MAX_WS_RECONNECT_ATTEMPTS).unwrap_or(10));
+    if with_jitter {
+        builder = builder.with_jitter();
+    }
+    builder.build()
+}
+
+/// Computes deterministic bounded exponential reconnect delay in milliseconds for `attempt` (`1`-based)
+/// using `backon::ExponentialBuilder`.
 #[must_use]
 pub fn ws_reconnect_delay_ms(attempt: u32) -> u32 {
-    let shift = attempt.saturating_sub(1).min(5);
-    WS_RECONNECT_BASE_MS
-        .saturating_mul(1u32.checked_shl(shift).unwrap_or(1))
+    let idx = usize::try_from(attempt.saturating_sub(1)).unwrap_or(0);
+    let delay = ws_reconnect_backoff(false)
+        .nth(idx)
+        .unwrap_or_else(|| Duration::from_millis(u64::from(WS_RECONNECT_MAX_MS)));
+    u32::try_from(delay.as_millis())
+        .unwrap_or(WS_RECONNECT_MAX_MS)
         .min(WS_RECONNECT_MAX_MS)
 }
 
@@ -122,129 +155,37 @@ impl BrowserClient {
 #[cfg(target_arch = "wasm32")]
 mod runtime {
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
-    use std::rc::{Rc, Weak};
+    use std::collections::{BTreeMap, VecDeque};
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::{Poll, Waker};
 
+    use futures_util::future::{select, Either};
+    use futures_util::{pin_mut, Sink, SinkExt, Stream, StreamExt};
+    use gloo_net::http::Request;
+    use gloo_net::websocket::futures::WebSocket;
+    use gloo_net::websocket::{Message, State};
+    use gloo_timers::future::sleep;
     use serde_json::{json, Value};
-    use wasm_bindgen::closure::Closure;
-    use wasm_bindgen::{JsCast, JsValue};
-    use web_sys::{
-        CloseEvent, ErrorEvent, Event, Headers, MessageEvent, Request, RequestCredentials,
-        RequestInit, Response, WebSocket,
-    };
+    use wasm_bindgen_futures::spawn_local;
+    use web_sys::{Event, RequestCredentials};
     use yunta_protocol::error::{ErrorCode, ProtocolError};
     use yunta_protocol::methods::PROTOCOL_VERSION;
     use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcNotification};
 
-    use super::{
-        build_ws_url, ws_reconnect_delay_ms, BrowserClient, BrowserFetchRequest,
-        MAX_WS_RECONNECT_ATTEMPTS,
-    };
+    use super::{build_ws_url, ws_reconnect_backoff, BrowserClient, BrowserFetchRequest};
 
     /// HTTP unauthorized status code signaling an expired or missing browser session cookie.
     const HTTP_UNAUTHORIZED: u16 = 401;
-
-    type JsValueClosure = Closure<dyn FnMut(JsValue)>;
-    type ClosurePairSlot = Rc<RefCell<Option<(JsValueClosure, JsValueClosure)>>>;
-
-    thread_local! {
-        /// Settled Promise closures queued for safe drop after their JS callback stack returns.
-        static RETIRED_CLOSURES: RefCell<Vec<JsValueClosure>> = const { RefCell::new(Vec::new()) };
-        /// Whether a deferred zero-delay cleanup tick is already scheduled.
-        static RETIRE_TICK_SCHEDULED: RefCell<bool> = const { RefCell::new(false) };
-    }
 
     fn unavailable(msg: &str) -> ProtocolError {
         ProtocolError::new(ErrorCode::Unavailable, Some("transport"), msg)
     }
 
-    fn drain_retired_closures() {
-        RETIRED_CLOSURES.with(|list| list.borrow_mut().clear());
-    }
-
-    fn retire_closure_pair(slot: &ClosurePairSlot) {
-        if let Some((a, b)) = slot.borrow_mut().take() {
-            RETIRED_CLOSURES.with(|list| {
-                let mut g = list.borrow_mut();
-                g.push(a);
-                g.push(b);
-            });
-            let should_schedule = RETIRE_TICK_SCHEDULED.with(|flag| {
-                let mut f = flag.borrow_mut();
-                if *f {
-                    false
-                } else {
-                    *f = true;
-                    true
-                }
-            });
-            if should_schedule {
-                let scheduled = web_sys::window().is_some_and(|win| {
-                    let cb = Closure::once_into_js(|| {
-                        RETIRE_TICK_SCHEDULED.with(|flag| *flag.borrow_mut() = false);
-                        drain_retired_closures();
-                    });
-                    win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 0)
-                        .is_ok()
-                });
-                if !scheduled {
-                    RETIRE_TICK_SCHEDULED.with(|flag| *flag.borrow_mut() = false);
-                }
-            }
-        }
-    }
-
-    /// Attaches one-shot resolve and reject callbacks to `promise` so whichever branch
-    /// settles retires BOTH closures cleanly without leaking uninvoked closures in WASM memory.
-    fn attach_promise_once<F, G>(promise: &js_sys::Promise, on_ok: F, on_err: G)
-    where
-        F: FnOnce(JsValue) + 'static,
-        G: FnOnce(JsValue) + 'static,
-    {
-        drain_retired_closures();
-        let slot: ClosurePairSlot = Rc::new(RefCell::new(None));
-        let ok_fn = RefCell::new(Some(on_ok));
-        let err_fn = RefCell::new(Some(on_err));
-
-        let slot_ok = Rc::clone(&slot);
-        let ok_cb = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-            if let Some(f) = ok_fn.borrow_mut().take() {
-                f(val);
-            }
-            retire_closure_pair(&slot_ok);
-        });
-
-        let slot_err = Rc::clone(&slot);
-        let err_cb = Closure::<dyn FnMut(JsValue)>::new(move |err: JsValue| {
-            if let Some(f) = err_fn.borrow_mut().take() {
-                f(err);
-            }
-            retire_closure_pair(&slot_err);
-        });
-
-        if let Ok(then_val) = js_sys::Reflect::get(promise.as_ref(), &JsValue::from_str("then")) {
-            if let Ok(then_fn) = then_val.dyn_into::<js_sys::Function>() {
-                if then_fn
-                    .call2(
-                        promise.as_ref(),
-                        ok_cb.as_ref().unchecked_ref(),
-                        err_cb.as_ref().unchecked_ref(),
-                    )
-                    .is_ok()
-                {
-                    *slot.borrow_mut() = Some((ok_cb, err_cb));
-                    return;
-                }
-            }
-        }
-        drop(ok_cb);
-        drop(err_cb);
-    }
-
     /// Signals `surco-web::mount` to drain its mailbox and patch the DOM immediately.
     ///
-    /// Must ONLY be called from asynchronous Promise/WebSocket/timer callbacks after
-    /// `HostState::borrow_mut()` has been released.
+    /// Must ONLY be called from asynchronous tasks after `HostState::borrow_mut()` has been released.
     pub fn wake_surco_web() {
         if let Some(win) = web_sys::window() {
             if let Ok(ev) = Event::new("resize") {
@@ -254,160 +195,114 @@ mod runtime {
         }
     }
 
-    /// Schedules [`wake_surco_web`] on the next browser event-loop turn so synchronous
-    /// error paths inside `Performs::perform` never re-enter `surco-web`'s `RefCell`.
-    fn schedule_wake_surco_web() {
-        if let Some(win) = web_sys::window() {
-            let cb = Closure::once_into_js(wake_surco_web);
-            // best-effort: defer DOM wake until after current `Turns::turn` completes.
-            let _ =
-                win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 0);
-        }
-    }
-
-    /// Executes one prepared JSON-RPC 2.0 `POST /rpc` call via browser `fetch()`
+    /// Executes one prepared JSON-RPC 2.0 `POST /rpc` call via `gloo-net` (`fetch()`)
     /// with `credentials: "same-origin"`, invoking `on_done` and waking `surco-web`.
     pub fn fetch_rpc_async<F>(req: BrowserFetchRequest, on_done: F)
     where
         F: FnOnce(Result<Value, ProtocolError>) + 'static,
     {
-        let cb_slot: Rc<RefCell<Option<Box<dyn FnOnce(Result<Value, ProtocolError>)>>>> =
-            Rc::new(RefCell::new(Some(Box::new(on_done))));
-
-        // Synchronous setup failure helper: NEVER dispatches `resize` synchronously while
-        // `surco-web` holds `HostState::borrow_mut()`.
-        let fail_sync =
-            |slot: &Rc<RefCell<Option<Box<dyn FnOnce(Result<Value, ProtocolError>)>>>>,
-             err: ProtocolError| {
-                if let Some(cb) = slot.borrow_mut().take() {
-                    cb(Err(err));
-                    schedule_wake_surco_web();
+        spawn_local(async move {
+            let mut builder = Request::post(&req.url)
+                .credentials(RequestCredentials::SameOrigin)
+                .header("Content-Type", "application/json")
+                .header("X-Yunta-Surface", req.surface_header);
+            if !req.authorization.is_empty() {
+                builder = builder.header("Authorization", &req.authorization);
+            }
+            let built = match builder.body(req.body_json) {
+                Ok(r) => r,
+                Err(_) => {
+                    on_done(Err(unavailable("cannot construct fetch Request")));
+                    wake_surco_web();
+                    return;
                 }
             };
-
-        let Some(win) = web_sys::window() else {
-            fail_sync(&cb_slot, unavailable("browser `window` is unavailable"));
-            return;
-        };
-
-        let init = RequestInit::new();
-        init.set_method("POST");
-        init.set_credentials(RequestCredentials::SameOrigin);
-        init.set_body(&JsValue::from_str(&req.body_json));
-
-        let headers = match Headers::new() {
-            Ok(h) => h,
-            Err(_) => {
-                fail_sync(&cb_slot, unavailable("cannot construct fetch Headers"));
-                return;
-            }
-        };
-        // best-effort: set standard JSON-RPC request headers.
-        let _ = headers.set("Content-Type", "application/json");
-        // best-effort: tag caller surface for daemon actor attribution.
-        let _ = headers.set("X-Yunta-Surface", req.surface_header);
-        if !req.authorization.is_empty() {
-            // best-effort: attach optional bearer token for remote servers.
-            let _ = headers.set("Authorization", &req.authorization);
-        }
-        init.set_headers(&headers);
-
-        let request = match Request::new_with_str_and_init(&req.url, &init) {
-            Ok(r) => r,
-            Err(_) => {
-                fail_sync(&cb_slot, unavailable("cannot construct fetch Request"));
-                return;
-            }
-        };
-
-        let fetch_promise = win.fetch_with_request(&request);
-
-        let slot_ok = Rc::clone(&cb_slot);
-        let slot_err = Rc::clone(&cb_slot);
-        attach_promise_once(
-            &fetch_promise,
-            move |val: JsValue| {
-                let Ok(resp) = val.dyn_into::<Response>() else {
-                    if let Some(cb) = slot_ok.borrow_mut().take() {
-                        cb(Err(unavailable("unexpected fetch response")));
-                        wake_surco_web();
-                    }
-                    return;
-                };
-                let status = resp.status();
-                let text_promise = match resp.text() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        if let Some(cb) = slot_ok.borrow_mut().take() {
-                            cb(Err(unavailable("cannot read fetch response body")));
-                            wake_surco_web();
-                        }
-                        return;
-                    }
-                };
-                let slot_text = Rc::clone(&slot_ok);
-                let slot_text_err = Rc::clone(&slot_ok);
-                attach_promise_once(
-                    &text_promise,
-                    move |text_val: JsValue| {
-                        let body = text_val.as_string().unwrap_or_default();
-                        let res = if status == HTTP_UNAUTHORIZED {
-                            match BrowserClient::decode_response::<Value>(body.as_bytes()) {
-                                Ok(v) => Ok(v),
-                                Err(err) if err.code == ErrorCode::Unauthenticated => Err(err),
-                                Err(_) => Err(ProtocolError::new(
-                                    ErrorCode::Unauthenticated,
-                                    Some("session_expired"),
-                                    "Web session expired. Run `yunta open` to start a new session.",
-                                )),
-                            }
-                        } else {
-                            BrowserClient::decode_response::<Value>(body.as_bytes())
-                        };
-                        if let Some(cb) = slot_text.borrow_mut().take() {
-                            cb(res);
-                            wake_surco_web();
-                        }
-                    },
-                    move |_err: JsValue| {
-                        if let Some(cb) = slot_text_err.borrow_mut().take() {
-                            cb(Err(unavailable("failed reading response text from daemon")));
-                            wake_surco_web();
-                        }
-                    },
-                );
-            },
-            move |_err: JsValue| {
-                if let Some(cb) = slot_err.borrow_mut().take() {
-                    cb(Err(unavailable(
+            let resp = match built.send().await {
+                Ok(r) => r,
+                Err(_) => {
+                    on_done(Err(unavailable(
                         "daemon unreachable; ensure `yunta` is running and reload or run `yunta open`",
                     )));
                     wake_surco_web();
+                    return;
                 }
-            },
-        );
+            };
+            let status = resp.status();
+            let body = match resp.text().await {
+                Ok(text) => text,
+                Err(_) => {
+                    on_done(Err(unavailable("failed reading response text from daemon")));
+                    wake_surco_web();
+                    return;
+                }
+            };
+            let res = if status == HTTP_UNAUTHORIZED {
+                match BrowserClient::decode_response::<Value>(body.as_bytes()) {
+                    Ok(v) => Ok(v),
+                    Err(err) if err.code == ErrorCode::Unauthenticated => Err(err),
+                    Err(_) => Err(ProtocolError::new(
+                        ErrorCode::Unauthenticated,
+                        Some("session_expired"),
+                        "Web session expired. Run `yunta open` to start a new session.",
+                    )),
+                }
+            } else {
+                BrowserClient::decode_response::<Value>(body.as_bytes())
+            };
+            on_done(res);
+            wake_surco_web();
+        });
     }
 
     struct WsInner {
-        ws: Option<WebSocket>,
         topics: Vec<String>,
         watched_run: Option<String>,
         last_revisions: BTreeMap<String, u64>,
         next_id: u64,
         connected_once: bool,
-        reconnect_attempts: u32,
+        closed: bool,
+        outbound: VecDeque<String>,
+        outbound_waker: Option<Waker>,
         on_notif: Rc<dyn Fn(RpcNotification)>,
         on_reconnect: Rc<dyn Fn(Option<String>)>,
-        _onopen: Option<Closure<dyn FnMut()>>,
-        _onmessage: Option<Closure<dyn FnMut(MessageEvent)>>,
-        _onclose: Option<Closure<dyn FnMut(CloseEvent)>>,
-        _onerror: Option<Closure<dyn FnMut(ErrorEvent)>>,
+    }
+
+    impl WsInner {
+        fn enqueue_frame(&mut self, raw: String) {
+            if self.closed {
+                return;
+            }
+            self.outbound.push_back(raw);
+            if let Some(waker) = self.outbound_waker.take() {
+                waker.wake();
+            }
+        }
+
+        fn signal_closed(&mut self) {
+            self.closed = true;
+            self.outbound.clear();
+            if let Some(waker) = self.outbound_waker.take() {
+                waker.wake();
+            }
+        }
+    }
+
+    /// Drop guard owned solely by external [`BrowserWsHandle`] clones; dropping the last
+    /// external handle signals the background WebSocket loop to close immediately.
+    struct WsDropGuard {
+        inner: Rc<RefCell<WsInner>>,
+    }
+
+    impl Drop for WsDropGuard {
+        fn drop(&mut self) {
+            self.inner.borrow_mut().signal_closed();
+        }
     }
 
     /// Live same-origin WebSocket push subscription manager for the browser host.
     #[derive(Clone)]
     pub struct BrowserWsHandle {
-        inner: Rc<RefCell<WsInner>>,
+        guard: Rc<WsDropGuard>,
     }
 
     impl BrowserWsHandle {
@@ -420,27 +315,30 @@ mod runtime {
             R: Fn(Option<String>) + 'static,
         {
             let inner = Rc::new(RefCell::new(WsInner {
-                ws: None,
                 topics,
                 watched_run: None,
                 last_revisions: BTreeMap::new(),
                 next_id: 1,
                 connected_once: false,
-                reconnect_attempts: 0,
+                closed: false,
+                outbound: VecDeque::new(),
+                outbound_waker: None,
                 on_notif: Rc::new(on_notif),
                 on_reconnect: Rc::new(on_reconnect),
-                _onopen: None,
-                _onmessage: None,
-                _onclose: None,
-                _onerror: None,
             }));
-            open_socket(Rc::downgrade(&inner));
-            Self { inner }
+            let bg_inner = Rc::clone(&inner);
+            spawn_local(async move {
+                ws_connection_loop(bg_inner).await;
+            });
+            Self {
+                guard: Rc::new(WsDropGuard { inner }),
+            }
         }
 
         /// Records the latest observed revision for `run_id` so reconnects pass `since_revision`.
         pub fn record_run_revision(&self, run_id: &str, revision: u64) {
-            self.inner
+            self.guard
+                .inner
                 .borrow_mut()
                 .last_revisions
                 .insert(run_id.to_string(), revision);
@@ -449,174 +347,265 @@ mod runtime {
         /// Dynamically subscribes the live WebSocket to `run:<run_id>` and `run:<run_id>/voice`,
         /// cleanly unsubscribing from any previously watched run first.
         pub fn watch_run(&self, run_id: &str) {
-            let mut st = self.inner.borrow_mut();
-            if st.watched_run.as_deref() == Some(run_id) {
+            let mut st = self.guard.inner.borrow_mut();
+            if st.closed || st.watched_run.as_deref() == Some(run_id) {
                 return;
             }
             let prev = st.watched_run.replace(run_id.to_string());
             let since = st.last_revisions.get(run_id).copied();
-            let mut frames: Vec<(&'static str, u64, String, Option<u64>)> = Vec::new();
             if let Some(old_id) = prev {
-                let id_u1 = st.next_id;
-                st.next_id = st.next_id.saturating_add(1);
-                frames.push(("unsubscribe", id_u1, format!("run:{old_id}"), None));
-                let id_u2 = st.next_id;
-                st.next_id = st.next_id.saturating_add(1);
-                frames.push(("unsubscribe", id_u2, format!("run:{old_id}/voice"), None));
-            }
-            let id_a = st.next_id;
-            st.next_id = st.next_id.saturating_add(1);
-            frames.push(("subscribe", id_a, format!("run:{run_id}"), since));
-            let id_b = st.next_id;
-            st.next_id = st.next_id.saturating_add(1);
-            frames.push(("subscribe", id_b, format!("run:{run_id}/voice"), None));
-
-            if let Some(ws) = st.ws.as_ref() {
-                if ws.ready_state() == WebSocket::OPEN {
-                    for (method, id, topic, since_rev) in frames {
-                        send_topic_frame(ws, method, id, &topic, since_rev);
-                    }
+                let id_u1 = next_rpc_id(&mut st.next_id);
+                if let Some(raw) =
+                    encode_topic_frame("unsubscribe", id_u1, &format!("run:{old_id}"), None)
+                {
+                    st.enqueue_frame(raw);
                 }
+                let id_u2 = next_rpc_id(&mut st.next_id);
+                if let Some(raw) =
+                    encode_topic_frame("unsubscribe", id_u2, &format!("run:{old_id}/voice"), None)
+                {
+                    st.enqueue_frame(raw);
+                }
+            }
+            let id_a = next_rpc_id(&mut st.next_id);
+            if let Some(raw) =
+                encode_topic_frame("subscribe", id_a, &format!("run:{run_id}"), since)
+            {
+                st.enqueue_frame(raw);
+            }
+            let id_b = next_rpc_id(&mut st.next_id);
+            if let Some(raw) =
+                encode_topic_frame("subscribe", id_b, &format!("run:{run_id}/voice"), None)
+            {
+                st.enqueue_frame(raw);
             }
         }
     }
 
-    fn open_socket(weak: Weak<RefCell<WsInner>>) {
-        let Some(inner_rc) = weak.upgrade() else {
-            return;
+    async fn ws_connection_loop(rc: Rc<RefCell<WsInner>>) {
+        let mut backoff = ws_reconnect_backoff(true);
+        loop {
+            if rc.borrow().closed {
+                return;
+            }
+            let Some(ws_url) = current_window_ws_url() else {
+                return;
+            };
+            let opened = if let Ok(ws) = WebSocket::open(&ws_url) {
+                run_ws_session(&rc, ws).await
+            } else {
+                false
+            };
+            if rc.borrow().closed {
+                return;
+            }
+            if opened {
+                backoff = ws_reconnect_backoff(true);
+            }
+            let Some(delay) = backoff.next() else {
+                return;
+            };
+            let wait_delay = sleep(delay);
+            let wait_drop = wait_until_closed(&rc);
+            pin_mut!(wait_delay, wait_drop);
+            if matches!(select(wait_delay, wait_drop).await, Either::Right(_)) {
+                return;
+            }
+        }
+    }
+
+    /// Waits for `ws` to actually transition from [`State::Connecting`] to [`State::Open`],
+    /// returning `false` on handshake error, close, or handle drop so failed handshakes never
+    /// reset `backon` backoff or fire spurious `on_reconnect` storms.
+    async fn await_ws_open(ws: &mut WebSocket, rc: &Rc<RefCell<WsInner>>) -> bool {
+        let mut ws_pin = Pin::new(ws);
+        poll_fn(|cx| {
+            if rc.borrow().closed {
+                return Poll::Ready(false);
+            }
+            match ws_pin.as_ref().state() {
+                State::Open => Poll::Ready(true),
+                State::Closing | State::Closed => Poll::Ready(false),
+                State::Connecting => {
+                    rc.borrow_mut().outbound_waker = Some(cx.waker().clone());
+                    // Poll Stream first to register close/error receiver waker and catch immediate failure.
+                    match ws_pin.as_mut().poll_next(cx) {
+                        Poll::Ready(Some(Err(_)) | None) => return Poll::Ready(false),
+                        Poll::Ready(Some(Ok(_))) => {
+                            return Poll::Ready(matches!(ws_pin.as_ref().state(), State::Open));
+                        }
+                        Poll::Pending => {}
+                    }
+                    // Poll Sink to register `open_callback` waker on gloo-net WebSocket.
+                    if let Poll::Ready(Err(_)) = ws_pin.as_mut().poll_ready(cx) {
+                        return Poll::Ready(false);
+                    }
+                    match ws_pin.as_ref().state() {
+                        State::Open => Poll::Ready(true),
+                        State::Connecting => Poll::Pending,
+                        State::Closing | State::Closed => Poll::Ready(false),
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    async fn run_ws_session(rc: &Rc<RefCell<WsInner>>, mut ws: WebSocket) -> bool {
+        if !await_ws_open(&mut ws, rc).await {
+            return false;
+        }
+        let (mut tx, mut rx) = ws.split();
+
+        let (init_raw, sub_frames, is_reconnect, watched_copy, on_notif, on_reconnect) = {
+            let mut st = rc.borrow_mut();
+            if st.closed {
+                return false;
+            }
+            st.outbound.clear();
+            let init_id = next_rpc_id(&mut st.next_id);
+            let init_frame = json!({
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "client_name": "yunta-web",
+                    "client_version": env!("CARGO_PKG_VERSION"),
+                    "surface": "web"
+                }
+            });
+            let init_raw = serde_json::to_string(&init_frame).unwrap_or_default();
+            let topics = st.topics.clone();
+            let watched = st.watched_run.clone();
+            let watched_since = watched
+                .as_deref()
+                .and_then(|id| st.last_revisions.get(id).copied());
+            let mut sub_frames = Vec::new();
+            for topic in topics {
+                let id = next_rpc_id(&mut st.next_id);
+                if let Some(raw) = encode_topic_frame("subscribe", id, &topic, None) {
+                    sub_frames.push(raw);
+                }
+            }
+            if let Some(ref rid) = watched {
+                let id_r = next_rpc_id(&mut st.next_id);
+                if let Some(raw) =
+                    encode_topic_frame("subscribe", id_r, &format!("run:{rid}"), watched_since)
+                {
+                    sub_frames.push(raw);
+                }
+                let id_v = next_rpc_id(&mut st.next_id);
+                if let Some(raw) =
+                    encode_topic_frame("subscribe", id_v, &format!("run:{rid}/voice"), None)
+                {
+                    sub_frames.push(raw);
+                }
+            }
+            let reconnected = st.connected_once;
+            (
+                init_raw,
+                sub_frames,
+                reconnected,
+                watched,
+                Rc::clone(&st.on_notif),
+                Rc::clone(&st.on_reconnect),
+            )
         };
-        let Some(win) = web_sys::window() else {
-            return;
-        };
+
+        if tx.send(Message::Text(init_raw)).await.is_err() {
+            return false;
+        }
+        for frame in sub_frames {
+            if tx.send(Message::Text(frame)).await.is_err() {
+                return false;
+            }
+        }
+        rc.borrow_mut().connected_once = true;
+        if is_reconnect {
+            on_reconnect(watched_copy);
+        }
+
+        loop {
+            let next_in = rx.next();
+            let next_out = next_outbound_frame(rc);
+            pin_mut!(next_in, next_out);
+            match select(next_in, next_out).await {
+                Either::Left((Some(Ok(Message::Text(text))), _)) => {
+                    if let Ok(RpcFrame::Notification(notif)) = parse_frame(text.as_bytes()) {
+                        on_notif(notif);
+                        wake_surco_web();
+                    }
+                }
+                Either::Left((Some(Ok(Message::Bytes(_))), _)) => {}
+                Either::Left((Some(Err(_)) | None, _)) => break,
+                Either::Right((Some(frame), _)) => {
+                    if tx.send(Message::Text(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Either::Right((None, _)) => {
+                    // best-effort: close socket cleanly before exiting loop on handle drop.
+                    let _ = tx.close().await;
+                    break;
+                }
+            }
+        }
+        true
+    }
+
+    async fn next_outbound_frame(rc: &Rc<RefCell<WsInner>>) -> Option<String> {
+        poll_fn(|cx| {
+            let mut st = rc.borrow_mut();
+            if st.closed {
+                return Poll::Ready(None);
+            }
+            if let Some(frame) = st.outbound.pop_front() {
+                Poll::Ready(Some(frame))
+            } else {
+                st.outbound_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    async fn wait_until_closed(rc: &Rc<RefCell<WsInner>>) {
+        poll_fn(|cx| {
+            let mut st = rc.borrow_mut();
+            if st.closed {
+                Poll::Ready(())
+            } else {
+                st.outbound_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn current_window_ws_url() -> Option<String> {
+        let win = web_sys::window()?;
         let loc = win.location();
         let proto = loc.protocol().unwrap_or_else(|_| "http:".to_string());
         let host = loc.host().unwrap_or_default();
         if host.is_empty() {
-            return;
+            return None;
         }
-        let ws_url = build_ws_url(&proto, &host);
-        let Ok(ws) = WebSocket::new(&ws_url) else {
-            return;
-        };
-
-        let weak_open = Weak::clone(&weak);
-        let onopen = Closure::<dyn FnMut()>::new(move || {
-            let Some(rc) = weak_open.upgrade() else {
-                return;
-            };
-            let (is_reconnect, watched_copy, on_reconnect_cb) = {
-                let mut st = rc.borrow_mut();
-                let reconnected = st.connected_once;
-                st.connected_once = true;
-                st.reconnect_attempts = 0;
-                let init_id = st.next_id;
-                st.next_id = st.next_id.saturating_add(1);
-                let topics = st.topics.clone();
-                let watched = st.watched_run.clone();
-                let watched_since = watched
-                    .as_deref()
-                    .and_then(|id| st.last_revisions.get(id).copied());
-                let mut sub_frames: Vec<(u64, String, Option<u64>)> = Vec::new();
-                for topic in topics {
-                    let id = st.next_id;
-                    st.next_id = st.next_id.saturating_add(1);
-                    sub_frames.push((id, topic, None));
-                }
-                if let Some(ref rid) = watched {
-                    let id_r = st.next_id;
-                    st.next_id = st.next_id.saturating_add(1);
-                    sub_frames.push((id_r, format!("run:{rid}"), watched_since));
-                    let id_v = st.next_id;
-                    st.next_id = st.next_id.saturating_add(1);
-                    sub_frames.push((id_v, format!("run:{rid}/voice"), None));
-                }
-                if let Some(sock) = st.ws.as_ref() {
-                    let init_frame = json!({
-                        "jsonrpc": "2.0",
-                        "id": init_id,
-                        "method": "initialize",
-                        "params": {
-                            "protocol_version": PROTOCOL_VERSION,
-                            "client_name": "yunta-web",
-                            "client_version": env!("CARGO_PKG_VERSION"),
-                            "surface": "web"
-                        }
-                    });
-                    if let Ok(raw) = serde_json::to_string(&init_frame) {
-                        // best-effort: transmit initialize handshake on WebSocket open.
-                        let _ = sock.send_with_str(&raw);
-                    }
-                    for (id, topic, since_rev) in sub_frames {
-                        send_topic_frame(sock, "subscribe", id, &topic, since_rev);
-                    }
-                }
-                (reconnected, watched, Rc::clone(&st.on_reconnect))
-            };
-            if is_reconnect {
-                on_reconnect_cb(watched_copy);
-            }
-        });
-
-        let on_notif = Rc::clone(&inner_rc.borrow().on_notif);
-        let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
-            let Some(text) = ev.data().as_string() else {
-                return;
-            };
-            if let Ok(RpcFrame::Notification(notif)) = parse_frame(text.as_bytes()) {
-                on_notif(notif);
-                wake_surco_web();
-            }
-        });
-
-        let weak_close = Weak::clone(&weak);
-        let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |_ev: CloseEvent| {
-            let Some(rc) = weak_close.upgrade() else {
-                return;
-            };
-            let delay = {
-                let mut st = rc.borrow_mut();
-                st.ws = None;
-                if st.reconnect_attempts >= MAX_WS_RECONNECT_ATTEMPTS {
-                    return;
-                }
-                st.reconnect_attempts = st.reconnect_attempts.saturating_add(1);
-                ws_reconnect_delay_ms(st.reconnect_attempts)
-            };
-            if let Some(w) = web_sys::window() {
-                let weak_retry = Weak::clone(&weak_close);
-                let retry_cb = Closure::once_into_js(move || {
-                    open_socket(weak_retry);
-                });
-                // best-effort: schedule bounded reconnect after transient socket close.
-                let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(
-                    retry_cb.unchecked_ref(),
-                    i32::try_from(delay).unwrap_or(1_000),
-                );
-            }
-        });
-
-        let onerror = Closure::<dyn FnMut(ErrorEvent)>::new(move |_ev: ErrorEvent| {});
-
-        ws.set_onopen(Some(onopen.as_ref().unchecked_ref()));
-        ws.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
-        ws.set_onclose(Some(onclose.as_ref().unchecked_ref()));
-        ws.set_onerror(Some(onerror.as_ref().unchecked_ref()));
-
-        let mut st = inner_rc.borrow_mut();
-        st.ws = Some(ws);
-        st._onopen = Some(onopen);
-        st._onmessage = Some(onmessage);
-        st._onclose = Some(onclose);
-        st._onerror = Some(onerror);
+        Some(build_ws_url(&proto, &host))
     }
 
-    fn send_topic_frame(
-        ws: &WebSocket,
+    fn next_rpc_id(counter: &mut u64) -> u64 {
+        let id = *counter;
+        *counter = counter.saturating_add(1);
+        id
+    }
+
+    fn encode_topic_frame(
         method: &str,
         id: u64,
         topic: &str,
         since_revision: Option<u64>,
-    ) {
+    ) -> Option<String> {
         let mut params = json!({ "topic": topic });
         if let (Some(rev), Some(map)) = (since_revision, params.as_object_mut()) {
             map.insert("since_revision".to_string(), json!(rev));
@@ -627,10 +616,7 @@ mod runtime {
             "method": method,
             "params": params
         });
-        if let Ok(raw) = serde_json::to_string(&frame) {
-            // best-effort: send JSON-RPC subscription control frame over open WebSocket.
-            let _ = ws.send_with_str(&raw);
-        }
+        serde_json::to_string(&frame).ok()
     }
 }
 
@@ -675,9 +661,27 @@ mod tests {
             build_ws_url("https:", "yunta.example"),
             "wss://yunta.example/ws"
         );
+        assert_eq!(build_ws_url("https:", "[::1]:8443/"), "wss://[::1]:8443/ws");
         assert_eq!(ws_reconnect_delay_ms(1), 500);
         assert_eq!(ws_reconnect_delay_ms(2), 1_000);
         assert_eq!(ws_reconnect_delay_ms(5), 8_000);
         assert_eq!(ws_reconnect_delay_ms(10), 10_000);
+
+        let jittered: Vec<Duration> = ws_reconnect_backoff(true).collect();
+        assert_eq!(
+            jittered.len(),
+            usize::try_from(MAX_WS_RECONNECT_ATTEMPTS).unwrap_or(10)
+        );
+        for d in jittered {
+            assert!(
+                d >= Duration::from_millis(u64::from(WS_RECONNECT_BASE_MS)),
+                "jittered delay below min: {d:?}"
+            );
+            // backon adds jitter in (0, current_delay) up to max_delay * 2 ceiling.
+            assert!(
+                d <= Duration::from_millis(u64::from(WS_RECONNECT_MAX_MS) * 2),
+                "jittered delay exceeded upper bound: {d:?}"
+            );
+        }
     }
 }

@@ -16,6 +16,7 @@ use yunta_protocol::methods::{KnowledgeSearchHit, MergeQueueStatusView, PolicySt
 use yunta_protocol::views::RunView;
 
 use crate::controls::{ActionBar, ActionButton, NamedField, NamedTextArea, PickItem, PickList};
+use crate::fuzzy::fuzzy_rank;
 
 /// Maximum immediate waiting decisions surfaced on `Today` (Layer 1 Glance).
 pub const MAX_TODAY_DECISIONS: usize = 3;
@@ -196,31 +197,30 @@ pub fn render_today_doc(runs: &[RunView], selected_idx: usize) -> Doc {
     doc
 }
 
-/// Filters `runs` for the `Work` destination matching workflow name, run id,
-/// run status label (`running`, `waiting`, `stopped`, `finished`, `closed`), or request text.
+/// Filters and fuzzy-ranks `runs` for the `Work` destination matching workflow name, run id,
+/// run status label (`running`, `waiting`, `stopped`, `finished`, `closed`), or request text
+/// using `nucleo-matcher` (preserving canonical order on an empty filter).
 #[must_use]
 pub fn filter_work_runs<'a>(runs: &'a [RunView], filter: &str) -> Vec<&'a RunView> {
-    let query = filter.trim().to_ascii_lowercase();
-    runs.iter()
-        .filter(|r| {
-            if query.is_empty() {
-                return true;
-            }
-            let status_s = match r.status {
-                RunStatus::Running => "running",
-                RunStatus::Waiting => "waiting",
-                RunStatus::Stopped => "stopped",
-                RunStatus::Finished => "finished",
-                RunStatus::Closed => "closed",
-            };
-            r.workflow.as_str().to_ascii_lowercase().contains(&query)
-                || r.id.as_str().to_ascii_lowercase().contains(&query)
-                || status_s.contains(&query)
-                || r.request
-                    .as_deref()
-                    .is_some_and(|req| req.to_ascii_lowercase().contains(&query))
-        })
-        .collect()
+    let refs: Vec<&'a RunView> = runs.iter().collect();
+    fuzzy_rank(refs, filter, |r| {
+        let status_s = match r.status {
+            RunStatus::Running => "running",
+            RunStatus::Waiting => "waiting",
+            RunStatus::Stopped => "stopped",
+            RunStatus::Finished => "finished",
+            RunStatus::Closed => "closed",
+        };
+        let mut fields = vec![
+            r.workflow.as_str().to_string(),
+            r.id.as_str().to_string(),
+            status_s.to_string(),
+        ];
+        if let Some(req) = &r.request {
+            fields.push(req.clone());
+        }
+        fields
+    })
 }
 
 /// Renders the `Work` destination: filterable selectable runs list, checkpoint recovery

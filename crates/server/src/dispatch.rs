@@ -563,10 +563,13 @@ impl Dispatcher {
         }
     }
 
-    /// Appends one daemon diagnostic log line after applying the active secret redactor.
+    /// Appends one daemon diagnostic log line after applying the active secret redactor,
+    /// emitting it via `tracing` (written as JSON Lines to `<data_dir>/logs/daemon.log*` when
+    /// daemon logging is active) and retaining a bounded tail for `daemon.diagnose`.
     pub fn append_log(&self, line: &str) {
         let redactor = self.redactor();
         let clean = redactor.redact(line);
+        tracing::info!(target: "yunta_daemon", message = %clean);
         if let Ok(mut log) = self.daemon_log.lock() {
             if log.len() >= MAX_DIAGNOSE_LOG_LINES {
                 log.remove(0);
@@ -585,35 +588,60 @@ impl Dispatcher {
         SecretRedactor::with_patterns(vals, &patterns)
     }
 
-    /// Renders an OpenMetrics 0.0.4 text snapshot for `GET /metrics`.
+    /// Renders a valid OpenMetrics 1.0 exposition snapshot via `prometheus-client` for `GET /metrics`.
     #[must_use]
     pub fn render_openmetrics(&self) -> String {
-        let runs = self.engine.list_runs().unwrap_or_default();
-        let live = runs
-            .iter()
-            .filter(|r| r.status == RunStatus::Running)
-            .count();
-        let waiting = runs
-            .iter()
-            .filter(|r| r.status == RunStatus::Waiting)
-            .count();
+        use prometheus_client::metrics::counter::Counter;
+        use prometheus_client::metrics::gauge::Gauge;
+        use prometheus_client::registry::Registry;
+
+        let (live, waiting) = self.engine.run_status_counts();
         let total_reqs = self.requests_total.load(Ordering::Relaxed);
         let failed_wh = self.outbox.total_failed_deliveries();
-        format!(
-            "# HELP yunta_rpc_requests_total Total JSON-RPC requests handled.\n\
-             # TYPE yunta_rpc_requests_total counter\n\
-             yunta_rpc_requests_total {total_reqs}\n\
-             # HELP yunta_runs_active Active running workflow runs.\n\
-             # TYPE yunta_runs_active gauge\n\
-             yunta_runs_active {live}\n\
-             # HELP yunta_runs_waiting Workflow runs waiting on decisions.\n\
-             # TYPE yunta_runs_waiting gauge\n\
-             yunta_runs_waiting {waiting}\n\
-             # HELP yunta_webhook_failed_deliveries_total Dead-lettered webhook deliveries.\n\
-             # TYPE yunta_webhook_failed_deliveries_total counter\n\
-             yunta_webhook_failed_deliveries_total {failed_wh}\n\
-             # EOF\n"
-        )
+
+        let mut registry = Registry::default();
+
+        let reqs = Counter::<u64>::default();
+        reqs.inc_by(total_reqs);
+        registry.register(
+            "yunta_rpc_requests",
+            "Total JSON-RPC requests handled",
+            reqs,
+        );
+
+        let active_gauge = Gauge::<i64>::default();
+        active_gauge.set(i64::try_from(live).unwrap_or(i64::MAX));
+        registry.register(
+            "yunta_runs_active",
+            "Active running workflow runs",
+            active_gauge,
+        );
+
+        let waiting_gauge = Gauge::<i64>::default();
+        waiting_gauge.set(i64::try_from(waiting).unwrap_or(i64::MAX));
+        registry.register(
+            "yunta_runs_waiting",
+            "Workflow runs waiting on decisions",
+            waiting_gauge,
+        );
+
+        let failed_counter = Counter::<u64>::default();
+        failed_counter.inc_by(failed_wh);
+        registry.register(
+            "yunta_webhook_failed_deliveries",
+            "Dead-lettered webhook deliveries",
+            failed_counter,
+        );
+
+        let active_policy = self.policy.active_policy();
+        if let Ok(summary) = self.engine.metrics_summary(active_policy.as_ref()) {
+            yunta_engine::engine::Engine::register_factory_openmetrics(&mut registry, &summary);
+        }
+
+        let mut out = String::new();
+        // best-effort: encoding into an in-memory String cannot fail I/O.
+        let _ = prometheus_client::encoding::text::encode(&mut out, &registry);
+        out
     }
 
     /// Subscribes to server-wide subscription notifications.
@@ -1682,11 +1710,23 @@ impl Dispatcher {
                         .unwrap_or_else(|_| "unavailable".to_string());
                 let raw_cfg = self.engine.raw_config_text();
                 let config_redacted = redactor.redact(&raw_cfg);
-                let daemon_log_tail: Vec<String> = self
-                    .daemon_log
-                    .lock()
-                    .map(|g| g.iter().map(|line| redactor.redact(line)).collect())
-                    .unwrap_or_default();
+                // Prefer structured daily rolling JSON logs under `<data_dir>/logs/daemon.log*`
+                // so `daemon.diagnose` captures all `tracing` records and prior-process entries;
+                // fall back to in-memory `daemon_log` when no rolling file exists (e.g. unit tests).
+                let mut daemon_log_tail: Vec<String> = crate::logging::read_recent_log_lines(
+                    self.engine.data_dir(),
+                    MAX_DIAGNOSE_LOG_LINES,
+                )
+                .into_iter()
+                .map(|line| redactor.redact(&line))
+                .collect();
+                if daemon_log_tail.is_empty() {
+                    daemon_log_tail = self
+                        .daemon_log
+                        .lock()
+                        .map(|g| g.iter().map(|line| redactor.redact(line)).collect())
+                        .unwrap_or_default();
+                }
                 let run_event_kinds = if let Some(run_id) = p.run_id {
                     self.engine
                         .events_for_run(&run_id)?

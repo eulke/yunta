@@ -15,6 +15,7 @@ use surco_core::{Doc, Route, Stroke, Tone};
 use yunta_protocol::views::RunView;
 
 use crate::controls::{ActionBar, ActionButton, NamedField, PickItem, PickList};
+use crate::fuzzy::fuzzy_rank;
 
 /// One selectable daemon target surfaced in the desktop title-bar daemon switcher popover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,21 +255,18 @@ pub fn render_desktop_chrome(
 
 /// Returns the filtered ordered session/run ids shown in the `Cmd+K` switcher so both
 /// rendering and indexed pick resolution (`desktop-session-{idx}`) agree identically.
+///
+/// Preserves canonical ordering when `query` is empty and ranks non-empty queries with
+/// `nucleo-matcher` fuzzy scoring.
 #[must_use]
 pub fn switcher_session_targets(
     desktop: &DesktopContinuityState,
     runs: &[RunView],
     query: &str,
 ) -> Vec<String> {
-    let q = query.trim().to_ascii_lowercase();
-    let mut out = Vec::new();
+    let mut candidates: Vec<(String, Vec<String>)> = Vec::new();
     for (sid, focus) in &desktop.sessions {
-        if q.is_empty()
-            || sid.to_ascii_lowercase().contains(&q)
-            || focus.worktree_label.to_ascii_lowercase().contains(&q)
-        {
-            out.push(sid.clone());
-        }
+        candidates.push((sid.clone(), vec![sid.clone(), focus.worktree_label.clone()]));
     }
     for run in runs {
         let sid = run.id.as_str();
@@ -276,17 +274,16 @@ pub fn switcher_session_targets(
             continue;
         }
         let title = format!("Run: {} ({})", run.workflow, sid);
-        if q.is_empty()
-            || title.to_ascii_lowercase().contains(&q)
-            || run
-                .branch
-                .as_deref()
-                .is_some_and(|b| b.to_ascii_lowercase().contains(&q))
-        {
-            out.push(sid.to_string());
+        let mut fields = vec![sid.to_string(), run.workflow.as_str().to_string(), title];
+        if let Some(branch) = &run.branch {
+            fields.push(branch.clone());
         }
+        candidates.push((sid.to_string(), fields));
     }
-    out
+    fuzzy_rank(candidates, query, |(_, fields)| fields.clone())
+        .into_iter()
+        .map(|(sid, _)| sid)
+        .collect()
 }
 
 /// Returns the complete ordered `Cmd+K` switcher candidate list (matching sessions/runs first,
@@ -299,7 +296,6 @@ pub fn switcher_targets(
     query: &str,
     metrics_allowed: bool,
 ) -> Vec<SwitcherTarget> {
-    let q = query.trim().to_ascii_lowercase();
     let mut targets: Vec<SwitcherTarget> = switcher_session_targets(desktop, runs, query)
         .into_iter()
         .map(SwitcherTarget::Session)
@@ -343,20 +339,19 @@ pub fn switcher_targets(
             true,
         ),
     ];
-    for &(part_id, label, route, allowed) in destinations {
-        if !allowed {
-            continue;
-        }
-        if q.is_empty()
-            || label.to_ascii_lowercase().contains(&q)
-            || route.to_ascii_lowercase().contains(&q)
-        {
-            targets.push(SwitcherTarget::Destination {
-                part_id,
-                label,
-                route,
-            });
-        }
+    let allowed_dests: Vec<(&'static str, &'static str, &'static str)> = destinations
+        .iter()
+        .filter(|&&(_, _, _, allowed)| allowed)
+        .map(|&(part_id, label, route, _)| (part_id, label, route))
+        .collect();
+    for (part_id, label, route) in fuzzy_rank(allowed_dests, query, |&(_, label, route)| {
+        vec![label.to_string(), route.to_string()]
+    }) {
+        targets.push(SwitcherTarget::Destination {
+            part_id,
+            label,
+            route,
+        });
     }
     targets
 }

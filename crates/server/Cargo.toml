@@ -9,20 +9,28 @@ description = "Local Unix-socket JSON-RPC 2.0 daemon, method dispatcher, in-memo
 
 [dependencies]
 axum.workspace = true
-backon.workspace = true
+axum-extra.workspace = true
+axum-server.workspace = true
+backon = { workspace = true, features = ["tokio-sleep"] }
 base64.workspace = true
 bytes.workspace = true
 const-hex.workspace = true
+cookie.workspace = true
 croner.workspace = true
+eventsource-stream.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+governor.workspace = true
 hmac.workspace = true
 http.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+ipnet.workspace = true
 jiff.workspace = true
 jsonwebtoken.workspace = true
+lol_html.workspace = true
+mime_guess.workspace = true
+prometheus-client.workspace = true
 reqwest.workspace = true
+rust-embed.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -30,11 +38,12 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls.workspace = true
 tokio-util.workspace = true
-tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
 url.workspace = true
 zeroize.workspace = true
 yunta-domain.workspace = true
@@ -49,6 +58,7 @@ yunta-workspace.workspace = true
 [dev-dependencies]
 aws-lc-rs.workspace = true
 rcgen.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 yunta-client = { workspace = true, features = ["socket", "https"] }
 yunta-testkit.workspace = true

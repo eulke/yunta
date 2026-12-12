@@ -8,10 +8,15 @@ publish = false
 description = "Host-independent Surco interactive application for Yunta across terminal, web, and desktop."
 
 [dependencies]
+matchit.workspace = true
+nucleo-matcher.workspace = true
+percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 surco-core.workspace = true
 surco-tokens.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
 yunta-client.workspace = true
 yunta-domain.workspace = true
 yunta-protocol.workspace = true

@@ -375,6 +375,27 @@ impl PolicyKeyPair {
         *self.pair.pk
     }
 
+    /// Encodes the Ed25519 private signing seed as a 48-byte RFC 8410 PKCS#8 DER
+    /// `PrivateKeyInfo` structure suitable for standard JWT encoders.
+    #[must_use]
+    pub fn ed25519_pkcs8_der(&self) -> [u8; 48] {
+        /// Fixed 16-byte RFC 8410 ASN.1 PKCS#8 prefix for a 32-byte Ed25519 private seed.
+        const ED25519_PKCS8_PREFIX: [u8; 16] = [
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        /// Total byte length of an RFC 8410 PKCS#8 Ed25519 private key (16-byte header + 32-byte seed).
+        const ED25519_PKCS8_LEN: usize = 48;
+        let mut der = [0u8; ED25519_PKCS8_LEN];
+        if let Some(head) = der.get_mut(..ED25519_PKCS8_PREFIX.len()) {
+            head.copy_from_slice(&ED25519_PKCS8_PREFIX);
+        }
+        if let Some(tail) = der.get_mut(ED25519_PKCS8_PREFIX.len()..) {
+            tail.copy_from_slice(self.pair.sk.seed().as_ref());
+        }
+        der
+    }
+
     /// Returns lowercase hex encoding of the Ed25519 public key.
     #[must_use]
     pub fn public_key_hex(&self) -> String {

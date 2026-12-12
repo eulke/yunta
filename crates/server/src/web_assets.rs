@@ -1,22 +1,19 @@
-//! Embedded and on-disk WebAssembly workspace asset loader plus strict
-//! Content-Security-Policy header and HTML rewriting for local and remote web hosts.
+//! Embedded (`rust-embed`) and on-disk WebAssembly workspace asset loader,
+//! MIME detection (`mime_guess`), and HTML5 Content-Security-Policy rewriting (`lol_html`)
+//! for local and remote web hosts.
 
 use std::path::{Path, PathBuf};
 
-/// Compile-time embedded `target/web-dist/` asset bundle.
-pub struct EmbeddedWebBundle {
-    pub index_html: &'static [u8],
-    pub boot_js: &'static [u8],
-    pub surco_css: &'static [u8],
-    pub pkg_js: &'static [u8],
-    pub pkg_wasm: &'static [u8],
-}
+use lol_html::{element, rewrite_str, RewriteStrSettings};
+use rust_embed::RustEmbed;
 
-include!(concat!(env!("OUT_DIR"), "/embedded_web_assets.rs"));
+#[derive(RustEmbed)]
+#[folder = "$YUNTA_EMBED_WEB_DIR"]
+struct EmbeddedWebDist;
 
 /// Static asset resolved for an HTTP GET request.
 pub struct ResolvedWebAsset {
-    pub content_type: &'static str,
+    pub content_type: String,
     pub bytes: Vec<u8>,
 }
 
@@ -46,7 +43,7 @@ pub fn build_web_csp(host: Option<&str>, tls: bool) -> String {
 
 /// Resolves the root HTML page (`index.html`), rewriting relative asset links to
 /// root-relative paths (`/surco.css`, `/boot.js`) and injecting `csp` into any
-/// `<meta http-equiv="Content-Security-Policy">` tag so deep routes reload cleanly.
+/// `<meta http-equiv="Content-Security-Policy">` tag via `lol_html` so deep routes reload cleanly.
 #[must_use]
 pub fn load_index_html(csp: &str) -> Vec<u8> {
     let raw = load_raw_asset("index.html");
@@ -67,11 +64,11 @@ pub fn load_index_html(csp: &str) -> Vec<u8> {
 /// `/pkg/yunta_web_bg.wasm`) from the embedded bundle or on-disk `target/web-dist/`.
 #[must_use]
 pub fn load_static_asset(clean_path: &str) -> Option<ResolvedWebAsset> {
-    let (rel, content_type) = match clean_path {
-        "/boot.js" => ("boot.js", "application/javascript; charset=utf-8"),
-        "/surco.css" => ("surco.css", "text/css; charset=utf-8"),
-        "/pkg/yunta_web.js" => ("pkg/yunta_web.js", "application/javascript; charset=utf-8"),
-        "/pkg/yunta_web_bg.wasm" => ("pkg/yunta_web_bg.wasm", "application/wasm"),
+    let rel = match clean_path {
+        "/boot.js" => "boot.js",
+        "/surco.css" => "surco.css",
+        "/pkg/yunta_web.js" => "pkg/yunta_web.js",
+        "/pkg/yunta_web_bg.wasm" => "pkg/yunta_web_bg.wasm",
         _ => return None,
     };
     let mut bytes = load_raw_asset(rel)?;
@@ -80,7 +77,7 @@ pub fn load_static_asset(clean_path: &str) -> Option<ResolvedWebAsset> {
         bytes = text.replace("./pkg/", "/pkg/").into_bytes();
     }
     Some(ResolvedWebAsset {
-        content_type,
+        content_type: content_type_for_path(rel),
         bytes,
     })
 }
@@ -122,45 +119,56 @@ pub fn sanitize_next_path(raw: Option<&str>) -> String {
     candidate.to_string()
 }
 
-fn rewrite_index_html(html: &str, csp: &str) -> String {
-    let mut out = html
-        .replace("href=\"./surco.css\"", "href=\"/surco.css\"")
-        .replace("src=\"./boot.js\"", "src=\"/boot.js\"");
-    let marker = "<meta http-equiv=\"Content-Security-Policy\" content=\"";
-    if let Some(start) = out.find(marker) {
-        let content_start = start + marker.len();
-        if let Some(rel_end) = out.get(content_start..).and_then(|s| s.find('"')) {
-            let content_end = content_start + rel_end;
-            let mut replaced = String::with_capacity(out.len() + csp.len());
-            replaced.push_str(out.get(..content_start).unwrap_or_default());
-            replaced.push_str(csp);
-            replaced.push_str(out.get(content_end..).unwrap_or_default());
-            out = replaced;
-        }
+fn content_type_for_path(rel: &str) -> String {
+    let mime = mime_guess::from_path(rel).first_or_octet_stream();
+    let essence = mime.essence_str();
+    if essence.starts_with("text/") || essence == "application/javascript" {
+        format!("{essence}; charset=utf-8")
+    } else {
+        essence.to_string()
     }
-    out
+}
+
+fn rewrite_index_html(html: &str, csp: &str) -> String {
+    let settings = RewriteStrSettings::new()
+        .append_element_content_handler(element!("link[href]", |el| {
+            if let Some(href) = el.get_attribute("href") {
+                if let Some(rest) = href.strip_prefix("./") {
+                    el.set_attribute("href", &format!("/{rest}"))?;
+                }
+            }
+            Ok(())
+        }))
+        .append_element_content_handler(element!("script[src]", |el| {
+            if let Some(src) = el.get_attribute("src") {
+                if let Some(rest) = src.strip_prefix("./") {
+                    el.set_attribute("src", &format!("/{rest}"))?;
+                }
+            }
+            Ok(())
+        }))
+        .append_element_content_handler(element!("meta[http-equiv]", |el| {
+            if el
+                .get_attribute("http-equiv")
+                .is_some_and(|v| v.eq_ignore_ascii_case("content-security-policy"))
+            {
+                el.set_attribute("content", csp)?;
+            }
+            Ok(())
+        }));
+    rewrite_str(html, settings).unwrap_or_else(|_| html.to_string())
 }
 
 fn load_raw_asset(rel: &str) -> Option<Vec<u8>> {
-    // Precedence: explicit `YUNTA_WEB_DIST` env override -> compile-time embedded bundle -> on-disk `target/web-dist` dev fallback.
+    // Precedence: explicit `YUNTA_WEB_DIST` env override -> compile-time `rust-embed` bundle -> on-disk `target/web-dist` dev fallback.
     if let Ok(override_dir) = std::env::var("YUNTA_WEB_DIST") {
         let p = Path::new(&override_dir).join(rel);
         if let Ok(bytes) = std::fs::read(&p) {
             return Some(bytes);
         }
     }
-    if let Some(bundle) = EMBEDDED_WEB_ASSETS {
-        let slice = match rel {
-            "index.html" => Some(bundle.index_html),
-            "boot.js" => Some(bundle.boot_js),
-            "surco.css" => Some(bundle.surco_css),
-            "pkg/yunta_web.js" => Some(bundle.pkg_js),
-            "pkg/yunta_web_bg.wasm" => Some(bundle.pkg_wasm),
-            _ => None,
-        };
-        if let Some(bytes) = slice {
-            return Some(bytes.to_vec());
-        }
+    if let Some(embedded) = EmbeddedWebDist::get(rel) {
+        return Some(embedded.data.into_owned());
     }
     // Development fallback: check `<cwd>/target/web-dist` or `<exe-grandparent>/web-dist`.
     for candidate in dev_dist_candidates() {
@@ -211,11 +219,25 @@ mod tests {
 
     #[test]
     fn rewrite_index_html_updates_csp_and_root_relative_assets() {
-        let raw = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; connect-src 'self'\"><link href=\"./surco.css\"><script src=\"./boot.js\"></script>";
+        let raw = "<meta content=\"default-src 'none'\" http-equiv='content-security-policy'><link rel=\"stylesheet\" href=\"./surco.css\"><script type=\"module\" src='./boot.js'></script>";
         let csp = build_web_csp(Some("127.0.0.1:9999"), false);
         let rewritten = rewrite_index_html(raw, &csp);
         assert!(rewritten.contains("connect-src 'self' ws://127.0.0.1:9999"));
         assert!(rewritten.contains("href=\"/surco.css\""));
         assert!(rewritten.contains("src=\"/boot.js\""));
+    }
+
+    #[test]
+    fn content_type_for_path_uses_mime_guess_with_utf8_for_text_and_js() {
+        assert!(content_type_for_path("boot.js").contains("javascript"));
+        assert!(content_type_for_path("boot.js").ends_with("charset=utf-8"));
+        assert_eq!(
+            content_type_for_path("surco.css"),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            content_type_for_path("pkg/yunta_web_bg.wasm"),
+            "application/wasm"
+        );
     }
 }

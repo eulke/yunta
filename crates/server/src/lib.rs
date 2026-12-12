@@ -11,6 +11,7 @@
 //! - `dispatch`: [`dispatch::Dispatcher`] mapping every protocol method to `yunta-engine`.
 //! - `gateway`: Included key-through-gateway proxy, signed run tokens, and JWKS ([`gateway::GatewayState`]).
 //! - `http`: Local loopback web and remote HTTP/HTTPS (TLS 1.3 + optional mTLS) [`http::RemoteServer`] serving `/`, static assets, `/ws`, `/rpc`, `/healthz`, `/metrics`, `/.well-known/jwks.json`, `/.well-known/yunta-oidc`, and `/gateway/messages`.
+//! - `logging`: Structured JSON rolling daemon log setup via `tracing`, `tracing-subscriber`, and `tracing-appender`.
 //! - `oidc`: External OIDC discovery and JWKS JWT verifier (`RS256`, `ES256`, `EdDSA`) ([`oidc::OidcVerifier`]).
 //! - `outbox`: SQLite-backed outward public event stream and async HMAC-SHA256 HTTP webhook delivery worker ([`outbox::OutboxHub`]).
 //! - `policy`: Verified [`policy::PolicyManager`], SQLite-persisted signed policy bundles, UTC spend ceilings, and rate limits.
@@ -26,6 +27,7 @@ pub mod cron;
 pub mod dispatch;
 pub mod gateway;
 pub mod http;
+pub mod logging;
 pub mod oidc;
 pub mod outbox;
 pub mod policy;

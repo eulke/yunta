@@ -153,7 +153,7 @@ impl YuntaApp {
                     Step::handled()
                 }
                 Stroke::Backspace => {
-                    self.live_session.draft.pop();
+                    crate::text_edit::pop_last_grapheme(&mut self.live_session.draft);
                     Step::handled()
                 }
                 Stroke::Char(c) => {

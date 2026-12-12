@@ -7,6 +7,9 @@
 //! - `editor`: Visual and keyboard workflow editor ([`editor::WorkflowEditorState`]) over span-preserving YAML edits.
 //! - `workspace_views`: 3-layer calm workspace destinations (`Today`, `Work`, `Health`, `Knowledge`, 3-scope `Settings`) and evidence drawer state.
 //! - `desktop_state`: `Posture::Desktop` single-foreground session continuity, drawer focus restoration, non-destructive notification routing, and file handoff.
+//! - `fuzzy`: Fuzzy search ranking over `nucleo-matcher` for `Cmd+K` and `Work` filtering.
+//! - `router`: Unified `matchit` + `url` + `percent-encoding` URL route parser and matcher.
+//! - `text_edit`: Grapheme-safe text input helpers over `unicode-segmentation`.
 //! - `app`: [`app::YuntaApp`] implementing [`surco_core::App`] across Terminal, Web, and Desktop postures.
 //! - `stories`: Seeded [`stories::ScreenStory`] catalog for guards, golden matrix checks, and frame benchmarks.
 
@@ -14,9 +17,12 @@ pub mod app;
 pub mod controls;
 pub mod desktop_state;
 pub mod editor;
+pub mod fuzzy;
 pub mod intent;
 pub mod plan_review;
+pub mod router;
 pub mod stories;
+pub mod text_edit;
 pub mod workspace_views;
 
 #[cfg(test)]
@@ -2039,5 +2045,60 @@ mod tests {
             app.restore_focus_part.as_deref(),
             Some(remote_origin.as_str())
         );
+    }
+
+    #[test]
+    fn route_navigation_clears_pending_open_run_backfills_decision_run_and_handles_grapheme_paste()
+    {
+        let mut app = YuntaApp::new_web();
+        let sample_dec = yunta_render::stories::sample_plan_review_decision();
+        let mut sample_run = seeded_app().runs.into_iter().next().unwrap();
+        sample_run.id = sample_dec.run.clone();
+        app.update(Input::News(News::RunsLoaded(vec![sample_run.clone()])));
+
+        // Navigating to /runs/<id> sets pending_open_run; navigating to /work?filter= clears it.
+        app.update(Input::Navigate(surco_core::Route::push(format!(
+            "/runs/{}",
+            sample_run.id
+        ))));
+        assert_eq!(app.screen, ScreenId::RunMap);
+        app.update(Input::Navigate(surco_core::Route::push(
+            "/work/?filter=pay+api",
+        )));
+        assert_eq!(app.screen, ScreenId::Work);
+        assert_eq!(app.work_filter, "pay api");
+        // Late RunLoaded for the previously requested run must NOT jump back to RunMap.
+        app.update(Input::News(News::RunLoaded(sample_run.clone())));
+        assert_eq!(app.screen, ScreenId::Work);
+
+        // Navigating to /settings?scope=project selects the Project tab cleanly.
+        app.update(Input::Navigate(surco_core::Route::push(
+            "/settings?scope=project",
+        )));
+        assert_eq!(app.screen, ScreenId::Settings);
+        assert_eq!(
+            app.settings_scope,
+            crate::workspace_views::SettingsScope::Project
+        );
+
+        // News::DecisionLoaded backfills active_run from runs when active_run is None.
+        app.active_run = None;
+        app.update(Input::News(News::DecisionLoaded(sample_dec.clone())));
+        assert_eq!(
+            app.active_run.as_ref().map(|r| &r.id),
+            Some(&sample_dec.run)
+        );
+
+        // Paste + grapheme-safe Backspace in LiveSession draft removes full ZWJ emoji atomically.
+        app.screen = ScreenId::LiveSession;
+        app.live_session.typing = true;
+        assert!(
+            app.update(Input::Paste(
+                "hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".into()
+            ))
+            .handled
+        );
+        assert!(app.update(Input::Key(Stroke::Backspace)).handled);
+        assert_eq!(app.live_session.draft, "hi ");
     }
 }

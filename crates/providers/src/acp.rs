@@ -325,17 +325,8 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let shutdown_tx_arc = Arc::new(Mutex::new(Some(shutdown_tx)));
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-
-    let mut wd_handle = spawn_session_watchdog(
-        spec.session_id.clone(),
-        spec.confinement.limits.clone(),
-        activity.clone(),
-        writer.clone(),
-        Some(Arc::clone(&shutdown_tx_arc)),
-        Arc::clone(&child_arc),
-        Arc::clone(&terminal_emitted_arc),
-        tx.clone(),
-    );
+    let wd_slot: Arc<Mutex<Option<Option<yunta_sandbox::process::WatchdogHandle>>>> =
+        Arc::new(Mutex::new(Some(None)));
 
     let stderr_handle = spawn_stderr_tail_task(stderr);
 
@@ -408,6 +399,7 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
     let framing_error_bg = Arc::clone(&framing_error_arc);
+    let wd_slot_bg = Arc::clone(&wd_slot);
     let redactor_bg = spec.redactor.clone();
     let tx_bg = tx.clone();
 
@@ -479,7 +471,11 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
             })
             .await;
 
-        wd_handle.stop();
+        if let Ok(mut slot) = wd_slot_bg.lock() {
+            if let Some(Some(mut h)) = slot.take() {
+                h.stop();
+            }
+        }
 
         let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
         let framing_err = framing_error_bg
@@ -658,6 +654,24 @@ async fn open_acp(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     if let Ok(mut guard) = session_id_arc.lock() {
         *guard = Some(session_id);
+    }
+
+    // Arm the resource/idle watchdog only after startup handshake finishes so
+    // an aggressive `limits.idle` never kills `initialize` under CPU contention.
+    activity.touch();
+    if let Ok(mut slot) = wd_slot.lock() {
+        if let Some(entry) = slot.as_mut() {
+            *entry = Some(spawn_session_watchdog(
+                spec.session_id.clone(),
+                spec.confinement.limits.clone(),
+                activity.clone(),
+                writer.clone(),
+                Some(Arc::clone(&shutdown_tx_arc)),
+                Arc::clone(&child_arc),
+                Arc::clone(&terminal_emitted_arc),
+                tx.clone(),
+            ));
+        }
     }
 
     let first_turn_prefix = if !supports_system_prompt
