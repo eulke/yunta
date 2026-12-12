@@ -8,7 +8,7 @@ publish = false
 description = "Forge port abstraction for pull requests, external gate polling, comments, and in-memory test doubles."
 
 [dependencies]
-backon.workspace = true
+backon = { workspace = true, features = ["tokio-sleep"] }
 gix-url.workspace = true
 httpdate.workspace = true
 jiff.workspace = true

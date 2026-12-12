@@ -740,6 +740,7 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         return ExitCode::from(1);
     }
 
+    let _log_guard = yunta_server::logging::init_daemon_logging(&data_dir).ok();
     let policy_manager = match PolicyManager::load_or_create(&data_dir) {
         Ok(pm) => Arc::new(pm),
         Err(err) => {
@@ -875,10 +876,16 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                 .gateway_header
                 .unwrap_or_else(|| "x-api-key".to_string()),
         })
-    } else {
+    } else if opts.listen.is_some() {
         GatewayConfig::from_env()
+    } else {
+        None
     };
     if let Some(cfg) = gateway_cfg {
+        if let Err(err) = cfg.validate() {
+            eprintln!("yunta daemon start: invalid gateway configuration: {err}");
+            return ExitCode::from(2);
+        }
         if !cfg.provider_api_key.is_empty() {
             dispatcher.register_secret(cfg.provider_api_key.clone());
         }
@@ -1006,6 +1013,16 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         // best-effort: auto-resume runs left running across daemon crash or remote restart.
         let _ = resume_disp.resume_interrupted_runs().await;
     });
+
+    tracing::info!(
+        socket = %daemon.socket_path().display(),
+        listen = remote
+            .as_ref()
+            .map(|s| s.local_addr().to_string())
+            .as_deref()
+            .unwrap_or("local-only"),
+        "yunta daemon started"
+    );
 
     use tokio::signal::unix::{signal as unix_signal, SignalKind};
     let mut sigterm = unix_signal(SignalKind::terminate()).ok();

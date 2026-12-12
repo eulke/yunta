@@ -973,31 +973,59 @@ impl Engine {
         Ok(MetricsFlakyResult { tests })
     }
 
-    /// Exports Prometheus exposition metrics + four-quadrant JSON summary respecting policy.
+    /// Registers the policy-filtered four-quadrant factory metrics into a `prometheus-client`
+    /// OpenMetrics [`prometheus_client::registry::Registry`].
+    pub fn register_factory_openmetrics(
+        registry: &mut prometheus_client::registry::Registry,
+        summary: &MetricsSummaryView,
+    ) {
+        use prometheus_client::metrics::counter::Counter;
+        use prometheus_client::metrics::gauge::Gauge;
+
+        if let Some(ref f) = summary.flow {
+            let runs = Counter::<u64>::default();
+            runs.inc_by(f.total_runs);
+            registry.register("yunta_factory_runs", "Total factory workflow runs", runs);
+
+            let delivered = Gauge::<i64>::default();
+            delivered.set(i64::try_from(f.delivered_runs).unwrap_or(i64::MAX));
+            registry.register(
+                "yunta_factory_runs_delivered",
+                "Factory workflow runs completed with delivered changes",
+                delivered,
+            );
+        }
+        if let Some(ref q) = summary.quality_rework {
+            let flaky = Gauge::<i64>::default();
+            flaky.set(i64::try_from(q.quarantined_flaky_tests).unwrap_or(i64::MAX));
+            registry.register(
+                "yunta_factory_flaky_quarantined",
+                "Quarantined flaky tests observed across runs",
+                flaky,
+            );
+        }
+        if let Some(ref e) = summary.economics {
+            let tokens = Counter::<u64>::default();
+            tokens.inc_by(e.total_weighted_tokens);
+            registry.register(
+                "yunta_factory_weighted_tokens",
+                "Cumulative weighted tokens consumed across factory runs",
+                tokens,
+            );
+        }
+    }
+
+    /// Exports valid OpenMetrics exposition text + four-quadrant JSON summary respecting policy.
     pub fn metrics_export(
         &self,
         policy: Option<&OrgPolicy>,
     ) -> Result<MetricsExportResult, ProtocolError> {
         let summary = self.metrics_summary(policy)?;
+        let mut registry = prometheus_client::registry::Registry::default();
+        Self::register_factory_openmetrics(&mut registry, &summary);
         let mut prom = String::new();
-        if let Some(ref f) = summary.flow {
-            prom.push_str(&format!(
-                "# TYPE yunta_factory_runs_total counter\nyunta_factory_runs_total {}\nyunta_factory_runs_delivered {}\n",
-                f.total_runs, f.delivered_runs
-            ));
-        }
-        if let Some(ref q) = summary.quality_rework {
-            prom.push_str(&format!(
-                "# TYPE yunta_factory_flaky_quarantined gauge\nyunta_factory_flaky_quarantined {}\n",
-                q.quarantined_flaky_tests
-            ));
-        }
-        if let Some(ref e) = summary.economics {
-            prom.push_str(&format!(
-                "# TYPE yunta_factory_weighted_tokens_total counter\nyunta_factory_weighted_tokens_total {}\n",
-                e.total_weighted_tokens
-            ));
-        }
+        // best-effort: encoding into an in-memory String cannot fail I/O.
+        let _ = prometheus_client::encoding::text::encode(&mut prom, &registry);
         Ok(MetricsExportResult {
             prometheus: prom,
             summary,

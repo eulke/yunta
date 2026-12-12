@@ -1444,3 +1444,169 @@ async fn ws_topic_rbac_cookie_bearer_precedence_tls12_rejection_and_corrupted_ke
     );
     tls12_task.abort();
 }
+
+#[tokio::test]
+async fn gateway_sse_passthrough_normalizes_mixed_case_content_type_and_skips_gzip() {
+    let (_tmp, disp) = setup_dispatcher();
+    let release_chunk2 = Arc::new(Notify::new());
+    let release_for_srv = Arc::clone(&release_chunk2);
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = upstream_listener.accept().await {
+            let (r, mut w) = stream.into_split();
+            let mut reader = BufReader::new(r);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.trim().split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            if content_len > 0 && reader.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            // Deliberately emit mixed-case `Text/Event-Stream; charset=utf-8` so the gateway
+            // must normalize the media type prefix before CompressionLayer evaluates predicates.
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: Text/Event-Stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            let _ = w.write_all(head.as_bytes()).await;
+            let chunk1 = b"data: {\"type\":\"delta\",\"text\":\"mixed-case-first\"}\n\n";
+            let _ = w
+                .write_all(format!("{:x}\r\n", chunk1.len()).as_bytes())
+                .await;
+            let _ = w.write_all(chunk1).await;
+            let _ = w.write_all(b"\r\n").await;
+            let _ = w.flush().await;
+
+            release_for_srv.notified().await;
+
+            let chunk2 =
+                b"data: {\"type\":\"message_delta\",\"usage\":{\"input_tokens\":14,\"output_tokens\":26}}\n\n";
+            let _ = w
+                .write_all(format!("{:x}\r\n", chunk2.len()).as_bytes())
+                .await;
+            let _ = w.write_all(chunk2).await;
+            let _ = w.write_all(b"\r\n0\r\n\r\n").await;
+            let _ = w.flush().await;
+        }
+    });
+
+    disp.gateway().configure(GatewayConfig {
+        enabled: true,
+        upstream_endpoint: upstream_addr.to_string(),
+        upstream_path: "/messages".into(),
+        provider_api_key: "sk-upstream-secret".into(),
+        provider_header: "x-api-key".into(),
+    });
+
+    let srv = RemoteServer::bind(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sse_jwt = GatewayState::issue_run_token(
+        disp.policy().keypair(),
+        &RunTokenClaims {
+            run_id: "run-sse-gzip-check".into(),
+            actor_id: "alice".into(),
+            project: "default".into(),
+            allowed_models: vec!["claude-sonnet-4-6".into()],
+            max_tokens: 10_000,
+            expires_at_ms: now_ms + 60_000,
+            key_id: disp.policy().keypair().key_id().into(),
+        },
+    );
+
+    let req_body = serde_json::to_string(&json!({
+        "model": "claude-sonnet-4-6",
+        "stream": true
+    }))
+    .unwrap();
+    let raw_req = format!(
+        "POST /gateway/messages HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {sse_jwt}\r\nAccept-Encoding: gzip\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
+    );
+
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(raw_req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.starts_with("HTTP/1.1 200"),
+        "expected 200 OK for gateway SSE passthrough, got {status_line}"
+    );
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap() == 0 || line.trim().is_empty() {
+            break;
+        }
+        headers.push_str(&line);
+    }
+    assert!(
+        headers.lines().any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("content-type")
+                    && v.trim() == "text/event-stream; charset=utf-8"
+            })
+        }),
+        "gateway must normalize SSE Content-Type prefix to lowercase text/event-stream, got:\n{headers}"
+    );
+    assert!(
+        !headers.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("content-encoding"))
+        }),
+        "SSE response must never be compressed with Content-Encoding even when Accept-Encoding: gzip is sent:\n{headers}"
+    );
+
+    // Chunk 1 must arrive unbuffered before upstream is unlocked to emit chunk 2.
+    let mut first_buf = String::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !first_buf.contains("mixed-case-first") {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "stream closed before chunk 1 arrived: {first_buf}");
+            first_buf.push_str(&line);
+        }
+    })
+    .await
+    .expect("timed out waiting for unbuffered SSE chunk 1 under Accept-Encoding: gzip");
+
+    release_chunk2.notify_one();
+    let mut tail = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), reader.read_to_end(&mut tail))
+        .await
+        .expect("timed out waiting for SSE chunk 2")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&tail).contains("message_delta"),
+        "missing second SSE event: {}",
+        String::from_utf8_lossy(&tail)
+    );
+    assert_eq!(disp.gateway().recorded_tokens("run-sse-gzip-check"), 40);
+
+    srv.stop().await;
+    upstream_task.abort();
+}

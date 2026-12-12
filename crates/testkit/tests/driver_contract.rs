@@ -1632,4 +1632,165 @@ while IFS= read -r _; do :; done
             "oversized NDJSON frame must sweep the live child process"
         );
     }
+
+    #[tokio::test]
+    async fn slow_initialize_handshake_survives_idle_limit_then_idle_turn_triggers_silent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for kind in [ProviderKind::Codex, ProviderKind::Acp] {
+            let h = Harness::new().await;
+            let yunta_bin = yunta_binary();
+            let gitconfig = write_session_git_config(&h.sess_dir).unwrap();
+
+            let script_path = h
+                .sess_dir
+                .join(format!("fake-slow-init-{}.sh", kind.as_str()));
+            let script_body = match kind {
+                ProviderKind::Codex => {
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      [ -z "$id" ] && id=1
+      sleep 2
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"thread/start"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"slow-codex-1"}}}\n' "$id"
+      ;;
+    *'"turn/start"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"turn":{"id":"slow-turn-1"}}}\n' "$id"
+      while IFS= read -r _; do :; done
+      ;;
+  esac
+done
+"#
+                }
+                ProviderKind::Acp => {
+                    r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"initialize"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      [ -z "$id" ] && id=0
+      sleep 2
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"session/new"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"slow-acp-1"}}\n' "$id"
+      ;;
+    *'"session/prompt"'*)
+      while IFS= read -r _; do :; done
+      ;;
+  esac
+done
+"#
+                }
+                ProviderKind::Claude => unreachable!(),
+            };
+            std::fs::write(&script_path, script_body).unwrap();
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mark = format!("dc-slow-init-{}-{}", kind.as_str(), std::process::id());
+            let env = build_session_env(&SessionEnvSpec {
+                home: &h.sess_dir,
+                tmpdir: &h.sess_dir,
+                git_config_global: &gitconfig,
+                path_var: "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+                user: "yunta-test",
+                shell: "/bin/sh",
+                session_mark: &mark,
+                step_id: Some("slow-init"),
+                pass_vars: &BTreeMap::new(),
+                provider_env: &BTreeMap::new(),
+                secrets: &BTreeMap::new(),
+                proxy: None,
+            });
+            let mut decl = declaration_for_kind(kind);
+            decl.default_args.clear();
+            let limits = ResourceLimits {
+                idle: Some(yunta_domain::id::DurationSpec(1)),
+                ..ResourceLimits::default()
+            };
+            let spec = SessionSpec {
+                session_id: mark.clone(),
+                step_id: Some("slow-init".to_string()),
+                provider: decl,
+                program_override: Some(script_path.clone()),
+                extra_args: Vec::new(),
+                model: None,
+                system_prompt: None,
+                tree: h.tree.clone(),
+                session_dir: h.sess_dir.clone(),
+                confinement: Confinement {
+                    tree: h.tree.clone(),
+                    writable: vec![h.tree.clone(), h.sess_dir.clone()],
+                    protected: vec![h.tree.join(".yunta")],
+                    unreadable: Vec::new(),
+                    readable: vec![yunta_bin.clone(), script_path.clone()],
+                    network: Network::None,
+                    sockets: vec![h.server.socket_path().to_path_buf()],
+                    env_endpoints: Vec::new(),
+                    env,
+                    limits,
+                    loopback_ipc: false,
+                    external: true,
+                    helper_binary: Some(yunta_bin.clone()),
+                },
+                mcp_socket: None,
+                yunta_binary: Some(yunta_bin),
+                skills: Vec::new(),
+                load_person_config: false,
+                resume_handle: None,
+                policy: Arc::clone(&h.policy) as Arc<dyn yunta_providers::port::PolicyBroker>,
+                redactor: SecretRedactor::new(std::iter::empty::<String>()),
+            };
+
+            // Handshake sleeps 2s > 1s idle limit and must still succeed because the idle
+            // watchdog is armed only after startup handshake finishes.
+            let mut s = driver_for_kind(kind).open(spec).await.unwrap_or_else(|e| {
+                panic!(
+                    "driver {} slow initialize must survive idle limit: {e}",
+                    kind.as_str()
+                )
+            });
+
+            // Once the turn starts and hangs silently, the armed watchdog must emit Silent.
+            s.control
+                .send(Turn {
+                    id: "slow-t1".into(),
+                    prompt: "hang".into(),
+                })
+                .await
+                .unwrap();
+
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while let Some(ev) = s.events.recv().await {
+                    if let SessionEvent::Ended(end) = ev {
+                        return Some(end);
+                    }
+                }
+                None
+            })
+            .await
+            .expect("post-handshake idle watchdog must fire promptly")
+            .expect("must emit terminal SessionEvent::Ended");
+
+            assert!(
+                matches!(ended, SessionEnd::Failed(SessionFailureCause::Silent)),
+                "driver {} must emit Silent once armed after handshake, got {ended:?}",
+                kind.as_str()
+            );
+            assert_eq!(
+                sample_marked_processes(&mark).process_count,
+                0,
+                "driver {} must sweep child process after post-handshake Silent",
+                kind.as_str()
+            );
+        }
+    }
 }

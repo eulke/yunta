@@ -638,7 +638,7 @@ impl PlanReviewState {
             }
             Stroke::Backspace => {
                 if let Some(entry) = self.question_answers.get_mut(&key) {
-                    entry.pop();
+                    crate::text_edit::pop_last_grapheme(entry);
                 }
                 PlanAction::Handled
             }
@@ -688,7 +688,7 @@ impl PlanReviewState {
                 PlanAction::Handled
             }
             Stroke::Backspace => {
-                draft.text.pop();
+                crate::text_edit::pop_last_grapheme(&mut draft.text);
                 PlanAction::Handled
             }
             Stroke::Char(c) => {
@@ -740,6 +740,37 @@ impl PlanReviewState {
         }
     }
 
+    /// Pastes sanitized text into whichever interactive input (note draft, active
+    /// question answer, or confirm answer) is currently open on the Plan Review Desk,
+    /// matching the focus precedence of [`Self::handle_key`] and [`Self::render_doc`].
+    pub fn paste_active_input(&mut self, text: &str) -> bool {
+        if let Some(draft) = self.note_draft.as_mut() {
+            crate::text_edit::push_pasted_line(&mut draft.text, text);
+            return true;
+        }
+        if self.typing_question {
+            if let Some(q) = self
+                .decision
+                .questions
+                .as_ref()
+                .and_then(|qd| qd.questions.get(self.active_question))
+            {
+                let key = q.id.to_string();
+                crate::text_edit::push_pasted_line(
+                    self.question_answers.entry(key).or_default(),
+                    text,
+                );
+                return true;
+            }
+        }
+        if let Some(confirm) = self.confirm.as_mut() {
+            crate::text_edit::push_pasted_line(&mut confirm.answer_text, text);
+            self.validation_error = None;
+            return true;
+        }
+        false
+    }
+
     fn encoded_question_answers(&self) -> BTreeMap<String, serde_json::Value> {
         let mut out = BTreeMap::new();
         let Some(qdoc) = &self.decision.questions else {
@@ -780,7 +811,7 @@ impl PlanReviewState {
             }
             Stroke::Backspace => {
                 if let Some(confirm) = self.confirm.as_mut() {
-                    confirm.answer_text.pop();
+                    crate::text_edit::pop_last_grapheme(&mut confirm.answer_text);
                 }
                 self.validation_error = None;
                 PlanAction::Handled

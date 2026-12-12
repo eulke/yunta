@@ -9,7 +9,7 @@
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
 #[cfg(target_arch = "wasm32")]
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use surco_core::diagram::Diagram;
 use surco_core::{App, Boxes, Doc, Glyphs, Mailbox, Motion, Performs, Posture, View};
@@ -65,7 +65,7 @@ impl WebPerformer {
     fn fetch_run_catchup(
         client: &Rc<RefCell<BrowserClient>>,
         core: &Rc<RefCell<ClientCore>>,
-        ws_slot: &Rc<RefCell<Option<yunta_client::browser::BrowserWsHandle>>>,
+        ws_slot: &Weak<RefCell<Option<yunta_client::browser::BrowserWsHandle>>>,
         mail: &Mailbox<News>,
         run_id: &str,
         fallback: Option<RunView>,
@@ -77,7 +77,7 @@ impl WebPerformer {
         match prepared {
             Ok(req) => {
                 let core_c = Rc::clone(core);
-                let ws_c = Rc::clone(ws_slot);
+                let ws_c = Weak::clone(ws_slot);
                 let mail_c = mail.clone();
                 yunta_client::browser::fetch_rpc_async(req, move |res| {
                     let fresh = res
@@ -88,8 +88,10 @@ impl WebPerformer {
                         let _ = core_c
                             .borrow_mut()
                             .record_revision(run.id.as_str(), run.revision);
-                        if let Some(ws) = ws_c.borrow().as_ref() {
-                            ws.record_run_revision(run.id.as_str(), run.revision);
+                        if let Some(slot) = ws_c.upgrade() {
+                            if let Some(ws) = slot.borrow().as_ref() {
+                                ws.record_run_revision(run.id.as_str(), run.revision);
+                            }
                         }
                         // best-effort: deliver catch-up run snapshot into UI mailbox.
                         let _ = mail_c.send(News::RunUpdated(run));
@@ -116,12 +118,12 @@ impl WebPerformer {
         let mail_notif = news.clone();
         let client_notif = Rc::clone(&self.client);
         let core_notif = Rc::clone(&self.core);
-        let ws_notif = Rc::clone(&self.ws);
+        let ws_notif = Rc::downgrade(&self.ws);
 
         let mail_reconn = news.clone();
         let client_reconn = Rc::clone(&self.client);
         let core_reconn = Rc::clone(&self.core);
-        let ws_reconn = Rc::clone(&self.ws);
+        let ws_reconn = Rc::downgrade(&self.ws);
 
         let handle = yunta_client::browser::BrowserWsHandle::connect(
             vec!["runs".to_string(), "decisions".to_string()],
@@ -130,8 +132,10 @@ impl WebPerformer {
                 match outcome {
                     Some(PushOutcome::Deliver(msg)) => {
                         if let News::RunUpdated(ref run) = *msg {
-                            if let Some(ws) = ws_notif.borrow().as_ref() {
-                                ws.record_run_revision(run.id.as_str(), run.revision);
+                            if let Some(slot) = ws_notif.upgrade() {
+                                if let Some(ws) = slot.borrow().as_ref() {
+                                    ws.record_run_revision(run.id.as_str(), run.revision);
+                                }
                             }
                         }
                         // best-effort: deliver live WebSocket push into UI mailbox.
@@ -190,6 +194,13 @@ impl WebPerformer {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebPerformer {
+    fn drop(&mut self) {
+        drop(self.ws.borrow_mut().take());
+    }
+}
+
 impl Performs<YuntaApp> for WebPerformer {
     #[cfg(target_arch = "wasm32")]
     fn perform(&mut self, effect: Effect, news: &Mailbox<News>) {
@@ -208,7 +219,7 @@ impl Performs<YuntaApp> for WebPerformer {
             Ok(req) => {
                 let mail = news.clone();
                 let core_c = Rc::clone(&self.core);
-                let ws_c = Rc::clone(&self.ws);
+                let ws_c = Rc::downgrade(&self.ws);
                 yunta_client::browser::fetch_rpc_async(req, move |res| {
                     let msg = match res {
                         Ok(val) => {
@@ -219,9 +230,11 @@ impl Performs<YuntaApp> for WebPerformer {
                                     let _ = core_c
                                         .borrow_mut()
                                         .record_revision(run.id.as_str(), run.revision);
-                                    if let Some(ws) = ws_c.borrow().as_ref() {
-                                        ws.record_run_revision(run.id.as_str(), run.revision);
-                                        ws.watch_run(run.id.as_str());
+                                    if let Some(slot) = ws_c.upgrade() {
+                                        if let Some(ws) = slot.borrow().as_ref() {
+                                            ws.record_run_revision(run.id.as_str(), run.revision);
+                                            ws.watch_run(run.id.as_str());
+                                        }
                                     }
                                 }
                                 News::RunLoaded(run) | News::DecisionResolved(run) => {
@@ -229,8 +242,10 @@ impl Performs<YuntaApp> for WebPerformer {
                                     let _ = core_c
                                         .borrow_mut()
                                         .record_revision(run.id.as_str(), run.revision);
-                                    if let Some(ws) = ws_c.borrow().as_ref() {
-                                        ws.record_run_revision(run.id.as_str(), run.revision);
+                                    if let Some(slot) = ws_c.upgrade() {
+                                        if let Some(ws) = slot.borrow().as_ref() {
+                                            ws.record_run_revision(run.id.as_str(), run.revision);
+                                        }
                                     }
                                 }
                                 _ => {}

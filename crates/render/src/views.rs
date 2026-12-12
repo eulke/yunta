@@ -103,7 +103,8 @@ pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -
                     "done" | "finished" => Tone::Done,
                     "running" => Tone::Running,
                     "failed" => Tone::Failed,
-                    "waiting" | "parked" => Tone::Caution,
+                    "waiting" => Tone::NeedsYou,
+                    "parked" => Tone::Caution,
                     _ => Tone::Muted,
                 };
                 NodeRow {
@@ -329,47 +330,193 @@ pub fn render_config_check(report: &WorkflowCheckView) -> Doc {
     doc
 }
 
-/// Formats [`WorkflowGraphView`] as Mermaid flowchart syntax.
+/// Formats [`WorkflowGraphView`] as escaped Mermaid flowchart syntax.
 #[must_use]
 pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
+    let mut id_map = std::collections::BTreeMap::<String, String>::new();
+    let mut used = std::collections::BTreeSet::<String>::new();
+    for n in &graph.nodes {
+        let safe = mermaid_safe_node_id(&n.id, &mut used);
+        id_map.insert(n.id.clone(), safe);
+    }
+    for e in &graph.edges {
+        if !id_map.contains_key(&e.from) {
+            let safe = mermaid_safe_node_id(&e.from, &mut used);
+            id_map.insert(e.from.clone(), safe);
+        }
+        if !id_map.contains_key(&e.to) {
+            let safe = mermaid_safe_node_id(&e.to, &mut used);
+            id_map.insert(e.to.clone(), safe);
+        }
+    }
+
     let mut out = vec!["flowchart TD".to_string()];
     for n in &graph.nodes {
+        let node_id = id_map
+            .get(&n.id)
+            .map(String::as_str)
+            .unwrap_or(n.id.as_str());
         let status = n
             .status
             .as_deref()
             .map(|s| format!(" ({s})"))
             .unwrap_or_default();
-        out.push(format!("  {}[\"{} [{}]{}\"]", n.id, n.id, n.kind, status));
+        let label = escape_mermaid_label(&format!("{} [{}]{}", n.id, n.kind, status));
+        out.push(format!("  {node_id}[\"{label}\"]"));
     }
     for e in &graph.edges {
+        let from_id = id_map
+            .get(&e.from)
+            .map(String::as_str)
+            .unwrap_or(e.from.as_str());
+        let to_id = id_map
+            .get(&e.to)
+            .map(String::as_str)
+            .unwrap_or(e.to.as_str());
         if e.label.is_empty() {
-            out.push(format!("  {} --> {}", e.from, e.to));
+            out.push(format!("  {from_id} --> {to_id}"));
         } else {
-            out.push(format!("  {} -->|{}| {}", e.from, e.label, e.to));
+            let label = escape_mermaid_edge_label(&e.label);
+            out.push(format!("  {from_id} -->|\"{label}\"| {to_id}"));
         }
     }
     out.join("\n")
 }
 
-/// Formats [`WorkflowGraphView`] as Graphviz DOT syntax.
+/// Formats [`WorkflowGraphView`] as escaped Graphviz DOT syntax using `dot-writer`.
 #[must_use]
 pub fn format_graph_dot(graph: &WorkflowGraphView) -> String {
-    let mut out = vec![format!("digraph \"{}\" {{", graph.workflow)];
-    for n in &graph.nodes {
-        let label = match &n.status {
-            Some(s) => format!("{}\\n[{}] ({s})", n.id, n.kind),
-            None => format!("{}\\n[{}]", n.id, n.kind),
-        };
-        out.push(format!("  \"{}\" [label=\"{label}\"];", n.id));
+    use dot_writer::{Attributes, DotWriter};
+
+    let mut bytes = Vec::new();
+    {
+        let mut writer = DotWriter::from(&mut bytes);
+        let mut digraph = writer.digraph();
+        digraph.set_label(&escape_dot_string(&graph.workflow));
+        for n in &graph.nodes {
+            let label = match &n.status {
+                Some(s) => format!(
+                    "{}\\n[{}] ({})",
+                    escape_dot_string(&n.id),
+                    escape_dot_string(&n.kind),
+                    escape_dot_string(s)
+                ),
+                None => format!(
+                    "{}\\n[{}]",
+                    escape_dot_string(&n.id),
+                    escape_dot_string(&n.kind)
+                ),
+            };
+            digraph.node_named(dot_quoted_id(&n.id)).set_label(&label);
+        }
+        for e in &graph.edges {
+            let from_id = dot_quoted_id(&e.from);
+            let to_id = dot_quoted_id(&e.to);
+            if e.label.is_empty() {
+                digraph.edge(from_id, to_id);
+            } else {
+                digraph
+                    .edge(from_id, to_id)
+                    .attributes()
+                    .set_label(&escape_dot_string(&e.label));
+            }
+        }
     }
-    for e in &graph.edges {
-        out.push(format!(
-            "  \"{}\" -> \"{}\" [label=\"{}\"];",
-            e.from, e.to, e.label
-        ));
+    String::from_utf8(bytes)
+        .unwrap_or_default()
+        .trim_end()
+        .to_string()
+}
+
+fn is_mermaid_reserved_id(id: &str) -> bool {
+    matches!(
+        id.to_ascii_lowercase().as_str(),
+        "end"
+            | "subgraph"
+            | "graph"
+            | "flowchart"
+            | "classdef"
+            | "class"
+            | "style"
+            | "click"
+            | "default"
+    )
+}
+
+fn mermaid_safe_node_id(raw: &str, used: &mut std::collections::BTreeSet<String>) -> String {
+    let valid_bare = !raw.is_empty()
+        && !is_mermaid_reserved_id(raw)
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !raw.bytes().next().is_some_and(|b| b.is_ascii_digit());
+    let base = if valid_bare {
+        raw.to_string()
+    } else {
+        let mut cleaned = String::from("n_");
+        for ch in raw.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                cleaned.push(ch);
+            } else {
+                cleaned.push('_');
+            }
+        }
+        cleaned
+    };
+    if used.insert(base.clone()) {
+        return base;
     }
-    out.push("}".to_string());
-    out.join("\n")
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn escape_mermaid_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '\r' => {}
+            '\n' => out.push_str("<br/>"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_mermaid_edge_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '|' => out.push_str("&#124;"),
+            '\r' => {}
+            '\n' => out.push_str("<br/>"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_dot_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\r' => {}
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn dot_quoted_id(raw: &str) -> String {
+    format!("\"{}\"", escape_dot_string(raw))
 }
 
 /// Renders [`WorkflowGraphView`] as a Surco [`Doc`] holding a Mermaid [`Diagram`].
@@ -634,5 +781,86 @@ fn error_code_label(code: ErrorCode) -> &'static str {
         ErrorCode::Unavailable => "unavailable",
         ErrorCode::Incompatible => "incompatible",
         ErrorCode::Internal => "internal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yunta_protocol::views::{GraphEdgeView, GraphNodeView};
+
+    #[test]
+    fn format_graph_dot_and_mermaid_escape_special_chars_and_reserved_ids() {
+        let graph = WorkflowGraphView {
+            workflow: "deploy \"prod\"\nmain".into(),
+            nodes: vec![
+                GraphNodeView {
+                    id: "plan-1".into(),
+                    kind: "session".into(),
+                    status: Some("waiting".into()),
+                    standby: false,
+                },
+                GraphNodeView {
+                    id: "end".into(),
+                    kind: "gate".into(),
+                    status: None,
+                    standby: false,
+                },
+                GraphNodeView {
+                    id: "node \"q\"".into(),
+                    kind: "command".into(),
+                    status: Some("a\nb".into()),
+                    standby: false,
+                },
+            ],
+            edges: vec![
+                GraphEdgeView {
+                    from: "plan-1".into(),
+                    to: "end".into(),
+                    label: "approve | \"go\"".into(),
+                    kind: "route".into(),
+                },
+                GraphEdgeView {
+                    from: "end".into(),
+                    to: "node \"q\"".into(),
+                    label: String::new(),
+                    kind: "sequence".into(),
+                },
+            ],
+        };
+
+        let dot = format_graph_dot(&graph);
+        assert!(dot.starts_with("digraph"), "expected digraph:\n{dot}");
+        assert!(
+            dot.contains("label=\"deploy \\\"prod\\\"\\nmain\""),
+            "escaped graph label:\n{dot}"
+        );
+        assert!(
+            dot.contains("\"node \\\"q\\\"\""),
+            "escaped DOT node ID:\n{dot}"
+        );
+        assert!(
+            dot.contains("label=\"approve | \\\"go\\\"\""),
+            "escaped DOT edge label:\n{dot}"
+        );
+
+        let mermaid = format_graph_mermaid(&graph);
+        assert!(mermaid.starts_with("flowchart TD"));
+        assert!(
+            mermaid.contains("n_end[\"end [gate]\"]"),
+            "reserved `end` ID must be prefixed:\n{mermaid}"
+        );
+        assert!(
+            mermaid.contains("&quot;"),
+            "Mermaid quotes must be escaped:\n{mermaid}"
+        );
+        assert!(
+            mermaid.contains("&#124;"),
+            "Mermaid edge pipe must be escaped:\n{mermaid}"
+        );
+        assert!(
+            mermaid.contains("<br/>"),
+            "Mermaid newlines must be escaped:\n{mermaid}"
+        );
     }
 }

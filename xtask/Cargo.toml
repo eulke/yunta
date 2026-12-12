@@ -21,7 +21,7 @@ serde-saphyr.workspace = true
 serde_json.workspace = true
 surco-core.workspace = true
 surco-web = { workspace = true, features = ["build"] }
-syn.workspace = true
+syn = { workspace = true, features = ["clone-impls", "printing"] }
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true

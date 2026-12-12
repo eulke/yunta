@@ -1,19 +1,24 @@
 //! Local loopback web and remote HTTP/HTTPS + WebSocket server built on `axum`,
-//! `hyper-util`, and `tokio-rustls` (TLS 1.3 + optional mTLS).
+//! `axum-server`, `tower-http`, `cookie`, and `rustls` (TLS 1.3 + optional mTLS).
 //!
 //! Serves the Surco WebAssembly workspace (`/` and SPA routes, static assets,
 //! `/ws`), JSON-RPC 2.0 (`/rpc`), health (`/healthz`), OpenMetrics (`/metrics`),
 //! JWKS (`/.well-known/jwks.json`), and the streaming model gateway
 //! (`/gateway/messages`).
 
-use std::net::SocketAddr;
+use std::future::Ready;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{DefaultBodyLimit, State, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State, WebSocketUpgrade};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION,
     ORIGIN, SET_COOKIE,
@@ -22,20 +27,28 @@ use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use axum_extra::extract::CookieJar;
+use axum_server::accept::Accept;
+use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
+use axum_server::{Handle, Server};
 use bytes::Bytes;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
+use cookie::{Cookie, SameSite};
+use ipnet::IpNet;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use serde::Deserialize;
 use serde_json::json;
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tower_http::compression::predicate::DefaultPredicate;
+use tower_http::compression::CompressionLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use yunta_domain::event::Surface;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
 
 use crate::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
-use crate::dispatch::Dispatcher;
+use crate::dispatch::{ActiveClientGuard, Dispatcher};
 use crate::gateway::MAX_GATEWAY_BUFFERED_BODY_BYTES;
 use crate::oidc::{OidcDiscoveryView, OidcVerifier};
 use crate::web_assets::{
@@ -51,6 +64,18 @@ const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 
 /// Maximum wait time in seconds to read HTTP/1.1 request headers before closing an idle socket.
 const HTTP_HEADER_READ_TIMEOUT_SECS: u64 = 15;
+
+/// Graceful drain ceiling in seconds before forcing remaining HTTP connections closed on stop.
+const GRACEFUL_SHUTDOWN_SECS: u64 = 2;
+
+/// IPv4 loopback prefix length (`/8`) trusted by default for local reverse-proxy `X-Forwarded-Proto`.
+const IPV4_LOOPBACK_PREFIX_LEN: u8 = 8;
+
+/// IPv6 loopback prefix length (`/128`) trusted by default for local reverse-proxy `X-Forwarded-Proto`.
+const IPV6_LOOPBACK_PREFIX_LEN: u8 = 128;
+
+/// OpenMetrics 1.0 media type returned on `GET /metrics`.
+const OPENMETRICS_CONTENT_TYPE: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
 /// PEM certificate and private key paths configuring TLS 1.3 (and optional mTLS) for remote servers.
 #[derive(Debug, Clone)]
@@ -74,6 +99,75 @@ struct HttpAppState {
     bound_addr: SocketAddr,
     mode: ServerMode,
     tls_enabled: bool,
+    trusted_proxies: Arc<Vec<IpNet>>,
+}
+
+/// Query parameters accepted on browser SPA login/navigation routes.
+#[derive(Debug, Default, Deserialize)]
+struct FallbackQuery {
+    t: Option<String>,
+    token: Option<String>,
+    next: Option<String>,
+}
+
+/// Accepted TCP stream holding the daemon's active client guard until the socket closes.
+struct TrackedStream {
+    inner: TcpStream,
+    _guard: ActiveClientGuard,
+}
+
+impl AsyncRead for TrackedStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TrackedStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// `axum-server` acceptor that disables Nagle buffering and tracks each active connection
+/// against the dispatcher's client counter.
+#[derive(Clone)]
+struct TrackingAcceptor {
+    disp: Arc<Dispatcher>,
+}
+
+impl<S> Accept<TcpStream, S> for TrackingAcceptor {
+    type Stream = TrackedStream;
+    type Service = S;
+    type Future = Ready<io::Result<(Self::Stream, Self::Service)>>;
+
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        // best-effort: disable Nagle buffering to avoid Delayed-ACK stalls on keep-alive RPCs.
+        let _ = stream.set_nodelay(true);
+        let guard = self.disp.track_client();
+        std::future::ready(Ok((
+            TrackedStream {
+                inner: stream,
+                _guard: guard,
+            },
+            service,
+        )))
+    }
 }
 
 /// Running TCP HTTP/HTTPS/WebSocket server handle for remote `--listen` or on-demand local web.
@@ -81,6 +175,8 @@ pub struct RemoteServer {
     addr: SocketAddr,
     tls_enabled: bool,
     dispatcher: Arc<Dispatcher>,
+    handle: Handle<SocketAddr>,
+    shutdown_task: Option<tokio::task::JoinHandle<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -124,8 +220,7 @@ impl RemoteServer {
         client_ca_pem: Option<&[u8]>,
     ) -> Result<Self, std::io::Error> {
         let rustls_cfg = build_rustls_server_config(cert_pem, key_pem, client_ca_pem)?;
-        let acceptor = TlsAcceptor::from(rustls_cfg);
-        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, Some(acceptor)).await
+        Self::bind_internal(bind_addr, dispatcher, ServerMode::Remote, Some(rustls_cfg)).await
     }
 
     /// Binds an on-demand local loopback web server strictly enforcing exact-port loopback
@@ -150,7 +245,7 @@ impl RemoteServer {
         bind_addr: SocketAddr,
         dispatcher: Arc<Dispatcher>,
         mode: ServerMode,
-        tls_acceptor: Option<TlsAcceptor>,
+        rustls_cfg: Option<Arc<rustls::ServerConfig>>,
     ) -> Result<Self, std::io::Error> {
         dispatcher.attach_self(&dispatcher);
         if mode == ServerMode::Remote {
@@ -158,53 +253,74 @@ impl RemoteServer {
         }
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
-        let tls_enabled = tls_acceptor.is_some();
+        let tls_enabled = rustls_cfg.is_some();
+        let trusted_proxies = Arc::new(trusted_proxies_from_env());
         let state = HttpAppState {
             disp: Arc::clone(&dispatcher),
             bound_addr: addr,
             mode,
             tls_enabled,
+            trusted_proxies,
         };
         let router = build_router(state);
-        let disp = Arc::clone(&dispatcher);
-        let mut shutdown_rx = disp.subscribe_shutdown();
+        let handle = Handle::new();
+        let tracking = TrackingAcceptor {
+            disp: Arc::clone(&dispatcher),
+        };
 
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.recv() => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _)) = accepted else { break; };
-                        // best-effort: disable Nagle buffering to avoid Delayed-ACK stalls on keep-alive RPCs.
-                        let _ = stream.set_nodelay(true);
-                        let r = router.clone();
-                        let d = Arc::clone(&disp);
-                        let acceptor = tls_acceptor.clone();
-                        tokio::spawn(async move {
-                            let _client_guard = d.track_client();
-                            if let Some(tls) = acceptor {
-                                let handshake = tokio::time::timeout(
-                                    Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
-                                    tls.accept(stream),
-                                )
-                                .await;
-                                let Ok(Ok(tls_stream)) = handshake else {
-                                    return;
-                                };
-                                serve_io(tls_stream, r, d).await;
-                            } else {
-                                serve_io(stream, r, d).await;
-                            }
-                        });
-                    }
-                }
+        let shutdown_handle = handle.clone();
+        let mut shutdown_rx = dispatcher.subscribe_shutdown();
+        let shutdown_task = tokio::spawn(async move {
+            if shutdown_rx.recv().await.is_ok() {
+                shutdown_handle
+                    .graceful_shutdown(Some(Duration::from_secs(GRACEFUL_SHUTDOWN_SECS)));
             }
         });
+
+        let serve_handle = handle.clone();
+        let task = if let Some(tls_cfg) = rustls_cfg {
+            let acceptor = RustlsAcceptor::new(RustlsConfig::from_config(tls_cfg))
+                .handshake_timeout(Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS))
+                .acceptor(tracking);
+            let mut server = Server::from_listener(listener)
+                .acceptor(acceptor)
+                .handle(serve_handle);
+            server
+                .http_builder()
+                .http1()
+                .header_read_timeout(Duration::from_secs(HTTP_HEADER_READ_TIMEOUT_SECS));
+            tokio::spawn(async move {
+                if let Err(err) = server
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+                {
+                    tracing::warn!(error = %err, "HTTPS server exited with error");
+                }
+            })
+        } else {
+            let mut server = Server::from_listener(listener)
+                .acceptor(tracking)
+                .handle(serve_handle);
+            server
+                .http_builder()
+                .http1()
+                .header_read_timeout(Duration::from_secs(HTTP_HEADER_READ_TIMEOUT_SECS));
+            tokio::spawn(async move {
+                if let Err(err) = server
+                    .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+                    .await
+                {
+                    tracing::warn!(error = %err, "HTTP server exited with error");
+                }
+            })
+        };
 
         Ok(Self {
             addr,
             tls_enabled,
             dispatcher,
+            handle,
+            shutdown_task: Some(shutdown_task),
             task: Some(task),
         })
     }
@@ -227,11 +343,16 @@ impl RemoteServer {
         &self.dispatcher
     }
 
-    /// Stops the HTTP accept loop cleanly and flushes buffered audit entries to SQLite.
+    /// Stops the HTTP accept loop, gracefully drains active keep-alive connections,
+    /// and flushes buffered audit entries to SQLite.
     pub async fn stop(mut self) {
-        if let Some(h) = self.task.take() {
+        self.handle
+            .graceful_shutdown(Some(Duration::from_secs(GRACEFUL_SHUTDOWN_SECS)));
+        if let Some(h) = self.shutdown_task.take() {
             h.abort();
-            // best-effort: wait for accept loop task cancellation.
+        }
+        if let Some(h) = self.task.take() {
+            // best-effort: wait for graceful listener drain bounded by GRACEFUL_SHUTDOWN_SECS.
             let _ = h.await;
         }
         self.dispatcher.audit().flush_async().await;
@@ -240,42 +361,12 @@ impl RemoteServer {
 
 impl Drop for RemoteServer {
     fn drop(&mut self) {
-        if let Some(h) = self.task.take() {
+        self.handle.shutdown();
+        if let Some(h) = self.shutdown_task.take() {
             h.abort();
         }
-    }
-}
-
-async fn serve_io<IO>(io: IO, router: Router, disp: Arc<Dispatcher>)
-where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let mut builder = AutoConnBuilder::new(TokioExecutor::new());
-    builder
-        .http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(HTTP_HEADER_READ_TIMEOUT_SECS));
-    builder.http2().timer(TokioTimer::new());
-
-    let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-        let mut r = router.clone();
-        async move {
-            use tower::Service as _;
-            r.call(req).await
-        }
-    });
-
-    let conn = builder.serve_connection_with_upgrades(TokioIo::new(io), svc);
-    tokio::pin!(conn);
-    let mut shutdown_rx = disp.subscribe_shutdown();
-
-    tokio::select! {
-        // best-effort: close cleanly when the connection finishes or peer resets.
-        _ = conn.as_mut() => {}
-        _ = shutdown_rx.recv() => {
-            conn.as_mut().graceful_shutdown();
-            // best-effort: allow in-flight response frames to flush briefly.
-            let _ = tokio::time::timeout(Duration::from_secs(2), conn).await;
+        if let Some(h) = self.task.take() {
+            h.abort();
         }
     }
 }
@@ -311,7 +402,7 @@ fn build_rustls_server_config(
     })?;
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let builder = rustls::ServerConfig::builder_with_provider(provider)
+    let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| {
             std::io::Error::new(
@@ -338,14 +429,17 @@ fn build_rustls_server_config(
                 )
             })?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(root_store))
-            .build()
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("cannot build mTLS client verifier: {e}"),
-                )
-            })?;
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cannot build mTLS client verifier: {e}"),
+            )
+        })?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
@@ -364,6 +458,12 @@ fn build_rustls_server_config(
 }
 
 fn build_router(state: HttpAppState) -> Router {
+    // `DefaultPredicate` excludes `text/event-stream`, gRPC, images, and tiny payloads.
+    let compression = CompressionLayer::new().compress_when(DefaultPredicate::new());
+    let cors = CorsLayer::new()
+        .allow_methods([HttpMethod::GET, HttpMethod::POST])
+        .allow_origin(AllowOrigin::list(std::iter::empty::<HeaderValue>()));
+
     Router::new()
         .route("/ws", get(handle_ws))
         .route("/favicon.ico", get(handle_favicon))
@@ -378,14 +478,18 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/pkg/yunta_web.js", get(handle_static_asset))
         .route("/pkg/yunta_web_bg.wasm", get(handle_static_asset))
         .fallback(handle_fallback)
+        .layer(compression)
+        .layer(cors)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
 
 async fn handle_ws(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
+    jar: CookieJar,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     if has_invalid_host_or_origin(&headers) {
@@ -404,7 +508,7 @@ async fn handle_ws(
     if !validate_host_and_origin(
         state.mode,
         state.bound_addr,
-        effective_is_tls(&state, &headers),
+        effective_is_tls(&state, peer_addr.ip(), &headers),
         host.as_deref(),
         origin,
         require_origin,
@@ -416,7 +520,7 @@ async fn handle_ws(
     }
 
     let now_ms = current_epoch_ms();
-    let (auth, ws_guard) = match authenticate_ws(&state.disp, bearer, &headers, now_ms).await {
+    let (auth, ws_guard) = match authenticate_ws(&state.disp, bearer, &jar, now_ms).await {
         Ok(pair) => pair,
         Err(err) => {
             let payload = serde_json::to_vec(&err).unwrap_or_default();
@@ -440,10 +544,11 @@ async fn handle_ws(
 
 async fn handle_favicon(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     StatusCode::NO_CONTENT.into_response()
@@ -451,10 +556,11 @@ async fn handle_favicon(
 
 async fn handle_healthz(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     if state.mode != ServerMode::Remote {
@@ -473,10 +579,11 @@ async fn handle_healthz(
 
 async fn handle_metrics(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     if state.mode != ServerMode::Remote {
@@ -496,13 +603,18 @@ async fn handle_metrics(
     let text = state.disp.render_openmetrics();
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/plain; version=0.0.4")
+        .header(CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)
         .body(Body::from(text))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-async fn handle_jwks(State(state): State<HttpAppState>, uri: Uri, headers: HeaderMap) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+async fn handle_jwks(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     if state.mode != ServerMode::Remote {
@@ -517,10 +629,11 @@ async fn handle_jwks(State(state): State<HttpAppState>, uri: Uri, headers: Heade
 
 async fn handle_oidc_discovery(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     if state.mode != ServerMode::Remote {
@@ -538,11 +651,12 @@ async fn handle_oidc_discovery(
 
 async fn handle_gateway_messages(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     if state.mode != ServerMode::Remote {
@@ -571,10 +685,11 @@ async fn handle_gateway_messages(
             let status = upstream.status;
             let content_type = upstream.content_type.clone();
             if upstream.is_sse {
+                let normalized_sse_ct = normalize_sse_content_type(&content_type);
                 let stream = upstream.into_usage_tracking_stream();
                 Response::builder()
                     .status(status)
-                    .header(CONTENT_TYPE, content_type)
+                    .header(CONTENT_TYPE, normalized_sse_ct)
                     .header(CACHE_CONTROL, "no-cache")
                     .header("x-accel-buffering", "no")
                     .body(Body::from_stream(stream))
@@ -611,8 +726,10 @@ async fn handle_gateway_messages(
 
 async fn handle_rpc(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
+    jar: CookieJar,
     body: Bytes,
 ) -> Response {
     if has_invalid_host_or_origin(&headers) {
@@ -622,9 +739,9 @@ async fn handle_rpc(
         );
     }
     let bearer = extract_bearer(header_str(&headers, AUTHORIZATION));
-    let cookie_hdr = collect_cookie_header(&headers);
+    let has_cookie_header = headers.contains_key(COOKIE);
     let using_cookie =
-        state.mode == ServerMode::LocalWeb || (bearer.is_none() && cookie_hdr.is_some());
+        state.mode == ServerMode::LocalWeb || (bearer.is_none() && has_cookie_header);
     let require_origin = state.mode == ServerMode::LocalWeb || using_cookie;
     let host = extract_request_host(&headers, &uri);
     let origin = header_str(&headers, ORIGIN);
@@ -632,7 +749,7 @@ async fn handle_rpc(
     if !validate_host_and_origin(
         state.mode,
         state.bound_addr,
-        effective_is_tls(&state, &headers),
+        effective_is_tls(&state, peer_addr.ip(), &headers),
         host.as_deref(),
         origin,
         require_origin,
@@ -645,11 +762,14 @@ async fn handle_rpc(
 
     let now_ms = current_epoch_ms();
     let (auth, surface) = if using_cookie {
-        let cookie_str = cookie_hdr.as_deref().unwrap_or("");
+        let sid = jar
+            .get(WEB_SESSION_COOKIE_NAME)
+            .map(Cookie::value)
+            .unwrap_or_default();
         match state
             .disp
             .web_sessions()
-            .authenticate_cookie_header(cookie_str, now_ms)
+            .authenticate_session_id(sid, now_ms)
         {
             Ok((_, ctx)) => (ctx, Surface::Web),
             Err(err) => {
@@ -704,19 +824,21 @@ async fn handle_rpc(
 
 async fn handle_static_asset(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     uri: Uri,
     headers: HeaderMap,
+    jar: CookieJar,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     let now_ms = current_epoch_ms();
     if state.mode == ServerMode::LocalWeb {
-        let authed = collect_cookie_header(&headers).is_some_and(|c| {
+        let authed = jar.get(WEB_SESSION_COOKIE_NAME).is_some_and(|c| {
             state
                 .disp
                 .web_sessions()
-                .authenticate_cookie_header(&c, now_ms)
+                .authenticate_session_id(c.value(), now_ms)
                 .is_ok()
         });
         if !authed {
@@ -742,11 +864,14 @@ async fn handle_static_asset(
 
 async fn handle_fallback(
     State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     method: HttpMethod,
     uri: Uri,
     headers: HeaderMap,
+    jar: CookieJar,
+    query: Result<Query<FallbackQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Some(resp) = check_common_host_origin(&state, &headers, &uri, false) {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
         return resp;
     }
     let clean_path = uri.path();
@@ -754,12 +879,12 @@ async fn handle_fallback(
         return not_found_response();
     }
 
-    let query = uri.query().unwrap_or("");
+    let q = query.map(|Query(inner)| inner).unwrap_or_default();
     let now_ms = current_epoch_ms();
     let host = extract_request_host(&headers, &uri);
-    let is_tls = effective_is_tls(&state, &headers);
+    let is_tls = effective_is_tls(&state, peer_addr.ip(), &headers);
 
-    let raw_tok = query_param(query, "t").or_else(|| query_param(query, "token"));
+    let raw_tok = q.t.or(q.token);
     if let Some(tok) = raw_tok {
         let auth = match state.disp.tokens().authenticate_web_login(
             &tok,
@@ -786,27 +911,29 @@ async fn handle_fallback(
         };
         let fallback_next =
             (clean_path != "/" && clean_path != "/index.html").then(|| clean_path.to_string());
-        let decoded_next = query_param(query, "next").or(fallback_next);
+        let decoded_next = q.next.or(fallback_next);
         let next_loc = sanitize_next_path(decoded_next.as_deref());
-        let secure_attr = if is_tls { "; Secure" } else { "" };
-        let cookie_val = format!(
-            "{WEB_SESSION_COOKIE_NAME}={sid}; HttpOnly; SameSite=Strict{secure_attr}; Path=/"
-        );
+        let session_cookie = Cookie::build((WEB_SESSION_COOKIE_NAME, sid))
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .secure(is_tls)
+            .path("/")
+            .build();
         return Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(LOCATION, next_loc)
-            .header(SET_COOKIE, cookie_val)
+            .header(SET_COOKIE, session_cookie.to_string())
             .header(CACHE_CONTROL, "no-store")
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
     if state.mode == ServerMode::LocalWeb {
-        let authed = collect_cookie_header(&headers).is_some_and(|c| {
+        let authed = jar.get(WEB_SESSION_COOKIE_NAME).is_some_and(|c| {
             state
                 .disp
                 .web_sessions()
-                .authenticate_cookie_header(&c, now_ms)
+                .authenticate_session_id(c.value(), now_ms)
                 .is_ok()
         });
         if !authed {
@@ -823,6 +950,7 @@ async fn handle_fallback(
 
 fn check_common_host_origin(
     state: &HttpAppState,
+    peer_ip: IpAddr,
     headers: &HeaderMap,
     uri: &Uri,
     require_origin: bool,
@@ -838,7 +966,7 @@ fn check_common_host_origin(
     if !validate_host_and_origin(
         state.mode,
         state.bound_addr,
-        effective_is_tls(state, headers),
+        effective_is_tls(state, peer_ip, headers),
         host.as_deref(),
         origin,
         require_origin,
@@ -851,13 +979,80 @@ fn check_common_host_origin(
     None
 }
 
-fn effective_is_tls(state: &HttpAppState, headers: &HeaderMap) -> bool {
-    if state.mode == ServerMode::LocalWeb {
+fn effective_is_tls(state: &HttpAppState, peer_ip: IpAddr, headers: &HeaderMap) -> bool {
+    effective_is_tls_for_peer(
+        state.mode,
+        state.tls_enabled,
+        peer_ip,
+        &state.trusted_proxies,
+        headers,
+    )
+}
+
+fn effective_is_tls_for_peer(
+    mode: ServerMode,
+    tls_enabled: bool,
+    peer_ip: IpAddr,
+    trusted_proxies: &[IpNet],
+    headers: &HeaderMap,
+) -> bool {
+    if mode == ServerMode::LocalWeb {
         return false;
     }
-    state.tls_enabled
-        || header_str(headers, "x-forwarded-proto")
+    if tls_enabled {
+        return true;
+    }
+    is_trusted_proxy(peer_ip, trusted_proxies)
+        && header_str(headers, "x-forwarded-proto")
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+}
+
+fn default_trusted_proxies() -> Vec<IpNet> {
+    let mut nets = Vec::new();
+    if let Ok(v4) = ipnet::Ipv4Net::new(Ipv4Addr::new(127, 0, 0, 0), IPV4_LOOPBACK_PREFIX_LEN) {
+        nets.push(IpNet::V4(v4));
+    }
+    if let Ok(v6) = ipnet::Ipv6Net::new(Ipv6Addr::LOCALHOST, IPV6_LOOPBACK_PREFIX_LEN) {
+        nets.push(IpNet::V6(v6));
+    }
+    nets
+}
+
+fn parse_trusted_proxies(raw: Option<&str>) -> Vec<IpNet> {
+    let Some(spec) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_trusted_proxies();
+    };
+    if spec.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let mut nets = Vec::new();
+    for entry in spec.split(',') {
+        let token = entry.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Ok(net) = IpNet::from_str(token) {
+            nets.push(net);
+        } else if let Ok(ip) = IpAddr::from_str(token) {
+            nets.push(IpNet::from(ip.to_canonical()));
+        } else {
+            tracing::warn!(
+                entry = token,
+                "ignoring invalid YUNTA_TRUSTED_PROXIES entry"
+            );
+        }
+    }
+    nets
+}
+
+fn trusted_proxies_from_env() -> Vec<IpNet> {
+    let raw = std::env::var("YUNTA_TRUSTED_PROXIES").ok();
+    parse_trusted_proxies(raw.as_deref())
+}
+
+fn is_trusted_proxy(peer_ip: IpAddr, trusted_proxies: &[IpNet]) -> bool {
+    let canonical = peer_ip.to_canonical();
+    trusted_proxies.iter().any(|net| net.contains(&canonical))
 }
 
 async fn authenticate_remote_bearer(
@@ -876,17 +1071,17 @@ async fn authenticate_remote_bearer(
 async fn authenticate_ws(
     disp: &Arc<Dispatcher>,
     bearer: Option<&str>,
-    headers: &HeaderMap,
+    jar: &CookieJar,
     now_ms: i64,
 ) -> Result<(AuthContext, Option<crate::auth::WebSocketSessionGuard>), ProtocolError> {
     if let Some(raw_token) = bearer {
         let auth = authenticate_remote_bearer(disp, raw_token, now_ms).await?;
         return Ok((auth, None));
     }
-    if let Some(cookie_hdr) = collect_cookie_header(headers) {
+    if let Some(cookie) = jar.get(WEB_SESSION_COOKIE_NAME) {
         let (sess_hash, auth) = disp
             .web_sessions()
-            .authenticate_cookie_header(&cookie_hdr, now_ms)?;
+            .authenticate_session_id(cookie.value(), now_ms)?;
         let guard = disp.web_sessions().track_ws(sess_hash);
         return Ok((auth, guard));
     }
@@ -914,23 +1109,6 @@ fn extract_request_host(headers: &HeaderMap, uri: &Uri) -> Option<String> {
         }
     }
     uri.authority().map(|a| a.as_str().to_string())
-}
-
-fn collect_cookie_header(headers: &HeaderMap) -> Option<String> {
-    let mut joined = String::new();
-    for val in headers.get_all(COOKIE) {
-        if let Ok(s) = val.to_str() {
-            if !joined.is_empty() {
-                joined.push_str("; ");
-            }
-            joined.push_str(s);
-        }
-    }
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined)
-    }
 }
 
 fn header_str<K: axum::http::header::AsHeaderName>(headers: &HeaderMap, key: K) -> Option<&str> {
@@ -1061,12 +1239,141 @@ fn origin_matches_host(origin: &str, host: &str, tls_enabled: bool) -> bool {
         && parsed_origin.origin() == parsed_host.origin()
 }
 
-fn query_param(query: &str, key: &str) -> Option<String> {
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
+fn normalize_sse_content_type(raw: &str) -> String {
+    match raw.split_once(';') {
+        Some((_, params)) => format!("text/event-stream;{params}"),
+        None => "text/event-stream".to_string(),
+    }
 }
 
 fn current_epoch_ms() -> i64 {
     jiff::Timestamp::now().as_millisecond()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trusted_proxy_gates_x_forwarded_proto_by_peer_cidr() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let defaults = default_trusted_proxies();
+
+        // Loopback IPv4, IPv6, and IPv4-mapped IPv6 are trusted by default.
+        assert!(effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &defaults,
+            &headers
+        ));
+        assert!(effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            &defaults,
+            &headers
+        ));
+        assert!(effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+            &defaults,
+            &headers
+        ));
+
+        // Untrusted internet peer MUST NOT spoof X-Forwarded-Proto.
+        assert!(!effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            &defaults,
+            &headers
+        ));
+
+        // Explicit CIDR list honors listed proxy ranges and rejects others.
+        let custom = parse_trusted_proxies(Some("10.0.0.0/8, 198.51.100.7"));
+        assert!(effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V4(Ipv4Addr::new(10, 4, 5, 6)),
+            &custom,
+            &headers
+        ));
+        assert!(effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            &custom,
+            &headers
+        ));
+        assert!(!effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &custom,
+            &headers
+        ));
+
+        // Explicit `none` disables proxy trust completely.
+        let none = parse_trusted_proxies(Some("none"));
+        assert!(!effective_is_tls_for_peer(
+            ServerMode::Remote,
+            false,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &none,
+            &headers
+        ));
+    }
+
+    #[test]
+    fn origin_matches_host_handles_slashes_default_ports_and_ipv6() {
+        assert!(origin_matches_host(
+            "https://example.com",
+            "example.com",
+            true
+        ));
+        assert!(origin_matches_host(
+            "https://example.com",
+            "example.com:443",
+            true
+        ));
+        assert!(!origin_matches_host(
+            "http://example.com",
+            "example.com:80",
+            true
+        ));
+        assert!(origin_matches_host(
+            "http://[::1]:8080",
+            "[::1]:8080",
+            false
+        ));
+        assert!(origin_matches_host(
+            "https://[::1]:8443",
+            "[::1]:8443",
+            true
+        ));
+        assert!(!origin_matches_host(
+            "https://example.com",
+            "example.com/evil",
+            true
+        ));
+        assert!(!origin_matches_host(
+            "https://example.com",
+            r"example.com\evil",
+            true
+        ));
+        assert!(!origin_matches_host(
+            "https://example.com/path",
+            "example.com",
+            true
+        ));
+        assert!(!origin_matches_host(
+            "https://user@example.com",
+            "example.com",
+            true
+        ));
+    }
 }

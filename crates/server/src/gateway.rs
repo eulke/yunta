@@ -9,7 +9,8 @@
 //! requests (including live `text/event-stream` SSE responses) to the upstream
 //! model endpoint without following redirects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -18,23 +19,22 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use bytes::Bytes;
+use eventsource_stream::{EventStream, Eventsource};
 use futures_util::{Stream, StreamExt};
+use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use yunta_domain::policy::{verify_ed25519_raw, PolicyKeyPair};
+use yunta_domain::policy::PolicyKeyPair;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
-
-/// Expected raw byte length of an Ed25519 JWS signature per RFC 8037.
-const ED25519_SIGNATURE_BYTES: usize = 64;
+use zeroize::Zeroizing;
 
 /// TCP/TLS connect timeout in seconds for upstream gateway model calls.
 const GATEWAY_CONNECT_TIMEOUT_SECS: u64 = 15;
 
-/// Maximum buffered line accumulator bytes while inspecting SSE chunks for usage telemetry.
-const MAX_SSE_LINE_BUFFER_BYTES: usize = 64 * 1024;
-
 /// Maximum non-SSE upstream response size buffered to inspect usage and preserve `Content-Length` (16 MiB).
+/// Also bounds a single malformed newline-free SSE event fed into the incremental usage parser.
 pub const MAX_GATEWAY_BUFFERED_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Claims carried inside a short-lived RFC 7515 EdDSA JWT gateway run token.
@@ -47,22 +47,6 @@ pub struct RunTokenClaims {
     pub max_tokens: u64,
     pub expires_at_ms: i64,
     pub key_id: String,
-}
-
-#[derive(Serialize)]
-struct JwtHeader<'a> {
-    alg: &'static str,
-    typ: &'static str,
-    kid: &'a str,
-}
-
-#[derive(Deserialize)]
-struct JwtHeaderDecoded {
-    alg: String,
-    #[serde(default)]
-    typ: Option<String>,
-    #[serde(default)]
-    kid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -122,6 +106,36 @@ impl GatewayConfig {
             provider_api_key: api_key,
             provider_header: header,
         })
+    }
+
+    /// Validates that `provider_header` and `provider_api_key` are valid HTTP header tokens
+    /// and that `upstream_endpoint` is non-empty when enabled.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.upstream_endpoint.trim().is_empty() {
+            return Err(ProtocolError::invalid(
+                "invalid_gateway_upstream",
+                "gateway upstream endpoint must not be empty when gateway is enabled",
+            ));
+        }
+        HeaderName::from_bytes(self.provider_header.as_bytes()).map_err(|err| {
+            ProtocolError::invalid(
+                "invalid_gateway_header",
+                format!(
+                    "invalid gateway provider header name `{}`: {err}",
+                    self.provider_header
+                ),
+            )
+        })?;
+        HeaderValue::from_str(&self.provider_api_key).map_err(|err| {
+            ProtocolError::invalid(
+                "invalid_gateway_api_key",
+                format!("gateway provider API key contains invalid HTTP header bytes: {err}"),
+            )
+        })?;
+        Ok(())
     }
 }
 
@@ -220,15 +234,39 @@ impl GatewayUpstreamResponse {
     }
 
     /// Converts an SSE upstream body into a zero-buffering pass-through byte stream that
-    /// inspects SSE `data: {...}` `usage` telemetry incrementally and settles the budget on EOF.
+    /// inspects SSE events incrementally via `eventsource-stream` (including multi-line
+    /// `data:` frames and payloads larger than 64 KiB) and settles the budget on EOF.
     pub fn into_usage_tracking_stream(
         self,
     ) -> impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static {
-        SseUsageStream {
-            inner: Box::pin(self.response.bytes_stream()),
-            budget_guard: Some(self.budget_guard),
-            observed_tokens: 0,
-            line_buf: Vec::new(),
+        SseUsageStream::new(Box::pin(self.response.bytes_stream()), self.budget_guard)
+    }
+}
+
+#[derive(Default)]
+struct SseFeedQueue {
+    chunks: VecDeque<Bytes>,
+    eof: bool,
+}
+
+struct SseFeedStream {
+    queue: Arc<Mutex<SseFeedQueue>>,
+}
+
+impl Stream for SseFeedStream {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Ok(mut q) = self.queue.lock() else {
+            return Poll::Ready(None);
+        };
+        if let Some(chunk) = q.chunks.pop_front() {
+            return Poll::Ready(Some(Ok(chunk)));
+        }
+        if q.eof {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
         }
     }
 }
@@ -237,7 +275,107 @@ struct SseUsageStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>,
     budget_guard: Option<RunTokenBudgetGuard>,
     observed_tokens: u64,
-    line_buf: Vec<u8>,
+    feed: Arc<Mutex<SseFeedQueue>>,
+    sse_parser: Option<Pin<Box<EventStream<SseFeedStream>>>>,
+    bytes_since_event: usize,
+    inspection_aborted: bool,
+}
+
+impl SseUsageStream {
+    fn new(
+        inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>,
+        budget_guard: RunTokenBudgetGuard,
+    ) -> Self {
+        let feed = Arc::new(Mutex::new(SseFeedQueue::default()));
+        let sse_parser = Box::pin(
+            SseFeedStream {
+                queue: Arc::clone(&feed),
+            }
+            .eventsource(),
+        );
+        Self {
+            inner,
+            budget_guard: Some(budget_guard),
+            observed_tokens: 0,
+            feed,
+            sse_parser: Some(sse_parser),
+            bytes_since_event: 0,
+            inspection_aborted: false,
+        }
+    }
+
+    fn inspect_chunk(&mut self, chunk: &Bytes) {
+        if self.sse_parser.is_none() || chunk.is_empty() {
+            return;
+        }
+        self.bytes_since_event = self.bytes_since_event.saturating_add(chunk.len());
+        if self.bytes_since_event > MAX_GATEWAY_BUFFERED_BODY_BYTES {
+            // Abort incremental SSE inspection on pathological unbounded events without
+            // interrupting raw byte pass-through, and fail closed on EOF token settlement.
+            self.inspection_aborted = true;
+            self.sse_parser = None;
+            if let Ok(mut q) = self.feed.lock() {
+                q.chunks.clear();
+                q.eof = true;
+            }
+            return;
+        }
+        if let Ok(mut q) = self.feed.lock() {
+            q.chunks.push_back(chunk.clone());
+        }
+        self.drain_events();
+    }
+
+    fn finish_sse(&mut self) {
+        if self.sse_parser.is_none() {
+            return;
+        }
+        if let Ok(mut q) = self.feed.lock() {
+            q.eof = true;
+        }
+        self.drain_events();
+    }
+
+    fn drain_events(&mut self) {
+        let waker = futures_util::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        while let Some(parser) = self.sse_parser.as_mut() {
+            match parser.as_mut().poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(event))) => {
+                    self.bytes_since_event = 0;
+                    self.record_event_data(&event.data);
+                }
+                Poll::Ready(Some(Err(_))) => {
+                    self.inspection_aborted = true;
+                    self.bytes_since_event = 0;
+                }
+                Poll::Ready(None) => {
+                    if !self.feed.lock().is_ok_and(|q| q.eof) {
+                        self.inspection_aborted = true;
+                    }
+                    self.sse_parser = None;
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+    }
+
+    fn record_event_data(&mut self, data: &str) {
+        let payload = data.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(payload) {
+            let used = extract_usage_tokens(&val);
+            if used > 0 {
+                self.observed_tokens = self.observed_tokens.saturating_add(used);
+                if let Some(guard) = self.budget_guard.as_mut() {
+                    guard.record_observed(used);
+                }
+            }
+        }
+    }
 }
 
 impl Stream for SseUsageStream {
@@ -250,53 +388,21 @@ impl Stream for SseUsageStream {
                 Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(None) => {
-                self.flush_tail_line();
+                self.finish_sse();
                 if let Some(guard) = self.budget_guard.take() {
-                    guard.settle(self.observed_tokens);
+                    if self.inspection_aborted {
+                        // Fail closed when inspection aborted on an oversized unseparated event
+                        // so an upstream cannot bypass the run token cap by dropping final usage.
+                        let charge = self.observed_tokens.max(guard.reserved);
+                        guard.settle(charge);
+                    } else {
+                        guard.settle(self.observed_tokens);
+                    }
                 }
                 Poll::Ready(None)
             }
             other => other,
         }
-    }
-}
-
-impl SseUsageStream {
-    fn inspect_chunk(&mut self, chunk: &[u8]) {
-        for &byte in chunk {
-            if byte == b'\n' {
-                self.process_buffered_line();
-            } else if self.line_buf.len() < MAX_SSE_LINE_BUFFER_BYTES {
-                self.line_buf.push(byte);
-            }
-        }
-    }
-
-    fn flush_tail_line(&mut self) {
-        if !self.line_buf.is_empty() {
-            self.process_buffered_line();
-        }
-    }
-
-    fn process_buffered_line(&mut self) {
-        if let Ok(line) = std::str::from_utf8(&self.line_buf) {
-            let trimmed = line.trim();
-            if let Some(data) = trimmed.strip_prefix("data:") {
-                let payload = data.trim();
-                if !payload.is_empty() && payload != "[DONE]" {
-                    if let Ok(val) = serde_json::from_str::<Value>(payload) {
-                        let used = extract_usage_tokens(&val);
-                        if used > 0 {
-                            self.observed_tokens = self.observed_tokens.saturating_add(used);
-                            if let Some(guard) = self.budget_guard.as_mut() {
-                                guard.record_observed(used);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.line_buf.clear();
     }
 }
 
@@ -339,6 +445,7 @@ impl GatewayState {
         cfg: GatewayConfig,
         ca_pem: Option<&[u8]>,
     ) -> Result<(), ProtocolError> {
+        cfg.validate()?;
         let client = build_gateway_client(ca_pem)?;
         if let Ok(mut h) = self.http.lock() {
             *h = client;
@@ -369,7 +476,7 @@ impl GatewayState {
             .unwrap_or(0)
     }
 
-    /// Issues a standard RFC 7515 EdDSA JWT run token
+    /// Issues a standard RFC 7515 EdDSA JWT run token via `jsonwebtoken`
     /// (`<base64url(header)>.<base64url(claims)>.<base64url(ed25519_sig)>`).
     #[must_use]
     pub fn issue_run_token(keypair: &PolicyKeyPair, claims: &RunTokenClaims) -> String {
@@ -378,65 +485,47 @@ impl GatewayState {
         } else {
             claims.key_id.as_str()
         };
-        let header = JwtHeader {
-            alg: "EdDSA",
-            typ: "JWT",
-            kid,
-        };
+        let mut header = Header::new(Algorithm::EdDSA);
+        header.typ = Some("JWT".to_string());
+        header.kid = Some(kid.to_string());
         let payload = JwtPayload {
             claims,
             exp: claims.expires_at_ms.div_euclid(1_000),
             sub: &claims.actor_id,
         };
-        let header_json = serde_json::to_vec(&header).unwrap_or_default();
-        let payload_json = serde_json::to_vec(&payload).unwrap_or_default();
-        let header_b64 = URL_SAFE_NO_PAD.encode(&header_json);
-        let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_json);
-        let signing_input = format!("{header_b64}.{payload_b64}");
-        let sig_raw = keypair.sign_raw(signing_input.as_bytes());
-        let sig_b64 = URL_SAFE_NO_PAD.encode(sig_raw);
-        format!("{signing_input}.{sig_b64}")
+        let pkcs8 = Zeroizing::new(keypair.ed25519_pkcs8_der());
+        let encoding_key = EncodingKey::from_ed_der(pkcs8.as_ref());
+        jsonwebtoken::encode(&header, &payload, &encoding_key).unwrap_or_default()
     }
 
-    /// Verifies an RFC 7515 EdDSA JWT run token against `public_key_bytes` at `now_ms`.
+    /// Verifies an RFC 7515 EdDSA JWT run token against `public_key_bytes` at `now_ms`
+    /// using the shared `jsonwebtoken` verifier.
     pub fn verify_run_token(
         token: &str,
         public_key_bytes: &[u8; 32],
         now_ms: i64,
     ) -> Result<RunTokenClaims, ProtocolError> {
-        let mut parts = token.split('.');
-        let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Err(ProtocolError::new(
-                ErrorCode::Unauthenticated,
-                Some("invalid_run_token"),
-                "malformed gateway run token (expected RFC 7515 JWT with 3 segments)",
-            ));
-        };
-
-        let header_raw = URL_SAFE_NO_PAD.decode(header_b64).map_err(|_| {
+        let header = jsonwebtoken::decode_header(token).map_err(|err| {
+            let is_alg = matches!(
+                err.kind(),
+                jsonwebtoken::errors::ErrorKind::InvalidAlgorithm
+                    | jsonwebtoken::errors::ErrorKind::InvalidAlgorithmName
+            );
             ProtocolError::new(
                 ErrorCode::Unauthenticated,
-                Some("invalid_run_token"),
-                "cannot decode gateway JWT header",
+                Some(if is_alg {
+                    "invalid_run_token_alg"
+                } else {
+                    "invalid_run_token"
+                }),
+                format!("invalid gateway JWT header: {err}"),
             )
         })?;
-        let header: JwtHeaderDecoded = serde_json::from_slice(&header_raw).map_err(|_| {
-            ProtocolError::new(
-                ErrorCode::Unauthenticated,
-                Some("invalid_run_token"),
-                "cannot parse gateway JWT header",
-            )
-        })?;
-        if header.alg != "EdDSA" {
+        if header.alg != Algorithm::EdDSA {
             return Err(ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("invalid_run_token_alg"),
-                format!(
-                    "unsupported gateway JWT alg `{}`; expected `EdDSA`",
-                    header.alg
-                ),
+                "unsupported gateway JWT alg; expected `EdDSA`",
             ));
         }
         if let Some(ref typ) = header.typ {
@@ -449,46 +538,37 @@ impl GatewayState {
             }
         }
 
-        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).map_err(|_| {
+        let x_b64 = URL_SAFE_NO_PAD.encode(public_key_bytes);
+        let decoding_key = DecodingKey::from_ed_components(&x_b64).map_err(|err| {
             ProtocolError::new(
                 ErrorCode::Unauthenticated,
                 Some("invalid_run_token_signature"),
-                "cannot decode gateway JWT signature",
+                format!("invalid gateway verification key: {err}"),
             )
         })?;
-        if sig_bytes.len() != ED25519_SIGNATURE_BYTES {
-            return Err(ProtocolError::new(
-                ErrorCode::Unauthenticated,
-                Some("invalid_run_token_signature"),
-                "invalid gateway JWT signature length",
-            ));
-        }
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.validate_exp = false;
+        validation.required_spec_claims.clear();
 
-        let signing_input = format!("{header_b64}.{payload_b64}");
-        let valid = verify_ed25519_raw(signing_input.as_bytes(), &sig_bytes, public_key_bytes)
-            .unwrap_or(false);
-        if !valid {
-            return Err(ProtocolError::new(
-                ErrorCode::Unauthenticated,
-                Some("invalid_run_token_signature"),
-                "gateway run token Ed25519 signature verification failed",
-            ));
-        }
-
-        let payload_raw = URL_SAFE_NO_PAD.decode(payload_b64).map_err(|_| {
-            ProtocolError::new(
-                ErrorCode::Unauthenticated,
-                Some("invalid_run_token"),
-                "cannot decode gateway run token claims",
-            )
-        })?;
-        let claims: RunTokenClaims = serde_json::from_slice(&payload_raw).map_err(|_| {
-            ProtocolError::new(
-                ErrorCode::Unauthenticated,
-                Some("invalid_run_token"),
-                "cannot parse gateway run token claims",
-            )
-        })?;
+        let token_data = jsonwebtoken::decode::<RunTokenClaims>(token, &decoding_key, &validation)
+            .map_err(|err| {
+                let rule = match err.kind() {
+                    jsonwebtoken::errors::ErrorKind::InvalidSignature => {
+                        "invalid_run_token_signature"
+                    }
+                    jsonwebtoken::errors::ErrorKind::InvalidAlgorithm
+                    | jsonwebtoken::errors::ErrorKind::InvalidAlgorithmName => {
+                        "invalid_run_token_alg"
+                    }
+                    _ => "invalid_run_token",
+                };
+                ProtocolError::new(
+                    ErrorCode::Unauthenticated,
+                    Some(rule),
+                    format!("gateway run token verification failed: {err}"),
+                )
+            })?;
+        let claims = token_data.claims;
         if let Some(ref header_kid) = header.kid {
             if !claims.key_id.is_empty() && header_kid != &claims.key_id {
                 return Err(ProtocolError::new(
@@ -544,6 +624,7 @@ impl GatewayState {
                 "model gateway is disabled on this server",
             ));
         }
+        cfg.validate()?;
         let claims = Self::verify_run_token(bearer_run_token, &keypair.public_key_bytes(), now_ms)?;
         let budget_guard = self.validate_and_reserve_budget(&claims, body)?;
 
@@ -560,10 +641,34 @@ impl GatewayState {
             }
         };
 
+        let header_name = match HeaderName::from_bytes(cfg.provider_header.as_bytes()) {
+            Ok(name) => name,
+            Err(err) => {
+                budget_guard.cancel();
+                return Err(ProtocolError::invalid(
+                    "invalid_gateway_header",
+                    format!(
+                        "invalid gateway provider header `{}`: {err}",
+                        cfg.provider_header
+                    ),
+                ));
+            }
+        };
+        let header_value = match HeaderValue::from_str(&cfg.provider_api_key) {
+            Ok(val) => val,
+            Err(err) => {
+                budget_guard.cancel();
+                return Err(ProtocolError::invalid(
+                    "invalid_gateway_api_key",
+                    format!("invalid gateway provider API key header value: {err}"),
+                ));
+            }
+        };
+
         let mut req = client
             .post(&url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(&cfg.provider_header, &cfg.provider_api_key)
+            .header(header_name, header_value)
             .body(body.to_vec());
 
         // Forward safe provider protocol headers (never forwarding the client's run token).
@@ -804,4 +909,181 @@ fn extract_usage_tokens(val: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     input.saturating_add(output)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn test_claims() -> RunTokenClaims {
+        RunTokenClaims {
+            run_id: "run-1".into(),
+            actor_id: "alice".into(),
+            project: "default".into(),
+            allowed_models: vec!["claude-sonnet-4-6".into()],
+            max_tokens: 1_000,
+            expires_at_ms: 1_700_000_060_000,
+            key_id: "kid-1".into(),
+        }
+    }
+
+    #[test]
+    fn jsonwebtoken_eddsa_roundtrip_and_rejection_cases() {
+        let kp = PolicyKeyPair::from_seed("kid-1", [7u8; 32]);
+        let claims = test_claims();
+        let token = GatewayState::issue_run_token(&kp, &claims);
+        assert_eq!(token.split('.').count(), 3);
+
+        let verified =
+            GatewayState::verify_run_token(&token, &kp.public_key_bytes(), 1_700_000_000_000)
+                .unwrap();
+        assert_eq!(verified, claims);
+
+        // Wrong signing key rejected with invalid_run_token_signature.
+        let other = PolicyKeyPair::from_seed("kid-1", [9u8; 32]);
+        let bad_sig =
+            GatewayState::verify_run_token(&token, &other.public_key_bytes(), 1_700_000_000_000)
+                .unwrap_err();
+        assert_eq!(bad_sig.rule.as_deref(), Some("invalid_run_token_signature"));
+
+        // Expired token rejected against injected now_ms.
+        let expired =
+            GatewayState::verify_run_token(&token, &kp.public_key_bytes(), 1_700_000_060_000)
+                .unwrap_err();
+        assert_eq!(expired.rule.as_deref(), Some("run_token_expired"));
+
+        // `alg: HS256` rejected with invalid_run_token_alg; `alg: none` rejected unauthenticated.
+        let hs_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"kid-1"}"#);
+        let payload_seg = token.split('.').nth(1).unwrap();
+        let alg_hs = format!("{hs_hdr}.{payload_seg}.AAAA");
+        let err_hs =
+            GatewayState::verify_run_token(&alg_hs, &kp.public_key_bytes(), 1_700_000_000_000)
+                .unwrap_err();
+        assert_eq!(err_hs.rule.as_deref(), Some("invalid_run_token_alg"));
+
+        let forged_hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT","kid":"kid-1"}"#);
+        let alg_none = format!("{forged_hdr}.{payload_seg}.");
+        let err =
+            GatewayState::verify_run_token(&alg_none, &kp.public_key_bytes(), 1_700_000_000_000)
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unauthenticated);
+    }
+
+    #[test]
+    fn gateway_config_validate_rejects_invalid_headers() {
+        let mut bad = GatewayConfig {
+            enabled: true,
+            upstream_endpoint: "https://api.example.invalid".into(),
+            upstream_path: GatewayConfig::default().upstream_path,
+            provider_api_key: "secret\r\nX-Injected: 1".into(),
+            provider_header: "x-api-key".into(),
+        };
+        assert_eq!(
+            bad.validate().unwrap_err().rule.as_deref(),
+            Some("invalid_gateway_api_key")
+        );
+        bad.provider_api_key = "valid-secret".into();
+        bad.provider_header = "bad header name".into();
+        assert_eq!(
+            bad.validate().unwrap_err().rule.as_deref(),
+            Some("invalid_gateway_header")
+        );
+        bad.provider_header = "x-api-key".into();
+        assert!(bad.validate().is_ok());
+    }
+
+    #[tokio::test]
+    async fn sse_usage_stream_parses_multiline_and_over_64kib_events_without_buffering() {
+        let tracker = Arc::new(Mutex::new(BTreeMap::<String, RunTokenBudget>::new()));
+        let guard = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            run_id: "run-sse".into(),
+            reserved: 100,
+            observed: 0,
+            settled: false,
+        };
+        {
+            tracker.lock().unwrap().insert(
+                "run-sse".into(),
+                RunTokenBudget {
+                    used: 0,
+                    in_flight: 100,
+                },
+            );
+        }
+
+        // Chunk 1: partial multi-line SSE event (must stream immediately without buffering).
+        let big_pad = "x".repeat(72 * 1024);
+        let chunk1 = Bytes::from(format!(
+            "event: message_delta\r\ndata: {{\"pad\":\"{big_pad}\",\r\n"
+        ));
+        // Chunk 2: completes the >72 KiB multi-line JSON event with usage = 42.
+        let chunk2 =
+            Bytes::from("data: \"usage\":{\"input_tokens\":17,\"output_tokens\":25}}\r\n\r\n");
+        let chunk3 = Bytes::from("data: [DONE]\n\n");
+
+        let upstream = futures_util::stream::iter(vec![
+            Ok::<Bytes, reqwest::Error>(chunk1.clone()),
+            Ok(chunk2.clone()),
+            Ok(chunk3.clone()),
+        ]);
+        let mut stream = SseUsageStream::new(Box::pin(upstream), guard);
+
+        let got1 = stream.next().await.unwrap().unwrap();
+        assert_eq!(
+            got1, chunk1,
+            "first SSE chunk must pass through immediately"
+        );
+        let got2 = stream.next().await.unwrap().unwrap();
+        assert_eq!(got2, chunk2);
+        let got3 = stream.next().await.unwrap().unwrap();
+        assert_eq!(got3, chunk3);
+        assert!(stream.next().await.is_none());
+
+        let settled = tracker.lock().unwrap().get("run-sse").copied().unwrap();
+        assert_eq!(settled.in_flight, 0);
+        assert_eq!(settled.used, 42);
+    }
+
+    #[tokio::test]
+    async fn sse_usage_stream_fails_closed_when_oversized_event_aborts_inspection() {
+        let tracker = Arc::new(Mutex::new(BTreeMap::<String, RunTokenBudget>::new()));
+        let guard = RunTokenBudgetGuard {
+            tracker: Arc::clone(&tracker),
+            run_id: "run-oversize".into(),
+            reserved: 250,
+            observed: 0,
+            settled: false,
+        };
+        tracker.lock().unwrap().insert(
+            "run-oversize".into(),
+            RunTokenBudget {
+                used: 0,
+                in_flight: 250,
+            },
+        );
+
+        let huge_unseparated = Bytes::from(format!(
+            "data: {}",
+            "a".repeat(MAX_GATEWAY_BUFFERED_BODY_BYTES + 128)
+        ));
+        let upstream =
+            futures_util::stream::iter(vec![Ok::<Bytes, reqwest::Error>(huge_unseparated.clone())]);
+        let mut stream = SseUsageStream::new(Box::pin(upstream), guard);
+        assert_eq!(stream.next().await.unwrap().unwrap(), huge_unseparated);
+        assert!(stream.next().await.is_none());
+
+        let settled = tracker
+            .lock()
+            .unwrap()
+            .get("run-oversize")
+            .copied()
+            .unwrap();
+        assert_eq!(settled.in_flight, 0);
+        assert_eq!(
+            settled.used, 250,
+            "oversized-event inspection abort must fail closed and charge reserved tokens"
+        );
+    }
 }

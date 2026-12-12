@@ -137,18 +137,25 @@ async fn setup_platform_server() -> (
     (tmp, forge, dispatcher, server, endpoint, admin_tok)
 }
 
-async fn http_get_status(endpoint: &str, path: &str) -> u16 {
+async fn http_get_response(endpoint: &str, path: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(endpoint).await.unwrap();
     let req = format!("GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf).await.unwrap();
-    let text = String::from_utf8_lossy(&buf);
-    text.lines()
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
+}
+
+async fn http_get_status(endpoint: &str, path: &str) -> u16 {
+    http_get_response(endpoint, path).await.0
 }
 
 #[tokio::test]
@@ -197,7 +204,34 @@ async fn metrics_disabled_contract_and_10000_run_summary_under_200ms() {
         .await
         .unwrap();
     assert!(export.prometheus.contains("yunta_factory_runs_total 10000"));
-    assert_eq!(http_get_status(&endpoint, "/metrics").await, 200);
+    let (metrics_status, metrics_headers, metrics_body) =
+        http_get_response(&endpoint, "/metrics").await;
+    assert_eq!(metrics_status, 200);
+    assert!(
+        metrics_headers.lines().any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("content-type")
+                    && v.trim().eq_ignore_ascii_case(
+                        "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                    )
+            })
+        }),
+        "GET /metrics must return OpenMetrics 1.0.0 content-type, got:\n{metrics_headers}"
+    );
+    assert!(
+        metrics_body.contains("yunta_factory_runs_total 10000"),
+        "GET /metrics body missing factory run counter:\n{metrics_body}"
+    );
+    assert!(
+        metrics_body.trim_end().ends_with("# EOF"),
+        "GET /metrics body must end with OpenMetrics # EOF sentinel:\n{metrics_body}"
+    );
+    for help_line in metrics_body.lines().filter(|l| l.starts_with("# HELP ")) {
+        assert!(
+            !help_line.ends_with(".."),
+            "OpenMetrics # HELP line must not have double periods: `{help_line}`"
+        );
+    }
 
     // 2. Deny `economics` quadrant -> summary omits `economics` while keeping `flow`!
     let _: PolicyStatusView = client

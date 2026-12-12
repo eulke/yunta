@@ -106,6 +106,7 @@ impl YuntaApp {
         });
 
         if let Some(snapshot) = saved_view {
+            self.pending_open_run = None;
             self.screen = snapshot.screen;
             self.current_route = snapshot.route;
             self.active_run = snapshot.active_run;
@@ -149,7 +150,7 @@ impl YuntaApp {
                 Step::handled()
             }
             Stroke::Backspace => {
-                self.session_switcher_query.pop();
+                crate::text_edit::pop_last_grapheme(&mut self.session_switcher_query);
                 Step::handled()
             }
             Stroke::Char(c) => {

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use surco_core::code::Language;
 use surco_core::components::{Fields, Heading, Note as SurcoNote, Prose, Section};
 use surco_core::{Doc, Line, Tone};
+use syn::visit::{self, Visit};
 use yunta_domain::document::{
     FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion, TaskItem,
     TasksDocument,
@@ -52,6 +53,8 @@ const MIN_FOLDED_HELPER_LINES: usize = 2;
 /// Folds non-test helper functions in a proof file while preserving exact 1-based
 /// original file line numbers on every shown line.
 ///
+/// Uses `syn` AST spans for Rust (falling back to a string/comment-aware lexer on
+/// incomplete fragments) and string/comment-aware lexing for Go, Python, and JS/TS.
 /// Any helper whose body overlaps `open_lines` stays unfolded so a note pointing
 /// inside it remains visible. Files in languages not recognized by the helper
 /// reader are returned whole with 1-based line numbers.
@@ -71,11 +74,17 @@ pub fn fold_proof_file(path: &str, source: &str, open_lines: &BTreeSet<usize>) -
         return whole_rows(&raw_lines, open_lines);
     }
 
+    if lang == Language::Rust {
+        if let Some(spans) = collect_rust_helper_spans(source, raw_lines.len()) {
+            return apply_fold_spans(&raw_lines, &spans, open_lines);
+        }
+    }
+
     let mut rows = Vec::new();
     let mut idx = 0usize;
     while idx < raw_lines.len() {
         if let Some((end_idx, hidden, summary)) =
-            detect_foldable_helper(&raw_lines, idx, lang, open_lines)
+            detect_foldable_helper_lexed(&raw_lines, idx, lang, open_lines)
         {
             if hidden >= MIN_FOLDED_HELPER_LINES {
                 rows.push(CodeRow::Folded { summary });
@@ -108,7 +117,131 @@ fn whole_rows(raw_lines: &[&str], open_lines: &BTreeSet<usize>) -> Vec<CodeRow> 
         .collect()
 }
 
-fn detect_foldable_helper(
+/// 0-based inclusive `(start_idx, end_idx)` line range of a foldable helper function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FoldSpan {
+    start_idx: usize,
+    end_idx: usize,
+}
+
+fn collect_rust_helper_spans(source: &str, line_count: usize) -> Option<Vec<FoldSpan>> {
+    let file = syn::parse_file(source).ok()?;
+    let mut visitor = RustHelperVisitor {
+        line_count,
+        spans: Vec::new(),
+    };
+    visitor.visit_file(&file);
+    visitor.spans.sort_by_key(|s| (s.start_idx, s.end_idx));
+    // Keep only non-overlapping outermost helper spans.
+    let mut filtered: Vec<FoldSpan> = Vec::with_capacity(visitor.spans.len());
+    for span in visitor.spans {
+        if filtered
+            .last()
+            .is_some_and(|prev| span.start_idx <= prev.end_idx)
+        {
+            continue;
+        }
+        filtered.push(span);
+    }
+    Some(filtered)
+}
+
+struct RustHelperVisitor {
+    line_count: usize,
+    spans: Vec<FoldSpan>,
+}
+
+impl RustHelperVisitor {
+    fn is_test_attr(attr: &syn::Attribute) -> bool {
+        attr.path().segments.last().is_some_and(|seg| {
+            let ident = seg.ident.to_string();
+            ident == "test" || ident.ends_with("_test") || ident == "rstest" || ident == "bench"
+        })
+    }
+}
+
+impl<'ast> Visit<'ast> for RustHelperVisitor {
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if node.attrs.iter().any(Self::is_test_attr) {
+            return;
+        }
+        let mut start_line = node.sig.fn_token.span.start().line;
+        if let Some(tok) = &node.sig.constness {
+            start_line = start_line.min(tok.span.start().line);
+        }
+        if let Some(tok) = &node.sig.asyncness {
+            start_line = start_line.min(tok.span.start().line);
+        }
+        if let Some(tok) = &node.sig.unsafety {
+            start_line = start_line.min(tok.span.start().line);
+        }
+        if let Some(abi) = &node.sig.abi {
+            start_line = start_line.min(abi.extern_token.span.start().line);
+        }
+        match &node.vis {
+            syn::Visibility::Public(tok) => {
+                start_line = start_line.min(tok.span.start().line);
+            }
+            syn::Visibility::Restricted(res) => {
+                start_line = start_line.min(res.pub_token.span.start().line);
+            }
+            syn::Visibility::Inherited => {}
+        }
+        let end_line = node.block.brace_token.span.close().end().line;
+        if start_line >= 1 && end_line >= start_line && end_line <= self.line_count {
+            let start_idx = start_line - 1;
+            let end_idx = end_line - 1;
+            if end_idx.saturating_sub(start_idx) >= MIN_FOLDED_HELPER_LINES {
+                self.spans.push(FoldSpan { start_idx, end_idx });
+                return;
+            }
+        }
+        visit::visit_item_fn(self, node);
+    }
+}
+
+fn apply_fold_spans(
+    raw_lines: &[&str],
+    spans: &[FoldSpan],
+    open_lines: &BTreeSet<usize>,
+) -> Vec<CodeRow> {
+    let mut rows = Vec::new();
+    let mut idx = 0usize;
+    let mut span_cursor = 0usize;
+    while idx < raw_lines.len() {
+        while spans.get(span_cursor).is_some_and(|s| s.start_idx < idx) {
+            span_cursor += 1;
+        }
+        if let Some(&span) = spans.get(span_cursor).filter(|s| s.start_idx == idx) {
+            let note_inside =
+                ((span.start_idx + 1)..=(span.end_idx + 1)).any(|ln| open_lines.contains(&ln));
+            let hidden = span.end_idx.saturating_sub(span.start_idx);
+            if !note_inside && hidden >= MIN_FOLDED_HELPER_LINES {
+                let first = raw_lines.get(idx).copied().unwrap_or_default();
+                let head = first.trim_end().trim_end_matches('{').trim_end();
+                rows.push(CodeRow::Folded {
+                    summary: format!("{head} {{ ... {hidden} lines }}"),
+                });
+                idx = span.end_idx + 1;
+                span_cursor += 1;
+                continue;
+            }
+            span_cursor += 1;
+        }
+        if let Some(text) = raw_lines.get(idx) {
+            let number = idx + 1;
+            rows.push(CodeRow::Source {
+                number,
+                text: (*text).to_string(),
+                marked: open_lines.contains(&number),
+            });
+        }
+        idx += 1;
+    }
+    rows
+}
+
+fn detect_foldable_helper_lexed(
     lines: &[&str],
     idx: usize,
     lang: Language,
@@ -122,24 +255,12 @@ fn detect_foldable_helper(
 
     match lang {
         Language::Python => {
-            if !(trimmed.starts_with("def ") || trimmed.starts_with("async def "))
-                || !trimmed.trim_end().ends_with(':')
-            {
+            if !(trimmed.starts_with("def ") || trimmed.starts_with("async def ")) {
                 return None;
             }
+            let header_end = find_python_header_end(lines, idx)?;
             let base_indent = line.len().saturating_sub(trimmed.len());
-            let mut end = idx;
-            for (j, next) in lines.iter().enumerate().skip(idx + 1) {
-                let next_trimmed = next.trim();
-                if next_trimmed.is_empty() {
-                    continue;
-                }
-                let next_indent = next.len().saturating_sub(next.trim_start().len());
-                if next_indent <= base_indent {
-                    break;
-                }
-                end = j;
-            }
+            let end = find_python_body_end(lines, header_end, base_indent);
             let hidden = end.saturating_sub(idx);
             let note_inside = ((idx + 1)..=(end + 1)).any(|ln| open_lines.contains(&ln));
             if note_inside || hidden < MIN_FOLDED_HELPER_LINES {
@@ -157,6 +278,7 @@ fn detect_foldable_helper(
                     trimmed.starts_with("fn ")
                         || trimmed.starts_with("pub fn ")
                         || trimmed.starts_with("pub(crate) fn ")
+                        || trimmed.starts_with("pub(super) fn ")
                         || trimmed.starts_with("async fn ")
                         || trimmed.starts_with("pub async fn ")
                 }
@@ -165,28 +287,15 @@ fn detect_foldable_helper(
                     trimmed.starts_with("function ")
                         || trimmed.starts_with("async function ")
                         || trimmed.starts_with("export function ")
+                        || trimmed.starts_with("export async function ")
+                        || trimmed.starts_with("export default function ")
                 }
                 _ => false,
             };
-            if !is_fn_start || !line.contains('{') {
+            if !is_fn_start {
                 return None;
             }
-            let mut depth = 0i32;
-            let mut end = None;
-            for (j, cur) in lines.iter().enumerate().skip(idx) {
-                for ch in cur.chars() {
-                    if ch == '{' {
-                        depth += 1;
-                    } else if ch == '}' {
-                        depth -= 1;
-                    }
-                }
-                if depth == 0 {
-                    end = Some(j);
-                    break;
-                }
-            }
-            let end_idx = end?;
+            let end_idx = find_brace_block_end_lexed(lines, idx, lang)?;
             let hidden = end_idx.saturating_sub(idx);
             let note_inside = ((idx + 1)..=(end_idx + 1)).any(|ln| open_lines.contains(&ln));
             if note_inside || hidden < MIN_FOLDED_HELPER_LINES {
@@ -197,6 +306,346 @@ fn detect_foldable_helper(
         }
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexState {
+    Code,
+    DoubleQuote,
+    SingleQuote,
+    Backtick { js_template: bool },
+    RawRust { hashes: usize },
+    BlockComment { depth: usize },
+}
+
+fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: Language) -> Option<usize> {
+    let mut state = LexState::Code;
+    let mut template_brace_stack: Vec<usize> = Vec::new();
+    let mut brace_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut saw_body_open = false;
+
+    for (line_idx, raw) in lines.iter().enumerate().skip(start_idx) {
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while let Some(&b) = bytes.get(i) {
+            match state {
+                LexState::Code => {
+                    if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                        break;
+                    }
+                    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        state = LexState::BlockComment { depth: 1 };
+                        i += 2;
+                        continue;
+                    }
+                    if lang == Language::Rust && b == b'r' {
+                        if let Some((hashes, next_i)) = try_rust_raw_string_start(bytes, i) {
+                            state = LexState::RawRust { hashes };
+                            i = next_i;
+                            continue;
+                        }
+                    }
+                    if b == b'"' {
+                        state = LexState::DoubleQuote;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'\'' {
+                        if lang == Language::Rust {
+                            if let Some(next_i) = try_rust_char_literal_end(bytes, i) {
+                                i = next_i;
+                                continue;
+                            }
+                            // Rust lifetime `'a`, not a char literal.
+                            i += 1;
+                            continue;
+                        }
+                        state = LexState::SingleQuote;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'`' && matches!(lang, Language::Go | Language::Script) {
+                        state = LexState::Backtick {
+                            js_template: lang == Language::Script,
+                        };
+                        i += 1;
+                        continue;
+                    }
+                    match b {
+                        b'(' => paren_depth = paren_depth.saturating_add(1),
+                        b')' => paren_depth = paren_depth.saturating_sub(1),
+                        b';' if !saw_body_open && paren_depth == 0 => return None,
+                        b'{' => {
+                            if let Some(top) = template_brace_stack.last_mut() {
+                                *top = top.saturating_add(1);
+                            } else if saw_body_open || paren_depth == 0 {
+                                saw_body_open = true;
+                                brace_depth = brace_depth.saturating_add(1);
+                            }
+                        }
+                        b'}' => {
+                            if let Some(top) = template_brace_stack.last_mut() {
+                                if *top == 0 {
+                                    template_brace_stack.pop();
+                                    state = LexState::Backtick { js_template: true };
+                                } else {
+                                    *top -= 1;
+                                }
+                            } else if saw_body_open {
+                                brace_depth = brace_depth.saturating_sub(1);
+                                if brace_depth == 0 {
+                                    return Some(line_idx);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                LexState::DoubleQuote => {
+                    if b == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if b == b'"' {
+                        state = LexState::Code;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::SingleQuote => {
+                    if b == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if b == b'\'' {
+                        state = LexState::Code;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::Backtick { js_template } => {
+                    if js_template && b == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if js_template && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                        template_brace_stack.push(0);
+                        state = LexState::Code;
+                        i += 2;
+                    } else if b == b'`' {
+                        state = LexState::Code;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::RawRust { hashes } => {
+                    if b == b'"'
+                        && bytes
+                            .get(i + 1..i + 1 + hashes)
+                            .is_some_and(|slice| slice.iter().all(|&c| c == b'#'))
+                    {
+                        state = LexState::Code;
+                        i += 1 + hashes;
+                    } else {
+                        i += 1;
+                    }
+                }
+                LexState::BlockComment { depth } => {
+                    if lang == Language::Rust && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        state = LexState::BlockComment {
+                            depth: depth.saturating_add(1),
+                        };
+                        i += 2;
+                    } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        if depth <= 1 {
+                            state = LexState::Code;
+                        } else {
+                            state = LexState::BlockComment { depth: depth - 1 };
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_rust_raw_string_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+    // Only treat `r"` / `r#"` as a raw string when not part of an identifier (e.g., `foo_r#`).
+    if let Some(&prev) = idx.checked_sub(1).and_then(|p| bytes.get(p)) {
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let mut j = idx + 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some((hashes, j + 1))
+    } else {
+        None
+    }
+}
+
+fn try_rust_char_literal_end(bytes: &[u8], idx: usize) -> Option<usize> {
+    let next = *bytes.get(idx + 1)?;
+    if next == b'\\' {
+        // Escaped char literal like `'\''`, `'\n'`, `'\x7f'`, `'\u{7d}'`.
+        let mut j = idx + 2;
+        while let Some(&ch) = bytes.get(j) {
+            if ch == b'\'' {
+                return Some(j + 1);
+            }
+            if ch == b'\\' {
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    } else if bytes.get(idx + 2) == Some(&b'\'') {
+        Some(idx + 3)
+    } else {
+        None
+    }
+}
+
+fn find_python_header_end(lines: &[&str], start_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<(u8, bool)> = None; // (quote_byte, is_triple)
+    for (line_idx, raw) in lines.iter().enumerate().skip(start_idx) {
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while let Some(&b) = bytes.get(i) {
+            if let Some((q, triple)) = quote {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if triple {
+                    if b == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
+                        quote = None;
+                        i += 3;
+                        continue;
+                    }
+                } else if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'#' => break,
+                b'"' | b'\'' => {
+                    let triple = bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b);
+                    quote = Some((b, triple));
+                    i += if triple { 3 } else { 1 };
+                }
+                b'(' | b'[' | b'{' => {
+                    depth = depth.saturating_add(1);
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                b':' if depth == 0 => {
+                    // Header terminates on `:` at nesting depth 0 when followed only by whitespace or `#`.
+                    let rest = raw.get(i + 1..).unwrap_or_default().trim();
+                    if rest.is_empty() || rest.starts_with('#') {
+                        return Some(line_idx);
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    None
+}
+
+fn find_python_body_end(lines: &[&str], header_end: usize, base_indent: usize) -> usize {
+    let mut end = header_end;
+    let mut triple_quote: Option<u8> = None;
+
+    for (j, next) in lines.iter().enumerate().skip(header_end + 1) {
+        if let Some(q) = triple_quote {
+            end = j;
+            let bytes = next.as_bytes();
+            let mut i = 0usize;
+            while let Some(&b) = bytes.get(i) {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
+                    triple_quote = None;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        let trimmed = next.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = next.len().saturating_sub(next.trim_start().len());
+        if indent <= base_indent {
+            break;
+        }
+        end = j;
+
+        // Track triple-quoted string literals opening on this line and staying open across lines.
+        let bytes = next.as_bytes();
+        let mut i = 0usize;
+        let mut single_quote: Option<u8> = None;
+        while let Some(&b) = bytes.get(i) {
+            if let Some(q) = single_quote {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == q {
+                    single_quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = triple_quote {
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == q && bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q) {
+                    triple_quote = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'#' {
+                break;
+            }
+            if b == b'"' || b == b'\'' {
+                if bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b) {
+                    triple_quote = Some(b);
+                    i += 3;
+                    continue;
+                }
+                single_quote = Some(b);
+            }
+            i += 1;
+        }
+    }
+    end
 }
 
 fn is_test_fn(lines: &[&str], idx: usize, lang: Language) -> bool {
@@ -1193,5 +1642,134 @@ fn finding_severity_label(sev: FindingSeverity) -> &'static str {
         FindingSeverity::Minor => "minor",
         FindingSeverity::Major => "major",
         FindingSeverity::Blocking => "blocking",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_syn_folding_handles_braces_in_strings_raw_strings_chars_comments_and_multiline_sig() {
+        let source = "\
+pub fn helper_with_braces(
+    input: &str,
+) -> String {
+    let a = \"}\";
+    let b = r#\"} not end\"#;
+    let c = '}';
+    // } line comment
+    /* } nested /* { */ */
+    format!(\"{input}{a}{b}{c}\")
+}
+
+#[tokio::test]
+async fn verifies_helper() {
+    assert!(!helper_with_braces(\"ok\").is_empty());
+}
+";
+        let rows = fold_proof_file("tests/proof.rs", source, &BTreeSet::new());
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("pub fn helper_with_braces(") && summary.contains("9 lines"))),
+            "expected entire 10-line helper folded accurately: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, CodeRow::Source { number: 12, text, .. } if text == "#[tokio::test]")),
+            "test attribute after helper must keep original line 12: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, CodeRow::Source { number: 14, text, .. } if text.contains("assert!"))),
+            "test body must remain unfolded at line 14: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn go_and_script_folding_ignores_braces_in_raw_strings_templates_and_comments() {
+        let go_src = "\
+func makeFixture(
+    name string,
+) string {
+    raw := `}`
+    quoted := \"}\"
+    // }
+    return raw + quoted + name
+}
+
+func TestFixture(t *testing.T) {
+    _ = makeFixture(\"x\")
+}
+";
+        let go_rows = fold_proof_file("pkg/proof_test.go", go_src, &BTreeSet::new());
+        assert!(
+            go_rows
+                .iter()
+                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("7 lines"))),
+            "expected Go helper with raw backtick brace to fold cleanly: {go_rows:?}"
+        );
+        assert!(
+            go_rows
+                .iter()
+                .any(|r| matches!(r, CodeRow::Source { number: 10, text, .. } if text.starts_with("func TestFixture"))),
+            "Go test function must stay unfolded at line 10: {go_rows:?}"
+        );
+
+        let ts_src = "\
+export function buildFixture(
+    label: string,
+): string {
+    const tpl = `} ${label} {`;
+    /* } */
+    return tpl;
+}
+
+test('works', () => {
+    buildFixture('ok');
+});
+";
+        let ts_rows = fold_proof_file("tests/proof.test.ts", ts_src, &BTreeSet::new());
+        assert!(
+            ts_rows
+                .iter()
+                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("6 lines"))),
+            "expected TS helper with template literal braces to fold cleanly: {ts_rows:?}"
+        );
+        assert!(
+            ts_rows
+                .iter()
+                .any(|r| matches!(r, CodeRow::Source { number: 9, text, .. } if text.starts_with("test("))),
+            "TS test block must stay unfolded at line 9: {ts_rows:?}"
+        );
+    }
+
+    #[test]
+    fn python_folding_handles_multiline_signature_and_column_zero_triple_quoted_strings() {
+        let py_src = "\
+def build_payload(
+    name: str,
+) -> str:
+    doc = \"\"\"line one
+column zero inside docstring
+\"\"\"
+    return doc + name
+
+def test_payload():
+    assert build_payload('x')
+";
+        let py_rows = fold_proof_file("tests/test_proof.py", py_src, &BTreeSet::new());
+        assert!(
+            py_rows
+                .iter()
+                .any(|r| matches!(r, CodeRow::Folded { summary } if summary.contains("6 lines"))),
+            "expected Python helper with column-0 triple-quoted string to fold completely: {py_rows:?}"
+        );
+        assert!(
+            py_rows
+                .iter()
+                .any(|r| matches!(r, CodeRow::Source { number: 9, text, .. } if text.starts_with("def test_payload"))),
+            "Python test_ function must stay unfolded at line 9: {py_rows:?}"
+        );
     }
 }

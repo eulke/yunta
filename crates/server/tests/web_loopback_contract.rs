@@ -928,3 +928,111 @@ async fn send_req(addr: SocketAddr, raw: &str) -> (u16, String, Vec<u8>) {
     }
     (status, headers, body)
 }
+
+#[tokio::test]
+async fn websocket_connection_tracks_single_active_client_and_releases_on_close() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("project");
+    let person = tmp.path().join("person");
+    let data = tmp.path().join("data");
+    setup_git_project(&project);
+    std::fs::create_dir_all(&person).unwrap();
+
+    let forge = Arc::new(InMemoryForge::new());
+    let engine =
+        Arc::new(Engine::open(project, person, data.clone(), forge, fixed_clock(), true).unwrap());
+    let disp = Arc::new(Dispatcher::new(engine, data.join("daemon.sock"), "admin".into()).unwrap());
+    let srv = RemoteServer::bind(
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+        Arc::clone(&disp),
+    )
+    .await
+    .unwrap();
+    let addr = srv.local_addr();
+
+    let service_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "ws-count".into(),
+            role: Role::Admin,
+            project: None,
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+
+    assert_eq!(
+        disp.active_clients(),
+        0,
+        "fresh server must start with zero active clients"
+    );
+
+    let mut ws = TcpStream::connect(addr).await.unwrap();
+    let upgrade_req = format!(
+        "GET /ws HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {service_tok}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(upgrade_req.as_bytes()).await.unwrap();
+    ws.flush().await.unwrap();
+
+    let mut ws_reader = BufReader::new(ws);
+    let mut status_line = String::new();
+    ws_reader.read_line(&mut status_line).await.unwrap();
+    assert!(
+        status_line.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got {status_line}"
+    );
+    loop {
+        let mut line = String::new();
+        ws_reader.read_line(&mut line).await.unwrap();
+        if line.trim().is_empty() {
+            break;
+        }
+    }
+
+    // Complete a JSON-RPC roundtrip so the upgraded WebSocket handler task is actively running.
+    let init_frame = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocol_version": 1,
+            "client_name": "yunta-web",
+            "client_version": "0.1.0",
+            "surface": "web"
+        }
+    }))
+    .unwrap();
+    write_masked_ws_text(ws_reader.get_mut(), &init_frame).await;
+    let init_resp = read_server_ws_text(&mut ws_reader).await;
+    assert!(
+        String::from_utf8_lossy(&init_resp).contains("\"capabilities\""),
+        "expected initialize response over WS"
+    );
+
+    assert_eq!(
+        disp.active_clients(),
+        1,
+        "one open WebSocket connection must count as exactly 1 active client (never double-counted)"
+    );
+
+    drop(ws_reader);
+
+    let released = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            if disp.active_clients() == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        released.is_ok(),
+        "active_clients must drop back to 0 after WebSocket disconnect (still {})",
+        disp.active_clients()
+    );
+
+    srv.stop().await;
+}

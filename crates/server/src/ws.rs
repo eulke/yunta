@@ -27,7 +27,7 @@ pub async fn serve_axum_ws(
     auth: AuthContext,
     _session_guard: Option<WebSocketSessionGuard>,
 ) {
-    let _client_guard = disp.track_client();
+    // Active client accounting is already tracked for the entire connection by `TrackingAcceptor`.
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut conn_shutdown = disp.subscribe_shutdown();
     let mut notif_rx = disp.subscribe_notifications();

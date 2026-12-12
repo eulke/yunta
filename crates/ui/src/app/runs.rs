@@ -178,7 +178,7 @@ impl YuntaApp {
                     Step::handled()
                 }
                 Stroke::Backspace => {
-                    self.start_form.request.pop();
+                    crate::text_edit::pop_last_grapheme(&mut self.start_form.request);
                     Step::handled()
                 }
                 Stroke::Enter => {
@@ -201,7 +201,7 @@ impl YuntaApp {
                 }
                 Stroke::Backspace => {
                     if let Some(val) = self.start_form.inputs.get_mut(&key) {
-                        val.pop();
+                        crate::text_edit::pop_last_grapheme(val);
                     }
                     Step::handled()
                 }
