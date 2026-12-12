@@ -552,7 +552,7 @@ async fn dispatch_github_webhook(
             };
             let res: IngestionSubmitResult = {
                 let mut client = state.client.lock().await;
-                client
+                let res: IngestionSubmitResult = client
                     .call(
                         "ingestion.submit",
                         &IngestionSubmitParams {
@@ -560,20 +560,21 @@ async fn dispatch_github_webhook(
                             cooldown_ms: None,
                         },
                     )
-                    .await?
+                    .await?;
+                if let Some(ref run_id) = res.run_id {
+                    state
+                        .run_to_issue
+                        .lock()
+                        .await
+                        .insert(run_id.clone(), issue.number);
+                    state
+                        .issue_to_run
+                        .lock()
+                        .await
+                        .insert(issue.number, run_id.clone());
+                }
+                res
             };
-            if let Some(ref run_id) = res.run_id {
-                state
-                    .issue_to_run
-                    .lock()
-                    .await
-                    .insert(issue.number, run_id.clone());
-                state
-                    .run_to_issue
-                    .lock()
-                    .await
-                    .insert(run_id.clone(), issue.number);
-            }
             Ok(json!({ "ok": true, "ingested": res }))
         }
         "issue_comment" => {
@@ -658,7 +659,7 @@ async fn dispatch_github_webhook(
                 };
                 let res: IngestionSubmitResult = {
                     let mut client = state.client.lock().await;
-                    client
+                    let res: IngestionSubmitResult = client
                         .call(
                             "ingestion.submit",
                             &IngestionSubmitParams {
@@ -666,20 +667,21 @@ async fn dispatch_github_webhook(
                                 cooldown_ms: None,
                             },
                         )
-                        .await?
+                        .await?;
+                    if let Some(ref run_id) = res.run_id {
+                        state
+                            .run_to_issue
+                            .lock()
+                            .await
+                            .insert(run_id.clone(), issue.number);
+                        state
+                            .issue_to_run
+                            .lock()
+                            .await
+                            .insert(issue.number, run_id.clone());
+                    }
+                    res
                 };
-                if let Some(ref run_id) = res.run_id {
-                    state
-                        .issue_to_run
-                        .lock()
-                        .await
-                        .insert(issue.number, run_id.clone());
-                    state
-                        .run_to_issue
-                        .lock()
-                        .await
-                        .insert(run_id.clone(), issue.number);
-                }
                 return Ok(json!({ "ok": true, "ingested": res }));
             }
 

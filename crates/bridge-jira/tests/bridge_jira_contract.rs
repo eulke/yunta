@@ -78,7 +78,7 @@ async fn setup_jira_server() -> (TempDir, Arc<Dispatcher>, RemoteServer, String,
 
     let forge = Arc::new(InMemoryForge::new());
     let engine = Arc::new(
-        Engine::open(project, person, data.clone(), forge, fixed_clock(), false).expect("engine"),
+        Engine::open(project, person, data.clone(), forge, fixed_clock(), true).expect("engine"),
     );
     engine.set_provider_factory(
         yunta_testkit::agent_double::ProtocolTestProvider::auto_fulfill_factory(),
@@ -540,6 +540,14 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         loop {
             tick.tick().await;
+            let has_transition = transitions
+                .lock()
+                .await
+                .iter()
+                .any(|(k, t)| k == "PAY-77" && t == "21");
+            if !has_transition {
+                continue;
+            }
             let guard = comments.lock().await;
             if let Some(first) = guard.first() {
                 return first.clone();
@@ -547,7 +555,7 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         }
     })
     .await
-    .expect("timed out waiting for outbound Jira ADF comment");
+    .expect("timed out waiting for outbound Jira ADF comment and needs_human transition (21)");
     assert_eq!(posted_key, "PAY-77");
     assert_eq!(posted_body["body"]["type"], "doc");
     assert!(
@@ -558,11 +566,6 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         posted_body["properties"][0]["key"],
         JIRA_BRIDGE_PROPERTY_KEY
     );
-    assert!(transitions
-        .lock()
-        .await
-        .iter()
-        .any(|(k, t)| k == "PAY-77" && t == "21"));
 
     // 3. Echoed comment with `yunta.bridge` property is ignored as anti-loop.
     let loop_body = serde_json::to_vec(&serde_json::json!({
@@ -613,8 +616,10 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
         .await
         .unwrap();
     assert_eq!(approve_resp.status().as_u16(), 200);
+    let approve_json: serde_json::Value = approve_resp.json().await.unwrap();
+    assert_eq!(approve_json["relayed"], "decide");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let done_wait = tokio::time::timeout(Duration::from_secs(5), async {
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         loop {
             tick.tick().await;
@@ -628,8 +633,23 @@ async fn jira_bridge_http_server_validates_jwt_qsh_delivers_adf_and_transitions_
             }
         }
     })
-    .await
-    .expect("timed out waiting for Jira done transition (41) after approval");
+    .await;
+    if done_wait.is_err() {
+        let recorded_transitions = transitions.lock().await.clone();
+        let recorded_comments = comments.lock().await.len();
+        let runs = dispatcher.engine().list_runs().unwrap_or_default();
+        let pub_evs = dispatcher
+            .outbox()
+            .since(&yunta_protocol::methods::EventsSinceParams {
+                since: Some(0),
+                reader: None,
+                limit: Some(50),
+            })
+            .ok();
+        panic!(
+            "timed out waiting for Jira done transition (41) after approval; transitions={recorded_transitions:?}, comments_len={recorded_comments}, runs={runs:?}, pub_evs={pub_evs:?}"
+        );
+    }
 
     // 5. Internal Atlassian employee labeling an externally reported (`customer`) issue must remain gated_untrusted!
     let mixed_trust_jwt = sign_jira_jwt(
