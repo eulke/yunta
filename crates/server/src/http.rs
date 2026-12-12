@@ -227,13 +227,14 @@ impl RemoteServer {
         &self.dispatcher
     }
 
-    /// Stops the HTTP accept loop cleanly.
+    /// Stops the HTTP accept loop cleanly and flushes buffered audit entries to SQLite.
     pub async fn stop(mut self) {
         if let Some(h) = self.task.take() {
             h.abort();
             // best-effort: wait for accept loop task cancellation.
             let _ = h.await;
         }
+        self.dispatcher.audit().flush_async().await;
     }
 }
 

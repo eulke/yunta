@@ -88,6 +88,7 @@ yunta-bridge-github = { path = "crates/bridge-github" }
 yunta-bridge-slack = { path = "crates/bridge-slack" }
 yunta-testkit = { path = "crates/testkit" }
 
+agent-client-protocol = { version = "5", default-features = false, features = ["unstable_end_turn_token_usage"] }
 aho-corasick = "1"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws"] }
@@ -106,6 +107,10 @@ ed25519-compact = { version = "2", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
+gix-quote = "0.10"
+gix-ref = { version = "0.70", features = ["sha1", "sha256"] }
+gix-url = "0.41"
+gix-validate = "0.13"
 # 0.4.22 is the first release whose character class never matches `/` under
 # literal separators.
 globset = "0.4.22"
@@ -124,6 +129,7 @@ jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_r
 nix = { version = "0.32", features = ["signal", "process", "socket"] }
 oci-spec = { version = "0.10", default-features = false, features = ["distribution", "image"] }
 open = "5"
+parse_link_header = { version = "0.5", default-features = false, features = ["url"] }
 path-clean = "1"
 plist = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -172,6 +178,7 @@ tokio-util = { version = "0.7", features = ["codec"] }
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 ulid = { version = "3", default-features = false }
+unidiff = { version = "0.4", default-features = false }
 url = "2"
 vergen-gitcl = { version = "10", default-features = false, features = ["emit_and_set"] }
 walkdir = "2"

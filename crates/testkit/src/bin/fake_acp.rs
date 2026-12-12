@@ -49,7 +49,13 @@ fn main() -> ExitCode {
             "initialize" => {
                 // Enforce security contract: client MUST NOT advertise `fs` or `terminal` capabilities.
                 if let Some(caps) = params.get("clientCapabilities").and_then(Value::as_object) {
-                    if caps.contains_key("fs") || caps.contains_key("terminal") {
+                    let fs_enabled = caps.get("fs").and_then(Value::as_object).is_some_and(|fs| {
+                        fs.get("readTextFile").and_then(Value::as_bool) == Some(true)
+                            || fs.get("writeTextFile").and_then(Value::as_bool) == Some(true)
+                    });
+                    let terminal_enabled =
+                        caps.get("terminal").and_then(Value::as_bool) == Some(true);
+                    if fs_enabled || terminal_enabled {
                         eprintln!("fake-acp: forbidden fs/terminal clientCapabilities advertised");
                         return ExitCode::from(4);
                     }
@@ -180,6 +186,9 @@ fn main() -> ExitCode {
                             cum_input = cum_input.saturating_add(input);
                             cum_output = cum_output.saturating_add(output);
                             cum_cached = cum_cached.saturating_add(cached);
+                            let used = cum_input
+                                .saturating_add(cum_cached)
+                                .saturating_add(cum_output);
                             emit(
                                 &mut stdout,
                                 &json!({
@@ -189,6 +198,12 @@ fn main() -> ExitCode {
                                         "sessionId": session_id,
                                         "update": {
                                             "sessionUpdate": "usage_update",
+                                            "used": used,
+                                            "size": 200_000,
+                                            "cost": {
+                                                "amount": (used as f64) * 0.00001,
+                                                "currency": "USD"
+                                            },
                                             "inputTokens": cum_input.saturating_add(cum_cached),
                                             "outputTokens": cum_output,
                                             "cachedReadTokens": cum_cached,

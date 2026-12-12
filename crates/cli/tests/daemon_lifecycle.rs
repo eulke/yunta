@@ -34,6 +34,23 @@ fn yunta_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_yunta"))
 }
 
+async fn wait_for_daemon_ready(sock: &Path, child: &mut std::process::Child, label: &str) {
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let connected = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tick.tick().await;
+            if let Some(status) = child.try_wait().expect("poll daemon child") {
+                panic!("{label}: daemon exited prematurely with status {status}");
+            }
+            if tokio::net::UnixStream::connect(sock).await.is_ok() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(connected.is_ok(), "{label}: daemon did not come up");
+}
+
 fn fixed_clock() -> Clock {
     Arc::new(|| Timestamp::from_millis(1_760_000_000_000))
 }
@@ -91,9 +108,10 @@ impl FifoHoldGuard {
     }
 
     async fn wait_until_held(&self) {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
         let ready = tokio::time::timeout(Duration::from_secs(5), async {
             while !self.ready_path.exists() {
-                tokio::task::yield_now().await;
+                tick.tick().await;
             }
         })
         .await;
@@ -310,16 +328,7 @@ async fn daemon_restart_replaces_live_daemon_with_fresh_process() {
         .unwrap();
 
     // Wait until the initial daemon accepts connections.
-    let connected = tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if tokio::net::UnixStream::connect(&sock).await.is_ok() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    assert!(connected.is_ok(), "initial daemon did not come up");
+    wait_for_daemon_ready(&sock, &mut child, "initial daemon").await;
 
     let pid_before = DaemonLock::read_metadata(&sock).expect("meta before").pid;
     assert_eq!(pid_before, child.id());
@@ -413,9 +422,10 @@ async fn daemon_restart_parks_and_resumes_running_run() {
             .await
     });
 
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
     let became_running = tokio::time::timeout(Duration::from_secs(3), async {
         while disp.live_running_count() == 0 {
-            tokio::task::yield_now().await;
+            tick.tick().await;
         }
     })
     .await;
@@ -506,13 +516,7 @@ async fn sigkill_stale_socket_recovery_duplicate_start_and_cli_idle_exit() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let up = tokio::time::timeout(Duration::from_secs(3), async {
-        while tokio::net::UnixStream::connect(&sock).await.is_err() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    assert!(up.is_ok(), "first daemon must bind");
+    wait_for_daemon_ready(&sock, &mut first, "first daemon").await;
     let first_pid = first.id();
 
     let dup = Command::new(yunta_bin())
@@ -713,9 +717,10 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
     drop(other_client);
 
     // 2b. Same `exe_path`, single client (`active_clients == 1`), but `live_runs == 1`: NEVER stop!
+    let mut drain_tick = tokio::time::interval(Duration::from_millis(20));
     let drained_before_run = tokio::time::timeout(Duration::from_secs(2), async {
         while disp.active_clients() > 0 {
-            tokio::task::yield_now().await;
+            drain_tick.tick().await;
         }
     })
     .await;
@@ -745,9 +750,10 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
             )
             .await
     });
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
     let became_running = tokio::time::timeout(Duration::from_secs(3), async {
         while disp.live_running_count() == 0 {
-            tokio::task::yield_now().await;
+            tick.tick().await;
         }
     })
     .await;
@@ -785,9 +791,10 @@ async fn stale_build_handoff_respects_exe_path_and_active_clients() {
 
     // 3. Same `exe_path`, idle (`live_runs == 0`), single client (`active_clients == 1`):
     //    auto-handoff stops the stale daemon cleanly and spawns the fresh binary!
+    let mut final_tick = tokio::time::interval(Duration::from_millis(20));
     let drained = tokio::time::timeout(Duration::from_secs(2), async {
         while disp.active_clients() > 0 {
-            tokio::task::yield_now().await;
+            final_tick.tick().await;
         }
     })
     .await;

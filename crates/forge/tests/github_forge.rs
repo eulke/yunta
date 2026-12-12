@@ -22,9 +22,15 @@ use yunta_forge::port::{
 struct ServerState {
     expected_token: String,
     fail_once_429: bool,
+    fail_once_403_secondary_http_date: bool,
+    fail_always_403_secondary: bool,
+    fail_once_503_with_distant_reset: bool,
+    fail_merge_503: bool,
+    fail_update_branch_503: bool,
     check_runs_forbidden: bool,
     pr_etag: String,
     reviews_etag: String,
+    reviews_page2_etag: String,
     pr_head_sha: String,
     pr_state: String,
     pr_merged: bool,
@@ -128,6 +134,45 @@ fn handle_req(
         );
     }
 
+    if g.fail_once_403_secondary_http_date {
+        g.fail_once_403_secondary_http_date = false;
+        let past_http_date = httpdate::fmt_http_date(std::time::SystemTime::now());
+        return (
+            "403 Forbidden".to_string(),
+            vec![
+                ("Retry-After".to_string(), past_http_date),
+                ("X-RateLimit-Remaining".to_string(), "4999".to_string()),
+            ],
+            json!({"message": "You have exceeded a secondary rate limit"}).to_string(),
+        );
+    }
+
+    if g.fail_always_403_secondary {
+        return (
+            "403 Forbidden".to_string(),
+            vec![("X-RateLimit-Remaining".to_string(), "4999".to_string())],
+            json!({"message": "You have exceeded a secondary rate limit"}).to_string(),
+        );
+    }
+
+    if g.fail_once_503_with_distant_reset {
+        g.fail_once_503_with_distant_reset = false;
+        let distant_reset = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600)
+            .to_string();
+        return (
+            "503 Service Unavailable".to_string(),
+            vec![
+                ("X-RateLimit-Remaining".to_string(), "4999".to_string()),
+                ("X-RateLimit-Reset".to_string(), distant_reset),
+            ],
+            json!({"message": "temporarily unavailable"}).to_string(),
+        );
+    }
+
     let (route_path, query) = path.split_once('?').unwrap_or((path, ""));
     match (method, route_path) {
         ("POST", "/repos/eulke/yunta/pulls") => {
@@ -203,9 +248,20 @@ fn handle_req(
         }
         ("GET", "/repos/eulke/yunta/pulls/42/reviews") => {
             if query.contains("page=2") {
+                if !g.reviews_page2_etag.is_empty()
+                    && headers.get("if-none-match").map(String::as_str)
+                        == Some(g.reviews_page2_etag.as_str())
+                {
+                    g.not_modified_hits += 1;
+                    return ("304 Not Modified".to_string(), Vec::new(), String::new());
+                }
+                let mut hdrs = Vec::new();
+                if !g.reviews_page2_etag.is_empty() {
+                    hdrs.push(("ETag".to_string(), g.reviews_page2_etag.clone()));
+                }
                 return (
                     "200 OK".to_string(),
-                    Vec::new(),
+                    hdrs,
                     Value::Array(g.reviews.get(1..).unwrap_or(&[]).to_vec()).to_string(),
                 );
             }
@@ -274,6 +330,13 @@ fn handle_req(
             )
         }
         ("PUT", "/repos/eulke/yunta/pulls/42/update-branch") => {
+            if g.fail_update_branch_503 {
+                return (
+                    "503 Service Unavailable".to_string(),
+                    Vec::new(),
+                    json!({"message": "temporarily unavailable"}).to_string(),
+                );
+            }
             g.pr_head_sha = "sha-synced".to_string();
             g.pr_etag = "\"pr-etag-2\"".to_string();
             (
@@ -283,6 +346,13 @@ fn handle_req(
             )
         }
         ("PUT", "/repos/eulke/yunta/pulls/42/merge") => {
+            if g.fail_merge_503 {
+                return (
+                    "503 Service Unavailable".to_string(),
+                    Vec::new(),
+                    json!({"message": "temporarily unavailable"}).to_string(),
+                );
+            }
             let sha = body.get("sha").and_then(Value::as_str).unwrap_or("");
             if sha != g.pr_head_sha {
                 return (
@@ -404,4 +474,118 @@ async fn github_forge_full_lifecycle_etag_retry_checks_and_strict_merge() {
         bad_forge.get_pull_request(42),
         Err(ForgeError::AuthRefused(_))
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multipage_reviews_etag_secondary_403_http_date_and_non_retry_mutations() {
+    let state = Arc::new(Mutex::new(ServerState {
+        expected_token: "ghp_multi".to_string(),
+        fail_once_403_secondary_http_date: true,
+        pr_etag: "\"pr-1\"".to_string(),
+        reviews_etag: "\"rev-p1\"".to_string(),
+        reviews_page2_etag: "\"rev-p2-a\"".to_string(),
+        pr_head_sha: "sha-1".to_string(),
+        pr_state: "open".to_string(),
+        pr_merged: false,
+        reviews: vec![
+            json!({"state": "APPROVED", "user": { "login": "alice" }}),
+            json!({"state": "COMMENTED", "user": { "login": "bob" }}),
+        ],
+        ..ServerState::default()
+    }));
+    let base_url = spawn_fake_github(Arc::clone(&state)).await;
+
+    let forge = GitHubForge::new(
+        GitHubForgeConfig::new("eulke", "yunta", "ghp_multi")
+            .with_api_base_url(&base_url)
+            .with_retries(3, 5),
+    )
+    .unwrap();
+
+    // 1. First poll survives a 403 secondary rate limit with HTTP-date Retry-After
+    //    (even though X-RateLimit-Remaining != 0) and fetches both review pages.
+    let first = forge.get_pull_request(42).unwrap();
+    assert_eq!(first.state, PullRequestState::Approved);
+
+    // 2. Page 1 stays unchanged (304 Not Modified), while page 2 adds a CHANGES_REQUESTED
+    //    review with a fresh ETag -> per-URL ETag cache MUST detect the page-2 change!
+    {
+        let mut g = state.lock().unwrap();
+        g.reviews.push(json!({
+            "state": "CHANGES_REQUESTED",
+            "user": { "login": "carol" }
+        }));
+        g.reviews_page2_etag = "\"rev-p2-b\"".to_string();
+    }
+    let second = forge.get_pull_request(42).unwrap();
+    assert_eq!(
+        second.state,
+        PullRequestState::ChangesRequested,
+        "page-2 review update must not be masked by a 304 Not Modified on page 1"
+    );
+
+    // 3. Third poll with both pages unchanged hits 304 on PR, page 1, AND page 2.
+    let before_304 = state.lock().unwrap().not_modified_hits;
+    let third = forge.get_pull_request(42).unwrap();
+    assert_eq!(third.state, PullRequestState::ChangesRequested);
+    let after_304 = state.lock().unwrap().not_modified_hits;
+    assert_eq!(
+        after_304 - before_304,
+        3,
+        "PR, review page 1, and review page 2 must all return 304 Not Modified when unchanged"
+    );
+
+    // 4. Non-idempotent PUT /merge and PUT /update-branch MUST NEVER be blindly retried on 503.
+    {
+        let mut g = state.lock().unwrap();
+        g.fail_merge_503 = true;
+        g.fail_update_branch_503 = true;
+        g.requests.clear();
+    }
+    assert!(forge.merge_pull_request_strict(42, "sha-1").is_err());
+    assert!(forge.sync_pr_branch(42, "main").is_err());
+
+    let reqs = state.lock().unwrap().requests.clone();
+    let merge_calls = reqs
+        .iter()
+        .filter(|(m, p)| m == "PUT" && p == "/repos/eulke/yunta/pulls/42/merge")
+        .count();
+    let update_branch_calls = reqs
+        .iter()
+        .filter(|(m, p)| m == "PUT" && p == "/repos/eulke/yunta/pulls/42/update-branch")
+        .count();
+    assert_eq!(
+        merge_calls, 1,
+        "non-idempotent PUT /merge must never be automatically retried: {reqs:?}"
+    );
+    assert_eq!(
+        update_branch_calls, 1,
+        "non-idempotent PUT /update-branch must never be automatically retried: {reqs:?}"
+    );
+
+    // 5. 503 carrying `X-RateLimit-Remaining: 4999` + distant `X-RateLimit-Reset` must use fast
+    //    `backon` exponential backoff (NOT sleep 30s waiting for the distant quota reset!).
+    {
+        let mut g = state.lock().unwrap();
+        g.fail_once_503_with_distant_reset = true;
+    }
+    let started = std::time::Instant::now();
+    let recovered = forge.get_pull_request(42).unwrap();
+    assert_eq!(recovered.state, PullRequestState::ChangesRequested);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "503 with remaining quota != 0 must not sleep until X-RateLimit-Reset: took {:?}",
+        started.elapsed()
+    );
+
+    // 6. Exhausted 403 secondary rate limit must map to `ForgeError::Transport`, NOT `AuthRefused`.
+    {
+        let mut g = state.lock().unwrap();
+        g.fail_always_403_secondary = true;
+    }
+    let rate_err = forge.get_pull_request(42).unwrap_err();
+    assert!(
+        matches!(rate_err, ForgeError::Transport(ref msg) if msg.contains("rate limited")),
+        "exhausted 403 rate limit must return ForgeError::Transport, got {rate_err:?}"
+    );
 }

@@ -606,7 +606,10 @@ impl SqliteStore {
         let changed = tx
             .prepare("DELETE FROM webhooks WHERE name = ?1")?
             .execute([name])?;
+        let total = total_failed_webhook_deliveries_on_conn(&tx)?;
         tx.commit()?;
+        self.failed_webhook_deliveries
+            .store(total, std::sync::atomic::Ordering::Release);
         Ok(changed > 0)
     }
 
@@ -615,23 +618,23 @@ impl SqliteStore {
         &self,
         webhook_name: &str,
     ) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        conn.prepare(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare_cached(
             "UPDATE webhooks SET failed_deliveries = failed_deliveries + 1 WHERE name = ?1",
         )?
         .execute([webhook_name])?;
+        let total = total_failed_webhook_deliveries_on_conn(&tx)?;
+        tx.commit()?;
+        self.failed_webhook_deliveries
+            .store(total, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     /// Returns total dead-lettered webhook deliveries across all webhooks.
     pub fn total_failed_webhook_deliveries(&self) -> Result<u64, StoreError> {
         let conn = self.lock()?;
-        let total: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(failed_deliveries), 0) FROM webhooks",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(u64::try_from(total).unwrap_or(0))
+        total_failed_webhook_deliveries_on_conn(&conn)
     }
 
     /// Atomically appends a row into `public_events` and enqueues one `pending`
@@ -744,7 +747,10 @@ impl SqliteStore {
             "UPDATE webhooks SET failed_deliveries = failed_deliveries + 1 WHERE name = ?1",
         )?
         .execute([webhook_name])?;
+        let total = total_failed_webhook_deliveries_on_conn(&tx)?;
         tx.commit()?;
+        self.failed_webhook_deliveries
+            .store(total, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -977,6 +983,15 @@ fn map_token_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedTokenRow> {
         local_person: r.get::<_, i64>(8)? != 0,
         expires_at_ms: r.get(9)?,
     })
+}
+
+pub(crate) fn total_failed_webhook_deliveries_on_conn(
+    conn: &Connection,
+) -> Result<u64, StoreError> {
+    let total: i64 = conn
+        .prepare_cached("SELECT COALESCE(SUM(failed_deliveries), 0) FROM webhooks")?
+        .query_row([], |r| r.get(0))?;
+    Ok(u64::try_from(total).unwrap_or(0))
 }
 
 fn map_webhook_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PersistedWebhookRow> {

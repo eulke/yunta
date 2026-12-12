@@ -9,32 +9,27 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio_util::codec::LinesCodecError;
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::{
-    spawn_watchdog, ActivityTracker, ConfinedChild, WATCHDOG_SAMPLE_INTERVAL_MS,
-};
+use yunta_sandbox::process::{ActivityTracker, ConfinedChild};
 
 use crate::declaration::{CapabilitySet, ProviderKind};
 use crate::port::{
-    classify_exit_failure, classify_provider_error, watchdog_violation_to_cause, BoxFuture,
-    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
-    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
+    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
+    SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
-
-/// Channel capacity for streaming [`SessionEvent`] values from the Claude reader task.
-const EVENT_CHANNEL_CAPACITY: usize = 256;
-
-/// Maximum stderr bytes retained in failure diagnostics to bound memory.
-const STDERR_TAIL_BYTES: usize = 8192;
+use crate::transport::{
+    bounded_line_reader, spawn_session_watchdog, spawn_stderr_tail_task, StdioWriter,
+    EVENT_CHANNEL_CAPACITY, MAX_PROVIDER_FRAME_BYTES,
+};
 
 /// Persistent bidirectional Claude Code driver.
 pub struct ClaudeControlDriver;
@@ -50,11 +45,11 @@ impl ProviderRuntime for ClaudeControlDriver {
 }
 
 struct ClaudeControl {
-    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    writer: StdioWriter,
     child: Arc<AsyncMutex<Option<ConfinedChild>>>,
     resume_handle: Arc<Mutex<Option<String>>>,
     current_turn_id: Arc<Mutex<String>>,
-    next_req_id: Arc<Mutex<u64>>,
+    next_req_id: Arc<AtomicU64>,
     activity: ActivityTracker,
     closed: Arc<Mutex<bool>>,
 }
@@ -73,13 +68,14 @@ impl SessionControl for ClaudeControl {
                     "content": turn.prompt,
                 }
             });
-            write_ndjson(&self.stdin, &frame).await
+            self.writer.write_json(&frame).await
         })
     }
 
     fn interrupt(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
         Box::pin(async move {
-            let req_id = next_id(&self.next_req_id, "yunta-int");
+            let n = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let req_id = format!("yunta-int-{n}");
             let frame = json!({
                 "type": "control_request",
                 "request_id": req_id,
@@ -87,7 +83,7 @@ impl SessionControl for ClaudeControl {
                     "subtype": "interrupt"
                 }
             });
-            write_ndjson(&self.stdin, &frame).await
+            self.writer.write_json(&frame).await
         })
     }
 
@@ -96,10 +92,7 @@ impl SessionControl for ClaudeControl {
             if let Ok(mut flag) = self.closed.lock() {
                 *flag = true;
             }
-            {
-                let mut stdin_guard = self.stdin.lock().await;
-                stdin_guard.take();
-            }
+            self.writer.close().await;
             let mut child_guard = self.child.lock().await;
             if let Some(mut c) = child_guard.take() {
                 c.terminate_and_sweep().await;
@@ -216,63 +209,31 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         .take()
         .ok_or_else(|| ProviderError::Protocol("missing child stderr".to_string()))?;
 
-    let stdin_arc = Arc::new(AsyncMutex::new(Some(stdin)));
+    let writer = StdioWriter::new(stdin);
     let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
     let resume_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let turn_id_arc = Arc::new(Mutex::new(String::from("turn-0")));
-    let next_req_arc = Arc::new(Mutex::new(1u64));
+    let next_req_arc = Arc::new(AtomicU64::new(1));
     let closed_arc = Arc::new(Mutex::new(false));
     let terminal_emitted_arc = Arc::new(AtomicBool::new(false));
     let activity = ActivityTracker::new();
 
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
-    let (mut wd_handle, wd_rx) = spawn_watchdog(
+    let mut wd_handle = spawn_session_watchdog(
         spec.session_id.clone(),
         spec.confinement.limits.clone(),
         activity.clone(),
-        Duration::from_millis(WATCHDOG_SAMPLE_INTERVAL_MS),
+        writer.clone(),
+        None,
+        Arc::clone(&child_arc),
+        Arc::clone(&terminal_emitted_arc),
+        tx.clone(),
     );
-    let child_wd = Arc::clone(&child_arc);
-    let stdin_wd = Arc::clone(&stdin_arc);
-    let term_wd = Arc::clone(&terminal_emitted_arc);
-    let tx_wd = tx.clone();
-    tokio::spawn(async move {
-        if let Ok(violation) = wd_rx.await {
-            let cause = watchdog_violation_to_cause(violation);
-            if !term_wd.swap(true, Ordering::SeqCst) {
-                {
-                    let mut stdin_guard = stdin_wd.lock().await;
-                    stdin_guard.take();
-                }
-                {
-                    let mut child_guard = child_wd.lock().await;
-                    if let Some(mut c) = child_guard.take() {
-                        c.terminate_and_sweep().await;
-                    }
-                }
-                // best-effort: notify engine of watchdog termination.
-                let _ = tx_wd
-                    .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
-                    .await;
-            }
-        }
-    });
 
-    let stderr_handle = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut reader = stderr;
-        // best-effort: stderr may close early on child exit.
-        let _ = reader.read_to_end(&mut buf).await;
-        if buf.len() > STDERR_TAIL_BYTES {
-            let start = buf.len() - STDERR_TAIL_BYTES;
-            String::from_utf8_lossy(buf.get(start..).unwrap_or(&[])).into_owned()
-        } else {
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-    });
+    let stderr_handle = spawn_stderr_tail_task(stderr);
 
-    let stdin_bg = Arc::clone(&stdin_arc);
+    let writer_bg = writer.clone();
     let child_bg = Arc::clone(&child_arc);
     let resume_bg = Arc::clone(&resume_arc);
     let turn_id_bg = Arc::clone(&turn_id_arc);
@@ -283,13 +244,27 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     let redactor = spec.redactor.clone();
 
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = bounded_line_reader(stdout);
         let mut pending_writes: HashMap<String, PathBuf> = HashMap::new();
         let mut turn_text = String::new();
         let mut streamed_in_message = false;
         let mut turn_usage_emitted = Usage::default();
+        let mut framing_error: Option<String> = None;
 
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some(frame) = lines.next().await {
+            let line = match frame {
+                Ok(line) => line,
+                Err(LinesCodecError::MaxLineLengthExceeded) => {
+                    framing_error = Some(format!(
+                        "claude stdout line exceeded {MAX_PROVIDER_FRAME_BYTES}-byte frame limit"
+                    ));
+                    break;
+                }
+                Err(LinesCodecError::Io(err)) => {
+                    framing_error = Some(format!("claude stdout read failed: {err}"));
+                    break;
+                }
+            };
             activity_bg.touch();
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -340,7 +315,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                 "control_request" => {
                     handle_claude_control_request(
                         &val,
-                        &stdin_bg,
+                        &writer_bg,
                         &policy,
                         &mut pending_writes,
                         &tx,
@@ -360,13 +335,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     if !streamed_in_message {
                                         if let Some(text) = item.get("text").and_then(Value::as_str)
                                         {
-                                            turn_text.push_str(text);
-                                            // best-effort: deliver voice delta.
-                                            let _ = tx
-                                                .send(SessionEvent::Voice {
-                                                    delta: redactor.redact(text),
-                                                })
-                                                .await;
+                                            let clean = redactor.redact(text);
+                                            turn_text.push_str(&clean);
+                                            // best-effort: deliver redacted voice delta.
+                                            let _ =
+                                                tx.send(SessionEvent::Voice { delta: clean }).await;
                                         }
                                     }
                                 }
@@ -427,13 +400,10 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         .and_then(Value::as_str)
                     {
                         streamed_in_message = true;
-                        turn_text.push_str(text);
-                        // best-effort: deliver streaming voice delta.
-                        let _ = tx
-                            .send(SessionEvent::Voice {
-                                delta: redactor.redact(text),
-                            })
-                            .await;
+                        let clean = redactor.redact(text);
+                        turn_text.push_str(&clean);
+                        // best-effort: deliver redacted streaming voice delta.
+                        let _ = tx.send(SessionEvent::Voice { delta: clean }).await;
                     }
                 }
                 "user" => {
@@ -499,8 +469,10 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                         .unwrap_or("")
                         .to_string();
                     if turn_text.is_empty() && !result_str.is_empty() && !is_error {
-                        turn_text = result_str.clone();
+                        turn_text = redactor.redact(&result_str);
                     }
+                    // Redact the complete assembled response text so split-chunk secrets cannot leak.
+                    let response_text = redactor.redact(&std::mem::take(&mut turn_text));
 
                     let turn_id = turn_id_bg
                         .lock()
@@ -518,7 +490,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                                     message: msg.clone(),
                                 },
                                 usage: reported_turn_usage,
-                                response_text: std::mem::take(&mut turn_text),
+                                response_text,
                             })
                             .await;
                         if matches!(
@@ -549,7 +521,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
                                 turn_id,
                                 stop_reason,
                                 usage: reported_turn_usage,
-                                response_text: std::mem::take(&mut turn_text),
+                                response_text,
                             })
                             .await;
                     }
@@ -559,6 +531,16 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         }
 
         wd_handle.stop();
+
+        let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
+        if framing_error.is_some() && !was_closed {
+            writer_bg.close().await;
+            let mut guard = child_bg.lock().await;
+            if let Some(c) = guard.as_mut() {
+                // best-effort: terminate misbehaving/oversized-frame child before awaiting stderr.
+                let _ = c.terminate_and_sweep().await;
+            }
+        }
 
         // Wait for process exit and emit terminal SessionEvent::Ended if not already sent.
         let exit_code = {
@@ -572,8 +554,11 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
         let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
 
         if !terminal_bg.swap(true, Ordering::SeqCst) {
-            let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
-            let end = if was_closed || exit_code == Some(0) {
+            let end = if was_closed {
+                SessionEnd::Clean
+            } else if let Some(message) = framing_error {
+                SessionEnd::Failed(SessionFailureCause::ProtocolError { message })
+            } else if exit_code == Some(0) {
                 SessionEnd::Clean
             } else {
                 SessionEnd::Failed(classify_exit_failure(exit_code, stderr_tail))
@@ -584,7 +569,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
     });
 
     let control = Arc::new(ClaudeControl {
-        stdin: stdin_arc,
+        writer,
         child: child_arc,
         resume_handle: resume_arc,
         current_turn_id: turn_id_arc,
@@ -612,7 +597,7 @@ async fn open_claude(spec: SessionSpec) -> Result<Session, ProviderError> {
 
 async fn handle_claude_control_request(
     val: &Value,
-    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
+    writer: &StdioWriter,
     policy: &Arc<dyn PolicyBroker>,
     pending_writes: &mut HashMap<String, PathBuf>,
     tx: &mpsc::Sender<SessionEvent>,
@@ -637,7 +622,7 @@ async fn handle_claude_control_request(
             }
         });
         // best-effort: reply to unsupported control request.
-        let _ = write_ndjson(stdin, &resp).await;
+        let _ = writer.write_json(&resp).await;
         return;
     }
 
@@ -690,7 +675,7 @@ async fn handle_claude_control_request(
         }
     });
     // best-effort: write control_response back to provider stdin.
-    let _ = write_ndjson(stdin, &frame).await;
+    let _ = writer.write_json(&frame).await;
 }
 
 fn evaluate_claude_tool(
@@ -779,34 +764,6 @@ fn parse_claude_usage(usage_val: Option<&Value>, cost_usd: Option<f64>) -> Optio
         output,
         cost_usd,
     ))
-}
-
-async fn write_ndjson(
-    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
-    value: &Value,
-) -> Result<(), ProviderError> {
-    let mut line =
-        serde_json::to_string(value).map_err(|e| ProviderError::Protocol(e.to_string()))?;
-    line.push('\n');
-    let mut guard = stdin.lock().await;
-    let Some(pipe) = guard.as_mut() else {
-        return Err(ProviderError::Closed);
-    };
-    pipe.write_all(line.as_bytes()).await?;
-    pipe.flush().await?;
-    Ok(())
-}
-
-fn next_id(counter: &Arc<Mutex<u64>>, prefix: &str) -> String {
-    let n = counter
-        .lock()
-        .map(|mut g| {
-            let v = *g;
-            *g = g.saturating_add(1);
-            v
-        })
-        .unwrap_or(1);
-    format!("{prefix}-{n}")
 }
 
 /// Exposed for unit testing of Claude write/command policy gating without spawning.

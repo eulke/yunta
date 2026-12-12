@@ -13,14 +13,20 @@ pub fn run(mode: Mode) -> Result<(), String> {
     let root = workspace_root()?;
     let mut owned: Vec<(String, String)> = yunta_domain::event::public_schemas()
         .into_iter()
-        .map(|(file, val)| {
+        .map(|(file, mut val)| {
+            val.sort_all_objects();
             let rendered = serde_json::to_string_pretty(&val)
                 .map(|s| format!("{s}\n"))
                 .unwrap_or_else(|_| "{}\n".to_string());
             (format!("schemas/{file}"), rendered)
         })
         .collect();
-    let methods_json = serde_json::to_string_pretty(&yunta_protocol::methods::methods_document())
+    let mut methods_doc = yunta_protocol::methods::methods_document();
+    for spec in &mut methods_doc.methods {
+        spec.params_schema.sort_all_objects();
+        spec.result_schema.sort_all_objects();
+    }
+    let methods_json = serde_json::to_string_pretty(&methods_doc)
         .map(|s| format!("{s}\n"))
         .unwrap_or_else(|_| "{}\n".to_string());
     owned.push((
@@ -100,5 +106,19 @@ mod tests {
 
         check_schemas_in(dir.path(), Mode::Write, &entries).unwrap();
         check_schemas_in(dir.path(), Mode::Check, &entries).unwrap();
+    }
+
+    #[test]
+    fn sort_all_objects_renders_deterministic_key_order_under_preserve_order() {
+        let mut a: serde_json::Value =
+            serde_json::from_str(r#"{"z":1,"a":{"d":4,"b":2}}"#).unwrap();
+        let mut b: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"b":2,"d":4},"z":1}"#).unwrap();
+        a.sort_all_objects();
+        b.sort_all_objects();
+        assert_eq!(
+            serde_json::to_string_pretty(&a).unwrap(),
+            serde_json::to_string_pretty(&b).unwrap()
+        );
     }
 }

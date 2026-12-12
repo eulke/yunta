@@ -34,7 +34,7 @@ use yunta_domain::naming::{resolve_workspace_names, ResolvedWorkspaceNames};
 use yunta_domain::policy::OrgPolicy;
 use yunta_domain::rag::RagReplayKey;
 use yunta_domain::scheduler::{next, Step};
-use yunta_domain::workflow::{parse_workflow, NodeKind, Workflow};
+use yunta_domain::workflow::{parse_workflow, NodeKind, PromptSource, Workflow};
 use yunta_exec::command::run_confined_command;
 use yunta_forge::port::{ForgePort, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
@@ -56,7 +56,7 @@ use yunta_sandbox::compose::{
 };
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::blobs::LocalBlobStore;
-use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, SqliteStore};
+use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorkspaceManager;
@@ -153,12 +153,15 @@ const COMMAND_NODE_TIMEOUT_SECS: u64 = DEFAULT_CMD_TIMEOUT_SECS;
 /// so replay and failover stay bounded without writing on every single event.
 const RUN_SNAPSHOT_INTERVAL: usize = 16;
 
-/// Bounded FIFO concurrency for blocking SQLite/FS ingestion work so bursts never
-/// stampede Tokio's blocking thread pool with dozens of simultaneous OS thread spawns.
-const INGEST_BLOCKING_PERMITS: usize = 4;
+/// Bounded FIFO concurrency for blocking SQLite/FS ingestion work so bursts coalesce
+/// into a handful of group-commit transactions without stampeding Tokio's blocking pool.
+const INGEST_BLOCKING_PERMITS: usize = 8;
 
 /// Maximum number of `(project_id, pack_ref)` adoption entries retained in memory per [`Engine`].
 const MAX_ADOPTION_CACHE_ENTRIES: usize = 256;
+
+/// Maximum number of content-validated checked workflow + blob digest entries cached in memory.
+const MAX_CHECKED_WF_CACHE_ENTRIES: usize = 64;
 
 /// Safety grace window in seconds preserving recently written unreferenced blobs when
 /// live runs are executing concurrently during [`Engine::gc`].
@@ -177,10 +180,37 @@ pub struct GcReport {
 
 /// Byte-exact content-validated cache entry for the 3 configuration layers.
 struct CachedConfig {
+    revision: u64,
     machine: Option<Vec<u8>>,
     person: Option<Vec<u8>>,
     project: Option<Vec<u8>>,
     config: Config,
+}
+
+type CheckedWfCacheKey = (PathBuf, String, u64);
+
+#[derive(Default)]
+struct CheckedWfCache {
+    epoch: u64,
+    entries: BTreeMap<CheckedWfCacheKey, (CheckedWorkflow, Digest)>,
+}
+
+impl CheckedWfCache {
+    fn invalidate(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entries.clear();
+    }
+}
+
+/// Returns true when workflow checking depends on external files (`call` targets or
+/// `prompt: { file: ... }` references) whose disk state is outside `(wf_path, wf_rev, cfg_rev)`.
+fn workflow_has_external_check_refs(wf: &Workflow) -> bool {
+    wf.nodes.values().any(|node| match &node.kind {
+        NodeKind::Call(_) => true,
+        NodeKind::Agent(a) => matches!(a.prompt.as_ref(), Some((_, PromptSource::File(_)))),
+        NodeKind::Tasks(t) => matches!(t.prompt.as_ref(), Some((_, PromptSource::File(_)))),
+        NodeKind::Command(_) | NodeKind::Gate(_) | NodeKind::PullRequest(_) => false,
+    })
 }
 
 #[derive(Default)]
@@ -235,10 +265,12 @@ pub struct Engine {
     person_root: PathBuf,
     data_dir: PathBuf,
     store: Arc<Mutex<SqliteStore>>,
+    run_counts: Arc<RunStatusCounts>,
     blobs: Arc<LocalBlobStore>,
     gc_backup_lock: Mutex<()>,
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
     config_cache: Mutex<Option<CachedConfig>>,
+    checked_wf_cache: Mutex<CheckedWfCache>,
     adoption_levels: Mutex<BTreeMap<(String, String), u8>>,
     ingest_permits: Arc<tokio::sync::Semaphore>,
     ingest_queue: Arc<Mutex<IngestGroupQueue>>,
@@ -282,6 +314,7 @@ impl Engine {
         std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let db_path = data_dir.join("yunta.db");
         let store = SqliteStore::open(&db_path).map_err(store_err)?;
+        let run_counts = store.run_counts();
         let blobs = Arc::new(LocalBlobStore::open(data_dir.join("objects")).map_err(store_err)?);
         let workspace = WorkspaceManager::new(project_root.clone(), data_dir.join("worktrees"))
             .map_err(ws_err)?;
@@ -312,10 +345,12 @@ impl Engine {
             person_root,
             data_dir,
             store: Arc::new(Mutex::new(store)),
+            run_counts,
             blobs,
             gc_backup_lock: Mutex::new(()),
             active_policy: Arc::new(Mutex::new(None)),
             config_cache: Mutex::new(None),
+            checked_wf_cache: Mutex::new(CheckedWfCache::default()),
             adoption_levels: Mutex::new(BTreeMap::new()),
             ingest_permits: Arc::new(tokio::sync::Semaphore::new(INGEST_BLOCKING_PERMITS)),
             ingest_queue: Arc::new(Mutex::new(IngestGroupQueue::default())),
@@ -781,6 +816,9 @@ impl Engine {
     pub fn set_active_policy(&self, policy: Option<OrgPolicy>) {
         if let Ok(mut guard) = self.active_policy.lock() {
             *guard = policy;
+        }
+        if let Ok(mut cache) = self.checked_wf_cache.lock() {
+            cache.invalidate();
         }
     }
 
@@ -1665,13 +1703,16 @@ impl Engine {
         )?;
 
         // Resolve workflow source and validate untrusted-input & organization policy rules
-        // before allocating an incident slot.
+        // before allocating an incident slot. Read `active_policy` once so config clamping,
+        // policy validation, ask-floor enforcement, and cache eligibility observe one snapshot.
         let (src_view, mut wf, wf_path) = self.workflows.get_with_path(wf_name_raw, None)?;
-        let cfg = self.load_config();
-        if let Some(org) = policy.cloned().or_else(|| self.active_policy()) {
-            validate_policy_for_run(&wf, &cfg, self.external_sandbox, &org)?;
+        let effective_policy = policy.cloned().or_else(|| self.active_policy());
+        let (mut cfg, cfg_rev) = self.load_raw_config_with_rev();
+        if let Some(org) = effective_policy.as_ref() {
+            apply_policy_to_config(&mut cfg, org);
+            validate_policy_for_run(&wf, &cfg, self.external_sandbox, org)?;
             let mut no_gates = BTreeMap::new();
-            enforce_ask_floor(&mut wf, &mut no_gates, &org);
+            enforce_ask_floor(&mut wf, &mut no_gates, org);
         }
         let mut gated_untrusted = false;
         if env.content_trust == ContentTrust::ExternalUntrusted {
@@ -1721,22 +1762,70 @@ impl Engine {
 
         // Validate workflow, resolve base SHA, and persist workflow blob before claiming an
         // incident slot so invalid workflows cannot leave phantom incident records.
-        let check_ctx =
-            self.workflows
-                .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
-        let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
-            let msg = diags
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; ");
-            ProtocolError::invalid("workflow_check", msg)
-        })?;
+        let cache_key = if effective_policy.is_none() {
+            cfg_rev.map(|rev| (wf_path.clone(), src_view.revision.clone(), rev))
+        } else {
+            None
+        };
+        let cacheable = cache_key.is_some() && !workflow_has_external_check_refs(&wf);
+        let (cached_checked, cache_epoch) = match self.checked_wf_cache.lock() {
+            Ok(guard) => {
+                let hit = cache_key
+                    .as_ref()
+                    .and_then(|key| guard.entries.get(key).cloned());
+                (hit, Some(guard.epoch))
+            }
+            Err(_) => (None, None),
+        };
+        let (checked, wf_digest) = match cached_checked {
+            Some((checked, wf_digest)) => {
+                if !self.blobs.exists(&wf_digest) {
+                    let persisted = self
+                        .blobs
+                        .put(src_view.source.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
+                        .map_err(store_err)?;
+                    (checked, persisted)
+                } else {
+                    (checked, wf_digest)
+                }
+            }
+            None => {
+                let check_ctx =
+                    self.workflows
+                        .build_check_context(&wf, Some(&wf_path), CheckProfile::Standard);
+                let checked = check_workflow(wf, &cfg, &check_ctx).map_err(|diags| {
+                    let msg = diags
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    ProtocolError::invalid("workflow_check", msg)
+                })?;
+                let wf_digest = self
+                    .blobs
+                    .put(src_view.source.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
+                    .map_err(store_err)?;
+                if cacheable {
+                    if let (Some(key), Some(expected_epoch), Ok(mut cache)) =
+                        (cache_key, cache_epoch, self.checked_wf_cache.lock())
+                    {
+                        if cache.epoch == expected_epoch {
+                            cache.entries.retain(|(_, _, r), _| *r == key.2);
+                            if !cache.entries.contains_key(&key)
+                                && cache.entries.len() >= MAX_CHECKED_WF_CACHE_ENTRIES
+                            {
+                                cache.entries.clear();
+                            }
+                            cache
+                                .entries
+                                .insert(key, (checked.clone(), wf_digest.clone()));
+                        }
+                    }
+                }
+                (checked, wf_digest)
+            }
+        };
         let base_sha = self.workspace.resolve_base(None).map_err(ws_err)?;
-        let wf_digest = self
-            .blobs
-            .put(src_view.source.as_bytes(), DEFAULT_MAX_OBJECT_BYTES)
-            .map_err(store_err)?;
         let project_typed = ProjectId::parse(&project_id).unwrap_or_else(|_| ProjectId::example());
         let wf_typed = WorkflowName::parse(wf_name_raw)
             .map_err(|e| ProtocolError::invalid("workflow_name", e.to_string()))?;
@@ -1858,54 +1947,68 @@ impl Engine {
 
     /// Returns the loaded project config clamped by any active organization policy ceilings.
     pub fn load_config(&self) -> Config {
-        let machine = std::fs::read(Path::new("/etc/yunta/config.yaml")).ok();
-        let person = std::fs::read(self.person_root.join("config.yaml")).ok();
-        let project = std::fs::read(self.project_root.join(".yunta/config.yaml")).ok();
-
-        let mut cfg = {
-            let mut guard = self.config_cache.lock().ok();
-            let hit = guard.as_ref().and_then(|g| g.as_ref()).and_then(|cached| {
-                (cached.machine == machine && cached.person == person && cached.project == project)
-                    .then(|| cached.config.clone())
-            });
-            match hit {
-                Some(cached_cfg) => cached_cfg,
-                None => {
-                    let mut layers = Vec::new();
-                    for (raw_opt, scope) in [
-                        (&machine, ConfigScope::Machine),
-                        (&person, ConfigScope::Person),
-                        (&project, ConfigScope::Project),
-                    ] {
-                        if let Some(bytes) = raw_opt {
-                            if let Ok(raw) = std::str::from_utf8(bytes) {
-                                if let Ok(layer) = parse_config(raw, scope) {
-                                    layers.push(layer);
-                                }
-                            }
-                        }
-                    }
-                    let resolved = if layers.is_empty() {
-                        Config::default()
-                    } else {
-                        resolve_layers(&layers)
-                    };
-                    if let Some(slot) = guard.as_mut() {
-                        **slot = Some(CachedConfig {
-                            machine,
-                            person,
-                            project,
-                            config: resolved.clone(),
-                        });
-                    }
-                    resolved
-                }
-            }
-        };
+        let (mut cfg, _) = self.load_raw_config_with_rev();
         if let Some(pol) = self.active_policy() {
             apply_policy_to_config(&mut cfg, &pol);
         }
         cfg
+    }
+
+    fn load_raw_config_with_rev(&self) -> (Config, Option<u64>) {
+        let machine = std::fs::read(Path::new("/etc/yunta/config.yaml")).ok();
+        let person = std::fs::read(self.person_root.join("config.yaml")).ok();
+        let project = std::fs::read(self.project_root.join(".yunta/config.yaml")).ok();
+
+        if let Ok(guard) = self.config_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.machine == machine && cached.person == person && cached.project == project
+                {
+                    return (cached.config.clone(), Some(cached.revision));
+                }
+            }
+        }
+
+        // Parse and resolve outside `config_cache.lock()` so YAML parsing never holds or poisons the mutex.
+        let mut layers = Vec::new();
+        for (raw_opt, scope) in [
+            (&machine, ConfigScope::Machine),
+            (&person, ConfigScope::Person),
+            (&project, ConfigScope::Project),
+        ] {
+            if let Some(bytes) = raw_opt {
+                if let Ok(raw) = std::str::from_utf8(bytes) {
+                    if let Ok(layer) = parse_config(raw, scope) {
+                        layers.push(layer);
+                    }
+                }
+            }
+        }
+        let resolved = if layers.is_empty() {
+            Config::default()
+        } else {
+            resolve_layers(&layers)
+        };
+
+        let rev = if let Ok(mut guard) = self.config_cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.machine == machine && cached.person == person && cached.project == project
+                {
+                    return (cached.config.clone(), Some(cached.revision));
+                }
+            }
+            let next_rev = guard.as_ref().map_or(1, |c| c.revision.saturating_add(1));
+            *guard = Some(CachedConfig {
+                revision: next_rev,
+                machine,
+                person,
+                project,
+                config: resolved.clone(),
+            });
+            Some(next_rev)
+        } else {
+            None
+        };
+        (resolved, rev)
     }
 
     /// Lists provider status summaries for all built-in providers.
@@ -3115,6 +3218,13 @@ impl Engine {
         Ok(project_run_view(run_id, &events, wf.as_ref(), req))
     }
 
+    /// Returns `(live_running_count, waiting_count)` from the lock-free atomic snapshot
+    /// maintained by [`SqliteStore`] on every committed run transition.
+    #[must_use]
+    pub fn run_status_counts(&self) -> (usize, usize) {
+        self.run_counts.snapshot()
+    }
+
     /// Lists all runs in the store as [`RunView`] snapshots.
     pub fn list_runs(&self) -> Result<Vec<RunView>, ProtocolError> {
         let summaries = self
@@ -3200,6 +3310,11 @@ impl Engine {
     /// blobs when any run is actively executing.
     pub fn gc(&self, dry_run: bool) -> Result<GcReport, ProtocolError> {
         let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
+        if !dry_run {
+            if let Ok(mut cache) = self.checked_wf_cache.lock() {
+                cache.invalidate();
+            }
+        }
         let runs = self.list_runs()?;
         let has_active_running = runs.iter().any(|r| r.status == RunStatus::Running);
         let keep: BTreeSet<String> = runs
@@ -3236,6 +3351,13 @@ impl Engine {
                 self.blobs.delete(&digest).map_err(store_err)?;
             }
             removed_blobs.push(digest);
+        }
+        // Invalidate again after deleting blobs so any in-flight `prepare_work_item_blocking`
+        // that populated a cache entry during GC cannot leave a digest pointing at a deleted blob.
+        if !dry_run {
+            if let Ok(mut cache) = self.checked_wf_cache.lock() {
+                cache.invalidate();
+            }
         }
         Ok(GcReport {
             removed_trees: ws_report.removed_trees,
@@ -4773,6 +4895,173 @@ nodes:
             after.current_level,
             AdoptionLevel::FullEvidence,
             "rollback demotion must immediately invalidate cached Level 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn checked_wf_cache_invalidates_on_workflow_config_policy_and_gc() {
+        use yunta_domain::ingestion::{
+            ContentTrust, WorkItemEnvelope, WorkItemPayload, WorkItemPriority, WorkItemSource,
+            WorkItemTarget, WorkItemTriggerActor,
+        };
+
+        let (_dir, engine, _forge) = open_test_engine();
+        let engine = Arc::new(engine);
+        let cfg_path = engine.project_root().join(".yunta/config.yaml");
+        let wf_path = engine.project_root().join(".yunta/workflows/cached.yaml");
+        std::fs::create_dir_all(wf_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cfg_path,
+            "version: 1\ncommands:\n  check-a:\n    cmd: \"true\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &wf_path,
+            "version: 1\ndescription: cached wf\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    ask: always\n    options:\n      - { id: ok, label: Ok }\n",
+        )
+        .unwrap();
+
+        let make_params = |key: &str| IngestionSubmitParams {
+            envelope: WorkItemEnvelope {
+                source: WorkItemSource::Github,
+                external_id: format!("acme/app#{key}"),
+                fingerprint: format!("fp-{key}"),
+                idempotency_key: key.to_string(),
+                target: WorkItemTarget {
+                    project_id: "default".into(),
+                    workflow: "cached".into(),
+                    priority: WorkItemPriority::Normal,
+                },
+                trigger_actor: WorkItemTriggerActor {
+                    external_account_id: "alice".into(),
+                },
+                content_trust: ContentTrust::Internal,
+                payload: WorkItemPayload {
+                    title: key.to_string(),
+                    body_markdown: "body".into(),
+                    issue_type: None,
+                    labels: Vec::new(),
+                    acceptance_criteria: Vec::new(),
+                    artifacts: Vec::new(),
+                },
+                callback: None,
+            },
+            cooldown_ms: None,
+        };
+        let actor = Actor {
+            kind: yunta_domain::event::ActorKind::Person,
+            id: "alice".into(),
+            via: Surface::Bridge,
+            relayed_by: None,
+        };
+
+        // First ingest populates checked_wf_cache; second hits it.
+        let r1 = engine
+            .ingest_work_item(&make_params("k1"), None, actor.clone())
+            .await
+            .unwrap();
+        assert!(r1.accepted);
+        assert_eq!(engine.checked_wf_cache.lock().unwrap().entries.len(), 1);
+        let r2 = engine
+            .ingest_work_item(&make_params("k2"), None, actor.clone())
+            .await
+            .unwrap();
+        assert!(r2.accepted);
+
+        // Deleting the workflow blob on disk while cached must re-persist the blob on cache hit.
+        let cached_digest = engine
+            .checked_wf_cache
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .next()
+            .unwrap()
+            .1
+            .clone();
+        engine.blobs.delete(&cached_digest).unwrap();
+        assert!(!engine.blobs.exists(&cached_digest));
+        let r2b = engine
+            .ingest_work_item(&make_params("k2b"), None, actor.clone())
+            .await
+            .unwrap();
+        assert!(r2b.accepted);
+        assert!(
+            engine.blobs.exists(&cached_digest),
+            "cache hit must re-persist missing workflow blob"
+        );
+
+        // Editing workflow to an invalid command reference must immediately fail (not serve stale cache).
+        std::fs::write(
+            &wf_path,
+            "version: 1\ndescription: broken wf\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    ask: always\n    options:\n      - { id: ok, label: Ok }\n  run-bad:\n    kind: command\n    after: [g]\n    run: missing-cmd\n",
+        )
+        .unwrap();
+        let bad = engine
+            .ingest_work_item(&make_params("k3"), None, actor.clone())
+            .await;
+        assert!(
+            bad.is_err(),
+            "edited invalid workflow must not hit stale cache"
+        );
+
+        // Adding `missing-cmd` to config.yaml bumps config_rev so re-checking succeeds and prunes older revisions.
+        std::fs::write(
+            &cfg_path,
+            "version: 1\ncommands:\n  missing-cmd:\n    cmd: \"true\"\n",
+        )
+        .unwrap();
+        let ok_after_cfg = engine
+            .ingest_work_item(&make_params("k4"), None, actor.clone())
+            .await;
+        assert!(ok_after_cfg.is_ok(), "got {ok_after_cfg:?}");
+        assert_eq!(engine.checked_wf_cache.lock().unwrap().entries.len(), 1);
+
+        // `set_active_policy` and non-dry-run `gc` must clear checked_wf_cache and bump its epoch.
+        let epoch_before = engine.checked_wf_cache.lock().unwrap().epoch;
+        assert!(!engine.checked_wf_cache.lock().unwrap().entries.is_empty());
+        engine.set_active_policy(Some(OrgPolicy::default()));
+        {
+            let guard = engine.checked_wf_cache.lock().unwrap();
+            assert!(guard.entries.is_empty());
+            assert_ne!(guard.epoch, epoch_before);
+        }
+        engine.set_active_policy(None);
+        engine
+            .ingest_work_item(&make_params("k5"), None, actor.clone())
+            .await
+            .unwrap();
+        assert!(!engine.checked_wf_cache.lock().unwrap().entries.is_empty());
+        let epoch_before_gc = engine.checked_wf_cache.lock().unwrap().epoch;
+        engine.gc(false).unwrap();
+        {
+            let guard = engine.checked_wf_cache.lock().unwrap();
+            assert!(guard.entries.is_empty());
+            assert_ne!(guard.epoch, epoch_before_gc);
+        }
+
+        // Workflows referencing `call` targets must bypass `checked_wf_cache` at runtime.
+        let callee_path = engine.project_root().join(".yunta/workflows/callee.yaml");
+        std::fs::write(
+            &callee_path,
+            "version: 1\ndescription: callee\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  g:\n    kind: gate\n    ask: always\n    options:\n      - { id: ok, label: Ok }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &wf_path,
+            "version: 1\ndescription: caller\ndefaults:\n  on_failure: { \"*\": ask }\nnodes:\n  c:\n    kind: call\n    workflow: callee\n",
+        )
+        .unwrap();
+        let caller_wf = parse_workflow(&std::fs::read_to_string(&wf_path).unwrap()).unwrap();
+        assert!(workflow_has_external_check_refs(&caller_wf));
+        let r6 = engine
+            .ingest_work_item(&make_params("k6"), None, actor)
+            .await
+            .unwrap();
+        assert!(r6.accepted);
+        assert!(
+            engine.checked_wf_cache.lock().unwrap().entries.is_empty(),
+            "workflows with external call references must never populate checked_wf_cache"
         );
     }
 }

@@ -679,14 +679,17 @@ async fn concurrent_http_rpc_p95_latency_stays_under_100ms() {
         .unwrap()
         .token;
 
+    let barrier = Arc::new(tokio::sync::Barrier::new(50));
     let mut handles = Vec::new();
     for _ in 0..50 {
         let ep = endpoint.clone();
         let tok = token.clone();
+        let barrier = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
             let mut client = HttpClient::connect(&ep, &tok, "bench", "0.1.0", Surface::Cli)
                 .await
                 .unwrap();
+            barrier.wait().await;
             let t0 = Instant::now();
             let _: serde_json::Value = client.call("daemon.status", &EmptyParams {}).await.unwrap();
             t0.elapsed().as_millis()

@@ -63,7 +63,7 @@ pub struct ProtocolError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
     #[serde(default)]
-    pub data: serde_json::Value,
+    pub data: Box<serde_json::Value>,
     pub fix: String,
 }
 
@@ -73,14 +73,14 @@ impl ProtocolError {
         Self {
             code,
             rule: rule.map(String::from),
-            data: serde_json::Value::Null,
+            data: Box::new(serde_json::Value::Null),
             fix: fix.into(),
         }
     }
 
     /// Attaches typed diagnostic data to this error.
     pub fn with_data(mut self, data: serde_json::Value) -> Self {
-        self.data = data;
+        self.data = Box::new(data);
         self
     }
 

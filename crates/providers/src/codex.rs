@@ -12,30 +12,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::ChildStdin;
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio_util::codec::LinesCodecError;
 use yunta_sandbox::confinement::wrap_command;
-use yunta_sandbox::process::{
-    spawn_watchdog, ActivityTracker, ConfinedChild, WATCHDOG_SAMPLE_INTERVAL_MS,
-};
+use yunta_sandbox::process::{ActivityTracker, ConfinedChild};
 
 use crate::declaration::{CapabilitySet, DegradedCapability, ProviderKind, SkillDelivery};
 use crate::port::{
-    classify_exit_failure, classify_provider_error, watchdog_violation_to_cause, BoxFuture,
-    PermissionDecision, PolicyBroker, ProviderError, ProviderRuntime, Session, SessionControl,
-    SessionEnd, SessionEvent, SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
+    classify_exit_failure, classify_provider_error, BoxFuture, PermissionDecision, PolicyBroker,
+    ProviderError, ProviderRuntime, Session, SessionControl, SessionEnd, SessionEvent,
+    SessionFailureCause, SessionSpec, StopReason, ToolPhase, Turn, Usage,
 };
 use crate::skills::materialize_skills;
+use crate::transport::{
+    bounded_line_reader, parse_jsonrpc_line, spawn_session_watchdog, spawn_stderr_tail_task,
+    IncomingJsonRpc, JsonRpcClient, JsonRpcId, StdioWriter, EVENT_CHANNEL_CAPACITY,
+    MAX_PROVIDER_FRAME_BYTES,
+};
 
-/// Channel capacity for streaming [`SessionEvent`] values from the Codex reader task.
-const EVENT_CHANNEL_CAPACITY: usize = 256;
-
-/// Maximum stderr bytes retained in failure diagnostics to bound memory.
-const STDERR_TAIL_BYTES: usize = 8192;
-
-/// Handshake timeout in seconds when waiting for `initialize` or `thread/start`.
+/// Handshake and RPC timeout in seconds when waiting for `initialize`, `thread/start`, or `turn/start`.
 const HANDSHAKE_TIMEOUT_SECS: u64 = 15;
 
 /// Persistent bidirectional Codex app-server driver.
@@ -58,16 +55,11 @@ struct CodexTurnState {
     pending_interrupt: bool,
 }
 
-/// Shared table of outstanding JSON-RPC requests awaiting a response by id.
-type PendingRpc = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>>;
-
 struct CodexControl {
-    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    rpc: JsonRpcClient,
     child: Arc<AsyncMutex<Option<ConfinedChild>>>,
     thread_id: Arc<Mutex<Option<String>>>,
     turn_state: Arc<Mutex<CodexTurnState>>,
-    pending_rpc: PendingRpc,
-    next_rpc_id: Arc<Mutex<u64>>,
     activity: ActivityTracker,
     closed: Arc<Mutex<bool>>,
 }
@@ -91,17 +83,17 @@ impl SessionControl for CodexControl {
                 st.pending_interrupt = false;
             }
 
-            let resp = rpc_call(
-                &self.stdin,
-                &self.pending_rpc,
-                &self.next_rpc_id,
-                "turn/start",
-                json!({
-                    "threadId": tid,
-                    "input": [{ "type": "text", "text": turn.prompt }],
-                }),
-            )
-            .await?;
+            let resp = self
+                .rpc
+                .call(
+                    "turn/start",
+                    json!({
+                        "threadId": tid,
+                        "input": [{ "type": "text", "text": turn.prompt }],
+                    }),
+                    Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                )
+                .await?;
 
             let server_turn_id = resp
                 .get("turn")
@@ -122,12 +114,13 @@ impl SessionControl for CodexControl {
             if should_interrupt {
                 if let Some(turn_id) = server_turn_id {
                     // best-effort: deliver deferred interrupt now that server turnId arrived.
-                    let _ = rpc_notify(
-                        &self.stdin,
-                        "turn/interrupt",
-                        json!({ "threadId": tid, "turnId": turn_id }),
-                    )
-                    .await;
+                    let _ = self
+                        .rpc
+                        .notify(
+                            "turn/interrupt",
+                            json!({ "threadId": tid, "turnId": turn_id }),
+                        )
+                        .await;
                 }
             }
             Ok(())
@@ -149,14 +142,14 @@ impl SessionControl for CodexControl {
             };
             if let (Some(thread_id), Some(turn_id)) = (tid, maybe_turn) {
                 // best-effort: turn may have completed concurrently before interrupt arrives.
-                let _ = rpc_call(
-                    &self.stdin,
-                    &self.pending_rpc,
-                    &self.next_rpc_id,
-                    "turn/interrupt",
-                    json!({ "threadId": thread_id, "turnId": turn_id }),
-                )
-                .await;
+                let _ = self
+                    .rpc
+                    .call(
+                        "turn/interrupt",
+                        json!({ "threadId": thread_id, "turnId": turn_id }),
+                        Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+                    )
+                    .await;
             }
             Ok(())
         })
@@ -167,10 +160,7 @@ impl SessionControl for CodexControl {
             if let Ok(mut flag) = self.closed.lock() {
                 *flag = true;
             }
-            {
-                let mut stdin_guard = self.stdin.lock().await;
-                stdin_guard.take();
-            }
+            self.rpc.close_stdin().await;
             let mut child_guard = self.child.lock().await;
             if let Some(mut c) = child_guard.take() {
                 c.terminate_and_sweep().await;
@@ -192,6 +182,12 @@ impl Drop for CodexControl {
     }
 }
 
+/// Formats one Codex CLI `-c key=value` override using [`toml::Value`] so paths
+/// with quotes, spaces, or backslashes serialize as valid TOML literals.
+fn format_codex_toml_override(key: &str, value: toml::Value) -> String {
+    format!("{key}={value}")
+}
+
 async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     tokio::fs::create_dir_all(&spec.session_dir).await?;
 
@@ -204,19 +200,26 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         "app-server".to_string(),
         "--stdio".to_string(),
         "-c".to_string(),
-        "features.code_mode.direct_only_tool_namespaces=[\"mcp__yunta\"]".to_string(),
+        format_codex_toml_override(
+            "features.code_mode.direct_only_tool_namespaces",
+            toml::Value::Array(vec![toml::Value::String("mcp__yunta".to_string())]),
+        ),
     ];
 
     if let (Some(sock), Some(yunta_bin)) = (&spec.mcp_socket, &spec.yunta_binary) {
-        let cmd_toml = serde_json::to_string(&yunta_bin.to_string_lossy().into_owned())
-            .map_err(|e| ProviderError::Protocol(e.to_string()))?;
-        let sock_toml = serde_json::to_string(&sock.to_string_lossy().into_owned())
-            .map_err(|e| ProviderError::Protocol(e.to_string()))?;
         args.push("-c".to_string());
-        args.push(format!("mcp_servers.yunta.command={cmd_toml}"));
+        args.push(format_codex_toml_override(
+            "mcp_servers.yunta.command",
+            toml::Value::String(yunta_bin.to_string_lossy().into_owned()),
+        ));
         args.push("-c".to_string());
-        args.push(format!(
-            "mcp_servers.yunta.args=[\"session-bridge\",\"--socket\",{sock_toml}]"
+        args.push(format_codex_toml_override(
+            "mcp_servers.yunta.args",
+            toml::Value::Array(vec![
+                toml::Value::String("session-bridge".to_string()),
+                toml::Value::String("--socket".to_string()),
+                toml::Value::String(sock.to_string_lossy().into_owned()),
+            ]),
         ));
     }
 
@@ -246,68 +249,35 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         .take()
         .ok_or_else(|| ProviderError::Protocol("missing child stderr".to_string()))?;
 
-    let stdin_arc = Arc::new(AsyncMutex::new(Some(stdin)));
+    let writer = StdioWriter::new(stdin);
+    let rpc = JsonRpcClient::new(writer.clone(), "codex");
     let child_arc = Arc::new(AsyncMutex::new(Some(confined)));
     let thread_id_arc = Arc::new(Mutex::new(spec.resume_handle.clone()));
     let turn_state_arc = Arc::new(Mutex::new(CodexTurnState::default()));
-    let pending_rpc_arc: PendingRpc = Arc::new(Mutex::new(HashMap::new()));
-    let next_rpc_id_arc = Arc::new(Mutex::new(1u64));
     let closed_arc = Arc::new(Mutex::new(false));
     let terminal_emitted_arc = Arc::new(AtomicBool::new(false));
     let activity = ActivityTracker::new();
 
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
-    let (mut wd_handle, wd_rx) = spawn_watchdog(
+    let mut wd_handle = spawn_session_watchdog(
         spec.session_id.clone(),
         spec.confinement.limits.clone(),
         activity.clone(),
-        Duration::from_millis(WATCHDOG_SAMPLE_INTERVAL_MS),
+        writer.clone(),
+        None,
+        Arc::clone(&child_arc),
+        Arc::clone(&terminal_emitted_arc),
+        tx.clone(),
     );
-    let child_wd = Arc::clone(&child_arc);
-    let stdin_wd = Arc::clone(&stdin_arc);
-    let term_wd = Arc::clone(&terminal_emitted_arc);
-    let tx_wd = tx.clone();
-    tokio::spawn(async move {
-        if let Ok(violation) = wd_rx.await {
-            let cause = watchdog_violation_to_cause(violation);
-            if !term_wd.swap(true, Ordering::SeqCst) {
-                {
-                    let mut stdin_guard = stdin_wd.lock().await;
-                    stdin_guard.take();
-                }
-                {
-                    let mut child_guard = child_wd.lock().await;
-                    if let Some(mut c) = child_guard.take() {
-                        c.terminate_and_sweep().await;
-                    }
-                }
-                // best-effort: emit watchdog termination failure.
-                let _ = tx_wd
-                    .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
-                    .await;
-            }
-        }
-    });
 
-    let stderr_handle = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let mut reader = stderr;
-        // best-effort: stderr closes on process exit.
-        let _ = reader.read_to_end(&mut buf).await;
-        if buf.len() > STDERR_TAIL_BYTES {
-            let start = buf.len() - STDERR_TAIL_BYTES;
-            String::from_utf8_lossy(buf.get(start..).unwrap_or(&[])).into_owned()
-        } else {
-            String::from_utf8_lossy(&buf).into_owned()
-        }
-    });
+    let stderr_handle = spawn_stderr_tail_task(stderr);
 
     // Spawn stdout JSON-RPC reader BEFORE handshake so RPC responses are routed.
-    let stdin_bg = Arc::clone(&stdin_arc);
+    let writer_bg = writer;
+    let rpc_bg = rpc.clone();
     let child_bg = Arc::clone(&child_arc);
     let turn_state_bg = Arc::clone(&turn_state_arc);
-    let pending_rpc_bg = Arc::clone(&pending_rpc_arc);
     let closed_bg = Arc::clone(&closed_arc);
     let terminal_bg = Arc::clone(&terminal_emitted_arc);
     let activity_bg = activity.clone();
@@ -316,252 +286,244 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     let tx_bg = tx.clone();
 
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = bounded_line_reader(stdout);
         let mut turn_text = String::new();
         let mut prev_usage = Usage::default();
         let mut pending_file_items: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut framing_error: Option<String> = None;
 
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some(frame) = lines.next().await {
+            let line = match frame {
+                Ok(line) => line,
+                Err(LinesCodecError::MaxLineLengthExceeded) => {
+                    framing_error = Some(format!(
+                        "codex stdout line exceeded {MAX_PROVIDER_FRAME_BYTES}-byte frame limit"
+                    ));
+                    break;
+                }
+                Err(LinesCodecError::Io(err)) => {
+                    framing_error = Some(format!("codex stdout read failed: {err}"));
+                    break;
+                }
+            };
             activity_bg.touch();
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            let Some(msg) = parse_jsonrpc_line(trimmed) else {
                 continue;
             };
 
-            let has_method = val.get("method").and_then(Value::as_str).is_some();
-            let id_val = val.get("id");
-
-            // 1. JSON-RPC response to our outgoing request.
-            if !has_method && id_val.is_some() {
-                if let Some(id_num) = id_val.and_then(Value::as_u64) {
-                    let waiter = pending_rpc_bg
-                        .lock()
-                        .ok()
-                        .and_then(|mut map| map.remove(&id_num));
-                    if let Some(sender) = waiter {
-                        if let Some(err) = val.get("error") {
-                            // best-effort: caller may have timed out.
-                            let _ = sender.send(Err(err.clone()));
-                        } else {
-                            let res = val.get("result").cloned().unwrap_or(Value::Null);
-                            // best-effort: deliver RPC response.
-                            let _ = sender.send(Ok(res));
+            match msg {
+                IncomingJsonRpc::Response { id, outcome } => {
+                    rpc_bg.resolve_response(&id, outcome);
+                }
+                IncomingJsonRpc::Request { id, method, params } => {
+                    handle_codex_approval(
+                        &id,
+                        &method,
+                        &params,
+                        &rpc_bg,
+                        &policy,
+                        &mut pending_file_items,
+                        &tx_bg,
+                    )
+                    .await;
+                }
+                IncomingJsonRpc::Notification { method, params } => match method.as_str() {
+                    "item/agentMessage/delta" => {
+                        if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                            let clean = redactor.redact(delta);
+                            turn_text.push_str(&clean);
+                            // best-effort: emit redacted voice delta.
+                            let _ = tx_bg.send(SessionEvent::Voice { delta: clean }).await;
                         }
                     }
-                }
-                continue;
-            }
-
-            let method = val.get("method").and_then(Value::as_str).unwrap_or("");
-            let params = val.get("params").cloned().unwrap_or_else(|| json!({}));
-
-            // 2. Server-initiated JSON-RPC request (approval requests).
-            if let Some(req_id) = id_val {
-                handle_codex_approval(
-                    req_id,
-                    method,
-                    &params,
-                    &stdin_bg,
-                    &policy,
-                    &mut pending_file_items,
-                    &tx_bg,
-                )
-                .await;
-                continue;
-            }
-
-            // 3. Server notifications.
-            match method {
-                "item/agentMessage/delta" => {
-                    if let Some(delta) = params.get("delta").and_then(Value::as_str) {
-                        turn_text.push_str(delta);
-                        // best-effort: emit voice delta.
+                    "item/started" => {
+                        let item = params.get("item").unwrap_or(&params);
+                        let id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("item")
+                            .to_string();
+                        let kind = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        // best-effort: emit tool start.
                         let _ = tx_bg
-                            .send(SessionEvent::Voice {
-                                delta: redactor.redact(delta),
+                            .send(SessionEvent::ToolActivity {
+                                call_id: id,
+                                tool: kind,
+                                phase: ToolPhase::Started,
+                                detail: None,
                             })
                             .await;
                     }
-                }
-                "item/started" => {
-                    let item = params.get("item").unwrap_or(&params);
-                    let id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("item")
-                        .to_string();
-                    let kind = item
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string();
-                    // best-effort: emit tool start.
-                    let _ = tx_bg
-                        .send(SessionEvent::ToolActivity {
-                            call_id: id,
-                            tool: kind,
-                            phase: ToolPhase::Started,
-                            detail: None,
-                        })
-                        .await;
-                }
-                "item/completed" => {
-                    let item = params.get("item").unwrap_or(&params);
-                    let id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("item")
-                        .to_string();
-                    let kind = item
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool")
-                        .to_string();
-                    let status = item.get("status").and_then(Value::as_str).unwrap_or("");
-                    let is_error = status == "failed" || status == "declined";
-                    if !is_error && kind == "fileChange" {
-                        if let Some(paths) = pending_file_items.remove(&id) {
-                            for path in paths {
-                                policy.on_file_written(&path);
-                            }
-                        } else if let Some(changes) = item.get("changes").and_then(Value::as_array)
-                        {
-                            for ch in changes {
-                                if let Some(p) = ch.get("path").and_then(Value::as_str) {
-                                    policy.on_file_written(Path::new(p));
+                    "item/completed" => {
+                        let item = params.get("item").unwrap_or(&params);
+                        let id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("item")
+                            .to_string();
+                        let kind = item
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool")
+                            .to_string();
+                        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                        let is_error = status == "failed" || status == "declined";
+                        if !is_error && kind == "fileChange" {
+                            if let Some(paths) = pending_file_items.remove(&id) {
+                                for path in paths {
+                                    policy.on_file_written(&path);
+                                }
+                            } else if let Some(changes) =
+                                item.get("changes").and_then(Value::as_array)
+                            {
+                                for ch in changes {
+                                    if let Some(p) = ch.get("path").and_then(Value::as_str) {
+                                        policy.on_file_written(Path::new(p));
+                                    }
                                 }
                             }
+                        } else {
+                            pending_file_items.remove(&id);
                         }
-                    } else {
-                        pending_file_items.remove(&id);
+                        // best-effort: emit tool completion.
+                        let _ = tx_bg
+                            .send(SessionEvent::ToolActivity {
+                                call_id: id,
+                                tool: kind,
+                                phase: ToolPhase::Finished { is_error },
+                                detail: None,
+                            })
+                            .await;
                     }
-                    // best-effort: emit tool completion.
-                    let _ = tx_bg
-                        .send(SessionEvent::ToolActivity {
-                            call_id: id,
-                            tool: kind,
-                            phase: ToolPhase::Finished { is_error },
-                            detail: None,
-                        })
-                        .await;
-                }
-                "thread/tokenUsage/updated" => {
-                    if let Some(delta_usage) = parse_codex_usage_delta(&params, &mut prev_usage) {
-                        // best-effort: emit monotonic token delta.
-                        let _ = tx_bg.send(SessionEvent::Usage(delta_usage)).await;
+                    "thread/tokenUsage/updated" => {
+                        if let Some(delta_usage) = parse_codex_usage_delta(&params, &mut prev_usage)
+                        {
+                            // best-effort: emit monotonic token delta.
+                            let _ = tx_bg.send(SessionEvent::Usage(delta_usage)).await;
+                        }
                     }
-                }
-                "notice" | "warning" | "codex/event/warning" => {
-                    let msg = params
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("provider notice");
-                    // best-effort: emit advisory notice.
-                    let _ = tx_bg
-                        .send(SessionEvent::Notice {
-                            severity: "warning".to_string(),
-                            message: redactor.redact(msg),
-                        })
-                        .await;
-                }
-                "turn/completed" => {
-                    let turn = params.get("turn").unwrap_or(&params);
-                    let status = turn
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("completed");
-                    let logical_turn_id = turn_state_bg
-                        .lock()
-                        .map(|mut st| {
-                            st.active_server_turn_id = None;
-                            st.pending_interrupt = false;
-                            st.logical_turn_id.clone()
-                        })
-                        .unwrap_or_else(|_| "turn".to_string());
+                    "notice" | "warning" | "codex/event/warning" => {
+                        let msg = params
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("provider notice");
+                        // best-effort: emit advisory notice.
+                        let _ = tx_bg
+                            .send(SessionEvent::Notice {
+                                severity: "warning".to_string(),
+                                message: redactor.redact(msg),
+                            })
+                            .await;
+                    }
+                    "turn/completed" => {
+                        let turn = params.get("turn").unwrap_or(&params);
+                        let status = turn
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        let logical_turn_id = turn_state_bg
+                            .lock()
+                            .map(|mut st| {
+                                st.active_server_turn_id = None;
+                                st.pending_interrupt = false;
+                                st.logical_turn_id.clone()
+                            })
+                            .unwrap_or_else(|_| "turn".to_string());
+                        // Redact the full assembled response text so secrets split across deltas cannot leak.
+                        let response_text = redactor.redact(&std::mem::take(&mut turn_text));
 
-                    match status {
-                        "interrupted" | "cancelled" => {
-                            // best-effort: emit interrupted turn end.
-                            let _ = tx_bg
-                                .send(SessionEvent::TurnEnded {
-                                    turn_id: logical_turn_id,
-                                    stop_reason: StopReason::Interrupted,
-                                    usage: None,
-                                    response_text: std::mem::take(&mut turn_text),
-                                })
-                                .await;
-                        }
-                        "failed" | "error" => {
-                            let err_msg = turn
-                                .get("error")
-                                .and_then(|e| {
-                                    e.get("message")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| e.as_str())
-                                })
-                                .unwrap_or("codex turn failed");
-                            let redacted = redactor.redact(err_msg);
-                            let cause = classify_provider_error(&redacted);
-                            // best-effort: emit failed turn end.
-                            let _ = tx_bg
-                                .send(SessionEvent::TurnEnded {
-                                    turn_id: logical_turn_id,
-                                    stop_reason: StopReason::Error {
-                                        message: redacted.clone(),
-                                    },
-                                    usage: None,
-                                    response_text: std::mem::take(&mut turn_text),
-                                })
-                                .await;
-                            if matches!(
-                                cause,
-                                SessionFailureCause::QuotaExhausted { .. }
-                                    | SessionFailureCause::Limit { .. }
-                                    | SessionFailureCause::RefusedAuthentication { .. }
-                            ) && !terminal_bg.swap(true, Ordering::SeqCst)
-                            {
-                                // best-effort: emit terminal failure classification.
+                        match status {
+                            "interrupted" | "cancelled" => {
+                                // best-effort: emit interrupted turn end.
                                 let _ = tx_bg
-                                    .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                                    .send(SessionEvent::TurnEnded {
+                                        turn_id: logical_turn_id,
+                                        stop_reason: StopReason::Interrupted,
+                                        usage: None,
+                                        response_text,
+                                    })
+                                    .await;
+                            }
+                            "failed" | "error" => {
+                                let err_msg = turn
+                                    .get("error")
+                                    .and_then(|e| {
+                                        e.get("message")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| e.as_str())
+                                    })
+                                    .unwrap_or("codex turn failed");
+                                let redacted = redactor.redact(err_msg);
+                                let cause = classify_provider_error(&redacted);
+                                // best-effort: emit failed turn end.
+                                let _ = tx_bg
+                                    .send(SessionEvent::TurnEnded {
+                                        turn_id: logical_turn_id,
+                                        stop_reason: StopReason::Error {
+                                            message: redacted.clone(),
+                                        },
+                                        usage: None,
+                                        response_text,
+                                    })
+                                    .await;
+                                if matches!(
+                                    cause,
+                                    SessionFailureCause::QuotaExhausted { .. }
+                                        | SessionFailureCause::Limit { .. }
+                                        | SessionFailureCause::RefusedAuthentication { .. }
+                                ) && !terminal_bg.swap(true, Ordering::SeqCst)
+                                {
+                                    // best-effort: emit terminal failure classification.
+                                    let _ = tx_bg
+                                        .send(SessionEvent::Ended(SessionEnd::Failed(cause)))
+                                        .await;
+                                }
+                            }
+                            _ => {
+                                // best-effort: emit normal turn end.
+                                let _ = tx_bg
+                                    .send(SessionEvent::TurnEnded {
+                                        turn_id: logical_turn_id,
+                                        stop_reason: StopReason::EndTurn,
+                                        usage: None,
+                                        response_text,
+                                    })
                                     .await;
                             }
                         }
-                        _ => {
-                            // best-effort: emit normal turn end.
-                            let _ = tx_bg
-                                .send(SessionEvent::TurnEnded {
-                                    turn_id: logical_turn_id,
-                                    stop_reason: StopReason::EndTurn,
-                                    usage: None,
-                                    response_text: std::mem::take(&mut turn_text),
-                                })
-                                .await;
-                        }
                     }
-                }
-                _ => {}
+                    _ => {}
+                },
             }
         }
 
         wd_handle.stop();
 
-        // Fail any outstanding RPC waiters if stdout closed unexpectedly.
-        let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
-        if let Ok(mut map) = pending_rpc_bg.lock() {
-            for (_, waiter) in map.drain() {
-                let msg = if stderr_tail.trim().is_empty() {
-                    "codex stream closed".to_string()
-                } else {
-                    format!("codex stream closed: {}", stderr_tail.trim())
-                };
-                // best-effort: wake waiting RPC caller.
-                let _ = waiter.send(Err(json!({"message": msg})));
+        let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
+
+        // Fail any outstanding RPC waiters immediately before awaiting stderr/exit so callers
+        // never stall if stdout closes or hits a framing error while stderr remains open.
+        let early_msg = framing_error.as_deref().unwrap_or("codex stream closed");
+        rpc_bg.fail_all_pending(early_msg);
+
+        if framing_error.is_some() && !was_closed {
+            writer_bg.close().await;
+            let mut guard = child_bg.lock().await;
+            if let Some(c) = guard.as_mut() {
+                // best-effort: terminate misbehaving/oversized-frame child before awaiting stderr.
+                let _ = c.terminate_and_sweep().await;
             }
         }
 
+        let stderr_tail = redactor.redact(&stderr_handle.await.unwrap_or_default());
         let exit_code = {
             let mut guard = child_bg.lock().await;
             if let Some(c) = guard.as_mut() {
@@ -572,8 +534,11 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
         };
 
         if !terminal_bg.swap(true, Ordering::SeqCst) {
-            let was_closed = closed_bg.lock().map(|g| *g).unwrap_or(false);
-            let end = if was_closed || exit_code == Some(0) {
+            let end = if was_closed {
+                SessionEnd::Clean
+            } else if let Some(message) = framing_error {
+                SessionEnd::Failed(SessionFailureCause::ProtocolError { message })
+            } else if exit_code == Some(0) {
                 SessionEnd::Clean
             } else {
                 SessionEnd::Failed(classify_exit_failure(exit_code, stderr_tail))
@@ -585,31 +550,30 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
     // Perform JSON-RPC initialize / initialized and thread/start or thread/resume handshake;
     // on any error, close stdin and sweep the confined child so failed handshakes never leak processes.
+    let timeout = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
     let handshake: Result<(String, bool), ProviderError> = async {
-        let _init_res = rpc_call(
-            &stdin_arc,
-            &pending_rpc_arc,
-            &next_rpc_id_arc,
-            "initialize",
-            json!({
-                "clientInfo": { "name": "yunta", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "experimentalApi": true }
-            }),
-        )
-        .await?;
-        rpc_notify(&stdin_arc, "initialized", json!({})).await?;
+        let _init_res = rpc
+            .call(
+                "initialize",
+                json!({
+                    "clientInfo": { "name": "yunta", "version": env!("CARGO_PKG_VERSION") },
+                    "capabilities": { "experimentalApi": true }
+                }),
+                timeout,
+            )
+            .await?;
+        rpc.notify("initialized", json!({})).await?;
 
         let mut native_skills = true;
         let mut prompt_appendix = materialized.prompt_appendix.clone();
         if let Some(skills_root) = &materialized.root_dir {
-            let res = rpc_call(
-                &stdin_arc,
-                &pending_rpc_arc,
-                &next_rpc_id_arc,
-                "skills/extraRoots/set",
-                json!({ "roots": [skills_root.to_string_lossy()] }),
-            )
-            .await;
+            let res = rpc
+                .call(
+                    "skills/extraRoots/set",
+                    json!({ "roots": [skills_root.to_string_lossy()] }),
+                    timeout,
+                )
+                .await;
             if let Err(err) = res {
                 native_skills = false;
                 if let Ok(fallback) = materialize_skills(
@@ -636,15 +600,13 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 
         // Start or resume thread.
         let thread_resp = if let Some(handle) = &spec.resume_handle {
-            rpc_call(
-                &stdin_arc,
-                &pending_rpc_arc,
-                &next_rpc_id_arc,
+            rpc.call(
                 "thread/resume",
                 json!({
                     "threadId": handle,
                     "cwd": spec.tree.to_string_lossy(),
                 }),
+                timeout,
             )
             .await?
         } else {
@@ -657,15 +619,8 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             if !base_instructions.is_empty() {
                 map.insert("baseInstructions".to_string(), json!(base_instructions));
             }
-            let params = Value::Object(map);
-            rpc_call(
-                &stdin_arc,
-                &pending_rpc_arc,
-                &next_rpc_id_arc,
-                "thread/start",
-                params,
-            )
-            .await?
+            rpc.call("thread/start", Value::Object(map), timeout)
+                .await?
         };
 
         let thread_id = thread_resp
@@ -689,7 +644,7 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
             if let Ok(mut c) = closed_arc.lock() {
                 *c = true;
             }
-            stdin_arc.lock().await.take();
+            rpc.close_stdin().await;
             if let Some(mut c) = child_arc.lock().await.take() {
                 // best-effort: sweep spawned confined child when handshake or resume fails.
                 let _ = c.terminate_and_sweep().await;
@@ -703,12 +658,10 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
     }
 
     let control = Arc::new(CodexControl {
-        stdin: stdin_arc,
+        rpc,
         child: child_arc,
         thread_id: thread_id_arc,
         turn_state: turn_state_arc,
-        pending_rpc: pending_rpc_arc,
-        next_rpc_id: next_rpc_id_arc,
         activity,
         closed: closed_arc,
     });
@@ -731,10 +684,10 @@ async fn open_codex(spec: SessionSpec) -> Result<Session, ProviderError> {
 }
 
 async fn handle_codex_approval(
-    req_id: &Value,
+    req_id: &JsonRpcId,
     method: &str,
     params: &Value,
-    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
+    rpc: &JsonRpcClient,
     policy: &Arc<dyn PolicyBroker>,
     pending_file_items: &mut HashMap<String, Vec<PathBuf>>,
     tx: &mpsc::Sender<SessionEvent>,
@@ -776,13 +729,8 @@ async fn handle_codex_approval(
             PermissionDecision::Allow => "accept",
             PermissionDecision::Deny { .. } => "decline",
         };
-        let response = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "action": action }
-        });
         // best-effort: send MCP elicitation response.
-        let _ = write_ndjson(stdin, &response).await;
+        let _ = rpc.respond_ok(req_id, json!({ "action": action })).await;
         return;
     }
 
@@ -862,13 +810,10 @@ async fn handle_codex_approval(
         PermissionDecision::Deny { .. } => "decline",
     };
 
-    let response = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": { "decision": decision_str }
-    });
     // best-effort: send approval response.
-    let _ = write_ndjson(stdin, &response).await;
+    let _ = rpc
+        .respond_ok(req_id, json!({ "decision": decision_str }))
+        .await;
 }
 
 fn extract_codex_paths(params: &Value) -> Vec<PathBuf> {
@@ -932,81 +877,6 @@ fn parse_codex_usage_delta(params: &Value, prev: &mut Usage) -> Option<Usage> {
     (!delta.is_zero()).then_some(delta)
 }
 
-async fn rpc_call(
-    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
-    pending: &PendingRpc,
-    next_id: &Arc<Mutex<u64>>,
-    method: &str,
-    params: Value,
-) -> Result<Value, ProviderError> {
-    let id = next_id
-        .lock()
-        .map(|mut g| {
-            let v = *g;
-            *g = g.saturating_add(1);
-            v
-        })
-        .unwrap_or(1);
-
-    let (tx, rx) = oneshot::channel();
-    if let Ok(mut map) = pending.lock() {
-        map.insert(id, tx);
-    }
-
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-    write_ndjson(stdin, &req).await?;
-
-    let waited = tokio::time::timeout(std::time::Duration::from_secs(HANDSHAKE_TIMEOUT_SECS), rx)
-        .await
-        .map_err(|_| ProviderError::Protocol(format!("codex RPC `{method}` timed out")))?;
-
-    match waited {
-        Ok(Ok(val)) => Ok(val),
-        Ok(Err(err_val)) => {
-            let msg = err_val
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("codex RPC error");
-            Err(ProviderError::Protocol(format!("{method}: {msg}")))
-        }
-        Err(_) => Err(ProviderError::Closed),
-    }
-}
-
-async fn rpc_notify(
-    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
-    method: &str,
-    params: Value,
-) -> Result<(), ProviderError> {
-    let msg = json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": params,
-    });
-    write_ndjson(stdin, &msg).await
-}
-
-async fn write_ndjson(
-    stdin: &Arc<AsyncMutex<Option<ChildStdin>>>,
-    value: &Value,
-) -> Result<(), ProviderError> {
-    let mut line =
-        serde_json::to_string(value).map_err(|e| ProviderError::Protocol(e.to_string()))?;
-    line.push('\n');
-    let mut guard = stdin.lock().await;
-    let Some(pipe) = guard.as_mut() else {
-        return Err(ProviderError::Closed);
-    };
-    pipe.write_all(line.as_bytes()).await?;
-    pipe.flush().await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,5 +901,26 @@ mod tests {
         assert_eq!(d2.uncached_input, 50);
         assert_eq!(d2.output, 0);
         assert_eq!(d2.cache_read, 5);
+    }
+
+    #[test]
+    fn format_codex_toml_override_roundtrips_paths_with_spaces_quotes_and_backslashes() {
+        let raw_path = r#"C:\Users\dev "one"\yunta.sock"#;
+        let arg = format_codex_toml_override(
+            "mcp_servers.yunta.args",
+            toml::Value::Array(vec![
+                toml::Value::String("session-bridge".to_string()),
+                toml::Value::String("--socket".to_string()),
+                toml::Value::String(raw_path.to_string()),
+            ]),
+        );
+        let parsed: toml::Table = toml::from_str(&arg).unwrap();
+        let args_val = parsed
+            .get("mcp_servers")
+            .and_then(|m| m.get("yunta"))
+            .and_then(|y| y.get("args"))
+            .and_then(toml::Value::as_array)
+            .unwrap();
+        assert_eq!(args_val[2].as_str(), Some(raw_path));
     }
 }

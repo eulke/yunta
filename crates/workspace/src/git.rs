@@ -27,6 +27,8 @@ pub enum WorkspaceError {
     },
     #[error("tree `{tree}` is already locked by `{holder}`")]
     LeaseConflict { tree: PathBuf, holder: String },
+    #[error("invalid git reference or remote URL: {0}")]
+    InvalidInput(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -81,6 +83,8 @@ impl HermeticGit {
                 "-c",
                 &format!("core.hooksPath={}", self.empty_hooks_dir.display()),
                 "-c",
+                "core.quotepath=false",
+                "-c",
                 "commit.gpgsign=false",
                 "-c",
                 "tag.gpgsign=false",
@@ -102,6 +106,7 @@ impl HermeticGit {
 
     /// Resolves `rev` (for example `"HEAD"`) to a full 40-character commit SHA.
     pub fn rev_parse(&self, repo: &Path, rev: &str) -> Result<String, WorkspaceError> {
+        validate_git_rev_arg(rev)?;
         let out = self.run(repo, &["rev-parse", "--verify", rev])?;
         Ok(out.stdout.trim().to_string())
     }
@@ -116,47 +121,28 @@ impl HermeticGit {
         }
     }
 
-    /// Lists modified and untracked relative file paths in `tree`.
+    /// Lists modified and untracked relative file paths in `tree` using NUL-delimited
+    /// porcelain output (`git status --porcelain -z -uall`) so filenames containing
+    /// spaces, quotes, `" -> "`, or non-ASCII UTF-8 are preserved verbatim.
     pub fn status_paths(&self, tree: &Path) -> Result<(Vec<String>, Vec<String>), WorkspaceError> {
-        let out = self.run(tree, &["status", "--porcelain", "-uall"])?;
-        let mut modified = Vec::new();
-        let mut untracked = Vec::new();
-        for line in out.stdout.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let code = line.get(..2).unwrap_or("");
-            let raw_path = line.get(3..).unwrap_or("").trim();
-            let path = raw_path
-                .split_once(" -> ")
-                .map_or(raw_path, |(_, dst)| dst)
-                .to_string();
-            if code == "??" {
-                untracked.push(path);
-            } else {
-                modified.push(path);
-            }
-        }
-        modified.sort();
-        modified.dedup();
-        untracked.sort();
-        untracked.dedup();
-        Ok((modified, untracked))
+        let out = self.run(tree, &["status", "--porcelain", "-z", "-uall"])?;
+        Ok(parse_porcelain_z_status(&out.stdout))
     }
 
-    /// Lists files changed between `from_rev` and `to_rev`.
+    /// Lists files changed between `from_rev` and `to_rev` using NUL-delimited output.
     pub fn changed_files_between(
         &self,
         repo: &Path,
         from_rev: &str,
         to_rev: &str,
     ) -> Result<Vec<String>, WorkspaceError> {
+        validate_git_rev_arg(from_rev)?;
+        validate_git_rev_arg(to_rev)?;
         let range = format!("{from_rev}..{to_rev}");
-        let out = self.run(repo, &["diff", "--name-only", &range])?;
+        let out = self.run(repo, &["diff", "-z", "--name-only", &range])?;
         let mut files: Vec<String> = out
             .stdout
-            .lines()
-            .map(str::trim)
+            .split('\0')
             .filter(|l| !l.is_empty())
             .map(String::from)
             .collect();
@@ -172,10 +158,14 @@ impl HermeticGit {
         base: &str,
         to_rev: Option<&str>,
     ) -> Result<String, WorkspaceError> {
+        validate_git_rev_arg(base)?;
+        if let Some(to) = to_rev {
+            validate_git_rev_arg(to)?;
+        }
         let out = if let Some(to) = to_rev {
-            self.run(tree, &["diff", "--stat", base, to])?
+            self.run(tree, &["diff", "--no-ext-diff", "--stat", base, to])?
         } else {
-            self.run(tree, &["diff", "--stat", base])?
+            self.run(tree, &["diff", "--no-ext-diff", "--stat", base])?
         };
         Ok(out.stdout)
     }
@@ -187,21 +177,25 @@ impl HermeticGit {
         base: &str,
         to_rev: Option<&str>,
     ) -> Result<String, WorkspaceError> {
+        validate_git_rev_arg(base)?;
+        if let Some(to) = to_rev {
+            validate_git_rev_arg(to)?;
+        }
         let out = if let Some(to) = to_rev {
-            self.run(tree, &["diff", "--no-color", base, to])?
+            self.run(tree, &["diff", "--no-color", "--no-ext-diff", base, to])?
         } else {
-            self.run(tree, &["diff", "--no-color", base])?
+            self.run(tree, &["diff", "--no-color", "--no-ext-diff", base])?
         };
         Ok(out.stdout)
     }
 
     /// Returns paths changed between `base` and the current working tree (`HEAD` plus staged/unstaged edits).
     pub fn diff_name_only(&self, tree: &Path, base: &str) -> Result<Vec<String>, WorkspaceError> {
-        let out = self.run(tree, &["diff", "--name-only", base])?;
+        validate_git_rev_arg(base)?;
+        let out = self.run(tree, &["diff", "-z", "--name-only", base])?;
         Ok(out
             .stdout
-            .lines()
-            .map(str::trim)
+            .split('\0')
             .filter(|l| !l.is_empty())
             .map(ToString::to_string)
             .collect())
@@ -214,6 +208,7 @@ impl HermeticGit {
         target: &Path,
         commit: &str,
     ) -> Result<(), WorkspaceError> {
+        validate_git_rev_arg(commit)?;
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -348,7 +343,8 @@ impl HermeticGit {
         branch: &str,
         start_point: &str,
     ) -> Result<(), WorkspaceError> {
-        self.run(repo, &["branch", branch, start_point])?;
+        validate_branch_name(branch)?;
+        self.run(repo, &["branch", "--", branch, start_point])?;
         Ok(())
     }
 
@@ -359,10 +355,9 @@ impl HermeticGit {
         branch: &str,
         start_point: &str,
     ) -> Result<(), WorkspaceError> {
-        match self.run(worktree, &["checkout", "-B", branch, start_point]) {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        validate_branch_name(branch)?;
+        self.run(worktree, &["checkout", "-B", branch, start_point, "--"])?;
+        Ok(())
     }
 
     /// Renames an existing local branch `old_branch` to `new_branch`.
@@ -372,7 +367,9 @@ impl HermeticGit {
         old_branch: &str,
         new_branch: &str,
     ) -> Result<(), WorkspaceError> {
-        self.run(repo, &["branch", "-m", old_branch, new_branch])?;
+        validate_branch_name(old_branch)?;
+        validate_branch_name(new_branch)?;
+        self.run(repo, &["branch", "-m", "--", old_branch, new_branch])?;
         Ok(())
     }
 
@@ -389,8 +386,14 @@ impl HermeticGit {
         remote: &str,
         branch: &str,
     ) -> Result<(), WorkspaceError> {
+        validate_branch_name(branch)?;
+        if remote.is_empty() || remote.starts_with('-') {
+            return Err(WorkspaceError::InvalidInput(format!(
+                "invalid git remote `{remote}`"
+            )));
+        }
         let refspec = format!("HEAD:refs/heads/{branch}");
-        self.run(repo, &["push", "--set-upstream", remote, &refspec])?;
+        self.run(repo, &["push", "--set-upstream", "--", remote, &refspec])?;
         Ok(())
     }
 
@@ -402,34 +405,7 @@ impl HermeticGit {
         to_rev: Option<&str>,
     ) -> Result<Vec<(String, String)>, WorkspaceError> {
         let unified = self.diff_unified(tree, base, to_rev)?;
-        let mut out = Vec::new();
-        let mut current_path: Option<String> = None;
-        let mut current_buf = String::new();
-
-        for line in unified.lines() {
-            if let Some(rest) = line.strip_prefix("diff --git ") {
-                if let Some(path) = current_path.take() {
-                    out.push((path, std::mem::take(&mut current_buf)));
-                }
-                let path = rest
-                    .split_whitespace()
-                    .nth(1)
-                    .map(|p| p.strip_prefix("b/").unwrap_or(p))
-                    .unwrap_or("")
-                    .to_string();
-                if !path.is_empty() {
-                    current_path = Some(path);
-                }
-            }
-            if current_path.is_some() {
-                current_buf.push_str(line);
-                current_buf.push('\n');
-            }
-        }
-        if let Some(path) = current_path {
-            out.push((path, current_buf));
-        }
-        Ok(out)
+        Ok(crate::diff::parse_unified_diff_files(&unified))
     }
 
     /// Clones or copies a warm cache directory or file from `src` to `dst` using CoW/reflinks when supported.
@@ -480,39 +456,136 @@ impl HermeticGit {
         git_ref: Option<&str>,
         mirror_dir: &Path,
     ) -> Result<String, WorkspaceError> {
+        validate_git_origin(origin)?;
         if !mirror_dir.join(".git").exists() {
             if let Some(parent) = mirror_dir.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             let parent = mirror_dir.parent().unwrap_or(mirror_dir);
             let target_s = mirror_dir.to_string_lossy().into_owned();
-            self.run(parent, &["clone", "--no-tags", origin, &target_s])?;
+            self.run(parent, &["clone", "--no-tags", "--", origin, &target_s])?;
         } else {
             self.run(mirror_dir, &["fetch", "--prune", "origin"])?;
         }
 
         if let Some(reference) = git_ref.filter(|r| !r.trim().is_empty()) {
+            validate_mirror_git_ref(reference)?;
             // Try checking out origin/<ref>, then bare <ref>.
             let remote_ref = format!("origin/{reference}");
             if self
-                .run(mirror_dir, &["checkout", "--detach", &remote_ref])
+                .run(mirror_dir, &["checkout", "--detach", &remote_ref, "--"])
                 .is_err()
             {
-                self.run(mirror_dir, &["checkout", "--detach", reference])?;
+                self.run(mirror_dir, &["checkout", "--detach", reference, "--"])?;
             }
         } else {
             // Reset detached HEAD to origin/HEAD when available, otherwise current HEAD.
             if self
-                .run(mirror_dir, &["checkout", "--detach", "origin/HEAD"])
+                .run(mirror_dir, &["checkout", "--detach", "origin/HEAD", "--"])
                 .is_err()
             {
                 // best-effort: fall back to FETCH_HEAD when origin/HEAD symbolic ref is absent.
-                let _ = self.run(mirror_dir, &["checkout", "--detach", "FETCH_HEAD"]);
+                let _ = self.run(mirror_dir, &["checkout", "--detach", "FETCH_HEAD", "--"]);
             }
         }
 
         self.rev_parse(mirror_dir, "HEAD")
     }
+}
+
+/// Validates a short local git branch name via [`yunta_domain::naming::is_valid_git_branch_ref`].
+pub fn validate_branch_name(branch: &str) -> Result<(), WorkspaceError> {
+    if !yunta_domain::naming::is_valid_git_branch_ref(branch) {
+        return Err(WorkspaceError::InvalidInput(format!(
+            "invalid git branch name `{branch}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Rejects empty, whitespace/control-containing, or leading-`-` revision strings
+/// that `git` subcommands could interpret as CLI options.
+pub fn validate_git_rev_arg(rev: &str) -> Result<(), WorkspaceError> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(WorkspaceError::InvalidInput(format!(
+            "invalid git revision `{rev}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a mirror checkout ref (branch, tag, or commit SHA) against CLI option
+/// injection and `gix-validate` partial reference rules.
+pub fn validate_mirror_git_ref(reference: &str) -> Result<(), WorkspaceError> {
+    validate_git_rev_arg(reference)?;
+    gix_validate::reference::name_partial(reference.as_bytes().into()).map_err(|e| {
+        WorkspaceError::InvalidInput(format!("invalid git reference `{reference}`: {e}"))
+    })?;
+    Ok(())
+}
+
+/// Validates a git clone/mirror remote URL or local path via `gix-url`,
+/// rejecting option-injection strings and arbitrary remote-helper schemes (`ext::`, `<helper>::`).
+pub fn validate_git_origin(origin: &str) -> Result<(), WorkspaceError> {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(WorkspaceError::InvalidInput(format!(
+            "invalid git remote origin `{origin}`"
+        )));
+    }
+    let parsed = gix_url::parse(trimmed.as_bytes()).map_err(|e| {
+        WorkspaceError::InvalidInput(format!("invalid git remote URL `{origin}`: {e}"))
+    })?;
+    match parsed.scheme {
+        gix_url::Scheme::Https
+        | gix_url::Scheme::Http
+        | gix_url::Scheme::Ssh
+        | gix_url::Scheme::Git
+        | gix_url::Scheme::File => Ok(()),
+        ref disallowed => Err(WorkspaceError::InvalidInput(format!(
+            "disallowed git remote scheme `{}` in `{origin}`",
+            disallowed.as_str()
+        ))),
+    }
+}
+
+/// Parses NUL-delimited `git status --porcelain -z -uall` output into sorted
+/// `(modified, untracked)` repository-relative paths.
+///
+/// In `-z` porcelain format, each entry is `XY <path>\0`, and rename/copy entries
+/// (`R` or `C` in either status column) carry `<new_path>\0<orig_path>\0`.
+pub(crate) fn parse_porcelain_z_status(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut modified = Vec::new();
+    let mut untracked = Vec::new();
+    let mut iter = raw.split('\0');
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let code = entry.get(..2).unwrap_or("");
+        let path = entry.get(3..).unwrap_or("");
+        if path.is_empty() {
+            continue;
+        }
+        let is_rename_or_copy = code.bytes().any(|b| b == b'R' || b == b'C');
+        if is_rename_or_copy {
+            // Consume and skip the trailing `<orig_path>` record emitted after `<new_path>`.
+            let _orig_path = iter.next();
+        }
+        if code == "??" {
+            untracked.push(path.to_string());
+        } else {
+            modified.push(path.to_string());
+        }
+    }
+    modified.sort();
+    modified.dedup();
+    untracked.sort();
+    untracked.dedup();
+    (modified, untracked)
 }
 
 fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
