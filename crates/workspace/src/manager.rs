@@ -4,7 +4,8 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,12 +37,51 @@ pub struct GcReport {
     pub dry_run: bool,
 }
 
+/// Maximum `packed-refs` file size compared byte-for-byte before falling back to metadata validation.
+const PACKED_REFS_INLINE_COMPARE_MAX_BYTES: u64 = 256 * 1024;
+
+/// Minimum age in seconds before trusting metadata-only `packed-refs` validation against same-tick updates.
+const PACKED_REFS_RACY_MTIME_GUARD_SECS: u64 = 2;
+
+/// Canonical SHA-1 hexadecimal object ID length in bytes.
+const SHA1_HEX_LEN: usize = 40;
+
+/// Canonical SHA-256 hexadecimal object ID length in bytes.
+const SHA256_HEX_LEN: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackedRefsKey {
+    Bytes(Vec<u8>),
+    #[cfg(unix)]
+    Meta {
+        dev: u64,
+        ino: u64,
+        len: u64,
+        modified: Option<SystemTime>,
+        ctime: i64,
+        ctime_nsec: i64,
+    },
+    #[cfg(not(unix))]
+    Meta {
+        len: u64,
+        modified: Option<SystemTime>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CachedGitHead {
+    head_bytes: Vec<u8>,
+    packed: PackedRefsKey,
+    sha: String,
+}
+
 /// Manages hermetic git worktrees, leases, engine commits, and GC for a repository.
 #[derive(Debug, Clone)]
 pub struct WorkspaceManager {
     repo_root: PathBuf,
     worktrees_root: PathBuf,
     git: HermeticGit,
+    head_cache: Arc<Mutex<Option<CachedGitHead>>>,
     leases: LeaseTable,
 }
 
@@ -55,6 +95,7 @@ impl WorkspaceManager {
             repo_root,
             worktrees_root,
             git,
+            head_cache: Arc::new(Mutex::new(None)),
             leases: LeaseTable::new(),
         })
     }
@@ -130,7 +171,7 @@ impl WorkspaceManager {
     /// Resolves the base commit SHA for a run (`base_ref` or `"HEAD"`).
     pub fn resolve_base(&self, base_ref: Option<&str>) -> Result<String, WorkspaceError> {
         if base_ref.is_none() || base_ref == Some("HEAD") {
-            if let Some(sha) = read_fast_git_head(&self.repo_root) {
+            if let Some(sha) = read_fast_git_head_cached(&self.repo_root, &self.head_cache) {
                 return Ok(sha);
             }
         }
@@ -548,19 +589,135 @@ fn compile_protected_globs(patterns: &[String]) -> Option<globset::GlobSet> {
     yunta_domain::config::compile_protected_globs_best_effort(patterns)
 }
 
-fn read_fast_git_head(repo_root: &Path) -> Option<String> {
-    use gix_ref::file::ReferenceExt;
+fn parse_hex_oid(bytes: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(bytes).ok()?.trim();
+    if (s.len() == SHA1_HEX_LEN || s.len() == SHA256_HEX_LEN)
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
 
-    let git_dir = repo_root.join(".git");
-    if !git_dir.is_dir() {
+fn packed_refs_key(git_dir: &Path) -> Option<PackedRefsKey> {
+    let path = git_dir.join("packed-refs");
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() <= PACKED_REFS_INLINE_COMPARE_MAX_BYTES {
+        let bytes = std::fs::read(&path).ok()?;
+        return Some(PackedRefsKey::Bytes(bytes));
+    }
+    let modified = meta.modified().ok()?;
+    let age = SystemTime::now().duration_since(modified).ok()?;
+    if age < Duration::from_secs(PACKED_REFS_RACY_MTIME_GUARD_SECS) {
         return None;
     }
-    let store = gix_ref::file::Store::at(git_dir, Default::default());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(PackedRefsKey::Meta {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: Some(modified),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PackedRefsKey::Meta {
+            len: meta.len(),
+            modified: Some(modified),
+        })
+    }
+}
+
+fn loose_symref_target(git_dir: &Path, head_bytes: &[u8]) -> Option<PathBuf> {
+    let head_str = std::str::from_utf8(head_bytes).ok()?.trim();
+    let rel = head_str.strip_prefix("ref:")?.trim();
+    if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
+        return None;
+    }
+    Some(git_dir.join(rel))
+}
+
+fn read_fast_git_head_from_store(store: &gix_ref::file::Store) -> Option<String> {
+    use gix_ref::file::ReferenceExt;
+
+    // Try loose refs first so callers avoid packed-refs stat/mmap when HEAD
+    // points at a loose branch ref; fall back to `packed-refs` when packed.
+    if let Ok(Some(mut head)) = store.try_find_packed("HEAD", None) {
+        if let Ok(oid) = head.follow_to_object_packed(store, None) {
+            return Some(oid.to_hex().to_string());
+        }
+    }
     let packed = store.cached_packed_buffer().ok().flatten();
     let packed_ref = packed.as_ref().map(|b| &***b);
     let mut head = store.try_find_packed("HEAD", packed_ref).ok()??;
-    let oid = head.follow_to_object_packed(&store, packed_ref).ok()?;
+    let oid = head.follow_to_object_packed(store, packed_ref).ok()?;
     Some(oid.to_hex().to_string())
+}
+
+fn read_fast_git_head_cached(
+    repo_root: &Path,
+    cache: &Mutex<Option<CachedGitHead>>,
+) -> Option<String> {
+    let git_dir = repo_root.join(".git");
+    let head_bytes = std::fs::read(git_dir.join("HEAD")).ok()?;
+
+    // Detached HEAD: parse directly from the bytes already read without locking or re-reading.
+    if let Some(sha) = parse_hex_oid(&head_bytes) {
+        return Some(sha);
+    }
+
+    if let Some(loose_path) = loose_symref_target(&git_dir, &head_bytes) {
+        if let Ok(loose_bytes) = std::fs::read(&loose_path) {
+            if let Some(sha) = parse_hex_oid(&loose_bytes) {
+                return Some(sha);
+            }
+            // Chained symref or non-canonical formatting: resolve directly via gix-ref without caching.
+            let store = gix_ref::file::Store::at(git_dir, Default::default());
+            return read_fast_git_head_from_store(&store);
+        }
+
+        // Loose target ref is absent: resolve against `packed-refs` using a content/inode-validated cache.
+        let packed_before = packed_refs_key(&git_dir);
+        if let Some(ref key) = packed_before {
+            if let Ok(guard) = cache.lock() {
+                if let Some(entry) = guard.as_ref() {
+                    if entry.head_bytes == head_bytes && &entry.packed == key {
+                        return Some(entry.sha.clone());
+                    }
+                }
+            }
+        }
+
+        let store = gix_ref::file::Store::at(git_dir.clone(), Default::default());
+        let sha = read_fast_git_head_from_store(&store)?;
+        if let Some(before_key) = packed_before {
+            // Re-validate HEAD, loose-ref absence, and packed-refs after store resolution so
+            // concurrent ref updates between reads can never poison `head_cache`.
+            let stable_head = std::fs::read(git_dir.join("HEAD"))
+                .ok()
+                .is_some_and(|after| after == head_bytes);
+            let still_packed = !loose_path.exists();
+            let stable_packed = packed_refs_key(&git_dir).as_ref() == Some(&before_key);
+            if stable_head && still_packed && stable_packed {
+                if let Ok(mut guard) = cache.lock() {
+                    *guard = Some(CachedGitHead {
+                        head_bytes,
+                        packed: before_key,
+                        sha: sha.clone(),
+                    });
+                }
+            }
+        }
+        return Some(sha);
+    }
+
+    let store = gix_ref::file::Store::at(git_dir, Default::default());
+    read_fast_git_head_from_store(&store)
 }
 
 #[cfg(test)]
@@ -800,7 +957,8 @@ mod tests {
 
         // Pack all refs and verify `gix-ref` resolves HEAD without spawning `git`.
         wm.git().run(&repo, &["pack-refs", "--all"]).unwrap();
-        let packed_head = read_fast_git_head(&repo).expect("gix-ref must resolve packed HEAD");
+        let packed_head = read_fast_git_head_cached(&repo, &Mutex::new(None))
+            .expect("gix-ref must resolve packed HEAD");
         let cli_head = wm.git().rev_parse(&repo, "HEAD").unwrap();
         assert_eq!(packed_head, cli_head);
 
@@ -922,5 +1080,41 @@ mod tests {
         );
 
         wm.remove_tree(&tree).unwrap();
+    }
+
+    #[test]
+    fn head_cache_invalidates_across_commits_branch_switch_pack_and_detach() {
+        let (dir, repo) = init_temp_repo();
+        let wm = WorkspaceManager::new(repo.clone(), dir.path().join("wts")).unwrap();
+
+        let sha1 = wm.resolve_base(None).unwrap();
+        assert_eq!(wm.resolve_base(None).unwrap(), sha1);
+
+        // Advancing the current loose branch ref must immediately invalidate the cache.
+        std::fs::write(repo.join("hello.txt"), "second\n").unwrap();
+        let sha2 = wm.git().commit_all(&repo, "second").unwrap().unwrap();
+        assert_ne!(sha1, sha2);
+        assert_eq!(wm.resolve_base(None).unwrap(), sha2);
+
+        // Packing refs (`git pack-refs --all`) removes the loose ref; cache must still resolve accurately,
+        // including an immediate second commit + `pack-refs --all` within the same filesystem mtime tick.
+        wm.git().run(&repo, &["pack-refs", "--all"]).unwrap();
+        assert_eq!(wm.resolve_base(None).unwrap(), sha2);
+        assert_eq!(wm.resolve_base(None).unwrap(), sha2);
+        std::fs::write(repo.join("hello.txt"), "third\n").unwrap();
+        let sha3 = wm.git().commit_all(&repo, "third").unwrap().unwrap();
+        assert_ne!(sha2, sha3);
+        wm.git().run(&repo, &["pack-refs", "--all"]).unwrap();
+        assert_eq!(wm.resolve_base(None).unwrap(), sha3);
+
+        // Switching to a new branch at sha1 must immediately reflect sha1.
+        wm.git().checkout_branch(&repo, "alt", &sha1).unwrap();
+        assert_eq!(wm.resolve_base(None).unwrap(), sha1);
+
+        // Detaching HEAD to sha2 must immediately reflect sha2.
+        wm.git()
+            .run(&repo, &["checkout", "--detach", &sha2])
+            .unwrap();
+        assert_eq!(wm.resolve_base(None).unwrap(), sha2);
     }
 }
