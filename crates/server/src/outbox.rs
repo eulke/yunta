@@ -127,6 +127,7 @@ struct OutboxInner {
 /// Outward public event log, named reader cursors, and registered webhook receivers.
 pub struct OutboxHub {
     store: Option<Arc<Mutex<SqliteStore>>>,
+    failed_deliveries: Option<Arc<std::sync::atomic::AtomicU64>>,
     inner: Mutex<OutboxInner>,
     notify: Arc<Notify>,
     redactor_fn: Mutex<Option<RedactorFn>>,
@@ -144,6 +145,7 @@ impl OutboxHub {
     pub fn new() -> Self {
         Self {
             store: None,
+            failed_deliveries: None,
             inner: Mutex::new(OutboxInner::default()),
             notify: Arc::new(Notify::new()),
             redactor_fn: Mutex::new(None),
@@ -153,8 +155,13 @@ impl OutboxHub {
     /// Creates a durable outward event and webhook hub backed by `store`.
     #[must_use]
     pub fn with_store(store: Arc<Mutex<SqliteStore>>) -> Self {
+        let failed_deliveries = store
+            .lock()
+            .ok()
+            .map(|g| g.failed_webhook_deliveries_handle());
         Self {
             store: Some(store),
+            failed_deliveries,
             inner: Mutex::new(OutboxInner::default()),
             notify: Arc::new(Notify::new()),
             redactor_fn: Mutex::new(None),
@@ -438,6 +445,9 @@ impl OutboxHub {
     /// Total dead-lettered webhook deliveries across all receivers.
     #[must_use]
     pub fn total_failed_deliveries(&self) -> u64 {
+        if let Some(ref counter) = self.failed_deliveries {
+            return counter.load(std::sync::atomic::Ordering::Acquire);
+        }
         if let Some(ref db) = self.store {
             return db
                 .lock()

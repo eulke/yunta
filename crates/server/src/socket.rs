@@ -519,8 +519,9 @@ impl LocalDaemon {
         }
         #[cfg(unix)]
         remove_socket_if_owned(&self.socket_path, self.bound_inode);
+        self.dispatcher.audit().flush_async().await;
         self.dispatcher.engine().flush_storage();
-        // Release kernel lock LAST after socket unlink and WAL flush complete.
+        // Release kernel lock LAST after socket unlink, audit flush, and WAL checkpoint complete.
         drop(self._lock.take());
     }
 }
@@ -537,6 +538,7 @@ impl Drop for LocalDaemon {
         }
         #[cfg(unix)]
         remove_socket_if_owned(&self.socket_path, self.bound_inode);
+        self.dispatcher.audit().flush();
         self.dispatcher.engine().flush_storage();
         drop(self._lock.take());
     }

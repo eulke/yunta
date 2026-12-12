@@ -235,6 +235,11 @@ impl Dispatcher {
                 }
             }
         }));
+        // Warm the process-wide sandbox backend probe once at dispatcher startup so the
+        // first `daemon.status` RPC never blocks an async worker spawning OS probe commands.
+        // best-effort: report unavailability lazily on preflight/status if the host cannot sandbox.
+        let _ = yunta_sandbox::probe::probe_sandbox(engine.is_external_sandbox());
+
         let default_exe = std::env::current_exe()
             .ok()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p).display().to_string());
@@ -639,18 +644,36 @@ impl Dispatcher {
         error_code: Option<ErrorCode>,
         rule: Option<String>,
     ) {
-        self.audit
-            .record_async(
-                timestamp_ms,
-                actor_id,
-                role,
-                surface,
-                method,
-                allowed,
-                error_code,
-                rule,
-            )
-            .await;
+        let is_read_only_allowed = allowed
+            && yunta_protocol::methods::Method::parse(method)
+                .is_some_and(|m| m.min_role() == yunta_protocol::methods::Role::Viewer);
+        if is_read_only_allowed {
+            self.audit
+                .record_async_buffered(
+                    timestamp_ms,
+                    actor_id,
+                    role,
+                    surface,
+                    method,
+                    allowed,
+                    error_code,
+                    rule,
+                )
+                .await;
+        } else {
+            self.audit
+                .record_async(
+                    timestamp_ms,
+                    actor_id,
+                    role,
+                    surface,
+                    method,
+                    allowed,
+                    error_code,
+                    rule,
+                )
+                .await;
+        }
     }
 
     /// Handles one [`RpcRequest`] under explicit [`AuthContext`] privileges.
@@ -1601,15 +1624,7 @@ impl Dispatcher {
                 })
             }
             "daemon.status" => {
-                let runs = self.engine.list_runs().unwrap_or_default();
-                let live_runs = runs
-                    .iter()
-                    .filter(|r| r.status == RunStatus::Running)
-                    .count();
-                let waiting_runs = runs
-                    .iter()
-                    .filter(|r| r.status == RunStatus::Waiting)
-                    .count();
+                let (live_runs, waiting_runs) = self.engine.run_status_counts();
                 let backend =
                     yunta_sandbox::probe::probe_sandbox(self.engine.is_external_sandbox())
                         .map(|r| r.backend.as_str().to_string())
@@ -1651,6 +1666,7 @@ impl Dispatcher {
             }
             "daemon.backup" => {
                 let p: BackupParams = parse_params(params)?;
+                self.audit.flush_async().await;
                 let dest = self.engine.backup(Path::new(&p.destination))?;
                 to_val(AckResult {
                     ok: true,
@@ -1690,6 +1706,7 @@ impl Dispatcher {
             }
             "daemon.stop" => {
                 self.request_shutdown();
+                self.audit.flush_async().await;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(method.to_string()),
@@ -1699,6 +1716,7 @@ impl Dispatcher {
                 // Leave active runs marked `Running` in SQLite so the restarted daemon
                 // automatically resumes them via `resume_interrupted_runs` on startup.
                 self.request_shutdown();
+                self.audit.flush_async().await;
                 to_val(AckResult {
                     ok: true,
                     detail: Some(method.to_string()),
@@ -1896,7 +1914,7 @@ impl Dispatcher {
             }
             "audit.export" => {
                 let p: AuditExportParams = parse_params(params)?;
-                to_val(self.audit.export(&p)?)
+                to_val(self.audit.export_async(&p).await?)
             }
             "workspace.preview" => {
                 let p: WorkspacePreviewParams = parse_params(params)?;

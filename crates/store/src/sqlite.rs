@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use yunta_domain::event::{
@@ -102,9 +103,41 @@ impl PreparedIngestItem {
     }
 }
 
+/// Bit shift packing `(running: u32, waiting: u32)` into one tear-free `AtomicU64`.
+const RUN_COUNTS_HIGH_SHIFT: u32 = 32;
+
+/// Bit mask extracting the low 32-bit `waiting` run count from [`RunStatusCounts`].
+const RUN_COUNTS_LOW_MASK: u64 = 0xffff_ffff;
+
+/// Lock-free atomic snapshot of live (`running`) and `waiting` run counts maintained by [`SqliteStore`].
+#[derive(Debug, Default)]
+pub struct RunStatusCounts {
+    packed: AtomicU64,
+}
+
+impl RunStatusCounts {
+    /// Returns the latest committed `(running, waiting)` counts atomically without locking SQLite.
+    #[must_use]
+    pub fn snapshot(&self) -> (usize, usize) {
+        let raw = self.packed.load(Ordering::Acquire);
+        let running = usize::try_from(raw >> RUN_COUNTS_HIGH_SHIFT).unwrap_or(usize::MAX);
+        let waiting = usize::try_from(raw & RUN_COUNTS_LOW_MASK).unwrap_or(usize::MAX);
+        (running, waiting)
+    }
+
+    fn store(&self, running: usize, waiting: usize) {
+        let hi = u64::from(u32::try_from(running).unwrap_or(u32::MAX));
+        let lo = u64::from(u32::try_from(waiting).unwrap_or(u32::MAX));
+        self.packed
+            .store((hi << RUN_COUNTS_HIGH_SHIFT) | lo, Ordering::Release);
+    }
+}
+
 /// SQLite-backed [`EventStore`] running in WAL mode with cached prepared statements.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    run_counts: Arc<RunStatusCounts>,
+    pub(crate) failed_webhook_deliveries: Arc<AtomicU64>,
 }
 
 impl SqliteStore {
@@ -123,8 +156,15 @@ impl SqliteStore {
         }
         configure_connection(&conn)?;
         migrate(&mut conn, Some(path))?;
+        let (running, waiting) = count_live_and_waiting_on_conn(&conn)?;
+        let run_counts = Arc::new(RunStatusCounts::default());
+        run_counts.store(running, waiting);
+        let failed_total = crate::server_state::total_failed_webhook_deliveries_on_conn(&conn)?;
+        let failed_webhook_deliveries = Arc::new(AtomicU64::new(failed_total));
         Ok(Self {
             conn: Mutex::new(conn),
+            run_counts,
+            failed_webhook_deliveries,
         })
     }
 
@@ -133,9 +173,28 @@ impl SqliteStore {
         let mut conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
         migrate(&mut conn, None)?;
+        let (running, waiting) = count_live_and_waiting_on_conn(&conn)?;
+        let run_counts = Arc::new(RunStatusCounts::default());
+        run_counts.store(running, waiting);
+        let failed_total = crate::server_state::total_failed_webhook_deliveries_on_conn(&conn)?;
+        let failed_webhook_deliveries = Arc::new(AtomicU64::new(failed_total));
         Ok(Self {
             conn: Mutex::new(conn),
+            run_counts,
+            failed_webhook_deliveries,
         })
+    }
+
+    /// Returns a lock-free handle to committed `(running, waiting)` run counts.
+    #[must_use]
+    pub fn run_counts(&self) -> Arc<RunStatusCounts> {
+        Arc::clone(&self.run_counts)
+    }
+
+    /// Returns a lock-free handle to committed dead-lettered webhook delivery counts.
+    #[must_use]
+    pub fn failed_webhook_deliveries_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.failed_webhook_deliveries)
     }
 
     /// Lists all active `(branch_name, run_id)` bindings recorded in `active_branches`.
@@ -314,7 +373,9 @@ impl SqliteStore {
                 }
             }
         }
+        let counts = count_live_and_waiting_on_conn(&tx)?;
         tx.commit()?;
+        self.run_counts.store(counts.0, counts.1);
         Ok(outcomes)
     }
 
@@ -363,7 +424,18 @@ impl SqliteStore {
             appended.push(ev);
             next_seq = next_seq.saturating_add(1);
         }
+        let status_changed = appended
+            .iter()
+            .any(|ev| event_may_change_run_status(&ev.body));
+        let counts = if status_changed {
+            Some(count_live_and_waiting_on_conn(&tx)?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some((running, waiting)) = counts {
+            self.run_counts.store(running, waiting);
+        }
         Ok(Some(appended))
     }
 
@@ -1265,6 +1337,13 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Returns `(running_count, waiting_count)` directly from the indexed `runs` table
+    /// without loading or replaying per-run event logs.
+    pub fn count_live_and_waiting_runs(&self) -> Result<(usize, usize), StoreError> {
+        let conn = self.lock()?;
+        count_live_and_waiting_on_conn(&conn)
+    }
+
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.conn.lock().map_err(|_| {
             StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
@@ -1272,6 +1351,35 @@ impl SqliteStore {
             ))
         })
     }
+}
+
+fn event_may_change_run_status(body: &EventBody) -> bool {
+    matches!(
+        body,
+        EventBody::RunCreated { .. }
+            | EventBody::RunStopped { .. }
+            | EventBody::RunResumed { .. }
+            | EventBody::RunFinished { .. }
+            | EventBody::RunClosed
+            | EventBody::DecisionOpened { .. }
+            | EventBody::DecisionResolved { .. }
+            | EventBody::EngineFault { .. }
+    )
+}
+
+fn count_live_and_waiting_on_conn(conn: &Connection) -> Result<(usize, usize), StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT
+            COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0)
+         FROM runs",
+    )?;
+    let (running, waiting): (i64, i64) =
+        stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok((
+        usize::try_from(running).unwrap_or(0),
+        usize::try_from(waiting).unwrap_or(0),
+    ))
 }
 
 fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
@@ -1290,7 +1398,15 @@ impl EventStore for SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         append_event_in_tx(&tx, event)?;
+        let counts = if event_may_change_run_status(&event.body) {
+            Some(count_live_and_waiting_on_conn(&tx)?)
+        } else {
+            None
+        };
         tx.commit()?;
+        if let Some((running, waiting)) = counts {
+            self.run_counts.store(running, waiting);
+        }
         Ok(())
     }
 
@@ -1582,7 +1698,9 @@ impl EventStore for SqliteStore {
             )?;
         }
 
+        let counts = count_live_and_waiting_on_conn(&tx)?;
         tx.commit()?;
+        self.run_counts.store(counts.0, counts.1);
         Ok(())
     }
 
@@ -2465,5 +2583,108 @@ mod tests {
             .append_next_batch(&run, at, vec![(Actor::engine(), EventBody::RunClosed)])
             .unwrap_err();
         assert!(matches!(err, StoreError::RunFinalized { .. }));
+    }
+
+    #[test]
+    fn atomic_run_and_webhook_counters_track_every_committed_transition() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run_counts = store.run_counts();
+        let failed_wh = store.failed_webhook_deliveries_handle();
+        assert_eq!(run_counts.snapshot(), (0, 0));
+        assert_eq!(failed_wh.load(Ordering::Acquire), 0);
+
+        let run = RunId::example();
+        let at = Timestamp::from_millis(1_700_000_000_000);
+        store
+            .append(&Event {
+                run: run.clone(),
+                seq: Seq::FIRST,
+                at,
+                actor: Actor::engine(),
+                body: EventBody::RunCreated {
+                    project: ProjectId::example(),
+                    workflow: WorkflowName::parse("fragua").unwrap(),
+                    workflow_digest: Digest::of_bytes(b"wf"),
+                    config: Box::new(Config::default()),
+                    base_sha: "abc".to_string(),
+                    inputs: BTreeMap::new(),
+                    given_gates: BTreeMap::new(),
+                    work_item_fingerprint: None,
+                    effective_level: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(run_counts.snapshot(), (1, 0));
+
+        let dec = DecisionId::example();
+        store
+            .append_next_batch(
+                &run,
+                at,
+                vec![(
+                    Actor::engine(),
+                    EventBody::DecisionOpened {
+                        decision: dec.clone(),
+                        decision_kind: DecisionKind::Gate,
+                        node: NodePath::parse("review").unwrap(),
+                        menu: vec![DecisionOption {
+                            id: OptionId::parse("ok").unwrap(),
+                            label: "Ok".to_string(),
+                            offered: true,
+                            withheld_reason: None,
+                            to: None,
+                        }],
+                        commit: None,
+                        expires_at: None,
+                        parked_session: None,
+                        discarded_auto: None,
+                    },
+                )],
+            )
+            .unwrap();
+        assert_eq!(run_counts.snapshot(), (0, 1));
+
+        store.rebuild_projections().unwrap();
+        assert_eq!(run_counts.snapshot(), (0, 1));
+
+        store
+            .append_next_batch(
+                &run,
+                at,
+                vec![(
+                    Actor::engine(),
+                    EventBody::DecisionResolved {
+                        decision: dec,
+                        option: OptionId::parse("ok").unwrap(),
+                        text: None,
+                        how: DecisionResolutionHow::Person,
+                    },
+                )],
+            )
+            .unwrap();
+        assert_eq!(run_counts.snapshot(), (1, 0));
+
+        store
+            .append_next_batch(&run, at, vec![(Actor::engine(), EventBody::RunClosed)])
+            .unwrap();
+        assert_eq!(run_counts.snapshot(), (0, 0));
+
+        // Webhook dead-letter and removal must keep atomic failed_webhook_deliveries exact.
+        store
+            .upsert_webhook("ops", "https://example.invalid/hook", "secret")
+            .unwrap();
+        store.increment_webhook_failed_deliveries("ops").unwrap();
+        assert_eq!(failed_wh.load(Ordering::Acquire), 1);
+        store
+            .append_public_event_and_enqueue_webhooks(10, "run.created", run.as_str(), "{}")
+            .unwrap();
+        let due = store.due_webhook_deliveries(10, 10).unwrap();
+        assert_eq!(due.len(), 1);
+        store
+            .mark_webhook_delivery_dead_letter(due[0].id, "ops", 5, "boom")
+            .unwrap();
+        assert_eq!(failed_wh.load(Ordering::Acquire), 2);
+        assert!(store.remove_webhook("ops").unwrap());
+        assert_eq!(failed_wh.load(Ordering::Acquire), 0);
     }
 }

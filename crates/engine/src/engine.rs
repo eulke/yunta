@@ -56,7 +56,7 @@ use yunta_sandbox::compose::{
 };
 use yunta_sandbox::env::SecretRedactor;
 use yunta_store::blobs::LocalBlobStore;
-use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, SqliteStore};
+use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
 use yunta_workspace::lease::TreeLease;
 use yunta_workspace::manager::WorkspaceManager;
@@ -265,6 +265,7 @@ pub struct Engine {
     person_root: PathBuf,
     data_dir: PathBuf,
     store: Arc<Mutex<SqliteStore>>,
+    run_counts: Arc<RunStatusCounts>,
     blobs: Arc<LocalBlobStore>,
     gc_backup_lock: Mutex<()>,
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
@@ -313,6 +314,7 @@ impl Engine {
         std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let db_path = data_dir.join("yunta.db");
         let store = SqliteStore::open(&db_path).map_err(store_err)?;
+        let run_counts = store.run_counts();
         let blobs = Arc::new(LocalBlobStore::open(data_dir.join("objects")).map_err(store_err)?);
         let workspace = WorkspaceManager::new(project_root.clone(), data_dir.join("worktrees"))
             .map_err(ws_err)?;
@@ -343,6 +345,7 @@ impl Engine {
             person_root,
             data_dir,
             store: Arc::new(Mutex::new(store)),
+            run_counts,
             blobs,
             gc_backup_lock: Mutex::new(()),
             active_policy: Arc::new(Mutex::new(None)),
@@ -3213,6 +3216,13 @@ impl Engine {
             .ok()
             .and_then(|m| m.get(run_id).cloned());
         Ok(project_run_view(run_id, &events, wf.as_ref(), req))
+    }
+
+    /// Returns `(live_running_count, waiting_count)` from the lock-free atomic snapshot
+    /// maintained by [`SqliteStore`] on every committed run transition.
+    #[must_use]
+    pub fn run_status_counts(&self) -> (usize, usize) {
+        self.run_counts.snapshot()
     }
 
     /// Lists all runs in the store as [`RunView`] snapshots.
