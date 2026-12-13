@@ -1,7 +1,7 @@
 //! Separate protocol command audit log recording every RPC call and policy
 //! decision without mixing operational audit trails into per-run event logs.
 //!
-//! Backed durably by the SQLite `audit` table when constructed via
+//! Backed durably by the control store `audit` table when constructed via
 //! [`AuditLog::with_store`], surviving daemon restarts cleanly.
 
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,19 +9,19 @@ use std::sync::{Arc, Condvar, Mutex};
 use yunta_domain::event::Surface;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{AuditExportPage, AuditExportParams, AuditRecord, Role};
-use yunta_store::sqlite::SqliteStore;
+use yunta_store::backend::ControlStore;
 
 /// Default maximum audit records returned per `audit.export` page.
 const DEFAULT_AUDIT_PAGE_LIMIT: usize = 200;
 
-/// Maximum buffered read-only audit entries queued ahead of the background SQLite flusher
+/// Maximum buffered read-only audit entries queued ahead of the background flusher
 /// before callers automatically apply backpressure by awaiting the durable batch commit.
 const MAX_BUFFERED_AUDIT_ROWS: usize = 4096;
 
 /// Append-only protocol command audit log exportable as JSON Lines.
 #[derive(Default)]
 pub struct AuditLog {
-    store: Option<Arc<Mutex<SqliteStore>>>,
+    store: Option<Arc<ControlStore>>,
     group_queue: Arc<Mutex<AuditGroupQueue>>,
     flushed_cv: Arc<Condvar>,
     inner: Mutex<AuditInner>,
@@ -90,9 +90,9 @@ impl AuditLog {
         Self::default()
     }
 
-    /// Creates a SQLite-backed durable audit log persisting to the `audit` table.
+    /// Creates a store-backed durable audit log persisting to the `audit` table.
     #[must_use]
-    pub fn with_store(store: Arc<Mutex<SqliteStore>>) -> Self {
+    pub fn with_store(store: Arc<ControlStore>) -> Self {
         Self {
             store: Some(store),
             group_queue: Arc::new(Mutex::new(AuditGroupQueue::default())),
@@ -102,7 +102,7 @@ impl AuditLog {
     }
 
     /// Records one protocol command execution or rejection asynchronously and awaits
-    /// durable SQLite group-commit confirmation before returning.
+    /// durable control-store group-commit confirmation before returning.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_async(
         &self,
@@ -129,12 +129,12 @@ impl AuditLog {
         .await;
     }
 
-    /// Enqueues one read-only allowed protocol audit record into the durable SQLite
+    /// Enqueues one read-only allowed protocol audit record into the durable control-store
     /// group-commit flusher without blocking the RPC response on the background thread
     /// wake-up unless queued entries reach the bounded buffer ceiling.
     ///
     /// [`Self::export`], [`Self::flush`], [`Self::flush_async`], and [`Drop`] all drain
-    /// pending rows to SQLite so exported logs, backups, and restarts remain linearizable.
+    /// pending rows to the control store so exported logs, backups, and restarts remain linearizable.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_async_buffered(
         &self,
@@ -244,7 +244,7 @@ impl AuditLog {
     }
 
     /// Synchronously flushes all audit entries queued at the time of the call up to a
-    /// point-in-time sequence barrier, completing in at most two SQLite commits even under
+    /// point-in-time sequence barrier, completing in at most two store commits even under
     /// continuous concurrent traffic.
     pub fn flush(&self) {
         if let Some(ref db) = self.store {
@@ -313,16 +313,14 @@ impl AuditLog {
                 rule,
             };
             if let Ok(detail_json) = serde_json::to_string(&rec) {
-                if let Ok(guard) = db.lock() {
-                    let rows = [(
-                        timestamp_ms,
-                        actor_id.to_string(),
-                        method.to_string(),
-                        detail_json,
-                    )];
-                    // best-effort: append protocol audit record to SQLite.
-                    let _ = guard.append_audit_batch(&rows);
-                }
+                let rows = [(
+                    timestamp_ms,
+                    actor_id.to_string(),
+                    method.to_string(),
+                    detail_json,
+                )];
+                // best-effort: append protocol audit record to durable store.
+                let _ = db.append_audit_batch(&rows);
             }
             return;
         }
@@ -367,13 +365,9 @@ impl AuditLog {
         let after = params.since_seq.unwrap_or(0);
         let limit = params.limit.unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT).max(1);
         let records: Vec<AuditRecord> = if let Some(ref db) = self.store {
-            let rows = db
-                .lock()
-                .map_err(|_| lock_err())?
-                .list_audit_since(after, limit)
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-                })?;
+            let rows = db.list_audit_since(after, limit).map_err(|e| {
+                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
+            })?;
             let mut out = Vec::with_capacity(rows.len());
             for row in rows {
                 if let Ok(mut rec) = serde_json::from_str::<AuditRecord>(&row.detail_json) {
@@ -430,7 +424,7 @@ fn take_ready_waiters(
 }
 
 fn spawn_flusher_task(
-    db_arc: Arc<Mutex<SqliteStore>>,
+    db_arc: Arc<ControlStore>,
     queue_arc: Arc<Mutex<AuditGroupQueue>>,
     cv_arc: Arc<Condvar>,
 ) {
@@ -476,7 +470,7 @@ fn spawn_flusher_task(
     });
 }
 
-fn commit_audit_batch(db: &Arc<Mutex<SqliteStore>>, batch: Vec<PendingAuditItem>) {
+fn commit_audit_batch(db: &Arc<ControlStore>, batch: Vec<PendingAuditItem>) {
     let mut rows = Vec::with_capacity(batch.len());
     let mut waiters = Vec::with_capacity(batch.len());
     for item in batch {
@@ -485,21 +479,15 @@ fn commit_audit_batch(db: &Arc<Mutex<SqliteStore>>, batch: Vec<PendingAuditItem>
             waiters.push(done);
         }
     }
-    if let Ok(store) = db.lock() {
-        // best-effort: commit coalesced protocol audit batch to SQLite.
-        let _ = store.append_audit_batch(&rows);
-    }
+    // best-effort: commit coalesced protocol audit batch to durable store.
+    let _ = db.append_audit_batch(&rows);
     for done in waiters {
         // best-effort: wake caller waiting on durable audit commit.
         let _ = done.send(());
     }
 }
 
-fn flush_store(
-    db: &Arc<Mutex<SqliteStore>>,
-    queue: &Arc<Mutex<AuditGroupQueue>>,
-    cv: &Arc<Condvar>,
-) {
+fn flush_store(db: &Arc<ControlStore>, queue: &Arc<Mutex<AuditGroupQueue>>, cv: &Arc<Condvar>) {
     let Ok(mut q) = queue.lock() else {
         return;
     };
@@ -563,7 +551,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn record_async_group_commit_persists_all_concurrent_entries_durably() {
-        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
+        let store = Arc::new(ControlStore::open_in_memory().unwrap());
         let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
         let barrier = Arc::new(tokio::sync::Barrier::new(32));
         let mut handles = Vec::with_capacity(32);
@@ -602,7 +590,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("audit.db");
         {
-            let store = Arc::new(Mutex::new(SqliteStore::open(&db_path).unwrap()));
+            let store = Arc::new(ControlStore::open_sqlite(&db_path).unwrap());
             let audit = AuditLog::with_store(Arc::clone(&store));
             for i in 0..16i64 {
                 audit
@@ -642,7 +630,7 @@ mod tests {
                     .await;
             }
         }
-        let reopened = Arc::new(Mutex::new(SqliteStore::open(&db_path).unwrap()));
+        let reopened = Arc::new(ControlStore::open_sqlite(&db_path).unwrap());
         let audit = AuditLog::with_store(reopened);
         let page = audit
             .export(&AuditExportParams {
@@ -658,7 +646,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        let store = Arc::new(Mutex::new(SqliteStore::open_in_memory().unwrap()));
+        let store = Arc::new(ControlStore::open_in_memory().unwrap());
         let audit = Arc::new(AuditLog::with_store(Arc::clone(&store)));
         let stop = Arc::new(AtomicBool::new(false));
 

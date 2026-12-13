@@ -203,6 +203,24 @@ pub(crate) const JOBS: &[Job] = &[
         }],
     },
     Job {
+        id: "test-factory-services",
+        os: Os::Linux,
+        timeout_minutes: 20,
+        extra_targets: "",
+        steps: &[
+            Step::Shell {
+                name: "install PostgreSQL client tools for pg_dump verification",
+                run: "sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client",
+                env: &[],
+                portable: false,
+            },
+            Step::CiContainer {
+                name: "run real PostgreSQL 16 and S3 multi-pod failover, LISTEN/NOTIFY, pg_dump, and worker contract tests",
+                run: "bash -euo pipefail -c '\ncleanup() {\n  docker rm -f yunta-ci-pg yunta-ci-s3 >/dev/null 2>&1 || true\n}\ntrap cleanup EXIT\ncleanup\ndocker run -d --name yunta-ci-pg -e POSTGRES_USER=yunta -e POSTGRES_PASSWORD=yuntapass -e POSTGRES_DB=yunta -p 127.0.0.1:15432:5432 postgres:16-alpine >/dev/null\ndocker run -d --name yunta-ci-s3 -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin -e RUSTFS_ADDRESS=:9000 -p 127.0.0.1:19000:9000 rustfs/rustfs:latest /data >/dev/null\nfor i in $(seq 1 60); do\n  if docker exec yunta-ci-pg pg_isready -U yunta -d yunta >/dev/null 2>&1; then break; fi\n  sleep 0.5\ndone\nfor i in $(seq 1 60); do\n  if curl -s -o /dev/null -w \"%{http_code}\" http://127.0.0.1:19000/ | grep -qE \"^[2345]\"; then break; fi\n  sleep 0.5\ndone\nexport YUNTA_REQUIRE_FACTORY_SERVICES=1\nexport YUNTA_TEST_POSTGRES_URL=\"postgres://yunta:yuntapass@127.0.0.1:15432/yunta\"\nexport YUNTA_TEST_S3_ENDPOINT=\"http://127.0.0.1:19000\"\nexport YUNTA_TEST_S3_BUCKET=\"yunta-test-blobs\"\nexport YUNTA_TEST_S3_ACCESS_KEY=\"minioadmin\"\nexport YUNTA_TEST_S3_SECRET_KEY=\"minioadmin\"\ncargo test -p yunta-store --test postgres_s3_contract --locked\ncargo test -p yunta-server --test factory_services_contract --locked\ncargo test -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked\n'",
+            },
+        ],
+    },
+    Job {
         id: "test-macos",
         os: Os::MacOs,
         timeout_minutes: 15,

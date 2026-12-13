@@ -211,8 +211,7 @@ async fn fifty_concurrent_webhooks_meet_150ms_p95_budget_and_deduplicate() {
         "all 50 ingestion.submit RPCs must be durably audited before returning"
     );
     {
-        let store_arc = dispatcher.engine().store_arc();
-        let store = store_arc.lock().unwrap();
+        let store = dispatcher.engine().store_arc();
         for rid in &created_runs {
             assert_eq!(
                 store.get_run_starter(rid.as_str()).unwrap().as_deref(),

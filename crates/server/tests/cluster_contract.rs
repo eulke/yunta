@@ -268,6 +268,7 @@ async fn worker_fencing_checkpoint_recovery_and_dispatch_overhead_budget() {
             1,
             vec![EventBody::CheckpointSaved {
                 digest: Digest::of_bytes(b"stale-write"),
+                refs: Vec::new(),
             }],
         )
         .await
@@ -275,13 +276,36 @@ async fn worker_fencing_checkpoint_recovery_and_dispatch_overhead_budget() {
     assert_eq!(stale_err.code, ErrorCode::Conflict);
     assert_eq!(stale_err.rule.as_deref(), Some("stale_lease"));
 
-    // Active worker-b (epoch 2) appends cleanly and releases lease gracefully!
+    // Active worker-b (epoch 2) uploads a real bounded checkpoint artifact, appends cleanly,
+    // and releases its lease gracefully!
+    let bundle_bytes = b"git-bundle-resumed";
+    let bundle_digest = Digest::of_bytes(bundle_bytes);
+    w2.upload_blob_presigned(&run.id, 2, &bundle_digest, bundle_bytes)
+        .await
+        .unwrap();
+    let resumed_ckpt = CheckpointArtifact {
+        run_id: run.id.as_str().to_string(),
+        base_sha: "base-abc".into(),
+        bundle_digest: bundle_digest.clone(),
+        patch_digest: None,
+        untracked_digest: None,
+        compressed_bytes: bundle_bytes.len() as u64,
+        included_untracked_paths: Vec::new(),
+        excluded_warm_paths: vec!["target".into()],
+        interrupted_non_repeatable: false,
+    };
+    let resumed_json = serde_json::to_vec(&resumed_ckpt).unwrap();
+    let resumed_digest = Digest::of_bytes(&resumed_json);
+    w2.upload_blob_presigned(&run.id, 2, &resumed_digest, &resumed_json)
+        .await
+        .unwrap();
     let ok = w2
         .append_fenced_events(
             &run.id,
             2,
             vec![EventBody::CheckpointSaved {
-                digest: Digest::of_bytes(b"resumed-progress"),
+                digest: resumed_digest,
+                refs: vec![bundle_digest],
             }],
         )
         .await

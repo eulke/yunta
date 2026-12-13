@@ -1893,6 +1893,12 @@
             "kind": {
               "const": "checkpoint_saved",
               "type": "string"
+            },
+            "refs": {
+              "items": {
+                "$ref": "#/$defs/Digest"
+              },
+              "type": "array"
             }
           },
           "required": [

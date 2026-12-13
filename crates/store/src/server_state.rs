@@ -102,7 +102,7 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
     run_integrity_check(&conn)?;
 
     let has_events: Option<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'events'")?
+        .prepare_cached("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'events'")?
         .query_row([], |r| r.get(0))
         .optional()?;
     if has_events.is_none() {
@@ -112,7 +112,7 @@ pub fn verify_sqlite_database_file(path: &Path) -> Result<(), StoreError> {
         )));
     }
     let version_raw: Option<String> = conn
-        .prepare("SELECT value FROM meta WHERE key = 'schema_version'")?
+        .prepare_cached("SELECT value FROM meta WHERE key = 'schema_version'")?
         .query_row([], |r| r.get(0))
         .optional()?;
     let version: u32 = version_raw
@@ -173,7 +173,7 @@ impl SqliteStore {
     pub fn save_run_snapshot(&self, run_id: &RunId, state: &RunState) -> Result<(), StoreError> {
         let conn = self.lock()?;
         let state_json = serde_json::to_string(state)?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO run_snapshots (run_id, seq, state_json)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(run_id) DO UPDATE SET
@@ -248,7 +248,7 @@ impl SqliteStore {
     /// Inserts a newly created hashed token record into `tokens`.
     pub fn insert_token(&self, row: &PersistedTokenRow) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO tokens
              (token_id, subject, purpose, expires_at_ms, hash_hex, role, project_id, revoked, used_once, local_person)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -271,7 +271,7 @@ impl SqliteStore {
     /// Lists all persisted tokens ordered by `token_id ASC`.
     pub fn list_tokens(&self) -> Result<Vec<PersistedTokenRow>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT token_id, subject, hash_hex, role, project_id, purpose, revoked, used_once, local_person, expires_at_ms
              FROM tokens ORDER BY token_id ASC",
         )?;
@@ -287,7 +287,7 @@ impl SqliteStore {
     ) -> Result<Option<PersistedTokenRow>, StoreError> {
         let conn = self.lock()?;
         let row = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT token_id, subject, hash_hex, role, project_id, purpose, revoked, used_once, local_person, expires_at_ms
                  FROM tokens WHERE hash_hex = ?1",
             )?
@@ -300,7 +300,7 @@ impl SqliteStore {
     pub fn revoke_token(&self, id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
-            .prepare("UPDATE tokens SET revoked = 1 WHERE token_id = ?1")?
+            .prepare_cached("UPDATE tokens SET revoked = 1 WHERE token_id = ?1")?
             .execute([id])?;
         Ok(changed > 0)
     }
@@ -309,7 +309,9 @@ impl SqliteStore {
     pub fn mark_token_used_once(&self, id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
-            .prepare("UPDATE tokens SET used_once = 1 WHERE token_id = ?1 AND used_once = 0")?
+            .prepare_cached(
+                "UPDATE tokens SET used_once = 1 WHERE token_id = ?1 AND used_once = 0",
+            )?
             .execute([id])?;
         Ok(changed > 0)
     }
@@ -317,7 +319,7 @@ impl SqliteStore {
     /// Returns the highest numeric suffix across `tok-<N>` ids so fresh tokens never collide across restarts.
     pub fn max_token_seq(&self) -> Result<u64, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT token_id FROM tokens")?;
+        let mut stmt = conn.prepare_cached("SELECT token_id FROM tokens")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut max_n = 0u64;
         for row in rows {
@@ -396,7 +398,7 @@ impl SqliteStore {
     pub fn list_projects(&self) -> Result<Vec<(String, String)>, StoreError> {
         let conn = self.lock()?;
         let mut stmt =
-            conn.prepare("SELECT project_id, origin FROM projects ORDER BY project_id ASC")?;
+            conn.prepare_cached("SELECT project_id, origin FROM projects ORDER BY project_id ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
@@ -405,7 +407,7 @@ impl SqliteStore {
     /// Registers or updates one project entry in `projects`.
     pub fn upsert_project(&self, name: &str, origin: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO projects (project_id, slug, origin)
              VALUES (?1, ?1, ?2)
              ON CONFLICT(project_id) DO UPDATE SET
@@ -420,7 +422,7 @@ impl SqliteStore {
     pub fn remove_project(&self, name: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
-            .prepare("DELETE FROM projects WHERE project_id = ?1")?
+            .prepare_cached("DELETE FROM projects WHERE project_id = ?1")?
             .execute([name])?;
         Ok(changed > 0)
     }
@@ -429,7 +431,7 @@ impl SqliteStore {
     pub fn get_project(&self, name: &str) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
         let origin = conn
-            .prepare("SELECT origin FROM projects WHERE project_id = ?1")?
+            .prepare_cached("SELECT origin FROM projects WHERE project_id = ?1")?
             .query_row([name], |r| r.get(0))
             .optional()?;
         Ok(origin)
@@ -442,7 +444,8 @@ impl SqliteStore {
     /// Lists all persisted `(schedule_name, spec_json)` rows ordered by `id ASC`.
     pub fn list_schedules(&self) -> Result<Vec<(String, String)>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare("SELECT id, spec_json FROM schedules ORDER BY id ASC")?;
+        let mut stmt =
+            conn.prepare_cached("SELECT id, spec_json FROM schedules ORDER BY id ASC")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
@@ -456,7 +459,7 @@ impl SqliteStore {
         spec_json: &str,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO schedules (id, project_id, spec_json)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET
@@ -471,10 +474,10 @@ impl SqliteStore {
     pub fn remove_schedule(&self, name: &str) -> Result<bool, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.prepare("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
+        tx.prepare_cached("DELETE FROM schedule_queue WHERE schedule_name = ?1")?
             .execute([name])?;
         let changed = tx
-            .prepare("DELETE FROM schedules WHERE id = ?1")?
+            .prepare_cached("DELETE FROM schedules WHERE id = ?1")?
             .execute([name])?;
         tx.commit()?;
         Ok(changed > 0)
@@ -489,7 +492,7 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
-            .prepare(
+            .prepare_cached(
                 "INSERT OR IGNORE INTO schedule_firings (schedule_name, fire_at_ms, status)
                  VALUES (?1, ?2, 'claimed')",
             )?
@@ -506,7 +509,7 @@ impl SqliteStore {
         status: &str,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "UPDATE schedule_firings SET run_id = ?3, status = ?4
              WHERE schedule_name = ?1 AND fire_at_ms = ?2",
         )?
@@ -523,7 +526,7 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
-            .prepare(
+            .prepare_cached(
                 "INSERT OR IGNORE INTO schedule_queue (schedule_name, fire_at_ms, queued_at_ms)
                  VALUES (?1, ?2, ?3)",
             )?
@@ -534,7 +537,7 @@ impl SqliteStore {
     /// Lists pending queued schedule slots ordered FIFO by `id ASC`.
     pub fn list_queued_schedule_slots(&self) -> Result<Vec<QueuedScheduleSlot>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, schedule_name, fire_at_ms, queued_at_ms
              FROM schedule_queue ORDER BY id ASC",
         )?;
@@ -553,7 +556,7 @@ impl SqliteStore {
     /// Removes one processed queued schedule slot by row id.
     pub fn delete_queued_schedule_slot(&self, id: i64) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare("DELETE FROM schedule_queue WHERE id = ?1")?
+        conn.prepare_cached("DELETE FROM schedule_queue WHERE id = ?1")?
             .execute([id])?;
         Ok(())
     }
@@ -565,7 +568,7 @@ impl SqliteStore {
     /// Lists all configured webhooks ordered by `name ASC`.
     pub fn list_webhooks(&self) -> Result<Vec<PersistedWebhookRow>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT name, url, secret, failed_deliveries FROM webhooks ORDER BY name ASC",
         )?;
         let rows = stmt.query_map([], map_webhook_row)?;
@@ -577,7 +580,9 @@ impl SqliteStore {
     pub fn get_webhook(&self, name: &str) -> Result<Option<PersistedWebhookRow>, StoreError> {
         let conn = self.lock()?;
         let row = conn
-            .prepare("SELECT name, url, secret, failed_deliveries FROM webhooks WHERE name = ?1")?
+            .prepare_cached(
+                "SELECT name, url, secret, failed_deliveries FROM webhooks WHERE name = ?1",
+            )?
             .query_row([name], map_webhook_row)
             .optional()?;
         Ok(row)
@@ -586,7 +591,7 @@ impl SqliteStore {
     /// Inserts or replaces a webhook endpoint in `webhooks`.
     pub fn upsert_webhook(&self, name: &str, url: &str, secret: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO webhooks (name, url, secret, failed_deliveries)
              VALUES (?1, ?2, ?3, 0)
              ON CONFLICT(name) DO UPDATE SET
@@ -601,10 +606,10 @@ impl SqliteStore {
     pub fn remove_webhook(&self, name: &str) -> Result<bool, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.prepare("DELETE FROM outbox WHERE webhook_name = ?1 AND status = 'pending'")?
+        tx.prepare_cached("DELETE FROM outbox WHERE webhook_name = ?1 AND status = 'pending'")?
             .execute([name])?;
         let changed = tx
-            .prepare("DELETE FROM webhooks WHERE name = ?1")?
+            .prepare_cached("DELETE FROM webhooks WHERE name = ?1")?
             .execute([name])?;
         let total = total_failed_webhook_deliveries_on_conn(&tx)?;
         tx.commit()?;
@@ -660,7 +665,7 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<Vec<PersistedPublicEventRow>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT position, at_ms, kind, run_id, body_json
              FROM public_events WHERE position > ?1 ORDER BY position ASC LIMIT ?2",
         )?;
@@ -690,7 +695,7 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<Vec<PersistedOutboxDelivery>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, webhook_name, event_position, topic, payload, created_at_ms, attempts, next_attempt_at_ms, status, last_error
              FROM outbox
              WHERE status = 'pending' AND webhook_name != '' AND next_attempt_at_ms <= ?1
@@ -713,7 +718,7 @@ impl SqliteStore {
         last_error: &str,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "UPDATE outbox
              SET attempts = ?2, next_attempt_at_ms = ?3, last_error = ?4
              WHERE id = ?1",
@@ -737,13 +742,13 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.prepare(
+        tx.prepare_cached(
             "UPDATE outbox
              SET status = 'dead_letter', attempts = ?2, last_error = ?3
              WHERE id = ?1",
         )?
         .execute(params![id, i64::from(attempts), last_error])?;
-        tx.prepare(
+        tx.prepare_cached(
             "UPDATE webhooks SET failed_deliveries = failed_deliveries + 1 WHERE name = ?1",
         )?
         .execute([webhook_name])?;
@@ -774,7 +779,7 @@ impl SqliteStore {
     pub fn get_run_starter(&self, run_id: &str) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
         let actor = conn
-            .prepare("SELECT actor_id FROM run_starters WHERE run_id = ?1")?
+            .prepare_cached("SELECT actor_id FROM run_starters WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
             .optional()?;
         Ok(actor)
@@ -784,7 +789,7 @@ impl SqliteStore {
     pub fn get_run_project(&self, run_id: &str) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
         let project = conn
-            .prepare("SELECT project_id FROM run_starters WHERE run_id = ?1")?
+            .prepare_cached("SELECT project_id FROM run_starters WHERE run_id = ?1")?
             .query_row([run_id], |r| r.get(0))
             .optional()?;
         Ok(project)
@@ -801,7 +806,7 @@ impl SqliteStore {
         updated_at_ms: i64,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO policy_state (id, bundle_json, updated_at_ms)
              VALUES (1, ?1, ?2)
              ON CONFLICT(id) DO UPDATE SET
@@ -816,7 +821,7 @@ impl SqliteStore {
     pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
         let json = conn
-            .prepare("SELECT bundle_json FROM policy_state WHERE id = 1")?
+            .prepare_cached("SELECT bundle_json FROM policy_state WHERE id = 1")?
             .query_row([], |r| r.get(0))
             .optional()?;
         Ok(json)
@@ -834,7 +839,7 @@ impl SqliteStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let add_i = i64::try_from(cents).unwrap_or(i64::MAX);
         for (kind, key) in [("day", day_key), ("month", month_key)] {
-            tx.prepare(
+            tx.prepare_cached(
                 "INSERT INTO spend_totals (project_id, bucket_kind, bucket_key, cents)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(project_id, bucket_kind, bucket_key) DO UPDATE SET
@@ -842,18 +847,18 @@ impl SqliteStore {
             )?
             .execute(params![project_id, kind, key, add_i])?;
         }
-        let day: i64 = tx.query_row(
-            "SELECT COALESCE(cents, 0) FROM spend_totals
-             WHERE project_id = ?1 AND bucket_kind = 'day' AND bucket_key = ?2",
-            params![project_id, day_key],
-            |r| r.get(0),
-        )?;
-        let month: i64 = tx.query_row(
-            "SELECT COALESCE(cents, 0) FROM spend_totals
-             WHERE project_id = ?1 AND bucket_kind = 'month' AND bucket_key = ?2",
-            params![project_id, month_key],
-            |r| r.get(0),
-        )?;
+        let day: i64 = tx
+            .prepare_cached(
+                "SELECT COALESCE(cents, 0) FROM spend_totals
+                 WHERE project_id = ?1 AND bucket_kind = 'day' AND bucket_key = ?2",
+            )?
+            .query_row(params![project_id, day_key], |r| r.get(0))?;
+        let month: i64 = tx
+            .prepare_cached(
+                "SELECT COALESCE(cents, 0) FROM spend_totals
+                 WHERE project_id = ?1 AND bucket_kind = 'month' AND bucket_key = ?2",
+            )?
+            .query_row(params![project_id, month_key], |r| r.get(0))?;
         tx.commit()?;
         Ok((
             u64::try_from(day).unwrap_or(0),
@@ -870,7 +875,7 @@ impl SqliteStore {
     ) -> Result<(u64, u64), StoreError> {
         let conn = self.lock()?;
         let day: i64 = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT cents FROM spend_totals
                  WHERE project_id = ?1 AND bucket_kind = 'day' AND bucket_key = ?2",
             )?
@@ -878,7 +883,7 @@ impl SqliteStore {
             .optional()?
             .unwrap_or(0);
         let month: i64 = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT cents FROM spend_totals
                  WHERE project_id = ?1 AND bucket_kind = 'month' AND bucket_key = ?2",
             )?

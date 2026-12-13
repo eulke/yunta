@@ -27,7 +27,7 @@ use yunta_domain::policy::{
 };
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::PolicyStatusView;
-use yunta_store::sqlite::SqliteStore;
+use yunta_store::backend::ControlStore;
 
 use crate::auth::sha256_hex;
 
@@ -97,8 +97,8 @@ impl PolicyRateLimiter {
 #[derive(Default)]
 struct PolicyInner {
     bundle: Option<SignedPolicyBundle>,
-    store: Option<Arc<Mutex<SqliteStore>>>,
-    /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no SQLite store is attached.
+    store: Option<Arc<ControlStore>>,
+    /// In-memory fallback spend buckets keyed by `(project_id, bucket_kind, bucket_key)` when no durable store is attached.
     spend_buckets: BTreeMap<(String, String, String), u64>,
     rate_limiter: Option<PolicyRateLimiter>,
 }
@@ -175,14 +175,10 @@ impl PolicyManager {
         self.step_network_calls.load(Ordering::Relaxed)
     }
 
-    /// Attaches a durable [`SqliteStore`] and rehydrates any previously persisted signed
+    /// Attaches a durable [`ControlStore`] and rehydrates any previously persisted signed
     /// policy bundle after verifying its Ed25519 signature against this server's public key.
-    pub fn attach_store(&self, store: Arc<Mutex<SqliteStore>>) -> Result<(), ProtocolError> {
-        let persisted_json = store
-            .lock()
-            .map_err(|_| lock_err())?
-            .load_policy_bundle_json()
-            .map_err(store_err)?;
+    pub fn attach_store(&self, store: Arc<ControlStore>) -> Result<(), ProtocolError> {
+        let persisted_json = store.load_policy_bundle_json().map_err(store_err)?;
         let loaded_bundle = if let Some(raw) = persisted_json {
             let bundle: SignedPolicyBundle = serde_json::from_str(&raw).map_err(|err| {
                 ProtocolError::new(
@@ -245,9 +241,7 @@ impl PolicyManager {
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         if let Some(ref db) = guard.store {
-            db.lock()
-                .map_err(|_| lock_err())?
-                .save_policy_bundle_json(&bundle_json, now_ms)
+            db.save_policy_bundle_json(&bundle_json, now_ms)
                 .map_err(store_err)?;
         }
         guard.bundle = Some(bundle);
@@ -313,8 +307,6 @@ impl PolicyManager {
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
         if let Some(ref db) = guard.store {
             return db
-                .lock()
-                .map_err(|_| lock_err())?
                 .record_spend_cents(project_id, &day_key, &month_key, cents)
                 .map_err(store_err);
         }
@@ -589,8 +581,6 @@ fn read_spend_totals(
 ) -> Result<(u64, u64), ProtocolError> {
     if let Some(ref db) = guard.store {
         return db
-            .lock()
-            .map_err(|_| lock_err())?
             .get_spend_cents(project_id, day_key, month_key)
             .map_err(store_err);
     }

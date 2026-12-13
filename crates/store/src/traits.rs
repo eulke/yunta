@@ -24,6 +24,12 @@ pub enum StoreError {
     DigestMismatch { digest: Digest, actual: Digest },
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("migration error: {0}")]
+    Migration(String),
+    #[error("postgres error: {0}")]
+    Postgres(String),
+    #[error("s3 error: {0}")]
+    S3(String),
     #[error("serialization error: {0}")]
     Serde(#[from] serde_json::Error),
     #[error("io error: {0}")]
@@ -42,6 +48,8 @@ pub enum ObjectRefOwner {
     Ingestion,
     /// Post-finish merge queue receipts (preserved across `rebuild_projections`).
     MergeQueue,
+    /// Presigned worker upload authorization scoped to one run before `checkpoint_saved` commits.
+    WorkerUpload,
 }
 
 impl ObjectRefOwner {
@@ -51,6 +59,7 @@ impl ObjectRefOwner {
             Self::Run => "run",
             Self::Ingestion => "ingestion",
             Self::MergeQueue => "merge_queue",
+            Self::WorkerUpload => "worker_upload",
         }
     }
 }
@@ -98,7 +107,39 @@ pub struct OutboxEntry {
     pub attempts: u32,
 }
 
-/// Trait abstracting append-only event storage and projections (SQLite in Profile 1, Postgres in Profiles 2–3).
+/// Persisted work item queued for WFQ worker dispatch in `worker_queue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerQueueRow {
+    pub run_id: String,
+    pub project_id: String,
+    pub pool: String,
+    pub priority: yunta_domain::cluster::QueuePriority,
+    pub enqueued_at_ms: i64,
+    pub is_merge_repair: bool,
+    #[serde(default)]
+    pub source_bundle_digest: Option<Digest>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub work_spec_json: Option<String>,
+}
+
+/// Active worker lease record including optional source bundle and work metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWorkerLeaseRow {
+    pub run_id: String,
+    pub worker_id: String,
+    pub lease_epoch: u64,
+    pub leased_at_ms: i64,
+    #[serde(default)]
+    pub source_bundle_digest: Option<Digest>,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub work_spec_json: Option<String>,
+}
+
+/// Trait abstracting append-only event storage and projections (local SQLite or shared PostgreSQL).
 pub trait EventStore {
     /// Appends one event to `events` and updates derived tables atomically in one transaction.
     fn append(&self, event: &Event) -> Result<(), StoreError>;
@@ -153,7 +194,7 @@ pub trait EventStore {
     fn backup(&self, destination: &Path) -> Result<(), StoreError>;
 }
 
-/// Trait abstracting content-addressed object storage (local filesystem in Profiles 1–2, S3/MinIO in Profile 3).
+/// Trait abstracting content-addressed object storage (local filesystem or S3-compatible object store).
 pub trait BlobStore {
     /// Stores `bytes` under its SHA-256 [`Digest`], enforcing `max_size`.
     fn put(&self, bytes: &[u8], max_size: u64) -> Result<Digest, StoreError>;

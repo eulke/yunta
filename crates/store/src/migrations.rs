@@ -1,16 +1,25 @@
-//! Numbered forward-only SQLite schema migrations with `VACUUM INTO` backups.
+//! Checksummed forward-only SQLite schema migrations driven by
+//! `rusqlite_migration` with `VACUUM INTO` backups.
 //!
-//! A binary older than the database's `meta.schema_version` refuses to start
-//! rather than corrupting newer tables.
+//! A binary older than the database's stored schema version refuses to start
+//! rather than corrupting newer tables, and tampered migration SQL checksums
+//! are rejected before opening.
 
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
+use rusqlite_migration::{Migrations, M};
+use sha2::{Digest as _, Sha256};
 
 use crate::traits::StoreError;
 
-/// Current SQLite schema version supported by this build.
-pub const SCHEMA_VERSION: u32 = 4;
+/// Restrictive Unix permission mode (`0600`) applied to pre-migration SQLite backup files
+/// because the database holds webhook signing secrets and bearer token hashes.
+#[cfg(unix)]
+const PRE_MIGRATE_BACKUP_MODE: u32 = 0o600;
+
+/// Current SQLite schema version supported by this build (five numbered forward migrations).
+pub const SCHEMA_VERSION: u32 = 5;
 
 const MIGRATION_1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -324,76 +333,246 @@ CREATE TABLE IF NOT EXISTS spend_totals (
 );
 "#;
 
-/// Applies pending forward migrations inside a transaction, taking a `VACUUM INTO`
-/// backup before upgrading an existing on-disk database.
+const MIGRATION_5_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS worker_queue (
+    run_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    enqueued_at_ms INTEGER NOT NULL,
+    is_merge_repair INTEGER NOT NULL DEFAULT 0,
+    source_bundle_digest TEXT,
+    base_sha TEXT,
+    work_spec_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_worker_queue_pool
+    ON worker_queue(pool, enqueued_at_ms);
+
+ALTER TABLE worker_leases ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE worker_leases ADD COLUMN source_bundle_digest TEXT;
+ALTER TABLE worker_leases ADD COLUMN base_sha TEXT;
+ALTER TABLE worker_leases ADD COLUMN work_spec_json TEXT;
+ALTER TABLE worker_leases ADD COLUMN leased_at_ms INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS leader_leases (
+    lock_key INTEGER PRIMARY KEY,
+    leader_id TEXT NOT NULL,
+    term INTEGER NOT NULL,
+    internal_url TEXT NOT NULL,
+    acquired_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+"#;
+
+const MIGRATION_SQLS: &[&str] = &[
+    MIGRATION_1_SQL,
+    MIGRATION_2_SQL,
+    MIGRATION_3_SQL,
+    MIGRATION_4_SQL,
+    MIGRATION_5_SQL,
+];
+
+/// Returns the ordered forward-only SQLite [`Migrations`] bundle.
+#[must_use]
+pub fn sqlite_migrations() -> Migrations<'static> {
+    Migrations::new(MIGRATION_SQLS.iter().map(|sql| M::up(sql)).collect())
+}
+
+fn migration_checksum(sql: &str) -> String {
+    let digest = Sha256::digest(sql.as_bytes());
+    const_hex::encode(digest)
+}
+
+/// Applies pending forward migrations via `rusqlite_migration`, verifying
+/// recorded migration checksums and taking a `VACUUM INTO` backup before
+/// upgrading an existing on-disk database.
 pub fn migrate(conn: &mut Connection, db_path: Option<&Path>) -> Result<(), StoreError> {
-    let current = read_schema_version(conn)?;
+    let meta_version = read_schema_version(conn)?;
+    let user_version = read_user_version(conn)?;
+    let current = meta_version.max(user_version);
     if current > SCHEMA_VERSION {
         return Err(StoreError::NewerDatabase {
             found: current,
             supported: SCHEMA_VERSION,
         });
     }
+
+    verify_recorded_checksums(conn, current)?;
+
+    if current > 0 && user_version < current {
+        conn.pragma_update(None, "user_version", current)?;
+    }
+
     if current == SCHEMA_VERSION {
+        record_migration_metadata(conn)?;
         return Ok(());
     }
 
     if current > 0 {
         if let Some(path) = db_path {
-            let backup_path = path.with_extension(format!("pre-migrate-v{current}.db"));
+            let backup_path = path.with_extension(format!("pre-migrate-{current}.db"));
             if backup_path.exists() {
                 std::fs::remove_file(&backup_path)?;
             }
             conn.execute("VACUUM INTO ?1", [backup_path.to_string_lossy().as_ref()])?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(
+                    &backup_path,
+                    std::fs::Permissions::from_mode(PRE_MIGRATE_BACKUP_MODE),
+                )?;
+            }
         }
     }
 
+    sqlite_migrations()
+        .to_latest(conn)
+        .map_err(|err| StoreError::Migration(err.to_string()))?;
+
+    record_migration_metadata(conn)?;
+    Ok(())
+}
+
+fn read_user_version(conn: &Connection) -> Result<u32, StoreError> {
+    let raw: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(u32::try_from(raw).unwrap_or(0))
+}
+
+fn verify_recorded_checksums(conn: &Connection, applied_version: u32) -> Result<(), StoreError> {
+    if applied_version == 0 || !has_meta_table(conn)? {
+        return Ok(());
+    }
+    let applied = usize::try_from(applied_version).unwrap_or(0);
+    for (idx, sql) in MIGRATION_SQLS.iter().take(applied).enumerate() {
+        let num = idx + 1;
+        let key = format!("migration_checksum_{num}");
+        let stored: Option<String> = conn
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+            .query_row([&key], |row| row.get(0))
+            .optional()?;
+        if let Some(found) = stored {
+            let expected = migration_checksum(sql);
+            if found != expected {
+                return Err(StoreError::Migration(format!(
+                    "migration {num} checksum mismatch: expected `{expected}`, found `{found}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn record_migration_metadata(conn: &mut Connection) -> Result<(), StoreError> {
     let tx = conn.transaction()?;
-    if current < 1 {
-        tx.execute_batch(MIGRATION_1_SQL)?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('created_by', ?1)
-             ON CONFLICT(key) DO NOTHING",
-            [env!("CARGO_PKG_VERSION")],
-        )?;
-    }
-    if current < 2 {
-        tx.execute_batch(MIGRATION_2_SQL)?;
-    }
-    if current < 3 {
-        tx.execute_batch(MIGRATION_3_SQL)?;
-    }
-    if current < 4 {
-        tx.execute_batch(MIGRATION_4_SQL)?;
-    }
-    tx.execute(
+    tx.prepare_cached(
+        "INSERT INTO meta (key, value) VALUES ('created_by', ?1)
+         ON CONFLICT(key) DO NOTHING",
+    )?
+    .execute([env!("CARGO_PKG_VERSION")])?;
+    tx.prepare_cached(
         "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [SCHEMA_VERSION.to_string()],
-    )?;
+    )?
+    .execute([SCHEMA_VERSION.to_string()])?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO NOTHING",
+        )?;
+        for (idx, sql) in MIGRATION_SQLS.iter().enumerate() {
+            let key = format!("migration_checksum_{}", idx + 1);
+            let sum = migration_checksum(sql);
+            stmt.execute([key, sum])?;
+        }
+    }
     tx.commit()?;
     Ok(())
 }
 
+fn has_meta_table(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'")?
+        .query_row([], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
+}
+
 /// Reads the stored `meta.schema_version`, returning `0` on a fresh database.
 pub fn read_schema_version(conn: &Connection) -> Result<u32, StoreError> {
-    let has_meta: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()?
-        .unwrap_or(false);
-    if !has_meta {
+    if !has_meta_table(conn)? {
         return Ok(0);
     }
     let val: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |row| row.get(0),
-        )
+        .prepare_cached("SELECT value FROM meta WHERE key = 'schema_version'")?
+        .query_row([], |row| row.get(0))
         .optional()?;
     Ok(val.and_then(|s| s.parse::<u32>().ok()).unwrap_or(0))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rusqlite_migration_bundle_validates_cleanly() {
+        sqlite_migrations()
+            .validate()
+            .expect("all SQLite migrations must validate cleanly");
+    }
+
+    #[test]
+    fn upgrades_prior_schema_4_without_user_version_and_writes_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("yunta.db");
+        let mut conn = Connection::open(&db_path).expect("open");
+        conn.execute_batch(MIGRATION_1_SQL).unwrap();
+        conn.execute_batch(MIGRATION_2_SQL).unwrap();
+        conn.execute_batch(MIGRATION_3_SQL).unwrap();
+        conn.execute_batch(MIGRATION_4_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('schema_version', '4')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 0);
+
+        migrate(&mut conn, Some(&db_path)).expect("upgrade to schema 5");
+
+        assert_eq!(read_user_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(read_schema_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(db_path.with_extension("pre-migrate-4.db").is_file());
+
+        // Re-running migrate on an already-current database is idempotent.
+        migrate(&mut conn, Some(&db_path)).expect("idempotent migrate");
+    }
+
+    #[test]
+    fn detects_tampered_migration_checksum() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, None).unwrap();
+        conn.execute(
+            "UPDATE meta SET value = 'deadbeef' WHERE key = 'migration_checksum_1'",
+            [],
+        )
+        .unwrap();
+        let err = migrate(&mut conn, None).unwrap_err();
+        assert!(matches!(err, StoreError::Migration(msg) if msg.contains("checksum mismatch")));
+    }
+
+    #[test]
+    fn rejects_newer_user_version_and_meta_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, None).unwrap();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 2)
+            .unwrap();
+        let err = migrate(&mut conn, None).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::NewerDatabase { found, supported }
+                if found == SCHEMA_VERSION + 2 && supported == SCHEMA_VERSION
+        ));
+    }
 }

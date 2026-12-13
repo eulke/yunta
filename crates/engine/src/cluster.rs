@@ -1,5 +1,5 @@
 //! Active-Passive Control-Plane leader election (`pg_try_advisory_lock`),
-//! failover coordination, and Kubernetes ephemeral environment controller double.
+//! failover coordination, and Kubernetes ephemeral environment controller.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -9,17 +9,43 @@ use yunta_domain::cluster::{
     generate_k8s_environment_manifests, K8sEnvironmentManifests, LeaderLease, LeaderRole,
 };
 use yunta_domain::environment::{EnvValidationError, EnvironmentSpec};
+use yunta_store::postgres::{
+    PostgresConfig, PostgresLeaderElector, DEFAULT_LEADER_ADVISORY_LOCK_KEY,
+};
+use yunta_store::traits::StoreError;
 
 /// Advisory lock key used by Active-Passive Control Plane instances in PostgreSQL.
-pub const POSTGRES_LEADER_ADVISORY_LOCK_KEY: i64 = 0x5955_4E54_415F_4C44;
+pub const POSTGRES_LEADER_ADVISORY_LOCK_KEY: i64 = DEFAULT_LEADER_ADVISORY_LOCK_KEY;
 
 /// Canonical PostgreSQL SQL statement acquiring the leader advisory lock without blocking.
-pub const POSTGRES_TRY_LEADER_LOCK_SQL: &str = "SELECT pg_try_advisory_lock($1)";
+pub const POSTGRES_TRY_LEADER_LOCK_SQL: &str = yunta_store::postgres::POSTGRES_TRY_LEADER_LOCK_SQL;
 
-/// Shared leader election coordinator backing Active-Passive failover tests and Profile 3 control planes.
-#[derive(Debug, Default, Clone)]
+/// Shared leader election coordinator supporting both real PostgreSQL
+/// `pg_try_advisory_lock` sessions and an in-memory double for offline unit tests.
+#[derive(Clone)]
 pub struct LeaderElector {
-    inner: Arc<Mutex<LeaderElectorState>>,
+    backend: LeaderElectorBackend,
+}
+
+#[derive(Clone)]
+enum LeaderElectorBackend {
+    InMemory(Arc<Mutex<LeaderElectorState>>),
+    Postgres(Arc<PostgresLeaderElector>),
+}
+
+impl std::fmt::Debug for LeaderElector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.backend {
+            LeaderElectorBackend::InMemory(_) => f.write_str("LeaderElector::InMemory"),
+            LeaderElectorBackend::Postgres(_) => f.write_str("LeaderElector::Postgres"),
+        }
+    }
+}
+
+impl Default for LeaderElector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -29,12 +55,82 @@ struct LeaderElectorState {
 }
 
 impl LeaderElector {
-    /// Creates an empty [`LeaderElector`].
+    /// Creates an in-memory [`LeaderElector`] for offline unit tests without PostgreSQL.
+    #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            backend: LeaderElectorBackend::InMemory(Arc::new(Mutex::new(
+                LeaderElectorState::default(),
+            ))),
+        }
     }
 
-    /// Attempts non-blocking leader acquisition (`pg_try_advisory_lock` semantics).
+    /// Creates a real PostgreSQL [`LeaderElector`] executing `pg_try_advisory_lock` on a
+    /// dedicated pinned database session.
+    #[must_use]
+    pub fn postgres(config: PostgresConfig) -> Self {
+        Self {
+            backend: LeaderElectorBackend::Postgres(Arc::new(PostgresLeaderElector::new(
+                config,
+                POSTGRES_LEADER_ADVISORY_LOCK_KEY,
+            ))),
+        }
+    }
+
+    /// Creates a real PostgreSQL [`LeaderElector`] using an explicit advisory `lock_key`
+    /// (useful for isolating concurrent test suites against one shared Postgres instance).
+    #[must_use]
+    pub fn postgres_with_key(config: PostgresConfig, lock_key: i64) -> Self {
+        Self {
+            backend: LeaderElectorBackend::Postgres(Arc::new(PostgresLeaderElector::new(
+                config, lock_key,
+            ))),
+        }
+    }
+
+    /// Returns `true` when backed by real PostgreSQL advisory locks.
+    #[must_use]
+    pub fn is_postgres(&self) -> bool {
+        matches!(self.backend, LeaderElectorBackend::Postgres(_))
+    }
+
+    /// Attempts non-blocking leader acquisition asynchronously against PostgreSQL
+    /// (`SELECT pg_try_advisory_lock($1)`) or the in-memory test coordinator.
+    pub async fn try_acquire_async(
+        &self,
+        leader_id: &str,
+        internal_url: &str,
+        now_ms: i64,
+        lease_ttl_ms: i64,
+    ) -> Result<(LeaderRole, LeaderLease), StoreError> {
+        match &self.backend {
+            LeaderElectorBackend::Postgres(pg) => {
+                pg.try_acquire(leader_id, internal_url, now_ms, lease_ttl_ms)
+                    .await
+            }
+            LeaderElectorBackend::InMemory(_) => {
+                Ok(self.try_acquire(leader_id, internal_url, now_ms, lease_ttl_ms))
+            }
+        }
+    }
+
+    /// Explicitly releases the leader advisory lock asynchronously.
+    pub async fn release_async(&self, leader_id: &str) -> Result<bool, StoreError> {
+        match &self.backend {
+            LeaderElectorBackend::Postgres(pg) => pg.release().await,
+            LeaderElectorBackend::InMemory(_) => Ok(self.release_or_kill(leader_id)),
+        }
+    }
+
+    /// Reads the currently active leader lease asynchronously.
+    pub async fn current_leader_async(&self) -> Result<Option<LeaderLease>, StoreError> {
+        match &self.backend {
+            LeaderElectorBackend::Postgres(pg) => pg.current_leader().await,
+            LeaderElectorBackend::InMemory(_) => Ok(self.current_leader()),
+        }
+    }
+
+    /// Attempts non-blocking leader acquisition synchronously on the in-memory test backend.
     /// Returns `(LeaderRole::Active, lease)` when acquired or renewed by the same leader,
     /// or `(LeaderRole::Standby, active_lease)` when another live leader holds the lease.
     pub fn try_acquire(
@@ -44,7 +140,19 @@ impl LeaderElector {
         now_ms: i64,
         lease_ttl_ms: i64,
     ) -> (LeaderRole, LeaderLease) {
-        let Ok(mut guard) = self.inner.lock() else {
+        let LeaderElectorBackend::InMemory(ref inner) = self.backend else {
+            return (
+                LeaderRole::Standby,
+                LeaderLease {
+                    leader_id: "postgres-use-async".to_string(),
+                    term: 0,
+                    internal_url: String::new(),
+                    acquired_at_ms: now_ms,
+                    expires_at_ms: now_ms,
+                },
+            );
+        };
+        let Ok(mut guard) = inner.lock() else {
             return (
                 LeaderRole::Standby,
                 LeaderLease {
@@ -84,9 +192,12 @@ impl LeaderElector {
         (LeaderRole::Active, lease)
     }
 
-    /// Simulates immediate death/release of `leader_id` so a standby can fail over.
+    /// Simulates immediate death/release of `leader_id` on the in-memory test backend.
     pub fn release_or_kill(&self, leader_id: &str) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
+        let LeaderElectorBackend::InMemory(ref inner) = self.backend else {
+            return false;
+        };
+        let Ok(mut guard) = inner.lock() else {
             return false;
         };
         if guard
@@ -100,9 +211,12 @@ impl LeaderElector {
         false
     }
 
-    /// Returns the currently active leader lease, if any.
+    /// Returns the currently active leader lease on the in-memory test backend, if any.
     pub fn current_leader(&self) -> Option<LeaderLease> {
-        self.inner.lock().ok().and_then(|g| g.active.clone())
+        let LeaderElectorBackend::InMemory(ref inner) = self.backend else {
+            return None;
+        };
+        inner.lock().ok().and_then(|g| g.active.clone())
     }
 }
 

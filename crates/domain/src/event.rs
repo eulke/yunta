@@ -824,6 +824,8 @@ pub enum EventBody {
     },
     CheckpointSaved {
         digest: Digest,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refs: Vec<Digest>,
     },
     EnvironmentProvisioned {
         env_name: EnvName,

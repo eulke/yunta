@@ -1,4 +1,4 @@
-//! SQLite-backed public outward event stream (`events.since` / `events.ack`),
+//! Control-store-backed public outward event stream (`events.since` / `events.ack`),
 //! named reader cursors, and asynchronous HMAC-SHA256 signed HTTP webhook
 //! delivery with exponential backoff and dead-lettering.
 
@@ -18,8 +18,8 @@ use yunta_protocol::methods::{
     EventsSincePage, EventsSinceParams, PublicEventRecord, WebhookEntry, WebhookSetParams,
 };
 use yunta_sandbox::env::SecretRedactor;
+use yunta_store::backend::ControlStore;
 use yunta_store::server_state::{mirror_decision_id_field, PersistedOutboxDelivery};
-use yunta_store::sqlite::SqliteStore;
 use yunta_store::traits::EventStore;
 use zeroize::Zeroizing;
 
@@ -37,7 +37,7 @@ const DEFAULT_EVENTS_PAGE_LIMIT: usize = 100;
 /// Maximum webhook delivery attempts before marking a delivery dead-lettered.
 pub const MAX_WEBHOOK_ATTEMPTS: usize = 3;
 
-/// Maximum webhook delivery attempts as `u32` for SQLite retry accounting.
+/// Maximum webhook delivery attempts as `u32` for outbox retry accounting.
 pub const MAX_WEBHOOK_ATTEMPTS_U32: u32 = 3;
 
 /// Default base retry delay in milliseconds (`1_000` ms -> 1s, 2s, 4s exponential backoff).
@@ -126,7 +126,7 @@ struct OutboxInner {
 
 /// Outward public event log, named reader cursors, and registered webhook receivers.
 pub struct OutboxHub {
-    store: Option<Arc<Mutex<SqliteStore>>>,
+    store: Option<Arc<ControlStore>>,
     failed_deliveries: Option<Arc<std::sync::atomic::AtomicU64>>,
     inner: Mutex<OutboxInner>,
     notify: Arc<Notify>,
@@ -154,11 +154,8 @@ impl OutboxHub {
 
     /// Creates a durable outward event and webhook hub backed by `store`.
     #[must_use]
-    pub fn with_store(store: Arc<Mutex<SqliteStore>>) -> Self {
-        let failed_deliveries = store
-            .lock()
-            .ok()
-            .map(|g| g.failed_webhook_deliveries_handle());
+    pub fn with_store(store: Arc<ControlStore>) -> Self {
+        let failed_deliveries = Some(store.failed_webhook_deliveries_handle());
         Self {
             store: Some(store),
             failed_deliveries,
@@ -194,10 +191,7 @@ impl OutboxHub {
         mirror_decision_id_field(&mut payload);
         if let Some(ref db) = self.store {
             let payload_json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-            let Ok(guard) = db.lock() else {
-                return 0;
-            };
-            let pos = guard
+            let pos = db
                 .append_public_event_and_enqueue_webhooks(
                     current_epoch_ms(),
                     kind,
@@ -205,7 +199,6 @@ impl OutboxHub {
                     &payload_json,
                 )
                 .unwrap_or(0);
-            drop(guard);
             self.notify_deliveries();
             return pos;
         }
@@ -229,17 +222,15 @@ impl OutboxHub {
     pub fn since(&self, params: &EventsSinceParams) -> Result<EventsSincePage, ProtocolError> {
         let limit = params.limit.unwrap_or(DEFAULT_EVENTS_PAGE_LIMIT).max(1);
         if let Some(ref db) = self.store {
-            let db_guard = db.lock().map_err(|_| lock_err())?;
             let start_after = if let Some(c) = params.since {
                 c
             } else if let Some(reader) = &params.reader {
-                db_guard
-                    .get_cursor(PUBLIC_EVENTS_STREAM, reader)
+                db.get_cursor(PUBLIC_EVENTS_STREAM, reader)
                     .map_err(store_err)?
             } else {
                 0
             };
-            let rows = db_guard
+            let rows = db
                 .list_public_event_records_since(start_after, limit)
                 .map_err(store_err)?;
             let mut items = Vec::with_capacity(rows.len());
@@ -287,9 +278,7 @@ impl OutboxHub {
     /// Persists the acknowledged cursor for `reader`.
     pub fn ack(&self, reader: &str, cursor: u64) -> Result<(), ProtocolError> {
         if let Some(ref db) = self.store {
-            db.lock()
-                .map_err(|_| lock_err())?
-                .set_cursor(PUBLIC_EVENTS_STREAM, reader, cursor)
+            db.set_cursor(PUBLIC_EVENTS_STREAM, reader, cursor)
                 .map_err(store_err)?;
             return Ok(());
         }
@@ -301,11 +290,7 @@ impl OutboxHub {
     /// Lists all configured webhooks without revealing signing secrets.
     pub fn list_webhooks(&self) -> Result<Vec<WebhookEntry>, ProtocolError> {
         if let Some(ref db) = self.store {
-            let rows = db
-                .lock()
-                .map_err(|_| lock_err())?
-                .list_webhooks()
-                .map_err(store_err)?;
+            let rows = db.list_webhooks().map_err(store_err)?;
             return Ok(rows
                 .into_iter()
                 .map(|r| WebhookEntry {
@@ -343,12 +328,9 @@ impl OutboxHub {
             ));
         }
         if let Some(ref db) = self.store {
-            let db_guard = db.lock().map_err(|_| lock_err())?;
-            db_guard
-                .upsert_webhook(&params.name, trimmed_url, &params.secret)
+            db.upsert_webhook(&params.name, trimmed_url, &params.secret)
                 .map_err(store_err)?;
-            let row = db_guard.get_webhook(&params.name).map_err(store_err)?;
-            drop(db_guard);
+            let row = db.get_webhook(&params.name).map_err(store_err)?;
             self.notify_deliveries();
             return Ok(WebhookEntry {
                 name: params.name.clone(),
@@ -375,11 +357,7 @@ impl OutboxHub {
     /// Removes a configured webhook by name.
     pub fn remove_webhook(&self, name: &str) -> Result<(), ProtocolError> {
         if let Some(ref db) = self.store {
-            let removed = db
-                .lock()
-                .map_err(|_| lock_err())?
-                .remove_webhook(name)
-                .map_err(store_err)?;
+            let removed = db.remove_webhook(name).map_err(store_err)?;
             if !removed {
                 return Err(ProtocolError::not_found("webhook", name));
             }
@@ -407,8 +385,6 @@ impl OutboxHub {
     {
         let (url, secret) = if let Some(ref db) = self.store {
             let row = db
-                .lock()
-                .map_err(|_| lock_err())?
                 .get_webhook(name)
                 .map_err(store_err)?
                 .ok_or_else(|| ProtocolError::not_found("webhook", name))?;
@@ -429,9 +405,7 @@ impl OutboxHub {
             }
         }
         if let Some(ref db) = self.store {
-            db.lock()
-                .map_err(|_| lock_err())?
-                .increment_webhook_failed_deliveries(name)
+            db.increment_webhook_failed_deliveries(name)
                 .map_err(store_err)?;
         } else {
             let mut guard = self.inner.lock().map_err(|_| lock_err())?;
@@ -449,11 +423,7 @@ impl OutboxHub {
             return counter.load(std::sync::atomic::Ordering::Acquire);
         }
         if let Some(ref db) = self.store {
-            return db
-                .lock()
-                .ok()
-                .and_then(|g| g.total_failed_webhook_deliveries().ok())
-                .unwrap_or(0);
+            return db.total_failed_webhook_deliveries().unwrap_or(0);
         }
         let Ok(guard) = self.inner.lock() else {
             return 0;
@@ -477,24 +447,15 @@ impl OutboxHub {
             return Ok(0);
         };
         let due: Vec<PersistedOutboxDelivery> = db
-            .lock()
-            .map_err(|_| lock_err())?
             .due_webhook_deliveries(now_ms, WEBHOOK_BATCH_LIMIT)
             .map_err(store_err)?;
 
         let mut processed = 0usize;
         for row in due {
-            let webhook = db
-                .lock()
-                .map_err(|_| lock_err())?
-                .get_webhook(&row.webhook_name)
-                .map_err(store_err)?;
+            let webhook = db.get_webhook(&row.webhook_name).map_err(store_err)?;
             let Some(wh) = webhook else {
                 // Webhook was removed after this event was queued; drop stale outbox row.
-                db.lock()
-                    .map_err(|_| lock_err())?
-                    .complete_outbox(row.id)
-                    .map_err(store_err)?;
+                db.complete_outbox(row.id).map_err(store_err)?;
                 processed += 1;
                 continue;
             };
@@ -518,10 +479,7 @@ impl OutboxHub {
 
             match delivery_res {
                 Ok(resp) if resp.status().is_success() => {
-                    db.lock()
-                        .map_err(|_| lock_err())?
-                        .complete_outbox(row.id)
-                        .map_err(store_err)?;
+                    db.complete_outbox(row.id).map_err(store_err)?;
                 }
                 Ok(resp) => {
                     let err_msg = format!("HTTP {}", resp.status().as_u16());
@@ -543,7 +501,18 @@ impl OutboxHub {
     pub fn spawn_delivery_worker(
         self: &Arc<Self>,
         cfg: WebhookWorkerConfig,
+        shutdown_rx: broadcast::Receiver<()>,
+    ) -> Result<tokio::task::JoinHandle<()>, ProtocolError> {
+        self.spawn_delivery_worker_with_gate(cfg, shutdown_rx, Arc::new(|| true))
+    }
+
+    /// Spawns the background HTTP webhook delivery worker gated by `is_active` so only
+    /// the Active Control Plane leader dispatches outbound deliveries in multi-pod clusters.
+    pub fn spawn_delivery_worker_with_gate(
+        self: &Arc<Self>,
+        cfg: WebhookWorkerConfig,
         mut shutdown_rx: broadcast::Receiver<()>,
+        is_active: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<tokio::task::JoinHandle<()>, ProtocolError> {
         let client = build_webhook_http_client(&cfg)?;
         let hub = Arc::clone(self);
@@ -552,12 +521,17 @@ impl OutboxHub {
             let mut ticker = tokio::time::interval(cfg.poll_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                // Drain any currently due deliveries before sleeping.
-                loop {
-                    let now_ms = current_epoch_ms();
-                    match hub.deliver_due_once(&client, &cfg, now_ms).await {
-                        Ok(n) if n >= WEBHOOK_BATCH_LIMIT => continue,
-                        _ => break,
+                if is_active() {
+                    // Drain any currently due deliveries before sleeping.
+                    loop {
+                        if !is_active() {
+                            break;
+                        }
+                        let now_ms = current_epoch_ms();
+                        match hub.deliver_due_once(&client, &cfg, now_ms).await {
+                            Ok(n) if n >= WEBHOOK_BATCH_LIMIT => continue,
+                            _ => break,
+                        }
                     }
                 }
                 tokio::select! {
@@ -572,7 +546,7 @@ impl OutboxHub {
 }
 
 fn record_failed_attempt(
-    db: &Arc<Mutex<SqliteStore>>,
+    db: &Arc<ControlStore>,
     row: &PersistedOutboxDelivery,
     cfg: &WebhookWorkerConfig,
     now_ms: i64,
@@ -580,10 +554,8 @@ fn record_failed_attempt(
 ) -> Result<(), ProtocolError> {
     let next_attempt = row.attempts.saturating_add(1);
     let max_attempts = cfg.max_attempts.max(1);
-    let guard = db.lock().map_err(|_| lock_err())?;
     if next_attempt >= max_attempts {
-        guard
-            .mark_webhook_delivery_dead_letter(row.id, &row.webhook_name, next_attempt, err_msg)
+        db.mark_webhook_delivery_dead_letter(row.id, &row.webhook_name, next_attempt, err_msg)
             .map_err(store_err)?;
     } else {
         let mut backoff = ExponentialBuilder::default()
@@ -597,8 +569,7 @@ fn record_failed_attempt(
             .unwrap_or_else(|| Duration::from_millis(MAX_WEBHOOK_BACKOFF_MS));
         let delay_ms = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
         let next_at = now_ms.saturating_add(delay_ms);
-        guard
-            .reschedule_webhook_delivery(row.id, next_attempt, next_at, err_msg)
+        db.reschedule_webhook_delivery(row.id, next_attempt, next_at, err_msg)
             .map_err(store_err)?;
     }
     Ok(())

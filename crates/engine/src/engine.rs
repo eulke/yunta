@@ -55,6 +55,7 @@ use yunta_sandbox::compose::{
     ComposeBackend, ComposeEnvManager, ProvisionedEnvironment, TeardownReport,
 };
 use yunta_sandbox::env::SecretRedactor;
+use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::blobs::LocalBlobStore;
 use yunta_store::sqlite::{IncidentCheck, PreparedIngestItem, RunStatusCounts, SqliteStore};
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
@@ -264,9 +265,9 @@ pub struct Engine {
     project_root: PathBuf,
     person_root: PathBuf,
     data_dir: PathBuf,
-    store: Arc<Mutex<SqliteStore>>,
+    store: Arc<ControlStore>,
     run_counts: Arc<RunStatusCounts>,
-    blobs: Arc<LocalBlobStore>,
+    blobs: Arc<BlobBackend>,
     gc_backup_lock: Mutex<()>,
     active_policy: Arc<Mutex<Option<OrgPolicy>>>,
     config_cache: Mutex<Option<CachedConfig>>,
@@ -297,12 +298,13 @@ pub struct Engine {
     voice_sink: Mutex<Option<VoiceSink>>,
     run_event_sink: Arc<Mutex<Option<RunEventSink>>>,
     run_prs: Mutex<BTreeMap<RunId, u64>>,
+    worker_control_signals: Mutex<BTreeMap<RunId, Vec<yunta_domain::cluster::WorkerControlSignal>>>,
     external_sandbox: bool,
 }
 
 impl Engine {
-    /// Opens or initializes an [`Engine`] on `project_root` storing SQLite, blobs,
-    /// and worktrees inside `data_dir`.
+    /// Opens or initializes an [`Engine`] on `project_root` storing SQLite,
+    /// local blobs, and worktrees inside `data_dir`.
     pub fn open(
         project_root: PathBuf,
         person_root: PathBuf,
@@ -313,9 +315,37 @@ impl Engine {
     ) -> Result<Self, ProtocolError> {
         std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let db_path = data_dir.join("yunta.db");
-        let store = SqliteStore::open(&db_path).map_err(store_err)?;
+        let store = ControlStore::Sqlite(SqliteStore::open(&db_path).map_err(store_err)?);
+        let blobs =
+            BlobBackend::Local(LocalBlobStore::open(data_dir.join("objects")).map_err(store_err)?);
+        Self::open_with_backends(
+            project_root,
+            person_root,
+            data_dir,
+            store,
+            blobs,
+            forge,
+            clock,
+            external_sandbox,
+        )
+    }
+
+    /// Opens or initializes an [`Engine`] backed by explicit [`ControlStore`] (SQLite or
+    /// PostgreSQL) and [`BlobBackend`] (local filesystem or S3-compatible) instances.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_backends(
+        project_root: PathBuf,
+        person_root: PathBuf,
+        data_dir: PathBuf,
+        store: ControlStore,
+        blobs: BlobBackend,
+        forge: Arc<dyn ForgePort>,
+        clock: Clock,
+        external_sandbox: bool,
+    ) -> Result<Self, ProtocolError> {
+        std::fs::create_dir_all(&data_dir).map_err(io_err)?;
         let run_counts = store.run_counts();
-        let blobs = Arc::new(LocalBlobStore::open(data_dir.join("objects")).map_err(store_err)?);
+        let blobs = Arc::new(blobs);
         let workspace = WorkspaceManager::new(project_root.clone(), data_dir.join("worktrees"))
             .map_err(ws_err)?;
         let workflows = WorkflowStore::new(project_root.clone(), person_root.clone());
@@ -333,7 +363,7 @@ impl Engine {
         let k8s_envs =
             crate::cluster::K8sEnvManager::new(yunta_domain::config::DEFAULT_PARALLEL_ENVIRONMENTS);
 
-        /// Monotonic stride multiplied by persisted `events.rowid` on daemon startup so
+        /// Monotonic stride multiplied by persisted event count on daemon startup so
         /// post-restart ULIDs stay strictly disjoint from pre-restart IDs even within the same millisecond.
         const ID_COUNTER_RESTART_STRIDE: u128 = 64;
         let id_seed = u128::from(store.max_event_rowid().map_err(store_err)?)
@@ -344,7 +374,7 @@ impl Engine {
             project_root,
             person_root,
             data_dir,
-            store: Arc::new(Mutex::new(store)),
+            store: Arc::new(store),
             run_counts,
             blobs,
             gc_backup_lock: Mutex::new(()),
@@ -377,6 +407,7 @@ impl Engine {
             voice_sink: Mutex::new(None),
             run_event_sink: Arc::new(Mutex::new(None)),
             run_prs: Mutex::new(BTreeMap::new()),
+            worker_control_signals: Mutex::new(BTreeMap::new()),
             external_sandbox,
         })
     }
@@ -413,11 +444,9 @@ impl Engine {
 
     /// Resolves the persisted spend-accounting project key for `run_id`, falling back to `fallback`.
     fn resolve_spend_project(&self, run_id: &RunId, fallback: &str) -> String {
-        if let Ok(store) = self.store.lock() {
-            if let Ok(Some(proj)) = store.get_run_project(run_id.as_str()) {
-                if !proj.trim().is_empty() {
-                    return proj;
-                }
+        if let Ok(Some(proj)) = self.store.get_run_project(run_id.as_str()) {
+            if !proj.trim().is_empty() {
+                return proj;
             }
         }
         fallback.to_string()
@@ -522,12 +551,7 @@ impl Engine {
                 return Some(p);
             }
         }
-        let leased_trees = self
-            .store
-            .lock()
-            .ok()
-            .and_then(|s| s.leased_trees_for_run(run_id).ok())
-            .unwrap_or_default();
+        let leased_trees = self.store.leased_trees_for_run(run_id).unwrap_or_default();
         let tree_from_log = leased_trees
             .into_iter()
             .map(PathBuf::from)
@@ -540,9 +564,9 @@ impl Engine {
         let path = tree_from_log.or_else(|| short_candidate.is_dir().then_some(short_candidate))?;
         let branch = self
             .store
-            .lock()
+            .latest_branch_for_run(run_id)
             .ok()
-            .and_then(|s| s.latest_branch_for_run(run_id).ok().flatten())
+            .flatten()
             .unwrap_or_default();
         self.register_run_worktree(run_id, path.clone(), branch);
         Some(path)
@@ -560,10 +584,7 @@ impl Engine {
         {
             return Some(branch);
         }
-        self.store
-            .lock()
-            .ok()
-            .and_then(|s| s.latest_branch_for_run(run_id).ok().flatten())
+        self.store.latest_branch_for_run(run_id).ok().flatten()
     }
 
     /// Resolves the best available tree for `run_id` (named run worktree, fallback project root).
@@ -725,7 +746,7 @@ impl Engine {
     ) -> Result<Vec<Event>, ProtocolError> {
         let at = (self.clock)();
         let appended = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
+            let store = &*self.store;
             store
                 .append_next_batch(run_id, at, items)
                 .map_err(store_err)?
@@ -749,12 +770,10 @@ impl Engine {
         self.external_sandbox
     }
 
-    /// Flushes the SQLite WAL cleanly prior to daemon shutdown.
+    /// Flushes the SQLite WAL cleanly prior to daemon shutdown (no-op on PostgreSQL).
     pub fn flush_storage(&self) {
-        if let Ok(store) = self.store.lock() {
-            // best-effort: checkpoint SQLite WAL on graceful daemon shutdown.
-            let _ = store.checkpoint_wal();
-        }
+        // best-effort: checkpoint SQLite WAL on graceful daemon shutdown.
+        let _ = self.store.checkpoint_wal();
     }
 
     /// Returns the project root path.
@@ -806,8 +825,8 @@ impl Engine {
         std::fs::read_to_string(self.project_root.join(".yunta/config.yaml")).unwrap_or_default()
     }
 
-    /// Returns the shared SQLite event store handle for server-managed durable tables.
-    pub fn store_arc(&self) -> Arc<Mutex<SqliteStore>> {
+    /// Returns the shared event store handle for server-managed durable tables.
+    pub fn store_arc(&self) -> Arc<ControlStore> {
         Arc::clone(&self.store)
     }
 
@@ -827,18 +846,19 @@ impl Engine {
         self.active_policy.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Creates a consistent live SQLite backup (via `VACUUM INTO`) along with
-    /// the content-addressed `objects/` tree, optional `signing.key`, and a
-    /// SHA-256 `manifest.json`, serialized with [`Self::gc`].
+    /// Creates a consistent live backup serialized with [`Self::gc`].
     ///
-    /// Destinations ending in `.tar.gz` or `.tgz` are written atomically as
-    /// compressed archives (`0600`); other paths write a checksummed directory
-    /// backup.
+    /// On SQLite, runs `VACUUM INTO` alongside the content-addressed `objects/`
+    /// tree, optional `signing.key`, and a SHA-256 `manifest.json`.
+    /// On PostgreSQL, delegates directly to `pg_dump --format=custom`.
     pub fn backup(&self, destination: &Path) -> Result<PathBuf, ProtocolError> {
         let _gc_guard = self.gc_backup_lock.lock().map_err(|_| lock_err())?;
+        if self.store.is_postgres() {
+            self.store.backup(destination).map_err(store_err)?;
+            return Ok(destination.to_path_buf());
+        }
         crate::backup::create_backup(&self.data_dir, destination, |db_dest| {
-            let store = self.store.lock().map_err(|_| lock_err())?;
-            store.backup(db_dest).map_err(store_err)
+            self.store.backup(db_dest).map_err(store_err)
         })
     }
 
@@ -853,7 +873,7 @@ impl Engine {
     }
 
     /// Returns the content-addressed blob store.
-    pub fn blobs(&self) -> &Arc<LocalBlobStore> {
+    pub fn blobs(&self) -> &Arc<BlobBackend> {
         &self.blobs
     }
 
@@ -949,7 +969,7 @@ impl Engine {
                 "organization metrics are disabled by policy",
             ));
         }
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let raw = store.compute_metrics_summary().map_err(store_err)?;
         let denied = policy
             .map(|p| p.metrics_groups_deny.as_slice())
@@ -968,7 +988,7 @@ impl Engine {
                 "organization metrics are disabled by policy",
             ));
         }
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let tests = store.list_flaky_tests().map_err(store_err)?;
         Ok(MetricsFlakyResult { tests })
     }
@@ -1034,7 +1054,7 @@ impl Engine {
 
     /// Seeds synthetic run summary rows for 10,000-run metrics query benchmarking.
     pub fn seed_benchmark_runs(&self, count: usize) -> Result<(), ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store.seed_benchmark_runs(count).map_err(store_err)
     }
 
@@ -1045,7 +1065,7 @@ impl Engine {
         test_id: &str,
         quarantined: bool,
     ) -> Result<(), ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store
             .upsert_flaky_test(project_id, test_id, (self.clock)().as_millis(), quarantined)
             .map_err(store_err)
@@ -1069,7 +1089,7 @@ impl Engine {
         if ceiling == ActorAttributionCeiling::None {
             signal.actor_id = None;
         }
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store.record_learning_signal(&signal).map_err(store_err)
     }
 
@@ -1085,7 +1105,7 @@ impl Engine {
                 "learning loop is disabled by organization policy",
             ));
         }
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let signals = store
             .list_learning_signals(params.since_seq.unwrap_or(0), params.limit.unwrap_or(200))
             .map_err(store_err)?;
@@ -1108,7 +1128,7 @@ impl Engine {
                 "learning loop is disabled by organization policy",
             ));
         }
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let proposals = store.list_learning_proposals().map_err(store_err)?;
         Ok(LearningProposalsResult { proposals })
     }
@@ -1130,7 +1150,7 @@ impl Engine {
         let cooldown = params
             .cooldown_ms
             .unwrap_or(DEFAULT_LEARNING_REJECT_COOLDOWN_MS);
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let proposals = store.list_learning_proposals().map_err(store_err)?;
         let Some(mut target) = proposals
             .into_iter()
@@ -1173,7 +1193,7 @@ impl Engine {
 
         let now_ms = (self.clock)().as_millis();
         let (signals, existing_proposals) = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
+            let store = &*self.store;
             let sigs = store.list_learning_signals(0, 500).map_err(store_err)?;
             let props = store.list_learning_proposals().map_err(store_err)?;
             (sigs, props)
@@ -1245,7 +1265,7 @@ impl Engine {
                 created_at_ms: now_ms,
             };
             {
-                let store = self.store.lock().map_err(|_| lock_err())?;
+                let store = &*self.store;
                 store
                     .upsert_learning_proposal(&proposal)
                     .map_err(store_err)?;
@@ -1264,7 +1284,7 @@ impl Engine {
 
     /// Purges all learning signals tied to `run_id`.
     pub fn learning_purge_run(&self, run_id: &RunId) -> Result<usize, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store
             .purge_learning_by_run(run_id.as_str())
             .map_err(store_err)
@@ -1272,7 +1292,7 @@ impl Engine {
 
     /// Purges all learning signals attributed to `actor_id`.
     pub fn learning_purge_actor(&self, actor_id: &str) -> Result<usize, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store.purge_learning_by_actor(actor_id).map_err(store_err)
     }
 
@@ -1289,10 +1309,8 @@ impl Engine {
             .into_iter()
             .collect();
         existing_branches.extend(params.existing_branches.iter().cloned());
-        if let Ok(store) = self.store.lock() {
-            if let Ok(active) = store.active_branches() {
-                existing_branches.extend(active.into_iter().map(|(b, _)| b));
-            }
+        if let Ok(active) = self.store.active_branches() {
+            existing_branches.extend(active.into_iter().map(|(b, _)| b));
         }
         let existing_worktrees: BTreeSet<String> =
             params.existing_worktrees.iter().cloned().collect();
@@ -1396,7 +1414,7 @@ impl Engine {
         external_account_id: &str,
         oidc_subject: &str,
     ) -> Result<(), ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store
             .set_identity_mapping(provider, external_account_id, oidc_subject)
             .map_err(store_err)
@@ -1408,7 +1426,7 @@ impl Engine {
         provider: &str,
         external_account_id: &str,
     ) -> Result<Option<String>, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store
             .resolve_identity_mapping(provider, external_account_id)
             .map_err(store_err)
@@ -1420,7 +1438,7 @@ impl Engine {
         webhook_event_id: &str,
         at_ms: i64,
     ) -> Result<bool, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store
             .record_delegated_approval_once(webhook_event_id, at_ms)
             .map_err(store_err)
@@ -1447,7 +1465,7 @@ impl Engine {
                 level
             } else {
                 let level = {
-                    let store = self.store.lock().map_err(|_| lock_err())?;
+                    let store = &*self.store;
                     store
                         .get_adoption_level(&project_id, &pack_ref)
                         .map_err(store_err)?
@@ -1492,7 +1510,7 @@ impl Engine {
             ));
         }
         if params.target_level >= 3 {
-            let store = self.store.lock().map_err(|_| lock_err())?;
+            let store = &*self.store;
             let has_deploy = store
                 .has_active_deployment_telemetry(&project_id)
                 .map_err(store_err)?;
@@ -1522,7 +1540,7 @@ impl Engine {
             // and in-memory cache update commit atomically without lost-update races.
             let mut cache = self.adoption_levels.lock().map_err(|_| lock_err())?;
             {
-                let store = self.store.lock().map_err(|_| lock_err())?;
+                let store = &*self.store;
                 store
                     .set_adoption_level(&project_id, &params.pack_ref, params.target_level, now_ms)
                     .map_err(store_err)?;
@@ -1649,12 +1667,7 @@ impl Engine {
                     items.push(pending.prepared);
                     waiters.push(pending.done);
                 }
-                let batch_res = store_arc
-                    .lock()
-                    .map_err(|_| {
-                        StoreError::Io(std::io::Error::other("sqlite store mutex poisoned"))
-                    })
-                    .and_then(|store| store.ingest_incident_and_create_run_batch(items));
+                let batch_res = store_arc.ingest_incident_and_create_run_batch(items);
                 match batch_res {
                     Ok(outcomes) => {
                         for (done, outcome) in waiters.into_iter().zip(outcomes) {
@@ -2239,22 +2252,22 @@ impl Engine {
             },
         };
         self.append_event(&created)?;
-        if let Ok(store) = self.store.lock() {
-            // best-effort: record workflow blob reachability for garbage collection.
-            let _ = store.record_object_ref(ObjectRefOwner::Run, run_id.as_str(), &wf_digest);
-            let spend_project = project_key
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("default");
-            store
-                .record_run_starter(
-                    run_id.as_str(),
-                    &actor.id,
-                    spend_project,
-                    created.at.as_millis(),
-                )
-                .map_err(store_err)?;
-        }
+        // best-effort: record workflow blob reachability for garbage collection.
+        let _ = self
+            .store
+            .record_object_ref(ObjectRefOwner::Run, run_id.as_str(), &wf_digest);
+        let spend_project = project_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        self.store
+            .record_run_starter(
+                run_id.as_str(),
+                &actor.id,
+                spend_project,
+                created.at.as_millis(),
+            )
+            .map_err(store_err)?;
 
         if let Some(key) = &req.idempotency_key {
             if let Ok(mut map) = self.idempotency.lock() {
@@ -2281,7 +2294,7 @@ impl Engine {
     /// persisted `run_snapshots` row plus any trailing events, updating the snapshot at
     /// interval milestones and on terminal status transitions.
     pub fn fold_run_state(&self, run_id: &RunId) -> Result<RunState, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let mut state = store
             .load_run_snapshot(run_id)
             .map_err(store_err)?
@@ -3255,12 +3268,7 @@ impl Engine {
 
     /// Lists all runs in the store as [`RunView`] snapshots.
     pub fn list_runs(&self) -> Result<Vec<RunView>, ProtocolError> {
-        let summaries = self
-            .store
-            .lock()
-            .map_err(|_| lock_err())?
-            .list_runs()
-            .map_err(store_err)?;
+        let summaries = self.store.list_runs().map_err(store_err)?;
         let mut out = Vec::with_capacity(summaries.len());
         for s in summaries {
             if let Ok(v) = self.get_run(&s.run) {
@@ -3272,11 +3280,7 @@ impl Engine {
 
     /// Returns all raw events for `run_id`.
     pub fn events_for_run(&self, run_id: &RunId) -> Result<Vec<Event>, ProtocolError> {
-        self.store
-            .lock()
-            .map_err(|_| lock_err())?
-            .events_for_run(run_id)
-            .map_err(store_err)
+        self.store.events_for_run(run_id).map_err(store_err)
     }
 
     /// Returns the hydrated [`DecisionView`] for `(run_id, decision_id)`.
@@ -3354,7 +3358,7 @@ impl Engine {
 
         let stored = self.blobs.list().map_err(store_err)?;
         let referenced: BTreeSet<Digest> = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
+            let store = &*self.store;
             store
                 .referenced_objects()
                 .map_err(store_err)?
@@ -3411,13 +3415,9 @@ impl Engine {
         resumed
     }
 
-    /// Rebuilds all derived SQLite projections from the append-only event log.
+    /// Rebuilds all derived projections from the append-only event log.
     pub fn rebuild_projections(&self) -> Result<(), ProtocolError> {
-        self.store
-            .lock()
-            .map_err(|_| lock_err())?
-            .rebuild_projections()
-            .map_err(store_err)
+        self.store.rebuild_projections().map_err(store_err)
     }
 
     /// Provisions an egress-blocked ephemeral environment stack (`internal: true`),
@@ -3529,7 +3529,7 @@ impl Engine {
                 },
             )?;
             let now_ms = (self.clock)().as_millis();
-            let store = self.store.lock().map_err(|_| lock_err())?;
+            let store = &*self.store;
             for test_id in failing_head {
                 store
                     .upsert_flaky_test(project_id, test_id, now_ms, false)
@@ -3559,8 +3559,8 @@ impl Engine {
             .and_then(|r| r.receipt)
             .unwrap_or_else(|| Digest::of_bytes(params.run_id.as_str().as_bytes()));
         let now = (self.clock)();
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        crate::merge_queue::enqueue_item(&store, params, parent_receipt, now)
+        let store = &*self.store;
+        crate::merge_queue::enqueue_item(store, params, parent_receipt, now)
     }
 
     /// Returns current PR-only merge queue status.
@@ -3573,8 +3573,8 @@ impl Engine {
             .lock()
             .map_err(|_| lock_err())?
             .clone();
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        crate::merge_queue::queue_status(&store, &cfg, params.project_id.as_deref())
+        let store = &*self.store;
+        crate::merge_queue::queue_status(store, &cfg, params.project_id.as_deref())
     }
 
     /// Pauses one merge queue item.
@@ -3583,8 +3583,8 @@ impl Engine {
         item_id: &str,
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
         let now = (self.clock)();
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        crate::merge_queue::pause_item(&store, item_id, now)
+        let store = &*self.store;
+        crate::merge_queue::pause_item(store, item_id, now)
     }
 
     /// Resumes one paused merge queue item.
@@ -3593,8 +3593,8 @@ impl Engine {
         item_id: &str,
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
         let now = (self.clock)();
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        crate::merge_queue::resume_item(&store, item_id, now)
+        let store = &*self.store;
+        crate::merge_queue::resume_item(store, item_id, now)
     }
 
     /// Evicts one merge queue item and publishes `PublicEvent::MergeQueueEvicted`.
@@ -3603,8 +3603,8 @@ impl Engine {
         params: &yunta_protocol::methods::MergeQueueEvictParams,
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
         let now = (self.clock)();
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        crate::merge_queue::evict_item(&store, self.forge.as_ref(), params, now)
+        let store = &*self.store;
+        crate::merge_queue::evict_item(store, self.forge.as_ref(), params, now)
     }
 
     /// Verifies a merge queue item and its persisted `RejudgmentReceipt` (`yunta verify --queue-item <id>`).
@@ -3612,8 +3612,8 @@ impl Engine {
         &self,
         item_id: &str,
     ) -> Result<yunta_protocol::methods::MergeQueueVerifyResult, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        crate::merge_queue::verify_queue_item(&store, self.blobs.as_ref(), item_id)
+        let store = &*self.store;
+        crate::merge_queue::verify_queue_item(store, self.blobs.as_ref(), item_id)
     }
 
     /// Runs one serial reconciliation tick over the PR-only merge queue.
@@ -3628,9 +3628,9 @@ impl Engine {
             .map_err(|_| lock_err())?
             .clone();
         let now = (self.clock)();
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         crate::merge_queue::reconcile_next_item(
-            &store,
+            store,
             self.blobs.as_ref(),
             self.forge.as_ref(),
             &cfg,
@@ -3653,9 +3653,9 @@ impl Engine {
             .map_err(|_| lock_err())?
             .clone();
         let now = (self.clock)();
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         crate::merge_queue::record_merge_repair(
-            &store,
+            store,
             self.forge.as_ref(),
             &cfg,
             item_id,
@@ -3673,8 +3673,8 @@ impl Engine {
         approver: &str,
     ) -> Result<yunta_domain::merge_queue::MergeQueueItem, ProtocolError> {
         let now = (self.clock)();
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        crate::merge_queue::record_human_reapproval(&store, item_id, approved_sha, approver, now)
+        let store = &*self.store;
+        crate::merge_queue::record_human_reapproval(store, item_id, approved_sha, approver, now)
     }
 
     /// Provisions a Kubernetes ephemeral environment (`PodSecurity: restricted` + default-deny egress
@@ -3754,92 +3754,649 @@ impl Engine {
             capabilities: params.capabilities.clone(),
             last_heartbeat_ms: (self.clock)().as_millis(),
         };
-        let store = self.store.lock().map_err(|_| lock_err())?;
-        store.upsert_worker_node(&rec).map_err(store_err)?;
+        self.store.upsert_worker_node(&rec).map_err(store_err)?;
         Ok(rec)
     }
 
-    /// Claims a run lease for a standalone `yunta-worker`, atomically incrementing `lease_epoch`
-    /// and appending `worker_leased` to the event log.
+    /// Exports a read-only git bundle of `base_sha` (or `HEAD`) into `BlobStore`, records
+    /// its GC root under `run_id`, and enqueues `run_id` into `worker_queue` for WFQ dispatch.
+    pub fn worker_enqueue_run(
+        &self,
+        run_id: &RunId,
+        project_id: &str,
+        pool: &str,
+        priority: yunta_domain::cluster::QueuePriority,
+        is_merge_repair: bool,
+        work_spec: Option<yunta_domain::cluster::WorkerWorkSpec>,
+    ) -> Result<Option<Digest>, ProtocolError> {
+        let (base_sha, bundle_digest) = self.export_run_source_bundle(run_id)?;
+        let work_spec_json = work_spec
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("serde"), e.to_string()))?;
+        let row = yunta_store::traits::WorkerQueueRow {
+            run_id: run_id.as_str().to_string(),
+            project_id: project_id.to_string(),
+            pool: pool.to_string(),
+            priority,
+            enqueued_at_ms: (self.clock)().as_millis(),
+            is_merge_repair,
+            source_bundle_digest: bundle_digest.clone(),
+            base_sha,
+            work_spec_json,
+        };
+        self.store.enqueue_worker_run(&row).map_err(store_err)?;
+        Ok(bundle_digest)
+    }
+
+    /// Exports the run's base commit as a deduplicated read-only git bundle stored in `BlobBackend`.
+    fn export_run_source_bundle(
+        &self,
+        run_id: &RunId,
+    ) -> Result<(Option<String>, Option<Digest>), ProtocolError> {
+        let events = self.events_for_run(run_id)?;
+        let base_sha = events.iter().find_map(|ev| match &ev.body {
+            EventBody::RunCreated { base_sha, .. } if !base_sha.trim().is_empty() => {
+                Some(base_sha.clone())
+            }
+            _ => None,
+        });
+        let git = self.workspace.git();
+        let target_rev = match base_sha.as_deref() {
+            Some(sha) if git.rev_parse(&self.project_root, sha).is_ok() => Some(sha.to_string()),
+            _ => git.rev_parse(&self.project_root, "HEAD").ok(),
+        };
+        let Some(rev) = target_rev else {
+            return Ok((base_sha, None));
+        };
+        let tmp = tempfile::tempdir().map_err(io_err)?;
+        let bundle_path = tmp.path().join("source.bundle");
+        if git
+            .create_bundle(&self.project_root, &rev, &bundle_path)
+            .is_err()
+        {
+            return Ok((Some(rev), None));
+        }
+        let raw = std::fs::read(&bundle_path).map_err(io_err)?;
+        let digest = self
+            .blobs
+            .put(&raw, yunta_domain::cluster::MAX_CHECKPOINT_BYTES)
+            .map_err(store_err)?;
+        self.store
+            .record_object_ref(ObjectRefOwner::Run, run_id.as_str(), &digest)
+            .map_err(store_err)?;
+        Ok((Some(rev), Some(digest)))
+    }
+
+    /// Claims either an explicit `run_id` or the next WFQ-selected run from `worker_queue`,
+    /// atomically incrementing `lease_epoch` and appending `worker_leased`.
+    ///
+    /// Refuses to steal an already-active lease so concurrent workers cannot clobber each
+    /// other; failover re-dispatch uses [`Self::worker_mark_lost_and_redispatch`].
     pub fn worker_claim(
         &self,
         params: &yunta_protocol::methods::WorkerClaimParams,
-    ) -> Result<yunta_domain::cluster::WorkerLeaseRecord, ProtocolError> {
+    ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
+        self.worker_claim_inner(params, false)
+    }
+
+    fn worker_claim_inner(
+        &self,
+        params: &yunta_protocol::methods::WorkerClaimParams,
+        allow_steal_active: bool,
+    ) -> Result<yunta_protocol::methods::WorkerClaimResult, ProtocolError> {
         let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
-        let lease = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
-            store
-                .claim_worker_lease(params.run_id.as_str(), &params.worker_id)
-                .map_err(store_err)?
-        };
+        let now_ms = (self.clock)().as_millis();
+
+        let (run_id, lease, source_bundle_digest, base_sha, work_spec_json) =
+            if let Some(explicit_run) = params.run_id.clone() {
+                let existing_meta = self
+                    .store
+                    .get_worker_lease_with_meta(explicit_run.as_str())
+                    .map_err(store_err)?;
+                if !allow_steal_active && existing_meta.is_some() {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("already_leased"),
+                        format!("run `{explicit_run}` already has an active worker lease"),
+                    ));
+                }
+                let queued_meta = self
+                    .store
+                    .remove_worker_queue_run(explicit_run.as_str())
+                    .map_err(store_err)?;
+                let source_bundle_digest = queued_meta
+                    .as_ref()
+                    .and_then(|q| q.source_bundle_digest.clone())
+                    .or_else(|| {
+                        existing_meta
+                            .as_ref()
+                            .and_then(|m| m.source_bundle_digest.clone())
+                    });
+                let base_sha = queued_meta
+                    .as_ref()
+                    .and_then(|q| q.base_sha.clone())
+                    .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
+                let work_spec_json = queued_meta
+                    .as_ref()
+                    .and_then(|q| q.work_spec_json.clone())
+                    .or_else(|| {
+                        existing_meta
+                            .as_ref()
+                            .and_then(|m| m.work_spec_json.clone())
+                    });
+                let Some(lease) = self
+                    .store
+                    .try_claim_worker_lease_with_meta(
+                        explicit_run.as_str(),
+                        &params.worker_id,
+                        now_ms,
+                        source_bundle_digest.as_ref(),
+                        base_sha.as_deref(),
+                        work_spec_json.as_deref(),
+                        allow_steal_active,
+                    )
+                    .map_err(store_err)?
+                else {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        Some("already_leased"),
+                        format!("run `{explicit_run}` already has an active worker lease"),
+                    ));
+                };
+                (
+                    explicit_run,
+                    lease,
+                    source_bundle_digest,
+                    base_sha,
+                    work_spec_json,
+                )
+            } else {
+                let pool = match params.pool.clone() {
+                    Some(p) if !p.trim().is_empty() => p,
+                    _ => self
+                        .store
+                        .list_worker_nodes()
+                        .map_err(store_err)?
+                        .into_iter()
+                        .find(|n| n.worker_id == params.worker_id)
+                        .map(|n| n.capabilities.pool)
+                        .unwrap_or_else(|| "linux-default".to_string()),
+                };
+                /// Default per-repository concurrent worker slot cap used by WFQ scheduling.
+                const DEFAULT_MAX_CONCURRENT_PER_REPO: u32 = 4;
+                loop {
+                    let queued = self
+                        .store
+                        .list_worker_queue(Some(&pool))
+                        .map_err(store_err)?;
+                    if queued.is_empty() {
+                        return Err(ProtocolError::not_found("queued_run", &pool));
+                    }
+                    let active_leases =
+                        self.store.list_active_worker_leases().map_err(store_err)?;
+                    let mut active_per_project: BTreeMap<String, u32> = BTreeMap::new();
+                    for active in &active_leases {
+                        let proj = self
+                            .store
+                            .get_run_project(&active.run_id)
+                            .map_err(store_err)?
+                            .unwrap_or_else(|| "default".to_string());
+                        let entry = active_per_project.entry(proj).or_insert(0);
+                        *entry = entry.saturating_add(1);
+                    }
+                    let entries: Vec<yunta_domain::cluster::PoolQueueEntry> = queued
+                        .iter()
+                        .map(|r| yunta_domain::cluster::PoolQueueEntry {
+                            run_id: r.run_id.clone(),
+                            project_id: r.project_id.clone(),
+                            pool: r.pool.clone(),
+                            priority: r.priority,
+                            enqueued_at_ms: r.enqueued_at_ms,
+                            is_merge_repair: r.is_merge_repair,
+                        })
+                        .collect();
+                    let Some(best_idx) = yunta_domain::cluster::select_next_wfq(
+                        &entries,
+                        &active_per_project,
+                        DEFAULT_MAX_CONCURRENT_PER_REPO,
+                    ) else {
+                        return Err(ProtocolError::not_found("queued_run", &pool));
+                    };
+                    let Some(chosen) = queued.get(best_idx) else {
+                        return Err(ProtocolError::not_found("queued_run", &pool));
+                    };
+                    let Some(removed) = self
+                        .store
+                        .remove_worker_queue_run(&chosen.run_id)
+                        .map_err(store_err)?
+                    else {
+                        // Another worker popped this run concurrently; re-evaluate WFQ queue.
+                        continue;
+                    };
+                    let parsed_run = RunId::parse(&removed.run_id)
+                        .map_err(|e| ProtocolError::invalid("run_id", e.to_string()))?;
+                    let existing_meta = self
+                        .store
+                        .get_worker_lease_with_meta(parsed_run.as_str())
+                        .map_err(store_err)?;
+                    let source_bundle_digest = removed.source_bundle_digest.clone().or_else(|| {
+                        existing_meta
+                            .as_ref()
+                            .and_then(|m| m.source_bundle_digest.clone())
+                    });
+                    let base_sha = removed
+                        .base_sha
+                        .clone()
+                        .or_else(|| existing_meta.as_ref().and_then(|m| m.base_sha.clone()));
+                    let work_spec_json = removed.work_spec_json.clone().or_else(|| {
+                        existing_meta
+                            .as_ref()
+                            .and_then(|m| m.work_spec_json.clone())
+                    });
+                    let Some(lease) = self
+                        .store
+                        .try_claim_worker_lease_with_meta(
+                            parsed_run.as_str(),
+                            &params.worker_id,
+                            now_ms,
+                            source_bundle_digest.as_ref(),
+                            base_sha.as_deref(),
+                            work_spec_json.as_deref(),
+                            false,
+                        )
+                        .map_err(store_err)?
+                    else {
+                        // Run already has an active lease; advance to the next queued item.
+                        continue;
+                    };
+                    break (
+                        parsed_run,
+                        lease,
+                        source_bundle_digest,
+                        base_sha,
+                        work_spec_json,
+                    );
+                }
+            };
+
         let epoch = yunta_domain::id::LeaseEpoch(lease.lease_epoch);
         self.append_next(
-            &params.run_id,
+            &run_id,
             Actor::engine(),
             EventBody::WorkerLeased {
                 worker_id: wid,
                 lease_epoch: epoch,
             },
         )?;
-        Ok(lease)
+        let checkpoint_digest = self.latest_checkpoint_digest(&run_id)?;
+        let work_spec = work_spec_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok());
+
+        Ok(yunta_protocol::methods::WorkerClaimResult {
+            lease,
+            source_bundle_digest,
+            checkpoint_digest,
+            base_sha,
+            work_spec,
+        })
     }
 
-    /// Appends worker-produced events strictly fenced by `(run_id, lease_epoch)`.
-    /// Rejects stale or mismatched epochs with `conflict/stale_lease`.
+    /// Updates a worker's heartbeat timestamp, verifies an optional active lease, and
+    /// drains any queued control-plane signals for that run.
+    pub fn worker_heartbeat(
+        &self,
+        params: &yunta_protocol::methods::WorkerHeartbeatParams,
+    ) -> Result<yunta_protocol::methods::WorkerHeartbeatResult, ProtocolError> {
+        let now_ms = (self.clock)().as_millis();
+        let known = self
+            .store
+            .touch_worker_heartbeat(&params.worker_id, now_ms)
+            .map_err(store_err)?;
+        if !known {
+            return Err(ProtocolError::not_found("worker", &params.worker_id));
+        }
+        let mut lease_valid = true;
+        let mut control_signals = Vec::new();
+        if let (Some(ref run_id), Some(epoch)) = (&params.run_id, params.lease_epoch) {
+            if self
+                .worker_verify_active_lease(run_id, &params.worker_id, epoch)
+                .is_err()
+            {
+                lease_valid = false;
+            } else if let Ok(mut guard) = self.worker_control_signals.lock() {
+                control_signals = guard.remove(run_id).unwrap_or_default();
+            }
+        }
+        Ok(yunta_protocol::methods::WorkerHeartbeatResult {
+            ok: true,
+            server_time_ms: now_ms,
+            lease_valid,
+            control_signals,
+        })
+    }
+
+    /// Enqueues a control signal (`steer`, `interrupt`, `park_at_turn_boundary`) for a leased worker.
+    pub fn worker_queue_control_signal(
+        &self,
+        run_id: &RunId,
+        signal: yunta_domain::cluster::WorkerControlSignal,
+    ) {
+        if let Ok(mut guard) = self.worker_control_signals.lock() {
+            guard.entry(run_id.clone()).or_default().push(signal);
+        }
+    }
+
+    /// Drains queued control signals for a leased run strictly fenced by `(run_id, worker_id, lease_epoch)`.
+    pub fn worker_poll_control_signals(
+        &self,
+        params: &yunta_protocol::methods::WorkerControlStreamParams,
+    ) -> Result<yunta_protocol::methods::WorkerControlStreamResult, ProtocolError> {
+        self.worker_verify_active_lease(&params.run_id, &params.worker_id, params.lease_epoch)?;
+        let signals = self
+            .worker_control_signals
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&params.run_id))
+            .unwrap_or_default();
+        Ok(yunta_protocol::methods::WorkerControlStreamResult { signals })
+    }
+
+    /// Verifies that `(run_id, worker_id, lease_epoch)` matches the active worker lease,
+    /// returning `conflict/stale_lease` on mismatch or absence.
+    pub fn worker_verify_active_lease(
+        &self,
+        run_id: &RunId,
+        worker_id: &str,
+        lease_epoch: u64,
+    ) -> Result<(), ProtocolError> {
+        let current = self
+            .store
+            .get_worker_lease(run_id.as_str())
+            .map_err(store_err)?;
+        match current {
+            Some(ref lease)
+                if lease.lease_epoch == lease_epoch && lease.worker_id == worker_id =>
+            {
+                Ok(())
+            }
+            Some(ref lease) => Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("stale_lease"),
+                format!(
+                    "worker `{worker_id}` presented stale lease_epoch {lease_epoch} (active owner `{}` holds epoch {})",
+                    lease.worker_id, lease.lease_epoch
+                ),
+            )),
+            None => Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("stale_lease"),
+                format!("no active worker lease for run `{run_id}`"),
+            )),
+        }
+    }
+
+    /// Returns whether `digest` is authorized for read access under `run_id` (`object_refs`
+    /// owned by `run_id` or its active worker source bundle digest).
+    pub fn is_object_scoped_to_run(
+        &self,
+        run_id: &RunId,
+        digest: &Digest,
+    ) -> Result<bool, ProtocolError> {
+        self.store
+            .is_object_scoped_to_run(run_id.as_str(), digest)
+            .map_err(store_err)
+    }
+
+    /// Authorizes `digest` for presigned worker upload on `run_id`.
+    ///
+    /// Refuses blind pre-authorization when `digest` already belongs to a different
+    /// run and is not already scoped to `run_id`, closing cross-run blob laundering.
+    pub fn record_worker_presigned_put(
+        &self,
+        run_id: &RunId,
+        digest: &Digest,
+    ) -> Result<(), ProtocolError> {
+        if self
+            .store
+            .is_object_scoped_to_run(run_id.as_str(), digest)
+            .map_err(store_err)?
+        {
+            return Ok(());
+        }
+        if self
+            .store
+            .is_object_owned_by_other_run(run_id.as_str(), digest)
+            .map_err(store_err)?
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("blob_owned_by_other_run"),
+                format!(
+                    "blob `{digest}` is owned by another run and cannot be claimed by `{run_id}`"
+                ),
+            ));
+        }
+        self.store
+            .record_object_ref(ObjectRefOwner::WorkerUpload, run_id.as_str(), digest)
+            .map_err(store_err)
+    }
+
+    /// Appends worker-produced events strictly fenced inside one atomic DB transaction
+    /// by `(run_id, worker_id, lease_epoch)`.
+    ///
+    /// Enforces a closed worker event allowlist (rejecting governance/control events),
+    /// validates every `CheckpointSaved` artifact fail-closed against actual stored byte
+    /// sizes (`<= 32 MiB`), the run's frozen `workspace.warm`, and per-run blob scoping,
+    /// and embeds sub-artifact digests in `CheckpointSaved.refs` so `rebuild_projections`
+    /// preserves every checkpoint GC root.
     pub fn worker_append_events(
         &self,
         params: &yunta_protocol::methods::WorkerAppendEventsParams,
     ) -> Result<usize, ProtocolError> {
-        {
-            let store = self.store.lock().map_err(|_| lock_err())?;
-            let current = store
-                .get_worker_lease(params.run_id.as_str())
-                .map_err(store_err)?;
-            match current {
-                Some(ref lease)
-                    if lease.lease_epoch == params.lease_epoch
-                        && lease.worker_id == params.worker_id => {}
-                Some(ref lease) => {
+        self.worker_verify_active_lease(&params.run_id, &params.worker_id, params.lease_epoch)?;
+        let frozen_warm_paths: Vec<String> = self
+            .events_for_run(&params.run_id)?
+            .into_iter()
+            .find_map(|ev| match ev.body {
+                EventBody::RunCreated { config, .. } => Some(config.workspace.warm),
+                _ => None,
+            })
+            .unwrap_or_default();
+
+        let mut validated_bodies = Vec::with_capacity(params.bodies.len());
+        for body in &params.bodies {
+            if !is_worker_allowed_event(body) {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("worker_event_forbidden"),
+                    format!(
+                        "workers are not permitted to append `{}` events",
+                        body.kind_name()
+                    ),
+                ));
+            }
+            if let EventBody::CheckpointSaved { digest, .. } = body {
+                if !self
+                    .store
+                    .is_worker_upload_authorized(params.run_id.as_str(), digest)
+                    .map_err(store_err)?
+                {
                     return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("stale_lease"),
+                        ErrorCode::Forbidden,
+                        Some("blob_not_scoped_to_run"),
                         format!(
-                            "worker `{}` presented stale lease_epoch {} (active owner `{}` holds epoch {})",
-                            params.worker_id, params.lease_epoch, lease.worker_id, lease.lease_epoch
+                            "checkpoint digest `{digest}` was not uploaded for run `{}`",
+                            params.run_id
                         ),
                     ));
                 }
-                None => {
+                let raw = self.blobs.get(digest).map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("checkpoint_missing"),
+                        format!("checkpoint blob `{digest}` missing or corrupt: {e}"),
+                    )
+                })?;
+                let mut artifact: yunta_domain::cluster::CheckpointArtifact =
+                    serde_json::from_slice(&raw).map_err(|e| {
+                        ProtocolError::new(
+                            ErrorCode::Refused,
+                            Some("checkpoint_invalid"),
+                            format!("checkpoint blob `{digest}` is not valid JSON: {e}"),
+                        )
+                    })?;
+                if artifact.run_id != params.run_id.as_str() {
                     return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        Some("stale_lease"),
-                        format!("no active worker lease for run `{}`", params.run_id),
+                        ErrorCode::Forbidden,
+                        Some("checkpoint_run_mismatch"),
+                        format!(
+                            "checkpoint artifact run_id `{}` does not match `{}`",
+                            artifact.run_id, params.run_id
+                        ),
                     ));
                 }
+
+                let mut sub_digests = vec![artifact.bundle_digest.clone()];
+                if let Some(ref patch) = artifact.patch_digest {
+                    sub_digests.push(patch.clone());
+                }
+                if let Some(ref untracked) = artifact.untracked_digest {
+                    sub_digests.push(untracked.clone());
+                }
+
+                let mut actual_total_bytes = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+                for sub in &sub_digests {
+                    if !self
+                        .store
+                        .is_worker_upload_authorized(params.run_id.as_str(), sub)
+                        .map_err(store_err)?
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("blob_not_scoped_to_run"),
+                            format!(
+                                "checkpoint sub-artifact `{sub}` is not scoped to run `{}`",
+                                params.run_id
+                            ),
+                        ));
+                    }
+                    let sub_bytes = self.blobs.get(sub).map_err(|e| {
+                        ProtocolError::new(
+                            ErrorCode::Refused,
+                            Some("checkpoint_missing"),
+                            format!("checkpoint sub-artifact `{sub}` missing or corrupt: {e}"),
+                        )
+                    })?;
+                    actual_total_bytes = actual_total_bytes
+                        .saturating_add(u64::try_from(sub_bytes.len()).unwrap_or(u64::MAX));
+                }
+                artifact.compressed_bytes = actual_total_bytes;
+
+                let mut warm_check_paths = frozen_warm_paths.clone();
+                for path in &artifact.excluded_warm_paths {
+                    if !warm_check_paths.contains(path) {
+                        warm_check_paths.push(path.clone());
+                    }
+                }
+                yunta_domain::cluster::validate_checkpoint_artifact(
+                    &artifact,
+                    &warm_check_paths,
+                    yunta_domain::cluster::MAX_CHECKPOINT_BYTES,
+                )
+                .map_err(|e| {
+                    ProtocolError::new(
+                        ErrorCode::Refused,
+                        Some("checkpoint_invalid"),
+                        e.to_string(),
+                    )
+                })?;
+
+                validated_bodies.push(EventBody::CheckpointSaved {
+                    digest: digest.clone(),
+                    refs: sub_digests,
+                });
+            } else if let EventBody::TurnStarted {
+                carried_messages, ..
+            } = body
+            {
+                for msg_digest in carried_messages {
+                    if !self
+                        .store
+                        .is_object_scoped_to_run(params.run_id.as_str(), msg_digest)
+                        .map_err(store_err)?
+                    {
+                        return Err(ProtocolError::new(
+                            ErrorCode::Forbidden,
+                            Some("blob_not_scoped_to_run"),
+                            format!(
+                                "carried message digest `{msg_digest}` is not scoped to run `{}`",
+                                params.run_id
+                            ),
+                        ));
+                    }
+                }
+                validated_bodies.push(body.clone());
+            } else {
+                validated_bodies.push(body.clone());
             }
         }
-        let mut appended = 0usize;
-        for body in &params.bodies {
-            self.append_next(&params.run_id, Actor::engine(), body.clone())?;
-            appended += 1;
+
+        let now = (self.clock)();
+        let Some(committed) = self
+            .store
+            .append_fenced_worker_events(
+                &params.run_id,
+                &params.worker_id,
+                params.lease_epoch,
+                &Actor::engine(),
+                now,
+                &validated_bodies,
+            )
+            .map_err(store_err)?
+        else {
+            return Err(ProtocolError::new(
+                ErrorCode::Conflict,
+                Some("stale_lease"),
+                format!(
+                    "worker `{}` presented stale lease_epoch {} for run `{}`",
+                    params.worker_id, params.lease_epoch, params.run_id
+                ),
+            ));
+        };
+        if !committed.is_empty() {
+            self.emit_run_event(&params.run_id);
         }
-        Ok(appended)
+        Ok(committed.len())
     }
 
-    /// Gracefully releases a worker lease fenced by `lease_epoch` and appends `worker_released`.
+    /// Gracefully releases a worker lease fenced by `(worker_id, lease_epoch)` and appends
+    /// `worker_released`.
+    ///
+    /// When a worker parks after an interrupted non-repeatable step, records
+    /// `Failure::Interrupted` and opens a 3-option human decision (`retry`, `treat_done`,
+    /// `stop`) so the run never auto-retries external side effects.
     pub fn worker_release(
         &self,
         params: &yunta_protocol::methods::WorkerReleaseParams,
     ) -> Result<(), ProtocolError> {
         let wid = yunta_domain::id::WorkerId::parse(&params.worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
-        let released = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
-            store
-                .release_worker_lease(params.run_id.as_str(), params.lease_epoch)
-                .map_err(store_err)?
-        };
+        let lease_meta = self
+            .store
+            .get_worker_lease_with_meta(params.run_id.as_str())
+            .map_err(store_err)?;
+        let released = self
+            .store
+            .release_worker_lease(
+                params.run_id.as_str(),
+                &params.worker_id,
+                params.lease_epoch,
+            )
+            .map_err(store_err)?;
         if !released {
             return Err(ProtocolError::new(
                 ErrorCode::Conflict,
@@ -3864,7 +4421,188 @@ impl Engine {
                 reason,
             },
         )?;
+        if matches!(
+            reason,
+            yunta_domain::event::WorkerReleaseReason::Parked
+                | yunta_domain::event::WorkerReleaseReason::Preempted
+        ) {
+            let interrupted = self
+                .latest_checkpoint_digest(&params.run_id)?
+                .and_then(|d| self.blobs.get(&d).ok())
+                .and_then(|raw| {
+                    serde_json::from_slice::<yunta_domain::cluster::CheckpointArtifact>(&raw).ok()
+                })
+                .is_some_and(|art| art.interrupted_non_repeatable);
+            if interrupted {
+                let work_spec: Option<yunta_domain::cluster::WorkerWorkSpec> = lease_meta
+                    .as_ref()
+                    .and_then(|m| m.work_spec_json.as_deref())
+                    .and_then(|raw| serde_json::from_str(raw).ok());
+                self.open_interrupted_non_repeatable_decision(&params.run_id, work_spec.as_ref())?;
+            }
+        }
         Ok(())
+    }
+
+    fn open_interrupted_non_repeatable_decision(
+        &self,
+        run_id: &RunId,
+        work_spec: Option<&yunta_domain::cluster::WorkerWorkSpec>,
+    ) -> Result<(), ProtocolError> {
+        let node = NodePath::parse("worker").unwrap_or_else(|_| NodePath::example());
+        let network = if work_spec.is_some_and(|s| s.has_network_or_secrets) {
+            vec!["external".to_string()]
+        } else {
+            Vec::new()
+        };
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::NodeFailed {
+                node: node.clone(),
+                visit: 1,
+                failure: yunta_domain::event::Failure::Interrupted {
+                    step: yunta_domain::id::StepId::run_level(
+                        yunta_domain::id::StepKind::Command,
+                        1,
+                    ),
+                    network,
+                    secrets: Vec::new(),
+                },
+                retry_at: None,
+            },
+        )?;
+        let dec_id = self.next_decision_id();
+        self.append_next(
+            run_id,
+            Actor::engine(),
+            EventBody::DecisionOpened {
+                decision: dec_id,
+                decision_kind: DecisionKind::Failure,
+                node,
+                menu: vec![
+                    DecisionOption {
+                        id: OptionId::parse("retry").unwrap_or_else(|_| OptionId::example()),
+                        label: "Run step again (confirm idempotent)".to_string(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    },
+                    DecisionOption {
+                        id: OptionId::parse("treat_done").unwrap_or_else(|_| OptionId::example()),
+                        label: "Treat step as already completed".to_string(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    },
+                    DecisionOption {
+                        id: OptionId::parse("stop").unwrap_or_else(|_| OptionId::example()),
+                        label: "Stop run".to_string(),
+                        offered: true,
+                        withheld_reason: None,
+                        to: None,
+                    },
+                ],
+                commit: None,
+                expires_at: None,
+                parked_session: None,
+                discarded_auto: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Scans active worker leases for workers whose heartbeat expired beyond
+    /// `heartbeat_timeout_ms`, records `worker_lost`, releases their stale leases,
+    /// and re-enqueues repeatable runs for surviving workers (refusing silent retry
+    /// of non-repeatable network/secret steps by emitting an `interrupted` decision).
+    pub fn worker_reap_stale_leases(
+        &self,
+        now_ms: i64,
+        heartbeat_timeout_ms: i64,
+    ) -> Result<Vec<(RunId, String, u64)>, ProtocolError> {
+        let leases = self.store.list_active_worker_leases().map_err(store_err)?;
+        if leases.is_empty() {
+            return Ok(Vec::new());
+        }
+        let nodes: BTreeMap<String, yunta_domain::cluster::WorkerNodeRecord> = self
+            .store
+            .list_worker_nodes()
+            .map_err(store_err)?
+            .into_iter()
+            .map(|n| (n.worker_id.clone(), n))
+            .collect();
+        let mut reaped = Vec::new();
+        for lease in leases {
+            let last_hb = nodes
+                .get(&lease.worker_id)
+                .map_or(lease.leased_at_ms, |n| n.last_heartbeat_ms);
+            if now_ms.saturating_sub(last_hb) <= heartbeat_timeout_ms {
+                continue;
+            }
+            let Ok(run_id) = RunId::parse(&lease.run_id) else {
+                continue;
+            };
+            let released = self
+                .store
+                .force_release_worker_lease(&lease.run_id, lease.lease_epoch)
+                .map_err(store_err)?;
+            if !released {
+                continue;
+            }
+            let wid = yunta_domain::id::WorkerId::parse(&lease.worker_id)
+                .unwrap_or_else(|_| yunta_domain::id::WorkerId::example());
+            let work_spec: Option<yunta_domain::cluster::WorkerWorkSpec> = lease
+                .work_spec_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok());
+            let non_repeatable_effect = work_spec
+                .as_ref()
+                .is_some_and(|s| s.has_network_or_secrets && !s.repeatable);
+            let cause = if non_repeatable_effect {
+                "heartbeat_timeout:non_repeatable".to_string()
+            } else {
+                "heartbeat_timeout".to_string()
+            };
+            self.append_next(
+                &run_id,
+                Actor::engine(),
+                EventBody::WorkerLost {
+                    worker_id: wid,
+                    lease_epoch: yunta_domain::id::LeaseEpoch(lease.lease_epoch),
+                    cause,
+                },
+            )?;
+
+            if non_repeatable_effect {
+                self.open_interrupted_non_repeatable_decision(&run_id, work_spec.as_ref())?;
+            } else {
+                let pool = nodes
+                    .get(&lease.worker_id)
+                    .map(|n| n.capabilities.pool.clone())
+                    .unwrap_or_else(|| "linux-default".to_string());
+                let project_id = self
+                    .store
+                    .get_run_project(&lease.run_id)
+                    .map_err(store_err)?
+                    .unwrap_or_else(|| "default".to_string());
+                self.store
+                    .enqueue_worker_run(&yunta_store::traits::WorkerQueueRow {
+                        run_id: lease.run_id.clone(),
+                        project_id,
+                        pool,
+                        priority: yunta_domain::cluster::QueuePriority::High,
+                        enqueued_at_ms: now_ms,
+                        is_merge_repair: false,
+                        source_bundle_digest: lease.source_bundle_digest,
+                        base_sha: lease.base_sha,
+                        work_spec_json: lease.work_spec_json,
+                    })
+                    .map_err(store_err)?;
+            }
+            reaped.push((run_id, lease.worker_id, lease.lease_epoch));
+        }
+        Ok(reaped)
     }
 
     /// Records a hard worker loss (`worker_lost`) and re-leases the run to `replacement_worker_id`
@@ -3879,6 +4617,10 @@ impl Engine {
     ) -> Result<(yunta_domain::cluster::WorkerLeaseRecord, Option<Digest>), ProtocolError> {
         let wid = yunta_domain::id::WorkerId::parse(lost_worker_id)
             .map_err(|e| ProtocolError::invalid("worker_id", e.to_string()))?;
+        let _released = self
+            .store
+            .force_release_worker_lease(run_id.as_str(), lost_epoch)
+            .map_err(store_err)?;
         self.append_next(
             run_id,
             Actor::engine(),
@@ -3889,11 +4631,15 @@ impl Engine {
             },
         )?;
         let latest_ckpt = self.latest_checkpoint_digest(run_id)?;
-        let new_lease = self.worker_claim(&yunta_protocol::methods::WorkerClaimParams {
-            run_id: run_id.clone(),
-            worker_id: replacement_worker_id.to_string(),
-        })?;
-        Ok((new_lease, latest_ckpt))
+        let claimed = self.worker_claim_inner(
+            &yunta_protocol::methods::WorkerClaimParams {
+                run_id: Some(run_id.clone()),
+                worker_id: replacement_worker_id.to_string(),
+                pool: None,
+            },
+            true,
+        )?;
+        Ok((claimed.lease, latest_ckpt))
     }
 
     /// Validates a filtered [`yunta_domain::cluster::CheckpointArtifact`] (`<= 32 MiB`, excluding
@@ -3922,11 +4668,19 @@ impl Engine {
             .blobs
             .put(&raw, yunta_domain::cluster::MAX_CHECKPOINT_BYTES)
             .map_err(store_err)?;
+        let mut refs = vec![artifact.bundle_digest.clone()];
+        if let Some(ref patch) = artifact.patch_digest {
+            refs.push(patch.clone());
+        }
+        if let Some(ref untracked) = artifact.untracked_digest {
+            refs.push(untracked.clone());
+        }
         self.append_next(
             run_id,
             Actor::engine(),
             EventBody::CheckpointSaved {
                 digest: digest.clone(),
+                refs,
             },
         )?;
         Ok(digest)
@@ -3939,7 +4693,7 @@ impl Engine {
     ) -> Result<Option<Digest>, ProtocolError> {
         let events = self.events_for_run(run_id)?;
         Ok(events.into_iter().rev().find_map(|ev| match ev.body {
-            EventBody::CheckpointSaved { digest } => Some(digest),
+            EventBody::CheckpointSaved { digest, .. } => Some(digest),
             _ => None,
         }))
     }
@@ -3971,7 +4725,7 @@ impl Engine {
         }
         let now_ms = (self.clock)().as_millis();
         let view = yunta_domain::initiative::initial_initiative_view(spec, now_ms);
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store.upsert_initiative(spec, &view).map_err(store_err)?;
         store
             .append_initiative_event(&spec.id, now_ms, "initiative defined")
@@ -3985,7 +4739,7 @@ impl Engine {
         id: &str,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
         let now_ms = (self.clock)().as_millis();
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
@@ -4010,7 +4764,7 @@ impl Engine {
         &self,
         id: &str,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let (_, view) = store
             .get_initiative(id)
             .map_err(store_err)?
@@ -4022,7 +4776,7 @@ impl Engine {
     pub fn initiative_list(
         &self,
     ) -> Result<yunta_protocol::methods::InitiativeListResult, ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let initiatives = store.list_initiatives().map_err(store_err)?;
         Ok(yunta_protocol::methods::InitiativeListResult { initiatives })
     }
@@ -4033,7 +4787,7 @@ impl Engine {
         id: &str,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
         let now_ms = (self.clock)().as_millis();
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
@@ -4053,7 +4807,7 @@ impl Engine {
         id: &str,
     ) -> Result<yunta_domain::initiative::InitiativeView, ProtocolError> {
         let now_ms = (self.clock)().as_millis();
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
@@ -4073,7 +4827,7 @@ impl Engine {
         id: &str,
     ) -> Result<yunta_protocol::methods::InitiativeAbortResult, ProtocolError> {
         let now_ms = (self.clock)().as_millis();
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
@@ -4109,7 +4863,7 @@ impl Engine {
         merge_sha: Option<String>,
     ) -> Result<(yunta_domain::initiative::InitiativeView, StageInputMap), ProtocolError> {
         let now_ms = (self.clock)().as_millis();
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         let (spec, mut view) = store
             .get_initiative(id)
             .map_err(store_err)?
@@ -4175,7 +4929,7 @@ impl Engine {
             // demotion and cache invalidation execute atomically without lost-update races.
             let mut cache = self.adoption_levels.lock().map_err(|_| lock_err())?;
             let demoted = {
-                let store = self.store.lock().map_err(|_| lock_err())?;
+                let store = &*self.store;
                 store.record_deployment_event(&record).map_err(store_err)?;
                 if params.outcome == yunta_domain::cluster::DeploymentOutcome::RolledBack {
                     store
@@ -4207,20 +4961,15 @@ impl Engine {
         pack_ref: &str,
         streak: u32,
     ) -> Result<(), ProtocolError> {
-        let store = self.store.lock().map_err(|_| lock_err())?;
+        let store = &*self.store;
         store
             .set_clean_pr_streak(project_id, pack_ref, streak)
             .map_err(store_err)
     }
 
-    /// Returns the number of runs currently in [`RunStatus::Running`] from the SQLite projection.
+    /// Returns the number of runs currently in [`RunStatus::Running`] from the store projection.
     pub fn count_active_running_runs(&self) -> Result<usize, ProtocolError> {
-        let runs = self
-            .store
-            .lock()
-            .map_err(|_| lock_err())?
-            .list_runs()
-            .map_err(store_err)?;
+        let runs = self.store.list_runs().map_err(store_err)?;
         Ok(runs
             .into_iter()
             .filter(|r| r.status == RunStatus::Running)
@@ -4269,13 +5018,7 @@ impl Engine {
     }
 
     fn append_event(&self, event: &Event) -> Result<(), ProtocolError> {
-        {
-            self.store
-                .lock()
-                .map_err(|_| lock_err())?
-                .append(event)
-                .map_err(store_err)?;
-        }
+        self.store.append(event).map_err(store_err)?;
         self.emit_run_event(&event.run);
         Ok(())
     }
@@ -4287,7 +5030,7 @@ impl Engine {
         body: EventBody,
     ) -> Result<Event, ProtocolError> {
         let ev = {
-            let store = self.store.lock().map_err(|_| lock_err())?;
+            let store = &*self.store;
             let Some(last_seq) = store.last_seq_for_run(run_id).map_err(store_err)? else {
                 return Err(ProtocolError::not_found("run", run_id.as_str()));
             };
@@ -4619,6 +5362,27 @@ fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {
 
 fn ws_err(err: yunta_workspace::git::WorkspaceError) -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, Some("workspace"), err.to_string())
+}
+
+/// Closed allowlist of execution-progress events a remote worker may append under its lease.
+///
+/// Governance, judgment, decision, grant, and terminal lifecycle transitions remain strictly
+/// owned by the Control Plane.
+fn is_worker_allowed_event(body: &EventBody) -> bool {
+    matches!(
+        body,
+        EventBody::CheckpointSaved { .. }
+            | EventBody::CommitRecorded { .. }
+            | EventBody::SessionOpened { .. }
+            | EventBody::TurnStarted { .. }
+            | EventBody::TurnFinished { .. }
+            | EventBody::SessionClosed { .. }
+            | EventBody::SessionLost { .. }
+            | EventBody::CapabilityDegraded { .. }
+            | EventBody::ToolRefused { .. }
+            | EventBody::EnvironmentProvisioned { .. }
+            | EventBody::EnvironmentReleased { .. }
+    )
 }
 
 #[cfg(test)]

@@ -89,8 +89,13 @@ pub fn render_method_typed(method: Method, val: &Value) -> Option<Doc> {
         | Method::Unsubscribe
         | Method::WorkerRegister
         | Method::WorkerClaim
+        | Method::WorkerHeartbeat
         | Method::WorkerAppendEvents
-        | Method::WorkerRelease => None,
+        | Method::WorkerVoiceStream
+        | Method::WorkerControlStream
+        | Method::WorkerRelease
+        | Method::BlobPresignPut
+        | Method::BlobPresignGet => None,
 
         Method::RunGet
         | Method::RunStart

@@ -7,6 +7,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic per-process suffix ensuring temporary git bundle refs never collide across concurrent tasks.
+static BUNDLE_REF_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use thiserror::Error;
 
@@ -119,6 +123,135 @@ impl HermeticGit {
             Err(WorkspaceError::GitFailed { .. }) => Ok(None),
             Err(other) => Err(other),
         }
+    }
+
+    /// Exports `rev` (for example `"HEAD"` or a full commit SHA) into a standalone
+    /// read-only git bundle at `bundle_path` for zero-credential worker transfer.
+    ///
+    /// `git bundle create` requires a ref rather than a bare commit SHA, so when `rev` resolves to
+    /// `HEAD` this bundles `HEAD` directly; for non-`HEAD` commits it uses a unique temporary
+    /// branch ref and deletes it before returning.
+    pub fn create_bundle(
+        &self,
+        repo: &Path,
+        rev: &str,
+        bundle_path: &Path,
+    ) -> Result<(), WorkspaceError> {
+        validate_git_rev_arg(rev)?;
+        if let Some(parent) = bundle_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let dest = bundle_path.to_string_lossy().into_owned();
+        if rev == "HEAD" || rev.starts_with("refs/") {
+            self.run(repo, &["bundle", "create", &dest, rev])?;
+            return Ok(());
+        }
+        let resolved = self.rev_parse(repo, rev)?;
+        let head = self.rev_parse(repo, "HEAD").ok();
+        if head.as_deref() == Some(resolved.as_str()) {
+            self.run(repo, &["bundle", "create", &dest, "HEAD"])?;
+            return Ok(());
+        }
+        let seq = BUNDLE_REF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_ref = format!("refs/heads/yunta-bundle-{}-{seq}", std::process::id());
+        self.run(repo, &["update-ref", &tmp_ref, &resolved])?;
+        let bundle_res = self.run(repo, &["bundle", "create", &dest, &tmp_ref]);
+        // best-effort: always clean up the temporary bundle export ref.
+        let _ = self.run(repo, &["update-ref", "-d", &tmp_ref]);
+        bundle_res?;
+        Ok(())
+    }
+
+    /// Exports an incremental git bundle containing commits in `base_sha..head_rev`.
+    /// Returns `Ok(false)` when `base_sha` and `head_rev` resolve to the same commit
+    /// (nothing new to bundle), or `Ok(true)` when the bundle was written.
+    pub fn create_incremental_bundle(
+        &self,
+        repo: &Path,
+        base_sha: &str,
+        head_rev: &str,
+        bundle_path: &Path,
+    ) -> Result<bool, WorkspaceError> {
+        validate_git_rev_arg(base_sha)?;
+        validate_git_rev_arg(head_rev)?;
+        let base_full = self.rev_parse(repo, base_sha)?;
+        let head_full = self.rev_parse(repo, head_rev)?;
+        if base_full == head_full {
+            return Ok(false);
+        }
+        if let Some(parent) = bundle_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let dest = bundle_path.to_string_lossy().into_owned();
+        if head_rev == "HEAD" || head_rev.starts_with("refs/") {
+            let range = format!("{base_full}..{head_rev}");
+            self.run(repo, &["bundle", "create", &dest, &range])?;
+            return Ok(true);
+        }
+        let seq = BUNDLE_REF_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_ref = format!("refs/heads/yunta-inc-{}-{seq}", std::process::id());
+        self.run(repo, &["update-ref", &tmp_ref, &head_full])?;
+        let range = format!("{base_full}..{tmp_ref}");
+        let bundle_res = self.run(repo, &["bundle", "create", &dest, &range]);
+        // best-effort: always clean up the temporary incremental bundle ref.
+        let _ = self.run(repo, &["update-ref", "-d", &tmp_ref]);
+        bundle_res?;
+        Ok(true)
+    }
+
+    /// Clones a standalone git bundle file into a fresh checkout directory `dest`.
+    pub fn clone_from_bundle(&self, bundle_path: &Path, dest: &Path) -> Result<(), WorkspaceError> {
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let src = bundle_path.to_string_lossy().into_owned();
+        let dst = dest.to_string_lossy().into_owned();
+        self.run(parent, &["clone", "--quiet", &src, &dst])?;
+        Ok(())
+    }
+
+    /// Fetches `refspec` from a git bundle into an existing checkout `repo`.
+    pub fn fetch_bundle(
+        &self,
+        repo: &Path,
+        bundle_path: &Path,
+        refspec: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_git_rev_arg(refspec)?;
+        let src = bundle_path.to_string_lossy().into_owned();
+        self.run(repo, &["fetch", "--quiet", &src, refspec])?;
+        Ok(())
+    }
+
+    /// Captures tracked working-tree modifications relative to `HEAD` as raw binary-safe diff bytes.
+    pub fn diff_tracked(&self, repo: &Path) -> Result<Vec<u8>, WorkspaceError> {
+        let out = self.run(repo, &["diff", "--binary", "HEAD"])?;
+        Ok(out.stdout.into_bytes())
+    }
+
+    /// Applies a binary-safe unified diff patch file onto `repo`.
+    pub fn apply_patch(&self, repo: &Path, patch_path: &Path) -> Result<(), WorkspaceError> {
+        let meta = std::fs::metadata(patch_path)?;
+        if meta.len() == 0 {
+            return Ok(());
+        }
+        let patch = patch_path.to_string_lossy().into_owned();
+        self.run(repo, &["apply", "--binary", "--whitespace=nowarn", &patch])?;
+        Ok(())
+    }
+
+    /// Lists strictly non-ignored untracked repository-relative file paths using NUL delimiters
+    /// (`git ls-files --others --exclude-standard -z`).
+    pub fn untracked_non_ignored(&self, repo: &Path) -> Result<Vec<String>, WorkspaceError> {
+        let out = self.run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+        let mut paths: Vec<String> = out
+            .stdout
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
     }
 
     /// Lists modified and untracked relative file paths in `tree` using NUL-delimited
@@ -649,4 +782,66 @@ fn count_files(path: &Path) -> usize {
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .count()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_bundle_succeeds_and_is_strictly_smaller_than_full_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = HermeticGit::new(tmp.path().join("scratch")).unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git.run(&repo, &["init", "-b", "main"]).unwrap();
+
+        // Seed a large incompressible base file so full bundle >> incremental bundle.
+        let mut base_blob = Vec::with_capacity(128 * 1024);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..(128 * 1024) {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            base_blob.push((x >> 33) as u8);
+        }
+        std::fs::write(repo.join("base.bin"), &base_blob).unwrap();
+        git.commit_all(&repo, "base").unwrap();
+        let base_sha = git.rev_parse(&repo, "HEAD").unwrap();
+
+        // No new commits -> Ok(false).
+        let empty_inc = tmp.path().join("empty.bundle");
+        assert!(!git
+            .create_incremental_bundle(&repo, &base_sha, "HEAD", &empty_inc)
+            .unwrap());
+
+        // Small incremental commit -> Ok(true), strictly smaller than full bundle, and fetchable.
+        std::fs::write(repo.join("delta.txt"), "tiny change\n").unwrap();
+        git.commit_all(&repo, "delta").unwrap();
+
+        let full_path = tmp.path().join("full.bundle");
+        let inc_path = tmp.path().join("inc.bundle");
+        git.create_bundle(&repo, "HEAD", &full_path).unwrap();
+        assert!(git
+            .create_incremental_bundle(&repo, &base_sha, "HEAD", &inc_path)
+            .unwrap());
+
+        let full_len = std::fs::metadata(&full_path).unwrap().len();
+        let inc_len = std::fs::metadata(&inc_path).unwrap().len();
+        assert!(
+            inc_len < full_len / 4,
+            "incremental bundle ({inc_len} B) should be much smaller than full bundle ({full_len} B)"
+        );
+
+        // Also test cloning base + fetching incremental bundle.
+        let base_bundle = tmp.path().join("base.bundle");
+        git.create_bundle(&repo, &base_sha, &base_bundle).unwrap();
+        let clone_dir = tmp.path().join("clone");
+        git.clone_from_bundle(&base_bundle, &clone_dir).unwrap();
+        git.fetch_bundle(&clone_dir, &inc_path, "HEAD").unwrap();
+        git.reset_hard(&clone_dir, "FETCH_HEAD").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(clone_dir.join("delta.txt")).unwrap(),
+            "tiny change\n"
+        );
+    }
 }

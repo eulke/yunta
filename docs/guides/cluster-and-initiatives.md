@@ -9,11 +9,21 @@ Yunta scales horizontally across a pool of isolated execution workers coordinate
 
 ## Standalone `yunta-worker` and `lease_epoch` fencing
 
-`yunta-worker` is a standalone Unix execution binary linking `yunta-exec` without linking `yunta-store`, `yunta-forge`, or `yunta-engine`:
+`yunta-worker` is a continuous standalone Unix execution daemon linking `yunta-exec` without linking `yunta-store`, `yunta-forge`, or `yunta-engine`:
 
-- **Strict credential separation**: workers hold zero database credentials, zero forge tokens, and zero external RAG tokens. Private source bundles and evidence blobs move through time-bounded presigned `BlobStore` URLs.
-- **Monotonic `lease_epoch` fencing**: every `worker.claim` increments `lease_epoch` in `worker_leases`. Every `worker.append_events` and `worker.release` call carries `(run_id, lease_epoch)` and fails immediately with `conflict/stale_lease` if a killed or partitioned worker attempts to write after failover.
-- **Filtered bounded checkpoints**: portable checkpoints exclude `workspace.warm` paths and `.git`, enforce the 32 MiB compressed cap (`limits.checkpoint_size`), and allow surviving workers to resume cleanly after `worker_lost` with a consistent recovery banner across Web, TUI, and Desktop.
+- **Continuous daemon loop**: registers with exponential reconnect backoff, maintains periodic `worker.heartbeat` liveness while polling `worker.claim` with WFQ, fetches read-only repository git bundles and prior checkpoints over presigned `blob.presign_get` URLs, runs steps inside OS confinement, streams `worker.voice_stream` output, and checkpoints and parks cleanly on `SIGTERM`/`SIGINT` or preemption.
+- **Strict credential separation**: workers hold zero database credentials, zero forge tokens, and zero external RAG tokens. `blob.presign_get` enforces that every requested digest is scoped to the worker's actively leased `run_id`.
+- **Monotonic `lease_epoch` fencing**: every `worker.claim` increments `lease_epoch` in `worker_leases`. Every `worker.append_events`, `worker.voice_stream`, `worker.control_stream`, and `worker.release` call carries `(run_id, lease_epoch)` and fails immediately with `conflict/stale_lease` if a killed or partitioned worker attempts to write after failover.
+- **Filtered bounded checkpoints**: portable checkpoints bundle commits, tracked diffs, and filtered non-ignored untracked files (excluding `workspace.warm` paths and `.git`), enforce the 32 MiB compressed cap (`limits.checkpoint_size`), and allow surviving workers to resume cleanly after `worker_lost` with a consistent recovery banner across Web, TUI, and Desktop.
+
+```bash
+yunta-worker \
+  --server https://cp.internal:8443 \
+  --token "$YUNTA_WORKER_TOKEN" \
+  --pool linux-default \
+  --max-slots 4 \
+  --heartbeat-secs 5
+```
 
 ## Kubernetes ephemeral environments
 

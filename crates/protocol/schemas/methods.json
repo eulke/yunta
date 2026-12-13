@@ -12951,6 +12951,12 @@
                   "kind": {
                     "const": "checkpoint_saved",
                     "type": "string"
+                  },
+                  "refs": {
+                    "items": {
+                      "$ref": "#/$defs/Digest"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [
@@ -29014,26 +29020,96 @@
           }
         },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Internal parameters for `worker.claim`.",
+        "description": "Internal parameters for `worker.claim`.\n\nWhen `run_id` is omitted, the Control Plane selects the next queued run for `pool`\n(or the worker's advertised pool) using Weighted Fair Queuing.",
         "properties": {
+          "pool": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "run_id": {
-            "$ref": "#/$defs/RunId"
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "worker_id": {
             "type": "string"
           }
         },
         "required": [
-          "run_id",
           "worker_id"
         ],
         "title": "WorkerClaimParams",
         "type": "object"
       },
       "result_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "WorkerWorkSpec": {
+            "description": "Execution specification dispatched to a standalone `yunta-worker` for a leased run.",
+            "properties": {
+              "command": {
+                "type": "string"
+              },
+              "has_network_or_secrets": {
+                "default": false,
+                "type": "boolean"
+              },
+              "repeatable": {
+                "default": false,
+                "type": "boolean"
+              },
+              "timeout_secs": {
+                "default": null,
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "warm_paths": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "command"
+            ],
+            "type": "object"
+          }
+        },
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "description": "Fenced worker lease persisted in `worker_leases`.",
+        "description": "Internal result for `worker.claim`, flattening [`WorkerLeaseRecord`] with optional\nsource bundle, checkpoint recovery digest, and work execution payload.",
         "properties": {
+          "base_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkpoint_digest": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Digest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "lease_epoch": {
             "format": "uint64",
             "minimum": 0,
@@ -29041,6 +29117,26 @@
           },
           "run_id": {
             "type": "string"
+          },
+          "source_bundle_digest": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/Digest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "work_spec": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkerWorkSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "worker_id": {
             "type": "string"
@@ -29051,7 +29147,142 @@
           "worker_id",
           "lease_epoch"
         ],
-        "title": "WorkerLeaseRecord",
+        "title": "WorkerClaimResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "worker.heartbeat",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `worker.heartbeat` updating liveness and checking active lease fencing.",
+        "properties": {
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "title": "WorkerHeartbeatParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "WorkerControlSignal": {
+            "description": "Control-plane directive delivered over `worker.heartbeat` or `worker.control_stream`.",
+            "oneOf": [
+              {
+                "description": "Forward a person's steer text into the active worker session.",
+                "properties": {
+                  "kind": {
+                    "const": "steer",
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Interrupt the in-flight worker turn immediately.",
+                "properties": {
+                  "kind": {
+                    "const": "interrupt",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Request a graceful checkpoint and lease release at the next turn boundary.",
+                "properties": {
+                  "kind": {
+                    "const": "park_at_turn_boundary",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal result for `worker.heartbeat`.",
+        "properties": {
+          "control_signals": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/WorkerControlSignal"
+            },
+            "type": "array"
+          },
+          "lease_valid": {
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "server_time_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "server_time_ms",
+          "lease_valid"
+        ],
+        "title": "WorkerHeartbeatResult",
         "type": "object"
       }
     },
@@ -30922,6 +31153,12 @@
                   "kind": {
                     "const": "checkpoint_saved",
                     "type": "string"
+                  },
+                  "refs": {
+                    "items": {
+                      "$ref": "#/$defs/Digest"
+                    },
+                    "type": "array"
                   }
                 },
                 "required": [
@@ -33090,6 +33327,219 @@
       }
     },
     {
+      "method": "worker.voice_stream",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          },
+          "SessionId": {
+            "description": "Unique ULID identifier of an agent session.",
+            "type": "string"
+          },
+          "VoiceMessage": {
+            "description": "Ephemeral voice or tool-activity frame emitted on `run:<id>/voice`.",
+            "properties": {
+              "kind": {
+                "type": "string"
+              },
+              "run_id": {
+                "$ref": "#/$defs/RunId"
+              },
+              "seq": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "session_id": {
+                "$ref": "#/$defs/SessionId"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "run_id",
+              "session_id",
+              "seq",
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `worker.voice_stream` fenced by `(run_id, lease_epoch)`.",
+        "properties": {
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "message": {
+            "$ref": "#/$defs/VoiceMessage"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "worker_id",
+          "lease_epoch",
+          "message"
+        ],
+        "title": "WorkerVoiceStreamParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Simple acknowledgment object returned by mutation methods.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "worker.control_stream",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `worker.control_stream` polling steer/interrupt/preempt signals.",
+        "properties": {
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "$ref": "#/$defs/RunId"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "run_id",
+          "worker_id",
+          "lease_epoch"
+        ],
+        "title": "WorkerControlStreamParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$defs": {
+          "WorkerControlSignal": {
+            "description": "Control-plane directive delivered over `worker.heartbeat` or `worker.control_stream`.",
+            "oneOf": [
+              {
+                "description": "Forward a person's steer text into the active worker session.",
+                "properties": {
+                  "kind": {
+                    "const": "steer",
+                    "type": "string"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "text"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Interrupt the in-flight worker turn immediately.",
+                "properties": {
+                  "kind": {
+                    "const": "interrupt",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "description": "Request a graceful checkpoint and lease release at the next turn boundary.",
+                "properties": {
+                  "kind": {
+                    "const": "park_at_turn_boundary",
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal result for `worker.control_stream`.",
+        "properties": {
+          "signals": {
+            "default": [],
+            "items": {
+              "$ref": "#/$defs/WorkerControlSignal"
+            },
+            "type": "array"
+          }
+        },
+        "title": "WorkerControlStreamResult",
+        "type": "object"
+      }
+    },
+    {
       "method": "worker.release",
       "mcp_tool": null,
       "internal": true,
@@ -33153,6 +33603,204 @@
           "ok"
         ],
         "title": "AckResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "blob.presign_put",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `blob.presign_put` requesting a short-lived signed upload URL.",
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_bytes": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ttl_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "digest",
+          "max_bytes"
+        ],
+        "title": "BlobPresignPutParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal result for `blob.presign_put` and `blob.presign_get`.",
+        "properties": {
+          "expires_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "method": {
+            "type": "string"
+          },
+          "object_key": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url",
+          "object_key",
+          "expires_at_ms"
+        ],
+        "title": "BlobPresignResult",
+        "type": "object"
+      }
+    },
+    {
+      "method": "blob.presign_get",
+      "mcp_tool": null,
+      "internal": true,
+      "min_role": "admin",
+      "errors": [
+        "invalid",
+        "not_found",
+        "conflict",
+        "refused",
+        "forbidden"
+      ],
+      "params_schema": {
+        "$defs": {
+          "Digest": {
+            "description": "Content-addressed SHA-256 object digest (`sha256:<64 hex>`).",
+            "type": "string"
+          },
+          "RunId": {
+            "description": "Unique ULID identifier of a workflow run.",
+            "type": "string"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal parameters for `blob.presign_get` requesting a short-lived signed download URL.",
+        "properties": {
+          "digest": {
+            "$ref": "#/$defs/Digest"
+          },
+          "lease_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ttl_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "digest"
+        ],
+        "title": "BlobPresignGetParams",
+        "type": "object"
+      },
+      "result_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "description": "Internal result for `blob.presign_put` and `blob.presign_get`.",
+        "properties": {
+          "expires_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "method": {
+            "type": "string"
+          },
+          "object_key": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "url",
+          "object_key",
+          "expires_at_ms"
+        ],
+        "title": "BlobPresignResult",
         "type": "object"
       }
     }

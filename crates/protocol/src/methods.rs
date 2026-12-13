@@ -11,7 +11,7 @@ use yunta_domain::cluster::{
 };
 use yunta_domain::document::{KnowledgePin, Part, Passage, Receipt, RejudgmentReceipt};
 use yunta_domain::event::{Event, EventBody, Surface};
-use yunta_domain::id::{DecisionId, GateId, OptionId, RunId, RunnerName, SessionId};
+use yunta_domain::id::{DecisionId, Digest, GateId, OptionId, RunId, RunnerName, SessionId};
 use yunta_domain::ingestion::{AdoptionLevel, WorkItemEnvelope};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::knowledge::{CompiledKnowledge, KnowledgeSourceSpec};
@@ -116,14 +116,20 @@ impl Role {
                     | Method::SessionInterrupt
                     | Method::TokenCreate
                     | Method::IngestionSubmit
+                    | Method::BlobPresignPut
             ),
             Self::Worker => matches!(
                 method,
                 Method::DaemonStatus
                     | Method::WorkerRegister
                     | Method::WorkerClaim
+                    | Method::WorkerHeartbeat
                     | Method::WorkerAppendEvents
+                    | Method::WorkerVoiceStream
+                    | Method::WorkerControlStream
                     | Method::WorkerRelease
+                    | Method::BlobPresignPut
+                    | Method::BlobPresignGet
             ),
             Self::Deployer => matches!(method, Method::DaemonStatus | Method::DeploymentStatus),
         }
@@ -373,15 +379,25 @@ pub enum Method {
     #[serde(rename = "deployment.status")]
     DeploymentStatus,
 
-    // Internal worker pool RPCs (never exposed as CLI/MCP tools)
+    // Internal worker pool & presigned blob RPCs (never exposed as CLI/MCP tools)
     #[serde(rename = "worker.register")]
     WorkerRegister,
     #[serde(rename = "worker.claim")]
     WorkerClaim,
+    #[serde(rename = "worker.heartbeat")]
+    WorkerHeartbeat,
     #[serde(rename = "worker.append_events")]
     WorkerAppendEvents,
+    #[serde(rename = "worker.voice_stream")]
+    WorkerVoiceStream,
+    #[serde(rename = "worker.control_stream")]
+    WorkerControlStream,
     #[serde(rename = "worker.release")]
     WorkerRelease,
+    #[serde(rename = "blob.presign_put")]
+    BlobPresignPut,
+    #[serde(rename = "blob.presign_get")]
+    BlobPresignGet,
 }
 
 impl Method {
@@ -490,8 +506,13 @@ impl Method {
         Self::DeploymentStatus,
         Self::WorkerRegister,
         Self::WorkerClaim,
+        Self::WorkerHeartbeat,
         Self::WorkerAppendEvents,
+        Self::WorkerVoiceStream,
+        Self::WorkerControlStream,
         Self::WorkerRelease,
+        Self::BlobPresignPut,
+        Self::BlobPresignGet,
     ];
 
     /// Resolves a wire method name (`"run.start"`, etc.) to its closed [`Method`].
@@ -606,8 +627,13 @@ impl Method {
             Self::DeploymentStatus => "deployment.status",
             Self::WorkerRegister => "worker.register",
             Self::WorkerClaim => "worker.claim",
+            Self::WorkerHeartbeat => "worker.heartbeat",
             Self::WorkerAppendEvents => "worker.append_events",
+            Self::WorkerVoiceStream => "worker.voice_stream",
+            Self::WorkerControlStream => "worker.control_stream",
             Self::WorkerRelease => "worker.release",
+            Self::BlobPresignPut => "blob.presign_put",
+            Self::BlobPresignGet => "blob.presign_get",
         }
     }
 
@@ -625,8 +651,13 @@ impl Method {
                 | Self::Unsubscribe
                 | Self::WorkerRegister
                 | Self::WorkerClaim
+                | Self::WorkerHeartbeat
                 | Self::WorkerAppendEvents
+                | Self::WorkerVoiceStream
+                | Self::WorkerControlStream
                 | Self::WorkerRelease
+                | Self::BlobPresignPut
+                | Self::BlobPresignGet
         )
     }
 
@@ -738,8 +769,13 @@ impl Method {
             | Self::DeploymentStatus
             | Self::WorkerRegister
             | Self::WorkerClaim
+            | Self::WorkerHeartbeat
             | Self::WorkerAppendEvents
-            | Self::WorkerRelease => Role::Admin,
+            | Self::WorkerVoiceStream
+            | Self::WorkerControlStream
+            | Self::WorkerRelease
+            | Self::BlobPresignPut
+            | Self::BlobPresignGet => Role::Admin,
         }
     }
 }
@@ -1415,15 +1451,35 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         ),
         Method::WorkerClaim => (
             schema_val::<WorkerClaimParams>(),
-            schema_val::<WorkerLeaseRecord>(),
+            schema_val::<WorkerClaimResult>(),
+        ),
+        Method::WorkerHeartbeat => (
+            schema_val::<WorkerHeartbeatParams>(),
+            schema_val::<WorkerHeartbeatResult>(),
         ),
         Method::WorkerAppendEvents => (
             schema_val::<WorkerAppendEventsParams>(),
             schema_val::<AckResult>(),
         ),
+        Method::WorkerVoiceStream => (
+            schema_val::<WorkerVoiceStreamParams>(),
+            schema_val::<AckResult>(),
+        ),
+        Method::WorkerControlStream => (
+            schema_val::<WorkerControlStreamParams>(),
+            schema_val::<WorkerControlStreamResult>(),
+        ),
         Method::WorkerRelease => (
             schema_val::<WorkerReleaseParams>(),
             schema_val::<AckResult>(),
+        ),
+        Method::BlobPresignPut => (
+            schema_val::<BlobPresignPutParams>(),
+            schema_val::<BlobPresignResult>(),
+        ),
+        Method::BlobPresignGet => (
+            schema_val::<BlobPresignGetParams>(),
+            schema_val::<BlobPresignResult>(),
         ),
     }
 }
@@ -2032,10 +2088,52 @@ pub struct WorkerRegisterParams {
 }
 
 /// Internal parameters for `worker.claim`.
+///
+/// When `run_id` is omitted, the Control Plane selects the next queued run for `pool`
+/// (or the worker's advertised pool) using Weighted Fair Queuing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerClaimParams {
-    pub run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
     pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+}
+
+/// Internal result for `worker.claim`, flattening [`WorkerLeaseRecord`] with optional
+/// source bundle, checkpoint recovery digest, and work execution payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerClaimResult {
+    #[serde(flatten)]
+    pub lease: WorkerLeaseRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_bundle_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_digest: Option<Digest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_spec: Option<yunta_domain::cluster::WorkerWorkSpec>,
+}
+
+/// Internal parameters for `worker.heartbeat` updating liveness and checking active lease fencing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerHeartbeatParams {
+    pub worker_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+}
+
+/// Internal result for `worker.heartbeat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerHeartbeatResult {
+    pub ok: bool,
+    pub server_time_ms: i64,
+    pub lease_valid: bool,
+    #[serde(default)]
+    pub control_signals: Vec<yunta_domain::cluster::WorkerControlSignal>,
 }
 
 /// Internal parameters for `worker.append_events` fenced by `(run_id, lease_epoch)`.
@@ -2047,6 +2145,30 @@ pub struct WorkerAppendEventsParams {
     pub bodies: Vec<EventBody>,
 }
 
+/// Internal parameters for `worker.voice_stream` fenced by `(run_id, lease_epoch)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerVoiceStreamParams {
+    pub run_id: RunId,
+    pub worker_id: String,
+    pub lease_epoch: u64,
+    pub message: crate::views::VoiceMessage,
+}
+
+/// Internal parameters for `worker.control_stream` polling steer/interrupt/preempt signals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerControlStreamParams {
+    pub run_id: RunId,
+    pub worker_id: String,
+    pub lease_epoch: u64,
+}
+
+/// Internal result for `worker.control_stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerControlStreamResult {
+    #[serde(default)]
+    pub signals: Vec<yunta_domain::cluster::WorkerControlSignal>,
+}
+
 /// Internal parameters for `worker.release` fenced by `(run_id, lease_epoch)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerReleaseParams {
@@ -2054,6 +2176,44 @@ pub struct WorkerReleaseParams {
     pub worker_id: String,
     pub lease_epoch: u64,
     pub reason: String,
+}
+
+/// Internal parameters for `blob.presign_put` requesting a short-lived signed upload URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlobPresignPutParams {
+    pub digest: Digest,
+    pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Internal parameters for `blob.presign_get` requesting a short-lived signed download URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlobPresignGetParams {
+    pub digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Internal result for `blob.presign_put` and `blob.presign_get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlobPresignResult {
+    pub method: String,
+    pub url: String,
+    pub object_key: String,
+    pub expires_at_ms: i64,
 }
 
 #[cfg(test)]
