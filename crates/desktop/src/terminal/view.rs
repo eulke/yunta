@@ -109,18 +109,19 @@ impl TerminalPane {
 
     /// Ensures a live Unix PTY exists when the dock is open on a local worktree, or tears it
     /// down when switching to a remote server.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     pub fn sync_worktree_if_open(&mut self, cx: &mut Context<Self>) {
-        let (is_open, is_remote, is_preview, worktree) = {
-            let s = self.store.read(cx);
-            (
-                s.bottom_dock_open,
-                s.active_daemon.is_remote,
-                s.active_daemon.is_preview,
-                s.active_local_worktree(),
-            )
-        };
         #[cfg(unix)]
         {
+            let (is_open, is_remote, is_preview, worktree) = {
+                let s = self.store.read(cx);
+                (
+                    s.bottom_dock_open,
+                    s.active_daemon.is_remote,
+                    s.active_daemon.is_preview,
+                    s.active_local_worktree(),
+                )
+            };
             if is_remote || !is_open {
                 if is_remote {
                     self.stop_session();
@@ -145,10 +146,6 @@ impl TerminalPane {
             if needs_spawn {
                 self.start_in_dir(dir, cx);
             }
-        }
-        #[cfg(not(unix))]
-        {
-            drop((is_open, is_remote, is_preview, worktree));
         }
     }
 
@@ -478,6 +475,7 @@ impl TerminalPane {
 }
 
 impl Render for TerminalPane {
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (theme, is_remote, maximized, active_label, dock_h, left_w, right_w) = {
             let s = self.store.read(cx);
@@ -525,8 +523,6 @@ impl Render for TerminalPane {
             let target_cols = (avail_w / cell_w).floor().clamp(20.0, 400.0) as u16;
             self.apply_grid_dimensions(target_rows, target_cols);
         }
-        #[cfg(not(unix))]
-        drop((window, dock_h, left_w, right_w));
 
         let shell_title = {
             #[cfg(unix)]
@@ -594,11 +590,11 @@ impl Render for TerminalPane {
                                 .text_size(theme.scaled(11.5))
                                 .text_color(theme.ink_muted())
                                 .child("Restart")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|_this, _, _, _cx| {
                                     #[cfg(unix)]
                                     {
                                         let dir = {
-                                            let s = this.store.read(cx);
+                                            let s = _this.store.read(_cx);
                                             if s.active_daemon.is_preview {
                                                 s.active_local_worktree()
                                                     .or_else(|| std::env::current_dir().ok())
@@ -607,11 +603,9 @@ impl Render for TerminalPane {
                                             }
                                         };
                                         if let Some(dir) = dir {
-                                            this.start_in_dir(dir, cx);
+                                            _this.start_in_dir(dir, _cx);
                                         }
                                     }
-                                    #[cfg(not(unix))]
-                                    drop((this, cx));
                                 })),
                         )
                     })
