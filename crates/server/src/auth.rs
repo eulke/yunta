@@ -10,8 +10,8 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     Method, Role, TokenCreateParams, TokenCreatedView, TokenPurpose, TokenView,
 };
+use yunta_store::backend::ControlStore;
 use yunta_store::server_state::PersistedTokenRow;
-use yunta_store::sqlite::SqliteStore;
 
 /// Single-use local `web` token lifetime in milliseconds (`60` seconds).
 pub const WEB_TOKEN_TTL_MS: i64 = 60_000;
@@ -76,10 +76,10 @@ struct StoredToken {
 }
 
 /// SHA-256 hashed token registry with one-time `web`/`gate_link` token support,
-/// backed durably by SQLite when constructed via [`Self::with_store`].
+/// backed durably by a [`ControlStore`] when constructed via [`Self::with_store`].
 #[derive(Default)]
 pub struct TokenStore {
-    store: Option<Arc<Mutex<SqliteStore>>>,
+    store: Option<Arc<ControlStore>>,
     inner: Mutex<TokenStoreInner>,
 }
 
@@ -96,14 +96,10 @@ impl TokenStore {
         Self::default()
     }
 
-    /// Creates a SQLite-backed token store seeded from persisted tokens and sequence numbers.
-    pub fn with_store(store: Arc<Mutex<SqliteStore>>) -> Result<Self, ProtocolError> {
-        let (max_seq, persisted_rows) = {
-            let db = store.lock().map_err(|_| lock_err())?;
-            let max_seq = db.max_token_seq().map_err(store_err)?;
-            let rows = db.list_tokens().map_err(store_err)?;
-            (max_seq, rows)
-        };
+    /// Creates a store-backed token registry seeded from persisted tokens and sequence numbers.
+    pub fn with_store(store: Arc<ControlStore>) -> Result<Self, ProtocolError> {
+        let max_seq = store.max_token_seq().map_err(store_err)?;
+        let persisted_rows = store.list_tokens().map_err(store_err)?;
         let mut tokens = BTreeMap::new();
         for row in persisted_rows {
             let entry = stored_token_from_row(row);
@@ -131,63 +127,83 @@ impl TokenStore {
         params: &TokenCreateParams,
         local_person: bool,
     ) -> Result<TokenCreatedView, ProtocolError> {
+        /// Maximum retry attempts when allocating a sequential token ID across concurrent
+        /// stateless Control Plane pods sharing one PostgreSQL database.
+        const MAX_TOKEN_INSERT_ATTEMPTS: usize = 8;
+
         let mut guard = self.inner.lock().map_err(|_| lock_err())?;
-        let entropy = csprng_hex()?;
-        guard.next_id = guard.next_id.saturating_add(1);
-        let id = format!("tok-{}", guard.next_id);
-        let secret = format!("ytk_{id}_{entropy}");
-        let hash_hex = sha256_hex(secret.as_bytes());
-        let view = TokenView {
-            id: id.clone(),
-            name: params.name.clone(),
-            role: params.role,
-            project: params.project.clone(),
-            purpose: params.purpose,
-            revoked: false,
-            expires_at_ms: params.expires_at_ms,
-        };
-        if let Some(ref db) = self.store {
-            let row = PersistedTokenRow {
+        for attempt in 0..MAX_TOKEN_INSERT_ATTEMPTS {
+            if let Some(ref db) = self.store {
+                if let Ok(remote_max) = db.max_token_seq() {
+                    guard.next_id = guard.next_id.max(remote_max);
+                }
+            }
+            let entropy = csprng_hex()?;
+            guard.next_id = guard.next_id.saturating_add(1);
+            let id = format!("tok-{}", guard.next_id);
+            let secret = format!("ytk_{id}_{entropy}");
+            let hash_hex = sha256_hex(secret.as_bytes());
+            let view = TokenView {
                 id: id.clone(),
                 name: params.name.clone(),
-                hash_hex: hash_hex.clone(),
-                role: role_name(params.role).to_string(),
+                role: params.role,
                 project: params.project.clone(),
-                purpose: purpose_name(params.purpose).to_string(),
+                purpose: params.purpose,
                 revoked: false,
-                used_once: false,
-                local_person,
                 expires_at_ms: params.expires_at_ms,
             };
-            db.lock()
-                .map_err(|_| lock_err())?
-                .insert_token(&row)
-                .map_err(store_err)?;
+            if let Some(ref db) = self.store {
+                let row = PersistedTokenRow {
+                    id: id.clone(),
+                    name: params.name.clone(),
+                    hash_hex: hash_hex.clone(),
+                    role: role_name(params.role).to_string(),
+                    project: params.project.clone(),
+                    purpose: purpose_name(params.purpose).to_string(),
+                    revoked: false,
+                    used_once: false,
+                    local_person,
+                    expires_at_ms: params.expires_at_ms,
+                };
+                if let Err(err) = db.insert_token(&row) {
+                    let msg = err.to_string();
+                    let is_pk_collision = msg.contains("23505")
+                        || msg.contains("duplicate key")
+                        || msg.contains("tokens_pkey")
+                        || msg.contains("UNIQUE constraint");
+                    if is_pk_collision && attempt + 1 < MAX_TOKEN_INSERT_ATTEMPTS {
+                        continue;
+                    }
+                    return Err(store_err(err));
+                }
+            }
+            guard.tokens.insert(
+                id,
+                StoredToken {
+                    hash_hex,
+                    view: view.clone(),
+                    used_once: false,
+                    local_person,
+                },
+            );
+            return Ok(TokenCreatedView {
+                token: secret,
+                meta: view,
+                web_url: None,
+            });
         }
-        guard.tokens.insert(
-            id,
-            StoredToken {
-                hash_hex,
-                view: view.clone(),
-                used_once: false,
-                local_person,
-            },
-        );
-        Ok(TokenCreatedView {
-            token: secret,
-            meta: view,
-            web_url: None,
-        })
+        Err(ProtocolError::new(
+            ErrorCode::Conflict,
+            Some("token_id_conflict"),
+            "failed to allocate unique token id after retries",
+        ))
     }
 
     /// Returns `true` when at least one unredeemed, non-revoked, unexpired `TokenPurpose::Web` token exists.
     #[must_use]
     pub fn has_pending_web_tokens(&self, now_ms: i64) -> bool {
         if let Some(ref db) = self.store {
-            let Ok(guard) = db.lock() else {
-                return true;
-            };
-            let Ok(rows) = guard.list_tokens() else {
+            let Ok(rows) = db.list_tokens() else {
                 return true;
             };
             return rows.iter().any(|r| {
@@ -211,11 +227,7 @@ impl TokenStore {
     /// Lists public token metadata (never includes raw secrets).
     pub fn list(&self) -> Result<Vec<TokenView>, ProtocolError> {
         if let Some(ref db) = self.store {
-            let rows = db
-                .lock()
-                .map_err(|_| lock_err())?
-                .list_tokens()
-                .map_err(store_err)?;
+            let rows = db.list_tokens().map_err(store_err)?;
             return Ok(rows.into_iter().map(token_view_from_row).collect());
         }
         let guard = self.inner.lock().map_err(|_| lock_err())?;
@@ -225,11 +237,7 @@ impl TokenStore {
     /// Revokes a token by id.
     pub fn revoke(&self, id: &str) -> Result<(), ProtocolError> {
         if let Some(ref db) = self.store {
-            let changed = db
-                .lock()
-                .map_err(|_| lock_err())?
-                .revoke_token(id)
-                .map_err(store_err)?;
+            let changed = db.revoke_token(id).map_err(store_err)?;
             if !changed {
                 return Err(ProtocolError::not_found("token", id));
             }
@@ -294,8 +302,7 @@ impl TokenStore {
     ) -> Result<AuthContext, ProtocolError> {
         let hash = sha256_hex(raw_token.as_bytes());
         if let Some(ref db) = self.store {
-            let db_guard = db.lock().map_err(|_| lock_err())?;
-            let Some(row) = db_guard.find_token_by_hash(&hash).map_err(store_err)? else {
+            let Some(row) = db.find_token_by_hash(&hash).map_err(store_err)? else {
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("invalid_token"),
@@ -311,10 +318,7 @@ impl TokenStore {
                 ));
             }
             check_token_active(&entry, now_ms)?;
-            if !db_guard
-                .mark_token_used_once(&entry.view.id)
-                .map_err(store_err)?
-            {
+            if !db.mark_token_used_once(&entry.view.id).map_err(store_err)? {
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("token_spent"),
@@ -376,8 +380,7 @@ impl TokenStore {
     ) -> Result<AuthContext, ProtocolError> {
         let hash = sha256_hex(raw_token.as_bytes());
         if let Some(ref db) = self.store {
-            let db_guard = db.lock().map_err(|_| lock_err())?;
-            let Some(row) = db_guard.find_token_by_hash(&hash).map_err(store_err)? else {
+            let Some(row) = db.find_token_by_hash(&hash).map_err(store_err)? else {
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("invalid_token"),
@@ -386,10 +389,7 @@ impl TokenStore {
             };
             let entry = stored_token_from_row(row);
             validate_web_login_entry(&entry, now_ms, require_local)?;
-            if !db_guard
-                .mark_token_used_once(&entry.view.id)
-                .map_err(store_err)?
-            {
+            if !db.mark_token_used_once(&entry.view.id).map_err(store_err)? {
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthenticated,
                     Some("token_spent"),
@@ -440,26 +440,18 @@ impl TokenStore {
     }
 
     fn lookup_by_hash(&self, hash_hex: &str) -> Result<Option<StoredToken>, ProtocolError> {
-        {
-            let guard = self.inner.lock().map_err(|_| lock_err())?;
-            if let Some(found) = guard.tokens.values().find(|t| t.hash_hex == hash_hex) {
-                return Ok(Some(found.clone()));
-            }
-        }
         if let Some(ref db) = self.store {
-            let row = db
-                .lock()
-                .map_err(|_| lock_err())?
-                .find_token_by_hash(hash_hex)
-                .map_err(store_err)?;
-            if let Some(entry) = row.map(stored_token_from_row) {
-                if let Ok(mut guard) = self.inner.lock() {
-                    guard.tokens.insert(entry.view.id.clone(), entry.clone());
-                }
-                return Ok(Some(entry));
-            }
+            // Always consult the authoritative store first so revocations committed by
+            // another stateless API pod take effect immediately.
+            let row = db.find_token_by_hash(hash_hex).map_err(store_err)?;
+            return Ok(row.map(stored_token_from_row));
         }
-        Ok(None)
+        let guard = self.inner.lock().map_err(|_| lock_err())?;
+        Ok(guard
+            .tokens
+            .values()
+            .find(|t| t.hash_hex == hash_hex)
+            .cloned())
     }
 }
 

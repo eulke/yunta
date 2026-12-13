@@ -1135,18 +1135,188 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     let forge = build_production_forge(&project_root, &effective_cfg);
     let clock: yunta_engine::engine::Clock =
         Arc::new(|| Timestamp::from_millis(jiff::Timestamp::now().as_millisecond()));
-    let engine = match yunta_engine::engine::Engine::open(
-        project_root,
-        person_dir,
-        data_dir,
-        forge,
-        clock,
-        external_sandbox,
-    ) {
-        Ok(e) => Arc::new(e),
-        Err(err) => {
-            eprintln!("yunta daemon start: failed to open engine: {err}");
-            return ExitCode::from(1);
+
+    let remote_listen = opts.listen.is_some();
+    let postgres_url = opts
+        .postgres_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            remote_listen
+                .then(|| env_non_empty("YUNTA_POSTGRES_URL"))
+                .flatten()
+        });
+    let postgres_schema = opts
+        .postgres_schema
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            remote_listen
+                .then(|| env_non_empty("YUNTA_POSTGRES_SCHEMA"))
+                .flatten()
+        })
+        .unwrap_or_else(|| "public".to_string());
+
+    let read_s3_env = remote_listen || opts.s3_bucket.is_some();
+    let s3_bucket = opts
+        .s3_bucket
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            remote_listen
+                .then(|| env_non_empty("YUNTA_S3_BUCKET"))
+                .flatten()
+        });
+    let s3_endpoint = opts
+        .s3_endpoint
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            read_s3_env
+                .then(|| env_non_empty("YUNTA_S3_ENDPOINT"))
+                .flatten()
+        });
+    let s3_region = opts
+        .s3_region
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            read_s3_env
+                .then(|| env_non_empty("YUNTA_S3_REGION"))
+                .flatten()
+        })
+        .unwrap_or_else(|| "us-east-1".to_string());
+    let s3_access_key = opts
+        .s3_access_key
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            read_s3_env
+                .then(|| env_non_empty("YUNTA_S3_ACCESS_KEY"))
+                .flatten()
+        });
+    let s3_secret_key = opts
+        .s3_secret_key
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            read_s3_env
+                .then(|| env_non_empty("YUNTA_S3_SECRET_KEY"))
+                .flatten()
+        });
+    let s3_path_style = opts.s3_path_style
+        || (read_s3_env
+            && std::env::var("YUNTA_S3_PATH_STYLE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes")));
+
+    let mut storage_secrets: Vec<String> = Vec::new();
+    let engine = if postgres_url.is_some() || s3_bucket.is_some() {
+        let store = if let Some(ref dsn) = postgres_url {
+            let pg_cfg = yunta_store::postgres::PostgresConfig {
+                dsn: dsn.clone(),
+                schema: postgres_schema.clone(),
+                ..yunta_store::postgres::PostgresConfig::default()
+            };
+            if let Some(pw) = pg_cfg.extract_password() {
+                if !pw.is_empty() {
+                    storage_secrets.push(pw);
+                }
+            }
+            match yunta_store::backend::ControlStore::connect_postgres(pg_cfg) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!(
+                        "yunta daemon start: failed to connect PostgreSQL control store: {err}"
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        } else {
+            if let Err(err) = tokio::fs::create_dir_all(&data_dir).await {
+                eprintln!("yunta daemon start: cannot create data directory: {err}");
+                return ExitCode::from(1);
+            }
+            match yunta_store::backend::ControlStore::open_sqlite(data_dir.join("yunta.db")) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("yunta daemon start: failed to open SQLite control store: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        };
+
+        let blobs = if let Some(bucket) = s3_bucket {
+            let Some(endpoint) = s3_endpoint else {
+                eprintln!("yunta daemon start: `--s3-endpoint` (or `YUNTA_S3_ENDPOINT`) is required when `--s3-bucket` is set");
+                return ExitCode::from(2);
+            };
+            let Some(access_key) = s3_access_key else {
+                eprintln!("yunta daemon start: `--s3-access-key` (or `YUNTA_S3_ACCESS_KEY`) is required when `--s3-bucket` is set");
+                return ExitCode::from(2);
+            };
+            let Some(secret_key) = s3_secret_key else {
+                eprintln!("yunta daemon start: `--s3-secret-key` (or `YUNTA_S3_SECRET_KEY`) is required when `--s3-bucket` is set");
+                return ExitCode::from(2);
+            };
+            storage_secrets.push(secret_key.clone());
+            let s3_cfg = yunta_store::s3::S3Config {
+                endpoint,
+                bucket,
+                region: s3_region,
+                access_key,
+                secret_key,
+                session_token: env_non_empty("YUNTA_S3_SESSION_TOKEN"),
+                force_path_style: s3_path_style,
+            };
+            match yunta_store::s3::S3BlobStore::new(s3_cfg) {
+                Ok(s3) => yunta_store::backend::BlobBackend::S3(s3),
+                Err(err) => {
+                    eprintln!("yunta daemon start: invalid S3 blob store configuration: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else {
+            let objects_dir = data_dir.join("objects");
+            match yunta_store::blobs::LocalBlobStore::open(&objects_dir) {
+                Ok(local) => yunta_store::backend::BlobBackend::Local(local),
+                Err(err) => {
+                    eprintln!("yunta daemon start: cannot open local blob store: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        };
+
+        match yunta_engine::engine::Engine::open_with_backends(
+            project_root,
+            person_dir,
+            data_dir,
+            store,
+            blobs,
+            forge,
+            clock,
+            external_sandbox,
+        ) {
+            Ok(e) => Arc::new(e),
+            Err(err) => {
+                eprintln!("yunta daemon start: failed to open engine: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match yunta_engine::engine::Engine::open(
+            project_root,
+            person_dir,
+            data_dir,
+            forge,
+            clock,
+            external_sandbox,
+        ) {
+            Ok(e) => Arc::new(e),
+            Err(err) => {
+                eprintln!("yunta daemon start: failed to open engine: {err}");
+                return ExitCode::from(1);
+            }
         }
     };
     let actor_id = std::env::var("USER").unwrap_or_else(|_| "person".to_string());
@@ -1162,6 +1332,9 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             return ExitCode::from(1);
         }
     };
+    for secret in storage_secrets {
+        dispatcher.register_secret(secret);
+    }
     dispatcher.set_build_info(build_id, exe_path);
 
     let oidc_cfg = if let Some(issuer) = opts.oidc_issuer.clone() {
@@ -1311,16 +1484,6 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         ca_pem: webhook_ca,
         ..yunta_server::outbox::WebhookWorkerConfig::default()
     };
-    let bg_workers = match dispatcher.spawn_background_workers(
-        webhook_cfg,
-        std::time::Duration::from_secs(yunta_server::dispatch::DEFAULT_SCHEDULE_POLL_SECS),
-    ) {
-        Ok(handles) => handles,
-        Err(err) => {
-            eprintln!("yunta daemon start: failed to start background workers: {err}");
-            return ExitCode::from(1);
-        }
-    };
 
     let mut shutdown_rx = dispatcher.subscribe_shutdown();
     let daemon = match LocalDaemon::bind_with_lock(
@@ -1337,9 +1500,6 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         Ok(d) => d,
         Err(err) => {
             dispatcher.request_shutdown();
-            for handle in bg_workers {
-                handle.abort();
-            }
             eprintln!("yunta daemon start: cannot bind socket: {err}");
             return ExitCode::from(1);
         }
@@ -1369,9 +1529,6 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
                             "yunta daemon start: cannot bind remote listener `{addr}`: {err}"
                         );
                         dispatcher.request_shutdown();
-                        for handle in bg_workers {
-                            handle.abort();
-                        }
                         daemon.stop().await;
                         return ExitCode::from(1);
                     }
@@ -1380,9 +1537,6 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
             Err(err) => {
                 eprintln!("yunta daemon start: invalid `--listen` address `{addr_str}`: {err}");
                 dispatcher.request_shutdown();
-                for handle in bg_workers {
-                    handle.abort();
-                }
                 daemon.stop().await;
                 return ExitCode::from(2);
             }
@@ -1391,11 +1545,86 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
         None
     };
 
-    let resume_disp = Arc::clone(&dispatcher);
-    tokio::spawn(async move {
-        // best-effort: auto-resume runs left running across daemon crash or remote restart.
-        let _ = resume_disp.resume_interrupted_runs().await;
-    });
+    // Start cluster runtime (initial PostgreSQL leader election + LISTEN/NOTIFY) BEFORE
+    // spawning leader-gated background webhook/cron workers so Standby pods never fire them.
+    let cluster_runtime = if remote.is_some() || dispatcher.engine().store_arc().is_postgres() {
+        let leader_id = opts
+            .leader_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env_non_empty("YUNTA_LEADER_ID"))
+            .unwrap_or_else(|| {
+                use std::collections::hash_map::RandomState;
+                use std::hash::{BuildHasher, Hasher};
+                let entropy = RandomState::new().build_hasher().finish();
+                let host = env_non_empty("HOSTNAME").unwrap_or_else(|| "node".to_string());
+                format!("cp-{host}-{}-{entropy:08x}", std::process::id())
+            });
+        let internal_url = opts
+            .internal_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env_non_empty("YUNTA_INTERNAL_URL"))
+            .or_else(|| {
+                remote.as_ref().map(|srv| {
+                    let scheme = if srv.is_tls() { "https" } else { "http" };
+                    format!("{scheme}://{}", srv.local_addr())
+                })
+            })
+            .unwrap_or_default();
+        let mut cluster_cfg =
+            yunta_server::cluster_runtime::ClusterRuntimeConfig::new(leader_id, internal_url);
+        if let Some(secs) = opts.worker_heartbeat_timeout_secs {
+            cluster_cfg.worker_heartbeat_timeout_ms =
+                i64::try_from(secs.max(1).saturating_mul(1_000)).unwrap_or(i64::MAX);
+        }
+        match yunta_server::cluster_runtime::ClusterRuntimeHandle::start(
+            Arc::clone(&dispatcher),
+            cluster_cfg,
+        )
+        .await
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("yunta daemon start: failed to start cluster runtime: {err}");
+                dispatcher.request_shutdown();
+                if let Some(srv) = remote {
+                    srv.stop().await;
+                }
+                daemon.stop().await;
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let bg_workers = match dispatcher.spawn_background_workers(
+        webhook_cfg,
+        std::time::Duration::from_secs(yunta_server::dispatch::DEFAULT_SCHEDULE_POLL_SECS),
+    ) {
+        Ok(handles) => handles,
+        Err(err) => {
+            eprintln!("yunta daemon start: failed to start background workers: {err}");
+            dispatcher.request_shutdown();
+            if let Some(cluster) = cluster_runtime {
+                cluster.shutdown().await;
+            }
+            if let Some(srv) = remote {
+                srv.stop().await;
+            }
+            daemon.stop().await;
+            return ExitCode::from(1);
+        }
+    };
+
+    if cluster_runtime.is_none() {
+        let resume_disp = Arc::clone(&dispatcher);
+        tokio::spawn(async move {
+            // best-effort: auto-resume runs left running across local daemon restart.
+            let _ = resume_disp.resume_interrupted_runs().await;
+        });
+    }
 
     tracing::info!(
         socket = %daemon.socket_path().display(),
@@ -1430,6 +1659,9 @@ async fn run_daemon_start(flags: &GlobalFlags, opts: DaemonStartArgs) -> ExitCod
     }
     if let Some(srv) = remote {
         srv.stop().await;
+    }
+    if let Some(cluster) = cluster_runtime {
+        cluster.shutdown().await;
     }
     for handle in bg_workers {
         // best-effort: wait briefly for background webhook and cron workers to exit on shutdown.

@@ -1,0 +1,998 @@
+//! Unified storage backends selecting SQLite vs PostgreSQL for [`ControlStore`]
+//! and local filesystem vs S3-compatible object storage for [`BlobBackend`].
+
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
+use yunta_domain::cluster::{DeploymentStatusRecord, WorkerLeaseRecord, WorkerNodeRecord};
+use yunta_domain::event::{Actor, Event, EventBody, PublicEvent};
+use yunta_domain::fold::RunState;
+use yunta_domain::id::{Digest, RunId, Seq, Timestamp};
+use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
+use yunta_domain::learning::{LearningProposal, LearningSignal};
+use yunta_domain::merge_queue::{
+    MergeQueueEventKind, MergeQueueEventRecord, MergeQueueItem, TrackedPrRecord,
+};
+use yunta_domain::metrics::{FlakyTestRecord, MetricsSummaryView};
+
+use crate::blobs::LocalBlobStore;
+use crate::postgres::{PgDumpExecutor, PostgresConfig, PostgresStore};
+use crate::s3::S3BlobStore;
+use crate::server_state::{
+    PersistedAuditRow, PersistedOutboxDelivery, PersistedPublicEventRow, PersistedTokenRow,
+    PersistedWebhookRow, QueuedScheduleSlot,
+};
+use crate::sqlite::{
+    IncidentCheck, IngestItemOutcome, PreparedIngestItem, RunStatusCounts, SqliteStore,
+};
+use crate::traits::{
+    ActiveWorkerLeaseRow, BlobStore, EventStore, ObjectRefOwner, OpenDecisionRow, OutboxEntry,
+    PublicEventRow, RunSummary, StoreError, WorkerQueueRow,
+};
+
+/// Unified Control Plane storage backend (local SQLite or cluster PostgreSQL).
+pub enum ControlStore {
+    Sqlite(SqliteStore),
+    Postgres(PostgresStore),
+}
+
+impl From<SqliteStore> for ControlStore {
+    fn from(store: SqliteStore) -> Self {
+        Self::Sqlite(store)
+    }
+}
+
+impl From<PostgresStore> for ControlStore {
+    fn from(store: PostgresStore) -> Self {
+        Self::Postgres(store)
+    }
+}
+
+macro_rules! dispatch_store {
+    ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
+        match $self {
+            Self::Sqlite(s) => s.$method($($arg),*),
+            Self::Postgres(p) => p.$method($($arg),*),
+        }
+    };
+}
+
+impl ControlStore {
+    /// Opens a local SQLite control store at `path`.
+    pub fn open_sqlite(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Ok(Self::Sqlite(SqliteStore::open(path)?))
+    }
+
+    /// Opens an in-memory SQLite control store for fast unit tests.
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Ok(Self::Sqlite(SqliteStore::open_in_memory()?))
+    }
+
+    /// Connects a PostgreSQL control store using `config`.
+    pub fn connect_postgres(config: PostgresConfig) -> Result<Self, StoreError> {
+        Ok(Self::Postgres(PostgresStore::connect(config)?))
+    }
+
+    /// Returns `true` when backed by PostgreSQL.
+    #[must_use]
+    pub fn is_postgres(&self) -> bool {
+        matches!(self, Self::Postgres(_))
+    }
+
+    /// Returns a reference to the underlying [`PostgresStore`] when active.
+    #[must_use]
+    pub fn as_postgres(&self) -> Option<&PostgresStore> {
+        match self {
+            Self::Postgres(p) => Some(p),
+            Self::Sqlite(_) => None,
+        }
+    }
+
+    /// Installs the `pg_dump` subprocess executor when backed by PostgreSQL.
+    pub fn set_pg_dump_executor(&self, executor: PgDumpExecutor) {
+        if let Self::Postgres(pg) = self {
+            pg.set_pg_dump_executor(executor);
+        }
+    }
+
+    /// Flushes and truncates the SQLite WAL on shutdown (no-op on PostgreSQL).
+    pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        match self {
+            Self::Sqlite(s) => s.checkpoint_wal(),
+            Self::Postgres(_) => Ok(()),
+        }
+    }
+
+    /// Verifies storage integrity (`PRAGMA integrity_check` on SQLite, `SELECT 1` on PostgreSQL).
+    pub fn verify_integrity(&self) -> Result<(), StoreError> {
+        dispatch_store!(self, verify_integrity())
+    }
+
+    #[must_use]
+    pub fn run_counts(&self) -> Arc<RunStatusCounts> {
+        dispatch_store!(self, run_counts())
+    }
+
+    #[must_use]
+    pub fn failed_webhook_deliveries_handle(&self) -> Arc<AtomicU64> {
+        dispatch_store!(self, failed_webhook_deliveries_handle())
+    }
+
+    pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
+        dispatch_store!(self, active_branches())
+    }
+
+    pub fn record_active_worktree(
+        &self,
+        worktree_rel_path: &str,
+        run: &RunId,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, record_active_worktree(worktree_rel_path, run))
+    }
+
+    pub fn upsert_knowledge_doc(
+        &self,
+        canonical_source_key: &str,
+        commit_sha: &str,
+        doc_path: &str,
+        source_precedence: u16,
+        content: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            upsert_knowledge_doc(
+                canonical_source_key,
+                commit_sha,
+                doc_path,
+                source_precedence,
+                content
+            )
+        )
+    }
+
+    pub fn max_event_rowid(&self) -> Result<u64, StoreError> {
+        dispatch_store!(self, max_event_rowid())
+    }
+
+    pub fn last_seq_for_run(&self, run: &RunId) -> Result<Option<Seq>, StoreError> {
+        dispatch_store!(self, last_seq_for_run(run))
+    }
+
+    pub fn leased_trees_for_run(&self, run: &RunId) -> Result<Vec<String>, StoreError> {
+        dispatch_store!(self, leased_trees_for_run(run))
+    }
+
+    pub fn latest_branch_for_run(&self, run: &RunId) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, latest_branch_for_run(run))
+    }
+
+    pub fn check_or_record_incident(
+        &self,
+        fingerprint: &str,
+        candidate_run_id: &RunId,
+        now_ms: i64,
+        cooldown_ms: i64,
+    ) -> Result<IncidentCheck, StoreError> {
+        dispatch_store!(
+            self,
+            check_or_record_incident(fingerprint, candidate_run_id, now_ms, cooldown_ms)
+        )
+    }
+
+    pub fn ingest_incident_and_create_run_batch(
+        &self,
+        items: Vec<PreparedIngestItem>,
+    ) -> Result<Vec<IngestItemOutcome>, StoreError> {
+        dispatch_store!(self, ingest_incident_and_create_run_batch(items))
+    }
+
+    pub fn append_next_batch(
+        &self,
+        run: &RunId,
+        at: Timestamp,
+        items: Vec<(Actor, EventBody)>,
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        dispatch_store!(self, append_next_batch(run, at, items))
+    }
+
+    /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
+    /// and appends `bodies` in the same database transaction.
+    ///
+    /// Returns `Ok(None)` when the lease is missing, inactive, owned by another
+    /// worker, or at a newer epoch.
+    pub fn append_fenced_worker_events(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        expected_epoch: u64,
+        actor: &Actor,
+        at: Timestamp,
+        bodies: &[EventBody],
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        dispatch_store!(
+            self,
+            append_fenced_worker_events(run, worker_id, expected_epoch, actor, at, bodies)
+        )
+    }
+
+    pub fn set_identity_mapping(
+        &self,
+        provider: &str,
+        external_account_id: &str,
+        oidc_subject: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            set_identity_mapping(provider, external_account_id, oidc_subject)
+        )
+    }
+
+    pub fn resolve_identity_mapping(
+        &self,
+        provider: &str,
+        external_account_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        dispatch_store!(
+            self,
+            resolve_identity_mapping(provider, external_account_id)
+        )
+    }
+
+    pub fn record_delegated_approval_once(
+        &self,
+        webhook_event_id: &str,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            record_delegated_approval_once(webhook_event_id, at_ms)
+        )
+    }
+
+    pub fn get_adoption_level(&self, project_id: &str, pack_ref: &str) -> Result<u8, StoreError> {
+        dispatch_store!(self, get_adoption_level(project_id, pack_ref))
+    }
+
+    pub fn set_adoption_level(
+        &self,
+        project_id: &str,
+        pack_ref: &str,
+        level: u8,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, set_adoption_level(project_id, pack_ref, level, at_ms))
+    }
+
+    pub fn record_learning_signal(&self, signal: &LearningSignal) -> Result<u64, StoreError> {
+        dispatch_store!(self, record_learning_signal(signal))
+    }
+
+    pub fn list_learning_signals(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<LearningSignal>, StoreError> {
+        dispatch_store!(self, list_learning_signals(since_seq, limit))
+    }
+
+    pub fn purge_learning_by_run(&self, run_id: &str) -> Result<usize, StoreError> {
+        dispatch_store!(self, purge_learning_by_run(run_id))
+    }
+
+    pub fn purge_learning_by_actor(&self, actor_id: &str) -> Result<usize, StoreError> {
+        dispatch_store!(self, purge_learning_by_actor(actor_id))
+    }
+
+    pub fn upsert_learning_proposal(&self, proposal: &LearningProposal) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_learning_proposal(proposal))
+    }
+
+    pub fn list_learning_proposals(&self) -> Result<Vec<LearningProposal>, StoreError> {
+        dispatch_store!(self, list_learning_proposals())
+    }
+
+    pub fn upsert_flaky_test(
+        &self,
+        project_id: &str,
+        test_id: &str,
+        last_seen_ms: i64,
+        quarantined: bool,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            upsert_flaky_test(project_id, test_id, last_seen_ms, quarantined)
+        )
+    }
+
+    pub fn list_flaky_tests(&self) -> Result<Vec<FlakyTestRecord>, StoreError> {
+        dispatch_store!(self, list_flaky_tests())
+    }
+
+    pub fn compute_metrics_summary(&self) -> Result<MetricsSummaryView, StoreError> {
+        dispatch_store!(self, compute_metrics_summary())
+    }
+
+    pub fn publish_public_event(
+        &self,
+        at_ms: i64,
+        run_id: &str,
+        event: &PublicEvent,
+    ) -> Result<i64, StoreError> {
+        dispatch_store!(self, publish_public_event(at_ms, run_id, event))
+    }
+
+    pub fn upsert_merge_queue_item(&self, item: &MergeQueueItem) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_merge_queue_item(item))
+    }
+
+    pub fn get_merge_queue_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<MergeQueueItem>, StoreError> {
+        dispatch_store!(self, get_merge_queue_item(item_id))
+    }
+
+    pub fn list_merge_queue_items(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<MergeQueueItem>, StoreError> {
+        dispatch_store!(self, list_merge_queue_items(project_id))
+    }
+
+    pub fn append_merge_queue_event(
+        &self,
+        item_id: &str,
+        at_ms: i64,
+        kind: MergeQueueEventKind,
+        detail: &str,
+        sha: Option<&str>,
+        receipt_digest: Option<&Digest>,
+    ) -> Result<MergeQueueEventRecord, StoreError> {
+        dispatch_store!(
+            self,
+            append_merge_queue_event(item_id, at_ms, kind, detail, sha, receipt_digest)
+        )
+    }
+
+    pub fn list_merge_queue_events(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<MergeQueueEventRecord>, StoreError> {
+        dispatch_store!(self, list_merge_queue_events(item_id))
+    }
+
+    pub fn upsert_tracked_pr(&self, rec: &TrackedPrRecord) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_tracked_pr(rec))
+    }
+
+    pub fn list_tracked_prs(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<TrackedPrRecord>, StoreError> {
+        dispatch_store!(self, list_tracked_prs(project_id))
+    }
+
+    pub fn upsert_worker_node(&self, node: &WorkerNodeRecord) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_worker_node(node))
+    }
+
+    pub fn list_worker_nodes(&self) -> Result<Vec<WorkerNodeRecord>, StoreError> {
+        dispatch_store!(self, list_worker_nodes())
+    }
+
+    pub fn touch_worker_heartbeat(&self, worker_id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        dispatch_store!(self, touch_worker_heartbeat(worker_id, now_ms))
+    }
+
+    pub fn enqueue_worker_run(&self, row: &WorkerQueueRow) -> Result<(), StoreError> {
+        dispatch_store!(self, enqueue_worker_run(row))
+    }
+
+    pub fn list_worker_queue(&self, pool: Option<&str>) -> Result<Vec<WorkerQueueRow>, StoreError> {
+        dispatch_store!(self, list_worker_queue(pool))
+    }
+
+    pub fn remove_worker_queue_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<WorkerQueueRow>, StoreError> {
+        dispatch_store!(self, remove_worker_queue_run(run_id))
+    }
+
+    pub fn claim_worker_lease(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+    ) -> Result<WorkerLeaseRecord, StoreError> {
+        dispatch_store!(self, claim_worker_lease(run_id, worker_id))
+    }
+
+    pub fn claim_worker_lease_with_meta(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        leased_at_ms: i64,
+        source_bundle_digest: Option<&Digest>,
+        base_sha: Option<&str>,
+        work_spec_json: Option<&str>,
+    ) -> Result<WorkerLeaseRecord, StoreError> {
+        dispatch_store!(
+            self,
+            claim_worker_lease_with_meta(
+                run_id,
+                worker_id,
+                leased_at_ms,
+                source_bundle_digest,
+                base_sha,
+                work_spec_json
+            )
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_claim_worker_lease_with_meta(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        leased_at_ms: i64,
+        source_bundle_digest: Option<&Digest>,
+        base_sha: Option<&str>,
+        work_spec_json: Option<&str>,
+        allow_steal_active: bool,
+    ) -> Result<Option<WorkerLeaseRecord>, StoreError> {
+        dispatch_store!(
+            self,
+            try_claim_worker_lease_with_meta(
+                run_id,
+                worker_id,
+                leased_at_ms,
+                source_bundle_digest,
+                base_sha,
+                work_spec_json,
+                allow_steal_active
+            )
+        )
+    }
+
+    pub fn get_worker_lease(&self, run_id: &str) -> Result<Option<WorkerLeaseRecord>, StoreError> {
+        dispatch_store!(self, get_worker_lease(run_id))
+    }
+
+    pub fn get_worker_lease_with_meta(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<ActiveWorkerLeaseRow>, StoreError> {
+        dispatch_store!(self, get_worker_lease_with_meta(run_id))
+    }
+
+    pub fn is_object_scoped_to_run(
+        &self,
+        run_id: &str,
+        digest: &Digest,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, is_object_scoped_to_run(run_id, digest))
+    }
+
+    pub fn is_worker_upload_authorized(
+        &self,
+        run_id: &str,
+        digest: &Digest,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, is_worker_upload_authorized(run_id, digest))
+    }
+
+    pub fn is_object_owned_by_other_run(
+        &self,
+        run_id: &str,
+        digest: &Digest,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, is_object_owned_by_other_run(run_id, digest))
+    }
+
+    pub fn list_active_worker_leases(&self) -> Result<Vec<ActiveWorkerLeaseRow>, StoreError> {
+        dispatch_store!(self, list_active_worker_leases())
+    }
+
+    pub fn release_worker_lease(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        expected_epoch: u64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            release_worker_lease(run_id, worker_id, expected_epoch)
+        )
+    }
+
+    pub fn force_release_worker_lease(
+        &self,
+        run_id: &str,
+        expected_epoch: u64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, force_release_worker_lease(run_id, expected_epoch))
+    }
+
+    pub fn upsert_initiative(
+        &self,
+        spec: &InitiativeSpec,
+        view: &InitiativeView,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_initiative(spec, view))
+    }
+
+    pub fn get_initiative(
+        &self,
+        initiative_id: &str,
+    ) -> Result<Option<(InitiativeSpec, InitiativeView)>, StoreError> {
+        dispatch_store!(self, get_initiative(initiative_id))
+    }
+
+    pub fn list_initiatives(&self) -> Result<Vec<InitiativeView>, StoreError> {
+        dispatch_store!(self, list_initiatives())
+    }
+
+    pub fn append_initiative_event(
+        &self,
+        initiative_id: &str,
+        at_ms: i64,
+        body_json: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            append_initiative_event(initiative_id, at_ms, body_json)
+        )
+    }
+
+    pub fn record_deployment_event(&self, rec: &DeploymentStatusRecord) -> Result<(), StoreError> {
+        dispatch_store!(self, record_deployment_event(rec))
+    }
+
+    pub fn has_active_deployment_telemetry(&self, project_id: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, has_active_deployment_telemetry(project_id))
+    }
+
+    pub fn get_clean_pr_streak(&self, project_id: &str, pack_ref: &str) -> Result<u32, StoreError> {
+        dispatch_store!(self, get_clean_pr_streak(project_id, pack_ref))
+    }
+
+    pub fn set_clean_pr_streak(
+        &self,
+        project_id: &str,
+        pack_ref: &str,
+        streak: u32,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, set_clean_pr_streak(project_id, pack_ref, streak))
+    }
+
+    pub fn demote_level_3_to_2(&self, project_id: &str, now_ms: i64) -> Result<usize, StoreError> {
+        dispatch_store!(self, demote_level_3_to_2(project_id, now_ms))
+    }
+
+    pub fn seed_benchmark_runs(&self, count: usize) -> Result<(), StoreError> {
+        dispatch_store!(self, seed_benchmark_runs(count))
+    }
+
+    pub fn count_live_and_waiting_runs(&self) -> Result<(usize, usize), StoreError> {
+        dispatch_store!(self, count_live_and_waiting_runs())
+    }
+
+    pub fn save_run_snapshot(&self, run_id: &RunId, state: &RunState) -> Result<(), StoreError> {
+        dispatch_store!(self, save_run_snapshot(run_id, state))
+    }
+
+    pub fn load_run_snapshot(&self, run_id: &RunId) -> Result<Option<RunState>, StoreError> {
+        dispatch_store!(self, load_run_snapshot(run_id))
+    }
+
+    pub fn events_for_run_after(
+        &self,
+        run: &RunId,
+        after_seq: u64,
+    ) -> Result<Vec<Event>, StoreError> {
+        dispatch_store!(self, events_for_run_after(run, after_seq))
+    }
+
+    pub fn insert_token(&self, row: &PersistedTokenRow) -> Result<(), StoreError> {
+        dispatch_store!(self, insert_token(row))
+    }
+
+    pub fn list_tokens(&self) -> Result<Vec<PersistedTokenRow>, StoreError> {
+        dispatch_store!(self, list_tokens())
+    }
+
+    pub fn find_token_by_hash(
+        &self,
+        hash_hex: &str,
+    ) -> Result<Option<PersistedTokenRow>, StoreError> {
+        dispatch_store!(self, find_token_by_hash(hash_hex))
+    }
+
+    pub fn revoke_token(&self, id: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, revoke_token(id))
+    }
+
+    pub fn mark_token_used_once(&self, id: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, mark_token_used_once(id))
+    }
+
+    pub fn max_token_seq(&self) -> Result<u64, StoreError> {
+        dispatch_store!(self, max_token_seq())
+    }
+
+    pub fn append_audit_batch(
+        &self,
+        rows: &[(i64, String, String, String)],
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, append_audit_batch(rows))
+    }
+
+    pub fn list_audit_since(
+        &self,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<PersistedAuditRow>, StoreError> {
+        dispatch_store!(self, list_audit_since(since_seq, limit))
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<(String, String)>, StoreError> {
+        dispatch_store!(self, list_projects())
+    }
+
+    pub fn upsert_project(&self, name: &str, origin: &str) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_project(name, origin))
+    }
+
+    pub fn remove_project(&self, name: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, remove_project(name))
+    }
+
+    pub fn get_project(&self, name: &str) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, get_project(name))
+    }
+
+    pub fn list_schedules(&self) -> Result<Vec<(String, String)>, StoreError> {
+        dispatch_store!(self, list_schedules())
+    }
+
+    pub fn upsert_schedule(
+        &self,
+        name: &str,
+        project_id: &str,
+        spec_json: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_schedule(name, project_id, spec_json))
+    }
+
+    pub fn remove_schedule(&self, name: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, remove_schedule(name))
+    }
+
+    pub fn claim_schedule_slot(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(self, claim_schedule_slot(schedule_name, fire_at_ms))
+    }
+
+    pub fn record_schedule_firing_run(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        run_id: Option<&str>,
+        status: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            record_schedule_firing_run(schedule_name, fire_at_ms, run_id, status)
+        )
+    }
+
+    pub fn enqueue_schedule_slot(
+        &self,
+        schedule_name: &str,
+        fire_at_ms: i64,
+        queued_at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        dispatch_store!(
+            self,
+            enqueue_schedule_slot(schedule_name, fire_at_ms, queued_at_ms)
+        )
+    }
+
+    pub fn list_queued_schedule_slots(&self) -> Result<Vec<QueuedScheduleSlot>, StoreError> {
+        dispatch_store!(self, list_queued_schedule_slots())
+    }
+
+    pub fn delete_queued_schedule_slot(&self, id: i64) -> Result<(), StoreError> {
+        dispatch_store!(self, delete_queued_schedule_slot(id))
+    }
+
+    pub fn list_webhooks(&self) -> Result<Vec<PersistedWebhookRow>, StoreError> {
+        dispatch_store!(self, list_webhooks())
+    }
+
+    pub fn get_webhook(&self, name: &str) -> Result<Option<PersistedWebhookRow>, StoreError> {
+        dispatch_store!(self, get_webhook(name))
+    }
+
+    pub fn upsert_webhook(&self, name: &str, url: &str, secret: &str) -> Result<(), StoreError> {
+        dispatch_store!(self, upsert_webhook(name, url, secret))
+    }
+
+    pub fn remove_webhook(&self, name: &str) -> Result<bool, StoreError> {
+        dispatch_store!(self, remove_webhook(name))
+    }
+
+    pub fn increment_webhook_failed_deliveries(&self, name: &str) -> Result<(), StoreError> {
+        dispatch_store!(self, increment_webhook_failed_deliveries(name))
+    }
+
+    pub fn total_failed_webhook_deliveries(&self) -> Result<u64, StoreError> {
+        dispatch_store!(self, total_failed_webhook_deliveries())
+    }
+
+    pub fn append_public_event_and_enqueue_webhooks(
+        &self,
+        at_ms: i64,
+        kind: &str,
+        run_id: &str,
+        body_json: &str,
+    ) -> Result<u64, StoreError> {
+        dispatch_store!(
+            self,
+            append_public_event_and_enqueue_webhooks(at_ms, kind, run_id, body_json)
+        )
+    }
+
+    pub fn list_public_event_records_since(
+        &self,
+        since_position: u64,
+        limit: usize,
+    ) -> Result<Vec<PersistedPublicEventRow>, StoreError> {
+        dispatch_store!(self, list_public_event_records_since(since_position, limit))
+    }
+
+    pub fn due_webhook_deliveries(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<PersistedOutboxDelivery>, StoreError> {
+        dispatch_store!(self, due_webhook_deliveries(now_ms, limit))
+    }
+
+    pub fn reschedule_webhook_delivery(
+        &self,
+        id: i64,
+        attempts: u32,
+        next_attempt_at_ms: i64,
+        last_error: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            reschedule_webhook_delivery(id, attempts, next_attempt_at_ms, last_error)
+        )
+    }
+
+    pub fn mark_webhook_delivery_dead_letter(
+        &self,
+        id: i64,
+        webhook_name: &str,
+        attempts: u32,
+        last_error: &str,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            mark_webhook_delivery_dead_letter(id, webhook_name, attempts, last_error)
+        )
+    }
+
+    pub fn record_run_starter(
+        &self,
+        run_id: &str,
+        actor_id: &str,
+        project_id: &str,
+        created_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(
+            self,
+            record_run_starter(run_id, actor_id, project_id, created_at_ms)
+        )
+    }
+
+    pub fn get_run_starter(&self, run_id: &str) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, get_run_starter(run_id))
+    }
+
+    pub fn get_run_project(&self, run_id: &str) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, get_run_project(run_id))
+    }
+
+    pub fn save_policy_bundle_json(
+        &self,
+        bundle_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, save_policy_bundle_json(bundle_json, updated_at_ms))
+    }
+
+    pub fn load_policy_bundle_json(&self) -> Result<Option<String>, StoreError> {
+        dispatch_store!(self, load_policy_bundle_json())
+    }
+
+    pub fn record_spend_cents(
+        &self,
+        project_id: &str,
+        day_key: &str,
+        month_key: &str,
+        cents: u64,
+    ) -> Result<(u64, u64), StoreError> {
+        dispatch_store!(
+            self,
+            record_spend_cents(project_id, day_key, month_key, cents)
+        )
+    }
+
+    pub fn get_spend_cents(
+        &self,
+        project_id: &str,
+        day_key: &str,
+        month_key: &str,
+    ) -> Result<(u64, u64), StoreError> {
+        dispatch_store!(self, get_spend_cents(project_id, day_key, month_key))
+    }
+}
+
+impl EventStore for ControlStore {
+    fn append(&self, event: &Event) -> Result<(), StoreError> {
+        dispatch_store!(self, append(event))
+    }
+
+    fn events_for_run(&self, run: &RunId) -> Result<Vec<Event>, StoreError> {
+        dispatch_store!(self, events_for_run(run))
+    }
+
+    fn public_events_since(
+        &self,
+        since_position: u64,
+        limit: u32,
+    ) -> Result<Vec<PublicEventRow>, StoreError> {
+        dispatch_store!(self, public_events_since(since_position, limit))
+    }
+
+    fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
+        dispatch_store!(self, list_runs())
+    }
+
+    fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
+        dispatch_store!(self, list_open_decisions())
+    }
+
+    fn record_object_ref(
+        &self,
+        owner: ObjectRefOwner,
+        owner_id: &str,
+        digest: &Digest,
+    ) -> Result<(), StoreError> {
+        dispatch_store!(self, record_object_ref(owner, owner_id, digest))
+    }
+
+    fn referenced_objects(&self) -> Result<Vec<Digest>, StoreError> {
+        dispatch_store!(self, referenced_objects())
+    }
+
+    fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
+        dispatch_store!(self, get_cursor(stream, reader))
+    }
+
+    fn set_cursor(&self, stream: &str, reader: &str, cursor: u64) -> Result<(), StoreError> {
+        dispatch_store!(self, set_cursor(stream, reader, cursor))
+    }
+
+    fn enqueue_outbox(&self, topic: &str, payload: &str, at: Timestamp) -> Result<i64, StoreError> {
+        dispatch_store!(self, enqueue_outbox(topic, payload, at))
+    }
+
+    fn pending_outbox(&self, limit: u32) -> Result<Vec<OutboxEntry>, StoreError> {
+        dispatch_store!(self, pending_outbox(limit))
+    }
+
+    fn complete_outbox(&self, id: i64) -> Result<(), StoreError> {
+        dispatch_store!(self, complete_outbox(id))
+    }
+
+    fn rebuild_projections(&self) -> Result<(), StoreError> {
+        dispatch_store!(self, rebuild_projections())
+    }
+
+    fn backup(&self, destination: &Path) -> Result<(), StoreError> {
+        dispatch_store!(self, backup(destination))
+    }
+}
+
+/// Unified content-addressed object storage backend (local disk or S3-compatible).
+pub enum BlobBackend {
+    Local(LocalBlobStore),
+    S3(S3BlobStore),
+}
+
+impl From<LocalBlobStore> for BlobBackend {
+    fn from(store: LocalBlobStore) -> Self {
+        Self::Local(store)
+    }
+}
+
+impl From<S3BlobStore> for BlobBackend {
+    fn from(store: S3BlobStore) -> Self {
+        Self::S3(store)
+    }
+}
+
+impl BlobBackend {
+    /// Returns the underlying [`S3BlobStore`] when configured for S3-compatible storage.
+    #[must_use]
+    pub fn as_s3(&self) -> Option<&S3BlobStore> {
+        match self {
+            Self::S3(s3) => Some(s3),
+            Self::Local(_) => None,
+        }
+    }
+
+    /// Returns the underlying [`LocalBlobStore`] when configured for local filesystem storage.
+    #[must_use]
+    pub fn as_local(&self) -> Option<&LocalBlobStore> {
+        match self {
+            Self::Local(local) => Some(local),
+            Self::S3(_) => None,
+        }
+    }
+
+    /// Returns elapsed duration since `digest` was last modified on local storage, or `None`
+    /// when unknown or stored remotely in S3.
+    #[must_use]
+    pub fn modified_age(&self, digest: &Digest) -> Option<std::time::Duration> {
+        match self {
+            Self::Local(local) => local.modified_age(digest),
+            Self::S3(_) => None,
+        }
+    }
+}
+
+impl BlobStore for BlobBackend {
+    fn put(&self, bytes: &[u8], max_size: u64) -> Result<Digest, StoreError> {
+        match self {
+            Self::Local(s) => s.put(bytes, max_size),
+            Self::S3(s) => s.put(bytes, max_size),
+        }
+    }
+
+    fn get(&self, digest: &Digest) -> Result<Vec<u8>, StoreError> {
+        match self {
+            Self::Local(s) => s.get(digest),
+            Self::S3(s) => s.get(digest),
+        }
+    }
+
+    fn exists(&self, digest: &Digest) -> bool {
+        match self {
+            Self::Local(s) => s.exists(digest),
+            Self::S3(s) => s.exists(digest),
+        }
+    }
+
+    fn delete(&self, digest: &Digest) -> Result<bool, StoreError> {
+        match self {
+            Self::Local(s) => s.delete(digest),
+            Self::S3(s) => s.delete(digest),
+        }
+    }
+
+    fn list(&self) -> Result<Vec<Digest>, StoreError> {
+        match self {
+            Self::Local(s) => s.list(),
+            Self::S3(s) => s.list(),
+        }
+    }
+}

@@ -808,8 +808,6 @@ async fn run_snapshots_blob_gc_and_backup_integrity_check() {
     let snap = disp
         .engine()
         .store_arc()
-        .lock()
-        .unwrap()
         .load_run_snapshot(&run.id)
         .unwrap()
         .expect("run_snapshots row must be persisted");
@@ -1751,8 +1749,6 @@ runners:
         .seq;
     disp.engine()
         .store_arc()
-        .lock()
-        .unwrap()
         .append(&Event {
             run: gated.id.clone(),
             seq: last_seq.next(),
@@ -2029,8 +2025,6 @@ runners:
         disp_reloaded
             .engine()
             .store_arc()
-            .lock()
-            .unwrap()
             .save_policy_bundle_json(&forged_json, now_ms())
             .unwrap();
     }
@@ -2277,8 +2271,6 @@ async fn oidc_pkce_scheme_favicon_remote_cron_and_restart_resume_contract() {
     .to_string();
     disp.engine()
         .store_arc()
-        .lock()
-        .unwrap()
         .append(&yunta_domain::event::Event {
             run: interrupted_id.clone(),
             seq: yunta_domain::id::Seq::FIRST,
@@ -2448,8 +2440,6 @@ limits:
     assert_eq!(
         disp.engine()
             .store_arc()
-            .lock()
-            .unwrap()
             .get_run_project(acme_run.id.as_str())
             .unwrap()
             .as_deref(),

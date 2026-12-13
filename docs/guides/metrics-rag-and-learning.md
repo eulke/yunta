@@ -4,12 +4,26 @@ Yunta scales from a single workstation SQLite daemon to a shared control-plane d
 
 ## PostgreSQL and S3-compatible storage
 
-In team and cluster deployments, `PostgresStore` replaces the local SQLite database while preserving the exact `EventStore` and `BlobStore` invariants:
+In team and cluster deployments, `PostgresStore` (`tokio-postgres` + `deadpool-postgres` + TLS via `rustls`) replaces the local SQLite database while preserving the exact `EventStore` and `BlobStore` invariants:
 
-- Per-run serializable append locking prevents conflicting sequence numbers on the same run.
-- Global `public_events.position` and `learning_events.signal_seq` cursors advance monotonically under leader serialization.
+- Per-run transactional advisory locks (`pg_advisory_xact_lock(hashtextextended(run_id, 0))`) prevent conflicting sequence numbers on the same run without blocking sibling runs.
+- Global `public_events.position` and `learning_events.signal_seq` cursors advance monotonically under leader-serialized advisory locks.
+- Checksummed forward-only migrations run automatically on startup (both `rusqlite_migration` on SQLite with pre-migration `VACUUM INTO` safety backups and `schema_migrations` serialized via `pg_advisory_lock` on PostgreSQL).
+- PostgreSQL `LISTEN` / `NOTIFY` (`yunta_run_events`, `yunta_voice`, `yunta_worker_control`) fans out run updates, ephemeral voice frames, and steer/interrupt signals across stateless API pods.
 - `run_snapshots` and `object_refs` (preserving `run`, `ingestion`, and `merge_queue` GC roots separately) keep replay fast and garbage collection safe across crash/restart boundaries.
-- `S3BlobStore` stores content-addressed blobs by SHA-256 digest and mints time-bounded HMAC-SHA256 presigned PUT/GET URLs so remote workers transfer evidence blobs without direct database credentials.
+- `daemon.backup` executes `pg_dump --format=custom` on PostgreSQL profiles (passing passwords strictly through `PGPASSWORD`) and `VACUUM INTO` on SQLite profiles.
+- `S3BlobStore` stores content-addressed blobs by SHA-256 digest over AWS SigV4 signed HTTP requests and mints short-lived AWS SigV4 query-parameter presigned `PUT`/`GET` URLs via `blob.presign_put` and `blob.presign_get` so remote workers transfer git bundles and checkpoints without database or object-store credentials. Single-node servers without S3 mint HMAC-SHA256 signed `/blobs/{digest}` URLs with identical expiry, byte-ceiling, and digest verification.
+
+```bash
+yunta daemon start \
+  --listen 0.0.0.0:8443 \
+  --postgres-url postgres://yunta@db.internal:5432/yunta \
+  --s3-endpoint https://s3.internal:9000 \
+  --s3-bucket yunta-blobs \
+  --s3-path-style \
+  --leader-id cp-1 \
+  --internal-url https://cp-1.internal:8443
+```
 
 ## Toggleable factory metrics
 

@@ -660,7 +660,27 @@ async fn learning_guard_contract_rejects_weakening_opens_draft_pr_and_enforces_c
 
 #[test]
 fn postgres_event_append_p95_under_15ms() {
-    let pg = PostgresStore::connect(PostgresConfig::default());
+    let dsn = match std::env::var("YUNTA_TEST_POSTGRES_URL") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => {
+            assert!(
+                std::env::var("YUNTA_REQUIRE_FACTORY_SERVICES").is_err(),
+                "YUNTA_TEST_POSTGRES_URL must be set when YUNTA_REQUIRE_FACTORY_SERVICES=1"
+            );
+            return;
+        }
+    };
+    let schema = format!(
+        "yunta_fp_{}_{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_millisecond()
+    );
+    let pg = PostgresStore::connect(PostgresConfig {
+        dsn,
+        schema,
+        ..PostgresConfig::default()
+    })
+    .expect("connect real postgres");
     let run = RunId::example();
     let mut latencies_us = Vec::with_capacity(200);
 

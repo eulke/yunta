@@ -44,14 +44,14 @@ pub type IngestItemOutcome = Result<(IncidentCheck, Vec<Event>), StoreError>;
 /// Pre-serialized payload for one work item participating in a group-committed
 /// [`SqliteStore::ingest_incident_and_create_run_batch`] transaction.
 pub struct PreparedIngestItem {
-    fingerprint: String,
-    now_ms: i64,
-    cooldown_ms: i64,
-    created: Event,
-    created_ser: SerializedEvent,
-    follow_events: Vec<Event>,
-    follow_ser: Vec<SerializedEvent>,
-    starter_project_id: String,
+    pub(crate) fingerprint: String,
+    pub(crate) now_ms: i64,
+    pub(crate) cooldown_ms: i64,
+    pub(crate) created: Event,
+    pub(crate) created_ser: SerializedEvent,
+    pub(crate) follow_events: Vec<Event>,
+    pub(crate) follow_ser: Vec<SerializedEvent>,
+    pub(crate) starter_project_id: String,
 }
 
 impl PreparedIngestItem {
@@ -125,7 +125,7 @@ impl RunStatusCounts {
         (running, waiting)
     }
 
-    fn store(&self, running: usize, waiting: usize) {
+    pub(crate) fn store(&self, running: usize, waiting: usize) {
         let hi = u64::from(u32::try_from(running).unwrap_or(u32::MAX));
         let lo = u64::from(u32::try_from(waiting).unwrap_or(u32::MAX));
         self.packed
@@ -200,8 +200,9 @@ impl SqliteStore {
     /// Lists all active `(branch_name, run_id)` bindings recorded in `active_branches`.
     pub fn active_branches(&self) -> Result<Vec<(String, RunId)>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT branch_name, run_id FROM active_branches ORDER BY branch_name ASC")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT branch_name, run_id FROM active_branches ORDER BY branch_name ASC",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -220,7 +221,7 @@ impl SqliteStore {
         run: &RunId,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT OR REPLACE INTO active_worktrees (worktree_rel_path, run_id) VALUES (?1, ?2)",
         )?
         .execute(params![worktree_rel_path, run.as_str()])?;
@@ -237,7 +238,7 @@ impl SqliteStore {
         content: &str,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT OR REPLACE INTO knowledge_index
              (canonical_source_key, commit_sha, doc_path, source_precedence, content)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -264,7 +265,7 @@ impl SqliteStore {
     pub fn max_event_rowid(&self) -> Result<u64, StoreError> {
         let conn = self.lock()?;
         let row: i64 = conn
-            .prepare("SELECT COALESCE(MAX(rowid), 0) FROM events")?
+            .prepare_cached("SELECT COALESCE(MAX(rowid), 0) FROM events")?
             .query_row([], |r| r.get(0))?;
         Ok(u64::try_from(row).unwrap_or(0))
     }
@@ -439,6 +440,90 @@ impl SqliteStore {
         Ok(Some(appended))
     }
 
+    /// Atomically verifies the active worker lease `(run, worker_id, expected_epoch)`
+    /// inside an immediate write transaction and appends `bodies`.
+    ///
+    /// Returns `Ok(None)` when the lease is missing, inactive, owned by another
+    /// worker, or superseded by a newer epoch.
+    pub fn append_fenced_worker_events(
+        &self,
+        run: &RunId,
+        worker_id: &str,
+        expected_epoch: u64,
+        actor: &Actor,
+        at: Timestamp,
+        bodies: &[EventBody],
+    ) -> Result<Option<Vec<Event>>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease_valid: bool = tx
+            .prepare_cached(
+                "SELECT 1 FROM worker_leases
+                 WHERE run_id = ?1 AND worker_id = ?2 AND lease_epoch = ?3 AND active = 1",
+            )?
+            .query_row(
+                params![
+                    run.as_str(),
+                    worker_id,
+                    i64::try_from(expected_epoch).unwrap_or(i64::MAX)
+                ],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !lease_valid {
+            return Ok(None);
+        }
+        if bodies.is_empty() {
+            tx.commit()?;
+            return Ok(Some(Vec::new()));
+        }
+        let existing: Option<(String, i64)> = tx
+            .prepare_cached("SELECT status, last_seq FROM runs WHERE run_id = ?1")?
+            .query_row([run.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((status_s, last_seq_i)) = existing else {
+            return Ok(None);
+        };
+        if status_s == "finished" || status_s == "closed" {
+            return Err(StoreError::RunFinalized { run: run.clone() });
+        }
+        let mut next_seq = u64::try_from(last_seq_i).unwrap_or(0).saturating_add(1);
+        let mut finalized = false;
+        let mut appended = Vec::with_capacity(bodies.len());
+        for body in bodies {
+            if finalized {
+                return Err(StoreError::RunFinalized { run: run.clone() });
+            }
+            if matches!(body, EventBody::RunFinished { .. } | EventBody::RunClosed) {
+                finalized = true;
+            }
+            let ev = Event {
+                run: run.clone(),
+                seq: Seq::new(next_seq)?,
+                at,
+                actor: actor.clone(),
+                body: body.clone(),
+            };
+            append_event_unchecked_in_tx(&tx, &ev)?;
+            appended.push(ev);
+            next_seq = next_seq.saturating_add(1);
+        }
+        let status_changed = appended
+            .iter()
+            .any(|ev| event_may_change_run_status(&ev.body));
+        let counts = if status_changed {
+            Some(count_live_and_waiting_on_conn(&tx)?)
+        } else {
+            None
+        };
+        tx.commit()?;
+        if let Some((running, waiting)) = counts {
+            self.run_counts.store(running, waiting);
+        }
+        Ok(Some(appended))
+    }
+
     /// Registers an immutable external-account -> OIDC subject mapping in `identity_mappings`.
     pub fn set_identity_mapping(
         &self,
@@ -447,7 +532,7 @@ impl SqliteStore {
         oidc_subject: &str,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT OR REPLACE INTO identity_mappings (provider, external_account_id, oidc_subject)
              VALUES (?1, ?2, ?3)",
         )?
@@ -463,7 +548,7 @@ impl SqliteStore {
     ) -> Result<Option<String>, StoreError> {
         let conn = self.lock()?;
         let row: Option<String> = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT oidc_subject FROM identity_mappings
                  WHERE provider = ?1 AND external_account_id = ?2",
             )?
@@ -480,7 +565,7 @@ impl SqliteStore {
     ) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let changed = conn
-            .prepare(
+            .prepare_cached(
                 "INSERT OR IGNORE INTO delegated_approvals (webhook_event_id, at_ms)
                  VALUES (?1, ?2)",
             )?
@@ -510,12 +595,12 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.prepare(
+        tx.prepare_cached(
             "INSERT OR REPLACE INTO adoption_state (project_id, pack_ref, level)
              VALUES (?1, ?2, ?3)",
         )?
         .execute(params![project_id, pack_ref, i64::from(level)])?;
-        tx.prepare(
+        tx.prepare_cached(
             "INSERT INTO adoption_events (project_id, pack_ref, at_ms, level)
              VALUES (?1, ?2, ?3, ?4)",
         )?
@@ -534,8 +619,10 @@ impl SqliteStore {
             .trim_matches('"')
             .to_string();
         let body_json = serde_json::to_string(signal)?;
-        conn.prepare("INSERT INTO learning_events (at_ms, kind, body_json) VALUES (?1, ?2, ?3)")?
-            .execute(params![signal.at_ms, kind, body_json])?;
+        conn.prepare_cached(
+            "INSERT INTO learning_events (at_ms, kind, body_json) VALUES (?1, ?2, ?3)",
+        )?
+        .execute(params![signal.at_ms, kind, body_json])?;
         let seq = conn.last_insert_rowid();
         Ok(u64::try_from(seq).unwrap_or(1))
     }
@@ -547,7 +634,7 @@ impl SqliteStore {
         limit: usize,
     ) -> Result<Vec<yunta_domain::learning::LearningSignal>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT signal_seq, body_json FROM learning_events
              WHERE signal_seq > ?1 ORDER BY signal_seq ASC LIMIT ?2",
         )?;
@@ -573,7 +660,8 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let to_delete: Vec<i64> = {
-            let mut stmt = tx.prepare("SELECT signal_seq, body_json FROM learning_events")?;
+            let mut stmt =
+                tx.prepare_cached("SELECT signal_seq, body_json FROM learning_events")?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
             let mut ids = Vec::new();
             for row in rows {
@@ -600,7 +688,8 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let to_delete: Vec<i64> = {
-            let mut stmt = tx.prepare("SELECT signal_seq, body_json FROM learning_events")?;
+            let mut stmt =
+                tx.prepare_cached("SELECT signal_seq, body_json FROM learning_events")?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
             let mut ids = Vec::new();
             for row in rows {
@@ -632,7 +721,7 @@ impl SqliteStore {
             .trim_matches('"')
             .to_string();
         let body_json = serde_json::to_string(proposal)?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT OR REPLACE INTO learning_proposals (proposal_id, status, cooldown_until_ms, body_json)
              VALUES (?1, ?2, ?3, ?4)",
         )?
@@ -650,8 +739,8 @@ impl SqliteStore {
         &self,
     ) -> Result<Vec<yunta_domain::learning::LearningProposal>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt =
-            conn.prepare("SELECT body_json FROM learning_proposals ORDER BY proposal_id ASC")?;
+        let mut stmt = conn
+            .prepare_cached("SELECT body_json FROM learning_proposals ORDER BY proposal_id ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -669,7 +758,7 @@ impl SqliteStore {
         quarantined: bool,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT OR REPLACE INTO flaky_tests (project_id, test_id, last_seen_ms, quarantined)
              VALUES (?1, ?2, ?3, ?4)",
         )?
@@ -687,7 +776,7 @@ impl SqliteStore {
         &self,
     ) -> Result<Vec<yunta_domain::metrics::FlakyTestRecord>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT project_id, test_id, last_seen_ms, quarantined
              FROM flaky_tests ORDER BY project_id ASC, test_id ASC",
         )?;
@@ -729,8 +818,9 @@ impl SqliteStore {
             i64,
             i64,
             i64,
-        ) = conn.query_row(
-            "SELECT
+        ) = conn
+            .prepare_cached(
+                "SELECT
                 COUNT(*),
                 COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END), 0),
@@ -738,15 +828,23 @@ impl SqliteStore {
                 COALESCE(SUM(CASE WHEN outcome = 'delivered' THEN 1 ELSE 0 END), 0),
                 COALESCE(CAST(AVG(CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END) AS INTEGER), 0)
              FROM runs",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-        )?;
+            )?
+            .query_row([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
 
-        let quarantined_flaky: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0) FROM flaky_tests",
-            [],
-            |r| r.get(0),
-        )?;
+        let quarantined_flaky: i64 = conn
+            .prepare_cached(
+                "SELECT COALESCE(SUM(CASE WHEN quarantined != 0 THEN 1 ELSE 0 END), 0) FROM flaky_tests",
+            )?
+            .query_row([], |r| r.get(0))?;
 
         let total_u = u64::try_from(total_runs).unwrap_or(0);
         let finished_u = u64::try_from(finished_runs).unwrap_or(0);
@@ -817,7 +915,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         let body_json = serde_json::to_string(item)?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO merge_queue_items (item_id, project_id, pr_number, state, updated_at_ms, body_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(item_id) DO UPDATE SET
@@ -843,7 +941,7 @@ impl SqliteStore {
     ) -> Result<Option<yunta_domain::merge_queue::MergeQueueItem>, StoreError> {
         let conn = self.lock()?;
         let raw: Option<String> = conn
-            .prepare("SELECT body_json FROM merge_queue_items WHERE item_id = ?1")?
+            .prepare_cached("SELECT body_json FROM merge_queue_items WHERE item_id = ?1")?
             .query_row([item_id], |r| r.get(0))
             .optional()?;
         match raw {
@@ -860,7 +958,7 @@ impl SqliteStore {
         let conn = self.lock()?;
         let mut out = Vec::new();
         if let Some(pid) = project_id {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT body_json FROM merge_queue_items
                  WHERE project_id = ?1 ORDER BY updated_at_ms ASC, item_id ASC",
             )?;
@@ -869,7 +967,7 @@ impl SqliteStore {
                 out.push(serde_json::from_str(&row?)?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT body_json FROM merge_queue_items ORDER BY updated_at_ms ASC, item_id ASC",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -897,7 +995,7 @@ impl SqliteStore {
             "receipt_digest": receipt_digest.map(Digest::as_str),
         });
         let body_json = serde_json::to_string(&rec_body)?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO merge_queue_events (item_id, at_ms, kind, body_json)
              VALUES (?1, ?2, ?3, ?4)",
         )?
@@ -920,7 +1018,7 @@ impl SqliteStore {
         item_id: &str,
     ) -> Result<Vec<yunta_domain::merge_queue::MergeQueueEventRecord>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, at_ms, kind, body_json FROM merge_queue_events
              WHERE item_id = ?1 ORDER BY id ASC",
         )?;
@@ -970,7 +1068,7 @@ impl SqliteStore {
         rec: &yunta_domain::merge_queue::TrackedPrRecord,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO tracked_prs (project_id, pr_number, run_id, merged_at_ms, branch_name, head_sha, merge_sha)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(project_id, pr_number) DO UPDATE SET
@@ -1005,7 +1103,7 @@ impl SqliteStore {
             "SELECT project_id, pr_number, run_id, branch_name, head_sha, merge_sha, merged_at_ms
              FROM tracked_prs ORDER BY project_id ASC, pr_number ASC"
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare_cached(sql)?;
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<yunta_domain::merge_queue::TrackedPrRecord> {
             Ok(yunta_domain::merge_queue::TrackedPrRecord {
                 project_id: r.get(0)?,
@@ -1037,7 +1135,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         let caps_json = serde_json::to_string(&node.capabilities)?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO worker_nodes (worker_id, capabilities_json, last_heartbeat_ms)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(worker_id) DO UPDATE SET
@@ -1053,7 +1151,7 @@ impl SqliteStore {
         &self,
     ) -> Result<Vec<yunta_domain::cluster::WorkerNodeRecord>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT worker_id, capabilities_json, last_heartbeat_ms
              FROM worker_nodes ORDER BY worker_id ASC",
         )?;
@@ -1077,39 +1175,278 @@ impl SqliteStore {
         Ok(out)
     }
 
-    /// Atomically claims or re-claims a run lease in `worker_leases`, incrementing `lease_epoch`.
+    /// Refreshes a registered worker node's `last_heartbeat_ms`; returns `false` if unknown.
+    pub fn touch_worker_heartbeat(&self, worker_id: &str, now_ms: i64) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let affected = conn
+            .prepare_cached("UPDATE worker_nodes SET last_heartbeat_ms = ?1 WHERE worker_id = ?2")?
+            .execute(params![now_ms, worker_id])?;
+        Ok(affected > 0)
+    }
+
+    /// Enqueues a run into `worker_queue` for WFQ pool dispatch.
+    pub fn enqueue_worker_run(
+        &self,
+        row: &crate::traits::WorkerQueueRow,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock()?;
+        let priority = serde_json::to_string(&row.priority)?;
+        conn.prepare_cached(
+            "INSERT INTO worker_queue
+             (run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+              source_bundle_digest, base_sha, work_spec_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(run_id) DO UPDATE SET
+               project_id = excluded.project_id,
+               pool = excluded.pool,
+               priority = excluded.priority,
+               enqueued_at_ms = excluded.enqueued_at_ms,
+               is_merge_repair = excluded.is_merge_repair,
+               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_queue.source_bundle_digest),
+               base_sha = COALESCE(excluded.base_sha, worker_queue.base_sha),
+               work_spec_json = COALESCE(excluded.work_spec_json, worker_queue.work_spec_json)",
+        )?
+        .execute(params![
+            row.run_id,
+            row.project_id,
+            row.pool,
+            priority,
+            row.enqueued_at_ms,
+            i64::from(row.is_merge_repair),
+            row.source_bundle_digest.as_ref().map(Digest::as_str),
+            row.base_sha.as_deref(),
+            row.work_spec_json.as_deref(),
+        ])?;
+        Ok(())
+    }
+
+    /// Lists queued worker runs for `pool` (or all pools when `None`), ordered by enqueue timestamp.
+    pub fn list_worker_queue(
+        &self,
+        pool: Option<&str>,
+    ) -> Result<Vec<crate::traits::WorkerQueueRow>, StoreError> {
+        let conn = self.lock()?;
+        let sql = if pool.is_some() {
+            "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                    source_bundle_digest, base_sha, work_spec_json
+             FROM worker_queue WHERE pool = ?1 ORDER BY enqueued_at_ms ASC, run_id ASC"
+        } else {
+            "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                    source_bundle_digest, base_sha, work_spec_json
+             FROM worker_queue ORDER BY enqueued_at_ms ASC, run_id ASC"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        };
+        let raw_rows: Vec<_> = if let Some(p) = pool {
+            stmt.query_map([p], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (
+            run_id,
+            project_id,
+            pool,
+            priority_s,
+            enqueued_at_ms,
+            is_merge_repair,
+            bundle_s,
+            base_sha,
+            work_spec_json,
+        ) in raw_rows
+        {
+            let priority = serde_json::from_str(&priority_s)?;
+            let source_bundle_digest = match bundle_s {
+                Some(s) => Some(Digest::parse(s)?),
+                None => None,
+            };
+            out.push(crate::traits::WorkerQueueRow {
+                run_id,
+                project_id,
+                pool,
+                priority,
+                enqueued_at_ms,
+                is_merge_repair: is_merge_repair != 0,
+                source_bundle_digest,
+                base_sha,
+                work_spec_json,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Removes `run_id` from `worker_queue`; returns the removed row if present.
+    pub fn remove_worker_queue_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::traits::WorkerQueueRow>, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let raw = tx
+            .prepare_cached(
+                "SELECT run_id, project_id, pool, priority, enqueued_at_ms, is_merge_repair,
+                        source_bundle_digest, base_sha, work_spec_json
+                 FROM worker_queue WHERE run_id = ?1",
+            )?
+            .query_row([run_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })
+            .optional()?;
+        if raw.is_some() {
+            tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+                .execute([run_id])?;
+        }
+        tx.commit()?;
+        let Some((
+            run_id,
+            project_id,
+            pool,
+            priority_s,
+            enqueued_at_ms,
+            is_merge_repair,
+            bundle_s,
+            base_sha,
+            work_spec_json,
+        )) = raw
+        else {
+            return Ok(None);
+        };
+        let priority = serde_json::from_str(&priority_s)?;
+        let source_bundle_digest = match bundle_s {
+            Some(s) => Some(Digest::parse(s)?),
+            None => None,
+        };
+        Ok(Some(crate::traits::WorkerQueueRow {
+            run_id,
+            project_id,
+            pool,
+            priority,
+            enqueued_at_ms,
+            is_merge_repair: is_merge_repair != 0,
+            source_bundle_digest,
+            base_sha,
+            work_spec_json,
+        }))
+    }
+
+    /// Atomically claims or re-claims a run lease in `worker_leases`, incrementing `lease_epoch`
+    /// monotonically without ever resetting past epochs.
     pub fn claim_worker_lease(
         &self,
         run_id: &str,
         worker_id: &str,
     ) -> Result<yunta_domain::cluster::WorkerLeaseRecord, StoreError> {
+        self.claim_worker_lease_with_meta(run_id, worker_id, 0, None, None, None)
+    }
+
+    /// Atomically claims or re-claims a run lease in `worker_leases` along with source bundle
+    /// and work specification metadata, incrementing `lease_epoch` strictly monotonically.
+    pub fn claim_worker_lease_with_meta(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        leased_at_ms: i64,
+        source_bundle_digest: Option<&Digest>,
+        base_sha: Option<&str>,
+        work_spec_json: Option<&str>,
+    ) -> Result<yunta_domain::cluster::WorkerLeaseRecord, StoreError> {
+        self.try_claim_worker_lease_with_meta(
+            run_id,
+            worker_id,
+            leased_at_ms,
+            source_bundle_digest,
+            base_sha,
+            work_spec_json,
+            true,
+        )?
+        .ok_or_else(|| {
+            StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
+                "unconditional lease claim returned None".to_string(),
+            ))
+        })
+    }
+
+    /// Atomically claims a run lease in `worker_leases` with optional active-lease protection.
+    ///
+    /// When `allow_steal_active` is `false` and `run_id` already has an active lease,
+    /// returns `Ok(None)` without modifying `worker_leases` or bumping `lease_epoch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_claim_worker_lease_with_meta(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        leased_at_ms: i64,
+        source_bundle_digest: Option<&Digest>,
+        base_sha: Option<&str>,
+        work_spec_json: Option<&str>,
+        allow_steal_active: bool,
+    ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current_epoch: Option<i64> = tx
-            .prepare("SELECT lease_epoch FROM worker_leases WHERE run_id = ?1")?
-            .query_row([run_id], |r| r.get(0))
+        let existing: Option<(i64, i64)> = tx
+            .prepare_cached("SELECT active, lease_epoch FROM worker_leases WHERE run_id = ?1")?
+            .query_row([run_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
-        let next_epoch = u64::try_from(current_epoch.unwrap_or(0))
+        if let Some((active, _)) = existing {
+            if !allow_steal_active && active != 0 {
+                return Ok(None);
+            }
+        }
+        let next_epoch = u64::try_from(existing.map_or(0, |(_, e)| e))
             .unwrap_or(0)
             .saturating_add(1);
-        tx.prepare(
-            "INSERT INTO worker_leases (run_id, worker_id, lease_epoch)
-             VALUES (?1, ?2, ?3)
+        tx.prepare_cached(
+            "INSERT INTO worker_leases
+             (run_id, worker_id, lease_epoch, active, source_bundle_digest, base_sha, work_spec_json, leased_at_ms)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7)
              ON CONFLICT(run_id) DO UPDATE SET
                worker_id = excluded.worker_id,
-               lease_epoch = excluded.lease_epoch",
+               lease_epoch = excluded.lease_epoch,
+               active = 1,
+               source_bundle_digest = COALESCE(excluded.source_bundle_digest, worker_leases.source_bundle_digest),
+               base_sha = COALESCE(excluded.base_sha, worker_leases.base_sha),
+               work_spec_json = COALESCE(excluded.work_spec_json, worker_leases.work_spec_json),
+               leased_at_ms = excluded.leased_at_ms",
         )?
         .execute(params![
             run_id,
             worker_id,
-            i64::try_from(next_epoch).unwrap_or(i64::MAX)
+            i64::try_from(next_epoch).unwrap_or(i64::MAX),
+            source_bundle_digest.map(Digest::as_str),
+            base_sha,
+            work_spec_json,
+            leased_at_ms,
         ])?;
         tx.commit()?;
-        Ok(yunta_domain::cluster::WorkerLeaseRecord {
+        Ok(Some(yunta_domain::cluster::WorkerLeaseRecord {
             run_id: run_id.to_string(),
             worker_id: worker_id.to_string(),
             lease_epoch: next_epoch,
-        })
+        }))
     }
 
     /// Returns the active [`yunta_domain::cluster::WorkerLeaseRecord`] for `run_id`, if any.
@@ -1119,7 +1456,10 @@ impl SqliteStore {
     ) -> Result<Option<yunta_domain::cluster::WorkerLeaseRecord>, StoreError> {
         let conn = self.lock()?;
         let row: Option<(String, i64)> = conn
-            .prepare("SELECT worker_id, lease_epoch FROM worker_leases WHERE run_id = ?1")?
+            .prepare_cached(
+                "SELECT worker_id, lease_epoch FROM worker_leases
+                 WHERE run_id = ?1 AND active = 1",
+            )?
             .query_row([run_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(row.map(
@@ -1131,15 +1471,219 @@ impl SqliteStore {
         ))
     }
 
-    /// Releases a worker lease if `expected_epoch` matches; returns `false` on stale epoch.
+    /// Returns the active [`crate::traits::ActiveWorkerLeaseRow`] for `run_id`, if any.
+    pub fn get_worker_lease_with_meta(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<crate::traits::ActiveWorkerLeaseRow>, StoreError> {
+        let conn = self.lock()?;
+        let row = conn
+            .prepare_cached(
+                "SELECT worker_id, lease_epoch, leased_at_ms,
+                        source_bundle_digest, base_sha, work_spec_json
+                 FROM worker_leases WHERE run_id = ?1 AND active = 1",
+            )?
+            .query_row([run_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .optional()?;
+        let Some((worker_id, epoch, leased_at_ms, bundle_s, base_sha, work_spec_json)) = row else {
+            return Ok(None);
+        };
+        let source_bundle_digest = match bundle_s {
+            Some(s) => Some(Digest::parse(s)?),
+            None => None,
+        };
+        Ok(Some(crate::traits::ActiveWorkerLeaseRow {
+            run_id: run_id.to_string(),
+            worker_id,
+            lease_epoch: u64::try_from(epoch).unwrap_or(0),
+            leased_at_ms,
+            source_bundle_digest,
+            base_sha,
+            work_spec_json,
+        }))
+    }
+
+    /// Returns whether `digest` is referenced in `object_refs` as a committed run artifact
+    /// for `run_id` (or matches the run's active worker source bundle digest).
+    pub fn is_object_scoped_to_run(
+        &self,
+        run_id: &str,
+        digest: &Digest,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let has_ref: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM object_refs
+                 WHERE owner_kind = 'run' AND owner_id = ?1 AND digest = ?2 LIMIT 1",
+            )?
+            .query_row(params![run_id, digest.as_str()], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if has_ref {
+            return Ok(true);
+        }
+        let has_bundle: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM worker_leases
+                 WHERE run_id = ?1 AND source_bundle_digest = ?2 LIMIT 1",
+            )?
+            .query_row(params![run_id, digest.as_str()], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        Ok(has_bundle)
+    }
+
+    /// Returns whether `digest` is authorized to be referenced by a worker checkpoint for
+    /// `run_id` (either already owned by `run_id` or presigned for upload by `run_id`).
+    pub fn is_worker_upload_authorized(
+        &self,
+        run_id: &str,
+        digest: &Digest,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let has_ref: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM object_refs
+                 WHERE owner_kind IN ('run', 'worker_upload') AND owner_id = ?1 AND digest = ?2
+                 LIMIT 1",
+            )?
+            .query_row(params![run_id, digest.as_str()], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if has_ref {
+            return Ok(true);
+        }
+        let has_bundle: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM worker_leases
+                 WHERE run_id = ?1 AND source_bundle_digest = ?2 LIMIT 1",
+            )?
+            .query_row(params![run_id, digest.as_str()], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        Ok(has_bundle)
+    }
+
+    /// Returns whether `digest` is referenced by any owner other than `run_id`
+    /// (including another run's committed/in-flight artifacts, ingestion, merge queue,
+    /// or another run's active worker source bundle).
+    pub fn is_object_owned_by_other_run(
+        &self,
+        run_id: &str,
+        digest: &Digest,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let owned_ref: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM object_refs
+                 WHERE digest = ?2
+                   AND NOT (owner_kind IN ('run', 'worker_upload') AND owner_id = ?1)
+                 LIMIT 1",
+            )?
+            .query_row(params![run_id, digest.as_str()], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if owned_ref {
+            return Ok(true);
+        }
+        let owned_lease: bool = conn
+            .prepare_cached(
+                "SELECT 1 FROM worker_leases
+                 WHERE run_id != ?1 AND source_bundle_digest = ?2
+                 LIMIT 1",
+            )?
+            .query_row(params![run_id, digest.as_str()], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        Ok(owned_lease)
+    }
+
+    /// Returns all currently active worker leases with metadata.
+    pub fn list_active_worker_leases(
+        &self,
+    ) -> Result<Vec<crate::traits::ActiveWorkerLeaseRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT run_id, worker_id, lease_epoch, leased_at_ms,
+                    source_bundle_digest, base_sha, work_spec_json
+             FROM worker_leases WHERE active = 1 ORDER BY run_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (run_id, worker_id, epoch, leased_at_ms, bundle_s, base_sha, work_spec_json) = row?;
+            let source_bundle_digest = match bundle_s {
+                Some(s) => Some(Digest::parse(s)?),
+                None => None,
+            };
+            out.push(crate::traits::ActiveWorkerLeaseRow {
+                run_id,
+                worker_id,
+                lease_epoch: u64::try_from(epoch).unwrap_or(0),
+                leased_at_ms,
+                source_bundle_digest,
+                base_sha,
+                work_spec_json,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Releases a worker lease if `(worker_id, expected_epoch)` matches an active lease while
+    /// preserving the monotonic high-water `lease_epoch`; returns `false` on stale epoch or
+    /// mismatched owner.
     pub fn release_worker_lease(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        expected_epoch: u64,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock()?;
+        let affected = conn
+            .prepare_cached(
+                "UPDATE worker_leases SET active = 0
+                 WHERE run_id = ?1 AND worker_id = ?2 AND lease_epoch = ?3 AND active = 1",
+            )?
+            .execute(params![
+                run_id,
+                worker_id,
+                i64::try_from(expected_epoch).unwrap_or(i64::MAX)
+            ])?;
+        Ok(affected > 0)
+    }
+
+    /// Force-releases a stale active worker lease by `(run_id, expected_epoch)` during
+    /// Control Plane reaping, preserving the monotonic high-water `lease_epoch`.
+    pub fn force_release_worker_lease(
         &self,
         run_id: &str,
         expected_epoch: u64,
     ) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let affected = conn
-            .prepare("DELETE FROM worker_leases WHERE run_id = ?1 AND lease_epoch = ?2")?
+            .prepare_cached(
+                "UPDATE worker_leases SET active = 0
+                 WHERE run_id = ?1 AND lease_epoch = ?2 AND active = 1",
+            )?
             .execute(params![
                 run_id,
                 i64::try_from(expected_epoch).unwrap_or(i64::MAX)
@@ -1156,7 +1700,7 @@ impl SqliteStore {
         let conn = self.lock()?;
         let payload = serde_json::json!({ "spec": spec, "view": view });
         let json_str = serde_json::to_string(&payload)?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO initiatives (initiative_id, spec_json)
              VALUES (?1, ?2)
              ON CONFLICT(initiative_id) DO UPDATE SET spec_json = excluded.spec_json",
@@ -1178,7 +1722,7 @@ impl SqliteStore {
     > {
         let conn = self.lock()?;
         let raw: Option<String> = conn
-            .prepare("SELECT spec_json FROM initiatives WHERE initiative_id = ?1")?
+            .prepare_cached("SELECT spec_json FROM initiatives WHERE initiative_id = ?1")?
             .query_row([initiative_id], |r| r.get(0))
             .optional()?;
         let Some(s) = raw else { return Ok(None) };
@@ -1194,7 +1738,7 @@ impl SqliteStore {
     ) -> Result<Vec<yunta_domain::initiative::InitiativeView>, StoreError> {
         let conn = self.lock()?;
         let mut stmt =
-            conn.prepare("SELECT spec_json FROM initiatives ORDER BY initiative_id ASC")?;
+            conn.prepare_cached("SELECT spec_json FROM initiatives ORDER BY initiative_id ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -1214,7 +1758,7 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
         let body = serde_json::to_string(&serde_json::json!({ "detail": detail }))?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO initiative_events (initiative_id, at_ms, body_json)
              VALUES (?1, ?2, ?3)",
         )?
@@ -1231,7 +1775,7 @@ impl SqliteStore {
         let outcome_s = serde_json::to_string(&rec.outcome)?
             .trim_matches('"')
             .to_string();
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO deployment_events (project_id, environment, merge_sha, outcome, recorded_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?
@@ -1248,11 +1792,11 @@ impl SqliteStore {
     /// Returns whether at least one `deployed` event exists for `project_id`.
     pub fn has_active_deployment_telemetry(&self, project_id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM deployment_events WHERE project_id = ?1 AND outcome = 'deployed'",
-            [project_id],
-            |r| r.get(0),
-        )?;
+        let count: i64 = conn
+            .prepare_cached(
+                "SELECT COUNT(*) FROM deployment_events WHERE project_id = ?1 AND outcome = 'deployed'",
+            )?
+            .query_row([project_id], |r| r.get(0))?;
         Ok(count > 0)
     }
 
@@ -1260,7 +1804,7 @@ impl SqliteStore {
     pub fn get_clean_pr_streak(&self, project_id: &str, pack_ref: &str) -> Result<u32, StoreError> {
         let conn = self.lock()?;
         let val: Option<i64> = conn
-            .prepare(
+            .prepare_cached(
                 "SELECT consecutive_clean_prs FROM adoption_clean_streak
                  WHERE project_id = ?1 AND pack_ref = ?2",
             )?
@@ -1277,7 +1821,7 @@ impl SqliteStore {
         streak: u32,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO adoption_clean_streak (project_id, pack_ref, consecutive_clean_prs)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(project_id, pack_ref) DO UPDATE SET
@@ -1293,24 +1837,24 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let packs: Vec<String> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT pack_ref FROM adoption_state WHERE project_id = ?1 AND level >= 3",
             )?;
             let rows = stmt.query_map([project_id], |r| r.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
         for pack_ref in &packs {
-            tx.prepare(
+            tx.prepare_cached(
                 "UPDATE adoption_state SET level = 2 WHERE project_id = ?1 AND pack_ref = ?2",
             )?
             .execute(params![project_id, pack_ref])?;
-            tx.prepare(
+            tx.prepare_cached(
                 "INSERT INTO adoption_events (project_id, pack_ref, at_ms, level)
                  VALUES (?1, ?2, ?3, 2)",
             )?
             .execute(params![project_id, pack_ref, now_ms])?;
         }
-        tx.prepare(
+        tx.prepare_cached(
             "UPDATE adoption_clean_streak SET consecutive_clean_prs = 0 WHERE project_id = ?1",
         )?
         .execute([project_id])?;
@@ -1323,7 +1867,7 @@ impl SqliteStore {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
                  VALUES (?1, 'default', 'fragua', 'finished', 'delivered', 5, ?2, ?3)",
             )?;
@@ -1447,7 +1991,7 @@ impl EventStore for SqliteStore {
         limit: u32,
     ) -> Result<Vec<PublicEventRow>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT position, at_ms, run_id, body_json
              FROM public_events WHERE position > ?1 ORDER BY position ASC LIMIT ?2",
         )?;
@@ -1481,7 +2025,7 @@ impl EventStore for SqliteStore {
 
     fn list_runs(&self) -> Result<Vec<RunSummary>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms
              FROM runs ORDER BY run_id ASC",
         )?;
@@ -1516,7 +2060,7 @@ impl EventStore for SqliteStore {
 
     fn list_open_decisions(&self) -> Result<Vec<OpenDecisionRow>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT decision_id, run_id, kind, node_path, opened_at_ms, expires_at_ms
              FROM decisions ORDER BY decision_id ASC",
         )?;
@@ -1553,7 +2097,7 @@ impl EventStore for SqliteStore {
         digest: &Digest,
     ) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT OR IGNORE INTO object_refs (owner_kind, owner_id, digest)
              VALUES (?1, ?2, ?3)",
         )?
@@ -1564,7 +2108,7 @@ impl EventStore for SqliteStore {
     fn referenced_objects(&self) -> Result<Vec<Digest>, StoreError> {
         let conn = self.lock()?;
         let mut stmt =
-            conn.prepare("SELECT DISTINCT digest FROM object_refs ORDER BY digest ASC")?;
+            conn.prepare_cached("SELECT DISTINCT digest FROM object_refs ORDER BY digest ASC")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -1576,7 +2120,7 @@ impl EventStore for SqliteStore {
     fn get_cursor(&self, stream: &str, reader: &str) -> Result<u64, StoreError> {
         let conn = self.lock()?;
         let val: Option<i64> = conn
-            .prepare("SELECT cursor FROM cursors WHERE stream = ?1 AND reader = ?2")?
+            .prepare_cached("SELECT cursor FROM cursors WHERE stream = ?1 AND reader = ?2")?
             .query_row(params![stream, reader], |row| row.get(0))
             .optional()?;
         Ok(val.and_then(|v| u64::try_from(v).ok()).unwrap_or(0))
@@ -1584,7 +2128,7 @@ impl EventStore for SqliteStore {
 
     fn set_cursor(&self, stream: &str, reader: &str, cursor: u64) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO cursors (stream, reader, cursor) VALUES (?1, ?2, ?3)
              ON CONFLICT(stream, reader) DO UPDATE SET cursor = excluded.cursor",
         )?
@@ -1598,7 +2142,7 @@ impl EventStore for SqliteStore {
 
     fn enqueue_outbox(&self, topic: &str, payload: &str, at: Timestamp) -> Result<i64, StoreError> {
         let conn = self.lock()?;
-        conn.prepare(
+        conn.prepare_cached(
             "INSERT INTO outbox (topic, payload, created_at_ms, attempts)
              VALUES (?1, ?2, ?3, 0)",
         )?
@@ -1608,7 +2152,7 @@ impl EventStore for SqliteStore {
 
     fn pending_outbox(&self, limit: u32) -> Result<Vec<OutboxEntry>, StoreError> {
         let conn = self.lock()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, topic, payload, created_at_ms, attempts
              FROM outbox ORDER BY id ASC LIMIT ?1",
         )?;
@@ -1637,7 +2181,7 @@ impl EventStore for SqliteStore {
 
     fn complete_outbox(&self, id: i64) -> Result<(), StoreError> {
         let conn = self.lock()?;
-        conn.prepare("DELETE FROM outbox WHERE id = ?1")?
+        conn.prepare_cached("DELETE FROM outbox WHERE id = ?1")?
             .execute([id])?;
         Ok(())
     }
@@ -1655,7 +2199,7 @@ impl EventStore for SqliteStore {
 
         let mut all_events: Vec<Event> = Vec::new();
         {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT run_id, seq, at_ms, actor_json, body_json
                  FROM events ORDER BY run_id ASC, seq ASC",
             )?;
@@ -1818,7 +2362,7 @@ fn check_or_record_incident_in_tx(
     Ok(IncidentCheck::Accepted)
 }
 
-struct SerializedEvent {
+pub(crate) struct SerializedEvent {
     actor_json: String,
     body_json: String,
     public_event: Option<(&'static str, String)>,
@@ -2095,7 +2639,7 @@ fn insert_run_object_ref(tx: &Connection, run_id: &str, digest: &Digest) -> Resu
     Ok(())
 }
 
-fn event_digests(body: &EventBody) -> Vec<&Digest> {
+pub(crate) fn event_digests(body: &EventBody) -> Vec<&Digest> {
     let mut out = Vec::new();
     match body {
         EventBody::RunCreated {
@@ -2131,8 +2675,14 @@ fn event_digests(body: &EventBody) -> Vec<&Digest> {
                 out.push(d);
             }
         }
-        EventBody::DocumentAccepted { digest, .. } | EventBody::CheckpointSaved { digest } => {
+        EventBody::DocumentAccepted { digest, .. } => {
             out.push(digest);
+        }
+        EventBody::CheckpointSaved { digest, refs } => {
+            out.push(digest);
+            for sub in refs {
+                out.push(sub);
+            }
         }
         EventBody::CriteriaJudged { results, .. } | EventBody::DeliveryJudged { results, .. } => {
             for r in results {

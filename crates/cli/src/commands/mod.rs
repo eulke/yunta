@@ -204,8 +204,13 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         | Method::Unsubscribe
         | Method::WorkerRegister
         | Method::WorkerClaim
+        | Method::WorkerHeartbeat
         | Method::WorkerAppendEvents
-        | Method::WorkerRelease => None,
+        | Method::WorkerVoiceStream
+        | Method::WorkerControlStream
+        | Method::WorkerRelease
+        | Method::BlobPresignPut
+        | Method::BlobPresignGet => None,
         Method::ProjectInit => Some("init"),
         Method::ProjectList => Some("project list"),
         Method::ProjectAdd => Some("project add"),

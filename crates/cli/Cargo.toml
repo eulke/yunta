@@ -47,6 +47,7 @@ yunta-engine.workspace = true
 yunta-forge.workspace = true
 yunta-sandbox.workspace = true
 yunta-server.workspace = true
+yunta-store.workspace = true
 
 [build-dependencies]
 vergen-gitcl.workspace = true

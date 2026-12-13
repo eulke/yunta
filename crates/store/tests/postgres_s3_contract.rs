@@ -1,0 +1,597 @@
+//! Real PostgreSQL 16 + MinIO S3 + SQLite checksummed migration contract suite.
+//!
+//! Offline SQLite migration/checksum tests always run. Real PostgreSQL and MinIO tests
+//! execute whenever `YUNTA_TEST_POSTGRES_URL` / `YUNTA_TEST_S3_ENDPOINT` are configured
+//! (and fail loudly if `YUNTA_REQUIRE_FACTORY_SERVICES=1` without those variables).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use rusqlite::Connection;
+use tokio_util::sync::CancellationToken;
+use yunta_domain::cluster::{DeploymentOutcome, DeploymentStatusRecord, LeaderRole};
+use yunta_domain::event::{Actor, Event, EventBody};
+use yunta_domain::id::{
+    Digest, NodePath, ProjectId, RunId, Seq, StepId, StepKind, Timestamp, WorkflowName,
+};
+use yunta_store::migrations::{sqlite_migrations, SCHEMA_VERSION};
+use yunta_store::postgres::pubsub::PG_CHANNEL_RUN_EVENTS;
+use yunta_store::postgres::{
+    PgPubSub, PostgresConfig, PostgresLeaderElector, PostgresStore, PG_CHANNEL_VOICE,
+    PG_CHANNEL_WORKER_CONTROL,
+};
+use yunta_store::s3::{S3BlobStore, S3Config};
+use yunta_store::sqlite::{IncidentCheck, SqliteStore};
+use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner, StoreError};
+
+fn require_or_skip_env(name: &str) -> Option<String> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => Some(v),
+        _ => {
+            assert!(
+                std::env::var("YUNTA_REQUIRE_FACTORY_SERVICES").is_err(),
+                "{name} must be set when YUNTA_REQUIRE_FACTORY_SERVICES=1"
+            );
+            None
+        }
+    }
+}
+
+fn unique_test_schema(prefix: &str) -> String {
+    let ts = jiff::Timestamp::now().as_millisecond();
+    format!("yunta_{prefix}_{}_{}", std::process::id(), ts)
+}
+
+fn run_created_event(run: &RunId) -> Event {
+    Event {
+        run: run.clone(),
+        seq: Seq::FIRST,
+        at: Timestamp::from_millis(1_700_000_000_000),
+        actor: Actor::engine(),
+        body: EventBody::RunCreated {
+            project: ProjectId::example(),
+            workflow: WorkflowName::example(),
+            workflow_digest: Digest::of_bytes(b"wf"),
+            config: Box::default(),
+            base_sha: "abc1234".to_string(),
+            inputs: BTreeMap::new(),
+            given_gates: BTreeMap::new(),
+            work_item_fingerprint: None,
+            effective_level: None,
+        },
+    }
+}
+
+fn commit_event(run: &RunId, seq: u64, sha: &str) -> Event {
+    let node = NodePath::parse("implement").unwrap();
+    Event {
+        run: run.clone(),
+        seq: Seq::new(seq).unwrap(),
+        at: Timestamp::from_millis(1_700_000_000_000 + i64::try_from(seq).unwrap_or(0)),
+        actor: Actor::engine(),
+        body: EventBody::CommitRecorded {
+            sha: sha.to_string(),
+            node: node.clone(),
+            task: None,
+            step: StepId::derive(
+                &node,
+                1,
+                None,
+                StepKind::SessionOpen,
+                u32::try_from(seq).unwrap_or(0),
+            ),
+        },
+    }
+}
+
+#[test]
+fn sqlite_rusqlite_migration_upgrades_schema_4_with_backup_and_verifies_checksums() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("yunta.db");
+
+    // Seed a real pre-`user_version` schema 4 SQLite database on disk using the exact
+    // production migrations 1..=4, then reset PRAGMA user_version = 0 and record meta.schema_version = 4.
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        sqlite_migrations()
+            .to_version(&mut conn, 4)
+            .expect("seed real schema 4");
+        conn.pragma_update(None, "user_version", 0u32).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')",
+            [],
+        )
+        .unwrap();
+        let ev = run_created_event(&RunId::example());
+        conn.execute(
+            "INSERT INTO events (run_id, seq, at_ms, kind, actor_json, body_json)
+             VALUES (?1, ?2, ?3, 'run_created', ?4, ?5)",
+            rusqlite::params![
+                ev.run.as_str(),
+                1i64,
+                ev.at.as_millis(),
+                serde_json::to_string(&ev.actor).unwrap(),
+                serde_json::to_string(&ev.body).unwrap(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, project_id, workflow, status, outcome, last_seq, created_at_ms, updated_at_ms)
+             VALUES (?1, 'default', 'fragua', 'running', NULL, 1, ?2, ?2)",
+            rusqlite::params![ev.run.as_str(), ev.at.as_millis()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO worker_leases (run_id, worker_id, lease_epoch) VALUES (?1, ?2, ?3)",
+            rusqlite::params![ev.run.as_str(), "wrk-old", 3i64],
+        )
+        .unwrap();
+    }
+
+    // Opening with `SqliteStore::open` must create `.pre-migrate-4.db` (mode 0600 on Unix),
+    // upgrade to SCHEMA_VERSION, preserve existing events/leases, and record checksums for every migration.
+    {
+        let store = SqliteStore::open(&db_path).expect("upgrade schema 4 -> 5");
+        let backup_path = db_path.with_extension("pre-migrate-4.db");
+        assert!(
+            backup_path.is_file(),
+            "automatic pre-migration safety backup must exist at {}",
+            backup_path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "pre-migration backup must enforce 0600 permissions"
+            );
+        }
+        let events = store.events_for_run(&RunId::example()).unwrap();
+        assert_eq!(events.len(), 1);
+        let lease = store
+            .get_worker_lease(RunId::example().as_str())
+            .unwrap()
+            .expect("existing lease preserved");
+        assert_eq!(lease.lease_epoch, 3);
+    }
+
+    // Verify PRAGMA user_version and migration checksums in meta.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let uv: u32 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, SCHEMA_VERSION);
+        for idx in 1..=SCHEMA_VERSION {
+            let key = format!("migration_checksum_{idx}");
+            let sum: String = conn
+                .query_row("SELECT value FROM meta WHERE key = ?1", [&key], |r| {
+                    r.get(0)
+                })
+                .expect("checksum present");
+            assert_eq!(sum.len(), 64);
+        }
+
+        // Tamper with a recorded checksum and assert SqliteStore refuses to open!
+        conn.execute(
+            "UPDATE meta SET value = 'deadbeef' WHERE key = 'migration_checksum_1'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let err = SqliteStore::open(&db_path)
+        .err()
+        .expect("corrupted migration checksum must fail closed");
+    assert!(
+        matches!(err, StoreError::Migration(_)),
+        "expected StoreError::Migration, got {err:?}"
+    );
+}
+
+#[test]
+fn postgres_real_migrations_events_concurrency_gc_and_p95() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("store");
+    let cfg = PostgresConfig {
+        dsn,
+        schema,
+        ..PostgresConfig::default()
+    };
+
+    let pg = PostgresStore::connect(cfg.clone()).expect("connect real postgres");
+    // Second connection against same schema validates idempotent migrations and checksums.
+    let pg2 = PostgresStore::connect(cfg).expect("reconnect real postgres");
+
+    // 1. Append, conflict detection, object_refs GC protection, snapshots, rebuild_projections.
+    let run_a = RunId::from_parts(1_700_000_000_001, 1);
+    pg.append(&run_created_event(&run_a)).unwrap();
+    let conflict = pg.append(&run_created_event(&run_a));
+    assert!(
+        matches!(conflict, Err(StoreError::SequenceMismatch { .. })),
+        "duplicate seq must return StoreError::SequenceMismatch, got {conflict:?}"
+    );
+
+    let blob_digest = Digest::of_bytes(b"protected-checkpoint");
+    pg.record_object_ref(ObjectRefOwner::Run, run_a.as_str(), &blob_digest)
+        .unwrap();
+    assert!(pg
+        .is_object_scoped_to_run(run_a.as_str(), &blob_digest)
+        .unwrap());
+    assert!(pg.referenced_objects().unwrap().contains(&blob_digest));
+
+    let other_run = RunId::from_parts(1_700_000_000_002, 2);
+    assert!(!pg
+        .is_object_scoped_to_run(other_run.as_str(), &blob_digest)
+        .unwrap());
+
+    // 2. Concurrent per-run appends across 4 distinct runs simultaneously.
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for idx in 0..4u128 {
+            let store_ref = if idx % 2 == 0 { &pg } else { &pg2 };
+            handles.push(scope.spawn(move || {
+                let rid = RunId::from_parts(1_700_000_100_000, idx + 10);
+                store_ref.append(&run_created_event(&rid)).unwrap();
+                for seq in 2..=25u64 {
+                    store_ref
+                        .append(&commit_event(&rid, seq, &format!("c-{idx}-{seq}")))
+                        .unwrap();
+                }
+                let evs = store_ref.events_for_run(&rid).unwrap();
+                assert_eq!(evs.len(), 25);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+
+    // 3. Projection rebuild parity from append-only event log.
+    pg.rebuild_projections().unwrap();
+    let runs = pg.list_runs().unwrap();
+    assert!(runs.len() >= 5);
+
+    // 3b. Verify strict non-public schema isolation (search_path has no `, public` fallback).
+    let other_schema = unique_test_schema("isolated");
+    let pg_isolated = PostgresStore::connect(PostgresConfig {
+        dsn: pg.config().dsn.clone(),
+        schema: other_schema,
+        ..PostgresConfig::default()
+    })
+    .expect("connect isolated postgres schema");
+    assert!(
+        pg_isolated.list_runs().unwrap().is_empty(),
+        "isolated schema must not observe runs from another schema"
+    );
+
+    // 3c. Verify webhook outbox JSON envelope parity (`payload` key + mirrored `decision_id`).
+    pg_isolated
+        .upsert_webhook("bridge", "https://example.invalid/hook", "sec")
+        .unwrap();
+    pg_isolated
+        .append_public_event_and_enqueue_webhooks(
+            1_700_000_000_000,
+            "decision_opened",
+            run_a.as_str(),
+            r#"{"kind":"decision_opened","decision":"dec-42"}"#,
+        )
+        .unwrap();
+    let due = pg_isolated
+        .due_webhook_deliveries(1_700_000_000_100, 10)
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    let envelope: serde_json::Value = serde_json::from_str(&due[0].payload).unwrap();
+    assert_eq!(envelope["payload"]["decision"], "dec-42");
+    assert_eq!(envelope["payload"]["decision_id"], "dec-42");
+
+    // 3d. Verify concurrent same-fingerprint incident dedup (advisory lock prevents PK errors)
+    //     and `has_active_deployment_telemetry` requires `outcome = 'deployed'`.
+    let results: Vec<IncidentCheck> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for idx in 0..4u128 {
+            let store_ref = &pg_isolated;
+            handles.push(scope.spawn(move || {
+                let rid = RunId::from_parts(1_700_000_500_000, idx + 1);
+                store_ref
+                    .check_or_record_incident("fp-race-test", &rid, 1_700_000_000_000, 60_000)
+                    .unwrap()
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let accepted = results
+        .iter()
+        .filter(|r| matches!(r, IncidentCheck::Accepted))
+        .count();
+    let deduped = results
+        .iter()
+        .filter(|r| matches!(r, IncidentCheck::Deduplicated { .. }))
+        .count();
+    assert_eq!(accepted, 1);
+    assert_eq!(deduped, 3);
+
+    pg_isolated
+        .record_deployment_event(&DeploymentStatusRecord {
+            project_id: "proj-deploy".to_string(),
+            environment: "prod".to_string(),
+            merge_sha: "sha1".to_string(),
+            outcome: DeploymentOutcome::Failed,
+            recorded_at_ms: 1_700_000_000_000,
+        })
+        .unwrap();
+    assert!(
+        !pg_isolated
+            .has_active_deployment_telemetry("proj-deploy")
+            .unwrap(),
+        "failed deployment must not count as active deployment telemetry"
+    );
+    pg_isolated
+        .record_deployment_event(&DeploymentStatusRecord {
+            project_id: "proj-deploy".to_string(),
+            environment: "prod".to_string(),
+            merge_sha: "sha2".to_string(),
+            outcome: DeploymentOutcome::Deployed,
+            recorded_at_ms: 1_700_000_001_000,
+        })
+        .unwrap();
+    assert!(pg_isolated
+        .has_active_deployment_telemetry("proj-deploy")
+        .unwrap());
+
+    // 3e. Verify seq=1 without RunCreated returns SequenceMismatch (matching SQLite).
+    let orphan_run = RunId::from_parts(1_700_000_600_000, 7);
+    assert!(matches!(
+        pg_isolated.append(&commit_event(&orphan_run, 1, "bad-first")),
+        Err(StoreError::SequenceMismatch { .. })
+    ));
+
+    // 4. Measure real Postgres event append p95 (< 15 ms).
+    let bench_run = RunId::from_parts(1_700_000_200_000, 99);
+    pg.append(&run_created_event(&bench_run)).unwrap();
+    let mut latencies_us = Vec::with_capacity(200);
+    for i in 0..200u64 {
+        let ev = commit_event(&bench_run, i + 2, &format!("bench-{i}"));
+        let t0 = Instant::now();
+        pg.append(&ev).unwrap();
+        latencies_us.push(t0.elapsed().as_micros());
+    }
+    latencies_us.sort_unstable();
+    let p95_us = latencies_us[189];
+    assert!(
+        p95_us < 15_000,
+        "real Postgres event append p95 was {p95_us} us (budget < 15000 us)"
+    );
+}
+
+#[tokio::test]
+async fn postgres_real_advisory_lock_leader_election_and_failover() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("leader");
+    let cfg = PostgresConfig {
+        dsn,
+        schema,
+        ..PostgresConfig::default()
+    };
+    // Ensure schema + leader_leases table exist first.
+    let _store = PostgresStore::connect(cfg.clone()).expect("migrate leader schema");
+
+    let lock_key = 0x5955_4E54_0000_0000i64 | i64::from(std::process::id());
+    let cp1 = PostgresLeaderElector::new(cfg.clone(), lock_key);
+    let cp2 = PostgresLeaderElector::new(cfg, lock_key);
+
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let (role1, lease1) = cp1
+        .try_acquire("cp-1", "http://127.0.0.1:18081", now_ms, 15_000)
+        .await
+        .expect("cp1 acquire");
+    assert_eq!(role1, LeaderRole::Active);
+    assert_eq!(lease1.leader_id, "cp-1");
+    assert_eq!(lease1.term, 1);
+
+    let (role2, lease2) = cp2
+        .try_acquire("cp-2", "http://127.0.0.1:18082", now_ms + 100, 15_000)
+        .await
+        .expect("cp2 probe");
+    assert_eq!(role2, LeaderRole::Standby);
+    assert_eq!(lease2.leader_id, "cp-1");
+    assert_eq!(lease2.term, 1);
+
+    // Release cp1 (simulating graceful stop or session disconnect on SIGKILL).
+    let t0 = Instant::now();
+    assert!(cp1.release().await.expect("cp1 release"));
+
+    let (role2_after, lease2_after) = cp2
+        .try_acquire("cp-2", "http://127.0.0.1:18082", now_ms + 200, 15_000)
+        .await
+        .expect("cp2 failover acquire");
+    assert_eq!(role2_after, LeaderRole::Active);
+    assert_eq!(lease2_after.leader_id, "cp-2");
+    assert!(
+        lease2_after.term > lease1.term,
+        "failover term {} must strictly exceed prior term {}",
+        lease2_after.term,
+        lease1.term
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(15),
+        "leader failover took {:?} (budget < 15s)",
+        t0.elapsed()
+    );
+    let _ = cp2.release().await;
+}
+
+#[tokio::test]
+async fn postgres_real_listen_notify_cross_connection_delivery() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("pubsub");
+    let cfg = PostgresConfig {
+        dsn,
+        schema,
+        ..PostgresConfig::default()
+    };
+    let pg = PostgresStore::connect(cfg.clone()).expect("connect postgres");
+
+    let cancel = CancellationToken::new();
+    let pubsub = PgPubSub::start(
+        cfg,
+        vec![
+            PG_CHANNEL_RUN_EVENTS.to_string(),
+            PG_CHANNEL_VOICE.to_string(),
+            PG_CHANNEL_WORKER_CONTROL.to_string(),
+        ],
+        cancel.child_token(),
+    )
+    .await
+    .expect("start PgPubSub");
+    let mut rx = pubsub.subscribe();
+
+    let run = RunId::from_parts(1_700_000_300_000, 42);
+    pg.append(&run_created_event(&run)).unwrap();
+    pg.notify(PG_CHANNEL_VOICE, "{\"hello\":\"voice\"}")
+        .unwrap();
+    pg.notify(PG_CHANNEL_WORKER_CONTROL, "{\"kind\":\"interrupt\"}")
+        .unwrap();
+
+    let mut seen_run = false;
+    let mut seen_voice = false;
+    let mut seen_control = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(seen_run && seen_voice && seen_control) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let note = tokio::time::timeout(remaining, rx.recv())
+            .await
+            .expect("timed out waiting for PostgreSQL NOTIFY")
+            .expect("pubsub channel closed");
+        if note.channel == PG_CHANNEL_RUN_EVENTS && note.payload.contains(run.as_str()) {
+            seen_run = true;
+        } else if note.channel == PG_CHANNEL_VOICE && note.payload.contains("voice") {
+            seen_voice = true;
+        } else if note.channel == PG_CHANNEL_WORKER_CONTROL && note.payload.contains("interrupt") {
+            seen_control = true;
+        }
+    }
+
+    cancel.cancel();
+    pubsub.shutdown();
+}
+
+#[tokio::test]
+async fn s3_real_sigv4_crud_list_and_presigned_put_get_roundtrip() {
+    let Some(endpoint) = require_or_skip_env("YUNTA_TEST_S3_ENDPOINT") else {
+        return;
+    };
+    let bucket = std::env::var("YUNTA_TEST_S3_BUCKET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "yunta-test-blobs".to_string());
+    let access_key = std::env::var("YUNTA_TEST_S3_ACCESS_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "minioadmin".to_string());
+    let secret_key = std::env::var("YUNTA_TEST_S3_SECRET_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "minioadmin".to_string());
+
+    let s3 = S3BlobStore::new(S3Config {
+        endpoint,
+        bucket,
+        region: "us-east-1".to_string(),
+        access_key,
+        secret_key,
+        session_token: None,
+        force_path_style: true,
+    })
+    .expect("construct S3BlobStore");
+    s3.ensure_bucket_exists_async()
+        .await
+        .expect("ensure MinIO bucket exists");
+
+    // 1. Direct AWS SigV4 header-signed put/exists/get/list/delete.
+    let payload = format!(
+        "real-s3-blob-payload-{}-{}",
+        std::process::id(),
+        jiff::Timestamp::now().as_millisecond()
+    )
+    .into_bytes();
+    let digest = s3.put(&payload, 1024 * 1024).expect("s3 put");
+    assert!(s3.exists(&digest));
+    assert_eq!(s3.get(&digest).expect("s3 get"), payload);
+    let listed = s3.list().expect("s3 list");
+    assert!(
+        listed.contains(&digest),
+        "listed digests must contain uploaded blob {digest}"
+    );
+    assert!(s3.delete(&digest).expect("s3 delete"));
+    assert!(!s3.exists(&digest));
+
+    // 2. Real AWS SigV4 query-parameter presigned PUT + GET via unauthenticated HTTP client.
+    let presign_payload = format!(
+        "presigned-checkpoint-payload-{}",
+        jiff::Timestamp::now().as_millisecond()
+    )
+    .into_bytes();
+    let presign_digest = Digest::of_bytes(&presign_payload);
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+
+    let put_signed = s3
+        .presign_put(&presign_digest, presign_payload.len() as u64, now_ms, 300)
+        .expect("presign_put");
+    assert!(put_signed.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+    assert!(put_signed.url.contains("X-Amz-Signature="));
+
+    let plain_http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let put_resp = plain_http
+        .put(&put_signed.url)
+        .body(presign_payload.clone())
+        .send()
+        .await
+        .expect("HTTP PUT to presigned S3 URL");
+    assert!(
+        put_resp.status().is_success(),
+        "presigned PUT failed with HTTP {}: {}",
+        put_resp.status(),
+        put_resp.text().await.unwrap_or_default()
+    );
+
+    let get_signed = s3
+        .presign_get(&presign_digest, now_ms, 300)
+        .expect("presign_get");
+    let get_resp = plain_http
+        .get(&get_signed.url)
+        .send()
+        .await
+        .expect("HTTP GET from presigned S3 URL");
+    assert!(get_resp.status().is_success());
+    let downloaded = get_resp.bytes().await.unwrap().to_vec();
+    assert_eq!(downloaded, presign_payload);
+
+    // Tampered 64-char hex query signature must be rejected with 403 Forbidden by S3.
+    let last_ch = get_signed.url.chars().last().unwrap_or('0');
+    let flipped = if last_ch == '0' { '1' } else { '0' };
+    let mut tampered_url = get_signed.url.clone();
+    tampered_url.pop();
+    tampered_url.push(flipped);
+    let bad_resp = plain_http
+        .get(&tampered_url)
+        .send()
+        .await
+        .expect("tampered presigned GET");
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let _ = s3.delete(&presign_digest);
+}

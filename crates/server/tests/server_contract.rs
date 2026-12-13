@@ -394,10 +394,10 @@ async fn schedules_are_idempotent_across_daemon_restarts() {
     assert!(first.fired);
     assert!(first.run_id.is_some());
 
-    // Simulate a daemon restart by opening a fresh SqliteStore and ScheduleStore on the same database.
-    let reopened_store = std::sync::Arc::new(std::sync::Mutex::new(
-        yunta_store::sqlite::SqliteStore::open(&db_path).expect("reopen sqlite"),
-    ));
+    // Simulate a daemon restart by opening a fresh ControlStore and ScheduleStore on the same database.
+    let reopened_store = std::sync::Arc::new(
+        yunta_store::backend::ControlStore::open_sqlite(&db_path).expect("reopen sqlite"),
+    );
     let reopened = ScheduleStore::with_store(reopened_store);
     assert!(
         reopened

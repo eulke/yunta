@@ -1371,7 +1371,7 @@ pub(crate) async fn run_confined_session(
             });
 
             let knowledge_handler = has_on_demand_knowledge.then(|| {
-                SessionRunToolHandler::<yunta_store::blobs::LocalBlobStore>::knowledge_handler(
+                SessionRunToolHandler::<yunta_store::backend::BlobBackend>::knowledge_handler(
                     Arc::clone(engine.knowledge()),
                     project_id.clone(),
                     Vec::new(),

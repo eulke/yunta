@@ -247,6 +247,12 @@ pub fn project_run_view(
                     pr.state = st.clone();
                 }
             }
+            EventBody::NodeFailed {
+                failure: yunta_domain::event::Failure::Interrupted { .. },
+                ..
+            } => {
+                interrupted_non_repeatable = true;
+            }
             EventBody::WorkerLost {
                 worker_id, cause, ..
             } => {
@@ -260,7 +266,7 @@ pub fn project_run_view(
                     resumed_worker = Some(worker_id.to_string());
                 }
             }
-            EventBody::CheckpointSaved { digest } => {
+            EventBody::CheckpointSaved { digest, .. } => {
                 checkpoint_digest = Some(digest.to_string());
             }
             _ => {}

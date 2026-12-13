@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State, WebSocketUpgrade};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State, WebSocketUpgrade,
+};
 use axum::http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, LOCATION,
     ORIGIN, SET_COOKIE,
@@ -44,10 +46,15 @@ use tower_http::compression::predicate::DefaultPredicate;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use yunta_domain::event::Surface;
+use yunta_domain::id::Digest;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::rpc::{parse_frame, RpcFrame, RpcId, RpcResponse};
+use yunta_store::traits::BlobStore;
 
 use crate::auth::{AuthContext, WEB_SESSION_COOKIE_NAME};
+use crate::cluster_runtime::{
+    verify_local_blob_signature, LocalBlobOp, LocalBlobQuery, MAX_LOCAL_BLOB_UPLOAD_BYTES,
+};
 use crate::dispatch::{ActiveClientGuard, Dispatcher};
 use crate::gateway::MAX_GATEWAY_BUFFERED_BODY_BYTES;
 use crate::oidc::{OidcDiscoveryView, OidcVerifier};
@@ -108,6 +115,15 @@ struct FallbackQuery {
     t: Option<String>,
     token: Option<String>,
     next: Option<String>,
+}
+
+/// Query parameters authorizing HMAC-signed local `/blobs/{digest}` transfers.
+#[derive(Debug, Deserialize)]
+struct BlobTransferQuery {
+    op: String,
+    exp: i64,
+    max: u64,
+    sig: String,
 }
 
 /// Accepted TCP stream holding the daemon's active client guard until the socket closes.
@@ -254,6 +270,10 @@ impl RemoteServer {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         let tls_enabled = rustls_cfg.is_some();
+        if mode == ServerMode::Remote && dispatcher.public_base_url().is_none() {
+            let scheme = if tls_enabled { "https" } else { "http" };
+            dispatcher.set_public_base_url(format!("{scheme}://{addr}"));
+        }
         let trusted_proxies = Arc::new(trusted_proxies_from_env());
         let state = HttpAppState {
             disp: Arc::clone(&dispatcher),
@@ -344,7 +364,7 @@ impl RemoteServer {
     }
 
     /// Stops the HTTP accept loop, gracefully drains active keep-alive connections,
-    /// and flushes buffered audit entries to SQLite.
+    /// and flushes buffered audit entries to the control store.
     pub async fn stop(mut self) {
         self.handle
             .graceful_shutdown(Some(Duration::from_secs(GRACEFUL_SHUTDOWN_SECS)));
@@ -464,6 +484,11 @@ fn build_router(state: HttpAppState) -> Router {
         .allow_methods([HttpMethod::GET, HttpMethod::POST])
         .allow_origin(AllowOrigin::list(std::iter::empty::<HeaderValue>()));
 
+    let blob_limit = usize::try_from(MAX_LOCAL_BLOB_UPLOAD_BYTES).unwrap_or(MAX_HTTP_BODY_BYTES);
+    let blob_routes = Router::new()
+        .route("/blobs/{digest}", get(handle_blob_get).put(handle_blob_put))
+        .layer(DefaultBodyLimit::max(blob_limit));
+
     Router::new()
         .route("/ws", get(handle_ws))
         .route("/favicon.ico", get(handle_favicon))
@@ -478,9 +503,10 @@ fn build_router(state: HttpAppState) -> Router {
         .route("/pkg/yunta_web.js", get(handle_static_asset))
         .route("/pkg/yunta_web_bg.wasm", get(handle_static_asset))
         .fallback(handle_fallback)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        .merge(blob_routes)
         .layer(compression)
         .layer(cors)
-        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state)
 }
 
@@ -570,11 +596,129 @@ async fn handle_healthz(
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "failed_webhooks": state.disp.outbox().total_failed_deliveries(),
+        "cluster": state.disp.cluster_status(),
     });
     json_vec_response(
         StatusCode::OK,
         serde_json::to_vec(&health).unwrap_or_default(),
     )
+}
+
+async fn handle_blob_put(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    AxumPath(digest_raw): AxumPath<String>,
+    query: Result<Query<BlobTransferQuery>, axum::extract::rejection::QueryRejection>,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let Ok(digest) = Digest::parse(&digest_raw) else {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid blob digest\"}",
+        );
+    };
+    let Ok(Query(q)) = query else {
+        return json_bytes_response(
+            StatusCode::FORBIDDEN,
+            b"{\"error\":\"missing signed blob query parameters\"}",
+        );
+    };
+    if let Err(err) = verify_local_blob_signature(
+        state.disp.policy().keypair(),
+        LocalBlobOp::Put,
+        &digest,
+        LocalBlobQuery {
+            op: &q.op,
+            exp_ms: q.exp,
+            max_bytes: q.max,
+            sig: &q.sig,
+        },
+        current_epoch_ms(),
+    ) {
+        let payload = serde_json::to_vec(&err).unwrap_or_default();
+        return json_vec_response(StatusCode::FORBIDDEN, payload);
+    }
+    if (body.len() as u64) > q.max {
+        return json_bytes_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            b"{\"error\":\"blob upload exceeds signed max_bytes\"}",
+        );
+    }
+    let actual = Digest::of_bytes(&body);
+    if actual != digest {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"blob SHA-256 digest mismatch\"}",
+        );
+    }
+    match state.disp.engine().blobs().put(&body, q.max) {
+        Ok(_) => StatusCode::OK.into_response(),
+        Err(err) => {
+            let payload =
+                serde_json::to_vec(&json!({ "error": err.to_string() })).unwrap_or_default();
+            json_vec_response(StatusCode::INTERNAL_SERVER_ERROR, payload)
+        }
+    }
+}
+
+async fn handle_blob_get(
+    State(state): State<HttpAppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    AxumPath(digest_raw): AxumPath<String>,
+    query: Result<Query<BlobTransferQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    if let Some(resp) = check_common_host_origin(&state, peer_addr.ip(), &headers, &uri, false) {
+        return resp;
+    }
+    if state.mode != ServerMode::Remote {
+        return not_found_response();
+    }
+    let Ok(digest) = Digest::parse(&digest_raw) else {
+        return json_bytes_response(
+            StatusCode::BAD_REQUEST,
+            b"{\"error\":\"invalid blob digest\"}",
+        );
+    };
+    let Ok(Query(q)) = query else {
+        return json_bytes_response(
+            StatusCode::FORBIDDEN,
+            b"{\"error\":\"missing signed blob query parameters\"}",
+        );
+    };
+    if let Err(err) = verify_local_blob_signature(
+        state.disp.policy().keypair(),
+        LocalBlobOp::Get,
+        &digest,
+        LocalBlobQuery {
+            op: &q.op,
+            exp_ms: q.exp,
+            max_bytes: q.max,
+            sig: &q.sig,
+        },
+        current_epoch_ms(),
+    ) {
+        let payload = serde_json::to_vec(&err).unwrap_or_default();
+        return json_vec_response(StatusCode::FORBIDDEN, payload);
+    }
+    match state.disp.engine().blobs().get(&digest) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CACHE_CONTROL, "no-store")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(_) => not_found_response(),
+    }
 }
 
 async fn handle_metrics(

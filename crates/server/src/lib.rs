@@ -5,17 +5,18 @@
 //!
 //! Its map:
 //!
-//! - `audit`: SQLite-backed protocol command [`audit::AuditLog`] with JSON Lines export.
-//! - `auth`: SQLite-backed SHA-256 hashed [`auth::TokenStore`], [`auth::WebSessionStore`], and [`auth::AuthContext`] RBAC enforcement.
+//! - `audit`: Durable protocol command [`audit::AuditLog`] with JSON Lines export.
+//! - `auth`: Durable SHA-256 hashed [`auth::TokenStore`], [`auth::WebSessionStore`], and [`auth::AuthContext`] RBAC enforcement.
+//! - `cluster_runtime`: PostgreSQL Active-Passive leader election, `LISTEN` / `NOTIFY` cross-pod fan-out, stale-worker lease reaper, `pg_dump` executor, and HMAC-signed local blob transfer URLs.
 //! - `cron`: Pure-Rust five-field UTC cron expression parser and schedule slot matcher ([`cron::CronSchedule`]).
 //! - `dispatch`: [`dispatch::Dispatcher`] mapping every protocol method to `yunta-engine`.
 //! - `gateway`: Included key-through-gateway proxy, signed run tokens, and JWKS ([`gateway::GatewayState`]).
 //! - `http`: Local loopback web and remote HTTP/HTTPS (TLS 1.3 + optional mTLS) [`http::RemoteServer`] serving `/`, static assets, `/ws`, `/rpc`, `/healthz`, `/metrics`, `/.well-known/jwks.json`, `/.well-known/yunta-oidc`, and `/gateway/messages`.
 //! - `logging`: Structured JSON rolling daemon log setup via `tracing`, `tracing-subscriber`, and `tracing-appender`.
 //! - `oidc`: External OIDC discovery and JWKS JWT verifier (`RS256`, `ES256`, `EdDSA`) ([`oidc::OidcVerifier`]).
-//! - `outbox`: SQLite-backed outward public event stream and async HMAC-SHA256 HTTP webhook delivery worker ([`outbox::OutboxHub`]).
-//! - `policy`: Verified [`policy::PolicyManager`], SQLite-persisted signed policy bundles, UTC spend ceilings, and rate limits.
-//! - `schedules`: SQLite-backed restart-idempotent cron schedule registry and overlap queue ([`schedules::ScheduleStore`]).
+//! - `outbox`: Control-store-backed outward public event stream and async HMAC-SHA256 HTTP webhook delivery worker ([`outbox::OutboxHub`]).
+//! - `policy`: Verified [`policy::PolicyManager`], durably persisted signed policy bundles, UTC spend ceilings, and rate limits.
+//! - `schedules`: Control-store-backed restart-idempotent cron schedule registry and overlap queue ([`schedules::ScheduleStore`]).
 //! - `socket`: `0600` Unix-domain-socket [`socket::LocalDaemon`] listener.
 //! - `voice`: Bounded in-memory [`voice::VoiceRing`] for ephemeral `run:<id>/voice` streams.
 //! - `web_assets`: Embedded and development-fallback WebAssembly workspace bundle loader and strict CSP helper.
@@ -23,6 +24,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod cluster_runtime;
 pub mod cron;
 pub mod dispatch;
 pub mod gateway;

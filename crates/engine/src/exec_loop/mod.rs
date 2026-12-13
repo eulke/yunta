@@ -22,8 +22,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::VoiceMessage;
 use yunta_providers::declaration::ProviderKind;
 use yunta_providers::port::{ProviderRuntime, SessionControl};
-use yunta_store::blobs::LocalBlobStore;
-use yunta_store::sqlite::SqliteStore;
+use yunta_store::backend::{BlobBackend, ControlStore};
 use yunta_store::traits::EventStore;
 use yunta_workspace::manager::WorkspaceManager;
 
@@ -235,8 +234,8 @@ pub fn default_provider_factory() -> ProviderFactory {
 pub struct EngineRuntimeHandle {
     pub project_root: PathBuf,
     pub data_dir: PathBuf,
-    pub store: Arc<Mutex<SqliteStore>>,
-    pub blobs: Arc<LocalBlobStore>,
+    pub store: Arc<ControlStore>,
+    pub blobs: Arc<BlobBackend>,
     pub active_policy: Arc<Mutex<Option<yunta_domain::policy::OrgPolicy>>>,
     pub workspace: WorkspaceManager,
     pub clock: Clock,
@@ -286,10 +285,6 @@ impl EngineRuntimeHandle {
     /// Reads all durable events for `run_id`.
     pub fn events_for_run(&self, run_id: &RunId) -> Result<Vec<Event>, ProtocolError> {
         self.store
-            .lock()
-            .map_err(|_| {
-                ProtocolError::new(ErrorCode::Internal, Some("lock"), "store lock poisoned")
-            })?
             .events_for_run(run_id)
             .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))
     }
@@ -301,27 +296,23 @@ impl EngineRuntimeHandle {
         actor: Actor,
         body: EventBody,
     ) -> Result<(), ProtocolError> {
-        {
-            let store = self.store.lock().map_err(|_| {
-                ProtocolError::new(ErrorCode::Internal, Some("lock"), "store lock poisoned")
-            })?;
-            let existing = store.events_for_run(run_id).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-            })?;
-            let next_n = existing.last().map_or(1, |e| e.seq.get() + 1);
-            let seq = Seq::new(next_n)
-                .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("seq"), e.to_string()))?;
-            let ev = Event {
-                run: run_id.clone(),
-                seq,
-                at: (self.clock)(),
-                actor,
-                body,
-            };
-            store.append(&ev).map_err(|e| {
-                ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
-            })?;
-        }
+        let existing = self
+            .store
+            .events_for_run(run_id)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
+        let next_n = existing.last().map_or(1, |e| e.seq.get() + 1);
+        let seq = Seq::new(next_n)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("seq"), e.to_string()))?;
+        let ev = Event {
+            run: run_id.clone(),
+            seq,
+            at: (self.clock)(),
+            actor,
+            body,
+        };
+        self.store
+            .append(&ev)
+            .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?;
         let sink = self.run_event_sink.lock().ok().and_then(|g| g.clone());
         if let Some(f) = sink {
             f(run_id);

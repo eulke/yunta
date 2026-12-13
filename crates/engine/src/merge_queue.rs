@@ -17,7 +17,7 @@ use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueStatusView, MergeQueueVerifyResult,
 };
-use yunta_store::sqlite::SqliteStore;
+use yunta_store::backend::ControlStore;
 use yunta_store::traits::{BlobStore, EventStore, ObjectRefOwner};
 
 /// Maximum serialized `RejudgmentReceipt` blob size in bytes (`1 MiB`).
@@ -25,7 +25,7 @@ const MAX_REJUDGMENT_RECEIPT_BYTES: u64 = 1024 * 1024;
 
 /// Enqueues a pull request backed by a finished run receipt into `merge_queue_items`.
 pub fn enqueue_item(
-    store: &SqliteStore,
+    store: &ControlStore,
     params: &MergeQueueEnqueueParams,
     parent_receipt: Digest,
     now: Timestamp,
@@ -83,7 +83,7 @@ pub fn enqueue_item(
 
 /// Returns current merge queue status for `project_id` (or all projects).
 pub fn queue_status(
-    store: &SqliteStore,
+    store: &ControlStore,
     config: &MergeQueueConfig,
     project_id: Option<&str>,
 ) -> Result<MergeQueueStatusView, ProtocolError> {
@@ -109,7 +109,7 @@ pub fn queue_status(
 
 /// Pauses one merge queue item so reconciliation skips it until resumed.
 pub fn pause_item(
-    store: &SqliteStore,
+    store: &ControlStore,
     item_id: &str,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
@@ -132,7 +132,7 @@ pub fn pause_item(
 
 /// Resumes a paused merge queue item back to `Queued` (or `AwaitingReapproval` if repair modified code).
 pub fn resume_item(
-    store: &SqliteStore,
+    store: &ControlStore,
     item_id: &str,
     now: Timestamp,
 ) -> Result<MergeQueueItem, ProtocolError> {
@@ -162,7 +162,7 @@ pub fn resume_item(
 /// Evicts one item from the merge queue, publishes `PublicEvent::MergeQueueEvicted`,
 /// and posts diagnostics on the pull request.
 pub fn evict_item(
-    store: &SqliteStore,
+    store: &ControlStore,
     forge: &dyn ForgePort,
     params: &MergeQueueEvictParams,
     now: Timestamp,
@@ -210,7 +210,7 @@ pub fn evict_item(
 /// and transitions to `AwaitingReapproval` (non-disableable in Levels 1–2). Exhausting
 /// `config.max_repairs` evicts the item cleanly.
 pub fn record_merge_repair(
-    store: &SqliteStore,
+    store: &ControlStore,
     forge: &dyn ForgePort,
     config: &MergeQueueConfig,
     item_id: &str,
@@ -277,7 +277,7 @@ pub fn record_merge_repair(
 
 /// Records fresh human approval on `approved_sha` so an `AwaitingReapproval` item can re-enter the queue.
 pub fn record_human_reapproval(
-    store: &SqliteStore,
+    store: &ControlStore,
     item_id: &str,
     approved_sha: &str,
     approver: &str,
@@ -314,7 +314,7 @@ pub fn record_human_reapproval(
 /// 5. Merges via `forge.merge_pull_request_strict(pr_number, synced_sha)` and publishes
 ///    `PublicEvent::MergeQueueMerged`.
 pub fn reconcile_next_item<B: BlobStore>(
-    store: &SqliteStore,
+    store: &ControlStore,
     blobs: &B,
     forge: &dyn ForgePort,
     config: &MergeQueueConfig,
@@ -479,7 +479,7 @@ pub fn reconcile_next_item<B: BlobStore>(
 
 /// Verifies a merge queue item and its persisted [`RejudgmentReceipt`] (`yunta verify --queue-item <id>`).
 pub fn verify_queue_item<B: BlobStore>(
-    store: &SqliteStore,
+    store: &ControlStore,
     blobs: &B,
     item_id: &str,
 ) -> Result<MergeQueueVerifyResult, ProtocolError> {
@@ -549,7 +549,7 @@ pub fn verify_queue_item<B: BlobStore>(
     })
 }
 
-fn load_item(store: &SqliteStore, item_id: &str) -> Result<MergeQueueItem, ProtocolError> {
+fn load_item(store: &ControlStore, item_id: &str) -> Result<MergeQueueItem, ProtocolError> {
     store
         .get_merge_queue_item(item_id)
         .map_err(store_err)?

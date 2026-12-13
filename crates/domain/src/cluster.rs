@@ -153,6 +153,32 @@ pub struct WorkerLeaseRecord {
     pub lease_epoch: u64,
 }
 
+/// Execution specification dispatched to a standalone `yunta-worker` for a leased run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerWorkSpec {
+    pub command: String,
+    #[serde(default)]
+    pub repeatable: bool,
+    #[serde(default)]
+    pub has_network_or_secrets: bool,
+    #[serde(default)]
+    pub warm_paths: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Control-plane directive delivered over `worker.heartbeat` or `worker.control_stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkerControlSignal {
+    /// Forward a person's steer text into the active worker session.
+    Steer { text: String },
+    /// Interrupt the in-flight worker turn immediately.
+    Interrupt,
+    /// Request a graceful checkpoint and lease release at the next turn boundary.
+    ParkAtTurnBoundary { reason: String },
+}
+
 /// Filtered, bounded portable checkpoint artifact stored in `BlobStore` (`<= 32 MiB`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CheckpointArtifact {
@@ -198,10 +224,12 @@ pub fn validate_checkpoint_artifact(
     }
     for path in &artifact.included_untracked_paths {
         let norm = path.trim().trim_start_matches("./");
-        if norm.starts_with('/')
-            || norm.contains("..")
-            || norm == ".git"
-            || norm.starts_with(".git/")
+        if norm.is_empty()
+            || norm.starts_with('/')
+            || norm.contains('\\')
+            || norm
+                .split('/')
+                .any(|seg| seg == ".." || seg.eq_ignore_ascii_case(".git"))
         {
             return Err(CheckpointError::UnsafePath(path.clone()));
         }

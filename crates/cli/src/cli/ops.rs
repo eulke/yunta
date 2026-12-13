@@ -269,6 +269,39 @@ pub struct DaemonStartArgs {
     /// Comma-separated `group=role` entries mapping OIDC groups to Yunta roles.
     #[arg(long, value_name = "MAP", requires = "oidc_issuer")]
     pub oidc_role_map: Option<String>,
+    /// PostgreSQL DSN enabling the shared Control Plane store (`YUNTA_POSTGRES_URL` in `--listen` mode).
+    #[arg(long, value_name = "DSN")]
+    pub postgres_url: Option<String>,
+    /// PostgreSQL schema used by the shared Control Plane store (defaults to `public`).
+    #[arg(long, value_name = "SCHEMA")]
+    pub postgres_schema: Option<String>,
+    /// S3-compatible object storage endpoint URL (for example `http://127.0.0.1:9000`).
+    #[arg(long, value_name = "URL")]
+    pub s3_endpoint: Option<String>,
+    /// S3-compatible object storage bucket name for content-addressed blobs and checkpoints.
+    #[arg(long, value_name = "BUCKET")]
+    pub s3_bucket: Option<String>,
+    /// S3 signing region (defaults to `us-east-1`).
+    #[arg(long, value_name = "REGION")]
+    pub s3_region: Option<String>,
+    /// S3 access key ID (prefer `YUNTA_S3_ACCESS_KEY` in production).
+    #[arg(long, value_name = "KEY")]
+    pub s3_access_key: Option<String>,
+    /// S3 secret access key (prefer `YUNTA_S3_SECRET_KEY` in production).
+    #[arg(long, value_name = "SECRET")]
+    pub s3_secret_key: Option<String>,
+    /// Use path-style S3 URLs (`<endpoint>/<bucket>/<key>`) for MinIO and local S3 gateways.
+    #[arg(long)]
+    pub s3_path_style: bool,
+    /// Stable Control Plane instance identifier advertised in `leader_leases`.
+    #[arg(long, value_name = "ID")]
+    pub leader_id: Option<String>,
+    /// Reachable internal URL advertised by the Active Leader and used for local blob URLs.
+    #[arg(long, value_name = "URL")]
+    pub internal_url: Option<String>,
+    /// Seconds without a worker heartbeat before the Active Leader fences and reaps the lease.
+    #[arg(long, value_name = "SECS")]
+    pub worker_heartbeat_timeout_secs: Option<u64>,
 }
 
 /// Subcommands under `yunta daemon`.

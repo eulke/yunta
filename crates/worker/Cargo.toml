@@ -12,14 +12,23 @@ name = "yunta-worker"
 path = "src/main.rs"
 
 [dependencies]
+backon.workspace = true
 clap.workspace = true
+flate2.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 yunta-client = { workspace = true, features = ["https"] }
 yunta-domain.workspace = true
 yunta-exec.workspace = true
 yunta-protocol.workspace = true
+yunta-sandbox.workspace = true
+yunta-workspace.workspace = true
 
 [lints]
 workspace = true

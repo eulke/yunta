@@ -119,6 +119,53 @@ jobs:
         CARGO_TARGET_DIR=/tmp/yunta-target; cargo build --bin yunta --locked && cargo test -p yunta-sandbox --test
         sandbox_contract --locked && cargo test -p yunta-testkit --test driver_contract
         --locked"'
+  test-factory-services:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+    - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
+      with:
+        build-warnings: ""
+        rustflags: ""
+        cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+    - name: install PostgreSQL client tools for pg_dump verification
+      run: >-
+        sudo apt-get update && sudo apt-get install -y --no-install-recommends
+        postgresql-client
+    - name: >-
+        run real PostgreSQL 16 and S3 multi-pod failover, LISTEN/NOTIFY, pg_dump, and
+        worker contract tests
+      run: |-
+        bash -euo pipefail -c '
+        cleanup() {
+          docker rm -f yunta-ci-pg yunta-ci-s3 >/dev/null 2>&1 || true
+        }
+        trap cleanup EXIT
+        cleanup
+        docker run -d --name yunta-ci-pg -e POSTGRES_USER=yunta -e POSTGRES_PASSWORD=yuntapass -e POSTGRES_DB=yunta -p 127.0.0.1:15432:5432 postgres:16-alpine >/dev/null
+        docker run -d --name yunta-ci-s3 -e RUSTFS_ACCESS_KEY=minioadmin -e RUSTFS_SECRET_KEY=minioadmin -e RUSTFS_ADDRESS=:9000 -p 127.0.0.1:19000:9000 rustfs/rustfs:latest /data >/dev/null
+        for i in $(seq 1 60); do
+          if docker exec yunta-ci-pg pg_isready -U yunta -d yunta >/dev/null 2>&1; then break; fi
+          sleep 0.5
+        done
+        for i in $(seq 1 60); do
+          if curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:19000/ | grep -qE "^[2345]"; then break; fi
+          sleep 0.5
+        done
+        export YUNTA_REQUIRE_FACTORY_SERVICES=1
+        export YUNTA_TEST_POSTGRES_URL="postgres://yunta:yuntapass@127.0.0.1:15432/yunta"
+        export YUNTA_TEST_S3_ENDPOINT="http://127.0.0.1:19000"
+        export YUNTA_TEST_S3_BUCKET="yunta-test-blobs"
+        export YUNTA_TEST_S3_ACCESS_KEY="minioadmin"
+        export YUNTA_TEST_S3_SECRET_KEY="minioadmin"
+        cargo test -p yunta-store --test postgres_s3_contract --locked
+        cargo test -p yunta-server --test factory_services_contract --locked
+        cargo test -p yunta-server --test factory_platform_contract postgres_event_append_p95_under_15ms --locked
+        '
   test-macos:
     runs-on: macos-latest
     timeout-minutes: 15
@@ -271,6 +318,7 @@ jobs:
     - lint
     - test-linux
     - test-linux-container
+    - test-factory-services
     - test-macos
     - web
     - windows-client

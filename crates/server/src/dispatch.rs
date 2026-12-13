@@ -2,7 +2,9 @@
 //! to [`yunta_engine::engine::Engine`], role-based authorization, persistent
 //! schedules, outward public events, and subscription broadcast.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -14,28 +16,30 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use yunta_domain::check::CheckProfile;
+use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
 use yunta_domain::id::{DecisionId, RunId};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
     AckResult, AdoptionPromoteParams, AdoptionStatusParams, AuditExportParams, BackupParams,
-    BoxRunParams, Capability, ConfigCheckParams, ConfigGetParams, ConfigSaveParams,
-    DecisionGetParams, DecisionListParams, DecisionNoteParams, DecisionResolveParams,
-    DelegatedActor, DeploymentStatusParams, DiagnoseBundle, DiagnoseParams, DocumentShapeParams,
-    EventsAckParams, EventsSinceParams, GcParams, IngestionSubmitParams, InitializeParams,
-    InitializeResult, InitiativeDefineParams, InitiativeIdParams, KnowledgeGetParams,
-    KnowledgeResolveParams, KnowledgeSearchParams, KnowledgeSourcesResult, KnowledgeSyncParams,
-    LearningDismissParams, LearningPurgeActorParams, LearningPurgeRunParams, LearningSignalsParams,
-    LearningTriggerParams, MergeQueueEnqueueParams, MergeQueueEvictParams, MergeQueueItemIdParams,
-    MergeQueueStatusParams, PackParams, PolicySaveParams, ProjectParams, RunActionParams,
-    RunGrantParams, RunIdParams, RunListParams, RunRequest, RunResumeParams, RunStatsParams,
-    ScheduleCatchup, ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap,
-    ScheduleSetParams, SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams,
-    TokenRevokeParams, WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams,
-    WorkerClaimParams, WorkerRegisterParams, WorkerReleaseParams, WorkflowCheckParams,
-    WorkflowGetParams, WorkflowGraphParams, WorkflowSaveParams, WorkflowSaveResult,
-    WorkspacePreviewParams, PROTOCOL_VERSION,
+    BlobPresignGetParams, BlobPresignPutParams, BlobPresignResult, BoxRunParams, Capability,
+    ConfigCheckParams, ConfigGetParams, ConfigSaveParams, DecisionGetParams, DecisionListParams,
+    DecisionNoteParams, DecisionResolveParams, DelegatedActor, DeploymentStatusParams,
+    DiagnoseBundle, DiagnoseParams, DocumentShapeParams, EventsAckParams, EventsSinceParams,
+    GcParams, IngestionSubmitParams, InitializeParams, InitializeResult, InitiativeDefineParams,
+    InitiativeIdParams, KnowledgeGetParams, KnowledgeResolveParams, KnowledgeSearchParams,
+    KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
+    LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
+    MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, PackParams,
+    PolicySaveParams, ProjectParams, RunActionParams, RunGrantParams, RunIdParams, RunListParams,
+    RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
+    ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
+    SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
+    WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
+    WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
+    WorkerVoiceStreamParams, WorkflowCheckParams, WorkflowGetParams, WorkflowGraphParams,
+    WorkflowSaveParams, WorkflowSaveResult, WorkspacePreviewParams, PROTOCOL_VERSION,
 };
 use yunta_protocol::rpc::{RpcNotification, RpcRequest, RpcResponse};
 use yunta_protocol::views::{
@@ -43,10 +47,16 @@ use yunta_protocol::views::{
     WorkflowCheckView, WorkflowDiagnosticView, WorkflowPlace,
 };
 use yunta_sandbox::env::SecretRedactor;
+use yunta_store::postgres::{PG_CHANNEL_VOICE, PG_CHANNEL_WORKER_CONTROL};
 
 use crate::audit::AuditLog;
 use crate::auth::{
     AuthContext, TokenStore, WebSessionStore, GATE_LINK_TOKEN_TTL_MS, WEB_TOKEN_TTL_MS,
+};
+use crate::cluster_runtime::{
+    pg_dump_executor, serialize_bounded_voice_notify, serialize_bounded_worker_control_notify,
+    sign_local_blob_url, ClusterStatusSnapshot, LocalBlobOp, DEFAULT_BLOB_PRESIGN_TTL_SECS,
+    MAX_BLOB_PRESIGN_TTL_SECS, MAX_LOCAL_BLOB_UPLOAD_BYTES,
 };
 use crate::cron::{CronSchedule, MILLIS_PER_MINUTE};
 use crate::gateway::GatewayState;
@@ -102,6 +112,9 @@ pub struct Dispatcher {
     gateway: Arc<GatewayState>,
     audit: Arc<AuditLog>,
     oidc: Mutex<Option<Arc<OidcVerifier>>>,
+    instance_id: String,
+    cluster_status: Mutex<Option<Arc<std::sync::RwLock<ClusterStatusSnapshot>>>>,
+    public_base_url: Mutex<Option<String>>,
     other_project_stores: Mutex<BTreeMap<String, Arc<yunta_engine::workflows::WorkflowStore>>>,
     draft_prs: Mutex<BTreeMap<String, (String, u64)>>,
     daemon_log: Mutex<Vec<String>>,
@@ -137,8 +150,8 @@ impl Dispatcher {
     }
 
     /// Creates a new [`Dispatcher`] with an explicitly loaded [`PolicyManager`],
-    /// attaching SQLite persistence for tokens, audit logs, projects, schedules,
-    /// webhooks, public events, run starters, spend ceilings, and organization policy.
+    /// attaching durable control-store persistence for tokens, audit logs, projects,
+    /// schedules, webhooks, public events, run starters, spend ceilings, and organization policy.
     pub fn with_policy_manager(
         engine: Arc<yunta_engine::engine::Engine>,
         socket_path: PathBuf,
@@ -146,6 +159,7 @@ impl Dispatcher {
         policy: Arc<PolicyManager>,
     ) -> Result<Self, ProtocolError> {
         let store = engine.store_arc();
+        store.set_pg_dump_executor(pg_dump_executor());
         policy.attach_store(Arc::clone(&store))?;
         engine.set_active_policy(policy.active_policy());
 
@@ -154,24 +168,22 @@ impl Dispatcher {
         let outbox = Arc::new(OutboxHub::with_store(Arc::clone(&store)));
         let schedules = Arc::new(ScheduleStore::with_store(Arc::clone(&store)));
 
-        // Seed the `default` project entry in SQLite if not already present and reload
+        // Seed the `default` project entry if not already present and reload
         // persisted webhook signing secrets into the active redactor.
         let mut initial_secrets = Vec::new();
         {
-            let db = store.lock().map_err(|_| {
-                ProtocolError::new(ErrorCode::Internal, Some("lock"), "store mutex poisoned")
-            })?;
-            let has_default = db
+            let has_default = store
                 .get_project("default")
                 .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string()))?
                 .is_some();
             if !has_default {
-                db.upsert_project("default", &engine.project_root().display().to_string())
+                store
+                    .upsert_project("default", &engine.project_root().display().to_string())
                     .map_err(|e| {
                         ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
                     })?;
             }
-            for wh in db.list_webhooks().map_err(|e| {
+            for wh in store.list_webhooks().map_err(|e| {
                 ProtocolError::new(ErrorCode::Internal, Some("store"), e.to_string())
             })? {
                 if !wh.secret.is_empty() {
@@ -243,6 +255,9 @@ impl Dispatcher {
         let default_exe = std::env::current_exe()
             .ok()
             .map(|p| std::fs::canonicalize(&p).unwrap_or(p).display().to_string());
+        let inst_hi = RandomState::new().build_hasher().finish();
+        let inst_lo = RandomState::new().build_hasher().finish();
+        let instance_id = format!("pod-{inst_hi:016x}{inst_lo:016x}");
         Ok(Self {
             engine,
             voice,
@@ -257,6 +272,9 @@ impl Dispatcher {
             gateway: Arc::new(GatewayState::new()),
             audit,
             oidc: Mutex::new(None),
+            instance_id,
+            cluster_status: Mutex::new(None),
+            public_base_url: Mutex::new(None),
             other_project_stores: Mutex::new(BTreeMap::new()),
             draft_prs: Mutex::new(BTreeMap::new()),
             daemon_log: Mutex::new(Vec::new()),
@@ -520,9 +538,78 @@ impl Dispatcher {
         &self.voice
     }
 
-    /// Stores an ephemeral voice frame in the ring buffer and broadcasts it to
-    /// active `run:<id>/voice` subscribers.
+    /// Attaches live cluster leadership status updated by [`crate::cluster_runtime::ClusterRuntimeHandle`].
+    pub fn attach_cluster_status(&self, status: Arc<std::sync::RwLock<ClusterStatusSnapshot>>) {
+        if let Ok(mut guard) = self.cluster_status.lock() {
+            *guard = Some(status);
+        }
+    }
+
+    /// Returns the current cluster leadership and backend snapshot exposed on `/healthz`.
+    #[must_use]
+    pub fn cluster_status(&self) -> ClusterStatusSnapshot {
+        if let Ok(guard) = self.cluster_status.lock() {
+            if let Some(ref handle) = *guard {
+                if let Ok(snap) = handle.read() {
+                    return snap.clone();
+                }
+            }
+        }
+        let storage_backend = if self.engine.store_arc().is_postgres() {
+            "postgres"
+        } else {
+            "sqlite"
+        };
+        let blob_backend = if self.engine.blobs().as_s3().is_some() {
+            "s3"
+        } else {
+            "local"
+        };
+        ClusterStatusSnapshot::standalone(storage_backend, blob_backend)
+    }
+
+    /// Sets the reachable base URL used when signing local `/blobs/{digest}` transfer URLs.
+    pub fn set_public_base_url(&self, url: String) {
+        if let Ok(mut guard) = self.public_base_url.lock() {
+            *guard = Some(url);
+        }
+    }
+
+    /// Returns the configured base URL for local `/blobs/{digest}` presigned transfers, if set.
+    #[must_use]
+    pub fn public_base_url(&self) -> Option<String> {
+        self.public_base_url.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns this dispatcher's unique per-instance identifier used to deduplicate
+    /// PostgreSQL `LISTEN` / `NOTIFY` messages back onto their originating pod.
+    #[must_use]
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    /// Returns `true` when this Control Plane instance currently holds the Active Leader role
+    /// (always `true` for standalone SQLite deployments).
+    #[must_use]
+    pub fn is_active_leader(&self) -> bool {
+        self.cluster_status().leader_role == LeaderRole::Active
+    }
+
+    /// Stores an ephemeral voice frame locally without emitting a cross-pod `NOTIFY`
+    /// (used by the PostgreSQL `LISTEN` fan-out loop to prevent broadcast loops).
+    pub fn publish_voice_local(&self, msg: VoiceMessage) {
+        publish_voice_frame(&self.voice, &self.events_tx, msg);
+    }
+
+    /// Stores an ephemeral voice frame in the ring buffer, broadcasts it to local
+    /// `run:<id>/voice` subscribers, and forwards it across PostgreSQL pods via `NOTIFY`.
     pub fn publish_voice(&self, msg: VoiceMessage) {
+        if let Some(pg) = self.engine.store_arc().as_postgres() {
+            if let Some(payload) = serialize_bounded_voice_notify(&self.instance_id, msg.clone()) {
+                // best-effort: fan out ephemeral voice frames across stateless API pods.
+                let _ = pg.notify(PG_CHANNEL_VOICE, &payload);
+            }
+        }
         publish_voice_frame(&self.voice, &self.events_tx, msg);
     }
 
@@ -864,12 +951,7 @@ impl Dispatcher {
                 })
             }
             "project.list" => {
-                let store = self.engine.store_arc();
-                let rows = store
-                    .lock()
-                    .map_err(|_| lock_err())?
-                    .list_projects()
-                    .map_err(store_err)?;
+                let rows = self.engine.store_arc().list_projects().map_err(store_err)?;
                 let items: Vec<String> =
                     rows.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
                 to_val(Page {
@@ -885,8 +967,6 @@ impl Dispatcher {
                     .unwrap_or_else(|| self.engine.project_root().display().to_string());
                 self.engine
                     .store_arc()
-                    .lock()
-                    .map_err(|_| lock_err())?
                     .upsert_project(&name, &path)
                     .map_err(store_err)?;
                 if let Ok(mut stores) = self.other_project_stores.lock() {
@@ -905,8 +985,6 @@ impl Dispatcher {
                 let removed = self
                     .engine
                     .store_arc()
-                    .lock()
-                    .map_err(|_| lock_err())?
                     .remove_project(&name)
                     .map_err(store_err)?;
                 if let Ok(mut stores) = self.other_project_stores.lock() {
@@ -926,8 +1004,6 @@ impl Dispatcher {
                 let found = self
                     .engine
                     .store_arc()
-                    .lock()
-                    .map_err(|_| lock_err())?
                     .get_project(&name)
                     .map_err(store_err)?
                     .ok_or_else(|| ProtocolError::not_found("project", &name))?;
@@ -1039,8 +1115,6 @@ impl Dispatcher {
                             let exists = self
                                 .engine
                                 .store_arc()
-                                .lock()
-                                .map_err(|_| lock_err())?
                                 .get_project(project)
                                 .map_err(store_err)?
                                 .is_some();
@@ -1321,6 +1395,12 @@ impl Dispatcher {
                 self.engine
                     .steer_session(&p, false, effective_actor)
                     .await?;
+                self.broadcast_worker_control(
+                    &p.run_id,
+                    WorkerControlSignal::Steer {
+                        text: p.message.clone().unwrap_or_default(),
+                    },
+                );
                 to_val(AckResult {
                     ok: true,
                     detail: None,
@@ -1331,6 +1411,7 @@ impl Dispatcher {
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 self.engine.steer_session(&p, true, effective_actor).await?;
+                self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 to_val(AckResult {
                     ok: true,
                     detail: None,
@@ -2104,27 +2185,222 @@ impl Dispatcher {
                 let p: WorkerClaimParams = parse_params(params)?;
                 to_val(self.engine.worker_claim(&p)?)
             }
+            "worker.heartbeat" => {
+                let p: WorkerHeartbeatParams = parse_params(params)?;
+                to_val(self.engine.worker_heartbeat(&p)?)
+            }
             "worker.append_events" => {
                 let p: WorkerAppendEventsParams = parse_params(params)?;
                 let count = self.engine.worker_append_events(&p)?;
+                if let Ok(run) = self.engine.get_run(&p.run_id) {
+                    self.publish_run_change(&run);
+                }
                 to_val(AckResult {
                     ok: true,
                     detail: Some(format!("appended {count} events")),
                 })
             }
+            "worker.voice_stream" => {
+                let p: WorkerVoiceStreamParams = parse_params(params)?;
+                self.engine
+                    .worker_verify_active_lease(&p.run_id, &p.worker_id, p.lease_epoch)?;
+                if p.message.run_id != p.run_id {
+                    return Err(ProtocolError::invalid(
+                        "run_id_mismatch",
+                        "voice message run_id must match leased run_id",
+                    ));
+                }
+                self.publish_voice(p.message);
+                to_val(AckResult {
+                    ok: true,
+                    detail: None,
+                })
+            }
+            "worker.control_stream" => {
+                let p: WorkerControlStreamParams = parse_params(params)?;
+                to_val(self.engine.worker_poll_control_signals(&p)?)
+            }
             "worker.release" => {
                 let p: WorkerReleaseParams = parse_params(params)?;
                 self.engine.worker_release(&p)?;
+                if let Ok(run) = self.engine.get_run(&p.run_id) {
+                    self.publish_run_change(&run);
+                }
                 to_val(AckResult {
                     ok: true,
                     detail: Some(p.reason),
                 })
+            }
+            "blob.presign_put" => {
+                let p: BlobPresignPutParams = parse_params(params)?;
+                to_val(self.handle_blob_presign_put(auth, &p)?)
+            }
+            "blob.presign_get" => {
+                let p: BlobPresignGetParams = parse_params(params)?;
+                to_val(self.handle_blob_presign_get(auth, &p)?)
             }
             other => Err(ProtocolError::invalid(
                 "unknown_method",
                 format!("method `{other}` is not supported"),
             )),
         }
+    }
+
+    fn broadcast_worker_control(&self, run_id: &RunId, signal: WorkerControlSignal) {
+        self.engine
+            .worker_queue_control_signal(run_id, signal.clone());
+        if let Some(pg) = self.engine.store_arc().as_postgres() {
+            if let Some(payload) =
+                serialize_bounded_worker_control_notify(&self.instance_id, run_id, signal)
+            {
+                // best-effort: deliver worker steer/interrupt signals across stateless API pods.
+                let _ = pg.notify(PG_CHANNEL_WORKER_CONTROL, &payload);
+            }
+        }
+    }
+
+    fn handle_blob_presign_put(
+        &self,
+        auth: &AuthContext,
+        params: &BlobPresignPutParams,
+    ) -> Result<BlobPresignResult, ProtocolError> {
+        if params.max_bytes == 0 || params.max_bytes > MAX_LOCAL_BLOB_UPLOAD_BYTES {
+            return Err(ProtocolError::invalid(
+                "blob_size_limit",
+                format!(
+                    "blob upload size {} must be between 1 and {} bytes",
+                    params.max_bytes, MAX_LOCAL_BLOB_UPLOAD_BYTES
+                ),
+            ));
+        }
+        let is_worker = auth.role == yunta_protocol::methods::Role::Worker;
+        if is_worker
+            || (params.run_id.is_some()
+                && params.worker_id.is_some()
+                && params.lease_epoch.is_some())
+        {
+            let run_id = params.run_id.as_ref().ok_or_else(|| {
+                ProtocolError::invalid("missing_run_id", "worker presign_put requires `run_id`")
+            })?;
+            let worker_id = params.worker_id.as_deref().ok_or_else(|| {
+                ProtocolError::invalid(
+                    "missing_worker_id",
+                    "worker presign_put requires `worker_id`",
+                )
+            })?;
+            let lease_epoch = params.lease_epoch.ok_or_else(|| {
+                ProtocolError::invalid(
+                    "missing_lease_epoch",
+                    "worker presign_put requires `lease_epoch`",
+                )
+            })?;
+            self.engine
+                .worker_verify_active_lease(run_id, worker_id, lease_epoch)?;
+            self.engine
+                .record_worker_presigned_put(run_id, &params.digest)?;
+        } else if let Some(ref run_id) = params.run_id {
+            self.engine
+                .record_worker_presigned_put(run_id, &params.digest)?;
+        }
+
+        let ttl = params
+            .ttl_secs
+            .unwrap_or(DEFAULT_BLOB_PRESIGN_TTL_SECS)
+            .clamp(1, MAX_BLOB_PRESIGN_TTL_SECS);
+        let now_ms = now_epoch_ms();
+        if let Some(s3) = self.engine.blobs().as_s3() {
+            let signed = s3
+                .presign_put(&params.digest, params.max_bytes, now_ms, ttl)
+                .map_err(store_err)?;
+            return Ok(BlobPresignResult {
+                method: signed.method,
+                url: signed.url,
+                object_key: signed.object_key,
+                expires_at_ms: signed.expires_at_ms,
+            });
+        }
+        let base_url = self
+            .public_base_url()
+            .unwrap_or_else(|| "http://127.0.0.1".to_string());
+        Ok(sign_local_blob_url(
+            self.policy.keypair(),
+            &base_url,
+            LocalBlobOp::Put,
+            &params.digest,
+            params.max_bytes,
+            now_ms,
+            ttl,
+        ))
+    }
+
+    fn handle_blob_presign_get(
+        &self,
+        auth: &AuthContext,
+        params: &BlobPresignGetParams,
+    ) -> Result<BlobPresignResult, ProtocolError> {
+        let is_worker = auth.role == yunta_protocol::methods::Role::Worker;
+        if is_worker
+            || (params.run_id.is_some()
+                && params.worker_id.is_some()
+                && params.lease_epoch.is_some())
+        {
+            let run_id = params.run_id.as_ref().ok_or_else(|| {
+                ProtocolError::invalid("missing_run_id", "worker presign_get requires `run_id`")
+            })?;
+            let worker_id = params.worker_id.as_deref().ok_or_else(|| {
+                ProtocolError::invalid(
+                    "missing_worker_id",
+                    "worker presign_get requires `worker_id`",
+                )
+            })?;
+            let lease_epoch = params.lease_epoch.ok_or_else(|| {
+                ProtocolError::invalid(
+                    "missing_lease_epoch",
+                    "worker presign_get requires `lease_epoch`",
+                )
+            })?;
+            self.engine
+                .worker_verify_active_lease(run_id, worker_id, lease_epoch)?;
+            if !self
+                .engine
+                .is_object_scoped_to_run(run_id, &params.digest)?
+            {
+                return Err(ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("blob_scope_denied"),
+                    format!("blob `{}` is not scoped to run `{}`", params.digest, run_id),
+                ));
+            }
+        }
+
+        let ttl = params
+            .ttl_secs
+            .unwrap_or(DEFAULT_BLOB_PRESIGN_TTL_SECS)
+            .clamp(1, MAX_BLOB_PRESIGN_TTL_SECS);
+        let now_ms = now_epoch_ms();
+        if let Some(s3) = self.engine.blobs().as_s3() {
+            let signed = s3
+                .presign_get(&params.digest, now_ms, ttl)
+                .map_err(store_err)?;
+            return Ok(BlobPresignResult {
+                method: signed.method,
+                url: signed.url,
+                object_key: signed.object_key,
+                expires_at_ms: signed.expires_at_ms,
+            });
+        }
+        let base_url = self
+            .public_base_url()
+            .unwrap_or_else(|| "http://127.0.0.1".to_string());
+        Ok(sign_local_blob_url(
+            self.policy.keypair(),
+            &base_url,
+            LocalBlobOp::Get,
+            &params.digest,
+            MAX_LOCAL_BLOB_UPLOAD_BYTES,
+            now_ms,
+            ttl,
+        ))
     }
 
     fn workflow_store_for_project(
@@ -2134,8 +2410,6 @@ impl Dispatcher {
         let root = self
             .engine
             .store_arc()
-            .lock()
-            .map_err(|_| lock_err())?
             .get_project(project)
             .map_err(store_err)?
             .ok_or_else(|| ProtocolError::not_found("project", project))?;
@@ -2247,12 +2521,15 @@ impl Dispatcher {
         Ok(format!("draft-pr#{}", pr.number))
     }
 
-    /// Persists the actor and spend project that started `run_id` into SQLite `run_starters`.
+    /// Persists the actor and spend project that started `run_id` into durable `run_starters`.
     fn record_run_starter(&self, run_id: &RunId, actor_id: &str, project_id: &str) {
-        if let Ok(db) = self.engine.store_arc().lock() {
-            // best-effort: persist run starter and spend project across restarts.
-            let _ = db.record_run_starter(run_id.as_str(), actor_id, project_id, now_epoch_ms());
-        }
+        // best-effort: persist run starter and spend project across restarts.
+        let _ = self.engine.store_arc().record_run_starter(
+            run_id.as_str(),
+            actor_id,
+            project_id,
+            now_epoch_ms(),
+        );
     }
 
     /// Resolves the initiating [`Actor`] for `ingestion.submit` when submitted by a
@@ -2397,14 +2674,12 @@ impl Dispatcher {
         Ok((actor, auth.actor_id.clone()))
     }
 
-    /// Resolves who started `run_id` from durable SQLite `run_starters`, falling back
+    /// Resolves who started `run_id` from durable `run_starters`, falling back
     /// to `RunCreated.actor.id` in the event log when absent.
     fn resolve_run_starter(&self, run_id: &RunId) -> Result<Option<String>, ProtocolError> {
         let persisted = self
             .engine
             .store_arc()
-            .lock()
-            .map_err(|_| lock_err())?
             .get_run_starter(run_id.as_str())
             .map_err(store_err)?;
         if persisted.is_some() {
@@ -2421,11 +2696,9 @@ impl Dispatcher {
     /// Resolves the persisted spend-accounting project key for `run_id` from `run_starters`,
     /// falling back to `RunCreated.project` when non-placeholder.
     fn resolve_run_spend_project(&self, run_id: &RunId) -> Option<String> {
-        if let Ok(db) = self.engine.store_arc().lock() {
-            if let Ok(Some(proj)) = db.get_run_project(run_id.as_str()) {
-                if !proj.trim().is_empty() {
-                    return Some(proj);
-                }
+        if let Ok(Some(proj)) = self.engine.store_arc().get_run_project(run_id.as_str()) {
+            if !proj.trim().is_empty() {
+                return Some(proj);
             }
         }
         let events = self.engine.events_for_run(run_id).ok()?;
@@ -2711,16 +2984,20 @@ impl Dispatcher {
     }
 
     /// Spawns the daemon's background HTTP webhook delivery worker and cron scheduler loop,
-    /// both bound cleanly to [`Self::subscribe_shutdown`].
+    /// both bound cleanly to [`Self::subscribe_shutdown`] and gated on [`Self::is_active_leader`]
+    /// so Standby Control Plane replicas never duplicate webhook deliveries or cron firings.
     pub fn spawn_background_workers(
         self: &Arc<Self>,
         webhook_cfg: WebhookWorkerConfig,
         schedule_poll: Duration,
     ) -> Result<Vec<tokio::task::JoinHandle<()>>, ProtocolError> {
         let mut handles = Vec::new();
-        let wh_handle = self
-            .outbox
-            .spawn_delivery_worker(webhook_cfg, self.subscribe_shutdown())?;
+        let wh_disp = Arc::clone(self);
+        let wh_handle = self.outbox.spawn_delivery_worker_with_gate(
+            webhook_cfg,
+            self.subscribe_shutdown(),
+            Arc::new(move || wh_disp.is_active_leader()),
+        )?;
         handles.push(wh_handle);
 
         let disp = Arc::clone(self);
@@ -2733,7 +3010,9 @@ impl Dispatcher {
                 tokio::select! {
                     _ = shutdown_rx.recv() => break,
                     _ = ticker.tick() => {
-                        disp.tick_schedules_at(now_epoch_ms()).await;
+                        if disp.is_active_leader() {
+                            disp.tick_schedules_at(now_epoch_ms()).await;
+                        }
                     }
                 }
             }
@@ -2742,7 +3021,7 @@ impl Dispatcher {
         Ok(handles)
     }
 
-    fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
+    pub(crate) fn publish_run_change(&self, run: &yunta_protocol::views::RunView) {
         broadcast_run_change(&self.events_tx, &self.last_published_rev, run);
     }
 }
@@ -2754,14 +3033,6 @@ fn canonical_spend_project(project: &str) -> &str {
     } else {
         trimmed
     }
-}
-
-fn lock_err() -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::Internal,
-        Some("lock"),
-        "dispatcher mutex poisoned",
-    )
 }
 
 fn store_err(err: yunta_store::traits::StoreError) -> ProtocolError {

@@ -1,11 +1,22 @@
 //! Standalone horizontally scalable Yunta worker (`yunta-worker`).
 //!
 //! Links [`yunta_exec`] for confined execution and communicates exclusively with the
-//! Control Plane over HTTP JSON-RPC (`worker.register`, `worker.claim`,
-//! `worker.append_events`, `worker.release`), holding zero database credentials,
-//! zero forge tokens, and zero external RAG credentials.
+//! Control Plane over HTTP JSON-RPC (`worker.register`, `worker.claim`, `worker.heartbeat`,
+//! `worker.append_events`, `worker.voice_stream`, `worker.control_stream`, `worker.release`,
+//! `blob.presign_put`, `blob.presign_get`), holding zero database credentials, zero forge
+//! tokens, and zero external RAG credentials.
+//!
+//! Its map:
+//!
+//! - `checkpoint`: Filtered, bounded (`<= 32 MiB`) portable git-bundle + diff + untracked checkpoint creation and restore.
+//! - `daemon`: Continuous Unix daemon loop with heartbeat, WFQ claim, reconnect backoff, and graceful park on `SIGTERM`/`SIGINT`.
+//! - `executor`: Isolated workspace materialization and confined command execution fenced by `lease_epoch`.
 
-use std::time::Instant;
+pub mod checkpoint;
+pub mod daemon;
+pub mod executor;
+
+use std::time::{Duration, Instant};
 
 use yunta_client::http::HttpClient;
 use yunta_domain::cluster::{
@@ -13,13 +24,19 @@ use yunta_domain::cluster::{
     WorkerNodeRecord, MAX_CHECKPOINT_BYTES,
 };
 use yunta_domain::event::{EventBody, Surface};
-use yunta_domain::id::RunId;
+use yunta_domain::id::{Digest, RunId};
 use yunta_exec::distill::distill_output;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
-    AckResult, WorkerAppendEventsParams, WorkerClaimParams, WorkerRegisterParams,
-    WorkerReleaseParams,
+    AckResult, BlobPresignGetParams, BlobPresignPutParams, BlobPresignResult,
+    WorkerAppendEventsParams, WorkerClaimParams, WorkerClaimResult, WorkerControlStreamParams,
+    WorkerControlStreamResult, WorkerHeartbeatParams, WorkerHeartbeatResult, WorkerRegisterParams,
+    WorkerReleaseParams, WorkerVoiceStreamParams,
 };
+use yunta_protocol::views::VoiceMessage;
+
+/// Per-request HTTP timeout in seconds for presigned blob uploads and downloads.
+const BLOB_TRANSFER_TIMEOUT_SECS: u64 = 120;
 
 /// Configuration for one standalone `yunta-worker` instance.
 #[derive(Debug, Clone)]
@@ -34,6 +51,7 @@ pub struct WorkerConfig {
 pub struct WorkerRunner {
     config: WorkerConfig,
     client: HttpClient,
+    blob_http: reqwest::Client,
 }
 
 impl WorkerRunner {
@@ -58,7 +76,26 @@ impl WorkerRunner {
                 },
             )
             .await?;
-        Ok((Self { config, client }, node))
+        let blob_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(BLOB_TRANSFER_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(BLOB_TRANSFER_TIMEOUT_SECS))
+            .no_proxy()
+            .build()
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("blob_http_init"),
+                    format!("cannot build blob HTTP client: {e}"),
+                )
+            })?;
+        Ok((
+            Self {
+                config,
+                client,
+                blob_http,
+            },
+            node,
+        ))
     }
 
     /// Returns this worker's stable identifier.
@@ -66,24 +103,63 @@ impl WorkerRunner {
         &self.config.worker_id
     }
 
-    /// Claims a run lease and receives the newly incremented `lease_epoch` fencing token.
+    /// Claims an explicit `run_id` lease and receives the newly incremented `lease_epoch` fencing token.
     pub async fn claim_run(
         &mut self,
         run_id: &RunId,
     ) -> Result<(WorkerLeaseRecord, u64), ProtocolError> {
         let t0 = Instant::now();
-        let lease: WorkerLeaseRecord = self
+        let res: WorkerClaimResult = self
             .client
             .call(
                 "worker.claim",
                 &WorkerClaimParams {
-                    run_id: run_id.clone(),
+                    run_id: Some(run_id.clone()),
                     worker_id: self.config.worker_id.clone(),
+                    pool: Some(self.config.capabilities.pool.clone()),
                 },
             )
             .await?;
         let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-        Ok((lease, elapsed_ms))
+        Ok((res.lease, elapsed_ms))
+    }
+
+    /// Claims the next queued run using Weighted Fair Queuing for `pool` (or this worker's configured pool).
+    pub async fn claim_next_wfq(
+        &mut self,
+        pool: Option<&str>,
+    ) -> Result<WorkerClaimResult, ProtocolError> {
+        self.client
+            .call(
+                "worker.claim",
+                &WorkerClaimParams {
+                    run_id: None,
+                    worker_id: self.config.worker_id.clone(),
+                    pool: pool
+                        .map(ToString::to_string)
+                        .or_else(|| Some(self.config.capabilities.pool.clone())),
+                },
+            )
+            .await
+    }
+
+    /// Sends a worker heartbeat updating `last_heartbeat_ms`, validating any active lease,
+    /// and returning queued steer/interrupt/preemption signals.
+    pub async fn heartbeat(
+        &mut self,
+        run_id: Option<&RunId>,
+        lease_epoch: Option<u64>,
+    ) -> Result<WorkerHeartbeatResult, ProtocolError> {
+        self.client
+            .call(
+                "worker.heartbeat",
+                &WorkerHeartbeatParams {
+                    worker_id: self.config.worker_id.clone(),
+                    run_id: run_id.cloned(),
+                    lease_epoch,
+                },
+            )
+            .await
     }
 
     /// Appends fenced events carrying `(run_id, lease_epoch)`; stale epochs fail with `conflict/stale_lease`.
@@ -104,6 +180,181 @@ impl WorkerRunner {
                 },
             )
             .await
+    }
+
+    /// Streams an ephemeral voice frame to subscribed clients fenced by `(run_id, lease_epoch)`.
+    pub async fn stream_voice(
+        &mut self,
+        run_id: &RunId,
+        lease_epoch: u64,
+        message: VoiceMessage,
+    ) -> Result<AckResult, ProtocolError> {
+        self.client
+            .call(
+                "worker.voice_stream",
+                &WorkerVoiceStreamParams {
+                    run_id: run_id.clone(),
+                    worker_id: self.config.worker_id.clone(),
+                    lease_epoch,
+                    message,
+                },
+            )
+            .await
+    }
+
+    /// Polls pending control signals (`Steer`, `Interrupt`, `ParkAtTurnBoundary`) fenced by `(run_id, lease_epoch)`.
+    pub async fn poll_control(
+        &mut self,
+        run_id: &RunId,
+        lease_epoch: u64,
+    ) -> Result<WorkerControlStreamResult, ProtocolError> {
+        self.client
+            .call(
+                "worker.control_stream",
+                &WorkerControlStreamParams {
+                    run_id: run_id.clone(),
+                    worker_id: self.config.worker_id.clone(),
+                    lease_epoch,
+                },
+            )
+            .await
+    }
+
+    /// Requests a short-lived presigned `PUT` URL from the Control Plane for `digest`.
+    pub async fn presign_put(
+        &mut self,
+        run_id: &RunId,
+        lease_epoch: u64,
+        digest: &Digest,
+        max_bytes: u64,
+    ) -> Result<BlobPresignResult, ProtocolError> {
+        self.client
+            .call(
+                "blob.presign_put",
+                &BlobPresignPutParams {
+                    digest: digest.clone(),
+                    max_bytes,
+                    run_id: Some(run_id.clone()),
+                    worker_id: Some(self.config.worker_id.clone()),
+                    lease_epoch: Some(lease_epoch),
+                    ttl_secs: None,
+                },
+            )
+            .await
+    }
+
+    /// Requests a short-lived presigned `GET` URL from the Control Plane for a blob scoped to `run_id`.
+    pub async fn presign_get(
+        &mut self,
+        run_id: &RunId,
+        lease_epoch: u64,
+        digest: &Digest,
+    ) -> Result<BlobPresignResult, ProtocolError> {
+        self.client
+            .call(
+                "blob.presign_get",
+                &BlobPresignGetParams {
+                    digest: digest.clone(),
+                    run_id: Some(run_id.clone()),
+                    worker_id: Some(self.config.worker_id.clone()),
+                    lease_epoch: Some(lease_epoch),
+                    ttl_secs: None,
+                },
+            )
+            .await
+    }
+
+    /// Uploads `bytes` to object storage through a Control Plane presigned `PUT` URL.
+    pub async fn upload_blob_presigned(
+        &mut self,
+        run_id: &RunId,
+        lease_epoch: u64,
+        digest: &Digest,
+        bytes: &[u8],
+    ) -> Result<(), ProtocolError> {
+        if Digest::of_bytes(bytes) != *digest {
+            return Err(ProtocolError::invalid(
+                "blob_digest_mismatch",
+                "blob bytes do not match declared SHA-256 digest",
+            ));
+        }
+        let signed = self
+            .presign_put(run_id, lease_epoch, digest, (bytes.len() as u64).max(1))
+            .await?;
+        let resp = self
+            .blob_http
+            .put(&signed.url)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| {
+                ProtocolError::new(
+                    ErrorCode::Internal,
+                    Some("blob_upload"),
+                    format!("presigned PUT upload failed: {e}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("blob_upload"),
+                format!(
+                    "presigned PUT returned HTTP {}: {}",
+                    status.as_u16(),
+                    detail
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Downloads `digest` from object storage through a Control Plane presigned `GET` URL
+    /// and verifies its SHA-256 integrity.
+    pub async fn download_blob_presigned(
+        &mut self,
+        run_id: &RunId,
+        lease_epoch: u64,
+        digest: &Digest,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let signed = self.presign_get(run_id, lease_epoch, digest).await?;
+        let resp = self.blob_http.get(&signed.url).send().await.map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("blob_download"),
+                format!("presigned GET download failed: {e}"),
+            )
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("blob_download"),
+                format!(
+                    "presigned GET returned HTTP {}: {}",
+                    status.as_u16(),
+                    detail
+                ),
+            ));
+        }
+        let bytes = resp.bytes().await.map_err(|e| {
+            ProtocolError::new(
+                ErrorCode::Internal,
+                Some("blob_download"),
+                format!("cannot read presigned GET body: {e}"),
+            )
+        })?;
+        let vec = bytes.to_vec();
+        if Digest::of_bytes(&vec) != *digest {
+            return Err(ProtocolError::new(
+                ErrorCode::Internal,
+                Some("blob_corrupt"),
+                format!("downloaded blob `{digest}` failed SHA-256 verification"),
+            ));
+        }
+        Ok(vec)
     }
 
     /// Gracefully releases a run lease fenced by `lease_epoch`.
