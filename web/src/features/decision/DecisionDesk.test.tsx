@@ -1,0 +1,428 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { createRef } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CodeDiffViewer } from "../../components/CodeDiffViewer";
+import type { DecisionView, TaskItem } from "../../protocol/generated";
+import { DecisionBar } from "./DecisionBar";
+import {
+  buildDecisionPlaces,
+  findingRelatesToTask,
+  missingRequiredQuestions,
+} from "./DecisionPlaces";
+import { OverviewPlace, TaskPlace } from "./DecisionPlaceViews";
+
+afterEach(() => {
+  cleanup();
+});
+
+const SAMPLE_DECISION: DecisionView = {
+  id: "D-001",
+  run: "01JTEST000000000000000001",
+  kind: "gate",
+  node: "approve-plan",
+  open: true,
+  question: "Approve the plan?",
+  menu: [
+    {
+      option: "approve",
+      offered: true,
+      recommended: true,
+      next_nodes: ["implement"],
+      next_task_count: 1,
+      note_routing: [
+        {
+          part: { kind: "change", task: "auth", path: "src/auth.rs" },
+          passage: { start: 2, end: 4 },
+          target_kind: "task",
+          target_name: "auth",
+          builder_cannot_edit_proof: false,
+        },
+      ],
+    },
+    {
+      option: "adjust",
+      offered: true,
+      recommended: false,
+      to_node: "plan",
+      next_round: 2,
+      max_rounds: 3,
+      note_routing: [],
+    },
+    {
+      option: "skip",
+      offered: false,
+      recommended: false,
+      not_offered_reason: "policy requires review",
+    },
+  ],
+  plan: {
+    summary: "Harden auth middleware",
+    tasks: [
+      {
+        id: "auth",
+        title: "Validate tokens strictly",
+        criteria: [{ cmd: "cargo test -p auth", proves: "rejects expired tokens" }],
+        scope: ["src/auth.rs"],
+        changes: [
+          {
+            at: "src/auth.rs",
+            what: "Add expiry check",
+            code: "fn check() {\n  let ok = true;\n  ok\n}",
+          },
+        ],
+      },
+    ],
+    choices: [{ id: "c1", question: "Hash?", choice: "SHA-256", why: "standard" }],
+    out_of_scope: ["OAuth refresh"],
+    risks: ["Clock skew"],
+  },
+  findings: [
+    {
+      id: "F-1",
+      severity: "major",
+      summary: "Check leeway",
+      location: "task:auth",
+      settled: false,
+    },
+  ],
+  notes: [],
+  questions: {
+    questions: [
+      {
+        id: "mode",
+        text: "Strict mode?",
+        type: "choice",
+        values: ["strict", "lenient"],
+        required: true,
+      },
+      { id: "speed", text: "Fast path?", type: "bool", required: true, assumes: "true" },
+    ],
+  },
+};
+
+describe("DecisionPlaces", () => {
+  it("builds canonical place order and matches findings without substring false positives", () => {
+    const places = buildDecisionPlaces(SAMPLE_DECISION);
+    expect(places.map((p) => p.id)).toEqual([
+      "overview",
+      "task:auth",
+      "choices",
+      "out_of_scope",
+      "risks",
+      "findings",
+      "questions",
+    ]);
+
+    const shortTask: TaskItem = { id: "a", title: "Short", criteria: [], scope: ["src/a.rs"] };
+    expect(
+      findingRelatesToTask(
+        { id: "F-2", severity: "minor", summary: "x", location: "task:auth", settled: false },
+        shortTask,
+      ),
+    ).toBe(false);
+    expect(
+      findingRelatesToTask(
+        { id: "F-3", severity: "minor", summary: "x", location: "task:a", settled: false },
+        shortTask,
+      ),
+    ).toBe(true);
+  });
+
+  it("enforces required questions while honoring assumes defaults", () => {
+    const qs = SAMPLE_DECISION.questions?.questions ?? [];
+    expect(missingRequiredQuestions(qs, {}).map((q) => q.id)).toEqual(["mode"]);
+    expect(missingRequiredQuestions(qs, { mode: "strict" })).toEqual([]);
+  });
+});
+
+describe("CodeDiffViewer", () => {
+  it("supports Shift+click line-range selection and submits inline notes", () => {
+    const onSelectRange = vi.fn();
+    const onSubmitNote = vi.fn();
+    const part = { kind: "changed_file" as const, path: "src/auth.rs" };
+    const lines: Array<[number, string]> = [
+      [1, "@@ -1,3 +1,3 @@"],
+      [2, " fn check() {"],
+      [3, "-  let a = 1;"],
+      [4, "+  let a = 2;"],
+    ];
+
+    const { rerender } = render(
+      <CodeDiffViewer
+        path="src/auth.rs"
+        lines={lines}
+        part={part}
+        notes={[]}
+        selectedRange={null}
+        draftText=""
+        canComment
+        onSelectRange={onSelectRange}
+        onDraftChange={() => {}}
+        onSubmitNote={onSubmitNote}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Line 2" }));
+    expect(onSelectRange).toHaveBeenCalledWith({ start: 2, end: 2 });
+
+    rerender(
+      <CodeDiffViewer
+        path="src/auth.rs"
+        lines={lines}
+        part={part}
+        notes={[]}
+        selectedRange={{ start: 2, end: 2 }}
+        draftText="Tighten check"
+        canComment
+        onSelectRange={onSelectRange}
+        onDraftChange={() => {}}
+        onSubmitNote={onSubmitNote}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Line 4" }), { shiftKey: true });
+    expect(onSelectRange).toHaveBeenCalledWith({ start: 2, end: 4 });
+
+    fireEvent.click(screen.getByRole("button", { name: "Keep note" }));
+    expect(onSubmitNote).toHaveBeenCalledWith(part, { start: 2, end: 2 }, "Tighten check");
+  });
+
+  it("immediately displays new file text when switching path and lines without stale tokens", () => {
+    const { rerender } = render(
+      <CodeDiffViewer
+        path="src/alpha.rs"
+        lines={[[1, "fn alpha_only() {}"]]}
+        part={{ kind: "changed_file", path: "src/alpha.rs" }}
+        notes={[]}
+        selectedRange={null}
+        draftText=""
+        canComment={false}
+        onSelectRange={() => {}}
+        onDraftChange={() => {}}
+        onSubmitNote={() => {}}
+      />,
+    );
+    expect(screen.getByText(/alpha_only/)).toBeTruthy();
+
+    rerender(
+      <CodeDiffViewer
+        path="src/beta.rs"
+        lines={[[1, "fn beta_only() {}"]]}
+        part={{ kind: "changed_file", path: "src/beta.rs" }}
+        notes={[]}
+        selectedRange={null}
+        draftText=""
+        canComment={false}
+        onSelectRange={() => {}}
+        onDraftChange={() => {}}
+        onSubmitNote={() => {}}
+      />,
+    );
+    expect(screen.getByText(/beta_only/)).toBeTruthy();
+    expect(screen.queryByText(/alpha_only/)).toBeNull();
+  });
+});
+
+describe("TaskPlace deep link line activation", () => {
+  it("activates the first planned change block when landing on ?place=task:auth&lines=2-3", () => {
+    render(
+      <TaskPlace
+        decision={SAMPLE_DECISION}
+        taskId="auth"
+        showProof={false}
+        onToggleProof={() => {}}
+        selectedBlockKey={null}
+        selectedRange={{ start: 2, end: 3 }}
+        noteDrafts={{}}
+        canComment
+        savingNote={false}
+        onSelectBlockRange={() => {}}
+        onDraftChange={() => {}}
+        onSubmitNote={() => {}}
+        onDeleteNote={() => {}}
+        onOpenProofDrawer={() => {}}
+      />,
+    );
+    expect(screen.getByLabelText("Add note on L2–3")).toBeTruthy();
+  });
+
+  it("counts backend red base proofs and green guards accurately in OverviewPlace", () => {
+    const decisionWithBase: DecisionView = {
+      ...SAMPLE_DECISION,
+      base_criteria: [
+        {
+          task_id: "auth",
+          criterion_id: "c1",
+          command: "cargo test expired",
+          proves: "rejects expired token",
+          base_status: "red",
+          is_guard: false,
+          proof_files: [],
+        },
+        {
+          task_id: "auth",
+          criterion_id: "c2",
+          command: "cargo test signature",
+          proves: "rejects tampered signature",
+          base_status: "red",
+          is_guard: false,
+          proof_files: [],
+        },
+        {
+          task_id: "auth",
+          criterion_id: "c3",
+          command: "cargo test valid",
+          proves: "valid token still succeeds",
+          base_status: "green",
+          is_guard: true,
+          proof_files: [],
+        },
+      ],
+    };
+    render(<OverviewPlace decision={decisionWithBase} onJumpPlace={() => {}} />);
+    expect(screen.getByText("2 failing on base")).toBeTruthy();
+    expect(screen.getByText("1 green guards")).toBeTruthy();
+  });
+});
+
+describe("DecisionBar 2-step confirmation", () => {
+  it("enforces >= 400 ms arm lock, unopened ack, revision invalidation, no_session routing warning, and decision-switch reset", () => {
+    vi.useFakeTimers();
+    const onResolve = vi.fn();
+    const decisionWithUnrouted: DecisionView = {
+      ...SAMPLE_DECISION,
+      menu: SAMPLE_DECISION.menu.map((entry) =>
+        entry.option === "approve"
+          ? {
+              ...entry,
+              note_routing: [
+                ...(entry.note_routing ?? []),
+                {
+                  part: { kind: "risks" },
+                  target_kind: "no_session",
+                  builder_cannot_edit_proof: false,
+                },
+              ],
+            }
+          : entry,
+      ),
+    };
+    const places = buildDecisionPlaces(decisionWithUnrouted);
+    const barRef = createRef<HTMLDivElement>();
+
+    const { rerender } = render(
+      <DecisionBar
+        decision={decisionWithUnrouted}
+        runRevision={7}
+        noteCount={1}
+        places={places}
+        openedPlaces={["overview"]}
+        missingQuestions={[]}
+        answerText=""
+        canResolve
+        resolving={false}
+        resolveError={null}
+        onAnswerTextChange={() => {}}
+        onJumpToQuestions={() => {}}
+        onJumpToPlace={() => {}}
+        onResolve={onResolve}
+        containerRef={barRef}
+      />,
+    );
+
+    // Withheld option explains why it is unavailable.
+    expect(screen.getByText(/policy requires review/i)).toBeTruthy();
+
+    // Click Step 1 approve -> enters Step 2.
+    fireEvent.click(screen.getByRole("button", { name: /approve/i }));
+    const signBtn = screen.getByRole("button", { name: /sign approve/i }) as HTMLButtonElement;
+
+    // Backend `target_kind: "no_session"` renders human label + unrouted warning!
+    expect(screen.getAllByText(/no active session/i).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText(/1 note will reach no active session/i)).toBeTruthy();
+
+    // Immediately disabled by >= 400 ms arm lock + unopened places checkbox.
+    expect(signBtn.disabled).toBe(true);
+
+    // Check unopened acknowledgment while still under 400 ms -> STILL disabled!
+    const ackBox = screen.getByRole("checkbox");
+    fireEvent.click(ackBox);
+    expect(signBtn.disabled).toBe(true);
+
+    // Advance past 400 ms arm lock -> enabled!
+    vi.advanceTimersByTime(450);
+    rerender(
+      <DecisionBar
+        decision={decisionWithUnrouted}
+        runRevision={7}
+        noteCount={1}
+        places={places}
+        openedPlaces={["overview"]}
+        missingQuestions={[]}
+        answerText=""
+        canResolve
+        resolving={false}
+        resolveError={null}
+        onAnswerTextChange={() => {}}
+        onJumpToQuestions={() => {}}
+        onJumpToPlace={() => {}}
+        onResolve={onResolve}
+        containerRef={barRef}
+      />,
+    );
+    expect(
+      (screen.getByRole("button", { name: /sign approve/i }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // Bump runRevision while Step 2 is open -> invalidates & disables Sign with real revision!
+    rerender(
+      <DecisionBar
+        decision={decisionWithUnrouted}
+        runRevision={8}
+        noteCount={1}
+        places={places}
+        openedPlaces={["overview"]}
+        missingQuestions={[]}
+        answerText=""
+        canResolve
+        resolving={false}
+        resolveError={null}
+        onAnswerTextChange={() => {}}
+        onJumpToQuestions={() => {}}
+        onJumpToPlace={() => {}}
+        onResolve={onResolve}
+        containerRef={barRef}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toContain("revision 8");
+    expect(
+      (screen.getByRole("button", { name: /sign approve/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Switching to another decision resets Step 2 cleanly back to Step 1!
+    rerender(
+      <DecisionBar
+        decision={{ ...decisionWithUnrouted, id: "D-002" }}
+        runRevision={9}
+        noteCount={0}
+        places={places}
+        openedPlaces={["overview"]}
+        missingQuestions={[]}
+        answerText=""
+        canResolve
+        resolving={false}
+        resolveError={null}
+        onAnswerTextChange={() => {}}
+        onJumpToQuestions={() => {}}
+        onJumpToPlace={() => {}}
+        onResolve={onResolve}
+        containerRef={barRef}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /sign approve/i })).toBeNull();
+    expect(screen.getByRole("button", { name: /approve/i })).toBeTruthy();
+
+    vi.useRealTimers();
+  });
+});

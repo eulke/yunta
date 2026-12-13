@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use yunta_domain::event::{
     Actor, DecisionKind, Event, EventBody, PublicEvent, RunOutcome, RunStatus,
 };
@@ -52,6 +52,7 @@ pub struct PreparedIngestItem {
     pub(crate) follow_events: Vec<Event>,
     pub(crate) follow_ser: Vec<SerializedEvent>,
     pub(crate) starter_project_id: String,
+    pub(crate) audit_row: Option<(i64, String, String, String)>,
 }
 
 impl PreparedIngestItem {
@@ -99,7 +100,16 @@ impl PreparedIngestItem {
             follow_events,
             follow_ser,
             starter_project_id,
+            audit_row: None,
         })
+    }
+
+    /// Attaches an allowed protocol audit row `(at_ms, actor_id, method, detail_json)` to be
+    /// committed atomically inside the same database transaction as the incident and run.
+    #[must_use]
+    pub fn with_audit_row(mut self, row: (i64, String, String, String)) -> Self {
+        self.audit_row = Some(row);
+        self
     }
 }
 
@@ -133,9 +143,12 @@ impl RunStatusCounts {
     }
 }
 
-/// SQLite-backed [`EventStore`] running in WAL mode with cached prepared statements.
+/// SQLite-backed [`EventStore`] running in WAL mode with cached prepared statements
+/// and an optional read-only WAL reader connection so analytical reads never stall
+/// behind writer commits or WAL autocheckpoints.
 pub struct SqliteStore {
     conn: Mutex<Connection>,
+    read_conn: Option<Mutex<Connection>>,
     run_counts: Arc<RunStatusCounts>,
     pub(crate) failed_webhook_deliveries: Arc<AtomicU64>,
 }
@@ -156,6 +169,20 @@ impl SqliteStore {
         }
         configure_connection(&conn)?;
         migrate(&mut conn, Some(path))?;
+        let read_conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()
+        .and_then(|rc| {
+            rc.execute_batch(
+                "PRAGMA query_only = ON;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA temp_store = MEMORY;",
+            )
+            .ok()?;
+            Some(Mutex::new(rc))
+        });
         let (running, waiting) = count_live_and_waiting_on_conn(&conn)?;
         let run_counts = Arc::new(RunStatusCounts::default());
         run_counts.store(running, waiting);
@@ -163,6 +190,7 @@ impl SqliteStore {
         let failed_webhook_deliveries = Arc::new(AtomicU64::new(failed_total));
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conn,
             run_counts,
             failed_webhook_deliveries,
         })
@@ -180,6 +208,7 @@ impl SqliteStore {
         let failed_webhook_deliveries = Arc::new(AtomicU64::new(failed_total));
         Ok(Self {
             conn: Mutex::new(conn),
+            read_conn: None,
             run_counts,
             failed_webhook_deliveries,
         })
@@ -394,6 +423,17 @@ impl SqliteStore {
 
     /// Flushes and truncates the SQLite write-ahead log so shutdown leaves a clean database file.
     pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        let _reader_guard = self
+            .read_conn
+            .as_ref()
+            .map(|rc| {
+                rc.lock().map_err(|_| {
+                    StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
+                        "sqlite reader connection lock poisoned".to_string(),
+                    ))
+                })
+            })
+            .transpose()?;
         let conn = self.lock()?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
@@ -1027,7 +1067,7 @@ impl SqliteStore {
             recorded_cost_cents: i64,
         }
 
-        let conn = self.lock()?;
+        let conn = self.lock_reader()?;
         let RunMetricsAgg {
             total_runs,
             running_runs,
@@ -1078,23 +1118,33 @@ impl SqliteStore {
                 })
             })?;
 
-        // True statistical median duration over finished runs in SQLite without loading rows into Rust.
+        // True statistical median duration over finished runs using linear-time O(N) selection
+        // instead of an unindexed SQLite temp B-tree `ORDER BY` sort.
         let median_dur_ms: u64 = if finished_runs <= 0 {
             0
         } else {
-            let offset = (finished_runs - 1) / 2;
-            let limit: i64 = if finished_runs % 2 == 0 { 2 } else { 1 };
+            let cap = usize::try_from(finished_runs).unwrap_or(0);
+            let mut durs = Vec::with_capacity(cap);
             let mut stmt = conn.prepare_cached(
-                "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END AS dur
-                 FROM runs WHERE status = 'finished' ORDER BY dur ASC LIMIT ?1 OFFSET ?2",
+                "SELECT CASE WHEN updated_at_ms >= created_at_ms THEN updated_at_ms - created_at_ms ELSE 0 END
+                 FROM runs WHERE status = 'finished'",
             )?;
-            let vals: Vec<i64> = stmt
-                .query_map(params![limit, offset], |r| r.get(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            match vals.as_slice() {
-                [a, b] => u64::try_from((*a + *b) / 2).unwrap_or(0),
-                [a] => u64::try_from(*a).unwrap_or(0),
-                _ => 0,
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                durs.push(row.get::<_, i64>(0)?);
+            }
+            let n = durs.len();
+            if n == 0 {
+                0
+            } else if n % 2 == 1 {
+                let (_, med, _) = durs.select_nth_unstable(n / 2);
+                u64::try_from(*med).unwrap_or(0)
+            } else {
+                let hi_idx = n / 2;
+                let (lo_slice, hi_val, _) = durs.select_nth_unstable(hi_idx);
+                let hi = *hi_val;
+                let lo = lo_slice.iter().copied().max().unwrap_or(hi);
+                u64::try_from(lo.saturating_add(hi) / 2).unwrap_or(0)
             }
         };
 
@@ -2159,6 +2209,18 @@ impl SqliteStore {
         count_live_and_waiting_on_conn(&conn)
     }
 
+    pub(crate) fn lock_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+        if let Some(ref rc) = self.read_conn {
+            rc.lock().map_err(|_| {
+                StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
+                    "sqlite reader connection lock poisoned".to_string(),
+                ))
+            })
+        } else {
+            self.lock()
+        }
+    }
+
     pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.conn.lock().map_err(|_| {
             StoreError::Sqlite(rusqlite::Error::InvalidParameterName(
@@ -2570,8 +2632,22 @@ fn apply_prepared_ingest_in_tx(
             &item.starter_project_id,
             item.created.at.as_millis(),
         )?;
+        if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
+            tx.prepare_cached(
+                "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+            )?
+            .execute(params![at_ms, actor_id, method, detail_json])?;
+        }
         Ok((res, item.follow_events))
     } else {
+        if let Some((at_ms, actor_id, method, detail_json)) = item.audit_row {
+            tx.prepare_cached(
+                "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                 VALUES (?1, ?2, ?3, ?4, 1)",
+            )?
+            .execute(params![at_ms, actor_id, method, detail_json])?;
+        }
         Ok((res, Vec::new()))
     }
 }

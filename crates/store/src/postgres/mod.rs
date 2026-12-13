@@ -2019,7 +2019,20 @@ async fn apply_prepared_ingest_pg(
         item.cooldown_ms,
     )
     .await?;
+    let audit_row = item.audit_row;
     if matches!(check, IncidentCheck::Deduplicated { .. }) {
+        if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
+            let audit_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                     VALUES ($1, $2, $3, $4, TRUE)",
+                )
+                .await
+                .map_err(pg_err)?;
+            tx.execute(&audit_stmt, &[&at_ms, &actor_id, &method, &detail_json])
+                .await
+                .map_err(pg_err)?;
+        }
         return Ok((check, Vec::new()));
     }
     lock_run_xact(tx, item.created.run.as_str()).await?;
@@ -2049,6 +2062,18 @@ async fn apply_prepared_ingest_pg(
     for follow in item.follow_events {
         insert_event_and_projections_in_tx(tx, &follow).await?;
         follow_committed.push(follow);
+    }
+    if let Some((at_ms, actor_id, method, detail_json)) = audit_row {
+        let audit_stmt = tx
+            .prepare_cached(
+                "INSERT INTO audit (at_ms, actor_json, action, detail_json, allowed)
+                 VALUES ($1, $2, $3, $4, TRUE)",
+            )
+            .await
+            .map_err(pg_err)?;
+        tx.execute(&audit_stmt, &[&at_ms, &actor_id, &method, &detail_json])
+            .await
+            .map_err(pg_err)?;
     }
     if let Some(last) = follow_committed.last() {
         notify_run_event_in_tx(tx, last).await?;

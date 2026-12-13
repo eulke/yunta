@@ -157,7 +157,10 @@ const RUN_SNAPSHOT_INTERVAL: usize = 16;
 
 /// Bounded FIFO concurrency for blocking SQLite/FS ingestion work so bursts coalesce
 /// into a handful of group-commit transactions without stampeding Tokio's blocking pool.
-const INGEST_BLOCKING_PERMITS: usize = 8;
+/// Maximum concurrent blocking preparation tasks for `ingestion.submit` bursts so a 50-webhook
+/// burst prepares in 1–2 waves and coalesces cleanly into large group-commit batches without
+/// exhausting Tokio's blocking pool.
+const INGEST_BLOCKING_PERMITS: usize = 32;
 
 /// Maximum number of `(project_id, pack_ref)` adoption entries retained in memory per [`Engine`].
 const MAX_ADOPTION_CACHE_ENTRIES: usize = 256;
@@ -186,7 +189,7 @@ struct CachedConfig {
     machine: Option<Vec<u8>>,
     person: Option<Vec<u8>>,
     project: Option<Vec<u8>>,
-    config: Config,
+    config: Arc<Config>,
 }
 
 type CheckedWfCacheKey = (PathBuf, String, u64, Option<u8>);
@@ -1050,7 +1053,7 @@ impl Engine {
             ));
         }
         let allow_opt_out = policy.is_none_or(|p| p.metrics_allow_project_opt_out);
-        if allow_opt_out && !self.load_config().metrics_enabled {
+        if allow_opt_out && !self.load_config_arc().metrics_enabled {
             return Err(ProtocolError::refused(
                 "feature_disabled",
                 "metrics are disabled by project configuration (`metrics.enabled: false`)",
@@ -1077,7 +1080,7 @@ impl Engine {
             ));
         }
         let allow_opt_out = policy.is_none_or(|p| p.metrics_allow_project_opt_out);
-        if allow_opt_out && !self.load_config().metrics_enabled {
+        if allow_opt_out && !self.load_config_arc().metrics_enabled {
             return Err(ProtocolError::refused(
                 "feature_disabled",
                 "metrics are disabled by project configuration (`metrics.enabled: false`)",
@@ -1578,6 +1581,20 @@ impl Engine {
             .pack_ref
             .clone()
             .unwrap_or_else(|| "project/default".to_string());
+        let config_level = self
+            .load_config_arc()
+            .adoption_level
+            .unwrap_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL);
+        self.adoption_status_with_config_level(project_id, pack_ref, config_level, policy)
+    }
+
+    fn adoption_status_with_config_level(
+        &self,
+        project_id: String,
+        pack_ref: String,
+        config_level: u8,
+        policy: Option<&OrgPolicy>,
+    ) -> Result<AdoptionStatusView, ProtocolError> {
         let cache_key = (project_id.clone(), pack_ref.clone());
         let current_u8 = {
             let mut cache = self.adoption_levels.lock().map_err(|_| lock_err())?;
@@ -1597,10 +1614,6 @@ impl Engine {
                 level
             }
         };
-        let config_level = self
-            .load_config()
-            .adoption_level
-            .unwrap_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL);
         let policy_max_u8 = policy.map_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL, |p| {
             p.adoption_max_level
         });
@@ -1695,6 +1708,25 @@ impl Engine {
         policy: Option<&OrgPolicy>,
         actor: Actor,
     ) -> Result<IngestionSubmitResult, ProtocolError> {
+        let (res, _) = self
+            .ingest_work_item_with_config(params, policy, actor, None, None)
+            .await?;
+        Ok(res)
+    }
+
+    /// Same as [`Self::ingest_work_item`], reusing an already-loaded raw config snapshot
+    /// and optionally folding an allowed protocol audit row into the same atomic database
+    /// transaction when no post-commit `drive_run` execution is required.
+    ///
+    /// Returns `(result, audit_committed_in_tx)`.
+    pub async fn ingest_work_item_with_config(
+        self: &Arc<Self>,
+        params: &IngestionSubmitParams,
+        policy: Option<&OrgPolicy>,
+        actor: Actor,
+        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
+        audit_row: Option<(i64, String, String, String)>,
+    ) -> Result<(IngestionSubmitResult, bool), ProtocolError> {
         let permit = Arc::clone(&self.ingest_permits)
             .acquire_owned()
             .await
@@ -1705,25 +1737,38 @@ impl Engine {
         let actor_for_prep = actor.clone();
         let prep = tokio::task::spawn_blocking(move || {
             let _held = permit;
-            engine.prepare_work_item_blocking(&params_owned, policy_owned.as_ref(), &actor_for_prep)
+            engine.prepare_work_item_blocking(
+                &params_owned,
+                policy_owned.as_ref(),
+                &actor_for_prep,
+                preloaded_config,
+            )
         })
         .await
         .map_err(|e| ProtocolError::new(ErrorCode::Internal, Some("runtime"), e.to_string()))??;
 
-        let (dedup, _appended_follow_up) = self.commit_prepared_ingest_group(prep.prepared).await?;
+        let (prepared, audit_committed) = match (prep.needs_drive, audit_row) {
+            (false, Some(row)) => (prep.prepared.with_audit_row(row), true),
+            _ => (prep.prepared, false),
+        };
+
+        let (dedup, _appended_follow_up) = self.commit_prepared_ingest_group(prepared).await?;
         if let IncidentCheck::Deduplicated {
             active_run_id,
             occurrence_count,
         } = dedup
         {
-            return Ok(IngestionSubmitResult {
-                accepted: false,
-                deduplicated: true,
-                occurrence_count,
-                run_id: active_run_id,
-                gated_untrusted: prep.gated_untrusted,
-                effective_level: prep.effective_level,
-            });
+            return Ok((
+                IngestionSubmitResult {
+                    accepted: false,
+                    deduplicated: true,
+                    occurrence_count,
+                    run_id: active_run_id,
+                    gated_untrusted: prep.gated_untrusted,
+                    effective_level: prep.effective_level,
+                },
+                audit_committed,
+            ));
         }
 
         if let Some(req_txt) = prep.request_text {
@@ -1743,14 +1788,17 @@ impl Engine {
             self.drive_run(&prep.candidate_run_id, actor).await?;
         }
 
-        Ok(IngestionSubmitResult {
-            accepted: true,
-            deduplicated: false,
-            occurrence_count: 1,
-            run_id: Some(prep.candidate_run_id),
-            gated_untrusted: prep.gated_untrusted,
-            effective_level: prep.effective_level,
-        })
+        Ok((
+            IngestionSubmitResult {
+                accepted: true,
+                deduplicated: false,
+                occurrence_count: 1,
+                run_id: Some(prep.candidate_run_id),
+                gated_untrusted: prep.gated_untrusted,
+                effective_level: prep.effective_level,
+            },
+            audit_committed,
+        ))
     }
 
     async fn commit_prepared_ingest_group(
@@ -1834,7 +1882,22 @@ impl Engine {
         yunta_domain::ingestion::WorkItemPriority,
         BTreeMap<String, String>,
     ) {
-        let cfg = self.load_config();
+        let cfg = self.load_config_arc();
+        Self::resolve_envelope_with_config(&cfg, env)
+    }
+
+    /// Pure routing helper resolving `(project_id, workflow, priority, input_map)` from an
+    /// already-loaded [`Config`] without redundant filesystem reads.
+    #[must_use]
+    pub fn resolve_envelope_with_config(
+        cfg: &Config,
+        env: &yunta_domain::ingestion::WorkItemEnvelope,
+    ) -> (
+        String,
+        String,
+        yunta_domain::ingestion::WorkItemPriority,
+        BTreeMap<String, String>,
+    ) {
         if let Some(rule) =
             yunta_domain::ingestion::resolve_ingestion_route(&cfg.ingestion_routes, env)
         {
@@ -1889,10 +1952,14 @@ impl Engine {
         params: &IngestionSubmitParams,
         policy: Option<&OrgPolicy>,
         actor: &Actor,
+        preloaded_config: Option<(Arc<Config>, Option<u64>)>,
     ) -> Result<PreparedIngestion, ProtocolError> {
         let env = &params.envelope;
+        let effective_policy = policy.cloned().or_else(|| self.active_policy());
+        let (raw_cfg_arc, cfg_rev) =
+            preloaded_config.unwrap_or_else(|| self.load_raw_config_with_rev_arc());
         let (project_id, wf_name_resolved, _priority, input_map) =
-            self.resolve_envelope_with_routes(env);
+            Self::resolve_envelope_with_config(&raw_cfg_arc, env);
         let wf_name_raw = wf_name_resolved.trim();
         if wf_name_raw.is_empty() {
             return Err(ProtocolError::invalid(
@@ -1910,11 +1977,13 @@ impl Engine {
         } else {
             format!("project/{wf_name_raw}")
         };
-        let adoption = self.adoption_status(
-            &AdoptionStatusParams {
-                project_id: Some(project_id.clone()),
-                pack_ref: Some(pack_key),
-            },
+        let config_level = raw_cfg_arc
+            .adoption_level
+            .unwrap_or(yunta_domain::ingestion::MAX_ADOPTION_LEVEL);
+        let adoption = self.adoption_status_with_config_level(
+            project_id.clone(),
+            pack_key,
+            config_level,
             policy,
         )?;
 
@@ -1922,8 +1991,7 @@ impl Engine {
         // before allocating an incident slot. Read `active_policy` once so config clamping,
         // policy validation, ask-floor enforcement, and cache eligibility observe one snapshot.
         let (src_view, mut wf, wf_path) = self.workflows.get_with_path(wf_name_raw, None)?;
-        let effective_policy = policy.cloned().or_else(|| self.active_policy());
-        let (mut cfg, cfg_rev) = self.load_raw_config_with_rev();
+        let mut cfg = (*raw_cfg_arc).clone();
         if let Some(org) = effective_policy.as_ref() {
             apply_policy_to_config(&mut cfg, org);
             validate_policy_for_run(&wf, &cfg, self.external_sandbox, org)?;
@@ -2180,14 +2248,24 @@ impl Engine {
 
     /// Returns the loaded project config clamped by any active organization policy ceilings.
     pub fn load_config(&self) -> Config {
-        let (mut cfg, _) = self.load_raw_config_with_rev();
-        if let Some(pol) = self.active_policy() {
-            apply_policy_to_config(&mut cfg, &pol);
-        }
-        cfg
+        (*self.load_config_arc()).clone()
     }
 
-    fn load_raw_config_with_rev(&self) -> (Config, Option<u64>) {
+    /// Returns a shared [`Arc<Config>`] clamped by any active organization policy ceilings,
+    /// avoiding redundant deep clones on the hot path when no policy override is active.
+    pub fn load_config_arc(&self) -> Arc<Config> {
+        let (cfg_arc, _) = self.load_raw_config_with_rev_arc();
+        if let Some(pol) = self.active_policy() {
+            let mut clamped = (*cfg_arc).clone();
+            apply_policy_to_config(&mut clamped, &pol);
+            Arc::new(clamped)
+        } else {
+            cfg_arc
+        }
+    }
+
+    /// Loads the unclamped layered config as a cached [`Arc<Config>`] alongside its revision counter.
+    pub fn load_raw_config_with_rev_arc(&self) -> (Arc<Config>, Option<u64>) {
         let machine = std::fs::read(Path::new("/etc/yunta/config.yaml")).ok();
         let person = std::fs::read(self.person_root.join("config.yaml")).ok();
         let project = std::fs::read(self.project_root.join(".yunta/config.yaml")).ok();
@@ -2196,7 +2274,7 @@ impl Engine {
             if let Some(cached) = guard.as_ref() {
                 if cached.machine == machine && cached.person == person && cached.project == project
                 {
-                    return (cached.config.clone(), Some(cached.revision));
+                    return (Arc::clone(&cached.config), Some(cached.revision));
                 }
             }
         }
@@ -2216,17 +2294,17 @@ impl Engine {
                 }
             }
         }
-        let resolved = if layers.is_empty() {
+        let resolved = Arc::new(if layers.is_empty() {
             Config::default()
         } else {
             resolve_layers(&layers)
-        };
+        });
 
         let rev = if let Ok(mut guard) = self.config_cache.lock() {
             if let Some(cached) = guard.as_ref() {
                 if cached.machine == machine && cached.person == person && cached.project == project
                 {
-                    return (cached.config.clone(), Some(cached.revision));
+                    return (Arc::clone(&cached.config), Some(cached.revision));
                 }
             }
             let next_rev = guard.as_ref().map_or(1, |c| c.revision.saturating_add(1));
@@ -2235,7 +2313,7 @@ impl Engine {
                 machine,
                 person,
                 project,
-                config: resolved.clone(),
+                config: Arc::clone(&resolved),
             });
             Some(next_rev)
         } else {

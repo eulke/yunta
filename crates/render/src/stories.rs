@@ -188,6 +188,7 @@ fn verifies_total() {
             proof_files: vec!["tests/pack_proof.rs".into()],
         }],
         proof_files,
+        diff_files: BTreeMap::new(),
         findings: vec![FindingView {
             id: "F-1".into(),
             severity: FindingSeverity::Major,

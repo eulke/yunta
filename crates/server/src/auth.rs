@@ -1,7 +1,7 @@
 //! Bearer token storage (SHA-256 hashed at rest), caller identity context,
 //! and role-based access enforcement for remote server connections.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -104,6 +104,7 @@ pub struct TokenStore {
 struct TokenStoreInner {
     next_id: u64,
     tokens: BTreeMap<String, StoredToken>,
+    by_hash: HashMap<String, String>,
 }
 
 impl TokenStore {
@@ -118,8 +119,10 @@ impl TokenStore {
         let max_seq = store.max_token_seq().map_err(store_err)?;
         let persisted_rows = store.list_tokens().map_err(store_err)?;
         let mut tokens = BTreeMap::new();
+        let mut by_hash = HashMap::with_capacity(persisted_rows.len());
         for row in persisted_rows {
             let entry = stored_token_from_row(row);
+            by_hash.insert(entry.hash_hex.clone(), entry.view.id.clone());
             tokens.insert(entry.view.id.clone(), entry);
         }
         Ok(Self {
@@ -127,6 +130,7 @@ impl TokenStore {
             inner: Mutex::new(TokenStoreInner {
                 next_id: max_seq,
                 tokens,
+                by_hash,
             }),
         })
     }
@@ -194,6 +198,7 @@ impl TokenStore {
                     return Err(store_err(err));
                 }
             }
+            guard.by_hash.insert(hash_hex.clone(), id.clone());
             guard.tokens.insert(
                 id,
                 StoredToken {
@@ -220,15 +225,17 @@ impl TokenStore {
     #[must_use]
     pub fn has_pending_web_tokens(&self, now_ms: i64) -> bool {
         if let Some(ref db) = self.store {
-            let Ok(rows) = db.list_tokens() else {
-                return true;
-            };
-            return rows.iter().any(|r| {
-                parse_purpose_str(&r.purpose) == TokenPurpose::Web
-                    && !r.revoked
-                    && !r.used_once
-                    && r.expires_at_ms.is_none_or(|exp| now_ms < exp)
-            });
+            if db.is_postgres() {
+                let Ok(rows) = db.list_tokens() else {
+                    return true;
+                };
+                return rows.iter().any(|r| {
+                    parse_purpose_str(&r.purpose) == TokenPurpose::Web
+                        && !r.revoked
+                        && !r.used_once
+                        && r.expires_at_ms.is_none_or(|exp| now_ms < exp)
+                });
+            }
         }
         let Ok(guard) = self.inner.lock() else {
             return true;
@@ -453,16 +460,18 @@ impl TokenStore {
 
     fn lookup_by_hash(&self, hash_hex: &str) -> Result<Option<StoredToken>, ProtocolError> {
         if let Some(ref db) = self.store {
-            // Always consult the authoritative store first so revocations committed by
-            // another stateless API pod take effect immediately.
-            let row = db.find_token_by_hash(hash_hex).map_err(store_err)?;
-            return Ok(row.map(stored_token_from_row));
+            if db.is_postgres() {
+                // Always consult the shared PostgreSQL control store so revocations committed
+                // by another stateless API pod take effect immediately.
+                let row = db.find_token_by_hash(hash_hex).map_err(store_err)?;
+                return Ok(row.map(stored_token_from_row));
+            }
         }
         let guard = self.inner.lock().map_err(|_| lock_err())?;
         Ok(guard
-            .tokens
-            .values()
-            .find(|t| t.hash_hex == hash_hex)
+            .by_hash
+            .get(hash_hex)
+            .and_then(|id| guard.tokens.get(id))
             .cloned())
     }
 }

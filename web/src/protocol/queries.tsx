@@ -1,0 +1,677 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { isUnauthenticatedError, type YuntaRpcError, yuntaClient } from "./client";
+import type {
+  DecisionGetParams,
+  DecisionNoteParams,
+  DecisionResolveParams,
+  MergeQueueEnqueueParams,
+  MergeQueueEvictParams,
+  MergeQueueItemIdParams,
+  PackParams,
+  RunActionParams,
+  RunDeleteParams,
+  RunGrantParams,
+  RunPruneParams,
+  RunRequest,
+  RunResumeParams,
+  RunView,
+  SessionMessageParams,
+  SubscriptionEvent,
+  VoiceMessage,
+} from "./generated";
+import { type WsConnectionState, YuntaWsStream } from "./ws";
+
+export const queryKeys = {
+  initialize: ["initialize"] as const,
+  runs: (all: boolean) => ["runs", { all }] as const,
+  run: (runId: string) => ["run", runId] as const,
+  runEvents: (runId: string) => ["runEvents", runId] as const,
+  runReceipt: (runId: string) => ["runReceipt", runId] as const,
+  runVerify: (runId: string) => ["runVerify", runId] as const,
+  decision: (runId: string, decisionId: string) => ["decision", runId, decisionId] as const,
+  workflows: ["workflows"] as const,
+  workflowGraph: (workflow: string | null, runId: string | null) =>
+    ["workflowGraph", { workflow, runId }] as const,
+  mergeQueue: (projectId?: string) => ["mergeQueue", projectId ?? null] as const,
+  mergeQueueVerify: (itemId: string) => ["mergeQueueVerify", itemId] as const,
+  initiatives: ["initiatives"] as const,
+  initiative: (id: string) => ["initiative", id] as const,
+  packs: (global: boolean) => ["packs", { global }] as const,
+  providers: ["providers"] as const,
+  providerModels: ["providerModels"] as const,
+  daemonStatus: ["daemonStatus"] as const,
+  policyStatus: ["policyStatus"] as const,
+  config: (scope?: string) => ["config", scope ?? "effective"] as const,
+  metricsSummary: (project?: string) => ["metricsSummary", project ?? null] as const,
+  knowledgeSources: ["knowledgeSources"] as const,
+};
+
+const MAX_VOICE_MESSAGES_PER_RUN = 1_000;
+
+class VoiceBufferStore {
+  private readonly buffers = new Map<string, VoiceMessage[]>();
+  private readonly listeners = new Set<() => void>();
+  private readonly empty: VoiceMessage[] = [];
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+
+  get(runId: string): readonly VoiceMessage[] {
+    return this.buffers.get(runId) ?? this.empty;
+  }
+
+  push(runId: string, msg: VoiceMessage): void {
+    const existing = this.buffers.get(runId) ?? [];
+    if (existing.some((item) => item.session_id === msg.session_id && item.seq === msg.seq)) {
+      return;
+    }
+    const next = [...existing, msg];
+    if (next.length > MAX_VOICE_MESSAGES_PER_RUN) {
+      next.splice(0, next.length - MAX_VOICE_MESSAGES_PER_RUN);
+    }
+    this.buffers.set(runId, next);
+    for (const listener of this.listeners) {
+      listener();
+    }
+  }
+}
+
+export const voiceBufferStore = new VoiceBufferStore();
+
+export interface RealtimeContextValue {
+  connectionState: WsConnectionState;
+  authError: YuntaRpcError | null;
+  clearAuthError: () => void;
+  subscribeTopic: (topic: string, sinceRevision?: number) => () => void;
+  recordRunRevision: (runId: string, revision: number) => void;
+}
+
+const RealtimeContext = createContext<RealtimeContextValue | null>(null);
+
+function upsertRunInList(
+  old: { items: RunView[]; next_cursor?: string | null } | undefined,
+  run: RunView,
+  includeAll: boolean,
+): { items: RunView[]; next_cursor?: string | null } | undefined {
+  if (!old) {
+    return old;
+  }
+  const isActive = run.status === "waiting" || run.status === "running" || run.status === "stopped";
+  const idx = old.items.findIndex((item) => item.id === run.id);
+  if (!includeAll && !isActive) {
+    if (idx === -1) {
+      return old;
+    }
+    return {
+      ...old,
+      items: old.items.filter((item) => item.id !== run.id),
+    };
+  }
+  if (idx === -1) {
+    return {
+      ...old,
+      items: [run, ...old.items],
+    };
+  }
+  const nextItems = [...old.items];
+  nextItems[idx] = run;
+  return {
+    ...old,
+    items: nextItems,
+  };
+}
+
+export function RealtimeProvider({
+  children,
+  wsFactory,
+}: {
+  children: React.ReactNode;
+  wsFactory?: (url: string) => WebSocket;
+}) {
+  const queryClient = useQueryClient();
+  const [connectionState, setConnectionState] = useState<WsConnectionState>("disconnected");
+  const [authError, setAuthError] = useState<YuntaRpcError | null>(null);
+  const [wsEnabled, setWsEnabled] = useState(false);
+
+  // Gate WebSocket startup on an authenticated `initialize` handshake so
+  // unauthenticated browsers never fire a doomed `/ws` upgrade attempt.
+  const initState = useQuery({
+    queryKey: queryKeys.initialize,
+    queryFn: () => yuntaClient.initialize(),
+    staleTime: 60_000,
+    retry: (count, err) => !isUnauthenticatedError(err) && count < 1,
+  });
+
+  useEffect(() => {
+    setWsEnabled(Boolean(initState.data) && !authError);
+  }, [initState.data, authError]);
+
+  const handleEvent = useCallback(
+    (event: SubscriptionEvent, revisionGap: boolean) => {
+      switch (event.kind) {
+        case "run_changed": {
+          const { run_id, snapshot } = event.change;
+          queryClient.setQueryData(queryKeys.run(run_id), snapshot);
+          queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
+            queryKeys.runs(false),
+            (old) => upsertRunInList(old, snapshot, false),
+          );
+          queryClient.setQueryData<{ items: RunView[]; next_cursor?: string | null }>(
+            queryKeys.runs(true),
+            (old) => upsertRunInList(old, snapshot, true),
+          );
+          if (revisionGap) {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.run(run_id) });
+            void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(run_id) });
+            void queryClient.invalidateQueries({ queryKey: ["decision", run_id] });
+          } else {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.runEvents(run_id) });
+          }
+          break;
+        }
+        case "decisions_changed": {
+          void queryClient.invalidateQueries({ queryKey: ["runs"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.run(event.run_id) });
+          void queryClient.invalidateQueries({ queryKey: ["decision", event.run_id] });
+          break;
+        }
+        case "run_voice": {
+          voiceBufferStore.push(event.run_id, event.message);
+          break;
+        }
+        case "merge_queue_changed": {
+          queryClient.setQueryData(queryKeys.mergeQueue(undefined), event.status);
+          void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
+          break;
+        }
+        case "initiatives_changed": {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.initiative(event.initiative_id),
+          });
+          break;
+        }
+      }
+    },
+    [queryClient],
+  );
+
+  // Keep one persistent YuntaWsStream so child components registering per-run
+  // or voice topics before `initialize` finishes are never dropped.
+  const handleEventRef = useRef(handleEvent);
+  handleEventRef.current = handleEvent;
+  const streamRef = useRef<YuntaWsStream | null>(null);
+  if (!streamRef.current) {
+    streamRef.current = new YuntaWsStream(
+      {
+        onEvent: (event, gap) => handleEventRef.current(event, gap),
+        onStateChange: (next) => {
+          setConnectionState(next);
+          if (next === "unauthenticated") {
+            void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
+          }
+        },
+        onReconnected: () => {
+          void queryClient.invalidateQueries({ queryKey: ["runs"] });
+          void queryClient.invalidateQueries({ queryKey: ["run"] });
+          void queryClient.invalidateQueries({ queryKey: ["decision"] });
+          void queryClient.invalidateQueries({ queryKey: ["mergeQueue"] });
+          void queryClient.invalidateQueries({ queryKey: queryKeys.initiatives });
+        },
+        onAuthProbeNeeded: () => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.initialize });
+        },
+      },
+      wsFactory ? { wsFactory } : undefined,
+    );
+  }
+
+  useEffect(() => {
+    const stream = streamRef.current;
+    if (!stream) return;
+    const unsubRuns = stream.subscribeTopic("runs");
+    const unsubDecisions = stream.subscribeTopic("decisions");
+    const unsubQueue = stream.subscribeTopic("merge_queue");
+    const unsubInit = stream.subscribeTopic("initiatives");
+    return () => {
+      unsubRuns();
+      unsubDecisions();
+      unsubQueue();
+      unsubInit();
+      stream.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    const unsubAuth = yuntaClient.onAuthError((err) => {
+      setAuthError(err);
+      streamRef.current?.stop();
+    });
+    return unsubAuth;
+  }, []);
+
+  useEffect(() => {
+    const stream = streamRef.current;
+    if (!stream) {
+      return;
+    }
+    if (!wsEnabled || authError) {
+      stream.stop();
+      return;
+    }
+    stream.start();
+  }, [wsEnabled, authError]);
+
+  const subscribeTopic = useCallback((topic: string, sinceRevision?: number) => {
+    const stream = streamRef.current;
+    if (!stream) {
+      return () => {};
+    }
+    return stream.subscribeTopic(topic, sinceRevision);
+  }, []);
+
+  const recordRunRevision = useCallback((runId: string, revision: number) => {
+    streamRef.current?.recordRunRevision(runId, revision);
+  }, []);
+
+  const clearAuthError = useCallback(() => {
+    setAuthError(null);
+    void queryClient.invalidateQueries();
+  }, [queryClient]);
+
+  return (
+    <RealtimeContext.Provider
+      value={{ connectionState, authError, clearAuthError, subscribeTopic, recordRunRevision }}
+    >
+      {children}
+    </RealtimeContext.Provider>
+  );
+}
+
+export function useRealtime(): RealtimeContextValue {
+  const ctx = useContext(RealtimeContext);
+  if (!ctx) {
+    throw new Error("useRealtime must be used inside RealtimeProvider");
+  }
+  return ctx;
+}
+
+export function useRunTopicSubscription(
+  runId: string | undefined,
+  includeVoice = false,
+  sinceRevision?: number,
+): void {
+  const { subscribeTopic, recordRunRevision } = useRealtime();
+  const latestRevisionRef = useRef(sinceRevision);
+  latestRevisionRef.current = sinceRevision;
+
+  useEffect(() => {
+    if (!runId || sinceRevision === undefined) {
+      return;
+    }
+    recordRunRevision(runId, sinceRevision);
+  }, [runId, sinceRevision, recordRunRevision]);
+
+  useEffect(() => {
+    if (!runId) {
+      return;
+    }
+    const unsubRun = subscribeTopic(`run:${runId}`, latestRevisionRef.current);
+    const unsubVoice = includeVoice ? subscribeTopic(`run:${runId}/voice`) : () => {};
+    return () => {
+      unsubRun();
+      unsubVoice();
+    };
+  }, [runId, includeVoice, subscribeTopic]);
+}
+
+export function useVoiceMessages(runId: string): readonly VoiceMessage[] {
+  return useSyncExternalStore(
+    voiceBufferStore.subscribe,
+    () => voiceBufferStore.get(runId),
+    () => [],
+  );
+}
+
+export function useInitialize() {
+  return useQuery({
+    queryKey: queryKeys.initialize,
+    queryFn: () => yuntaClient.initialize(),
+    staleTime: 60_000,
+    retry: (count, err) => !isUnauthenticatedError(err) && count < 1,
+  });
+}
+
+export function useRuns(all = false) {
+  return useQuery({
+    queryKey: queryKeys.runs(all),
+    queryFn: () => yuntaClient.call("run.list", { all }),
+    staleTime: 10_000,
+  });
+}
+
+export function useRun(runId: string) {
+  return useQuery({
+    queryKey: queryKeys.run(runId),
+    queryFn: () => yuntaClient.call("run.get", { run_id: runId }),
+    enabled: runId.length > 0,
+    staleTime: 5_000,
+  });
+}
+
+export function useRunEvents(runId: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.runEvents(runId),
+    queryFn: () => yuntaClient.call("run.events", { run_id: runId }),
+    enabled: enabled && runId.length > 0,
+    staleTime: 5_000,
+  });
+}
+
+export function useRunReceipt(runId: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.runReceipt(runId),
+    queryFn: () => yuntaClient.call("run.receipt", { run_id: runId }),
+    enabled: enabled && runId.length > 0,
+    retry: false,
+  });
+}
+
+export function useRunVerify(runId: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.runVerify(runId),
+    queryFn: () => yuntaClient.call("run.verify", { run_id: runId }),
+    enabled: enabled && runId.length > 0,
+    retry: false,
+  });
+}
+
+export function useDecision(params: DecisionGetParams) {
+  return useQuery({
+    queryKey: queryKeys.decision(params.run_id, params.decision_id),
+    queryFn: () => yuntaClient.call("decision.get", params),
+    enabled: params.run_id.length > 0 && params.decision_id.length > 0,
+    staleTime: 5_000,
+  });
+}
+
+export function useWorkflows() {
+  return useQuery({
+    queryKey: queryKeys.workflows,
+    queryFn: () => yuntaClient.call("workflow.list", {}),
+    staleTime: 30_000,
+  });
+}
+
+export function useWorkflowGraph(workflow: string | null, runId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.workflowGraph(workflow, runId),
+    queryFn: () =>
+      yuntaClient.call("workflow.graph", {
+        workflow,
+        run_id: runId,
+      }),
+    enabled: Boolean(workflow || runId),
+    staleTime: 10_000,
+  });
+}
+
+export function useMergeQueue(projectId?: string) {
+  return useQuery({
+    queryKey: queryKeys.mergeQueue(projectId),
+    queryFn: () =>
+      yuntaClient.call("merge_queue.status", projectId ? { project_id: projectId } : {}),
+    staleTime: 10_000,
+  });
+}
+
+export function useMergeQueueVerify(itemId: string | null) {
+  return useQuery({
+    queryKey: queryKeys.mergeQueueVerify(itemId ?? ""),
+    queryFn: () => yuntaClient.call("merge_queue.verify", { item_id: itemId ?? "" }),
+    enabled: Boolean(itemId),
+  });
+}
+
+export function useInitiatives() {
+  return useQuery({
+    queryKey: queryKeys.initiatives,
+    queryFn: () => yuntaClient.call("initiative.list", {}),
+    staleTime: 10_000,
+  });
+}
+
+export function usePacks(global = false) {
+  return useQuery({
+    queryKey: queryKeys.packs(global),
+    queryFn: () => yuntaClient.call("pack.list", { global }),
+    staleTime: 30_000,
+  });
+}
+
+export function useProviders() {
+  return useQuery({
+    queryKey: queryKeys.providers,
+    queryFn: () => yuntaClient.call("provider.status", {}),
+    staleTime: 30_000,
+  });
+}
+
+export function useProviderModels() {
+  return useQuery({
+    queryKey: queryKeys.providerModels,
+    queryFn: () => yuntaClient.call("provider.models", {}),
+    staleTime: 60_000,
+  });
+}
+
+export function useDaemonStatus() {
+  return useQuery({
+    queryKey: queryKeys.daemonStatus,
+    queryFn: () => yuntaClient.call("daemon.status", {}),
+    staleTime: 10_000,
+  });
+}
+
+export function usePolicyStatus() {
+  return useQuery({
+    queryKey: queryKeys.policyStatus,
+    queryFn: () => yuntaClient.call("policy.status", {}),
+    staleTime: 30_000,
+  });
+}
+
+export function useConfig(scope?: "project" | "person") {
+  return useQuery({
+    queryKey: queryKeys.config(scope),
+    queryFn: () => yuntaClient.call("config.get", scope ? { scope } : {}),
+    staleTime: 30_000,
+  });
+}
+
+export function useMetricsSummary(project?: string) {
+  return useQuery({
+    queryKey: queryKeys.metricsSummary(project),
+    queryFn: () => yuntaClient.call("metrics.summary", project ? { project } : {}),
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useKnowledgeSources() {
+  return useQuery({
+    queryKey: queryKeys.knowledgeSources,
+    queryFn: () => yuntaClient.call("knowledge.sources", {}),
+    staleTime: 30_000,
+  });
+}
+
+export function useRunMutations() {
+  const qc = useQueryClient();
+  const invalidateRuns = (runId?: string) => {
+    void qc.invalidateQueries({ queryKey: ["runs"] });
+    if (runId) {
+      void qc.invalidateQueries({ queryKey: queryKeys.run(runId) });
+      void qc.invalidateQueries({ queryKey: queryKeys.runEvents(runId) });
+      void qc.invalidateQueries({ queryKey: ["decision", runId] });
+    }
+  };
+
+  return {
+    startRun: useMutation({
+      mutationFn: (params: RunRequest) => yuntaClient.call("run.start", params),
+      onSuccess: (run) => invalidateRuns(run.id),
+    }),
+    stopRun: useMutation({
+      mutationFn: (params: RunActionParams) => yuntaClient.call("run.stop", params),
+      onSuccess: (run) => invalidateRuns(run.id),
+    }),
+    resumeRun: useMutation({
+      mutationFn: (params: RunResumeParams) => yuntaClient.call("run.resume", params),
+      onSuccess: (run) => invalidateRuns(run.id),
+    }),
+    grantRun: useMutation({
+      mutationFn: (params: RunGrantParams) => yuntaClient.call("run.grant", params),
+      onSuccess: (run) => invalidateRuns(run.id),
+    }),
+    syncRun: useMutation({
+      mutationFn: (runId: string) => yuntaClient.call("run.sync", { run_id: runId }),
+      onSuccess: (run) => invalidateRuns(run.id),
+    }),
+    closeRun: useMutation({
+      mutationFn: (params: RunActionParams) => yuntaClient.call("run.close", params),
+      onSuccess: (run) => invalidateRuns(run.id),
+    }),
+    deleteRun: useMutation({
+      mutationFn: (params: RunDeleteParams) => yuntaClient.call("run.delete", params),
+      onSuccess: (_, vars) => invalidateRuns(vars.run_id),
+    }),
+    pruneRuns: useMutation({
+      mutationFn: (params: RunPruneParams) => yuntaClient.call("run.prune", params),
+      onSuccess: (_, vars) => {
+        if (!vars.dry_run) {
+          invalidateRuns();
+        }
+      },
+    }),
+    steerSession: useMutation({
+      mutationFn: (params: SessionMessageParams) => yuntaClient.call("session.steer", params),
+    }),
+    interruptSession: useMutation({
+      mutationFn: (params: SessionMessageParams) => yuntaClient.call("session.interrupt", params),
+    }),
+  };
+}
+
+export function useDecisionMutations() {
+  const qc = useQueryClient();
+  return {
+    addNote: useMutation({
+      mutationFn: (params: DecisionNoteParams) => yuntaClient.call("decision.note", params),
+      onSuccess: (decision) => {
+        qc.setQueryData(queryKeys.decision(decision.run, decision.id), decision);
+        void qc.invalidateQueries({ queryKey: queryKeys.run(decision.run) });
+      },
+    }),
+    resolveDecision: useMutation({
+      mutationFn: (params: DecisionResolveParams) => yuntaClient.call("decision.resolve", params),
+      onSuccess: (run, vars) => {
+        qc.setQueryData(queryKeys.run(run.id), run);
+        void qc.invalidateQueries({ queryKey: ["runs"] });
+        void qc.invalidateQueries({ queryKey: queryKeys.decision(vars.run_id, vars.decision_id) });
+      },
+    }),
+  };
+}
+
+export function useMergeQueueMutations() {
+  const qc = useQueryClient();
+  const invalidate = () => void qc.invalidateQueries({ queryKey: ["mergeQueue"] });
+  return {
+    enqueue: useMutation({
+      mutationFn: (params: MergeQueueEnqueueParams) =>
+        yuntaClient.call("merge_queue.enqueue", params),
+      onSuccess: invalidate,
+    }),
+    pauseItem: useMutation({
+      mutationFn: (params: MergeQueueItemIdParams) => yuntaClient.call("merge_queue.pause", params),
+      onSuccess: invalidate,
+    }),
+    resumeItem: useMutation({
+      mutationFn: (params: MergeQueueItemIdParams) =>
+        yuntaClient.call("merge_queue.resume", params),
+      onSuccess: invalidate,
+    }),
+    evictItem: useMutation({
+      mutationFn: (params: MergeQueueEvictParams) => yuntaClient.call("merge_queue.evict", params),
+      onSuccess: invalidate,
+    }),
+  };
+}
+
+export function useInitiativeMutations() {
+  const qc = useQueryClient();
+  const invalidate = () => void qc.invalidateQueries({ queryKey: queryKeys.initiatives });
+  return {
+    start: useMutation({
+      mutationFn: (id: string) => yuntaClient.call("initiative.start", { id }),
+      onSuccess: invalidate,
+    }),
+    pause: useMutation({
+      mutationFn: (id: string) => yuntaClient.call("initiative.pause", { id }),
+      onSuccess: invalidate,
+    }),
+    resume: useMutation({
+      mutationFn: (id: string) => yuntaClient.call("initiative.resume", { id }),
+      onSuccess: invalidate,
+    }),
+    abort: useMutation({
+      mutationFn: (id: string) => yuntaClient.call("initiative.abort", { id }),
+      onSuccess: invalidate,
+    }),
+  };
+}
+
+export function useAdminMutations() {
+  const qc = useQueryClient();
+  return {
+    auditPack: useMutation({
+      mutationFn: (params: PackParams) => yuntaClient.call("pack.audit", params),
+    }),
+    addPack: useMutation({
+      mutationFn: (params: PackParams) => yuntaClient.call("pack.add", params),
+      onSuccess: () => void qc.invalidateQueries({ queryKey: ["packs"] }),
+    }),
+    updatePack: useMutation({
+      mutationFn: (params: PackParams) => yuntaClient.call("pack.update", params),
+      onSuccess: () => void qc.invalidateQueries({ queryKey: ["packs"] }),
+    }),
+    removePack: useMutation({
+      mutationFn: (params: PackParams) => yuntaClient.call("pack.remove", params),
+      onSuccess: () => void qc.invalidateQueries({ queryKey: ["packs"] }),
+    }),
+    diagnose: useMutation({
+      mutationFn: (runId?: string) =>
+        yuntaClient.call("daemon.diagnose", runId ? { run_id: runId } : {}),
+    }),
+    restartDaemon: useMutation({
+      mutationFn: () => yuntaClient.call("daemon.restart", {}),
+    }),
+    stopDaemon: useMutation({
+      mutationFn: () => yuntaClient.call("daemon.stop", {}),
+    }),
+  };
+}

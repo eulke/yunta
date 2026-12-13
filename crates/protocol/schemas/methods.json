@@ -17737,6 +17737,27 @@
             },
             "type": "array"
           },
+          "diff_files": {
+            "additionalProperties": {
+              "items": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "type": "object"
+          },
           "document_deliverers": {
             "additionalProperties": {
               "$ref": "#/$defs/DocumentDelivererView"
@@ -19372,6 +19393,27 @@
               "$ref": "#/$defs/BaseCriterionView"
             },
             "type": "array"
+          },
+          "diff_files": {
+            "additionalProperties": {
+              "items": {
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "format": "uint",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "type": "object"
           },
           "document_deliverers": {
             "additionalProperties": {

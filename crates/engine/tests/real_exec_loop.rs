@@ -1550,6 +1550,14 @@ nodes:
         .quoted_lines
         .iter()
         .any(|(n, line)| *n == 11 && line.contains("line-11-modified")));
+    let diff_lines = ok_note
+        .diff_files
+        .get("lib.txt")
+        .expect("DecisionView.diff_files must expose changed file lines");
+    assert!(diff_lines
+        .iter()
+        .any(|(n, line)| *n == 11 && line.contains("line-11-modified")));
+    assert!(!diff_lines.iter().any(|(n, _)| *n == 1));
 
     // Note on line 1 (outside the hunk context of line 11) is refused!
     let bad_note = engine

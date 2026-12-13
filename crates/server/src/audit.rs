@@ -101,6 +101,39 @@ impl AuditLog {
         }
     }
 
+    /// Prepares a serialized allowed protocol audit row `(at_ms, actor_id, method, detail_json)`
+    /// when backed by a durable control store so callers can fold it into an existing atomic
+    /// database transaction without an extra SQLite/PostgreSQL commit round-trip.
+    #[must_use]
+    pub fn prepare_allowed_store_row(
+        &self,
+        timestamp_ms: i64,
+        actor_id: &str,
+        role: Role,
+        surface: Surface,
+        method: &str,
+    ) -> Option<(i64, String, String, String)> {
+        self.store.as_ref()?;
+        let rec = AuditRecord {
+            seq: 0,
+            timestamp_ms,
+            actor_id: actor_id.to_string(),
+            role,
+            surface,
+            method: method.to_string(),
+            allowed: true,
+            error_code: None,
+            rule: None,
+        };
+        let detail_json = serde_json::to_string(&rec).ok()?;
+        Some((
+            timestamp_ms,
+            actor_id.to_string(),
+            method.to_string(),
+            detail_json,
+        ))
+    }
+
     /// Records one protocol command execution or rejection asynchronously and awaits
     /// durable control-store group-commit confirmation before returning.
     #[allow(clippy::too_many_arguments)]

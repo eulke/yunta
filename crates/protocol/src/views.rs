@@ -134,6 +134,8 @@ pub struct DecisionView {
     pub base_criteria: Vec<BaseCriterionView>,
     #[serde(default)]
     pub proof_files: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub diff_files: BTreeMap<String, Vec<(usize, String)>>,
     #[serde(default)]
     pub findings: Vec<FindingView>,
     #[serde(default)]
