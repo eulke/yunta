@@ -14,7 +14,7 @@ pub mod migrations;
 pub mod pubsub;
 pub mod server_state;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -32,7 +32,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, ProjectId, RunId, Seq, Timestamp, WorkflowName,
+    DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
 
 use crate::postgres::migrations::{migrate_postgres, validate_pg_schema};
@@ -450,6 +450,191 @@ impl PostgresStore {
     #[must_use]
     pub fn run_counts(&self) -> Arc<RunStatusCounts> {
         Arc::clone(&self.run_counts)
+    }
+
+    /// Lists all active worktree relative paths bound to `run_id`.
+    pub fn active_worktrees_for_run(&self, run: &RunId) -> Result<Vec<String>, StoreError> {
+        let pool = self.pool.clone();
+        let rid = run.as_str().to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT worktree_rel_path FROM active_worktrees
+                     WHERE run_id = $1 ORDER BY worktree_rel_path ASC",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[&rid]).await.map_err(pg_err)?;
+            Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+        })
+    }
+
+    /// Finds every recorded [`RunId`] whose canonical string matches `run_ref` (exact or suffix).
+    pub fn find_run_ids_by_suffix(&self, run_ref: &RunRef) -> Result<Vec<RunId>, StoreError> {
+        let pool = self.pool.clone();
+        let pattern = format!("%{}", run_ref.as_str());
+        let rref = run_ref.clone();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT run_id FROM runs WHERE run_id LIKE $1 ORDER BY run_id ASC")
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[&pattern]).await.map_err(pg_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let s: String = row.get(0);
+                let id = RunId::parse(s)?;
+                if rref.matches(&id) {
+                    out.push(id);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Lists all distinct content digests owned by `run` (`owner_kind IN ('run', 'worker_upload')`).
+    pub fn list_run_object_refs(&self, run: &RunId) -> Result<Vec<Digest>, StoreError> {
+        let pool = self.pool.clone();
+        let rid = run.as_str().to_string();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached(
+                    "SELECT DISTINCT digest FROM object_refs
+                     WHERE (owner_kind = 'run' OR owner_kind = 'worker_upload') AND owner_id = $1
+                     ORDER BY digest ASC",
+                )
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[&rid]).await.map_err(pg_err)?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let s: String = row.get(0);
+                out.push(Digest::parse(s)?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Returns the set of all object digests that remain referenced in `object_refs` if
+    /// run-owned rows (`owner_kind IN ('run', 'worker_upload')`) for `excluded_runs` were removed.
+    pub fn referenced_objects_excluding_runs(
+        &self,
+        excluded_runs: &[RunId],
+    ) -> Result<BTreeSet<Digest>, StoreError> {
+        let pool = self.pool.clone();
+        let excluded: BTreeSet<String> = excluded_runs
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .collect();
+        self.block_on(async move {
+            let client = get_client(&pool).await?;
+            let stmt = client
+                .prepare_cached("SELECT owner_kind, owner_id, digest FROM object_refs")
+                .await
+                .map_err(pg_err)?;
+            let rows = client.query(&stmt, &[]).await.map_err(pg_err)?;
+            let mut out = BTreeSet::new();
+            for row in rows {
+                let kind: String = row.get(0);
+                let owner_id: String = row.get(1);
+                let digest_s: String = row.get(2);
+                let owned_by_excluded = (kind == ObjectRefOwner::Run.as_str()
+                    || kind == ObjectRefOwner::WorkerUpload.as_str())
+                    && excluded.contains(&owner_id);
+                if !owned_by_excluded {
+                    out.insert(Digest::parse(digest_s)?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Atomically removes all database records belonging to `run_ids` in one PostgreSQL
+    /// transaction while preserving global `audit`, `public_events`, and non-run `object_refs`,
+    /// then refreshes lock-free [`RunStatusCounts`].
+    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pool = self.pool.clone();
+        let run_counts = Arc::clone(&self.run_counts);
+        let ids: Vec<RunId> = run_ids.to_vec();
+        self.block_on(async move {
+            let mut client = get_client(&pool).await?;
+            let tx = client.transaction().await.map_err(pg_err)?;
+            let mut deleted = Vec::new();
+            for run_id in &ids {
+                let rid = run_id.as_str();
+                lock_run_xact(&tx, rid).await?;
+                let exists_run = tx
+                    .query_opt("SELECT 1 FROM runs WHERE run_id = $1 LIMIT 1", &[&rid])
+                    .await
+                    .map_err(pg_err)?
+                    .is_some();
+                let exists = if exists_run {
+                    true
+                } else {
+                    tx.query_opt("SELECT 1 FROM events WHERE run_id = $1 LIMIT 1", &[&rid])
+                        .await
+                        .map_err(pg_err)?
+                        .is_some()
+                };
+                if !exists {
+                    continue;
+                }
+                tx.execute("DELETE FROM events WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM runs WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM run_snapshots WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM decisions WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM run_starters WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM worker_leases WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM worker_queue WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM active_branches WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute("DELETE FROM active_worktrees WHERE run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute(
+                    "DELETE FROM object_refs
+                     WHERE (owner_kind = 'run' OR owner_kind = 'worker_upload') AND owner_id = $1",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+                tx.execute("DELETE FROM incidents WHERE active_run_id = $1", &[&rid])
+                    .await
+                    .map_err(pg_err)?;
+                tx.execute(
+                    "UPDATE schedule_firings SET run_id = NULL WHERE run_id = $1",
+                    &[&rid],
+                )
+                .await
+                .map_err(pg_err)?;
+                deleted.push(run_id.clone());
+            }
+            let counts = count_live_and_waiting_on_tx(&tx).await?;
+            tx.commit().await.map_err(pg_err)?;
+            run_counts.store(counts.0, counts.1);
+            Ok(deleted)
+        })
     }
 
     /// Returns a lock-free handle to committed dead-lettered webhook delivery counts.

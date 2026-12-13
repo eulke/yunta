@@ -275,6 +275,21 @@ impl S3BlobStore {
             .await
     }
 
+    /// Returns the stored size in bytes for `digest` via S3 `HEAD`, or `None` if absent.
+    #[must_use]
+    pub fn size(&self, digest: &Digest) -> Option<u64> {
+        let cfg = self.config.clone();
+        let http = self.http.clone();
+        let digest = digest.clone();
+        self.io_rt
+            .block_on_io(async move {
+                let runner = S3RequestRunner { config: cfg, http };
+                runner.size(&digest).await
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Asynchronously deletes `digest` from S3 if present.
     pub async fn delete_async(&self, digest: &Digest) -> Result<bool, StoreError> {
         let cfg = self.config.clone();
@@ -546,6 +561,32 @@ impl S3RequestRunner {
             )));
         }
         Ok(true)
+    }
+
+    async fn size(&self, digest: &Digest) -> Result<Option<u64>, StoreError> {
+        let key = S3BlobStore::object_key(digest);
+        let url = object_url(&self.config, &key)?;
+        let req = build_signed_reqwest(&self.config, &self.http, "HEAD", &url, &[])?;
+        let resp = self
+            .http
+            .execute(req)
+            .await
+            .map_err(|e| StoreError::S3(format!("S3 HEAD `{key}` failed: {e}")))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(StoreError::S3(format!(
+                "S3 HEAD `{key}` returned {}",
+                resp.status()
+            )));
+        }
+        let len = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        Ok(len)
     }
 
     async fn delete(&self, digest: &Digest) -> Result<bool, StoreError> {

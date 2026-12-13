@@ -6,7 +6,7 @@
 //! `events` while leaving pre-run `ingestion` and post-finish `merge_queue`
 //! object roots intact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,7 @@ use yunta_domain::event::{
 };
 use yunta_domain::fold::{fold, RunState};
 use yunta_domain::id::{
-    DecisionId, Digest, NodePath, ProjectId, RunId, Seq, Timestamp, WorkflowName,
+    DecisionId, Digest, NodePath, ProjectId, RunId, RunRef, Seq, Timestamp, WorkflowName,
 };
 
 use crate::migrations::migrate;
@@ -226,6 +226,146 @@ impl SqliteStore {
         )?
         .execute(params![worktree_rel_path, run.as_str()])?;
         Ok(())
+    }
+
+    /// Lists all active worktree relative paths bound to `run_id`.
+    pub fn active_worktrees_for_run(&self, run: &RunId) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT worktree_rel_path FROM active_worktrees
+             WHERE run_id = ?1 ORDER BY worktree_rel_path ASC",
+        )?;
+        let rows = stmt.query_map([run.as_str()], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Finds every recorded [`RunId`] whose canonical string matches `run_ref` (exact or suffix).
+    pub fn find_run_ids_by_suffix(&self, run_ref: &RunRef) -> Result<Vec<RunId>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT run_id FROM runs WHERE run_id LIKE '%' || ?1 ORDER BY run_id ASC",
+        )?;
+        let rows = stmt.query_map([run_ref.as_str()], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let id = RunId::parse(row?)?;
+            if run_ref.matches(&id) {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists all distinct content digests owned by `run` (`owner_kind IN ('run', 'worker_upload')`).
+    pub fn list_run_object_refs(&self, run: &RunId) -> Result<Vec<Digest>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT digest FROM object_refs
+             WHERE (owner_kind = 'run' OR owner_kind = 'worker_upload') AND owner_id = ?1
+             ORDER BY digest ASC",
+        )?;
+        let rows = stmt.query_map([run.as_str()], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(Digest::parse(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Returns the set of all object digests that remain referenced in `object_refs` if
+    /// run-owned rows (`owner_kind IN ('run', 'worker_upload')`) for `excluded_runs` were removed.
+    pub fn referenced_objects_excluding_runs(
+        &self,
+        excluded_runs: &[RunId],
+    ) -> Result<BTreeSet<Digest>, StoreError> {
+        let excluded: BTreeSet<&str> = excluded_runs.iter().map(RunId::as_str).collect();
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT owner_kind, owner_id, digest FROM object_refs",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            let (kind, owner_id, digest_s) = row?;
+            let owned_by_excluded = (kind == ObjectRefOwner::Run.as_str()
+                || kind == ObjectRefOwner::WorkerUpload.as_str())
+                && excluded.contains(owner_id.as_str());
+            if !owned_by_excluded {
+                out.insert(Digest::parse(digest_s)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically removes all database records belonging to `run_ids` in one immediate
+    /// transaction while preserving global `audit`, `public_events`, and non-run `object_refs`,
+    /// then refreshes lock-free [`RunStatusCounts`].
+    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut deleted = Vec::new();
+        for run_id in run_ids {
+            let rid = run_id.as_str();
+            let exists_run: Option<i64> = tx
+                .prepare_cached("SELECT 1 FROM runs WHERE run_id = ?1 LIMIT 1")?
+                .query_row([rid], |r| r.get(0))
+                .optional()?;
+            let exists_ev: Option<i64> = if exists_run.is_some() {
+                exists_run
+            } else {
+                tx.prepare_cached("SELECT 1 FROM events WHERE run_id = ?1 LIMIT 1")?
+                    .query_row([rid], |r| r.get(0))
+                    .optional()?
+            };
+            if exists_ev.is_none() {
+                continue;
+            }
+            tx.prepare_cached("DELETE FROM events WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM runs WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM run_snapshots WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM decisions WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM run_starters WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM worker_leases WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM worker_queue WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM active_branches WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("DELETE FROM active_worktrees WHERE run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached(
+                "DELETE FROM object_refs
+                 WHERE (owner_kind = 'run' OR owner_kind = 'worker_upload') AND owner_id = ?1",
+            )?
+            .execute([rid])?;
+            tx.prepare_cached("DELETE FROM incidents WHERE active_run_id = ?1")?
+                .execute([rid])?;
+            tx.prepare_cached("UPDATE schedule_firings SET run_id = NULL WHERE run_id = ?1")?
+                .execute([rid])?;
+            deleted.push(run_id.clone());
+        }
+        let counts = count_live_and_waiting_on_conn(&tx)?;
+        tx.commit()?;
+        self.run_counts.store(counts.0, counts.1);
+        Ok(deleted)
     }
 
     /// Upserts one indexed document row into `knowledge_index`.

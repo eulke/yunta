@@ -226,6 +226,8 @@ fn completions_include_all_platform_and_client_commands() {
             "merge-queue",
             "initiative",
             "deployment",
+            "delete",
+            "prune",
             "login",
         ] {
             assert!(script.contains(cmd), "{shell:?} completion missing `{cmd}`");
@@ -1134,5 +1136,213 @@ async fn disconnected_socket_unsubscribe_does_not_autospawn_daemon() {
     assert!(
         !missing_sock.exists(),
         "unsubscribe on a disconnected transport must never auto-spawn a daemon"
+    );
+}
+
+#[test]
+fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
+    use clap::Parser;
+
+    let parse = |args: &[&str]| {
+        let mut full = vec!["yunta"];
+        full.extend_from_slice(args);
+        Cli::try_parse_from(full).expect("parse cli")
+    };
+    let clean_env = |_: &str| None;
+
+    // Interactive TTY auto-opens Runs, Run, and Decide.
+    assert_eq!(
+        determine_auto_open_tui(&parse(&[]), true, true, clean_env),
+        AutoOpenTarget::Runs
+    );
+    assert_eq!(
+        determine_auto_open_tui(&parse(&["status", "VWXY01"]), true, true, clean_env),
+        AutoOpenTarget::Run("VWXY01".to_string())
+    );
+    assert_eq!(
+        determine_auto_open_tui(&parse(&["decide", "VWXY01"]), true, true, clean_env),
+        AutoOpenTarget::Decide("VWXY01".to_string())
+    );
+
+    // Non-TTY stdout or stdin stays strictly non-interactive.
+    assert_eq!(
+        determine_auto_open_tui(&parse(&[]), true, false, clean_env),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(&parse(&["status", "VWXY01"]), false, true, clean_env),
+        AutoOpenTarget::None
+    );
+
+    // --json, --follow, --node, option, --note, --answers, --text, --decision stay non-interactive.
+    assert_eq!(
+        determine_auto_open_tui(&parse(&["--json"]), true, true, clean_env),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(&parse(&["status", "VWXY01", "--follow"]), true, true, clean_env),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(
+            &parse(&["status", "VWXY01", "--node", "plan"]),
+            true,
+            true,
+            clean_env
+        ),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(&parse(&["decide", "VWXY01", "approve"]), true, true, clean_env),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(
+            &parse(&["decide", "VWXY01", "--note", "task:a", "fix"]),
+            true,
+            true,
+            clean_env
+        ),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(
+            &parse(&["decide", "VWXY01", "--decision", "01JABCDEFGHJKMNPQRSTVWXY03"]),
+            true,
+            true,
+            clean_env
+        ),
+        AutoOpenTarget::None
+    );
+
+    // CI, TERM=dumb, and YUNTA_NO_TUI disable auto-open.
+    assert_eq!(
+        determine_auto_open_tui(&parse(&[]), true, true, |k| (k == "CI").then(|| "true".into())),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(&parse(&[]), true, true, |k| {
+            (k == "TERM").then(|| "dumb".into())
+        }),
+        AutoOpenTarget::None
+    );
+    assert_eq!(
+        determine_auto_open_tui(&parse(&[]), true, true, |k| {
+            (k == "YUNTA_NO_TUI").then(|| "1".into())
+        }),
+        AutoOpenTarget::None
+    );
+}
+
+#[test]
+fn run_list_separates_stopped_group_and_uses_short_id_while_status_shows_full_ulid() {
+    let mut r_wait = sample_run_view(RunStatus::Waiting);
+    r_wait.id = RunId::from_parts(1_700_000_000_001, 1);
+    let mut r_run = sample_run_view(RunStatus::Running);
+    r_run.id = RunId::from_parts(1_700_000_000_002, 2);
+    let mut r_stop = sample_run_view(RunStatus::Stopped);
+    r_stop.id = RunId::from_parts(1_700_000_000_003, 3);
+    let mut r_fin = sample_run_view(RunStatus::Finished);
+    r_fin.id = RunId::from_parts(1_700_000_000_004, 4);
+
+    let runs = vec![r_fin.clone(), r_stop.clone(), r_run.clone(), r_wait.clone()];
+    let groups = yunta_render::views::grouped_runs(&runs);
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0][0].status, RunStatus::Waiting);
+    assert_eq!(groups[1][0].status, RunStatus::Running);
+    assert_eq!(groups[2][0].status, RunStatus::Stopped);
+    assert_eq!(groups[3][0].status, RunStatus::Finished);
+
+    let list_doc = yunta_render::views::render_run_list(&runs);
+    let list_text = surco_markdown::page(&list_doc);
+    assert!(list_text.contains("needs you"));
+    assert!(list_text.contains("running"));
+    assert!(list_text.contains("stopped"));
+    assert!(list_text.contains("finished / closed"));
+    assert!(list_text.contains(r_stop.id.short_id()));
+    assert!(
+        !list_text.contains(r_stop.id.as_str()),
+        "list view must display 6-char short_id rather than full 26-char ULID"
+    );
+
+    let status_doc = yunta_render::views::render_run_status(&r_stop);
+    let status_text = surco_markdown::page(&status_doc);
+    assert!(status_text.contains(r_stop.id.short_id()));
+    assert!(
+        status_text.contains(r_stop.id.as_str()),
+        "detail view must preserve the full 26-char ULID"
+    );
+}
+
+#[tokio::test]
+async fn delete_prune_and_graph_by_run_invoke_expected_rpc_methods() {
+    let run_id = RunId::example();
+    let del_tx = RecordingTransport::new(json!({
+        "deleted": true,
+        "run_id": run_id,
+        "removed_trees": [],
+        "removed_branch": "yunta/fix-vwxy01",
+        "removed_blobs": 2,
+        "reclaimed_bytes": 1024,
+    }));
+    let del_out = run_cli_with_context(
+        &argv(&["delete", run_id.short_id(), "--force"]),
+        &del_tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(del_out.exit_code, 0, "stderr: {}", del_out.stderr);
+    assert!(del_out.stdout.contains("Run deleted"));
+    assert!(del_out.stdout.contains(run_id.short_id()));
+    assert_eq!(
+        del_tx.recorded(),
+        vec![(
+            Method::RunDelete,
+            json!({ "run_id": run_id.short_id(), "force": true })
+        )]
+    );
+
+    let prune_tx = RecordingTransport::new(json!({
+        "dry_run": true,
+        "deleted_runs": [run_id],
+        "removed_trees": [],
+        "removed_branches": [],
+        "removed_blobs": 3,
+        "reclaimed_bytes": 2048,
+    }));
+    let prune_out = run_cli_with_context(
+        &argv(&["prune", "--finished", "--dry-run"]),
+        &prune_tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(prune_out.exit_code, 0, "stderr: {}", prune_out.stderr);
+    assert!(prune_out.stdout.contains("Prune preview (dry run)"));
+    assert_eq!(
+        prune_tx.recorded(),
+        vec![(
+            Method::RunPrune,
+            json!({ "include_finished": true, "dry_run": true })
+        )]
+    );
+
+    let graph_tx = RecordingTransport::new(json!({
+        "workflow": "quick",
+        "nodes": [{ "id": "check", "kind": "command", "status": "done" }],
+        "edges": [],
+    }));
+    let graph_out = run_cli_with_context(
+        &argv(&["graph", "--run", run_id.short_id()]),
+        &graph_tx,
+        StreamContext::non_tty(),
+    )
+    .await;
+    assert_eq!(graph_out.exit_code, 0, "stderr: {}", graph_out.stderr);
+    assert_eq!(
+        graph_tx.recorded(),
+        vec![(
+            Method::WorkflowGraph,
+            json!({ "workflow": Value::Null, "run_id": run_id.short_id() })
+        )]
     );
 }

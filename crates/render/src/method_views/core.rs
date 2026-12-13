@@ -11,7 +11,7 @@ use surco_core::components::{
 use surco_core::{Doc, Line, Mark, Tone};
 use yunta_domain::config::Config;
 use yunta_domain::event::Event;
-use yunta_protocol::methods::WorkflowSaveResult;
+use yunta_protocol::methods::{RunDeleteResult, RunPruneResult, WorkflowSaveResult};
 use yunta_protocol::views::{
     DaemonStatusView, DecisionSummaryView, NodeRouteView, ProviderStatusView, RunView,
     WorkflowCheckView,
@@ -53,6 +53,59 @@ pub fn render_workflow_save(res: &WorkflowSaveResult) -> Doc {
                 .push_if("layer", workflow_place_label(&res.place))
                 .push_literal("revision", &res.revision),
         )
+}
+
+/// Renders `run.delete` result (`yunta delete`).
+#[must_use]
+pub fn render_run_delete(res: &RunDeleteResult) -> Doc {
+    let mut fields = Fields::new()
+        .push_literal("run", res.run_id.as_str())
+        .push_if("worktrees removed", res.removed_trees.len().to_string())
+        .push_if("blobs removed", res.removed_blobs.to_string())
+        .push_if("reclaimed bytes", res.reclaimed_bytes.to_string());
+    if let Some(ref branch) = res.removed_branch {
+        fields = fields.push_literal("branch removed", branch);
+    }
+    Doc::new()
+        .with(Headline::new(
+            Mark::Done,
+            "Run deleted",
+            res.run_id.short_id(),
+        ))
+        .with(fields)
+}
+
+/// Renders `run.prune` result (`yunta prune`).
+#[must_use]
+pub fn render_run_prune(res: &RunPruneResult) -> Doc {
+    let heading = if res.dry_run {
+        "Prune preview (dry run)"
+    } else {
+        "Runs pruned"
+    };
+    let summary = format!("{} runs", res.deleted_runs.len());
+    let mut doc = Doc::new()
+        .with(Headline::new(Mark::Done, heading, &summary))
+        .with(
+            Fields::new()
+                .push_if("runs", res.deleted_runs.len().to_string())
+                .push_if("worktrees", res.removed_trees.len().to_string())
+                .push_if("branches", res.removed_branches.len().to_string())
+                .push_if("blobs", res.removed_blobs.to_string())
+                .push_if("reclaimed bytes", res.reclaimed_bytes.to_string()),
+        );
+    if !res.deleted_runs.is_empty() {
+        let mut sec = Section::new(Line::new().push(Tone::Strong, "Runs"));
+        for rid in &res.deleted_runs {
+            sec = sec.with(SurcoNote::new(format!(
+                "{} ({})",
+                rid.short_id(),
+                rid.as_str()
+            )));
+        }
+        doc = doc.with(sec);
+    }
+    doc
 }
 
 /// Renders `document.shape` (`yunta schema`).
@@ -146,7 +199,7 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Doc {
     let mut doc = Doc::new().with(Ribbon {
         title: format!(
             "run {} ({}) / {}",
-            run.id.as_str(),
+            run.id.short_id(),
             run.workflow,
             node.path.as_str()
         ),
@@ -156,6 +209,7 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Doc {
     });
 
     let mut fields = Fields::new()
+        .push_if("id", run.id.as_str())
         .push_literal("node", node.path.as_str())
         .push_if("kind", &node.kind)
         .push_if("status", &node.status)

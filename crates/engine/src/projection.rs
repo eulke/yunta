@@ -79,6 +79,12 @@ pub fn project_run_view(
                     s.parked = false;
                 }
             }
+            EventBody::RunClosed | EventBody::RunFinished { .. } => {
+                for s in sessions_map.values_mut() {
+                    s.active = false;
+                    s.parked = false;
+                }
+            }
             EventBody::DecisionOpened {
                 decision,
                 decision_kind,

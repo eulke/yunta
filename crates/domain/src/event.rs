@@ -37,6 +37,18 @@ impl RunStatus {
     pub fn is_final(self) -> bool {
         matches!(self, Self::Finished | Self::Closed)
     }
+
+    /// Canonical lowercase snake_case wire label of this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Stopped => "stopped",
+            Self::Finished => "finished",
+            Self::Closed => "closed",
+        }
+    }
 }
 
 /// Typed reason a run entered [`RunStatus::Stopped`].

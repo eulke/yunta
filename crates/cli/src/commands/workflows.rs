@@ -137,7 +137,7 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
 
 pub(super) async fn handle_graph(
     ctx: &CommandCtx<'_>,
-    workflow: String,
+    workflow: Option<String>,
     run: Option<String>,
     format: GraphFormat,
 ) -> CliOutput {

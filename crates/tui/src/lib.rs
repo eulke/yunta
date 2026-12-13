@@ -19,6 +19,7 @@ use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
 use yunta_protocol::rpc::RpcNotification;
 use yunta_protocol::views::{RunView, RunViewSurface};
+pub use yunta_ui::app::InitialView;
 use yunta_ui::app::YuntaApp;
 use yunta_ui::intent::{decode_push_notification, Effect, News, PushOutcome};
 
@@ -243,6 +244,16 @@ pub fn run_tui<T: TuiTransport + 'static>(
     runtime: tokio::runtime::Handle,
     color: ColorWhen,
 ) -> Result<Leaving, surco_tui::Failure> {
+    run_tui_with_initial_view(transport, runtime, color, InitialView::Runs)
+}
+
+/// Runs [`YuntaApp`] full-screen in the terminal starting on `initial` (`Runs`, `Run`, or `Decide`).
+pub fn run_tui_with_initial_view<T: TuiTransport + 'static>(
+    transport: Arc<T>,
+    runtime: tokio::runtime::Handle,
+    color: ColorWhen,
+    initial: InitialView,
+) -> Result<Leaving, surco_tui::Failure> {
     let names = EnvNames::new(
         "YUNTA_LOOK",
         "YUNTA_HYPERLINKS",
@@ -253,7 +264,7 @@ pub fn run_tui<T: TuiTransport + 'static>(
     let paint = env.paint(true, color);
     let config = surco_tui::Config::new(env.glyphs(), paint, env.motion());
     let performer = DaemonPerformer::new(transport, runtime);
-    surco_tui::run(YuntaApp::new(), performer, config)
+    surco_tui::run(YuntaApp::with_initial_view(initial), performer, config)
 }
 
 #[cfg(test)]
@@ -308,5 +319,55 @@ mod tests {
                 "headless vt100 frame took too long: {ft:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn initial_view_opens_run_map_or_plan_review_directly() {
+        use surco_core::App as _;
+
+        let seeded = seeded_app();
+        let mut run = seeded.runs[0].clone();
+        let mut dec = seeded.plan_review.clone().expect("seeded plan review").decision;
+        let run_id = run.id.clone();
+        dec.run = run_id.clone();
+        run.decisions.push(yunta_protocol::views::DecisionSummaryView {
+            id: dec.id.clone(),
+            kind: dec.kind,
+            node: dec.node.clone(),
+            open: true,
+            note_count: 0,
+            resolved_option: None,
+            expires_at: None,
+        });
+
+        // InitialView::Run starts on RunMap and requests Effect::GetRun on bootstrap.
+        let mut run_app = YuntaApp::with_initial_view(InitialView::Run(run_id.clone()));
+        assert_eq!(run_app.screen, yunta_ui::app::ScreenId::RunMap);
+        let boot = run_app.update(surco_core::Input::Posture(surco_core::Posture::Terminal));
+        assert!(boot
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetRun { run_id: id } if id == &run_id)));
+        let _ = run_app.update(surco_core::Input::News(News::RunLoaded(run.clone())));
+        assert_eq!(run_app.screen, yunta_ui::app::ScreenId::RunMap);
+        assert_eq!(
+            run_app.active_run.as_ref().map(|r| &r.id),
+            Some(&run_id)
+        );
+
+        // InitialView::Decide loads the run and automatically opens PlanReview once DecisionLoaded arrives.
+        let mut dec_app = YuntaApp::with_initial_view(InitialView::Decide(run_id.clone()));
+        let boot_dec = dec_app.update(surco_core::Input::Posture(surco_core::Posture::Terminal));
+        assert!(boot_dec
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetRun { run_id: id } if id == &run_id)));
+        let after_run = dec_app.update(surco_core::Input::News(News::RunLoaded(run)));
+        assert!(after_run
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::GetDecision(_))));
+        let _ = dec_app.update(surco_core::Input::News(News::DecisionLoaded(dec)));
+        assert_eq!(dec_app.screen, yunta_ui::app::ScreenId::PlanReview);
     }
 }

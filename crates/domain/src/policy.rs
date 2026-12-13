@@ -153,6 +153,9 @@ pub struct OrgPolicy {
     /// Whether direct `git push` to protected target branches is permitted (default `false`).
     #[serde(default)]
     pub merge_queue_direct_push_allowed: bool,
+    /// When `true`, refuses permanent run deletion or pruning (`run.delete`, `run.prune`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub immutable_run_retention: bool,
 }
 
 const fn default_true() -> bool {
@@ -204,6 +207,7 @@ impl Default for OrgPolicy {
             rag_allow_untrusted_with_edit: false,
             environments_registries_allow: Vec::new(),
             merge_queue_direct_push_allowed: false,
+            immutable_run_retention: false,
         }
     }
 }
@@ -287,6 +291,7 @@ impl OrgPolicy {
             ),
             merge_queue_direct_push_allowed: self.merge_queue_direct_push_allowed
                 && lower.merge_queue_direct_push_allowed,
+            immutable_run_retention: self.immutable_run_retention || lower.immutable_run_retention,
         }
     }
 
@@ -644,5 +649,23 @@ mod tests {
             verify_policy_bundle(&tampered, &pk, 1_500),
             Err(PolicyVerifyError::InvalidSignature)
         );
+
+        // Default `immutable_run_retention: false` is omitted from canonical JSON so
+        // pre-existing signed bundles continue to verify identically, while enabling it
+        // (`true`) is cryptographically bound into the signature.
+        let raw_json = serde_json::to_value(&bundle.policy).unwrap();
+        assert!(raw_json.get("immutable_run_retention").is_none());
+        let mut flipped = bundle;
+        flipped.policy.immutable_run_retention = true;
+        assert_eq!(
+            verify_policy_bundle(&flipped, &pk, 1_500),
+            Err(PolicyVerifyError::InvalidSignature)
+        );
+        let retained_bundle = kp.sign_bundle(flipped.policy.clone(), 1_000, 2_000);
+        assert!(verify_policy_bundle(&retained_bundle, &pk, 1_500).is_ok());
+
+        // Lower layer cannot weaken `immutable_run_retention: true`.
+        let clamped = retained_bundle.policy.clamp_lower(&OrgPolicy::default());
+        assert!(clamped.immutable_run_retention);
     }
 }

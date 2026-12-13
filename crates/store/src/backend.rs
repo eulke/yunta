@@ -1,6 +1,7 @@
 //! Unified storage backends selecting SQLite vs PostgreSQL for [`ControlStore`]
 //! and local filesystem vs S3-compatible object storage for [`BlobBackend`].
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use std::sync::Arc;
 use yunta_domain::cluster::{DeploymentStatusRecord, WorkerLeaseRecord, WorkerNodeRecord};
 use yunta_domain::event::{Actor, Event, EventBody, PublicEvent};
 use yunta_domain::fold::RunState;
-use yunta_domain::id::{Digest, RunId, Seq, Timestamp};
+use yunta_domain::id::{Digest, RunId, RunRef, Seq, Timestamp};
 use yunta_domain::initiative::{InitiativeSpec, InitiativeView};
 use yunta_domain::learning::{LearningProposal, LearningSignal};
 use yunta_domain::merge_queue::{
@@ -129,6 +130,29 @@ impl ControlStore {
         run: &RunId,
     ) -> Result<(), StoreError> {
         dispatch_store!(self, record_active_worktree(worktree_rel_path, run))
+    }
+
+    pub fn active_worktrees_for_run(&self, run: &RunId) -> Result<Vec<String>, StoreError> {
+        dispatch_store!(self, active_worktrees_for_run(run))
+    }
+
+    pub fn find_run_ids_by_suffix(&self, run_ref: &RunRef) -> Result<Vec<RunId>, StoreError> {
+        dispatch_store!(self, find_run_ids_by_suffix(run_ref))
+    }
+
+    pub fn list_run_object_refs(&self, run: &RunId) -> Result<Vec<Digest>, StoreError> {
+        dispatch_store!(self, list_run_object_refs(run))
+    }
+
+    pub fn referenced_objects_excluding_runs(
+        &self,
+        excluded_runs: &[RunId],
+    ) -> Result<BTreeSet<Digest>, StoreError> {
+        dispatch_store!(self, referenced_objects_excluding_runs(excluded_runs))
+    }
+
+    pub fn delete_runs_records(&self, run_ids: &[RunId]) -> Result<Vec<RunId>, StoreError> {
+        dispatch_store!(self, delete_runs_records(run_ids))
     }
 
     pub fn upsert_knowledge_doc(
@@ -956,6 +980,15 @@ impl BlobBackend {
         match self {
             Self::Local(local) => local.modified_age(digest),
             Self::S3(_) => None,
+        }
+    }
+
+    /// Returns the stored size in bytes for `digest`, or `None` when absent or unreadable.
+    #[must_use]
+    pub fn size(&self, digest: &Digest) -> Option<u64> {
+        match self {
+            Self::Local(local) => local.size(digest),
+            Self::S3(s3) => s3.size(digest),
         }
     }
 }

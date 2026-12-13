@@ -361,6 +361,76 @@ impl WorkspaceManager {
         self.git.remove_worktree(&self.repo_root, tree_path)
     }
 
+    /// Validates that `tree_path` is an existing non-symlink directory strictly confined
+    /// inside canonical `worktrees_root` (rejecting `..` components and symlinks) and
+    /// returns its canonical path.
+    #[must_use]
+    pub fn confine_existing_run_tree(&self, tree_path: &Path) -> Option<PathBuf> {
+        if tree_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(tree_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        let canon_root = std::fs::canonicalize(&self.worktrees_root).ok()?;
+        let canon_tree = std::fs::canonicalize(tree_path).ok()?;
+        if !canon_tree.starts_with(&canon_root) || canon_tree == canon_root {
+            return None;
+        }
+        Some(canon_tree)
+    }
+
+    /// Removes a worktree path strictly confined under canonical `worktrees_root`
+    /// (rejecting `..` traversal and symlinks), pruning empty ancestor directories up
+    /// to `worktrees_root`. Returns `Ok(true)` when a directory existed and was removed.
+    pub fn remove_run_tree(&self, tree_path: &Path) -> Result<bool, WorkspaceError> {
+        let Some(canon_tree) = self.confine_existing_run_tree(tree_path) else {
+            return Ok(false);
+        };
+        let canon_root = std::fs::canonicalize(&self.worktrees_root)?;
+        self.git.remove_worktree(&self.repo_root, &canon_tree)?;
+        prune_empty_ancestors(canon_tree.parent(), &canon_root);
+        Ok(true)
+    }
+
+    /// Returns whether local branch `branch` exists in the managed repository.
+    #[must_use]
+    pub fn local_branch_exists(&self, branch: &str) -> bool {
+        self.git.local_branch_exists(&self.repo_root, branch)
+    }
+
+    /// Returns whether local branch `branch` exists and is safe to delete (not checked
+    /// out as `HEAD` or in any linked worktree).
+    #[must_use]
+    pub fn is_deletable_local_branch(&self, branch: &str) -> bool {
+        self.git.is_deletable_local_branch(&self.repo_root, branch)
+    }
+
+    /// Returns whether local branch `branch` exists and is not checked out in the main
+    /// repository or any linked worktree outside `removing_trees`.
+    #[must_use]
+    pub fn is_deletable_local_branch_ignoring_worktrees(
+        &self,
+        branch: &str,
+        removing_trees: &BTreeSet<PathBuf>,
+    ) -> bool {
+        self.git.is_deletable_local_branch_ignoring_worktrees(
+            &self.repo_root,
+            branch,
+            removing_trees,
+        )
+    }
+
+    /// Force-deletes local branch `branch` in the managed repository when present
+    /// and not currently checked out as `HEAD`.
+    pub fn delete_local_branch(&self, branch: &str) -> Result<bool, WorkspaceError> {
+        self.git.delete_local_branch(&self.repo_root, branch)
+    }
+
     /// Audits changes in `tree` against `base_sha`, flagging any touched path matching
     /// `protected_patterns` (each entry may be a literal file/directory prefix or a glob
     /// such as `.github/**` or `*.lock`).
@@ -490,18 +560,31 @@ impl WorkspaceManager {
 
             let active = keep_runs.iter().any(|run| {
                 let short_prefix = run.get(..8).unwrap_or(run.as_str());
-                let short_suffix = run
+                let short_suffix_10 = run
                     .get(run.len().saturating_sub(10)..)
                     .unwrap_or(run.as_str());
+                let short_suffix_8 = run
+                    .get(run.len().saturating_sub(8)..)
+                    .unwrap_or(run.as_str());
+                let short_suffix_6 = run
+                    .get(run.len().saturating_sub(6)..)
+                    .unwrap_or(run.as_str());
+                let leaf_upper = leaf_name.to_ascii_uppercase();
+                let rel_upper = rel_str.to_ascii_uppercase();
                 leaf_name == format!("run-{run}")
                     || leaf_name.starts_with(&format!("run-{run}-"))
                     || leaf_name == *run
                     || leaf_name == short_prefix
-                    || leaf_name == short_suffix
+                    || leaf_name == short_suffix_10
+                    || leaf_upper == short_suffix_8
+                    || leaf_upper == short_suffix_6
                     || rel_str == format!("r/{short_prefix}")
-                    || rel_str == format!("r/{short_suffix}")
+                    || rel_str == format!("r/{short_suffix_10}")
+                    || rel_upper == format!("R/{short_suffix_6}")
                     || rel_str.ends_with(&format!("/{short_prefix}"))
-                    || rel_str.ends_with(&format!("/{short_suffix}"))
+                    || rel_str.ends_with(&format!("/{short_suffix_10}"))
+                    || rel_upper.ends_with(&format!("/{short_suffix_8}"))
+                    || rel_upper.ends_with(&format!("/{short_suffix_6}"))
                     || rel_str.ends_with(&format!("/{run}"))
             });
             if active {
@@ -1116,5 +1199,45 @@ mod tests {
             .run(&repo, &["checkout", "--detach", &sha2])
             .unwrap();
         assert_eq!(wm.resolve_base(None).unwrap(), sha2);
+    }
+
+    #[test]
+    fn remove_run_tree_confines_traversal_and_symlinks_to_worktrees_root() {
+        let (dir, repo) = init_temp_repo();
+        let wt_root = dir.path().join("wts");
+        let wm = WorkspaceManager::new(repo.clone(), wt_root.clone()).unwrap();
+
+        let outside = dir.path().join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("keep.txt");
+        std::fs::write(&sentinel, "do not delete").unwrap();
+
+        // Parent-dir traversal (`..`) out of `worktrees_root` must be refused.
+        let traversal = wt_root.join("..").join("outside-target");
+        assert!(wm.confine_existing_run_tree(&traversal).is_none());
+        assert!(!wm.remove_run_tree(&traversal).unwrap());
+        assert!(sentinel.is_file(), "traversal must never delete outside directory");
+
+        // Symlink inside `worktrees_root` pointing outside must be refused.
+        #[cfg(unix)]
+        {
+            let link_parent = wt_root.join("r");
+            std::fs::create_dir_all(&link_parent).unwrap();
+            let symlink_path = link_parent.join("evil-link");
+            std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
+            assert!(wm.confine_existing_run_tree(&symlink_path).is_none());
+            assert!(!wm.remove_run_tree(&symlink_path).unwrap());
+            assert!(sentinel.is_file(), "symlink must never delete outside target");
+            std::fs::remove_file(&symlink_path).unwrap();
+        }
+
+        // Legitimate worktree inside `worktrees_root` is confined, removed, and empty ancestors pruned.
+        let valid_tree = wt_root.join("r").join("valid-run");
+        let head = wm.resolve_base(None).unwrap();
+        wm.git().add_worktree(&repo, &valid_tree, &head).unwrap();
+        assert!(wm.confine_existing_run_tree(&valid_tree).is_some());
+        assert!(wm.remove_run_tree(&valid_tree).unwrap());
+        assert!(!valid_tree.exists());
+        assert!(!wt_root.join("r").exists(), "empty parent dir under worktrees_root pruned");
     }
 }

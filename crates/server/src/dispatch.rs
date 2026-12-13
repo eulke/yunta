@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use yunta_domain::check::CheckProfile;
 use yunta_domain::cluster::{LeaderRole, WorkerControlSignal};
 use yunta_domain::event::{Actor, ActorKind, EventBody, RunStatus, Surface};
-use yunta_domain::id::{DecisionId, RunId};
+use yunta_domain::id::{DecisionId, RunId, RunRef};
 use yunta_forge::port::{CommitCheckSpec, PullRequestSpec};
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::methods::{
@@ -32,8 +32,8 @@ use yunta_protocol::methods::{
     KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
     LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, PackParams,
-    PolicySaveParams, ProjectParams, RunActionParams, RunGrantParams, RunIdParams, RunListParams,
-    RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
+    PolicySaveParams, ProjectParams, RunActionParams, RunDeleteParams, RunGrantParams,
+    RunIdParams, RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
     ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
     SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
     WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
@@ -867,14 +867,63 @@ impl Dispatcher {
         }
     }
 
+    fn method_accepts_run_ref(method: &str) -> bool {
+        matches!(
+            method,
+            "run.get"
+                | "run.stop"
+                | "run.resume"
+                | "run.close"
+                | "run.delete"
+                | "run.grant"
+                | "run.sync"
+                | "run.events"
+                | "run.receipt"
+                | "run.stats"
+                | "run.verify"
+                | "decision.list"
+                | "decision.get"
+                | "decision.note"
+                | "decision.resolve"
+                | "session.steer"
+                | "session.interrupt"
+                | "workflow.graph"
+                | "pack.audit"
+                | "daemon.diagnose"
+                | "learning.purge_run"
+                | "merge_queue.enqueue"
+        )
+    }
+
+    fn resolve_run_ref_in_params(&self, method: &str, params: &mut Value) -> Result<(), ProtocolError> {
+        if !Self::method_accepts_run_ref(method) {
+            return Ok(());
+        }
+        let Some(obj) = params.as_object_mut() else {
+            return Ok(());
+        };
+        let Some(val) = obj.get_mut("run_id") else {
+            return Ok(());
+        };
+        let Some(raw) = val.as_str() else {
+            return Ok(());
+        };
+        let run_ref = RunRef::parse(raw)
+            .map_err(|e| ProtocolError::invalid("invalid_run_ref", e.to_string()))?;
+        let resolved = self.engine.resolve_run_ref(&run_ref)?;
+        *val = Value::String(resolved.as_str().to_string());
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn dispatch(
         &self,
         method: &str,
-        params: Value,
+        mut params: Value,
         surface: Surface,
         auth: &AuthContext,
     ) -> Result<Value, ProtocolError> {
+        self.resolve_run_ref_in_params(method, &mut params)?;
         let actor = Actor::person(auth.actor_id.clone(), surface);
 
         match method {
@@ -1091,17 +1140,34 @@ impl Dispatcher {
             }
             "workflow.graph" => {
                 let p: WorkflowGraphParams = parse_params(params)?;
-                let (_, wf) = self.engine.workflows().get(&p.workflow, None)?;
+                let run_opt = match &p.run_id {
+                    Some(run_id) => Some(self.engine.get_run(run_id)?),
+                    None => None,
+                };
+                let workflow_name = match (p.workflow.as_deref(), run_opt.as_ref()) {
+                    (Some(name), _) if !name.trim().is_empty() => name.to_string(),
+                    (_, Some(run)) => run.workflow.clone(),
+                    _ => {
+                        return Err(ProtocolError::invalid(
+                            "missing_workflow",
+                            "workflow.graph requires `workflow` or `run_id`",
+                        ));
+                    }
+                };
+                let eng = p
+                    .run_id
+                    .as_ref()
+                    .map(|rid| self.engine_for_run(rid))
+                    .unwrap_or_else(|| Arc::clone(&self.engine));
+                let (_, wf) = eng.workflows().get(&workflow_name, None)?;
                 let mut graph =
-                    yunta_engine::workflows::WorkflowStore::build_graph(&p.workflow, &wf);
-                if let Some(run_id) = p.run_id {
-                    if let Ok(run) = self.engine.get_run(&run_id) {
-                        for n in &mut graph.nodes {
-                            if let Some(rn) =
-                                run.route.nodes.iter().find(|r| r.path.as_str() == n.id)
-                            {
-                                n.status = Some(rn.status.clone());
-                            }
+                    yunta_engine::workflows::WorkflowStore::build_graph(&workflow_name, &wf);
+                if let Some(run) = run_opt {
+                    for n in &mut graph.nodes {
+                        if let Some(rn) =
+                            run.route.nodes.iter().find(|r| r.path.as_str() == n.id)
+                        {
+                            n.status = Some(rn.status.clone());
                         }
                     }
                 }
@@ -1265,7 +1331,8 @@ impl Dispatcher {
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run(&p.run_id);
-                let run = eng.stop_run(&p.run_id, effective_actor)?;
+                let run = eng.stop_run(&p.run_id, effective_actor).await?;
+                self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
@@ -1310,10 +1377,36 @@ impl Dispatcher {
                 let (effective_actor, _) =
                     self.resolve_delegated_bridge_actor(auth, actor, p.delegated_actor.as_ref())?;
                 let eng = self.engine_for_run(&p.run_id);
-                let run = eng.close_run(&p.run_id, effective_actor)?;
+                let run = eng.close_run(&p.run_id, effective_actor).await?;
+                self.broadcast_worker_control(&p.run_id, WorkerControlSignal::Interrupt);
                 self.outbox.notify_deliveries();
                 self.publish_run_change(&run);
                 to_val(run)
+            }
+            "run.delete" => {
+                let p: RunDeleteParams = parse_params(params)?;
+                self.policy.check_run_deletion_allowed()?;
+                let eng = self.engine_for_run(&p.run_id);
+                let res = eng.delete_run(&p).await?;
+                if let Ok(mut tracker) = self.last_published_rev.lock() {
+                    tracker.remove(&p.run_id);
+                }
+                to_val(res)
+            }
+            "run.prune" => {
+                let p: RunPruneParams = parse_params(params)?;
+                self.policy.check_run_deletion_allowed()?;
+                let res = self
+                    .engine
+                    .prune_runs_with_resolver(&p, |rid| self.engine_for_run(rid))?;
+                if !p.dry_run {
+                    if let Ok(mut tracker) = self.last_published_rev.lock() {
+                        for rid in &res.deleted_runs {
+                            tracker.remove(rid);
+                        }
+                    }
+                }
+                to_val(res)
             }
             "run.grant" => {
                 let p: RunGrantParams = parse_params(params)?;

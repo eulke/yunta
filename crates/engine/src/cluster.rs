@@ -661,6 +661,31 @@ impl K8sEnvManager {
         Ok((elapsed_ms, remaining))
     }
 
+    /// Releases every active Kubernetes ephemeral namespace provisioned for `run_id`
+    /// and returns the released environment names.
+    pub async fn release_all_for_run(&self, run_id: &str) -> Vec<String> {
+        let prefix = format!("k8s__{run_id}__");
+        let stacks: Vec<String> = self
+            .active
+            .lock()
+            .map(|g| {
+                g.keys()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut released_names = Vec::new();
+        for stack_id in stacks {
+            if self.release_async(&stack_id).await.is_ok() {
+                if let Some(name) = stack_id.strip_prefix(&prefix) {
+                    released_names.push(name.to_string());
+                }
+            }
+        }
+        released_names
+    }
+
     /// Number of currently active K8s ephemeral namespaces.
     pub fn active_count(&self) -> usize {
         self.active.lock().map(|g| g.len()).unwrap_or(0)

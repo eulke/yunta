@@ -194,6 +194,69 @@ impl<'a> CommandCtx<'a> {
     }
 }
 
+/// Interactive terminal auto-open target derived from parsed CLI args, TTY state, and environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoOpenTarget {
+    /// Stay strictly non-interactive and execute as a CLI command.
+    None,
+    /// Open the interactive TUI on the default Runs screen (`yunta`).
+    Runs,
+    /// Open the interactive TUI directly on the target run's map (`yunta status <run>`).
+    Run(String),
+    /// Open the interactive TUI directly on the target run's waiting decision (`yunta decide <run>`).
+    Decide(String),
+}
+
+fn env_flag_truthy(val: Option<String>) -> bool {
+    val.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Decides whether `cli` should automatically open the interactive TUI rather than
+/// printing a one-shot CLI view.
+///
+/// Always returns [`AutoOpenTarget::None`] when `--json` is set, stdin or stdout is not a
+/// TTY, `TERM=dumb`, `CI` is truthy, `YUNTA_NO_TUI` is truthy, or non-interactive flags
+/// (`--follow`, `--node`, `[option]`, `--decision`, `--note`, `--text`, `--answers`) are present.
+#[must_use]
+pub fn determine_auto_open_tui(
+    cli: &Cli,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    env: impl Fn(&str) -> Option<String>,
+) -> AutoOpenTarget {
+    if cli.json
+        || !stdin_tty
+        || !stdout_tty
+        || env("TERM").as_deref() == Some("dumb")
+        || env_flag_truthy(env("CI"))
+        || env_flag_truthy(env("YUNTA_NO_TUI"))
+    {
+        return AutoOpenTarget::None;
+    }
+
+    match &cli.command {
+        None => AutoOpenTarget::Runs,
+        Some(Command::Status {
+            run,
+            follow: false,
+            node: None,
+        }) => AutoOpenTarget::Run(run.clone()),
+        Some(Command::Decide(args))
+            if args.option.is_none()
+                && args.decision.is_none()
+                && args.text.is_none()
+                && args.answers.is_none()
+                && args.notes.is_empty() =>
+        {
+            AutoOpenTarget::Decide(args.run.clone())
+        }
+        _ => AutoOpenTarget::None,
+    }
+}
+
 /// Returns the CLI command name that owns `method`, or `None` for internal
 /// transport and worker methods.
 #[must_use]
@@ -229,6 +292,8 @@ pub const fn cli_command_for_method(method: Method) -> Option<&'static str> {
         Method::RunStop => Some("stop"),
         Method::RunResume => Some("resume"),
         Method::RunClose => Some("close"),
+        Method::RunDelete => Some("delete"),
+        Method::RunPrune => Some("prune"),
         Method::RunGrant => Some("grant"),
         Method::RunSync => Some("sync"),
         Method::RunEvents => Some("events"),
@@ -461,6 +526,17 @@ pub async fn execute_parsed(
             .await
         }
         Command::Close { run } => ctx.exec(Method::RunClose, json!({ "run_id": run })).await,
+        Command::Delete { run, force } => {
+            ctx.exec(Method::RunDelete, json!({ "run_id": run, "force": force }))
+                .await
+        }
+        Command::Prune { finished, dry_run } => {
+            ctx.exec(
+                Method::RunPrune,
+                json!({ "include_finished": finished, "dry_run": dry_run }),
+            )
+            .await
+        }
         Command::Sync { run } => ctx.exec(Method::RunSync, json!({ "run_id": run })).await,
         Command::Receipt { run } => ctx.exec(Method::RunReceipt, json!({ "run_id": run })).await,
         Command::Verify { run, queue_item } => {
@@ -628,7 +704,9 @@ pub fn format_method_output(
     CliOutput::ok(format!("{pretty}\n"))
 }
 
-fn render_error_output(
+/// Renders a [`ProtocolError`] to [`CliOutput`] honoring `--json`, color, and TTY width.
+#[must_use]
+pub fn render_error_output(
     err: &ProtocolError,
     flags: &GlobalFlags,
     stream: StreamContext,

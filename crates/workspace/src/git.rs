@@ -364,6 +364,101 @@ impl HermeticGit {
         Ok(())
     }
 
+    /// Returns whether a local branch `refs/heads/<branch>` exists in `repo`.
+    #[must_use]
+    pub fn local_branch_exists(&self, repo: &Path, branch: &str) -> bool {
+        if validate_git_rev_arg(branch).is_err() {
+            return false;
+        }
+        let full_ref = format!("refs/heads/{branch}");
+        self.run(repo, &["show-ref", "--verify", "--quiet", &full_ref])
+            .is_ok()
+    }
+
+    /// Lists `(worktree_path, local_branch_name)` for every worktree (main or linked)
+    /// that currently has a local branch checked out in `repo`.
+    #[must_use]
+    pub fn checked_out_worktree_branches(&self, repo: &Path) -> Vec<(PathBuf, String)> {
+        let Ok(out) = self.run(repo, &["worktree", "list", "--porcelain"]) else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
+        let mut current_path: Option<PathBuf> = None;
+        for line in out.stdout.lines() {
+            if let Some(path) = line.strip_prefix("worktree ") {
+                current_path = Some(PathBuf::from(path.trim()));
+            } else if let Some(branch_ref) = line.strip_prefix("branch ") {
+                if let Some(branch) = branch_ref.trim().strip_prefix("refs/heads/") {
+                    if let Some(ref wt_path) = current_path {
+                        entries.push((wt_path.clone(), branch.to_string()));
+                    }
+                }
+            } else if line.trim().is_empty() {
+                current_path = None;
+            }
+        }
+        entries
+    }
+
+    /// Returns whether local branch `branch` exists in `repo` and is not checked out
+    /// in the main repository or any linked worktree outside `removing_trees`.
+    #[must_use]
+    pub fn is_deletable_local_branch_ignoring_worktrees(
+        &self,
+        repo: &Path,
+        branch: &str,
+        removing_trees: &std::collections::BTreeSet<PathBuf>,
+    ) -> bool {
+        if !self.local_branch_exists(repo, branch) {
+            return false;
+        }
+        if let Ok(head) = self.run(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"]) {
+            if head.stdout.trim() == branch {
+                return false;
+            }
+        }
+        let canon_removing: std::collections::BTreeSet<PathBuf> = removing_trees
+            .iter()
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        for (wt_path, wt_branch) in self.checked_out_worktree_branches(repo) {
+            if wt_branch != branch {
+                continue;
+            }
+            let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+            if !canon_removing.contains(&canon_wt) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns whether local branch `branch` exists in `repo` and is not checked out
+    /// in the main repository or any linked worktree.
+    #[must_use]
+    pub fn is_deletable_local_branch(&self, repo: &Path, branch: &str) -> bool {
+        self.is_deletable_local_branch_ignoring_worktrees(
+            repo,
+            branch,
+            &std::collections::BTreeSet::new(),
+        )
+    }
+
+    /// Force-deletes a local branch in `repo` when it exists and is not checked out
+    /// in the main repository or any linked worktree. Returns `Ok(true)` if removed.
+    pub fn delete_local_branch(
+        &self,
+        repo: &Path,
+        branch: &str,
+    ) -> Result<bool, WorkspaceError> {
+        validate_git_rev_arg(branch)?;
+        if !self.is_deletable_local_branch(repo, branch) {
+            return Ok(false);
+        }
+        self.run(repo, &["branch", "-D", "--", branch])?;
+        Ok(true)
+    }
+
     /// Stages all changes in `tree` and creates a commit with `message`, returning the new SHA.
     /// Returns `Ok(None)` if the tree has nothing to commit.
     pub fn commit_all(&self, tree: &Path, message: &str) -> Result<Option<String>, WorkspaceError> {

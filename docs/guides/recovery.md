@@ -29,9 +29,11 @@ yunta doctor --rebuild
 
 Replaying events produces the exact same `RunView`, open decisions, notes, pull request state, and receipt digest.
 
-## Resuming stopped runs
+## Resuming, closing, deleting, and pruning runs
 
-Runs stopped by a person, cap, provider quota exhaustion, or authentication refusal remain resumable over their existing worktree:
+Every command that takes a run identifier accepts either a full 26-character ULID or a unique trailing suffix of 4 to 26 characters (such as the 6-character short ID shown in run lists). Ambiguous suffixes fail closed with all matching full ULIDs.
+
+Runs stopped by a person, cap, provider quota exhaustion, or authentication refusal remain resumable over their existing worktree and local branch:
 
 ```sh
 yunta stop <run-id>
@@ -40,6 +42,23 @@ yunta resume <run-id>
 ```
 
 When a provider hits `quota_exhausted` or `authentication`, pass `--runner <alternate-runner>` to `yunta resume` to continue on another configured runner with the Handover Digest while preserving all completed tasks and worktree changes.
+
+To end a run without finishing (terminating live sessions and removing its worktree and local branch while keeping the audit record under `yunta list --runs --all`):
+
+```sh
+yunta close <run-id>
+```
+
+To permanently delete a finalized run (or a stopped run with `--force`) or bulk-prune closed runs (and optionally finished runs) along with orphaned worktrees, local branches, and unreferenced blobs:
+
+```sh
+yunta delete <run-id>
+yunta delete <run-id> --force
+yunta prune --dry-run
+yunta prune --finished
+```
+
+On remote servers, `yunta delete` and `yunta prune` require the `admin` role, record a durable audit entry, and are refused when organization policy sets `immutable_run_retention: true`.
 
 ## Garbage-collecting finished worktrees and unreferenced blobs
 

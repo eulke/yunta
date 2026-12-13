@@ -188,6 +188,10 @@ pub enum Method {
     RunResume,
     #[serde(rename = "run.close")]
     RunClose,
+    #[serde(rename = "run.delete")]
+    RunDelete,
+    #[serde(rename = "run.prune")]
+    RunPrune,
     #[serde(rename = "run.grant")]
     RunGrant,
     #[serde(rename = "run.sync")]
@@ -424,6 +428,8 @@ impl Method {
         Self::RunStop,
         Self::RunResume,
         Self::RunClose,
+        Self::RunDelete,
+        Self::RunPrune,
         Self::RunGrant,
         Self::RunSync,
         Self::RunEvents,
@@ -545,6 +551,8 @@ impl Method {
             Self::RunStop => "run.stop",
             Self::RunResume => "run.resume",
             Self::RunClose => "run.close",
+            Self::RunDelete => "run.delete",
+            Self::RunPrune => "run.prune",
             Self::RunGrant => "run.grant",
             Self::RunSync => "run.sync",
             Self::RunEvents => "run.events",
@@ -741,6 +749,8 @@ impl Method {
             Self::ProjectInit
             | Self::ProjectAdd
             | Self::ProjectRemove
+            | Self::RunDelete
+            | Self::RunPrune
             | Self::PackAdd
             | Self::PackUpdate
             | Self::PackRemove
@@ -852,6 +862,50 @@ pub struct RunActionParams {
     pub run_id: RunId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_actor: Option<DelegatedActor>,
+}
+
+/// Parameters for `run.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunDeleteParams {
+    pub run_id: RunId,
+    /// Allow permanently deleting a `stopped` run and discarding its worktree.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Result of `run.delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunDeleteResult {
+    pub deleted: bool,
+    pub run_id: RunId,
+    #[serde(default)]
+    pub removed_trees: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_branch: Option<String>,
+    pub removed_blobs: usize,
+    pub reclaimed_bytes: u64,
+}
+
+/// Parameters for `run.prune`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunPruneParams {
+    /// Also delete `finished` runs in addition to `closed` runs.
+    #[serde(default)]
+    pub include_finished: bool,
+    /// Report what would be removed without mutating storage or worktrees.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Result of `run.prune`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunPruneResult {
+    pub dry_run: bool,
+    pub deleted_runs: Vec<RunId>,
+    pub removed_trees: Vec<String>,
+    pub removed_branches: Vec<String>,
+    pub removed_blobs: usize,
+    pub reclaimed_bytes: u64,
 }
 
 /// Parameters for `run.list`.
@@ -980,9 +1034,10 @@ pub struct WorkflowCheckParams {
 }
 
 /// Parameters for `workflow.graph`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkflowGraphParams {
-    pub workflow: String,
+    #[serde(default)]
+    pub workflow: Option<String>,
     #[serde(default)]
     pub run_id: Option<RunId>,
 }
@@ -1198,6 +1253,14 @@ fn method_schemas(m: Method) -> (serde_json::Value, serde_json::Value) {
         Method::RunStop | Method::RunClose => {
             (schema_val::<RunActionParams>(), schema_val::<RunView>())
         }
+        Method::RunDelete => (
+            schema_val::<RunDeleteParams>(),
+            schema_val::<RunDeleteResult>(),
+        ),
+        Method::RunPrune => (
+            schema_val::<RunPruneParams>(),
+            schema_val::<RunPruneResult>(),
+        ),
         Method::RunList => (schema_val::<RunListParams>(), schema_val::<Page<RunView>>()),
         Method::RunResume => (schema_val::<RunResumeParams>(), schema_val::<RunView>()),
         Method::RunGrant => (schema_val::<RunGrantParams>(), schema_val::<RunView>()),

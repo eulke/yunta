@@ -432,6 +432,60 @@ async fn postgres_real_advisory_lock_leader_election_and_failover() {
     let _ = cp2.release().await;
 }
 
+#[test]
+fn postgres_suffix_lookup_and_atomic_run_deletion_parity() {
+    let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = unique_test_schema("delete_prune");
+    let pg = PostgresStore::connect(PostgresConfig {
+        dsn,
+        schema,
+        ..PostgresConfig::default()
+    })
+    .expect("connect postgres");
+
+    let run_a = RunId::from_parts(1_700_000_400_001, 555);
+    let run_b = RunId::from_parts(1_700_000_400_002, 555);
+    let run_u = RunId::from_parts(1_700_000_400_001, 666);
+    pg.append(&run_created_event(&run_a)).unwrap();
+    pg.append(&run_created_event(&run_b)).unwrap();
+    pg.append(&run_created_event(&run_u)).unwrap();
+
+    let run_blob = Digest::of_bytes(b"pg-run-only-blob");
+    let ingest_blob = Digest::of_bytes(b"pg-ingest-root-blob");
+    pg.record_object_ref(ObjectRefOwner::Run, run_u.as_str(), &run_blob)
+        .unwrap();
+    pg.record_object_ref(ObjectRefOwner::Ingestion, "ing-pg", &ingest_blob)
+        .unwrap();
+
+    let shared_ref = yunta_domain::id::RunRef::parse(run_a.short_id()).unwrap();
+    let shared_matches = pg.find_run_ids_by_suffix(&shared_ref).unwrap();
+    assert_eq!(shared_matches, vec![run_a.clone(), run_b.clone()]);
+
+    let unique_ref = yunta_domain::id::RunRef::parse(run_u.short_id()).unwrap();
+    let unique_matches = pg.find_run_ids_by_suffix(&unique_ref).unwrap();
+    assert_eq!(unique_matches, vec![run_u.clone()]);
+
+    let remaining_refs = pg
+        .referenced_objects_excluding_runs(std::slice::from_ref(&run_u))
+        .unwrap();
+    assert!(!remaining_refs.contains(&run_blob));
+    assert!(remaining_refs.contains(&ingest_blob));
+
+    assert_eq!(pg.run_counts().snapshot(), (3, 0));
+    let deleted = pg
+        .delete_runs_records(std::slice::from_ref(&run_u))
+        .unwrap();
+    assert_eq!(deleted, vec![run_u.clone()]);
+    assert_eq!(pg.run_counts().snapshot(), (2, 0));
+    assert!(pg.events_for_run(&run_u).unwrap().is_empty());
+    assert!(pg.find_run_ids_by_suffix(&unique_ref).unwrap().is_empty());
+    let live_refs = pg.referenced_objects().unwrap();
+    assert!(!live_refs.contains(&run_blob));
+    assert!(live_refs.contains(&ingest_blob));
+}
+
 #[tokio::test]
 async fn postgres_real_listen_notify_cross_connection_delivery() {
     let Some(dsn) = require_or_skip_env("YUNTA_TEST_POSTGRES_URL") else {
