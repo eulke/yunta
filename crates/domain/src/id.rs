@@ -1362,10 +1362,7 @@ mod tests {
         assert!(rref.matches(&run));
         assert!(!rref.is_full());
         assert_eq!(rref.as_full_run_id(), None);
-        assert_eq!(
-            RunRef::from(&run).as_full_run_id().as_ref(),
-            Some(&run)
-        );
+        assert_eq!(RunRef::from(&run).as_full_run_id().as_ref(), Some(&run));
         assert!(RunRef::parse("abc").is_err());
 
         // Same timestamp prefix -> different trailing suffixes resolve uniquely.

@@ -401,11 +401,11 @@ async fn run_tui_target(
             token,
             yunta_domain::event::Surface::Tui,
         ));
-        let initial = match resolve_initial_tui_view(transport.as_ref(), target, flags, stream).await
-        {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
+        let initial =
+            match resolve_initial_tui_view(transport.as_ref(), target, flags, stream).await {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
         let handle = tokio::runtime::Handle::current();
         let color = flags.color;
         let res = tokio::task::spawn_blocking(move || {
@@ -437,11 +437,11 @@ async fn run_tui_target(
             yunta::SocketRpcTransport::new(socket, yunta_domain::event::Surface::Tui, true)
                 .with_quiet_notices(true),
         );
-        let initial = match resolve_initial_tui_view(transport.as_ref(), target, flags, stream).await
-        {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
+        let initial =
+            match resolve_initial_tui_view(transport.as_ref(), target, flags, stream).await {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
         let handle = tokio::runtime::Handle::current();
         let color = flags.color;
         let res = tokio::task::spawn_blocking(move || {

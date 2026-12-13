@@ -316,7 +316,11 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
         .join(format!("run-{run_id}"));
     // Create a real git worktree & branch bound to the run to verify stop preserves and close removes both.
     let branch_name = format!("yunta/test-{}", run_id.short_id().to_ascii_lowercase());
-    let base_sha = engine.workspace().git().rev_parse(&project, "HEAD").unwrap();
+    let base_sha = engine
+        .workspace()
+        .git()
+        .rev_parse(&project, "HEAD")
+        .unwrap();
     let branch_out = std::process::Command::new("git")
         .current_dir(&project)
         .args(["branch", &branch_name, &base_sha])
@@ -360,7 +364,10 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
         .await
         .expect("background run.start must exit promptly after run.stop")
         .expect("join start task");
-    assert!(start_res.is_ok(), "background start exited cleanly: {start_res:?}");
+    assert!(
+        start_res.is_ok(),
+        "background start exited cleanly: {start_res:?}"
+    );
 
     assert!(
         worktree_dir.is_dir(),
@@ -373,7 +380,8 @@ async fn stop_and_close_terminate_live_sessions_preserve_vs_clean_worktree_and_r
 
     // Close the stopped run: status becomes Closed, worktree and local branch are removed,
     // and default active run.list hides it while all:true retains it.
-    let closed_view: RunView = rpc_ok(&disp, &admin, "run.close", json!({ "run_id": run_id })).await;
+    let closed_view: RunView =
+        rpc_ok(&disp, &admin, "run.close", json!({ "run_id": run_id })).await;
     assert_eq!(closed_view.status, RunStatus::Closed);
     assert!(
         !worktree_dir.exists(),
@@ -600,8 +608,15 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
         .workspace()
         .worktrees_root()
         .join(format!("run-{}", stopped.id));
-    let stopped_branch = format!("yunta/stopped-{}", stopped.id.short_id().to_ascii_lowercase());
-    let base_sha = engine.workspace().git().rev_parse(&project, "HEAD").unwrap();
+    let stopped_branch = format!(
+        "yunta/stopped-{}",
+        stopped.id.short_id().to_ascii_lowercase()
+    );
+    let base_sha = engine
+        .workspace()
+        .git()
+        .rev_parse(&project, "HEAD")
+        .unwrap();
     assert!(std::process::Command::new("git")
         .current_dir(&project)
         .args(["branch", &stopped_branch, &base_sha])
@@ -658,19 +673,26 @@ async fn run_delete_enforces_status_force_rbac_policy_audit_and_cascading_cleanu
     assert!(del_stopped.deleted);
     assert!(!stopped_wt.exists());
     assert!(!engine.workspace().local_branch_exists(&stopped_branch));
-    assert_eq!(del_stopped.removed_branch.as_deref(), Some(stopped_branch.as_str()));
+    assert_eq!(
+        del_stopped.removed_branch.as_deref(),
+        Some(stopped_branch.as_str())
+    );
     assert_eq!(engine.run_status_counts(), (0, 0));
 
     let remaining: Page<RunView> = rpc_ok(&disp, &admin, "run.list", json!({ "all": true })).await;
     assert!(remaining.items.is_empty());
 
     // Durable audit log must contain both the refused policy attempts and successful admin deletions.
-    let audit: AuditExportPage =
-        rpc_ok(&disp, &admin, "audit.export", json!(AuditExportParams::default())).await;
-    assert!(audit
-        .records
-        .iter()
-        .any(|r| r.method == "run.delete" && !r.allowed && r.rule.as_deref() == Some("policy_immutable_run_retention")));
+    let audit: AuditExportPage = rpc_ok(
+        &disp,
+        &admin,
+        "audit.export",
+        json!(AuditExportParams::default()),
+    )
+    .await;
+    assert!(audit.records.iter().any(|r| r.method == "run.delete"
+        && !r.allowed
+        && r.rule.as_deref() == Some("policy_immutable_run_retention")));
     assert!(audit
         .records
         .iter()
@@ -698,7 +720,8 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
     let to_stop: RunView = rpc_ok(&disp, &admin, "run.start", json!(start_wf("gated"))).await;
     let stopped: RunView = rpc_ok(&disp, &admin, "run.stop", json!({ "run_id": to_stop.id })).await;
     let to_close: RunView = rpc_ok(&disp, &admin, "run.start", json!(start_wf("gated"))).await;
-    let closed: RunView = rpc_ok(&disp, &admin, "run.close", json!({ "run_id": to_close.id })).await;
+    let closed: RunView =
+        rpc_ok(&disp, &admin, "run.close", json!({ "run_id": to_close.id })).await;
     let finished: RunView = rpc_ok(&disp, &admin, "run.start", json!(start_wf("quick"))).await;
 
     let closed_blob = engine
@@ -740,7 +763,11 @@ async fn run_prune_dry_run_matches_execute_and_respects_include_finished() {
 
     let after_closed_prune: Page<RunView> =
         rpc_ok(&disp, &admin, "run.list", json!({ "all": true })).await;
-    let remaining_ids: Vec<RunId> = after_closed_prune.items.iter().map(|r| r.id.clone()).collect();
+    let remaining_ids: Vec<RunId> = after_closed_prune
+        .items
+        .iter()
+        .map(|r| r.id.clone())
+        .collect();
     assert!(remaining_ids.contains(&waiting.id));
     assert!(remaining_ids.contains(&stopped.id));
     assert!(remaining_ids.contains(&finished.id));
@@ -799,8 +826,13 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
     let got: RunView = rpc_ok(&disp, &admin, "run.get", json!({ "run_id": unique_lower })).await;
     assert_eq!(got.id, run_u);
 
-    let graph: WorkflowGraphView =
-        rpc_ok(&disp, &admin, "workflow.graph", json!({ "run_id": unique_lower })).await;
+    let graph: WorkflowGraphView = rpc_ok(
+        &disp,
+        &admin,
+        "workflow.graph",
+        json!({ "run_id": unique_lower }),
+    )
+    .await;
     assert_eq!(graph.workflow, "quick");
 
     // Ambiguous suffix MUST fail closed with ErrorCode::Invalid (`ambiguous_run_id`) listing both full ULIDs.
@@ -833,11 +865,21 @@ async fn run_ref_suffix_resolves_uniquely_and_fails_closed_on_ambiguity() {
     assert_eq!(still_b.status, RunStatus::Running);
 
     // Close and delete the unique run via its 6-char suffix.
-    let closed_u: RunView =
-        rpc_ok(&disp, &admin, "run.close", json!({ "run_id": unique_lower })).await;
+    let closed_u: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.close",
+        json!({ "run_id": unique_lower }),
+    )
+    .await;
     assert_eq!(closed_u.status, RunStatus::Closed);
-    let del_u: RunDeleteResult =
-        rpc_ok(&disp, &admin, "run.delete", json!({ "run_id": unique_lower })).await;
+    let del_u: RunDeleteResult = rpc_ok(
+        &disp,
+        &admin,
+        "run.delete",
+        json!({ "run_id": unique_lower }),
+    )
+    .await;
     assert!(del_u.deleted);
     assert_eq!(del_u.run_id, run_u);
 
@@ -914,8 +956,15 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
             .workspace()
             .worktrees_root()
             .join(format!("run-{run_id}"));
-        let branch = format!("yunta/live-close-{}", run_id.short_id().to_ascii_lowercase());
-        let base_sha = engine.workspace().git().rev_parse(&project, "HEAD").unwrap();
+        let branch = format!(
+            "yunta/live-close-{}",
+            run_id.short_id().to_ascii_lowercase()
+        );
+        let base_sha = engine
+            .workspace()
+            .git()
+            .rev_parse(&project, "HEAD")
+            .unwrap();
         assert!(std::process::Command::new("git")
             .current_dir(&project)
             .args(["branch", &branch, &base_sha])
@@ -946,10 +995,7 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
             rpc_ok(&disp, &admin, "run.close", json!({ "run_id": run_id })).await;
         assert_eq!(closed_view.status, RunStatus::Closed);
         assert!(
-            closed_view
-                .sessions
-                .iter()
-                .all(|s| !s.active && !s.parked),
+            closed_view.sessions.iter().all(|s| !s.active && !s.parked),
             "closed run must project zero active or parked sessions: {:?}",
             closed_view.sessions
         );
@@ -1018,15 +1064,17 @@ async fn close_on_live_session_and_stop_with_interrupted_turn_exit_cleanly() {
         let list: Page<RunView> = rpc_ok(&disp, &admin, "run.list", json!({ "all": false })).await;
         let run_id = list.items[0].id.clone();
 
-        let stopped: RunView =
-            rpc_ok(&disp, &admin, "run.stop", json!({ "run_id": run_id })).await;
+        let stopped: RunView = rpc_ok(&disp, &admin, "run.stop", json!({ "run_id": run_id })).await;
         assert_eq!(stopped.status, RunStatus::Stopped);
 
         let start_res = tokio::time::timeout(Duration::from_secs(10), start_handle)
             .await
             .expect("background run.start must exit promptly after run.stop")
             .expect("join start task");
-        assert!(start_res.is_ok(), "background start exited cleanly: {start_res:?}");
+        assert!(
+            start_res.is_ok(),
+            "background start exited cleanly: {start_res:?}"
+        );
 
         let events = engine.events_for_run(&run_id).unwrap();
         let turns_started = events
@@ -1061,7 +1109,10 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         );
     };
     run_git(&secondary_repo, &["init", "-b", "main"]);
-    run_git(&secondary_repo, &["config", "user.email", "test@yunta.invalid"]);
+    run_git(
+        &secondary_repo,
+        &["config", "user.email", "test@yunta.invalid"],
+    );
     run_git(&secondary_repo, &["config", "user.name", "Test"]);
     std::fs::write(secondary_repo.join("README.md"), "secondary\n").unwrap();
     std::fs::write(secondary_repo.join(".yunta/config.yaml"), CONFIG_YAML).unwrap();
@@ -1116,13 +1167,18 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
         .branch
         .clone()
         .expect("secondary run must bind a local branch");
-    assert!(secondary_engine.workspace().local_branch_exists(&sec_branch));
+    assert!(secondary_engine
+        .workspace()
+        .local_branch_exists(&sec_branch));
     let sec_wt = secondary_engine
         .workspace()
         .worktrees_root()
         .join("r")
         .join(&sec_run.id.as_str()[sec_run.id.as_str().len() - 10..]);
-    assert!(sec_wt.is_dir(), "secondary worktree must exist before prune");
+    assert!(
+        sec_wt.is_dir(),
+        "secondary worktree must exist before prune"
+    );
 
     // 2. Primary finished run sharing its branch with a kept `stopped` run -> branch MUST survive.
     let prim_shared_fin: RunView = rpc_ok(&disp, &admin, "run.start", json!(quick_req)).await;
@@ -1146,8 +1202,13 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
             )],
         )
         .unwrap();
-    let kept_stopped: RunView =
-        rpc_ok(&disp, &admin, "run.stop", json!({ "run_id": kept_waiting.id })).await;
+    let kept_stopped: RunView = rpc_ok(
+        &disp,
+        &admin,
+        "run.stop",
+        json!({ "run_id": kept_waiting.id }),
+    )
+    .await;
 
     // 3. Primary finished run whose branch is checked out in a surviving external linked worktree -> MUST survive.
     let prim_checked_out_fin: RunView = rpc_ok(&disp, &admin, "run.start", json!(quick_req)).await;
@@ -1208,7 +1269,9 @@ async fn multi_project_prune_and_shared_or_checked_out_branch_protection() {
 
     assert!(!sec_wt.exists(), "secondary repo worktree must be removed");
     assert!(
-        !secondary_engine.workspace().local_branch_exists(&sec_branch),
+        !secondary_engine
+            .workspace()
+            .local_branch_exists(&sec_branch),
         "secondary repo branch must be deleted"
     );
     assert!(

@@ -446,11 +446,7 @@ impl HermeticGit {
 
     /// Force-deletes a local branch in `repo` when it exists and is not checked out
     /// in the main repository or any linked worktree. Returns `Ok(true)` if removed.
-    pub fn delete_local_branch(
-        &self,
-        repo: &Path,
-        branch: &str,
-    ) -> Result<bool, WorkspaceError> {
+    pub fn delete_local_branch(&self, repo: &Path, branch: &str) -> Result<bool, WorkspaceError> {
         validate_git_rev_arg(branch)?;
         if !self.is_deletable_local_branch(repo, branch) {
             return Ok(false);

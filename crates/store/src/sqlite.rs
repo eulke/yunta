@@ -284,9 +284,8 @@ impl SqliteStore {
     ) -> Result<BTreeSet<Digest>, StoreError> {
         let excluded: BTreeSet<&str> = excluded_runs.iter().map(RunId::as_str).collect();
         let conn = self.lock()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT owner_kind, owner_id, digest FROM object_refs",
-        )?;
+        let mut stmt =
+            conn.prepare_cached("SELECT owner_kind, owner_id, digest FROM object_refs")?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,

@@ -1216,7 +1216,10 @@ mod tests {
         let traversal = wt_root.join("..").join("outside-target");
         assert!(wm.confine_existing_run_tree(&traversal).is_none());
         assert!(!wm.remove_run_tree(&traversal).unwrap());
-        assert!(sentinel.is_file(), "traversal must never delete outside directory");
+        assert!(
+            sentinel.is_file(),
+            "traversal must never delete outside directory"
+        );
 
         // Symlink inside `worktrees_root` pointing outside must be refused.
         #[cfg(unix)]
@@ -1227,7 +1230,10 @@ mod tests {
             std::os::unix::fs::symlink(&outside, &symlink_path).unwrap();
             assert!(wm.confine_existing_run_tree(&symlink_path).is_none());
             assert!(!wm.remove_run_tree(&symlink_path).unwrap());
-            assert!(sentinel.is_file(), "symlink must never delete outside target");
+            assert!(
+                sentinel.is_file(),
+                "symlink must never delete outside target"
+            );
             std::fs::remove_file(&symlink_path).unwrap();
         }
 
@@ -1238,6 +1244,9 @@ mod tests {
         assert!(wm.confine_existing_run_tree(&valid_tree).is_some());
         assert!(wm.remove_run_tree(&valid_tree).unwrap());
         assert!(!valid_tree.exists());
-        assert!(!wt_root.join("r").exists(), "empty parent dir under worktrees_root pruned");
+        assert!(
+            !wt_root.join("r").exists(),
+            "empty parent dir under worktrees_root pruned"
+        );
     }
 }

@@ -3378,7 +3378,9 @@ impl Engine {
                 .filter(|(sid, h)| &h.run_id == run_id || state.active_sessions.contains_key(*sid))
                 .map(|(sid, _)| sid.clone())
                 .collect();
-            keys.into_iter().filter_map(|sid| map.remove(&sid)).collect()
+            keys.into_iter()
+                .filter_map(|sid| map.remove(&sid))
+                .collect()
         };
         for handle in handles {
             // best-effort: interrupt any in-flight provider turn before closing the session.
@@ -3483,7 +3485,11 @@ impl Engine {
                 }
             }
         }
-        raw_paths.insert(wt_root.join("r").join(crate::exec_loop::short_run_id(run_id)));
+        raw_paths.insert(
+            wt_root
+                .join("r")
+                .join(crate::exec_loop::short_run_id(run_id)),
+        );
         raw_paths.insert(wt_root.join(format!("run-{run_id}")));
         raw_paths
             .into_iter()
@@ -3993,9 +3999,10 @@ impl Engine {
             for rid in &plan.candidate_runs {
                 if let Some(branch) = eng.run_branch_name(rid) {
                     if !plan.kept_branches.contains(&branch)
-                        && eng
-                            .workspace
-                            .is_deletable_local_branch_ignoring_worktrees(&branch, &plan.target_trees)
+                        && eng.workspace.is_deletable_local_branch_ignoring_worktrees(
+                            &branch,
+                            &plan.target_trees,
+                        )
                     {
                         plan.target_branches.insert(branch);
                     }

@@ -327,18 +327,23 @@ mod tests {
 
         let seeded = seeded_app();
         let mut run = seeded.runs[0].clone();
-        let mut dec = seeded.plan_review.clone().expect("seeded plan review").decision;
+        let mut dec = seeded
+            .plan_review
+            .clone()
+            .expect("seeded plan review")
+            .decision;
         let run_id = run.id.clone();
         dec.run = run_id.clone();
-        run.decisions.push(yunta_protocol::views::DecisionSummaryView {
-            id: dec.id.clone(),
-            kind: dec.kind,
-            node: dec.node.clone(),
-            open: true,
-            note_count: 0,
-            resolved_option: None,
-            expires_at: None,
-        });
+        run.decisions
+            .push(yunta_protocol::views::DecisionSummaryView {
+                id: dec.id.clone(),
+                kind: dec.kind,
+                node: dec.node.clone(),
+                open: true,
+                note_count: 0,
+                resolved_option: None,
+                expires_at: None,
+            });
 
         // InitialView::Run starts on RunMap and requests Effect::GetRun on bootstrap.
         let mut run_app = YuntaApp::with_initial_view(InitialView::Run(run_id.clone()));
@@ -350,10 +355,7 @@ mod tests {
             .any(|e| matches!(e, Effect::GetRun { run_id: id } if id == &run_id)));
         let _ = run_app.update(surco_core::Input::News(News::RunLoaded(run.clone())));
         assert_eq!(run_app.screen, yunta_ui::app::ScreenId::RunMap);
-        assert_eq!(
-            run_app.active_run.as_ref().map(|r| &r.id),
-            Some(&run_id)
-        );
+        assert_eq!(run_app.active_run.as_ref().map(|r| &r.id), Some(&run_id));
 
         // InitialView::Decide loads the run and automatically opens PlanReview once DecisionLoaded arrives.
         let mut dec_app = YuntaApp::with_initial_view(InitialView::Decide(run_id.clone()));

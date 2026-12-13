@@ -1180,7 +1180,12 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
         AutoOpenTarget::None
     );
     assert_eq!(
-        determine_auto_open_tui(&parse(&["status", "VWXY01", "--follow"]), true, true, clean_env),
+        determine_auto_open_tui(
+            &parse(&["status", "VWXY01", "--follow"]),
+            true,
+            true,
+            clean_env
+        ),
         AutoOpenTarget::None
     );
     assert_eq!(
@@ -1193,7 +1198,12 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
         AutoOpenTarget::None
     );
     assert_eq!(
-        determine_auto_open_tui(&parse(&["decide", "VWXY01", "approve"]), true, true, clean_env),
+        determine_auto_open_tui(
+            &parse(&["decide", "VWXY01", "approve"]),
+            true,
+            true,
+            clean_env
+        ),
         AutoOpenTarget::None
     );
     assert_eq!(
@@ -1207,7 +1217,12 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
     );
     assert_eq!(
         determine_auto_open_tui(
-            &parse(&["decide", "VWXY01", "--decision", "01JABCDEFGHJKMNPQRSTVWXY03"]),
+            &parse(&[
+                "decide",
+                "VWXY01",
+                "--decision",
+                "01JABCDEFGHJKMNPQRSTVWXY03"
+            ]),
             true,
             true,
             clean_env
@@ -1217,7 +1232,8 @@ fn determine_auto_open_tui_respects_tty_env_and_non_interactive_flags() {
 
     // CI, TERM=dumb, and YUNTA_NO_TUI disable auto-open.
     assert_eq!(
-        determine_auto_open_tui(&parse(&[]), true, true, |k| (k == "CI").then(|| "true".into())),
+        determine_auto_open_tui(&parse(&[]), true, true, |k| (k == "CI")
+            .then(|| "true".into())),
         AutoOpenTarget::None
     );
     assert_eq!(

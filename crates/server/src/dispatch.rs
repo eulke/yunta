@@ -32,9 +32,9 @@ use yunta_protocol::methods::{
     KnowledgeSourcesResult, KnowledgeSyncParams, LearningDismissParams, LearningPurgeActorParams,
     LearningPurgeRunParams, LearningSignalsParams, LearningTriggerParams, MergeQueueEnqueueParams,
     MergeQueueEvictParams, MergeQueueItemIdParams, MergeQueueStatusParams, PackParams,
-    PolicySaveParams, ProjectParams, RunActionParams, RunDeleteParams, RunGrantParams,
-    RunIdParams, RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup, ScheduleFireParams,
-    ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
+    PolicySaveParams, ProjectParams, RunActionParams, RunDeleteParams, RunGrantParams, RunIdParams,
+    RunListParams, RunPruneParams, RunRequest, RunResumeParams, RunStatsParams, ScheduleCatchup,
+    ScheduleFireParams, ScheduleFireResult, ScheduleNameParams, ScheduleOverlap, ScheduleSetParams,
     SessionMessageParams, SubscribeParams, SubscribeResult, TokenCreateParams, TokenRevokeParams,
     WebhookNameParams, WebhookSetParams, WorkerAppendEventsParams, WorkerClaimParams,
     WorkerControlStreamParams, WorkerHeartbeatParams, WorkerRegisterParams, WorkerReleaseParams,
@@ -895,7 +895,11 @@ impl Dispatcher {
         )
     }
 
-    fn resolve_run_ref_in_params(&self, method: &str, params: &mut Value) -> Result<(), ProtocolError> {
+    fn resolve_run_ref_in_params(
+        &self,
+        method: &str,
+        params: &mut Value,
+    ) -> Result<(), ProtocolError> {
         if !Self::method_accepts_run_ref(method) {
             return Ok(());
         }
@@ -1164,9 +1168,7 @@ impl Dispatcher {
                     yunta_engine::workflows::WorkflowStore::build_graph(&workflow_name, &wf);
                 if let Some(run) = run_opt {
                     for n in &mut graph.nodes {
-                        if let Some(rn) =
-                            run.route.nodes.iter().find(|r| r.path.as_str() == n.id)
-                        {
+                        if let Some(rn) = run.route.nodes.iter().find(|r| r.path.as_str() == n.id) {
                             n.status = Some(rn.status.clone());
                         }
                     }
