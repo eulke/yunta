@@ -7,9 +7,11 @@
 //! - `connection`: Shared multi-window daemon client (`Unix` + authenticated `WSS` push) with epoch fencing.
 //! - `geometry`: Atomic persistence for window bounds, dock widths, zoom, theme, and session tabs.
 //! - `preview`: Deterministic offline seeded preview dataset used only with `--preview`.
+//! - `syntax`: Tree-sitter multi-language syntax highlighter and unified/split diff engine mapped to `surco-tokens`.
 //! - `terminal`: Embedded `cfg(unix)` worktree PTY terminal (`portable-pty` + `vt100`) and remote/Windows fallback.
-//! - `theme`: Direct `surco-tokens` to GPUI color, typography, shadow, spacing, and ANSI palette mapper.
-//! - `views`: IME `TextInput`, virtualized Agent voice stream + steer composer, Raycast `Cmd+K` switcher, and Layer 2 confirmation sheet.
+//! - `theme`: Direct `surco-tokens` to GPUI color, typography, shadow, spacing, syntax, and ANSI palette mapper.
+//! - `tray`: Main-thread OS system tray (`tray-icon` + `ksni`) and non-destructive [`NotificationService`].
+//! - `views`: IME `TextInput`, virtualized Agent voice stream, Raycast `Cmd+K` switcher, Layer 2 confirmation sheet, 7-place Plan Review & Diff desk, 120fps Workflow Canvas, and on-demand control-plane views.
 //! - `windows`: Focus-first 5-dock main workstation window and true multi-window tear-off manager.
 //! - `workspace`: Shared reactive `DesktopStore` preserving continuity, canonical tear-offs, and confirmation safety gates.
 
@@ -17,12 +19,15 @@ pub mod actions;
 pub mod connection;
 pub mod geometry;
 pub mod preview;
+pub mod syntax;
 pub mod terminal;
 pub mod theme;
+pub mod tray;
 pub mod views;
 pub mod windows;
 pub mod workspace;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +36,7 @@ use gpui::{
     point, px, size, App as GpuiApp, AppContext as _, Bounds, Focusable as _, SharedString,
     TitlebarOptions, WindowBounds, WindowOptions,
 };
+use yunta_domain::id::DecisionId;
 
 pub use actions::{build_app_menus, build_keybindings, PRIMARY_MOD_LABEL};
 pub use connection::{
@@ -40,11 +46,15 @@ pub use geometry::{
     default_geometry_path, load_workspace_geometry, save_workspace_geometry,
     PersistedWorkspaceGeometry, WindowGeometry,
 };
+pub use tray::{
+    NoopNotificationService, NotificationService, OsNotificationService, TrayCommand, TrayHandle,
+};
 pub use windows::{FrameStats, MainWindow, TearOffWindow};
 pub use workspace::{
-    ConfirmationBlockReason, DaemonOption, DesktopStore, EditorTab, FocusedPane, OperationalState,
-    PaletteCommand, PaletteGroup, PaletteItem, PaletteTarget, SessionContinuity, TabKind,
-    TearOffToggleOutcome, WindowOrigin,
+    ConfigScope, ConfirmationBlockReason, DaemonOption, DesktopStore, DiffViewMode, EditorTab,
+    FactorySection, FocusedPane, OperationalState, PaletteCommand, PaletteGroup, PaletteItem,
+    PaletteTarget, PlanPlace, SessionContinuity, TabKind, TearOffToggleOutcome, WindowOrigin,
+    WorkSubtab,
 };
 
 /// Minimum window width enforced by the OS window manager (`728px` Focus Frame floor).
@@ -52,6 +62,9 @@ const WINDOW_MIN_WIDTH_PX: f32 = 728.0;
 
 /// Minimum window height enforced by the OS window manager (`520px`).
 const WINDOW_MIN_HEIGHT_PX: f32 = 520.0;
+
+/// Polling cadence in milliseconds for draining main-thread OS tray events (`150ms`).
+const TRAY_EVENT_POLL_MS: u64 = 150;
 
 /// Environment variable specifying an automatic clean quit timer in milliseconds
 /// for headless Xvfb and live runtime verification gates.
@@ -120,9 +133,6 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
     gpui_platform::application().run(move |cx: &mut GpuiApp| {
         cx.bind_keys(build_keybindings());
         cx.set_menus(build_app_menus());
-        cx.on_action(|_: &actions::QuitApp, cx: &mut GpuiApp| {
-            cx.quit();
-        });
         cx.on_window_closed(|cx: &mut GpuiApp, _window_id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -130,6 +140,14 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
         })
         .detach();
         cx.activate(true);
+
+        // Initialize OS system tray strictly on the GPUI main thread (gracefully returns None on headless CI).
+        let tray_handle = TrayHandle::try_init();
+        let notifier: Arc<dyn NotificationService> = if hold_ms.is_some() {
+            Arc::new(NoopNotificationService)
+        } else {
+            Arc::new(OsNotificationService)
+        };
 
         let store = cx.new(|_| {
             DesktopStore::new(
@@ -139,6 +157,12 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
                 geometry_path,
             )
         });
+        let store_for_app_quit = store.clone();
+        cx.on_action(move |_: &actions::QuitApp, cx: &mut GpuiApp| {
+            store_for_app_quit.read(cx).persist_geometry();
+            cx.quit();
+        });
+        let runtime_for_notify = runtime.clone();
         let connection = cx.new(|cx| DaemonConnection::new(transport, runtime, store.clone(), cx));
 
         let main_geom = persisted.main_window;
@@ -171,13 +195,157 @@ pub fn launch_desktop(config: DesktopConfig, runtime: tokio::runtime::Handle) {
             main_view
         });
 
+        let store_for_loop = store.clone();
+        let conn_for_loop = connection.clone();
         let store_for_quit = store.clone();
+
         cx.spawn(async move |cx: &mut gpui::AsyncApp| match open_task.await {
             Ok(handle) => {
                 if let Some(path) = ready_file {
                     // blocking: tiny readiness marker written once after window creation.
                     if std::fs::write(path, "ready\n").is_err() {}
                 }
+
+                // Keep any main-thread TrayHandle alive and poll pending decisions + OS
+                // notifications independently of tray availability (dispatching blocking
+                // desktop notification RPCs on tokio's blocking pool, never the UI thread).
+                {
+                    let mut tray_opt = tray_handle;
+                    let store_tray = store_for_loop.clone();
+                    let conn_tray = conn_for_loop.clone();
+                    let main_handle = handle;
+                    let notifier_bg = Arc::clone(&notifier);
+                    let rt_bg = runtime_for_notify.clone();
+                    let mut seen_decisions: BTreeSet<DecisionId> = BTreeSet::new();
+                    let mut seeded_daemon_id: Option<String> = None;
+                    cx.spawn(async move |cx: &mut gpui::AsyncApp| loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(TRAY_EVENT_POLL_MS))
+                            .await;
+                        let mut should_break = false;
+                        cx.update(|cx: &mut GpuiApp| {
+                            if cx.windows().is_empty() {
+                                should_break = true;
+                                return;
+                            }
+                            let (
+                                pending_count,
+                                open_list,
+                                daemon_id,
+                                is_loading,
+                                questions_map,
+                            ) = {
+                                let s = store_tray.read(cx);
+                                let open = s.all_open_decisions();
+                                let qmap: Vec<(DecisionId, String)> = open
+                                    .iter()
+                                    .filter_map(|(_, d)| {
+                                        s.loaded_decisions
+                                            .get(&d.id)
+                                            .map(|ld| (d.id.clone(), ld.question.clone()))
+                                    })
+                                    .collect();
+                                (
+                                    s.pending_decision_count(),
+                                    open,
+                                    s.active_daemon.id.clone(),
+                                    matches!(s.operational_state, OperationalState::Loading),
+                                    qmap,
+                                )
+                            };
+
+                            if let Some(ref mut tray) = tray_opt {
+                                tray.update_pending(pending_count);
+                            }
+
+                            let live_ids: BTreeSet<DecisionId> =
+                                open_list.iter().map(|(_, d)| d.id.clone()).collect();
+                            if !is_loading {
+                                if seeded_daemon_id.as_deref() != Some(daemon_id.as_str()) {
+                                    // Seed pre-existing decisions on initial connect or daemon switch
+                                    // so startup never spams notifications for already-open decisions.
+                                    seen_decisions = live_ids;
+                                    seeded_daemon_id = Some(daemon_id);
+                                } else {
+                                    seen_decisions.retain(|id| live_ids.contains(id));
+                                    for (run_id, dec) in &open_list {
+                                        if seen_decisions.insert(dec.id.clone()) {
+                                            let notifier_task = Arc::clone(&notifier_bg);
+                                            let run_short = run_id.short_id().to_string();
+                                            let node_name = dec.node.to_string();
+                                            let body = questions_map
+                                                .iter()
+                                                .find(|(id, _)| id == &dec.id)
+                                                .map(|(_, q)| q.clone())
+                                                .filter(|q| !q.trim().is_empty())
+                                                .unwrap_or_else(|| {
+                                                    "Decision waiting for Layer 2 confirmation in Yunta."
+                                                        .to_string()
+                                                });
+                                            rt_bg.spawn_blocking(move || {
+                                                // best-effort: OS desktop notification is advisory only.
+                                                let _ = notifier_task.notify_decision_waiting(
+                                                    &run_short,
+                                                    &node_name,
+                                                    &body,
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(ref mut tray) = tray_opt {
+                                for cmd in tray.drain_commands() {
+                                    match cmd {
+                                        TrayCommand::ShowMainWindow => {
+                                            cx.activate(true);
+                                            // best-effort: main window may be closing.
+                                            let _ = main_handle.update(cx, |_, window, _| {
+                                                window.activate_window();
+                                            });
+                                        }
+                                        TrayCommand::OpenPendingDecisions => {
+                                            cx.activate(true);
+                                            if let Some((rid, dec)) = open_list.first().cloned() {
+                                                store_tray.update(cx, |s, cx| {
+                                                    s.open_decision_tab(&rid, &dec.id);
+                                                    cx.notify();
+                                                });
+                                                conn_tray.update(cx, |c, cx| {
+                                                    c.watch_run(rid.clone(), cx);
+                                                    c.load_decision(rid, dec.id, cx);
+                                                });
+                                            }
+                                            // best-effort: bring main window to front for Layer 2 review.
+                                            let _ = main_handle.update(cx, |_, window, _| {
+                                                window.activate_window();
+                                            });
+                                        }
+                                        TrayCommand::OpenPalette => {
+                                            cx.activate(true);
+                                            // best-effort: open Cmd+K continuity switcher on main window.
+                                            let _ = main_handle.update(cx, |view, window, cx| {
+                                                window.activate_window();
+                                                view.open_palette(window, cx);
+                                            });
+                                        }
+                                        TrayCommand::QuitApp => {
+                                            store_tray.read(cx).persist_geometry();
+                                            cx.quit();
+                                            should_break = true;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        if should_break {
+                            break;
+                        }
+                    })
+                    .detach();
+                }
+
                 if let Some(ms) = hold_ms {
                     cx.background_executor()
                         .timer(Duration::from_millis(ms))

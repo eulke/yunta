@@ -22,7 +22,8 @@ use crate::connection::DaemonConnection;
 use crate::theme::mono_font_family;
 use crate::views::text_input::{TextInput, TextInputEvent};
 use crate::workspace::{
-    ConfirmationBlockReason, DesktopStore, WindowOrigin, CONFIRMATION_ARM_LOCK_MS,
+    ConfirmationBlockReason, DesktopStore, OperationalState, PlanPlace, WindowOrigin,
+    CONFIRMATION_ARM_LOCK_MS,
 };
 
 /// Confirmation sheet width in logical pixels (`520px`).
@@ -36,6 +37,7 @@ pub struct ConfirmationSheet {
     dialog_focus: FocusHandle,
     adjustment_input: Entity<TextInput>,
     lock_timer_armed_at: Option<Instant>,
+    last_block_reason: Option<ConfirmationBlockReason>,
     _lock_timer_task: Option<gpui::Task<()>>,
 }
 
@@ -88,6 +90,7 @@ impl ConfirmationSheet {
             });
             if arm_at.is_none() {
                 this.lock_timer_armed_at = None;
+                this.last_block_reason = None;
                 this._lock_timer_task = None;
             }
             cx.notify();
@@ -100,6 +103,7 @@ impl ConfirmationSheet {
             dialog_focus: cx.focus_handle(),
             adjustment_input,
             lock_timer_armed_at: None,
+            last_block_reason: None,
             _lock_timer_task: None,
         }
     }
@@ -128,10 +132,16 @@ impl ConfirmationSheet {
         let now = Instant::now();
         let arm = {
             let store = self.store.read(cx);
-            store
-                .can_submit_confirmation(self.origin, dialog_focused, is_repeat, now)?
-                .clone()
+            match store.can_submit_confirmation(self.origin, dialog_focused, is_repeat, now) {
+                Ok(a) => a.clone(),
+                Err(reason) => {
+                    self.last_block_reason = Some(reason);
+                    cx.notify();
+                    return Err(reason);
+                }
+            }
         };
+        self.last_block_reason = None;
 
         let marked = self.store.update(cx, |s, cx| {
             let ok = s.begin_submit_confirmation();
@@ -139,21 +149,17 @@ impl ConfirmationSheet {
             ok
         });
         if !marked {
+            self.last_block_reason = Some(ConfirmationBlockReason::AlreadySubmitting);
+            cx.notify();
             return Err(ConfirmationBlockReason::AlreadySubmitting);
         }
 
+        // Send only answers belonging to this decision's declared questions so prior
+        // decision answers in the same run never cause `unknown_question` server errors.
         let answers: BTreeMap<String, serde_json::Value> = self
             .store
             .read(cx)
-            .sessions
-            .get(arm.run_id.as_str())
-            .map(|s| {
-                s.question_answers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .answers_for_decision(&arm.run_id, &arm.decision_id);
         let text = if arm.adjustment_text.trim().is_empty() {
             None
         } else {
@@ -203,12 +209,33 @@ impl ConfirmationSheet {
 
 impl Render for ConfirmationSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (theme, arm_opt, daemon_label) = {
+        let (theme, arm_opt, daemon_label, is_readonly, dec_open, unanswered_req, proof_files) = {
             let s = self.store.read(cx);
+            let arm = s.armed_confirmation.clone();
+            let (dec_open, unanswered, proofs) = arm
+                .as_ref()
+                .map(|a| {
+                    let dec = s.loaded_decisions.get(&a.decision_id);
+                    let open = dec.is_none_or(|d| d.open);
+                    let req = if s.option_requires_questions(&a.decision_id, &a.option) {
+                        s.unanswered_required_questions(&a.run_id, &a.decision_id)
+                    } else {
+                        Vec::new()
+                    };
+                    let pfiles: std::collections::BTreeSet<String> = dec
+                        .map(|d| d.proof_files.keys().cloned().collect())
+                        .unwrap_or_default();
+                    (open, req, pfiles)
+                })
+                .unwrap_or((true, Vec::new(), std::collections::BTreeSet::new()));
             (
                 s.theme,
-                s.armed_confirmation.clone(),
+                arm,
                 s.active_daemon.label.clone(),
+                matches!(s.operational_state, OperationalState::ReadOnly(_)),
+                dec_open,
+                unanswered,
+                proofs,
             )
         };
         let Some(arm) = arm_opt.filter(|a| a.source_window == self.origin) else {
@@ -230,7 +257,10 @@ impl Render for ConfirmationSheet {
 
         let dialog_focused = self.is_dialog_focused(window, cx);
         let can_confirm = !arm.submitting
+            && !is_readonly
+            && dec_open
             && lock_remaining.is_zero()
+            && unanswered_req.is_empty()
             && (arm.unopened_places.is_empty() || arm.unopened_acknowledged);
 
         let store_ack = self.store.clone();
@@ -238,9 +268,55 @@ impl Render for ConfirmationSheet {
         let origin_for_jump = self.origin;
         let run_for_jump = arm.run_id.clone();
         let dec_for_jump = arm.decision_id.clone();
+        let store_q_jump = self.store.clone();
+        let unanswered_row = (!unanswered_req.is_empty()).then(|| {
+            let req_list = unanswered_req.join(", ");
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .py(px(6.0))
+                .child(
+                    div()
+                        .text_size(theme.scaled(12.0))
+                        .text_color(theme.tone_warning_fg())
+                        .child(SharedString::from(format!(
+                            "Required questions unanswered: {req_list}"
+                        ))),
+                )
+                .child(
+                    div()
+                        .id("confirm-jump-questions")
+                        .cursor_pointer()
+                        .text_size(theme.scaled(12.0))
+                        .text_color(theme.tone_accent_fg())
+                        .child("Answer now ->")
+                        .on_click(move |_, _, cx| {
+                            store_q_jump.update(cx, |s, cx| {
+                                s.disarm_confirmation();
+                                s.pending_plan_jump =
+                                    Some((origin_for_jump, PlanPlace::Questions, None));
+                                cx.notify();
+                            });
+                        }),
+                )
+        });
+        let block_notice = self.last_block_reason.map(|reason| {
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(theme.radius(surco_tokens::RadiusStep::Xs))
+                .bg(theme.tone_danger_bg())
+                .text_size(theme.scaled(11.5))
+                .text_color(theme.tone_danger_fg())
+                .child(reason.message())
+        });
         let unopened_rows = (!arm.unopened_places.is_empty()).then(|| {
             let list = arm.unopened_places.join(", ");
             let first = arm.unopened_places.first().cloned().unwrap_or_default();
+            let first_is_proof = proof_files.contains(&first);
             let store_jump = self.store.clone();
             div()
                 .flex()
@@ -272,17 +348,20 @@ impl Render for ConfirmationSheet {
                                 .on_click(move |_, _, cx| {
                                     store_jump.update(cx, |s, cx| {
                                         s.disarm_confirmation();
-                                        if first == "summary" {
-                                            if origin_for_jump == WindowOrigin::Main {
-                                                s.open_decision_tab(&run_for_jump, &dec_for_jump);
-                                            }
-                                            s.mark_place_opened("summary");
-                                        } else {
-                                            if origin_for_jump == WindowOrigin::Main {
-                                                s.open_file_tab(first.clone(), Some(1));
-                                            }
-                                            s.mark_place_opened(first.clone());
+                                        if origin_for_jump == WindowOrigin::Main {
+                                            s.open_decision_tab(&run_for_jump, &dec_for_jump);
                                         }
+                                        let (target_place, target_file) = if first == "summary" {
+                                            (PlanPlace::Summary, None)
+                                        } else if first_is_proof {
+                                            (PlanPlace::Proof, Some(first.clone()))
+                                        } else {
+                                            (PlanPlace::Diff, Some(first.clone()))
+                                        };
+                                        // Navigate the originating window directly to the unopened place;
+                                        // PlanReviewView marks it opened only once actually displayed.
+                                        s.pending_plan_jump =
+                                            Some((origin_for_jump, target_place, target_file));
                                         cx.notify();
                                     });
                                 }),
@@ -407,6 +486,8 @@ impl Render for ConfirmationSheet {
                                     ))),
                             )
                             .children(unopened_rows)
+                            .children(unanswered_row)
+                            .children(block_notice)
                             .when(arm.option.as_str() == "adjust", |col| {
                                 col.child(
                                     div()

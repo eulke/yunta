@@ -7,29 +7,51 @@
 use std::collections::BTreeMap;
 
 use yunta_domain::document::{
-    FindingSeverity, Part, Passage, PlanChoice, QuestionItem, QuestionType, QuestionsDocument,
-    TaskChange, TaskCriterion, TaskItem, TasksDocument, TokenTotals,
+    FindingSeverity, PackManifest, Part, Passage, PlanChoice, QuestionItem, QuestionType,
+    QuestionsDocument, TaskChange, TaskCriterion, TaskItem, TasksDocument, TokenTotals,
 };
 use yunta_domain::event::{DecisionKind, RunStatus};
-use yunta_domain::id::{DecisionId, NodePath, OptionId, RunId, SessionId, TaskId};
+use yunta_domain::id::{DecisionId, Digest, NodePath, OptionId, RunId, SessionId, TaskId};
+use yunta_domain::initiative::{
+    InitiativeStageRuntime, InitiativeStageStatus, InitiativeState, InitiativeView,
+};
+use yunta_domain::knowledge::{KnowledgeMode, KnowledgeSourceKind, KnowledgeSourceSpec};
+use yunta_domain::learning::{LearningProposal, LearningProposalStatus};
+use yunta_domain::merge_queue::{MergeQueueItem, MergeQueueItemState, MergeQueueMode};
+use yunta_domain::metrics::{
+    EconomicsMetrics, FlowMetrics, HarnessHealthMetrics, MetricsSummaryView, QualityReworkMetrics,
+};
+use yunta_protocol::methods::MergeQueueStatusView;
 use yunta_protocol::views::{
-    BaseCriterionView, DecisionMenuEntry, DecisionSummaryView, DecisionView, DocumentDelivererView,
-    FindingView, NodeRouteView, NoteDestination, NoteState, NoteView, PartDiffState,
-    RecommendationView, RoundComparisonView, RouteView, RunView, SessionView, TaskView, TreeView,
-    UsageView, WorkflowPlace, WorkflowSummaryView,
+    BaseCriterionView, ConfigSourceView, DecisionMenuEntry, DecisionSummaryView, DecisionView,
+    DocumentDelivererView, FindingView, NodeRouteView, NoteDestination, NoteState, NoteView,
+    PackSummary, PartDiffState, ProviderStatusView, RecommendationView, RoundComparisonView,
+    RouteView, RunView, SessionView, TaskView, TreeView, UsageView, WorkflowPlace,
+    WorkflowSourceView, WorkflowSummaryView,
 };
 
-use crate::workspace::{ProjectEntry, VoiceEntry, WorktreeFileEntry, WorktreeFileStatus};
+use crate::workspace::{
+    ConfigScope, ProjectEntry, VoiceEntry, WorktreeFileEntry, WorktreeFileStatus,
+};
 
 /// Complete offline preview bundle populated when `--preview` is active.
 pub struct PreviewDataset {
     pub projects: Vec<ProjectEntry>,
     pub runs: Vec<RunView>,
     pub workflows: Vec<WorkflowSummaryView>,
+    pub workflow_sources: Vec<WorkflowSourceView>,
+    pub config_sources: BTreeMap<ConfigScope, ConfigSourceView>,
     pub decisions: BTreeMap<DecisionId, DecisionView>,
     pub voice: BTreeMap<RunId, Vec<VoiceEntry>>,
     pub files: BTreeMap<String, Vec<WorktreeFileEntry>>,
     pub file_contents: BTreeMap<String, String>,
+    pub metrics_summary: MetricsSummaryView,
+    pub knowledge_sources: Vec<KnowledgeSourceSpec>,
+    pub learning_proposals: Vec<LearningProposal>,
+    pub merge_queue: MergeQueueStatusView,
+    pub initiatives: Vec<InitiativeView>,
+    pub packs: Vec<PackSummary>,
+    pub providers: Vec<ProviderStatusView>,
 }
 
 /// Builds the deterministic offline preview dataset.
@@ -314,6 +336,7 @@ pub fn build_preview_dataset() -> PreviewDataset {
 
     let q_backoff = TaskId::parse("backoff-cap").unwrap_or_else(|_| TaskId::example());
     let q_metric = TaskId::parse("emit-504-metric").unwrap_or_else(|_| TaskId::example());
+    let q_header = TaskId::parse("retry-after-note").unwrap_or_else(|_| TaskId::example());
     let questions_doc = QuestionsDocument {
         questions: vec![
             QuestionItem {
@@ -331,6 +354,14 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 values: Vec::new(),
                 required: false,
                 assumes: Some("true".to_string()),
+            },
+            QuestionItem {
+                id: q_header,
+                text: "Optional HTTP Retry-After header handling guidance:".to_string(),
+                kind: QuestionType::Text,
+                values: Vec::new(),
+                required: false,
+                assumes: None,
             },
         ],
     };
@@ -356,6 +387,50 @@ pub fn build_preview_dataset() -> PreviewDataset {
     let mut part_changes = BTreeMap::new();
     part_changes.insert("task:webhook-dedupe".to_string(), PartDiffState::Changed);
     part_changes.insert("summary".to_string(), PartDiffState::Stands);
+
+    let mut diff_files = BTreeMap::new();
+    diff_files.insert(
+        "src/retry.rs".to_string(),
+        vec![
+            (0, "@@ -1,7 +1,9 @@".to_string()),
+            (1, " use std::time::Duration;".to_string()),
+            (2, "".to_string()),
+            (3, "-pub const MAX_BACKOFF_SECS: u64 = 120;".to_string()),
+            (
+                3,
+                "+/// Upper retry backoff bound (30s) aligned with checkout SLA.".to_string(),
+            ),
+            (4, "+pub const MAX_BACKOFF_SECS: u64 = 30;".to_string()),
+            (5, "".to_string()),
+            (
+                6,
+                " pub fn next_backoff(attempt: u32) -> Duration {".to_string(),
+            ),
+            (7, "-    let raw = 1u64 << attempt;".to_string()),
+            (
+                7,
+                "+    let raw = 2u64.saturating_pow(attempt);".to_string(),
+            ),
+            (
+                8,
+                "     Duration::from_secs(raw.min(MAX_BACKOFF_SECS))".to_string(),
+            ),
+            (9, " }".to_string()),
+        ],
+    );
+    diff_files.insert(
+        "src/webhooks.rs".to_string(),
+        vec![
+            (0, "@@ -1,3 +1,6 @@".to_string()),
+            (1, " pub fn record_event_once(store: &mut EventStore, stripe_event_id: &str) -> bool {".to_string()),
+            (
+                2,
+                "+    if stripe_event_id.trim().is_empty() { return false; }".to_string(),
+            ),
+            (3, "     store.insert_unique_event(stripe_event_id)".to_string()),
+            (4, " }".to_string()),
+        ],
+    );
 
     let decision_view = DecisionView {
         id: dec_plan.clone(),
@@ -418,8 +493,16 @@ pub fn build_preview_dataset() -> PreviewDataset {
             proof_files: vec!["tests/retry_backoff.rs".to_string()],
         }],
         proof_files,
-        diff_files: BTreeMap::new(),
-        findings: Vec::new(),
+        diff_files,
+        findings: vec![FindingView {
+            id: "finding-retry-429".to_string(),
+            severity: FindingSeverity::Major,
+            location: Some("src/retry.rs:7".to_string()),
+            summary: "Verify HTTP 429 Retry-After header respects the 30s ceiling.".to_string(),
+            settled: false,
+            proposed_criterion: Some("cargo test -p payments retry_429_cap".to_string()),
+            answer: None,
+        }],
         notes: vec![NoteView {
             index: 1,
             author: "operator".to_string(),
@@ -537,6 +620,218 @@ pub fn build_preview_dataset() -> PreviewDataset {
         "#[test]\nfn backoff_clamps_without_overflow() {\n    assert_eq!(next_backoff(0).as_secs(), 1);\n    assert_eq!(next_backoff(64).as_secs(), 30);\n}\n".to_string(),
     );
 
+    let sample_workflow_yaml = "\
+# Fragua engineering workflow with human plan gate
+version: 1
+description: Plan, gate review, task implementation, and independent verification.
+defaults:
+  runner: builder
+  on_failure: { \"*\": ask }
+nodes:
+  # Draft implementation plan and criteria
+  plan:
+    kind: agent
+    prompt: Read the request and draft a concrete implementation plan with criteria.
+    outputs: { tasks: tasks }
+  # Human review gate before code changes
+  plan-gate:
+    kind: gate
+    after: [plan]
+    message: Approve the implementation plan before writing code?
+    shows: [nodes.plan.tasks]
+    options:
+      - { id: approve, label: Approve & Proceed, to: implement }
+      - { id: adjust, label: Request Adjustment, to: plan, max: 3 }
+  # Execute approved tasks with pre-written proofs
+  implement:
+    kind: tasks
+    after: [plan-gate]
+    plan: nodes.plan.tasks
+    prompt: Execute each approved task with its proofs.
+  # Independent verification suite
+  verify:
+    kind: command
+    after: [implement]
+    run: test
+    invariant: true
+";
+
+    let mut config_sources = BTreeMap::new();
+    config_sources.insert(
+        ConfigScope::Person,
+        ConfigSourceView {
+            scope: "person".to_string(),
+            source: "# Personal workstation defaults\ndefault_runner: claude\n".to_string(),
+            revision: Some("rev-person-preview".to_string()),
+        },
+    );
+    config_sources.insert(
+        ConfigScope::Project,
+        ConfigSourceView {
+            scope: "project".to_string(),
+            source: "# Project repository policy\nlimits:\n  max_tokens_per_run: 1000000\n  session_idle: 15m\n".to_string(),
+            revision: Some("rev-project-preview".to_string()),
+        },
+    );
+    config_sources.insert(
+        ConfigScope::Organization,
+        ConfigSourceView {
+            scope: "org".to_string(),
+            source: "# Read-only organization ceilings (signed policy bundle)\norg_policy:\n  require_sandbox: true\n  max_adoption_level: 2\n".to_string(),
+            revision: Some("rev-org-preview".to_string()),
+        },
+    );
+
+    let metrics_summary = MetricsSummaryView {
+        flow: Some(FlowMetrics {
+            total_runs: 42,
+            running_runs: 2,
+            waiting_runs: 1,
+            finished_runs: 39,
+            delivered_runs: 36,
+            median_duration_ms: 485_000,
+        }),
+        quality_rework: Some(QualityReworkMetrics {
+            total_reroutes: 6,
+            open_findings: 2,
+            quarantined_flaky_tests: 1,
+            clean_delivery_rate_bps: 8_570,
+        }),
+        harness_health: Some(HarnessHealthMetrics {
+            confined_runs: 42,
+            untrusted_gated_runs: 5,
+            policy_refusals: 1,
+            engine_faults: 0,
+        }),
+        economics: Some(EconomicsMetrics {
+            total_weighted_tokens: 4_820_000,
+            total_cache_read_tokens: 3_615_000,
+            avg_weighted_tokens_per_run: 114_760,
+            estimated_cost_cents: 1_940,
+        }),
+    };
+
+    let knowledge_sources = vec![
+        KnowledgeSourceSpec {
+            source_id: "org-security-handbook".to_string(),
+            kind: KnowledgeSourceKind::Git,
+            location: "https://github.com/acme/security-standards.git".to_string(),
+            git_ref: Some("main".to_string()),
+            precedence: 950,
+            mode: KnowledgeMode::Inject,
+            required: true,
+            allowed_projects: vec!["*".to_string()],
+            allowed_groups: Vec::new(),
+            pinned_sha: Some("9f82c1a".to_string()),
+        },
+        KnowledgeSourceSpec {
+            source_id: "payments-runbooks".to_string(),
+            kind: KnowledgeSourceKind::Local,
+            location: "docs/runbooks".to_string(),
+            git_ref: None,
+            precedence: 300,
+            mode: KnowledgeMode::OnDemand,
+            required: false,
+            allowed_projects: vec!["payments-api".to_string()],
+            allowed_groups: Vec::new(),
+            pinned_sha: None,
+        },
+    ];
+
+    let learning_proposals = vec![LearningProposal {
+        proposal_id: "prop-retry-cap".to_string(),
+        cluster_key: "retry-backoff-ceiling".to_string(),
+        target_source_id: "payments-runbooks".to_string(),
+        target_path: "docs/runbooks/retries.md".to_string(),
+        title: "Document 30s payment retry backoff ceiling".to_string(),
+        summary: "Three plan reviews flagged retry overflow and 30s checkout SLA ceiling."
+            .to_string(),
+        status: LearningProposalStatus::DraftPrOpen,
+        pr_number: Some(418),
+        pr_url: Some("https://github.com/acme/payments-api/pull/418".to_string()),
+        cooldown_until_ms: None,
+        requires_human_judge_review: false,
+        created_at_ms: 1_734_000_000_000,
+    }];
+
+    let merge_queue = MergeQueueStatusView {
+        mode: MergeQueueMode::PrApiStrict,
+        paused: false,
+        items: vec![MergeQueueItem {
+            item_id: "mq-412".to_string(),
+            project_id: "payments-api".to_string(),
+            pr_number: 412,
+            run_id: run_api.as_str().to_string(),
+            branch_name: "yunta/rate-limit-metrics".to_string(),
+            target_branch: "main".to_string(),
+            pr_head_sha: "7c41d0e89a12".to_string(),
+            parent_receipt: Digest::of_bytes(b"preview-receipt"),
+            rejudgment_receipt: None,
+            state: MergeQueueItemState::Rejudging,
+            repair_count: 0,
+            requires_human_reapproval: false,
+            human_approved_sha: None,
+            merge_sha: None,
+            eviction_reason: None,
+            updated_at_ms: 1_734_000_000_000,
+        }],
+    };
+
+    let initiatives = vec![InitiativeView {
+        id: "q4-payment-resilience".to_string(),
+        description: "Roll out bounded retry policies and webhook deduplication across services."
+            .to_string(),
+        state: InitiativeState::Running,
+        stages: vec![
+            InitiativeStageRuntime {
+                id: "payments-core".to_string(),
+                project_id: "payments-api".to_string(),
+                workflow: "fragua".to_string(),
+                status: InitiativeStageStatus::Running,
+                run_id: Some(run_pay.as_str().to_string()),
+                pr_url: None,
+                head_sha: None,
+                merge_sha: None,
+            },
+            InitiativeStageRuntime {
+                id: "edge-gateway".to_string(),
+                project_id: "auth-svc".to_string(),
+                workflow: "fragua".to_string(),
+                status: InitiativeStageStatus::Pending,
+                run_id: None,
+                pr_url: None,
+                head_sha: None,
+                merge_sha: None,
+            },
+        ],
+        updated_at_ms: 1_734_000_000_000,
+    }];
+
+    let packs = vec![PackSummary {
+        name: "fragua".to_string(),
+        publisher: "yunta".to_string(),
+        version: "1.0.0".to_string(),
+        source: "bundled".to_string(),
+        manifest: PackManifest::example(),
+    }];
+
+    let providers = vec![
+        ProviderStatusView {
+            id: "claude".to_string(),
+            binary: "claude".to_string(),
+            available: true,
+            hosts: vec!["api.anthropic.com".to_string()],
+            loopback_ipc: false,
+        },
+        ProviderStatusView {
+            id: "codex".to_string(),
+            binary: "codex".to_string(),
+            available: true,
+            hosts: vec!["api.openai.com".to_string()],
+            loopback_ipc: true,
+        },
+    ];
+
     PreviewDataset {
         projects: vec![
             ProjectEntry {
@@ -556,9 +851,28 @@ pub fn build_preview_dataset() -> PreviewDataset {
                 .to_string(),
             node_count: 4,
         }],
+        workflow_sources: vec![WorkflowSourceView {
+            name: "fragua".to_string(),
+            place: WorkflowPlace::Project,
+            source: sample_workflow_yaml.to_string(),
+            revision: "rev-fragua-preview".to_string(),
+            inputs: vec!["request".to_string()],
+            gates: BTreeMap::from([(
+                "plan-gate".to_string(),
+                vec!["approve".to_string(), "adjust".to_string()],
+            )]),
+        }],
+        config_sources,
         decisions,
         voice,
         files,
         file_contents,
+        metrics_summary,
+        knowledge_sources,
+        learning_proposals,
+        merge_queue,
+        initiatives,
+        packs,
+        providers,
     }
 }

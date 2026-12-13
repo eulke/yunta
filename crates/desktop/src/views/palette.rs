@@ -168,6 +168,16 @@ impl PaletteOverlay {
                     c.load_decision(run_id, decision_id, cx);
                 });
             }
+            PaletteTarget::OpenFactoryView(section) => {
+                self.store.update(cx, |s, cx| {
+                    s.open_factory_tab(section);
+                    s.palette_open = false;
+                    s.palette_actions_open = false;
+                    cx.notify();
+                });
+                self.connection
+                    .update(cx, |c, cx| c.hydrate_factory_section(section, cx));
+            }
             PaletteTarget::OpenFile(path) => {
                 self.store.update(cx, |s, cx| {
                     s.open_file_tab(path, Some(1));
@@ -177,12 +187,17 @@ impl PaletteOverlay {
                 });
             }
             PaletteTarget::OpenWorkflow(name) => {
+                let needs_load = !self.store.read(cx).workflow_editors.contains_key(&name);
                 self.store.update(cx, |s, cx| {
-                    s.open_workflow_tab(name);
+                    s.open_workflow_tab(name.clone());
                     s.palette_open = false;
                     s.palette_actions_open = false;
                     cx.notify();
                 });
+                if needs_load {
+                    self.connection
+                        .update(cx, |c, cx| c.load_workflow_source(name, cx));
+                }
             }
             PaletteTarget::RunCommand(cmd) => {
                 self.store.update(cx, |s, cx| {
