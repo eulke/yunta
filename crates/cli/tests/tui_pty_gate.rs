@@ -785,10 +785,16 @@ fi
             });
 
             // Press Ctrl+Z (\x1a): yunta pauses reader, leaves alt screen, restores cooked termios,
-            // and stops via SIGTSTP returning foreground control to the parent shell.
+            // and stops via synchronous `raise(SIGTSTP)` returning foreground control to the parent shell.
+            // Wait explicitly for the shell's `Stopped` notice AND a fresh prompt AFTER it (not the
+            // stale pre-launch prompt on the main screen).
             pty.send(b"\x1a");
             pty.wait_for("suspended back to parent shell prompt", |scr| {
-                !scr.alternate_screen() && scr.contents().contains("YUNTA_SH>")
+                !scr.alternate_screen()
+                    && scr
+                        .contents()
+                        .split_once("Stopped")
+                        .is_some_and(|(_, after)| after.contains("YUNTA_SH>"))
             });
 
             // Verify parent shell owns cooked TTY cleanly while yunta is suspended.
@@ -798,15 +804,17 @@ fi
             });
 
             // Resume with real shell `fg` (SIGCONT) -> yunta re-enters alt screen and repaints!
+            let prompts_before_fg = pty.screen_text().matches("YUNTA_SH>").count();
             pty.send(b"fg\r");
             pty.wait_for("re-entered alternate screen after fg/SIGCONT", |scr| {
                 scr.alternate_screen() && scr.contents().contains("gated")
             });
 
-            // Quit yunta cleanly (`q`) -> returns to shell -> exit shell cleanly (`exit 0`).
+            // Quit yunta cleanly (`q`) -> wait for a brand-new shell prompt -> exit shell cleanly (`exit 0`).
             pty.send(b"q");
             pty.wait_for("yunta exited back to parent shell", |scr| {
-                !scr.alternate_screen() && scr.contents().contains("YUNTA_SH>")
+                !scr.alternate_screen()
+                    && scr.contents().matches("YUNTA_SH>").count() > prompts_before_fg
             });
             pty.send(b"exit 0\r");
             pty.wait_exit_ok();

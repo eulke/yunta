@@ -817,16 +817,31 @@ fn run_pending_editor<T: TuiTransport + 'static>(
     Ok(true)
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn suspend_and_recover(
     terminal: &mut Terminal<SurcoTtyBackend<&mut RawTerminal>>,
     reader: &Reader,
     app: &mut TuiApp,
 ) -> Result<(), TuiError> {
-    match terminal
+    #[cfg(unix)]
+    let res = terminal
         .backend_mut()
         .sink_mut()
-        .suspend_with_reader(Some(reader))
-    {
+        .with_released_terminal(Some(reader), || {
+            // Use `raise(SIGTSTP)` (thread-directed `pthread_kill`/`tgkill`) rather than
+            // process-directed `kill(getpid(), SIGTSTP)` so a multi-threaded Linux process
+            // cannot return from the syscall and race into `reenter()` before `SIGTSTP`
+            // stops all threads.
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGTSTP).map_err(io::Error::from)
+        })
+        .and_then(|inner| inner);
+    #[cfg(not(unix))]
+    let res: io::Result<()> = Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "shell suspend is only supported on Unix terminals",
+    ));
+
+    match res {
         Ok(()) => {
             if let Ok(sz) = terminal.size() {
                 app.on_resize(sz.width, sz.height);
