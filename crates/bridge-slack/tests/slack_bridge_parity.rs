@@ -1082,6 +1082,48 @@ async fn slack_bridge_http_server_verifies_v0_signature_posts_block_kit_and_hand
         Some("slack-bridge-relay")
     );
 
+    // 7. Project-scoped token for another project MUST be refused 403 on `/internal/opened-places`
+    //    even AFTER the decision is resolved (fail-closed scope enforcement).
+    let other_proj_tok = disp
+        .tokens()
+        .create(&TokenCreateParams {
+            name: "other-project-viewer".into(),
+            role: Role::Viewer,
+            project: Some("other-project".into()),
+            purpose: TokenPurpose::Service,
+            expires_at_ms: None,
+        })
+        .unwrap()
+        .token;
+    let cross_proj_get = http
+        .get(format!(
+            "http://{remote_endpoint}/internal/opened-places?decision_id={dec_id_from_btn}"
+        ))
+        .header("authorization", format!("Bearer {other_proj_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_proj_get.status().as_u16(),
+        403,
+        "project-scoped token must not read opened_places for a resolved decision in another project"
+    );
+    let cross_proj_post = http
+        .post(format!("http://{remote_endpoint}/internal/opened-places"))
+        .header("authorization", format!("Bearer {other_proj_tok}"))
+        .json(&serde_json::json!({
+            "decision_id": dec_id_from_btn,
+            "place": "overview",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_proj_post.status().as_u16(),
+        403,
+        "project-scoped token must not write opened_places for a resolved decision in another project"
+    );
+
     bridge_srv.stop().await;
     slack_task.abort();
     remote.stop().await;

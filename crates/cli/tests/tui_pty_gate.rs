@@ -80,6 +80,19 @@ nodes:
         max: 2
 ";
 
+    /// Inspects `ICANON|ECHO` directly on the PTY master fd (`tcgetattr` on the
+    /// controlling master). Unlike reopening the slave path (which resets termios to
+    /// cooked defaults on macOS once the child closes the slave) or holding a slave fd
+    /// (which macOS revokes with `ENOTTY` when the session leader exits), the master fd
+    /// preserves the child's exact final termios state across exit on both macOS and Linux.
+    fn is_cooked_master_termios(master: &dyn MasterPty) -> bool {
+        let t = master
+            .get_termios()
+            .expect("inspect termios directly on PTY master fd");
+        let bits = t.local_flags.bits();
+        (bits & nix::libc::ICANON) != 0 && (bits & nix::libc::ECHO) != 0
+    }
+
     struct LivePtyHarness {
         master: Box<dyn MasterPty + Send>,
         writer: Box<dyn Write + Send>,
@@ -221,17 +234,13 @@ nodes:
         }
 
         fn assert_cooked_termios_restored(&self) {
-            let tty_path = self
+            let t = self
                 .master
-                .tty_name()
-                .expect("PTY master must report slave tty path for termios verification");
-            let file = std::fs::File::open(&tty_path).expect("open PTY slave for termios check");
-            let t = nix::sys::termios::tcgetattr(&file)
-                .expect("inspect termios on PTY slave after exit");
+                .get_termios()
+                .expect("inspect termios on PTY master fd after exit");
+            let bits = t.local_flags.bits();
             assert!(
-                t.local_flags
-                    .contains(nix::sys::termios::LocalFlags::ICANON)
-                    && t.local_flags.contains(nix::sys::termios::LocalFlags::ECHO),
+                (bits & nix::libc::ICANON) != 0 && (bits & nix::libc::ECHO) != 0,
                 "termios ICANON|ECHO must be restored after exit; got {:?}",
                 t.local_flags
             );
@@ -806,5 +815,147 @@ fi
         .unwrap();
 
         daemon.stop().await;
+    }
+
+    #[test]
+    fn pty_termios_check_negative_control_detects_raw_leak() {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+
+        assert!(
+            is_cooked_master_termios(&*pair.master),
+            "fresh PTY must start in cooked mode (ICANON|ECHO)"
+        );
+
+        // Spawn a real session-leader child that switches the PTY slave into raw mode
+        // and exits WITHOUT restoring cooked mode. Dropping `pair.slave` mirrors the
+        // exact child-exit lifecycle where reopening the slave path false-passes on macOS.
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("stty raw -echo");
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .expect("spawn raw-leak negative-control child");
+        drop(pair.slave);
+        let status = child.wait().expect("wait raw-leak child");
+        assert!(
+            status.success(),
+            "stty raw -echo child must succeed; got {status:?}"
+        );
+
+        assert!(
+            !is_cooked_master_termios(&*pair.master),
+            "master fd termios check must detect leaked raw mode after session-leader child exits"
+        );
+    }
+
+    #[test]
+    #[ignore = "spawned inside a real PTY by pty_panic_hook_restores_cooked_termios_and_exits_alt_screen"]
+    #[allow(clippy::panic)]
+    fn pty_panic_child_helper() {
+        if std::env::var_os("YUNTA_PTY_PANIC_HELPER").is_none() {
+            return;
+        }
+        let options = surco_tty::RawOptions::default()
+            .alt_screen(true)
+            .bracketed_paste(true)
+            .focus_events(true);
+        let raw = surco_tty::RawTerminal::enter(options).expect("enter raw terminal in PTY child");
+        raw.write_frame(b"PANIC_RAW_READY")
+            .expect("write ready marker");
+        let mut trigger = [0u8; 1];
+        std::io::stdin()
+            .read_exact(&mut trigger)
+            .expect("read parent trigger byte");
+        // Leak the guard so `Drop` never runs (matching `panic = "abort"` release builds):
+        // only the panic hook installed by `surco_tty::RawTerminal::enter` can restore the TTY.
+        std::mem::forget(raw);
+        panic!("simulated tui panic with Drop bypassed");
+    }
+
+    #[test]
+    fn pty_panic_hook_restores_cooked_termios_and_exits_alt_screen() {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+
+        let exe = std::env::current_exe().expect("locate tui_pty_gate test binary");
+        let mut cmd = CommandBuilder::new(exe);
+        cmd.arg("--exact");
+        cmd.arg("unix_pty_gate::pty_panic_child_helper");
+        cmd.arg("--ignored");
+        cmd.arg("--nocapture");
+        cmd.env("YUNTA_PTY_PANIC_HELPER", "1");
+        cmd.env("TERM", "xterm-256color");
+
+        let child = pair
+            .slave
+            .spawn_command(cmd)
+            .expect("spawn panic helper in pty");
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
+        let writer = pair.master.take_writer().expect("take pty writer");
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut pty = LivePtyHarness {
+            master: pair.master,
+            writer,
+            child,
+            rx,
+            parser: vt100::Parser::new(
+                NonZeroU16::new(24).unwrap(),
+                NonZeroU16::new(80).unwrap(),
+                0,
+            ),
+        };
+
+        pty.wait_for("panic child entered raw mode and alt screen", |scr| {
+            scr.alternate_screen() && scr.contents().contains("PANIC_RAW_READY")
+        });
+        assert!(
+            !is_cooked_master_termios(&*pty.master),
+            "panic helper must genuinely enter raw mode before panicking"
+        );
+
+        pty.send(b"!");
+        let status = pty.child.wait().expect("wait panic helper exit");
+        assert!(
+            !status.success(),
+            "panic helper must exit non-zero after panic; got {status:?}"
+        );
+        while pty.pump_once(Duration::from_millis(25)) {}
+        assert!(
+            !pty.parser.screen().alternate_screen(),
+            "panic hook must leave alternate screen even when Drop does not run"
+        );
+        pty.assert_cooked_termios_restored();
     }
 }

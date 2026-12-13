@@ -102,8 +102,9 @@ pub(super) async fn handle_check(ctx: &CommandCtx<'_>, args: CheckArgs) -> CliOu
                             json!({ "source": source, "scope": scope_val })
                         }
                         Err(err) => {
-                            return CliOutput::err(
-                                format!("yunta check: cannot read `{}`: {err}\n", path.display()),
+                            return ctx.render_usage_error(
+                                "unreadable_config_file",
+                                &format!("yunta check: cannot read `{}`: {err}\n", path.display()),
                                 2,
                             );
                         }

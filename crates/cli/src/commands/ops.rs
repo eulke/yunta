@@ -304,6 +304,48 @@ pub(super) async fn handle_doctor(
         };
     }
 
+    if ctx.flags.tsv {
+        let mut out = String::new();
+        if let Ok(daemon) = serde_json::from_value::<DaemonStatusView>(daemon_val.clone()) {
+            out.push_str(&super::tsv_line(&[
+                "daemon".to_string(),
+                daemon.version,
+                daemon.live_runs.to_string(),
+                daemon.waiting_runs.to_string(),
+                daemon.sandbox_backend,
+            ]));
+        }
+        if let Ok(providers) =
+            serde_json::from_value::<Vec<ProviderStatusView>>(providers_val.clone())
+        {
+            for provider in providers {
+                out.push_str(&super::tsv_line(&[
+                    "provider".to_string(),
+                    provider.id,
+                    if provider.available {
+                        "ready"
+                    } else {
+                        "unavailable"
+                    }
+                    .to_string(),
+                    provider.binary,
+                ]));
+            }
+        }
+        if let Ok(config) = serde_json::from_value::<WorkflowCheckView>(config_val.clone()) {
+            out.push_str(&super::tsv_line(&[
+                "config".to_string(),
+                if config.ok { "ok" } else { "invalid" }.to_string(),
+                config.diagnostics.len().to_string(),
+            ]));
+        }
+        return CliOutput {
+            stdout: out,
+            stderr: String::new(),
+            exit_code: u8::from(!config_ok),
+        };
+    }
+
     if let (Ok(daemon), Ok(providers), Ok(config)) = (
         serde_json::from_value::<DaemonStatusView>(daemon_val.clone()),
         serde_json::from_value::<Vec<ProviderStatusView>>(providers_val),

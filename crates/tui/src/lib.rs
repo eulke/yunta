@@ -1255,9 +1255,27 @@ nodes:
         });
         assert_eq!(app2.plan_review.as_ref().unwrap().decision.id, active_id);
 
-        // 5. Stale WorkflowGraphLoaded (rev 4 < live rev 5) is discarded and re-fetched.
+        // 5. Fast-moving RunUpdated bursts cap in-flight graph fetches to one per run,
+        //    keep the cached graph visible (never blanking out), and stale WorkflowGraphLoaded
+        //    updates the displayed graph without inflating its revision and triggers one follow-up.
         let run_id = app2.runs[0].id.clone();
-        app2.run_graphs.remove(&run_id);
+        app2.active_run = Some(app2.runs[0].clone());
+        let mut r6 = app2.runs[0].clone();
+        r6.revision = 6;
+        let _ = app2.apply_news(News::RunUpdated(r6));
+        assert!(app2.run_graphs.contains_key(&run_id));
+        assert!(app2.in_flight_run_graphs.contains(&run_id));
+        // A second rapid RunUpdated while a fetch is already in flight must NOT pile up requests!
+        let mut r7 = app2.runs[0].clone();
+        r7.revision = 7;
+        let burst_follow = app2.apply_news(News::RunUpdated(r7));
+        assert!(
+            !burst_follow
+                .iter()
+                .any(|e| matches!(e, Effect::GetWorkflowGraph { .. })),
+            "fast RunUpdated must not spawn duplicate in-flight GetWorkflowGraph requests"
+        );
+        assert!(app2.run_graphs.contains_key(&run_id));
         let graph_follow = app2.apply_news(News::WorkflowGraphLoaded {
             run_id: Some(run_id.clone()),
             graph: yunta_protocol::views::WorkflowGraphView {
@@ -1265,12 +1283,30 @@ nodes:
                 nodes: Vec::new(),
                 edges: Vec::new(),
             },
-            revision: Some(4),
+            revision: Some(5),
         });
-        assert!(!app2.run_graphs.contains_key(&run_id));
-        assert!(graph_follow.iter().any(
-            |e| matches!(e, Effect::GetWorkflowGraph { run_id: Some(r), .. } if r == &run_id)
-        ));
+        assert_eq!(app2.run_graph_revisions.get(&run_id), Some(&5));
+        assert!(app2.run_graphs.contains_key(&run_id));
+        assert_eq!(
+            graph_follow
+                .iter()
+                .filter(|e| matches!(e, Effect::GetWorkflowGraph { run_id: Some(r), .. } if r == &run_id))
+                .count(),
+            1
+        );
+        // Settled reply at live revision 7 clears in-flight state and emits zero follow-ups.
+        let settled_follow = app2.apply_news(News::WorkflowGraphLoaded {
+            run_id: Some(run_id.clone()),
+            graph: yunta_protocol::views::WorkflowGraphView {
+                workflow: "fragua".into(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            },
+            revision: Some(7),
+        });
+        assert_eq!(app2.run_graph_revisions.get(&run_id), Some(&7));
+        assert!(!app2.in_flight_run_graphs.contains(&run_id));
+        assert!(settled_follow.is_empty());
 
         // 6. RunsLoaded does NOT clear resyncing; ConnectionChanged { resyncing: false } clears it.
         app2.connection.resyncing = true;

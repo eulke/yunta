@@ -4,7 +4,7 @@
 //! Reads only `yunta-protocol` views and emits protocol-only [`Effect`] values.
 //! Never references internal engine run-state types or folds raw events.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use surco_tty::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseKind};
 use yunta_domain::document::Receipt;
@@ -291,6 +291,7 @@ pub struct TuiApp {
     pub workflow_graphs: BTreeMap<String, WorkflowGraphView>,
     pub run_graphs: BTreeMap<RunId, WorkflowGraphView>,
     pub run_graph_revisions: BTreeMap<RunId, u64>,
+    pub in_flight_run_graphs: BTreeSet<RunId>,
     pub start_form: StartFormState,
 
     pub active_run: Option<RunView>,
@@ -388,6 +389,7 @@ impl TuiApp {
             workflow_graphs: BTreeMap::new(),
             run_graphs: BTreeMap::new(),
             run_graph_revisions: BTreeMap::new(),
+            in_flight_run_graphs: BTreeSet::new(),
             start_form: StartFormState::default(),
             active_run: None,
             active_receipt: None,
@@ -1496,15 +1498,15 @@ impl TuiApp {
                 }
                 UpdateOutcome::handled(Vec::new())
             }
-            KeyCode::Char('r') => UpdateOutcome::handled(vec![
-                Effect::GetRun {
+            KeyCode::Char('r') => {
+                let mut effects = vec![Effect::GetRun {
                     run_id: run.id.clone(),
-                },
-                Effect::GetWorkflowGraph {
-                    workflow: run.workflow.clone(),
-                    run_id: Some(run.id),
-                },
-            ]),
+                }];
+                if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
+                    effects.push(eff);
+                }
+                UpdateOutcome::handled(effects)
+            }
             _ => UpdateOutcome::ignored(),
         }
     }
@@ -2068,21 +2070,31 @@ impl TuiApp {
                 revision,
             } => {
                 if let Some(rid) = run_id {
+                    self.in_flight_run_graphs.remove(&rid);
                     let live_rev = self.run_revision_for(&rid);
                     if let (Some(snap_rev), Some(live)) = (revision, live_rev) {
-                        if snap_rev < live {
-                            // Stale graph snapshot from an older run revision: do not cache under `live`.
-                            effects.push(Effect::GetWorkflowGraph {
-                                workflow: graph.workflow,
-                                run_id: Some(rid),
-                            });
-                            return effects;
+                        // Display the newest received snapshot instead of blanking out while
+                        // fast updates arrive, and keep at most one follow-up refresh in flight.
+                        let wf_name = graph.workflow.clone();
+                        if self
+                            .run_graph_revisions
+                            .get(&rid)
+                            .is_none_or(|&prev| snap_rev >= prev)
+                        {
+                            self.run_graph_revisions.insert(rid.clone(), snap_rev);
+                            self.run_graphs.insert(rid.clone(), graph);
                         }
-                        self.run_graph_revisions.insert(rid.clone(), snap_rev);
-                    } else if let Some(rev) = revision.or(live_rev) {
-                        self.run_graph_revisions.insert(rid.clone(), rev);
+                        if snap_rev < live {
+                            if let Some(eff) = self.request_run_graph_if_idle(&wf_name, &rid) {
+                                effects.push(eff);
+                            }
+                        }
+                    } else {
+                        if let Some(rev) = revision.or(live_rev) {
+                            self.run_graph_revisions.insert(rid.clone(), rev);
+                        }
+                        self.run_graphs.insert(rid, graph);
                     }
-                    self.run_graphs.insert(rid, graph);
                 } else {
                     self.workflow_graphs.insert(graph.workflow.clone(), graph);
                 }
@@ -2097,10 +2109,9 @@ impl TuiApp {
                 self.voice_scroll = 0;
                 self.voice_tailing = true;
                 self.voice_unread_below = 0;
-                effects.push(Effect::GetWorkflowGraph {
-                    workflow: run.workflow.clone(),
-                    run_id: Some(run.id),
-                });
+                if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
+                    effects.push(eff);
+                }
             }
             News::RunLoaded(run) => {
                 let run_id = run.id.clone();
@@ -2112,10 +2123,9 @@ impl TuiApp {
                     self.screen = ScreenId::RunMap;
                     self.selected_node = 0;
                     self.voice.clear();
-                    effects.push(Effect::GetWorkflowGraph {
-                        workflow: run.workflow.clone(),
-                        run_id: Some(run_id.clone()),
-                    });
+                    if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
+                        effects.push(eff);
+                    }
                 } else if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
                     self.active_run = Some(run.clone());
                     self.clamp_selected_node();
@@ -2162,28 +2172,21 @@ impl TuiApp {
                 let run_id = run.id.clone();
                 let rev = run.revision;
                 if self.upsert_run(run.clone()) {
-                    let mut graph_requested = false;
-                    if self.run_graph_revisions.get(&run_id) != Some(&rev) {
-                        self.run_graphs.remove(&run_id);
-                        self.run_graph_revisions.remove(&run_id);
-                    }
-                    if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
+                    let is_active = self.active_run.as_ref().is_some_and(|r| r.id == run_id);
+                    if is_active {
                         self.active_run = Some(run.clone());
                         self.clamp_selected_node();
-                        effects.push(Effect::GetWorkflowGraph {
-                            workflow: run.workflow.clone(),
-                            run_id: Some(run_id.clone()),
-                        });
-                        graph_requested = true;
                     }
-                    if !graph_requested
-                        && self.work_tab == WorkTab::Runs
-                        && self.selected_run_id.as_ref() == Some(&run_id)
+                    let is_selected = self.work_tab == WorkTab::Runs
+                        && self.selected_run_id.as_ref() == Some(&run_id);
+                    // Keep the previous graph rendered while refreshing, and cap to one
+                    // in-flight graph fetch per run so fast updates never pile up requests.
+                    if (is_active || is_selected)
+                        && self.run_graph_revisions.get(&run_id) != Some(&rev)
                     {
-                        effects.push(Effect::GetWorkflowGraph {
-                            workflow: run.workflow.clone(),
-                            run_id: Some(run_id.clone()),
-                        });
+                        if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run_id) {
+                            effects.push(eff);
+                        }
                     }
                     // Immediately disarm any armed CONFIRM whenever the run's review revision advances
                     // or the open decision changes, while keeping passage-keyed note drafts intact.
@@ -2213,6 +2216,7 @@ impl TuiApp {
                 self.runs.retain(|r| r.id != run_id);
                 self.run_graphs.remove(&run_id);
                 self.run_graph_revisions.remove(&run_id);
+                self.in_flight_run_graphs.remove(&run_id);
                 if self.active_run.as_ref().is_some_and(|r| r.id == run_id) {
                     self.active_run = None;
                     if matches!(
@@ -2739,6 +2743,7 @@ impl TuiApp {
                 self.connection.detail = detail;
                 if !connected || resyncing {
                     self.lifecycle_confirm = None;
+                    self.in_flight_run_graphs.clear();
                     if let Some(pr) = &mut self.plan_review {
                         let reason = if !connected {
                             "Daemon disconnected; confirmation disarmed."
@@ -2772,6 +2777,7 @@ impl TuiApp {
             News::Error(err) => {
                 self.pending_workflow_edit = None;
                 self.pending_config_edit = None;
+                self.in_flight_run_graphs.clear();
                 self.last_error = Some(err);
             }
         }
@@ -2902,22 +2908,35 @@ impl TuiApp {
         }
     }
 
-    fn preview_fetch_effects_for_selected(&self) -> Vec<Effect> {
+    fn request_run_graph_if_idle(&mut self, workflow: &str, run_id: &RunId) -> Option<Effect> {
+        if self.in_flight_run_graphs.insert(run_id.clone()) {
+            Some(Effect::GetWorkflowGraph {
+                workflow: workflow.to_string(),
+                run_id: Some(run_id.clone()),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn preview_fetch_effects_for_selected(&mut self) -> Vec<Effect> {
         if self.work_tab != WorkTab::Runs {
             return Vec::new();
         }
-        let Some(run) = self.selected_run() else {
+        let Some((run_id, workflow, revision)) = self
+            .selected_run()
+            .map(|r| (r.id.clone(), r.workflow.clone(), r.revision))
+        else {
             return Vec::new();
         };
-        if self.run_graphs.contains_key(&run.id)
-            && self.run_graph_revisions.get(&run.id) == Some(&run.revision)
+        if self.run_graphs.contains_key(&run_id)
+            && self.run_graph_revisions.get(&run_id) == Some(&revision)
         {
             return Vec::new();
         }
-        vec![Effect::GetWorkflowGraph {
-            workflow: run.workflow.clone(),
-            run_id: Some(run.id.clone()),
-        }]
+        self.request_run_graph_if_idle(&workflow, &run_id)
+            .into_iter()
+            .collect()
     }
 
     fn open_selected_run_map(&mut self) -> UpdateOutcome {
@@ -2933,15 +2952,13 @@ impl TuiApp {
         self.voice_scroll = 0;
         self.voice_tailing = true;
         self.voice_unread_below = 0;
-        UpdateOutcome::handled(vec![
-            Effect::GetRun {
-                run_id: run.id.clone(),
-            },
-            Effect::GetWorkflowGraph {
-                workflow: run.workflow,
-                run_id: Some(run.id),
-            },
-        ])
+        let mut effects = vec![Effect::GetRun {
+            run_id: run.id.clone(),
+        }];
+        if let Some(eff) = self.request_run_graph_if_idle(&run.workflow, &run.id) {
+            effects.push(eff);
+        }
+        UpdateOutcome::handled(effects)
     }
 
     fn open_decision_for_run(&mut self, run: &RunView) -> UpdateOutcome {
@@ -3024,12 +3041,12 @@ impl TuiApp {
         fields
     }
 
-    fn fetch_effects_for_run_detail_tab(&self, run: &RunView) -> Vec<Effect> {
+    fn fetch_effects_for_run_detail_tab(&mut self, run: &RunView) -> Vec<Effect> {
         match self.run_detail_tab {
-            RunDetailTab::Dag => vec![Effect::GetWorkflowGraph {
-                workflow: run.workflow.clone(),
-                run_id: Some(run.id.clone()),
-            }],
+            RunDetailTab::Dag => self
+                .request_run_graph_if_idle(&run.workflow, &run.id)
+                .into_iter()
+                .collect(),
             RunDetailTab::Voice => Vec::new(),
             RunDetailTab::Receipt => vec![Effect::GetRunReceipt {
                 run_id: run.id.clone(),

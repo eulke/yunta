@@ -30,6 +30,11 @@ Every event recorded by the daemon carries the originating `surface` in `actor.v
 | PR-Only Merge Queue | `merge_queue.enqueue`, `merge_queue.status`, `merge_queue.pause`, `merge_queue.resume`, `merge_queue.evict`, `merge_queue.verify` |
 | Initiatives & Deployment | `initiative.define`, `initiative.check`, `initiative.start`, `initiative.get`, `initiative.list`, `initiative.pause`, `initiative.resume`, `initiative.abort`, `deployment.status` |
 
+### Decision note batches and revision checks
+
+- `decision.note` accepts either a single note object (`run_id`, `decision_id`, `part`, optional `passage`, `text`) or an atomic `batch` array of note objects (`{ "batch": [...] }`). Every item in `batch` is validated against the live decision before any event appends; if any item fails validation, zero notes are persisted.
+- `decision.resolve` accepts an optional `expected_revision` integer (optimistic compare-and-swap against the run's current event sequence). When supplied and lower than the live revision, the daemon rejects the resolution with `conflict` (`stale_decision_revision`) even if the chosen option matches an already-resolved decision.
+
 ## Structured errors
 
 Errors never carry free-form prose from the daemon; `yunta-render` turns structured `ProtocolError` values (`code`, `rule`, `data`, `fix`) into human-readable output across every surface.

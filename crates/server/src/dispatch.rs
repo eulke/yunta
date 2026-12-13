@@ -706,6 +706,7 @@ impl Dispatcher {
     }
 
     /// Checks whether a project-scoped `auth` context is permitted to access `decision_id`.
+    /// Fails closed whenever `auth.project` is set and ownership cannot be verified.
     pub fn check_decision_project_scope(
         &self,
         auth: &AuthContext,
@@ -714,22 +715,81 @@ impl Dispatcher {
         let Some(scoped) = auth.project.as_deref() else {
             return Ok(());
         };
-        if let Ok(open_rows) =
-            yunta_store::traits::EventStore::list_open_decisions(self.engine.store_arc().as_ref())
-        {
-            if let Some(row) = open_rows.into_iter().find(|r| r.decision == *decision_id) {
-                if let Some(run_proj) = self.resolve_run_spend_project(&row.run) {
-                    if run_proj != scoped {
-                        return Err(ProtocolError::new(
-                            ErrorCode::Forbidden,
-                            Some("project_scope_denied"),
-                            format!(
-                                "actor is scoped to project `{scoped}` and cannot access decision in `{run_proj}`"
-                            ),
-                        ));
-                    }
+        let store = self.engine.store_arc();
+        let open_rows = yunta_store::traits::EventStore::list_open_decisions(store.as_ref())
+            .map_err(|err| {
+                ProtocolError::new(
+                    ErrorCode::Forbidden,
+                    Some("project_scope_denied"),
+                    format!(
+                        "cannot verify project scope `{scoped}` for decision `{decision_id}`: {err}"
+                    ),
+                )
+            })?;
+        let mut owning_run = open_rows
+            .into_iter()
+            .find(|r| r.decision == *decision_id)
+            .map(|r| r.run);
+        if owning_run.is_none() {
+            let runs =
+                yunta_store::traits::EventStore::list_runs(store.as_ref()).map_err(|err| {
+                    ProtocolError::new(
+                        ErrorCode::Forbidden,
+                        Some("project_scope_denied"),
+                        format!(
+                        "cannot verify project scope `{scoped}` for decision `{decision_id}`: {err}"
+                    ),
+                    )
+                })?;
+            for summary in runs {
+                let events =
+                    yunta_store::traits::EventStore::events_for_run(store.as_ref(), &summary.run)
+                        .map_err(|err| {
+                            ProtocolError::new(
+                                ErrorCode::Forbidden,
+                                Some("project_scope_denied"),
+                                format!(
+                                    "cannot verify project scope `{scoped}` for decision `{decision_id}`: {err}"
+                                ),
+                            )
+                        })?;
+                if events.iter().any(|ev| {
+                    matches!(
+                        &ev.body,
+                        EventBody::DecisionOpened { decision, .. } if decision == decision_id
+                    )
+                }) {
+                    owning_run = Some(summary.run);
+                    break;
                 }
             }
+        }
+        let Some(run_id) = owning_run else {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "actor is scoped to project `{scoped}` and decision `{decision_id}` could not be verified in that project"
+                ),
+            ));
+        };
+        let Some(run_proj) = self.resolve_run_spend_project(&run_id) else {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "actor is scoped to project `{scoped}` and project ownership for decision `{decision_id}` could not be verified"
+                ),
+            ));
+        };
+        if run_proj != scoped {
+            return Err(ProtocolError::new(
+                ErrorCode::Forbidden,
+                Some("project_scope_denied"),
+                format!(
+                    "actor is scoped to project `{scoped}` and cannot access decision in `{run_proj}`"
+                ),
+            ));
         }
         Ok(())
     }

@@ -200,6 +200,21 @@ pub(super) async fn handle_status(
         return out;
     }
 
+    if ctx.flags.tsv {
+        let mut out = CliOutput::ok(super::tsv_line(&[
+            view.id.as_str().to_string(),
+            matched.path.as_str().to_string(),
+            matched.kind.clone(),
+            matched.status.clone(),
+            matched.visits.to_string(),
+            view.revision.to_string(),
+        ]));
+        if follow && settled_is_waiting(&current) {
+            out.exit_code = EXIT_WAITING_GATE;
+        }
+        return out;
+    }
+
     let doc = yunta_render::views::render_run_node_status(&view, &matched);
     let mut out = CliOutput::ok(ctx.draw(&doc, false));
     if follow && settled_is_waiting(&current) {
@@ -573,10 +588,11 @@ pub(super) async fn handle_decide(ctx: &CommandCtx<'_>, args: DecideArgs) -> Cli
             let page: Page<DecisionSummaryView> = match serde_json::from_value(list_val) {
                 Ok(p) => p,
                 Err(e) => {
-                    return CliOutput::err(
-                        format!("yunta decide: invalid decision list: {e}\n"),
-                        1,
-                    );
+                    return ctx.render_error(&ProtocolError::new(
+                        yunta_protocol::error::ErrorCode::Internal,
+                        Some("invalid_decision_list"),
+                        format!("invalid decision list: {e}"),
+                    ));
                 }
             };
             if page.items.len() > 1 {

@@ -526,9 +526,16 @@ fn validate_value_against_schema(
         ));
     }
     if let Some(ref_str) = node.get("$ref").and_then(Value::as_str) {
-        if let Some(target) = resolve_schema_ref(root, ref_str) {
-            validate_value_against_schema(tool_name, path, root, target, value, depth + 1)?;
-        }
+        let Some(target) = resolve_schema_ref(root, ref_str) else {
+            let label = if path.is_empty() { "arguments" } else { path };
+            return Err(McpError::invalid_params(
+                format!(
+                    "`{tool_name}` parameter `{label}` references unresolvable schema `{ref_str}`"
+                ),
+                Some(json!({ "tool": tool_name, "parameter": label, "ref": ref_str })),
+            ));
+        };
+        validate_value_against_schema(tool_name, path, root, target, value, depth + 1)?;
     }
     if let Some(all_of) = node.get("allOf").and_then(Value::as_array) {
         for sub in all_of.iter().filter_map(Value::as_object) {
@@ -1709,5 +1716,16 @@ mod tests {
             validate_schema_types("test_tool", &recursive_schema, &deep_map).is_err(),
             "schema validator must fail closed when depth limit is exceeded"
         );
+
+        // 5. Unresolvable `$ref` fails closed with `-32602` instead of accepting unchecked.
+        let broken_ref_schema: JsonObject = serde_json::from_value(json!({
+            "type": "object",
+            "properties": { "x": { "$ref": "#/$defs/missing_target" } }
+        }))
+        .unwrap();
+        let ref_args: Map<String, Value> = serde_json::from_value(json!({ "x": "hello" })).unwrap();
+        let ref_err = validate_schema_types("test_tool", &broken_ref_schema, &ref_args)
+            .expect_err("unresolvable $ref must fail closed");
+        assert_eq!(ref_err.code.0, -32602);
     }
 }

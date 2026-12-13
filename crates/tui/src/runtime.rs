@@ -500,11 +500,13 @@ pub async fn execute_effect(transport: &dyn TuiTransport, effect: Effect) -> New
             };
             let rev_after = fetch_run_revision(transport, run_id).await;
             // Only advance the stamped review revision directly when exactly one event
-            // (our own note) landed; otherwise keep fail-closed `rev_before` so TUI refreshes.
+            // (our own note) landed; otherwise keep fail-closed `rev_before` (or `None`
+            // if the pre-note read failed) so TUI refreshes rather than stamping an
+            // unchecked post-note revision.
             let revision = match (rev_before, rev_after) {
                 (Some(before), Some(after)) if after == before.saturating_add(1) => Some(after),
                 (Some(before), _) => Some(before),
-                (None, after) => after,
+                (None, _) => None,
             };
             return News::NoteSaved {
                 decision: dec,

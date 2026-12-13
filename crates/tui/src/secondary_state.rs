@@ -466,16 +466,16 @@ fn derive_run_buckets(runs: &[RunView]) -> RunBuckets {
         }
         if let Some(slot) = harness_faults.get_mut(bucket) {
             // Count actual faults/refusals, excluding normal operator stops (`StopReason::Person`).
-            let is_fault = matches!(
-                run.stop_reason,
+            let is_fault = match run.stop_reason.as_ref() {
+                None | Some(yunta_domain::event::StopReason::Person) => false,
                 Some(
                     yunta_domain::event::StopReason::EngineFault { .. }
-                        | yunta_domain::event::StopReason::ProviderLimit { .. }
-                        | yunta_domain::event::StopReason::QuotaExhausted
-                        | yunta_domain::event::StopReason::Authentication
-                        | yunta_domain::event::StopReason::Cap { .. }
-                )
-            );
+                    | yunta_domain::event::StopReason::ProviderLimit { .. }
+                    | yunta_domain::event::StopReason::QuotaExhausted
+                    | yunta_domain::event::StopReason::Authentication
+                    | yunta_domain::event::StopReason::Cap { .. },
+                ) => true,
+            };
             *slot = Some(slot.unwrap_or(0.0) + if is_fault { 1.0 } else { 0.0 });
         }
         if let Some(slot) = tokens.get_mut(bucket) {

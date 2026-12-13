@@ -4349,6 +4349,9 @@ impl Engine {
         let planned_reclaimed_bytes = candidate_blobs
             .iter()
             .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+        // Commit DB run deletion and the `RunsPruned` public event atomically BEFORE
+        // best-effort filesystem worktree/blob reclamation so failed DB commits never
+        // destroy live run artifacts; the event records the planned cleanup targets.
         let event_meta = public_event_kind.map(|kind| {
             let at_ms = (self.clock)().as_millis();
             (

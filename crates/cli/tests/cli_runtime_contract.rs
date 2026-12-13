@@ -746,6 +746,62 @@ nodes:
         );
         pol_daemon.stop().await;
 
+        // 16. `--tsv status <run> --node <node>` and `--tsv doctor` emit pure headerless TSV
+        //     with zero ANSI escapes, and `--json check --config <unreadable>` emits pure JSON on stderr.
+        let tsv_node_out = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let id = rec_id.clone();
+            move || {
+                run_bin(
+                    &s,
+                    &p,
+                    &["--tsv", "status", &id, "--node", "plan-gate"],
+                    &[],
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tsv_node_out.status.code(), Some(0));
+        let tsv_node_stdout = String::from_utf8_lossy(&tsv_node_out.stdout);
+        assert!(!tsv_node_stdout.contains('\x1b'));
+        assert!(
+            tsv_node_stdout.contains(&format!("{rec_id}\tplan-gate\t")),
+            "expected headerless TSV node row, got: {tsv_node_stdout:?}"
+        );
+
+        let tsv_doctor_out = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            move || run_bin(&s, &p, &["--tsv", "doctor"], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(tsv_doctor_out.status.code(), Some(0));
+        let tsv_doctor_stdout = String::from_utf8_lossy(&tsv_doctor_out.stdout);
+        assert!(!tsv_doctor_stdout.contains('\x1b'));
+        assert!(
+            tsv_doctor_stdout.contains("daemon\t") && tsv_doctor_stdout.contains("config\tok\t"),
+            "expected headerless TSV doctor rows, got: {tsv_doctor_stdout:?}"
+        );
+
+        let bad_utf8_cfg = tmp.path().join("unreadable-config.yaml");
+        std::fs::write(&bad_utf8_cfg, [0xff_u8, 0xfe_u8, 0xfd_u8]).unwrap();
+        let bad_cfg_out = tokio::task::spawn_blocking({
+            let s = sock.clone();
+            let p = proj.clone();
+            let cfg_str = bad_utf8_cfg.to_string_lossy().to_string();
+            move || run_bin(&s, &p, &["--json", "check", "--config", &cfg_str], &[])
+        })
+        .await
+        .unwrap();
+        assert_eq!(bad_cfg_out.status.code(), Some(2));
+        assert!(bad_cfg_out.stdout.is_empty());
+        let bad_cfg_err: Value = serde_json::from_slice(&bad_cfg_out.stderr)
+            .expect("unreadable --config in --json mode must emit pure JSON on stderr");
+        assert_eq!(bad_cfg_err["rule"], "unreadable_config_file");
+
         daemon.stop().await;
     }
 
