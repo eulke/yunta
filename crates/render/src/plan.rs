@@ -1,47 +1,71 @@
-//! Plan review and decision rendering on top of Surco [`Doc`] and Yunta's
-//! [`NumberedCode`] / [`NumberedList`] pieces.
+//! Plan review and decision rendering on top of pure [`surco_core::Document`]
+//! blocks, proof-file helper folding, exact task finding matching, and shared
+//! confirmation prose formatters.
 //!
-//! Keeps 1-based line numbers and item numbers identical in cells and Markdown,
-//! folds helper functions in proof files (Rust, Go, JS/TS, Python) while
-//! preserving original file line numbers after every fold, opens any folded
-//! helper covered by a note, and extends the code cut of a long task change
-//! past any line referenced by a note.
+//! Keeps 1-based line numbers and item numbers identical in terminal cells and
+//! Markdown, folds helper functions in proof files (Rust, Go, JS/TS, Python)
+//! while preserving original file line numbers after every fold, opens any
+//! folded helper covered by a note, and extends the code cut of a long task
+//! change past any line referenced by a note.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use surco_core::code::Language;
-use surco_core::components::{Fields, Heading, Note as SurcoNote, Prose, Section};
-use surco_core::{Doc, Line, Tone};
+use surco_core::{Block, CodeLine, CodeLineRole, Document, RichText};
+use surco_tokens::Tone;
 use syn::visit::{self, Visit};
 use yunta_domain::document::{
     FindingSeverity, Part, Passage, QuestionType, QuestionsDocument, TaskCriterion, TaskItem,
     TasksDocument,
 };
 use yunta_protocol::views::{
-    DecisionMenuEntry, DecisionView, NoteState, NoteView, PartDiffState, RoundComparisonView,
+    DecisionMenuEntry, DecisionView, FindingView, NoteState, NoteView, PartDiffState,
+    RoundComparisonView,
 };
 
-use crate::pieces::{CodeRow, InlineNote, NumberedCode, NumberedList};
+use crate::blocks::{
+    kv, kv_block, list_block, note, prose, section, section_toned, subsection, titled_doc,
+};
 use crate::views::decision_kind_label;
 
-/// Place selector rendered individually on the interactive Plan Review Desk card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlanPlaceKind {
-    TheChange,
-    Task(usize),
-    DecidedForYou,
-    OutOfScope,
-    Risks,
-    Findings,
-    Questions,
-    YourNotes,
-}
-
-/// Active note mark highlighted on the Plan Review Desk while composing a note.
+/// Active note mark highlighted while composing an inline passage note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoteHighlight<'a> {
     pub part: &'a Part,
     pub passage: Option<Passage>,
+}
+
+/// One row inside a numbered code block: either a real 1-based source line or a
+/// collapsed helper summary preserving original line numbering after the fold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeRow {
+    Source {
+        number: usize,
+        text: String,
+        marked: bool,
+    },
+    Folded {
+        summary: String,
+    },
+}
+
+/// Inline note anchored immediately beneath a 1-based source line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineNote {
+    pub after_line: usize,
+    pub author_label: String,
+    pub text: String,
+}
+
+/// Structured numbered code block with original line numbers, optional cut notice,
+/// and anchored inline notes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberedCode {
+    pub path: String,
+    pub caption: Option<String>,
+    pub rows: Vec<CodeRow>,
+    pub total_lines: usize,
+    pub cut_note: Option<String>,
+    pub inline_notes: Vec<InlineNote>,
 }
 
 /// Default line cut for long change code snippets on a task card before note expansion.
@@ -50,31 +74,95 @@ pub const DEFAULT_CHANGE_CUT: usize = 20;
 /// Minimum body lines required before folding a helper function in a proof file.
 const MIN_FOLDED_HELPER_LINES: usize = 2;
 
+/// Recognized source language for proof-file helper folding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProofLang {
+    Rust,
+    Go,
+    Python,
+    Script,
+}
+
+impl ProofLang {
+    fn of(path: &str) -> Option<Self> {
+        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "rs" => Some(Self::Rust),
+            "go" => Some(Self::Go),
+            "py" => Some(Self::Python),
+            "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => Some(Self::Script),
+            _ => None,
+        }
+    }
+
+    fn fence_tag(path: &str) -> Option<String> {
+        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
+        let tag = match ext.as_str() {
+            "rs" => "rust",
+            "go" => "go",
+            "py" => "python",
+            "ts" | "tsx" | "mts" | "cts" => "typescript",
+            "js" | "jsx" | "mjs" | "cjs" => "javascript",
+            "yaml" | "yml" => "yaml",
+            "json" => "json",
+            "toml" => "toml",
+            "sh" | "bash" => "bash",
+            _ => return None,
+        };
+        Some(tag.to_string())
+    }
+}
+
+/// Returns `true` when `finding.location` specifically targets `task` by exact
+/// `task:<id>`, `proof:<id>`, `proof_file:<id>`, `change:<id>`, or one of
+/// `task.changes`'s file paths (`path` or `path:<line>`) rather than loose
+/// substring matching or cross-task path collisions.
+#[must_use]
+pub fn finding_relates_to_task(finding: &FindingView, task: &TaskItem) -> bool {
+    let Some(loc) = finding.location.as_deref() else {
+        return false;
+    };
+    let id = task.id.as_str();
+    let matches_prefix = |prefix: &str| {
+        loc.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('/'))
+    };
+    if loc.starts_with("task:")
+        || loc.starts_with("proof:")
+        || loc.starts_with("proof_file:")
+        || loc.starts_with("change:")
+    {
+        return matches_prefix(&format!("task:{id}"))
+            || matches_prefix(&format!("proof:{id}"))
+            || matches_prefix(&format!("proof_file:{id}"))
+            || matches_prefix(&format!("change:{id}"));
+    }
+    if loc == id {
+        return true;
+    }
+    task.changes.iter().any(|ch| {
+        loc == ch.at
+            || loc
+                .strip_prefix(&format!("{}:", ch.at))
+                .is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                })
+    })
+}
+
 /// Folds non-test helper functions in a proof file while preserving exact 1-based
 /// original file line numbers on every shown line.
-///
-/// Uses `syn` AST spans for Rust (falling back to a string/comment-aware lexer on
-/// incomplete fragments) and string/comment-aware lexing for Go, Python, and JS/TS.
-/// Any helper whose body overlaps `open_lines` stays unfolded so a note pointing
-/// inside it remains visible. Files in languages not recognized by the helper
-/// reader are returned whole with 1-based line numbers.
 #[must_use]
 pub fn fold_proof_file(path: &str, source: &str, open_lines: &BTreeSet<usize>) -> Vec<CodeRow> {
     let raw_lines: Vec<&str> = source.lines().collect();
     if raw_lines.is_empty() {
         return Vec::new();
     }
-    let Some(lang) = Language::of(path) else {
+    let Some(lang) = ProofLang::of(path) else {
         return whole_rows(&raw_lines, open_lines);
     };
-    if !matches!(
-        lang,
-        Language::Rust | Language::Go | Language::Python | Language::Script
-    ) {
-        return whole_rows(&raw_lines, open_lines);
-    }
 
-    if lang == Language::Rust {
+    if lang == ProofLang::Rust {
         if let Some(spans) = collect_rust_helper_spans(source, raw_lines.len()) {
             return apply_fold_spans(&raw_lines, &spans, open_lines);
         }
@@ -117,7 +205,6 @@ fn whole_rows(raw_lines: &[&str], open_lines: &BTreeSet<usize>) -> Vec<CodeRow> 
         .collect()
 }
 
-/// 0-based inclusive `(start_idx, end_idx)` line range of a foldable helper function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FoldSpan {
     start_idx: usize,
@@ -132,7 +219,6 @@ fn collect_rust_helper_spans(source: &str, line_count: usize) -> Option<Vec<Fold
     };
     visitor.visit_file(&file);
     visitor.spans.sort_by_key(|s| (s.start_idx, s.end_idx));
-    // Keep only non-overlapping outermost helper spans.
     let mut filtered: Vec<FoldSpan> = Vec::with_capacity(visitor.spans.len());
     for span in visitor.spans {
         if filtered
@@ -244,7 +330,7 @@ fn apply_fold_spans(
 fn detect_foldable_helper_lexed(
     lines: &[&str],
     idx: usize,
-    lang: Language,
+    lang: ProofLang,
     open_lines: &BTreeSet<usize>,
 ) -> Option<(usize, usize, String)> {
     let line = lines.get(idx)?;
@@ -254,7 +340,7 @@ fn detect_foldable_helper_lexed(
     }
 
     match lang {
-        Language::Python => {
+        ProofLang::Python => {
             if !(trimmed.starts_with("def ") || trimmed.starts_with("async def ")) {
                 return None;
             }
@@ -272,9 +358,9 @@ fn detect_foldable_helper_lexed(
                 format!("{} ... {hidden} lines", line.trim_end()),
             ))
         }
-        Language::Rust | Language::Go | Language::Script => {
+        ProofLang::Rust | ProofLang::Go | ProofLang::Script => {
             let is_fn_start = match lang {
-                Language::Rust => {
+                ProofLang::Rust => {
                     trimmed.starts_with("fn ")
                         || trimmed.starts_with("pub fn ")
                         || trimmed.starts_with("pub(crate) fn ")
@@ -282,15 +368,15 @@ fn detect_foldable_helper_lexed(
                         || trimmed.starts_with("async fn ")
                         || trimmed.starts_with("pub async fn ")
                 }
-                Language::Go => trimmed.starts_with("func "),
-                Language::Script => {
+                ProofLang::Go => trimmed.starts_with("func "),
+                ProofLang::Script => {
                     trimmed.starts_with("function ")
                         || trimmed.starts_with("async function ")
                         || trimmed.starts_with("export function ")
                         || trimmed.starts_with("export async function ")
                         || trimmed.starts_with("export default function ")
                 }
-                _ => false,
+                ProofLang::Python => false,
             };
             if !is_fn_start {
                 return None;
@@ -304,7 +390,6 @@ fn detect_foldable_helper_lexed(
             let head = line.trim_end().trim_end_matches('{').trim_end();
             Some((end_idx, hidden, format!("{head} {{ ... {hidden} lines }}")))
         }
-        _ => None,
     }
 }
 
@@ -318,7 +403,7 @@ enum LexState {
     BlockComment { depth: usize },
 }
 
-fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: Language) -> Option<usize> {
+fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: ProofLang) -> Option<usize> {
     let mut state = LexState::Code;
     let mut template_brace_stack: Vec<usize> = Vec::new();
     let mut brace_depth: usize = 0;
@@ -339,7 +424,7 @@ fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: Language) 
                         i += 2;
                         continue;
                     }
-                    if lang == Language::Rust && b == b'r' {
+                    if lang == ProofLang::Rust && b == b'r' {
                         if let Some((hashes, next_i)) = try_rust_raw_string_start(bytes, i) {
                             state = LexState::RawRust { hashes };
                             i = next_i;
@@ -352,12 +437,11 @@ fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: Language) 
                         continue;
                     }
                     if b == b'\'' {
-                        if lang == Language::Rust {
+                        if lang == ProofLang::Rust {
                             if let Some(next_i) = try_rust_char_literal_end(bytes, i) {
                                 i = next_i;
                                 continue;
                             }
-                            // Rust lifetime `'a`, not a char literal.
                             i += 1;
                             continue;
                         }
@@ -365,9 +449,9 @@ fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: Language) 
                         i += 1;
                         continue;
                     }
-                    if b == b'`' && matches!(lang, Language::Go | Language::Script) {
+                    if b == b'`' && matches!(lang, ProofLang::Go | ProofLang::Script) {
                         state = LexState::Backtick {
-                            js_template: lang == Language::Script,
+                            js_template: lang == ProofLang::Script,
                         };
                         i += 1;
                         continue;
@@ -450,7 +534,7 @@ fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: Language) 
                     }
                 }
                 LexState::BlockComment { depth } => {
-                    if lang == Language::Rust && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    if lang == ProofLang::Rust && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
                         state = LexState::BlockComment {
                             depth: depth.saturating_add(1),
                         };
@@ -473,7 +557,6 @@ fn find_brace_block_end_lexed(lines: &[&str], start_idx: usize, lang: Language) 
 }
 
 fn try_rust_raw_string_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
-    // Only treat `r"` / `r#"` as a raw string when not part of an identifier (e.g., `foo_r#`).
     if let Some(&prev) = idx.checked_sub(1).and_then(|p| bytes.get(p)) {
         if prev.is_ascii_alphanumeric() || prev == b'_' {
             return None;
@@ -495,7 +578,6 @@ fn try_rust_raw_string_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)>
 fn try_rust_char_literal_end(bytes: &[u8], idx: usize) -> Option<usize> {
     let next = *bytes.get(idx + 1)?;
     if next == b'\\' {
-        // Escaped char literal like `'\''`, `'\n'`, `'\x7f'`, `'\u{7d}'`.
         let mut j = idx + 2;
         while let Some(&ch) = bytes.get(j) {
             if ch == b'\'' {
@@ -517,7 +599,7 @@ fn try_rust_char_literal_end(bytes: &[u8], idx: usize) -> Option<usize> {
 
 fn find_python_header_end(lines: &[&str], start_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
-    let mut quote: Option<(u8, bool)> = None; // (quote_byte, is_triple)
+    let mut quote: Option<(u8, bool)> = None;
     for (line_idx, raw) in lines.iter().enumerate().skip(start_idx) {
         let bytes = raw.as_bytes();
         let mut i = 0usize;
@@ -555,7 +637,6 @@ fn find_python_header_end(lines: &[&str], start_idx: usize) -> Option<usize> {
                     i += 1;
                 }
                 b':' if depth == 0 => {
-                    // Header terminates on `:` at nesting depth 0 when followed only by whitespace or `#`.
                     let rest = raw.get(i + 1..).unwrap_or_default().trim();
                     if rest.is_empty() || rest.starts_with('#') {
                         return Some(line_idx);
@@ -602,7 +683,6 @@ fn find_python_body_end(lines: &[&str], header_end: usize, base_indent: usize) -
         }
         end = j;
 
-        // Track triple-quoted string literals opening on this line and staying open across lines.
         let bytes = next.as_bytes();
         let mut i = 0usize;
         let mut single_quote: Option<u8> = None;
@@ -648,10 +728,10 @@ fn find_python_body_end(lines: &[&str], header_end: usize, base_indent: usize) -
     end
 }
 
-fn is_test_fn(lines: &[&str], idx: usize, lang: Language) -> bool {
+fn is_test_fn(lines: &[&str], idx: usize, lang: ProofLang) -> bool {
     let cur = lines.get(idx).copied().unwrap_or_default().trim_start();
     match lang {
-        Language::Rust => {
+        ProofLang::Rust => {
             if cur.starts_with("#[test]") || cur.contains("::test]") {
                 return true;
             }
@@ -662,10 +742,9 @@ fn is_test_fn(lines: &[&str], idx: usize, lang: Language) -> bool {
                     .is_some_and(|l| l.contains("#[test]") || l.contains("::test]"))
             })
         }
-        Language::Python => cur.starts_with("def test_") || cur.starts_with("async def test_"),
-        Language::Go => cur.starts_with("func Test") || cur.starts_with("func Benchmark"),
-        Language::Script => cur.contains("test(") || cur.contains("it("),
-        _ => false,
+        ProofLang::Python => cur.starts_with("def test_") || cur.starts_with("async def test_"),
+        ProofLang::Go => cur.starts_with("func Test") || cur.starts_with("func Benchmark"),
+        ProofLang::Script => cur.contains("test(") || cur.contains("it("),
     }
 }
 
@@ -777,8 +856,8 @@ fn collect_code_notes(
     let mut marked = BTreeSet::new();
     let mut inline = Vec::new();
     let mut max_line = 0usize;
-    for note in notes.iter().filter(|n| &n.part == part) {
-        if let Some(passage) = &note.passage {
+    for note_view in notes.iter().filter(|n| &n.part == part) {
+        if let Some(passage) = &note_view.passage {
             let start = usize::try_from(passage.start).unwrap_or(1);
             let end = usize::try_from(passage.end).unwrap_or(start);
             for ln in start..=end {
@@ -787,15 +866,17 @@ fn collect_code_notes(
             max_line = max_line.max(end);
             inline.push(InlineNote {
                 after_line: end,
-                author_label: author_note_label(&note.author),
-                text: note.text.clone(),
+                author_label: author_note_label(&note_view.author),
+                text: note_view.text.clone(),
             });
         }
     }
     (marked, inline, max_line)
 }
 
-fn author_note_label(author: &str) -> String {
+/// Formats a human-facing author label for a note.
+#[must_use]
+pub fn author_note_label(author: &str) -> String {
     if author.is_empty() || author == "person" || author == "local" {
         "your note".to_string()
     } else {
@@ -803,87 +884,76 @@ fn author_note_label(author: &str) -> String {
     }
 }
 
-/// Renders one selected place of [`DecisionView`] as a styled [`Doc`] for the
-/// interactive Plan Review Desk card.
-#[must_use]
-pub fn render_decision_place(
-    view: &DecisionView,
-    place: PlanPlaceKind,
-    show_proof: bool,
-    highlight: Option<NoteHighlight<'_>>,
-    question_answers: &BTreeMap<String, String>,
-    active_question: Option<usize>,
-) -> Doc {
-    let mut doc = Doc::new();
-    match place {
-        PlanPlaceKind::TheChange => {
-            if let Some(prior) = &view.previous_round {
-                doc = append_prior_round(doc, prior);
-            }
-            if let Some(plan) = &view.plan {
-                doc = append_the_change_place(doc, view, plan, highlight);
-            } else {
-                doc = doc.with(Prose::new(&view.question));
-            }
-            if let Some(qdoc) = &view.questions {
-                doc = append_questions_place(doc, qdoc, question_answers, active_question);
-            }
-        }
-        PlanPlaceKind::Task(idx) => {
-            if let Some(plan) = &view.plan {
-                if let Some(task) = plan.tasks.get(idx) {
-                    doc = append_task_place(doc, view, idx, task, show_proof, highlight);
+fn numbered_code_to_block(code: &NumberedCode) -> Block {
+    let mut notes_by_line: BTreeMap<usize, Vec<&InlineNote>> = BTreeMap::new();
+    for inline in &code.inline_notes {
+        notes_by_line
+            .entry(inline.after_line)
+            .or_default()
+            .push(inline);
+    }
+
+    let mut lines = Vec::with_capacity(code.rows.len());
+    for row in &code.rows {
+        match row {
+            CodeRow::Source {
+                number,
+                text,
+                marked,
+            } => {
+                let mut line = CodeLine::new(RichText::plain(text))
+                    .number(u32::try_from(*number).unwrap_or(u32::MAX));
+                if *marked {
+                    line = line.marked();
                 }
+                if let Some(anchored) = notes_by_line.get(number) {
+                    let combined = anchored
+                        .iter()
+                        .map(|n| format!("[{}] {}", n.author_label, n.text))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    line = line.note(RichText::toned(Tone::Warning, combined));
+                }
+                lines.push(line);
             }
-        }
-        PlanPlaceKind::DecidedForYou => {
-            if let Some(plan) = &view.plan {
-                doc = append_choices_place(doc, view, plan, highlight);
+            CodeRow::Folded { summary } => {
+                lines.push(CodeLine::new(RichText::plain(summary)).role(CodeLineRole::Folded));
             }
-        }
-        PlanPlaceKind::OutOfScope => {
-            if let Some(plan) = &view.plan {
-                doc = append_out_of_scope_place(doc, view, plan, highlight);
-            }
-        }
-        PlanPlaceKind::Risks => {
-            if let Some(plan) = &view.plan {
-                doc = append_risks_place(doc, view, plan, highlight);
-            }
-        }
-        PlanPlaceKind::Findings => {
-            doc = append_findings_place(doc, view, highlight);
-        }
-        PlanPlaceKind::Questions => {
-            if let Some(qdoc) = &view.questions {
-                doc = append_questions_place(doc, qdoc, question_answers, active_question);
-            }
-        }
-        PlanPlaceKind::YourNotes => {
-            doc = append_notes_place(doc, &view.notes);
         }
     }
-    doc
+
+    let caption = match (&code.caption, &code.cut_note) {
+        (Some(cap), Some(cut)) => Some(format!("{cap} ({cut})")),
+        (Some(cap), None) => Some(cap.clone()),
+        (None, Some(cut)) => Some(cut.clone()),
+        (None, None) => None,
+    };
+
+    Block::CodeBlock {
+        title: Some(code.path.clone()),
+        caption,
+        language: ProofLang::fence_tag(&code.path),
+        lines,
+    }
 }
 
-/// Renders a [`DecisionView`] as a complete semantic [`Doc`] following the
-/// Plan Review order (`the change`, numbered tasks, `what it says`, `findings`,
-/// `what you say`, and the question with every menu option).
+/// Renders a [`DecisionView`] as a complete semantic [`Document`] following the
+/// Plan Review order (`the change`, numbered tasks, `decided for you`, `out of
+/// scope`, `risks`, `findings`, `your notes`, and `options`).
 #[must_use]
-pub fn render_decision(view: &DecisionView) -> Doc {
+pub fn render_decision(view: &DecisionView) -> Document {
     let state_label = if view.open { "open" } else { "resolved" };
-    let mut doc = Doc::new()
-        .with(Heading::new(format!(
-            "Decision {} ({}, {}, node {})",
-            view.id.as_str(),
-            decision_kind_label(view.kind),
-            state_label,
-            view.node.as_str()
-        )))
-        .with(Prose::new(&view.question));
+    let mut doc = titled_doc(format!(
+        "Decision {} ({}, {}, node {})",
+        view.id.as_str(),
+        decision_kind_label(view.kind),
+        state_label,
+        view.node.as_str()
+    ))
+    .with(prose(&view.question));
 
     if let Some(prior) = &view.previous_round {
-        doc = append_prior_round(doc, prior);
+        doc = doc.with(build_prior_round_block(prior));
     }
 
     if let Some(plan) = &view.plan {
@@ -891,38 +961,37 @@ pub fn render_decision(view: &DecisionView) -> Doc {
     }
 
     if let Some(qdoc) = &view.questions {
-        doc = append_questions_place(doc, qdoc, &BTreeMap::new(), None);
+        doc = doc.with(build_questions_block(qdoc, &BTreeMap::new()));
     }
 
     if !view.findings.is_empty() {
-        doc = append_findings_place(doc, view, None);
+        doc = doc.with(build_findings_block(view));
     }
 
     if !view.notes.is_empty() {
-        doc = append_notes_place(doc, &view.notes);
+        doc = doc.with(build_notes_block(&view.notes));
     }
 
-    append_decision_foot(doc, view)
+    doc.with(build_decision_foot_block(view))
 }
 
-fn append_prior_round(doc: Doc, prior: &RoundComparisonView) -> Doc {
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "Since previous round"));
-    let mut fields = Fields::new().push_if("previous option", prior.option_taken.as_str());
+fn build_prior_round_block(prior: &RoundComparisonView) -> Block {
+    let mut children = Vec::new();
+    let mut rows = vec![kv("previous option", prior.option_taken.as_str())];
     if let Some(text) = &prior.answer_text {
-        fields = fields.push_if("previous answer", text);
+        rows.push(kv("previous answer", text));
     }
-    sec = sec.with(fields);
-    for note in &prior.notes {
-        let caution = matches!(note.state, NoteState::ReachedNoSession)
-            || note.answers.iter().any(|a| !a.followed || a.work_not_kept);
+    children.push(kv_block(rows));
+    for n in &prior.notes {
+        let caution = matches!(n.state, NoteState::ReachedNoSession)
+            || n.answers.iter().any(|a| !a.followed || a.work_not_kept);
         let prefix = if caution { "caution:" } else { "ok:" };
-        let summary = format!(
-            "{} -> {}: {}",
-            note.part,
-            note_state_label(note.state),
-            note.text
-        );
-        sec = sec.with(SurcoNote::new(format!("{prefix} {summary}")));
+        children.push(note(format!(
+            "{prefix} {} -> {}: {}",
+            n.part,
+            note_state_label(n.state),
+            n.text
+        )));
     }
     for (part_key, state) in &prior.part_changes {
         let label = match state {
@@ -932,52 +1001,36 @@ fn append_prior_round(doc: Doc, prior: &RoundComparisonView) -> Doc {
             PartDiffState::Stands => "stands",
             PartDiffState::Settled => "settled",
         };
-        sec = sec.with(SurcoNote::new(format!("part {part_key}: {label}")));
+        children.push(note(format!("part {part_key}: {label}")));
     }
-    doc.with(sec)
+    section("Since previous round", children)
 }
 
-fn append_plan_places(mut doc: Doc, view: &DecisionView, plan: &TasksDocument) -> Doc {
-    doc = append_the_change_place(doc, view, plan, None);
+fn append_plan_places(mut doc: Document, view: &DecisionView, plan: &TasksDocument) -> Document {
+    doc = doc.with(build_the_change_block(view, plan));
 
-    // One place per task, numbered in the plan's order (whole page includes both proof and changes).
     for (idx, task) in plan.tasks.iter().enumerate() {
-        doc = append_task_full_page(doc, view, idx, task);
+        doc = doc.with(build_task_full_block(view, idx, task));
     }
 
-    // what it says: decided for you, out of scope, risks.
     if !plan.choices.is_empty() {
-        doc = append_choices_place(doc, view, plan, None);
+        doc = doc.with(build_choices_block(view, plan));
     }
     if !plan.out_of_scope.is_empty() {
-        doc = append_out_of_scope_place(doc, view, plan, None);
+        doc = doc.with(build_out_of_scope_block(view, plan));
     }
     if !plan.risks.is_empty() {
-        doc = append_risks_place(doc, view, plan, None);
+        doc = doc.with(build_risks_block(view, plan));
     }
 
     doc
 }
 
-fn append_the_change_place(
-    doc: Doc,
-    view: &DecisionView,
-    plan: &TasksDocument,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let plan_marked = highlight.is_some_and(|h| matches!(h.part, Part::Plan));
-    let heading_line = if plan_marked {
-        Line::new()
-            .push(Tone::Caution, "[note target] ")
-            .push(Tone::Strong, "the change")
-    } else {
-        Line::new().push(Tone::Strong, "the change")
-    };
-    let mut change_sec = Section::new(heading_line);
+fn build_the_change_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+    let mut children = Vec::new();
     let overview = plan.description.as_deref().unwrap_or(&plan.summary);
-    change_sec = change_sec.with(Prose::new(overview));
+    children.push(prose(overview));
 
-    // look at these first.
     let mut look_first = Vec::new();
     for f in &view.findings {
         if matches!(
@@ -986,31 +1039,33 @@ fn append_the_change_place(
         ) {
             let loc = f.location.as_deref().unwrap_or("plan");
             let status = if f.settled { " (settled)" } else { "" };
-            look_first.push(format!(
+            look_first.push(note(format!(
                 "[{}] {loc}: {}{status}",
                 finding_severity_label(f.severity),
                 f.summary
-            ));
+            )));
         }
     }
     for t in &plan.tasks {
         if let Some(reason) = &t.unproven {
-            look_first.push(format!("task {} without proof: {reason}", t.id.as_str()));
+            look_first.push(note(format!(
+                "task {} without proof: {reason}",
+                t.id.as_str()
+            )));
         }
     }
     if !plan.choices.is_empty() {
-        look_first.push(format!("{} choices decided for you", plan.choices.len()));
+        look_first.push(note(format!(
+            "{} choices decided for you",
+            plan.choices.len()
+        )));
     }
     if !look_first.is_empty() {
-        let mut first_sec = Section::new(Line::new().push(Tone::Caution, "look at these first"));
-        for row in look_first {
-            first_sec = first_sec.with(SurcoNote::new(row));
-        }
-        change_sec = change_sec.with(first_sec);
+        children.push(subsection(Tone::Warning, "look at these first", look_first));
     }
 
     if let Some(rec) = &view.recommendation {
-        change_sec = change_sec.with(SurcoNote::new(format!(
+        children.push(note(format!(
             "recommended by {}: {} ({})",
             rec.by,
             rec.option.as_str(),
@@ -1019,22 +1074,29 @@ fn append_the_change_place(
     }
 
     if let Some(design) = plan.design.as_deref().filter(|d| !d.trim().is_empty()) {
-        change_sec = change_sec.with(Prose::new(design));
+        children.push(prose(design));
     }
 
     if !plan.tasks.is_empty() {
-        let mut order_fields = Fields::new();
-        for (i, t) in plan.tasks.iter().enumerate() {
-            let deps = if t.depends_on.is_empty() {
-                "independent".to_string()
-            } else {
-                let ids: Vec<&str> = t.depends_on.iter().map(|d| d.as_str()).collect();
-                format!("after {}", ids.join(", "))
-            };
-            order_fields = order_fields.push_if(format!("{}. {}", i + 1, t.id.as_str()), deps);
-        }
-        change_sec = change_sec
-            .with(Section::new(Line::new().push(Tone::Strong, "order of work")).with(order_fields));
+        let order_rows = plan
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let deps = if t.depends_on.is_empty() {
+                    "independent".to_string()
+                } else {
+                    let ids: Vec<&str> = t.depends_on.iter().map(|d| d.as_str()).collect();
+                    format!("after {}", ids.join(", "))
+                };
+                kv(format!("{}. {}", i + 1, t.id.as_str()), deps)
+            })
+            .collect();
+        children.push(subsection(
+            Tone::Strong,
+            "order of work",
+            vec![kv_block(order_rows)],
+        ));
     }
 
     let red_base = view
@@ -1047,37 +1109,39 @@ fn append_the_change_place(
         .iter()
         .filter(|c| c.is_guard && c.base_status == "green")
         .count();
-    let mut meta = Fields::new()
-        .push_if(
+    let mut meta = vec![
+        kv(
             "base judgment",
             format!("{red_base} criteria red on base, {green_guards} guards green"),
-        )
-        .push_if("tasks", plan.tasks.len().to_string());
+        ),
+        kv("tasks", plan.tasks.len().to_string()),
+    ];
     for (doc_name, deliverer) in &view.document_deliverers {
         let who = match (&deliverer.runner, &deliverer.model) {
             (Some(r), Some(m)) => format!("{r} ({m})"),
             (Some(r), None) => r.clone(),
             _ => deliverer.node.as_str().to_string(),
         };
-        meta = meta.push_if(format!("delivered {doc_name}"), who);
+        meta.push(kv(format!("delivered {doc_name}"), who));
     }
-    change_sec = change_sec.with(meta);
+    children.push(kv_block(meta));
 
-    for note in view.notes.iter().filter(|n| matches!(n.part, Part::Plan)) {
-        change_sec = change_sec.with(SurcoNote::new(format!(
+    for n in view.notes.iter().filter(|n| matches!(n.part, Part::Plan)) {
+        children.push(note(format!(
             "[{}] {}",
-            author_note_label(&note.author),
-            note.text
+            author_note_label(&n.author),
+            n.text
         )));
     }
-    doc.with(change_sec)
+
+    section("the change", children)
 }
 
-fn task_proof_summary_line(view: &DecisionView, task: &TaskItem) -> Line {
+/// Summarizes a task's base proof state as plain prose.
+#[must_use]
+pub fn task_proof_summary_text(view: &DecisionView, task: &TaskItem) -> String {
     if let Some(reason) = &task.unproven {
-        return Line::new()
-            .push(Tone::Caution, "unproven: ")
-            .push(Tone::Plain, reason);
+        return format!("unproven: {reason}");
     }
     let task_base: Vec<_> = view
         .base_criteria
@@ -1093,73 +1157,20 @@ fn task_proof_summary_line(view: &DecisionView, task: &TaskItem) -> Line {
         .filter(|c| c.is_guard && c.base_status == "green")
         .count();
     if task_base.is_empty() {
-        Line::new()
-            .push(Tone::Strong, "proof: ")
-            .plain(format!("{} criteria", task.criteria.len()))
+        format!("{} criteria", task.criteria.len())
     } else {
-        Line::new()
-            .push(Tone::Strong, "proof: ")
-            .push(Tone::Failed, format!("{red} red on base"))
-            .plain(", ")
-            .push(Tone::Done, format!("{guards} guards green"))
+        format!("{red} red on base, {guards} guards green")
     }
 }
 
-fn append_task_place(
-    doc: Doc,
-    view: &DecisionView,
-    idx: usize,
-    task: &TaskItem,
-    show_proof: bool,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let mut doc = append_task_header(doc, view, idx, task, show_proof, show_proof, highlight);
-    if show_proof {
-        doc = append_task_proof_contents(doc, view, task, highlight);
-    } else {
-        doc = append_task_change_contents(doc, view, idx, task, highlight);
-    }
-    doc
-}
-
-fn append_task_header(
-    doc: Doc,
-    view: &DecisionView,
-    idx: usize,
-    task: &TaskItem,
-    proof_view_badge: bool,
-    omit_uses: bool,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let task_marked =
-        highlight.is_some_and(|h| matches!(h.part, Part::Task { task: t } if t == &task.id));
-    let heading_text = format!(
-        "{}. {} ({}){}",
-        idx + 1,
-        task.title,
-        task.id.as_str(),
-        if proof_view_badge { " - proof" } else { "" }
-    );
-    let heading_line = if task_marked {
-        Line::new()
-            .push(Tone::Caution, "[note target] ")
-            .push(Tone::Strong, heading_text)
-    } else {
-        Line::new().push(Tone::Strong, heading_text)
-    };
-    let mut header_sec = Section::new(heading_line);
-
-    let task_findings: Vec<_> = view
+fn build_task_full_block(view: &DecisionView, idx: usize, task: &TaskItem) -> Block {
+    let mut children = Vec::new();
+    for f in view
         .findings
         .iter()
-        .filter(|f| {
-            f.location
-                .as_deref()
-                .is_some_and(|loc| loc.contains(task.id.as_str()))
-        })
-        .collect();
-    for f in task_findings {
-        header_sec = header_sec.with(SurcoNote::new(format!(
+        .filter(|f| finding_relates_to_task(f, task))
+    {
+        children.push(note(format!(
             "[{}] {}: {}",
             finding_severity_label(f.severity),
             f.id,
@@ -1167,74 +1178,45 @@ fn append_task_header(
         )));
     }
 
-    let proof_line = task_proof_summary_line(view, task);
-    let mut meta = Fields::new().push_if("proof", proof_line.text());
+    let mut meta = vec![kv("proof", task_proof_summary_text(view, task))];
     if !task.depends_on.is_empty() {
         let deps: Vec<&str> = task.depends_on.iter().map(|d| d.as_str()).collect();
-        meta = meta.push_if("depends on", deps.join(", "));
+        meta.push(kv("depends on", deps.join(", ")));
     }
-    if !task.uses.is_empty() && !omit_uses {
-        meta = meta.push_if("uses", task.uses.join(", "));
+    if !task.uses.is_empty() {
+        meta.push(kv("uses", task.uses.join(", ")));
     }
-    header_sec = header_sec.with(meta);
-    for note in view
+    children.push(kv_block(meta));
+
+    for n in view
         .notes
         .iter()
         .filter(|n| matches!(&n.part, Part::Task { task: t } if t == &task.id))
     {
-        header_sec = header_sec.with(SurcoNote::new(format!(
+        children.push(note(format!(
             "[{}] {}",
-            author_note_label(&note.author),
-            note.text
+            author_note_label(&n.author),
+            n.text
         )));
     }
-    doc.with(header_sec)
-}
 
-fn append_task_proof_contents(
-    mut doc: Doc,
-    view: &DecisionView,
-    task: &TaskItem,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let proof_hl = highlight.filter(|h| matches!(h.part, Part::Proof { task: t } if t == &task.id));
-    if proof_hl.is_some_and(|h| h.passage.is_none()) {
-        doc = doc.with(SurcoNote::new(format!(
-            "[note target] proof for `{}`",
-            task.id.as_str()
-        )));
-    }
-    let crit_hl_range = proof_hl.and_then(|h| h.passage);
     if !task.criteria.is_empty() {
-        let criteria_items: Vec<String> = task
+        let items: Vec<String> = task
             .criteria
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let text = match c {
-                    TaskCriterion::Cmd { cmd, proves, .. } => format!("{proves} [{cmd}]"),
-                    TaskCriterion::Run { run, proves, .. } => {
-                        format!("{proves} [{}]", run.as_str())
-                    }
-                    TaskCriterion::Gone { gone, proves, .. } => {
-                        format!("{proves} [gone: {gone}]")
-                    }
-                };
-                let num = u32::try_from(i + 1).unwrap_or(1);
-                if crit_hl_range.is_some_and(|p| num >= p.start && num <= p.end) {
-                    format!("[marked] {text}")
-                } else {
-                    text
-                }
+            .map(|c| match c {
+                TaskCriterion::Cmd { cmd, proves, .. } => format!("{proves} [{cmd}]"),
+                TaskCriterion::Run { run, proves, .. } => format!("{proves} [{}]", run.as_str()),
+                TaskCriterion::Gone { gone, proves, .. } => format!("{proves} [gone: {gone}]"),
             })
             .collect();
-        doc = doc
-            .with(Section::new(Line::new().push(Tone::Strong, "criteria")))
-            .with(NumberedList {
-                items: criteria_items,
-            });
+        children.push(subsection(
+            Tone::Strong,
+            "criteria",
+            vec![list_block(true, items)],
+        ));
     } else if let Some(reason) = &task.unproven {
-        doc = doc.with(SurcoNote::new(format!("unproven: {reason}")));
+        children.push(note(format!("unproven: {reason}")));
     }
 
     let mut task_proof_paths = BTreeSet::new();
@@ -1258,34 +1240,16 @@ fn append_task_proof_contents(
                 task: task.id.clone(),
                 path: proof_path.clone(),
             };
-            let code =
-                build_proof_code_highlighted(&proof_path, content, &part, &view.notes, highlight);
-            doc = doc.with(code);
+            let code = build_proof_code_highlighted(&proof_path, content, &part, &view.notes, None);
+            children.push(numbered_code_to_block(&code));
         }
     }
-    doc
-}
 
-fn append_task_change_contents(
-    mut doc: Doc,
-    view: &DecisionView,
-    idx: usize,
-    task: &TaskItem,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
     for change in &task.changes {
         let part = Part::Change {
             task: task.id.clone(),
             path: change.at.clone(),
         };
-        let change_heading_marked =
-            highlight.is_some_and(|h| h.part == &part && h.passage.is_none());
-        if change_heading_marked {
-            doc = doc.with(SurcoNote::new(format!(
-                "[note target] change `{}`",
-                change.at
-            )));
-        }
         let code_str = change.code.as_deref().unwrap_or_default();
         let code = build_change_code_highlighted(
             &change.at,
@@ -1293,244 +1257,163 @@ fn append_task_change_contents(
             code_str,
             &part,
             &view.notes,
-            highlight,
+            None,
         );
-        doc = doc.with(code);
+        children.push(numbered_code_to_block(&code));
     }
 
-    let mut details =
-        Section::new(Line::new().push(Tone::Muted, format!("task {} notes", idx + 1)));
-    let mut has_details = false;
+    let mut detail_rows = Vec::new();
     if let Some(planner_notes) = &task.notes {
-        details = details.with(Fields::new().push_if("planner says", planner_notes));
-        has_details = true;
+        detail_rows.push(kv("planner says", planner_notes));
     }
     if !task.invariants.is_empty() {
-        details = details.with(Fields::new().push_if("invariants", task.invariants.join("; ")));
-        has_details = true;
+        detail_rows.push(kv("invariants", task.invariants.join("; ")));
     }
     if !task.scope.is_empty() {
-        details = details.with(Fields::new().push_if("scope", task.scope.join(", ")));
-        has_details = true;
+        detail_rows.push(kv("scope", task.scope.join(", ")));
     }
-    if has_details {
-        doc = doc.with(details);
+    if !detail_rows.is_empty() {
+        children.push(subsection(
+            Tone::Muted,
+            format!("task {} notes", idx + 1),
+            vec![kv_block(detail_rows)],
+        ));
     }
-    doc
+
+    section(
+        format!("{}. {} ({})", idx + 1, task.title, task.id.as_str()),
+        children,
+    )
 }
 
-fn append_task_full_page(mut doc: Doc, view: &DecisionView, idx: usize, task: &TaskItem) -> Doc {
-    doc = append_task_header(doc, view, idx, task, false, false, None);
-    doc = append_task_proof_contents(doc, view, task, None);
-    doc = append_task_change_contents(doc, view, idx, task, None);
-    doc
-}
-
-fn append_choices_place(
-    doc: Doc,
-    view: &DecisionView,
-    plan: &TasksDocument,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let mut csec = Section::new(Line::new().push(Tone::Strong, "decided for you"));
+fn build_choices_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+    let mut children = Vec::new();
     for c in &plan.choices {
         let part = Part::Choice { id: c.id.clone() };
-        let marked = highlight.is_some_and(|h| h.part == &part);
-        let mut fields = Fields::new();
-        if marked {
-            fields = fields.push_if("note target", c.id.as_str());
-        }
-        fields = fields
-            .push_if("question", &c.question)
-            .push_if("picked", &c.choice);
+        let mut rows = vec![kv("question", &c.question), kv("picked", &c.choice)];
         if !c.alternatives.is_empty() {
-            fields = fields.push_if("alternatives", c.alternatives.join(", "));
+            rows.push(kv("alternatives", c.alternatives.join(", ")));
         }
-        fields = fields.push_if("why", &c.why);
+        rows.push(kv("why", &c.why));
         if !c.answers.is_empty() {
-            fields = fields.push_if("answers", c.answers.join("; "));
+            rows.push(kv("answers", c.answers.join("; ")));
         }
-        csec = csec.with(fields);
-        for note in view.notes.iter().filter(|n| n.part == part) {
-            csec = csec.with(SurcoNote::new(format!(
+        children.push(kv_block(rows));
+        for n in view.notes.iter().filter(|n| n.part == part) {
+            children.push(note(format!(
                 "[{}] {}",
-                author_note_label(&note.author),
-                note.text
+                author_note_label(&n.author),
+                n.text
             )));
         }
     }
-    doc.with(csec)
+    section("decided for you", children)
 }
 
-fn append_out_of_scope_place(
-    mut doc: Doc,
-    view: &DecisionView,
-    plan: &TasksDocument,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let oos_hl = highlight.filter(|h| matches!(h.part, Part::OutOfScope));
-    let hl_range = oos_hl.and_then(|h| h.passage);
-    let items: Vec<String> = plan
-        .out_of_scope
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let num = u32::try_from(i + 1).unwrap_or(1);
-            if hl_range.is_some_and(|p| num >= p.start && num <= p.end) {
-                format!("[marked] {item}")
-            } else {
-                item.clone()
-            }
-        })
-        .collect();
-    doc = doc.with(Heading::new("out of scope"));
-    if oos_hl.is_some_and(|h| h.passage.is_none()) {
-        doc = doc.with(SurcoNote::new("[note target] out of scope"));
-    }
-    doc = doc.with(NumberedList { items });
-    for note in view
+fn build_out_of_scope_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+    let mut children = vec![list_block(true, plan.out_of_scope.clone())];
+    for n in view
         .notes
         .iter()
         .filter(|n| matches!(n.part, Part::OutOfScope))
     {
-        doc = doc.with(SurcoNote::new(format!(
+        children.push(note(format!(
             "[{}] {}",
-            author_note_label(&note.author),
-            note.text
+            author_note_label(&n.author),
+            n.text
         )));
     }
-    doc
+    section("out of scope", children)
 }
 
-fn append_risks_place(
-    mut doc: Doc,
-    view: &DecisionView,
-    plan: &TasksDocument,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let risks_hl = highlight.filter(|h| matches!(h.part, Part::Risks));
-    let hl_range = risks_hl.and_then(|h| h.passage);
-    let items: Vec<String> = plan
-        .risks
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let num = u32::try_from(i + 1).unwrap_or(1);
-            if hl_range.is_some_and(|p| num >= p.start && num <= p.end) {
-                format!("[marked] {item}")
-            } else {
-                item.clone()
-            }
-        })
-        .collect();
-    doc = doc.with(Heading::new("risks"));
-    if risks_hl.is_some_and(|h| h.passage.is_none()) {
-        doc = doc.with(SurcoNote::new("[note target] risks"));
-    }
-    doc = doc.with(NumberedList { items });
-    for note in view.notes.iter().filter(|n| matches!(n.part, Part::Risks)) {
-        doc = doc.with(SurcoNote::new(format!(
+fn build_risks_block(view: &DecisionView, plan: &TasksDocument) -> Block {
+    let mut children = vec![list_block(true, plan.risks.clone())];
+    for n in view.notes.iter().filter(|n| matches!(n.part, Part::Risks)) {
+        children.push(note(format!(
             "[{}] {}",
-            author_note_label(&note.author),
-            note.text
+            author_note_label(&n.author),
+            n.text
         )));
     }
-    doc
+    section("risks", children)
 }
 
-fn append_questions_place(
-    doc: Doc,
-    qdoc: &QuestionsDocument,
-    answers: &BTreeMap<String, String>,
-    active_question: Option<usize>,
-) -> Doc {
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "questions"));
+fn build_questions_block(qdoc: &QuestionsDocument, answers: &BTreeMap<String, String>) -> Block {
+    let mut children = Vec::new();
     for (idx, q) in qdoc.questions.iter().enumerate() {
         let kind_label = match q.kind {
             QuestionType::Text => "text",
             QuestionType::Choice => "choice",
             QuestionType::Bool => "bool",
         };
-        let marker = if active_question == Some(idx) {
-            "> "
-        } else {
-            ""
-        };
         let current = answers
             .get(q.id.as_str())
             .filter(|v| !v.is_empty())
             .map(String::as_str)
             .unwrap_or("(unanswered)");
-        let mut fields = Fields::new()
-            .push_if(
-                format!("{marker}{}. {} ({kind_label})", idx + 1, q.id.as_str()),
+        let mut rows = vec![
+            kv(
+                format!("{}. {} ({kind_label})", idx + 1, q.id.as_str()),
                 &q.text,
-            )
-            .push_if("answer", current);
+            ),
+            kv("answer", current),
+        ];
         if !q.values.is_empty() {
-            fields = fields.push_if("choices", q.values.join(" | "));
+            rows.push(kv("choices", q.values.join(" | ")));
         }
         if let Some(assumes) = &q.assumes {
-            fields = fields.push_if("assumes", assumes);
+            rows.push(kv("assumes", assumes));
         }
-        sec = sec.with(fields);
+        children.push(kv_block(rows));
     }
-    doc.with(sec)
+    section("questions", children)
 }
 
-fn append_findings_place(
-    doc: Doc,
-    view: &DecisionView,
-    highlight: Option<NoteHighlight<'_>>,
-) -> Doc {
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "findings"));
+fn build_findings_block(view: &DecisionView) -> Block {
+    let mut children = Vec::new();
     for f in &view.findings {
         let loc = f.location.as_deref().unwrap_or("plan");
-        let marked = highlight
-            .is_some_and(|h| matches!(h.part, Part::Finding { id } if id.as_str() == f.id));
-        let prefix = if marked { "[note target] " } else { "" };
-        let mut line = format!(
-            "{prefix}[{}] {} ({loc}): {}",
+        let mut text = format!(
+            "[{}] {} ({loc}): {}",
             finding_severity_label(f.severity),
             f.id,
             f.summary
         );
         if let Some(crit) = &f.proposed_criterion {
-            line.push_str(&format!(" | proposed criterion: {crit}"));
+            text.push_str(&format!(" | proposed criterion: {crit}"));
         }
         if let Some(ans) = &f.answer {
-            line.push_str(&format!(" -> {ans}"));
+            text.push_str(&format!(" -> {ans}"));
         }
-        sec = sec.with(SurcoNote::new(line));
-        for note in view
+        children.push(note(text));
+        for n in view
             .notes
             .iter()
             .filter(|n| matches!(&n.part, Part::Finding { id } if id.as_str() == f.id))
         {
-            sec = sec.with(SurcoNote::new(format!(
+            children.push(note(format!(
                 "  [{}] {}",
-                author_note_label(&note.author),
-                note.text
+                author_note_label(&n.author),
+                n.text
             )));
         }
     }
-    doc.with(sec)
+    section("findings", children)
 }
 
-fn append_notes_place(doc: Doc, notes: &[NoteView]) -> Doc {
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "your notes"));
+fn build_notes_block(notes: &[NoteView]) -> Block {
+    let mut children = Vec::new();
     for n in notes {
         let header = match &n.passage {
             Some(p) => format!("{} (lines {}..{}): {}", n.part, p.start, p.end, n.text),
             None => format!("{}: {}", n.part, n.text),
         };
-        sec = sec.with(
-            Fields::new()
-                .push_if(author_note_label(&n.author), header)
-                .push_if("state", note_state_label(n.state)),
-        );
+        children.push(kv_block(vec![
+            kv(author_note_label(&n.author), header),
+            kv("state", note_state_label(n.state)),
+        ]));
         for (ln, text) in &n.quoted_lines {
-            sec = sec.with(SurcoNote::new(format!("  {ln}: {text}")));
+            children.push(note(format!("  {ln}: {text}")));
         }
         for ans in &n.answers {
             let status = if ans.work_not_kept {
@@ -1540,29 +1423,29 @@ fn append_notes_place(doc: Doc, notes: &[NoteView]) -> Doc {
             } else {
                 "not followed"
             };
-            sec = sec.with(SurcoNote::new(format!(
+            children.push(note(format!(
                 "answer ({status}, {}): {}",
                 ans.session_id.as_str(),
                 ans.text
             )));
         }
     }
-    doc.with(sec)
+    section("your notes", children)
 }
 
-fn append_decision_foot(doc: Doc, view: &DecisionView) -> Doc {
-    let mut sec = Section::new(Line::new().push(Tone::Strong, "options"));
+fn build_decision_foot_block(view: &DecisionView) -> Block {
+    let mut children = Vec::new();
     for (idx, entry) in view.menu.iter().enumerate() {
-        sec = sec.with(SurcoNote::new(format_menu_entry(idx + 1, entry, view)));
+        children.push(note(format_menu_entry(idx + 1, entry, view)));
     }
     if let Some(resolved) = &view.resolved_option {
-        let mut fields = Fields::new().push_if("chosen", resolved.as_str());
+        let mut rows = vec![kv("chosen", resolved.as_str())];
         if let Some(text) = &view.resolved_text {
-            fields = fields.push_if("answer", text);
+            rows.push(kv("answer", text));
         }
-        sec = sec.with(fields);
+        children.push(kv_block(rows));
     }
-    doc.with(sec)
+    section_toned(Tone::Strong, "options", children)
 }
 
 /// Formats one option line from [`DecisionMenuEntry`] stating where it leads,
@@ -1627,7 +1510,83 @@ pub fn format_menu_entry(ordinal: usize, entry: &DecisionMenuEntry, view: &Decis
     parts.join(" - ")
 }
 
-fn note_state_label(state: NoteState) -> &'static str {
+/// Formats the validation refusal message when required decision questions remain unanswered.
+#[must_use]
+pub fn format_missing_required_questions(missing_ids: &[String]) -> String {
+    let noun = if missing_ids.len() == 1 {
+        "required question"
+    } else {
+        "required questions"
+    };
+    format!(
+        "Answer {noun} before confirming: {}",
+        missing_ids.join(", ")
+    )
+}
+
+/// Builds the full list of consequence disclosure lines shown in a Plan Review
+/// 2-step confirmation footer so routing, proof restrictions, accepted major
+/// findings, and unopened places stay owned by `yunta-render`.
+#[must_use]
+pub fn format_confirm_consequences(
+    ordinal: usize,
+    entry: &DecisionMenuEntry,
+    view: &DecisionView,
+    unopened_places: &[String],
+) -> Vec<String> {
+    let mut lines = vec![format_menu_entry(ordinal, entry, view)];
+    for dest in &entry.note_routing {
+        let anchor = match dest.passage {
+            Some(p) => format!("{} (lines {}..{})", dest.part, p.start, p.end),
+            None => dest.part.to_string(),
+        };
+        let target = match (&dest.target_kind[..], dest.target_name.as_deref()) {
+            ("no_session" | "none", _) => "reaches no session".to_string(),
+            (kind, Some(name)) => format!("{kind} `{name}`"),
+            (kind, None) => kind.to_string(),
+        };
+        lines.push(format!("Note {anchor} -> {target}."));
+        if dest.builder_cannot_edit_proof {
+            lines.push(format!(
+                "Warning: builder cannot edit proof files for {anchor}; adjust the plan to change proofs."
+            ));
+        }
+    }
+    let open_majors: Vec<&FindingView> = view
+        .findings
+        .iter()
+        .filter(|f| {
+            !f.settled
+                && matches!(
+                    f.severity,
+                    FindingSeverity::Major | FindingSeverity::Blocking
+                )
+        })
+        .collect();
+    if entry.to_node.is_none() && !open_majors.is_empty() {
+        for f in open_majors {
+            lines.push(format!(
+                "Accepts {}: {} ({}).",
+                finding_severity_label(f.severity),
+                f.summary,
+                f.id
+            ));
+        }
+    }
+    if !unopened_places.is_empty() {
+        let label = if unopened_places.len() == 1 {
+            "Unopened place"
+        } else {
+            "Unopened places"
+        };
+        lines.push(format!("{label}: {}.", unopened_places.join(", ")));
+    }
+    lines
+}
+
+/// Human-facing label for [`NoteState`].
+#[must_use]
+pub const fn note_state_label(state: NoteState) -> &'static str {
     match state {
         NoteState::Pending => "pending",
         NoteState::WaitingForTask => "waiting for task",
@@ -1636,7 +1595,9 @@ fn note_state_label(state: NoteState) -> &'static str {
     }
 }
 
-fn finding_severity_label(sev: FindingSeverity) -> &'static str {
+/// Human-facing label for [`FindingSeverity`].
+#[must_use]
+pub const fn finding_severity_label(sev: FindingSeverity) -> &'static str {
     match sev {
         FindingSeverity::Note => "note",
         FindingSeverity::Minor => "minor",
@@ -1648,6 +1609,52 @@ fn finding_severity_label(sev: FindingSeverity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yunta_domain::document::TaskChange;
+    use yunta_domain::id::TaskId;
+
+    #[test]
+    fn finding_relates_to_task_matches_exact_id_and_change_path_without_substring_false_positives()
+    {
+        let task = TaskItem {
+            id: TaskId::parse("auth").unwrap(),
+            title: "Auth".into(),
+            depends_on: Vec::new(),
+            criteria: Vec::new(),
+            unproven: None,
+            uses: Vec::new(),
+            changes: vec![TaskChange {
+                at: "src/auth.rs".into(),
+                what: "Fix auth".into(),
+                code: None,
+            }],
+            notes: None,
+            invariants: Vec::new(),
+            scope: Vec::new(),
+        };
+        let make_finding = |loc: &str| FindingView {
+            id: "F-1".into(),
+            severity: FindingSeverity::Major,
+            summary: "check".into(),
+            location: Some(loc.into()),
+            settled: false,
+            proposed_criterion: None,
+            answer: None,
+        };
+        assert!(finding_relates_to_task(&make_finding("task:auth"), &task));
+        assert!(finding_relates_to_task(
+            &make_finding("proof:auth:1"),
+            &task
+        ));
+        assert!(finding_relates_to_task(&make_finding("src/auth.rs"), &task));
+        assert!(!finding_relates_to_task(
+            &make_finding("task:auth-refresh"),
+            &task
+        ));
+        assert!(!finding_relates_to_task(
+            &make_finding("src/oauth.rs"),
+            &task
+        ));
+    }
 
     #[test]
     fn rust_syn_folding_handles_braces_in_strings_raw_strings_chars_comments_and_multiline_sig() {
@@ -1770,6 +1777,52 @@ def test_payload():
                 .iter()
                 .any(|r| matches!(r, CodeRow::Source { number: 9, text, .. } if text.starts_with("def test_payload"))),
             "Python test_ function must stay unfolded at line 9: {py_rows:?}"
+        );
+    }
+
+    #[test]
+    fn finding_relates_to_task_matches_exact_task_prefixes_and_file_line_without_cross_task_collision(
+    ) {
+        use yunta_domain::document::TaskChange;
+        use yunta_domain::id::TaskId;
+
+        let task1 = TaskItem {
+            id: TaskId::parse("t1").unwrap(),
+            title: "Task 1".into(),
+            scope: vec!["src/auth.rs".into()],
+            criteria: Vec::new(),
+            changes: vec![TaskChange {
+                at: "src/auth.rs".into(),
+                what: "update auth".into(),
+                code: None,
+            }],
+            uses: Vec::new(),
+            depends_on: Vec::new(),
+            invariants: Vec::new(),
+            notes: None,
+            unproven: None,
+        };
+        let mk = |loc: &str| FindingView {
+            id: "f1".into(),
+            severity: FindingSeverity::Major,
+            summary: "check".into(),
+            location: Some(loc.into()),
+            settled: false,
+            proposed_criterion: None,
+            answer: None,
+        };
+
+        assert!(finding_relates_to_task(&mk("task:t1"), &task1));
+        assert!(finding_relates_to_task(
+            &mk("change:t1:src/auth.rs"),
+            &task1
+        ));
+        assert!(finding_relates_to_task(&mk("src/auth.rs:42"), &task1));
+        assert!(finding_relates_to_task(&mk("src/auth.rs:10-20"), &task1));
+        assert!(!finding_relates_to_task(&mk("task:t10"), &task1));
+        assert!(
+            !finding_relates_to_task(&mk("change:t2:src/auth.rs"), &task1),
+            "must not false-positive when location explicitly targets another task id"
         );
     }
 }

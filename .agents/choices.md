@@ -9,7 +9,7 @@
 - **Visual workflow canvas over YAML source:** The workflow files in git remain the canonical editable format. The canvas edits YAML via span-preserving AST patches so comments and key ordering stay intact without introducing a second workflow format.
 - **Windows ships clients only:** The `yunta` CLI and desktop app build and test on Windows as remote clients talking to a Unix daemon or server. Engine, store, sandbox, and worker crates target Unix.
 - **Single-source CI workflow:** All CI jobs live in one table in `xtask/src/ci.rs`, which both runs matching jobs locally (`cargo xtask ci`) and renders `.github/workflows/ci.yml`.
-- **Shared visual tokens, native platform hosts:** Every surface consumes `surco-tokens` for color, typography, spacing, and motion while choosing its native UI stack (`gpui` directly for `yunta-desktop`, and Surco for terminal and static documents).
+- **Shared visual tokens, native platform hosts:** Every surface consumes `surco-tokens` for color, typography, spacing, and motion while choosing its native UI stack (`ratatui` over `surco-tty` for `yunta-tui`, `gpui` directly for `yunta-desktop`, React + TypeScript for `web/`, and `surco-core` documents for CLI, MCP, and bridges).
 
 ## Explicit non-goals
 

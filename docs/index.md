@@ -11,7 +11,7 @@ This manual documents Yunta from product overview down to technical guarantees. 
 ## 2. Guides
 
 - [Writing Workflows](guides/writing-workflows.md) — workflow YAML structure, static check rules, and revision-checked compare-and-swap saves.
-- [Interactive Terminal Interface (TUI)](guides/tui.md) — full-screen Surco application, six screens, inline Plan Review notes, and two-step confirmations.
+- [Interactive Terminal Interface (TUI)](guides/tui.md) — native Ratatui terminal cockpit over `surco-tty`, live daemon push views, inline Plan Review notes, and reflow-safe two-step confirmations.
 - [Browser Web Workspace and Visual Workflow Editor](guides/web.md) — WebAssembly browser app, 3-layer calm destinations (`Today · Work · Health · Knowledge · Settings`), span-preserving workflow editor, and loopback `yunta open`.
 - [Native Desktop Application](guides/desktop.md) — hardware-accelerated macOS, Linux, and Windows desktop host over `surco-desktop`, single-foreground session continuity, non-destructive tray/notifications, and multi-daemon connectivity.
 - [Workspace Naming and Federated Knowledge](guides/workspace-and-knowledge.md) — configurable branch/worktree templates, `branch_rebound` tracking, Local and Git knowledge mirrors, RBAC-before-relevance filtering, and receipt SHA pinning.

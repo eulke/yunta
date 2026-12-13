@@ -1,8 +1,8 @@
-//! End-to-end CLI vs TUI (`YuntaApp` + `yunta-tui`) `Parity` test over real
+//! End-to-end CLI vs TUI (`TuiApp` + `yunta-tui`) `Parity` test over real
 //! `LocalDaemon` Unix domain sockets.
 //!
 //! Drives the exact same workflow lifecycle through `yunta` CLI commands
-//! (`Surface::Cli`) and through `YuntaApp` keyboard inputs (`Surface::Tui`)
+//! (`Surface::Cli`) and through `TuiApp` keyboard inputs (`Surface::Tui`)
 //! over `LocalDaemon`, asserting identical event logs except `actor.via` and
 //! verifying that `RunMap` node states match `yunta status --json` at start,
 //! open decision, and completion.
@@ -14,7 +14,7 @@ mod unix_tui_parity {
     use std::sync::Arc;
 
     use serde_json::Value;
-    use surco_core::{App, Cells, Glyphs, Input, Motion, Posture, Stroke, View};
+    use surco_tty::{KeyCode, KeyEvent};
     use tempfile::TempDir;
     use yunta::commands::run_cli_with_transport;
     use yunta::SocketRpcTransport;
@@ -25,9 +25,8 @@ mod unix_tui_parity {
     use yunta_protocol::views::{ExpectedRevision, WorkflowPlace};
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
-    use yunta_tui::execute_effect;
-    use yunta_ui::app::{ScreenId, YuntaApp};
-    use yunta_ui::intent::Effect;
+    use yunta_tui::views::render_app_to_text;
+    use yunta_tui::{execute_effect, Effect, ScreenId, TuiApp, TuiTheme};
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -130,41 +129,25 @@ nodes:
         items.iter().map(|s| (*s).to_string()).collect()
     }
 
-    async fn pump_effects(app: &mut YuntaApp, tx: &SocketRpcTransport, mut effects: Vec<Effect>) {
+    async fn pump_effects(app: &mut TuiApp, tx: &SocketRpcTransport, mut effects: Vec<Effect>) {
         while !effects.is_empty() {
             let batch = std::mem::take(&mut effects);
             for eff in batch {
                 let news = execute_effect(tx, eff).await;
-                let step = app.update(Input::News(news));
-                effects.extend(step.effects);
+                let follow = app.apply_news(news);
+                effects.extend(follow);
             }
         }
     }
 
-    async fn send_key(app: &mut YuntaApp, tx: &SocketRpcTransport, stroke: Stroke) {
-        let step = app.update(Input::Key(stroke));
-        assert!(
-            step.handled,
-            "key {stroke:?} was ignored on {:?}",
-            app.screen
-        );
+    async fn send_key(app: &mut TuiApp, tx: &SocketRpcTransport, code: KeyCode) {
+        let step = app.handle_key(KeyEvent::plain(code), false);
+        assert!(step.handled, "key {code:?} was ignored on {:?}", app.screen);
         pump_effects(app, tx, step.effects).await;
     }
 
-    fn render_screen_text(app: &YuntaApp) -> String {
-        let view = View {
-            glyphs: Glyphs::Unicode,
-            motion: Motion::Still,
-            posture: Posture::Terminal,
-            beside: true,
-        };
-        app.view(&view)
-            .cells(&Cells::unicode(120), 30)
-            .lines
-            .iter()
-            .map(|l| l.text())
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn render_screen_text(app: &mut TuiApp) -> String {
+        render_app_to_text(app, 120, 35, &TuiTheme::plain_unicode())
     }
 
     #[tokio::test]
@@ -216,39 +199,40 @@ nodes:
             run_cli_with_transport(&argv(&["--json", "sync", &cli_run_id]), &cli_tx).await;
         assert_eq!(cli_sync.exit_code, 0);
 
-        // 2. Drive the exact same script via `YuntaApp` keyboard inputs (`Surface::Tui`).
+        // 2. Drive the exact same script via `TuiApp` keyboard inputs (`Surface::Tui`).
         let tui_tx =
             SocketRpcTransport::new(tui_daemon.socket_path().to_path_buf(), Surface::Tui, false);
-        let mut app = YuntaApp::new();
-        pump_effects(&mut app, &tui_tx, YuntaApp::initial_effects()).await;
+        let mut app = TuiApp::new();
+        let boot = app.bootstrap();
+        pump_effects(&mut app, &tui_tx, boot).await;
 
         // Open Start Form (`s`), verify workflow gate options are loaded, enter request, start!
-        send_key(&mut app, &tui_tx, Stroke::Char('s')).await;
+        send_key(&mut app, &tui_tx, KeyCode::Char('s')).await;
         assert_eq!(app.screen, ScreenId::StartForm);
-        assert!(render_screen_text(&app).contains("gate approve"));
-        send_key(&mut app, &tui_tx, Stroke::Char('i')).await;
+        assert!(render_screen_text(&mut app).contains("gate approve"));
+        send_key(&mut app, &tui_tx, KeyCode::Char('i')).await;
         for ch in "Ship parity".chars() {
-            send_key(&mut app, &tui_tx, Stroke::Char(ch)).await;
+            send_key(&mut app, &tui_tx, KeyCode::Char(ch)).await;
         }
-        send_key(&mut app, &tui_tx, Stroke::Enter).await; // finish typing request
-        send_key(&mut app, &tui_tx, Stroke::Enter).await; // submit start form
+        send_key(&mut app, &tui_tx, KeyCode::Enter).await; // finish typing request
+        send_key(&mut app, &tui_tx, KeyCode::Enter).await; // submit start form
 
         // Moment 1: open decision on RunMap matches `yunta status --json`!
         assert_eq!(app.screen, ScreenId::RunMap);
         let tui_run_id = app.active_run.as_ref().unwrap().id.clone();
-        let map_mid = render_screen_text(&app);
+        let map_mid = render_screen_text(&mut app);
         assert!(map_mid.contains("approve"));
         assert!(map_mid.contains("waiting"));
 
         // Open Plan Review (`d`), leave note (`n` -> type `"Looks sharp"` -> `Enter`),
         // then pick option `1` (`go`), type `"Ship it"`, confirm (`Enter`)!
-        send_key(&mut app, &tui_tx, Stroke::Char('d')).await;
+        send_key(&mut app, &tui_tx, KeyCode::Char('d')).await;
         assert_eq!(app.screen, ScreenId::PlanReview);
-        send_key(&mut app, &tui_tx, Stroke::Char('n')).await;
+        send_key(&mut app, &tui_tx, KeyCode::Char('n')).await;
         for ch in "Looks sharp".chars() {
-            send_key(&mut app, &tui_tx, Stroke::Char(ch)).await;
+            send_key(&mut app, &tui_tx, KeyCode::Char(ch)).await;
         }
-        send_key(&mut app, &tui_tx, Stroke::Enter).await;
+        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
         assert!(
             app.plan_review
                 .as_ref()
@@ -260,11 +244,19 @@ nodes:
             "saved note must appear on hydrated decision"
         );
 
-        send_key(&mut app, &tui_tx, Stroke::Char('1')).await;
-        for ch in "Ship it".chars() {
-            send_key(&mut app, &tui_tx, Stroke::Char(ch)).await;
+        send_key(&mut app, &tui_tx, KeyCode::Char('1')).await;
+        while app
+            .plan_review
+            .as_ref()
+            .and_then(|p| p.confirm.as_ref())
+            .is_some_and(|c| !c.read_all)
+        {
+            send_key(&mut app, &tui_tx, KeyCode::Down).await;
         }
-        send_key(&mut app, &tui_tx, Stroke::Enter).await;
+        for ch in "Ship it".chars() {
+            send_key(&mut app, &tui_tx, KeyCode::Char(ch)).await;
+        }
+        send_key(&mut app, &tui_tx, KeyCode::Enter).await;
 
         // Approve PR on forge and sync via TUI effect.
         let tui_pr_num = app
@@ -288,7 +280,7 @@ nodes:
         .await;
 
         // Moment 2: finished RunMap matches `status --json`.
-        let map_end = render_screen_text(&app);
+        let map_end = render_screen_text(&mut app);
         assert!(map_end.contains("finished"));
 
         // 3. Compare event logs event-by-event: identical except `actor.via` (`cli` vs `tui`)!

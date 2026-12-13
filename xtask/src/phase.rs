@@ -120,17 +120,8 @@ pub fn run(stage: &str) -> Result<(), String> {
                 "yunta-protocol",
                 "yunta-client",
                 "yunta-render",
-                "yunta-ui",
             ]
-        } else if matches!(stage, "tui" | "server" | "organizations") {
-            &[
-                "yunta-domain",
-                "yunta-protocol",
-                "yunta-client",
-                "yunta-render",
-                "yunta-ui",
-            ]
-        } else if stage == "engine" {
+        } else if matches!(stage, "engine" | "tui" | "server" | "organizations") {
             &[
                 "yunta-domain",
                 "yunta-protocol",

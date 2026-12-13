@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Yunta presentation glossary, product Surco pieces, and semantic Doc builders."
+description = "Yunta presentation glossary, proof-file folding, canonical workflow graphs, and pure Surco Document builders."
 
 [dependencies]
 dot-writer.workspace = true

@@ -158,13 +158,13 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "check each crate in isolation",
-                run: "for crate in yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-ui yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
+                run: "for crate in yunta-domain yunta-domain-wasm yunta-contract yunta-store yunta-sandbox yunta-providers yunta-workspace yunta-exec yunta-forge yunta-protocol yunta-engine yunta-server yunta-worker yunta-client yunta-render yunta-tui yunta-mcp yunta-bridge-github yunta-bridge-jira yunta-bridge-slack yunta-testkit yunta xtask; do echo \"::group::cargo check -p $crate\"; cargo check -p \"$crate\" --locked; echo \"::endgroup::\"; done",
                 env: &[],
                 portable: true,
             },
             Step::Shell {
                 name: "browser-capable crates compile for wasm32",
-                run: "for crate in yunta-domain yunta-domain-wasm yunta-protocol yunta-client yunta-render yunta-ui; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
+                run: "for crate in yunta-domain yunta-domain-wasm yunta-protocol yunta-client yunta-render; do cargo check -p \"$crate\" --target wasm32-unknown-unknown --locked; done",
                 env: &[],
                 portable: true,
             },
@@ -297,7 +297,7 @@ pub(crate) const JOBS: &[Job] = &[
             },
             Step::Shell {
                 name: "test Windows client crates and HTTP transport",
-                run: "cargo test -p yunta-client --features https --locked && cargo test -p yunta-ui --locked && cargo test -p yunta --lib --locked",
+                run: "cargo test -p yunta-client --features https --locked && cargo test -p yunta-tui --locked && cargo test -p yunta --lib --locked",
                 env: &[],
                 portable: false,
             },

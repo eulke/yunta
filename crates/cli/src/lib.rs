@@ -11,25 +11,22 @@ pub mod cli;
 pub mod commands;
 pub mod help;
 
-#[cfg(unix)]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-#[cfg(unix)]
 use tokio::sync::broadcast;
 use yunta_domain::event::Surface;
 #[cfg(unix)]
 use yunta_protocol::error::ErrorCode;
 use yunta_protocol::error::ProtocolError;
 use yunta_protocol::methods::Method;
-#[cfg(unix)]
 use yunta_protocol::rpc::RpcNotification;
 
 /// Compile-time fingerprint identifying the exact build of this `yunta` binary.
@@ -47,7 +44,6 @@ const DAEMON_STOP_POLL_ATTEMPTS: usize = 80;
 const DAEMON_START_POLL_MS: u64 = 50;
 
 /// Capacity of the transport notification relay broadcast channel.
-#[cfg(unix)]
 const TRANSPORT_NOTIFICATION_CAPACITY: usize = 256;
 
 /// Returns the canonicalized filesystem path string for `path`, falling back to `path` as-is.
@@ -131,23 +127,145 @@ pub fn default_data_dir() -> PathBuf {
     default_person_dir().join("data")
 }
 
-/// Cross-platform HTTP JSON-RPC 2.0 transport connecting CLI, MCP, or TUI
-/// to a remote Yunta server on macOS, Linux, and Windows.
+/// Cross-platform HTTP + authenticated WSS JSON-RPC 2.0 transport connecting CLI,
+/// MCP, or TUI to a remote Yunta server on macOS, Linux, and Windows.
 pub struct HttpRpcTransport {
     endpoint: String,
     token: String,
     surface: Surface,
+    wss: tokio::sync::Mutex<Option<yunta_client::ws::WssClient>>,
+    subscribed_topics: Mutex<BTreeSet<String>>,
+    notifications_tx: broadcast::Sender<RpcNotification>,
+    transport_events_tx: broadcast::Sender<yunta_tui::TransportEvent>,
+    connection_gen: Arc<AtomicU64>,
 }
 
 impl HttpRpcTransport {
-    /// Creates a new remote HTTP transport targeting `endpoint` with bearer `token`.
+    /// Creates a new remote HTTP/WSS transport targeting `endpoint` with bearer `token`.
     #[must_use]
     pub fn new(endpoint: String, token: String, surface: Surface) -> Self {
+        let (notifications_tx, _) = broadcast::channel(TRANSPORT_NOTIFICATION_CAPACITY);
+        let (transport_events_tx, _) = broadcast::channel(TRANSPORT_NOTIFICATION_CAPACITY);
         Self {
             endpoint,
             token,
             surface,
+            wss: tokio::sync::Mutex::new(None),
+            subscribed_topics: Mutex::new(BTreeSet::new()),
+            notifications_tx,
+            transport_events_tx,
+            connection_gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    async fn get_or_connect_wss(&self) -> Result<yunta_client::ws::WssClient, ProtocolError> {
+        let mut guard = self.wss.lock().await;
+        let was_connected = guard.is_some();
+        if let Some(existing) = guard.as_ref() {
+            if !existing.is_closed() {
+                return Ok(existing.clone());
+            }
+        }
+        let fresh = yunta_client::ws::WssClient::connect(
+            &self.endpoint,
+            &self.token,
+            "yunta",
+            env!("CARGO_PKG_VERSION"),
+            self.surface,
+        )
+        .await?;
+
+        let my_gen = self.connection_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen_ref = Arc::clone(&self.connection_gen);
+        let mut rx = fresh.subscribe_notifications();
+        let mut connected_rx = fresh.subscribe_connected();
+        let relay = self.notifications_tx.clone();
+        let ev_relay = self.transport_events_tx.clone();
+        tokio::spawn(async move {
+            // Start from true so an immediate drop between connect() and task start still fires Disconnected.
+            let mut last_connected = true;
+            if !*connected_rx.borrow() {
+                last_connected = false;
+                if gen_ref.load(Ordering::Acquire) == my_gen {
+                    // best-effort: notify TUI immediately on early remote WSS drop.
+                    let _ = ev_relay.send(yunta_tui::TransportEvent::Disconnected(
+                        "Remote server connection interrupted.".to_string(),
+                    ));
+                }
+            }
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = connected_rx.changed() => {
+                        if changed.is_err() {
+                            if gen_ref.load(Ordering::Acquire) == my_gen {
+                                // best-effort: supervisor stopped; signal offline to TUI.
+                                let _ = ev_relay.send(yunta_tui::TransportEvent::Disconnected(
+                                    "Remote server stream closed.".to_string(),
+                                ));
+                            }
+                            break;
+                        }
+                        let now_connected = *connected_rx.borrow();
+                        if now_connected != last_connected {
+                            last_connected = now_connected;
+                            if gen_ref.load(Ordering::Acquire) == my_gen {
+                                if now_connected {
+                                    // best-effort: notify TUI of automatic WSS reconnect.
+                                    let _ = ev_relay.send(yunta_tui::TransportEvent::Reconnected);
+                                } else {
+                                    // best-effort: notify TUI immediately on remote WSS drop.
+                                    let _ = ev_relay.send(yunta_tui::TransportEvent::Disconnected(
+                                        "Remote server connection interrupted.".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    msg = rx.recv() => match msg {
+                        Ok(notif) => {
+                            // best-effort: forward remote push notification to active TUI/CLI listeners.
+                            let _ = relay.send(notif.clone());
+                            // best-effort: forward lifecycle-aware push event to TUI performer.
+                            let _ = ev_relay.send(yunta_tui::TransportEvent::Notification(notif));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            // best-effort: propagate lag so TUI triggers full snapshot resync.
+                            let _ = ev_relay.send(yunta_tui::TransportEvent::Lagged(skipped));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            if gen_ref.load(Ordering::Acquire) == my_gen {
+                                // best-effort: notify TUI immediately so Offline banner shows and confirms disarm.
+                                let _ = ev_relay.send(yunta_tui::TransportEvent::Disconnected(
+                                    "Remote server stream closed.".to_string(),
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let active_topics: Vec<String> = self
+            .subscribed_topics
+            .lock()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        for topic in active_topics {
+            // best-effort: restore active topics on remote WSS reconnect.
+            let _ = fresh.subscribe(&topic, None).await;
+        }
+
+        // Install replacement client BEFORE emitting Reconnected so old drops are generation-suppressed.
+        *guard = Some(fresh.clone());
+        if was_connected && fresh.is_connected() {
+            // best-effort: notify TUI that remote WSS stream re-established.
+            let _ = self
+                .transport_events_tx
+                .send(yunta_tui::TransportEvent::Reconnected);
+        }
+        Ok(fresh)
     }
 
     async fn call_inner(&self, method: Method, params: Value) -> Result<Value, ProtocolError> {
@@ -161,6 +279,30 @@ impl HttpRpcTransport {
         .await?;
         client.call_raw(method.name(), params).await
     }
+
+    async fn subscribe_inner(
+        &self,
+        topic: &str,
+        since_revision: Option<u64>,
+    ) -> Result<(), ProtocolError> {
+        let client = self.get_or_connect_wss().await?;
+        client.subscribe(topic, since_revision).await?;
+        if let Ok(mut set) = self.subscribed_topics.lock() {
+            set.insert(topic.to_string());
+        }
+        Ok(())
+    }
+
+    async fn unsubscribe_inner(&self, topic: &str) -> Result<(), ProtocolError> {
+        if let Ok(mut set) = self.subscribed_topics.lock() {
+            set.remove(topic);
+        }
+        let existing = self.wss.lock().await.clone();
+        if let Some(client) = existing.filter(|c| !c.is_closed()) {
+            client.unsubscribe(topic).await?;
+        }
+        Ok(())
+    }
 }
 
 impl commands::CliTransport for HttpRpcTransport {
@@ -170,6 +312,25 @@ impl commands::CliTransport for HttpRpcTransport {
         params: Value,
     ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
+    }
+
+    fn subscribe_topic<'a>(
+        &'a self,
+        topic: &'a str,
+        since_revision: Option<u64>,
+    ) -> BoxFuture<'a, Result<Option<broadcast::Receiver<RpcNotification>>, ProtocolError>> {
+        Box::pin(async move {
+            let rx = self.notifications_tx.subscribe();
+            self.subscribe_inner(topic, since_revision).await?;
+            Ok(Some(rx))
+        })
+    }
+
+    fn unsubscribe_topic<'a>(&'a self, topic: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // best-effort: release remote WSS topic once follow settles.
+            let _ = self.unsubscribe_inner(topic).await;
+        })
     }
 }
 
@@ -191,6 +352,26 @@ impl yunta_tui::TuiTransport for HttpRpcTransport {
     ) -> BoxFuture<'a, Result<Value, ProtocolError>> {
         Box::pin(async move { self.call_inner(method, params).await })
     }
+
+    fn subscribe<'a>(
+        &'a self,
+        topic: &'a str,
+        since_revision: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), ProtocolError>> {
+        Box::pin(async move { self.subscribe_inner(topic, since_revision).await })
+    }
+
+    fn unsubscribe<'a>(&'a self, topic: &'a str) -> BoxFuture<'a, Result<(), ProtocolError>> {
+        Box::pin(async move { self.unsubscribe_inner(topic).await })
+    }
+
+    fn notifications(&self) -> Option<broadcast::Receiver<RpcNotification>> {
+        Some(self.notifications_tx.subscribe())
+    }
+
+    fn transport_events(&self) -> Option<broadcast::Receiver<yunta_tui::TransportEvent>> {
+        Some(self.transport_events_tx.subscribe())
+    }
 }
 
 /// Persistent Unix-socket transport connecting CLI, MCP, or TUI commands to a
@@ -211,6 +392,8 @@ pub struct SocketRpcTransport {
     client: tokio::sync::Mutex<Option<yunta_client::socket::UnixSocketClient>>,
     subscribed_topics: Mutex<BTreeSet<String>>,
     notifications_tx: broadcast::Sender<RpcNotification>,
+    transport_events_tx: broadcast::Sender<yunta_tui::TransportEvent>,
+    connection_gen: Arc<AtomicU64>,
 }
 
 #[cfg(unix)]
@@ -219,6 +402,7 @@ impl SocketRpcTransport {
     #[must_use]
     pub fn new(socket_path: PathBuf, surface: Surface, auto_start: bool) -> Self {
         let (notifications_tx, _) = broadcast::channel(TRANSPORT_NOTIFICATION_CAPACITY);
+        let (transport_events_tx, _) = broadcast::channel(TRANSPORT_NOTIFICATION_CAPACITY);
         let client_exe_path = std::env::current_exe().ok().map(|p| canonical_exe_path(&p));
         Self {
             socket_path,
@@ -234,6 +418,8 @@ impl SocketRpcTransport {
             client: tokio::sync::Mutex::new(None),
             subscribed_topics: Mutex::new(BTreeSet::new()),
             notifications_tx,
+            transport_events_tx,
+            connection_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -393,6 +579,7 @@ impl SocketRpcTransport {
         force_reconnect: bool,
     ) -> Result<yunta_client::socket::UnixSocketClient, ProtocolError> {
         let mut guard = self.client.lock().await;
+        let was_connected = guard.is_some();
         if !force_reconnect {
             if let Some(existing) = guard.as_ref() {
                 if !existing.is_closed() {
@@ -410,18 +597,62 @@ impl SocketRpcTransport {
         .await?;
         let fresh = self.maybe_handoff_stale_daemon(connected).await?;
 
-        // Bridge notifications from this connection into the transport's stable channel.
+        // Advance generation and install replacement client BEFORE spawning/notifying so a
+        // superseded connection's teardown can never emit Disconnected after Reconnected.
+        let my_gen = self.connection_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        *guard = Some(fresh.clone());
+
+        // Bridge notifications and lifecycle events from this connection into stable channels.
+        let gen_ref = Arc::clone(&self.connection_gen);
         let mut rx = fresh.subscribe_notifications();
+        let mut closed_rx = fresh.subscribe_closed();
         let relay = self.notifications_tx.clone();
+        let ev_relay = self.transport_events_tx.clone();
         tokio::spawn(async move {
             loop {
-                match rx.recv().await {
-                    Ok(notif) => {
-                        // best-effort: forward notification to active TUI/host listeners.
-                        let _ = relay.send(notif);
+                if *closed_rx.borrow() {
+                    if gen_ref.load(Ordering::Acquire) == my_gen {
+                        // best-effort: notify TUI immediately when socket EOF closes connection.
+                        let _ = ev_relay.send(yunta_tui::TransportEvent::Disconnected(
+                            "Local daemon socket closed.".to_string(),
+                        ));
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = closed_rx.changed() => {
+                        if changed.is_err() || *closed_rx.borrow() {
+                            if gen_ref.load(Ordering::Acquire) == my_gen {
+                                // best-effort: notify TUI immediately when socket EOF closes connection.
+                                let _ = ev_relay.send(yunta_tui::TransportEvent::Disconnected(
+                                    "Local daemon socket closed.".to_string(),
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    msg = rx.recv() => match msg {
+                        Ok(notif) => {
+                            // best-effort: forward notification to active TUI/host listeners.
+                            let _ = relay.send(notif.clone());
+                            // best-effort: forward lifecycle-aware push event to TUI performer.
+                            let _ = ev_relay.send(yunta_tui::TransportEvent::Notification(notif));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            // best-effort: propagate lag so TUI triggers full snapshot resync.
+                            let _ = ev_relay.send(yunta_tui::TransportEvent::Lagged(skipped));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            if gen_ref.load(Ordering::Acquire) == my_gen {
+                                // best-effort: notify TUI immediately so Offline banner shows and confirms disarm.
+                                let _ = ev_relay.send(yunta_tui::TransportEvent::Disconnected(
+                                    "Local daemon socket closed.".to_string(),
+                                ));
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -437,7 +668,12 @@ impl SocketRpcTransport {
             let _ = fresh.subscribe(&topic, None).await;
         }
 
-        *guard = Some(fresh.clone());
+        if was_connected {
+            // best-effort: notify TUI that local daemon socket re-established.
+            let _ = self
+                .transport_events_tx
+                .send(yunta_tui::TransportEvent::Reconnected);
+        }
         Ok(fresh)
     }
 
@@ -561,5 +797,9 @@ impl yunta_tui::TuiTransport for SocketRpcTransport {
 
     fn notifications(&self) -> Option<broadcast::Receiver<RpcNotification>> {
         Some(self.notifications_tx.subscribe())
+    }
+
+    fn transport_events(&self) -> Option<broadcast::Receiver<yunta_tui::TransportEvent>> {
+        Some(self.transport_events_tx.subscribe())
     }
 }

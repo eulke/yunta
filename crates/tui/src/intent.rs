@@ -1,0 +1,830 @@
+//! Protocol-only side effects (`Effect`), daemon responses (`News`), live
+//! `SubscriptionEvent` decoding with revision-gap recovery, grapheme-safe text
+//! editing, and smart-case fuzzy ranking (`nucleo-matcher`).
+//!
+//! Every [`Effect`] maps 1:1 to a non-internal `yunta-protocol` [`Method`] so
+//! every TUI mutation enters exclusively through the daemon protocol.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
+use serde_json::{json, Value};
+use unicode_segmentation::UnicodeSegmentation;
+use yunta_client::core::ClientCore;
+use yunta_domain::document::{Part, Passage, Receipt};
+use yunta_domain::event::Event;
+use yunta_domain::id::{DecisionId, OptionId, RunId};
+use yunta_domain::initiative::InitiativeView;
+use yunta_protocol::error::{ErrorCode, ProtocolError};
+use yunta_protocol::methods::{
+    ConfigSaveParams, DecisionGetParams, DecisionNoteParams, DecisionResolveParams,
+    InitiativeIdParams, InitiativeListResult, MergeQueueEvictParams, MergeQueueItemIdParams,
+    MergeQueueStatusView, Method, PolicyStatusView, RunDeleteParams, RunGrantParams, RunListParams,
+    RunPruneParams, RunPruneResult, RunResumeParams, SessionMessageParams, WorkflowGetParams,
+    WorkflowGraphParams,
+};
+use yunta_protocol::rpc::RpcNotification;
+use yunta_protocol::views::{
+    ConfigSourceView, DaemonStatusView, DecisionView, ExpectedRevision, Page, ProviderStatusView,
+    RunView, SubscriptionEvent, VoiceMessage, WorkflowGraphView, WorkflowSourceView,
+    WorkflowSummaryView,
+};
+
+/// Configuration layer edited in the TUI Settings view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsScope {
+    Person,
+    Project,
+    Organization,
+}
+
+impl SettingsScope {
+    /// Wire scope name passed to `config.get` and `config.save`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Project => "project",
+            Self::Organization => "organization",
+        }
+    }
+
+    /// Next scope in the cycle (`Person -> Project -> Organization -> Person`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Person => Self::Project,
+            Self::Project => Self::Organization,
+            Self::Organization => Self::Person,
+        }
+    }
+}
+
+/// Exact passage-keyed anchor uniquely identifying an unsent note draft.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NoteAnchorKey {
+    pub part_key: String,
+    pub start: u32,
+    pub end: u32,
+}
+
+impl NoteAnchorKey {
+    /// Builds a canonical anchor key `<part>:<start>-<end>` (with `0-0` for part-level notes).
+    #[must_use]
+    pub fn from_part(part: &Part, passage: Option<Passage>) -> Self {
+        let (start, end) = passage.map_or((0, 0), |p| (p.start, p.end));
+        Self {
+            part_key: part.to_string(),
+            start,
+            end,
+        }
+    }
+}
+
+/// Protocol side effect emitted by [`crate::state::TuiApp`] and executed by
+/// [`crate::runtime::DaemonPerformer`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    ListRuns {
+        all: bool,
+    },
+    ListWorkflows,
+    GetWorkflow {
+        name: String,
+    },
+    GetWorkflowGraph {
+        workflow: String,
+        run_id: Option<RunId>,
+    },
+    GetRun {
+        run_id: RunId,
+    },
+    GetRunReceipt {
+        run_id: RunId,
+    },
+    GetRunEvents {
+        run_id: RunId,
+    },
+    StartRun {
+        workflow: String,
+        request: Option<String>,
+        gates: BTreeMap<String, String>,
+        inputs: BTreeMap<String, String>,
+    },
+    StopRun {
+        run_id: RunId,
+    },
+    ResumeRun {
+        run_id: RunId,
+        runner: Option<String>,
+    },
+    GrantRun {
+        run_id: RunId,
+        cap: String,
+        amount: u64,
+    },
+    CloseRun {
+        run_id: RunId,
+    },
+    DeleteRun {
+        run_id: RunId,
+        force: bool,
+    },
+    PruneRuns {
+        include_finished: bool,
+        dry_run: bool,
+    },
+    SyncRun {
+        run_id: RunId,
+    },
+    GetDecision {
+        run_id: RunId,
+        decision_id: DecisionId,
+    },
+    AddNote {
+        run_id: RunId,
+        decision_id: DecisionId,
+        part: Part,
+        passage: Option<Passage>,
+        text: String,
+    },
+    ResolveDecision {
+        run_id: RunId,
+        decision_id: DecisionId,
+        option: OptionId,
+        text: Option<String>,
+        answers: Option<BTreeMap<String, Value>>,
+    },
+    SteerSession {
+        run_id: RunId,
+        text: String,
+    },
+    InterruptSession {
+        run_id: RunId,
+    },
+    GetDaemonStatus,
+    GetProviderStatus,
+    GetMergeQueueStatus,
+    MergeQueuePause {
+        item_id: String,
+    },
+    MergeQueueResume {
+        item_id: String,
+    },
+    MergeQueueEvict {
+        item_id: String,
+    },
+    ListInitiatives,
+    InitiativePause {
+        id: String,
+    },
+    InitiativeResume {
+        id: String,
+    },
+    GetConfig {
+        scope: Option<String>,
+    },
+    GetPolicyStatus,
+    SaveConfig {
+        scope: SettingsScope,
+        source: String,
+        expected_revision: Option<String>,
+    },
+}
+
+impl Effect {
+    /// Returns the exact non-internal `yunta-protocol` [`Method`] for this effect.
+    #[must_use]
+    pub const fn method(&self) -> Method {
+        match self {
+            Self::ListRuns { .. } => Method::RunList,
+            Self::ListWorkflows => Method::WorkflowList,
+            Self::GetWorkflow { .. } => Method::WorkflowGet,
+            Self::GetWorkflowGraph { .. } => Method::WorkflowGraph,
+            Self::GetRun { .. } => Method::RunGet,
+            Self::GetRunReceipt { .. } => Method::RunReceipt,
+            Self::GetRunEvents { .. } => Method::RunEvents,
+            Self::StartRun { .. } => Method::RunStart,
+            Self::StopRun { .. } => Method::RunStop,
+            Self::ResumeRun { .. } => Method::RunResume,
+            Self::GrantRun { .. } => Method::RunGrant,
+            Self::CloseRun { .. } => Method::RunClose,
+            Self::DeleteRun { .. } => Method::RunDelete,
+            Self::PruneRuns { .. } => Method::RunPrune,
+            Self::SyncRun { .. } => Method::RunSync,
+            Self::GetDecision { .. } => Method::DecisionGet,
+            Self::AddNote { .. } => Method::DecisionNote,
+            Self::ResolveDecision { .. } => Method::DecisionResolve,
+            Self::SteerSession { .. } => Method::SessionSteer,
+            Self::InterruptSession { .. } => Method::SessionInterrupt,
+            Self::GetDaemonStatus => Method::DaemonStatus,
+            Self::GetProviderStatus => Method::ProviderStatus,
+            Self::GetMergeQueueStatus => Method::MergeQueueStatus,
+            Self::MergeQueuePause { .. } => Method::MergeQueuePause,
+            Self::MergeQueueResume { .. } => Method::MergeQueueResume,
+            Self::MergeQueueEvict { .. } => Method::MergeQueueEvict,
+            Self::ListInitiatives => Method::InitiativeList,
+            Self::InitiativePause { .. } => Method::InitiativePause,
+            Self::InitiativeResume { .. } => Method::InitiativeResume,
+            Self::GetConfig { .. } => Method::ConfigGet,
+            Self::GetPolicyStatus => Method::PolicyStatus,
+            Self::SaveConfig { .. } => Method::ConfigSave,
+        }
+    }
+
+    /// Returns the primary run ID targeted by this effect for automatic push subscription switching.
+    #[must_use]
+    pub fn target_run_id(&self) -> Option<&RunId> {
+        match self {
+            Self::GetRun { run_id }
+            | Self::GetRunReceipt { run_id }
+            | Self::GetRunEvents { run_id }
+            | Self::StopRun { run_id }
+            | Self::ResumeRun { run_id, .. }
+            | Self::GrantRun { run_id, .. }
+            | Self::CloseRun { run_id }
+            | Self::SyncRun { run_id }
+            | Self::GetDecision { run_id, .. }
+            | Self::AddNote { run_id, .. }
+            | Self::ResolveDecision { run_id, .. }
+            | Self::SteerSession { run_id, .. }
+            | Self::InterruptSession { run_id } => Some(run_id),
+            Self::GetWorkflowGraph { run_id, .. } => run_id.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Encodes JSON-RPC parameters matching `crates/protocol/schemas/methods.json`.
+    #[must_use]
+    pub fn to_rpc_params(&self) -> Value {
+        match self {
+            Self::ListRuns { all } => to_json(RunListParams {
+                cursor: None,
+                limit: None,
+                all: *all,
+            }),
+            Self::ListWorkflows => json!({}),
+            Self::GetWorkflow { name } => to_json(WorkflowGetParams {
+                name: name.clone(),
+                place: None,
+            }),
+            Self::GetWorkflowGraph { workflow, run_id } => to_json(WorkflowGraphParams {
+                workflow: Some(workflow.clone()),
+                run_id: run_id.clone(),
+            }),
+            Self::GetRun { run_id }
+            | Self::GetRunReceipt { run_id }
+            | Self::GetRunEvents { run_id }
+            | Self::StopRun { run_id }
+            | Self::CloseRun { run_id }
+            | Self::SyncRun { run_id } => json!({ "run_id": run_id.as_str() }),
+            Self::InterruptSession { run_id } => to_json(SessionMessageParams {
+                run_id: run_id.clone(),
+                session_id: None,
+                message: None,
+                delegated_actor: None,
+            }),
+            Self::StartRun {
+                workflow,
+                request,
+                gates,
+                inputs,
+            } => json!({
+                "workflow": workflow,
+                "request": request,
+                "gates": gates,
+                "inputs": inputs,
+            }),
+            Self::ResumeRun { run_id, runner } => to_json(RunResumeParams {
+                run_id: run_id.clone(),
+                grant_tokens: None,
+                runner_override: runner
+                    .as_deref()
+                    .and_then(|s| yunta_domain::id::RunnerName::parse(s).ok()),
+                delegated_actor: None,
+            }),
+            Self::GrantRun {
+                run_id,
+                cap,
+                amount,
+            } => to_json(RunGrantParams {
+                run_id: run_id.clone(),
+                cap: cap.clone(),
+                amount: *amount,
+                delegated_actor: None,
+            }),
+            Self::DeleteRun { run_id, force } => to_json(RunDeleteParams {
+                run_id: run_id.clone(),
+                force: *force,
+            }),
+            Self::PruneRuns {
+                include_finished,
+                dry_run,
+            } => to_json(RunPruneParams {
+                include_finished: *include_finished,
+                dry_run: *dry_run,
+            }),
+            Self::GetDecision {
+                run_id,
+                decision_id,
+            } => to_json(DecisionGetParams {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+            }),
+            Self::AddNote {
+                run_id,
+                decision_id,
+                part,
+                passage,
+                text,
+            } => to_json(DecisionNoteParams {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+                part: part.clone(),
+                passage: *passage,
+                text: text.clone(),
+                delegated_actor: None,
+            }),
+            Self::ResolveDecision {
+                run_id,
+                decision_id,
+                option,
+                text,
+                answers,
+            } => to_json(DecisionResolveParams {
+                run_id: run_id.clone(),
+                decision_id: decision_id.clone(),
+                option: option.clone(),
+                text: text.clone(),
+                answers: answers.clone().unwrap_or_default(),
+                delegated_actor: None,
+            }),
+            Self::SteerSession { run_id, text } => to_json(SessionMessageParams {
+                run_id: run_id.clone(),
+                session_id: None,
+                message: Some(text.clone()),
+                delegated_actor: None,
+            }),
+            Self::GetDaemonStatus
+            | Self::GetProviderStatus
+            | Self::GetMergeQueueStatus
+            | Self::ListInitiatives
+            | Self::GetPolicyStatus => json!({}),
+            Self::MergeQueuePause { item_id } | Self::MergeQueueResume { item_id } => {
+                to_json(MergeQueueItemIdParams {
+                    item_id: item_id.clone(),
+                })
+            }
+            Self::MergeQueueEvict { item_id } => to_json(MergeQueueEvictParams {
+                item_id: item_id.clone(),
+                reason: "evicted from terminal UI".to_string(),
+            }),
+            Self::InitiativePause { id } | Self::InitiativeResume { id } => {
+                to_json(InitiativeIdParams { id: id.clone() })
+            }
+            Self::GetConfig { scope } => json!({ "scope": scope }),
+            Self::SaveConfig {
+                scope,
+                source,
+                expected_revision,
+            } => to_json(ConfigSaveParams {
+                scope: scope.as_str().to_string(),
+                source: source.clone(),
+                expected: match expected_revision {
+                    Some(sha256) => ExpectedRevision::Revision {
+                        sha256: sha256.clone(),
+                    },
+                    None => ExpectedRevision::Absent,
+                },
+            }),
+        }
+    }
+
+    /// Decodes a successful JSON-RPC response payload into a typed [`News`] event.
+    #[must_use]
+    pub fn decode_response(&self, val: Value) -> News {
+        match self {
+            Self::ListRuns { .. } => {
+                decode_or_err::<Page<RunView>>(val, |p| News::RunsLoaded(p.items))
+            }
+            Self::ListWorkflows => {
+                decode_or_err::<Page<WorkflowSummaryView>>(val, |p| News::WorkflowsLoaded(p.items))
+            }
+            Self::GetWorkflow { .. } => {
+                decode_or_err::<WorkflowSourceView>(val, News::WorkflowLoaded)
+            }
+            Self::GetWorkflowGraph { run_id, .. } => {
+                let rid = run_id.clone();
+                decode_or_err::<WorkflowGraphView>(val, |graph| News::WorkflowGraphLoaded {
+                    run_id: rid,
+                    graph,
+                })
+            }
+            Self::GetRun { .. } => decode_or_err::<RunView>(val, News::RunLoaded),
+            Self::GetRunReceipt { run_id } => {
+                let rid = run_id.clone();
+                decode_or_err::<Receipt>(val, |receipt| News::RunReceiptLoaded {
+                    run_id: rid,
+                    receipt,
+                })
+            }
+            Self::GetRunEvents { run_id } => {
+                let rid = run_id.clone();
+                decode_or_err::<Page<Event>>(val, |page| News::RunEventsLoaded {
+                    run_id: rid,
+                    events: page.items,
+                })
+            }
+            Self::StartRun { .. } => decode_or_err::<RunView>(val, News::RunStarted),
+            Self::StopRun { .. }
+            | Self::ResumeRun { .. }
+            | Self::GrantRun { .. }
+            | Self::CloseRun { .. }
+            | Self::SyncRun { .. } => decode_or_err::<RunView>(val, News::RunUpdated),
+            Self::DeleteRun { run_id, .. } => News::RunDeleted(run_id.clone()),
+            Self::PruneRuns { .. } => decode_or_err::<RunPruneResult>(val, News::PruneCompleted),
+            Self::GetDecision { .. } => decode_or_err::<DecisionView>(val, News::DecisionLoaded),
+            Self::AddNote { .. } => decode_or_err::<DecisionView>(val, News::NoteSaved),
+            Self::ResolveDecision { .. } => decode_or_err::<RunView>(val, News::DecisionResolved),
+            Self::SteerSession { .. } => News::SessionSteered,
+            Self::InterruptSession { .. } => News::SessionInterrupted,
+            Self::GetDaemonStatus => decode_or_err::<DaemonStatusView>(val, News::DaemonStatus),
+            Self::GetProviderStatus => {
+                decode_or_err::<Vec<ProviderStatusView>>(val, News::ProvidersLoaded)
+            }
+            Self::GetMergeQueueStatus => {
+                decode_or_err::<MergeQueueStatusView>(val, News::MergeQueueLoaded)
+            }
+            Self::MergeQueuePause { .. }
+            | Self::MergeQueueResume { .. }
+            | Self::MergeQueueEvict { .. } => News::MergeQueueActionDone,
+            Self::ListInitiatives => decode_or_err::<InitiativeListResult>(val, |res| {
+                News::InitiativesLoaded(res.initiatives)
+            }),
+            Self::InitiativePause { .. } | Self::InitiativeResume { .. } => {
+                decode_or_err::<InitiativeView>(val, News::InitiativeUpdated)
+            }
+            Self::GetConfig { scope } => {
+                if let Ok(src) = serde_json::from_value::<ConfigSourceView>(val.clone()) {
+                    let parsed_scope = match src.scope.as_str() {
+                        "project" => Some(SettingsScope::Project),
+                        "organization" | "org" => Some(SettingsScope::Organization),
+                        _ => Some(SettingsScope::Person),
+                    };
+                    News::ConfigLoaded {
+                        scope: parsed_scope,
+                        source: src.source,
+                        revision: src.revision,
+                    }
+                } else {
+                    let fallback_scope = scope.as_deref().map(|s| match s {
+                        "project" => SettingsScope::Project,
+                        "organization" | "org" => SettingsScope::Organization,
+                        _ => SettingsScope::Person,
+                    });
+                    News::ConfigLoaded {
+                        scope: fallback_scope,
+                        source: serde_json::to_string_pretty(&val).unwrap_or_default(),
+                        revision: None,
+                    }
+                }
+            }
+            Self::GetPolicyStatus => {
+                decode_or_err::<PolicyStatusView>(val, |p| News::PolicyStatusLoaded(Box::new(p)))
+            }
+            Self::SaveConfig { scope, .. } => News::ConfigSaved { scope: *scope },
+        }
+    }
+}
+
+fn to_json<T: serde::Serialize>(val: T) -> Value {
+    serde_json::to_value(val).unwrap_or_else(|_| json!({}))
+}
+
+fn decode_or_err<T: serde::de::DeserializeOwned>(
+    val: Value,
+    build: impl FnOnce(T) -> News,
+) -> News {
+    match serde_json::from_value::<T>(val) {
+        Ok(parsed) => build(parsed),
+        Err(err) => News::Error(ProtocolError::new(
+            ErrorCode::Internal,
+            Some("decode_response"),
+            format!("failed to decode daemon response: {err}"),
+        )),
+    }
+}
+
+/// Typed daemon responses and live push notifications delivered into [`crate::state::TuiApp`].
+#[derive(Debug, Clone)]
+pub enum News {
+    RunsLoaded(Vec<RunView>),
+    WorkflowsLoaded(Vec<WorkflowSummaryView>),
+    WorkflowLoaded(WorkflowSourceView),
+    WorkflowGraphLoaded {
+        run_id: Option<RunId>,
+        graph: WorkflowGraphView,
+    },
+    RunStarted(RunView),
+    RunLoaded(RunView),
+    RunUpdated(RunView),
+    RunDeleted(RunId),
+    PruneCompleted(RunPruneResult),
+    RunReceiptLoaded {
+        run_id: RunId,
+        receipt: Receipt,
+    },
+    RunEventsLoaded {
+        run_id: RunId,
+        events: Vec<Event>,
+    },
+    DecisionLoaded(DecisionView),
+    NoteSaved(DecisionView),
+    DecisionResolved(RunView),
+    DecisionRequested {
+        run_id: RunId,
+        revision: u64,
+        decision_id: Option<DecisionId>,
+    },
+    VoiceReceived(VoiceMessage),
+    SessionSteered,
+    SessionInterrupted,
+    DaemonStatus(DaemonStatusView),
+    ProvidersLoaded(Vec<ProviderStatusView>),
+    MergeQueueLoaded(MergeQueueStatusView),
+    MergeQueueActionDone,
+    InitiativesLoaded(Vec<InitiativeView>),
+    InitiativeUpdated(InitiativeView),
+    InitiativesChanged,
+    ConfigLoaded {
+        scope: Option<SettingsScope>,
+        source: String,
+        revision: Option<String>,
+    },
+    PolicyStatusLoaded(Box<PolicyStatusView>),
+    ConfigSaved {
+        scope: SettingsScope,
+    },
+    ConnectionChanged {
+        connected: bool,
+        resyncing: bool,
+        detail: Option<String>,
+    },
+    StaleRevisionIgnored {
+        run_id: RunId,
+        seen: u64,
+        incoming: u64,
+    },
+    Error(ProtocolError),
+}
+
+/// Outcome of decoding a live daemon push notification through [`ClientCore`].
+#[derive(Debug, Clone)]
+pub enum PushOutcome {
+    /// Deliver directly to the TUI state machine.
+    Deliver(Box<News>),
+    /// Revision gap detected: fetch a fresh `run.get` snapshot before delivering.
+    RefreshRun {
+        run_id: RunId,
+        fallback: Box<RunView>,
+    },
+}
+
+/// Decodes a canonical `subscription.event` JSON-RPC push notification via
+/// [`SubscriptionEvent::from_notification`], enforcing revision ordering and
+/// gap recovery via `core`.
+#[must_use]
+pub fn decode_push_notification(
+    core: &mut ClientCore,
+    notif: RpcNotification,
+) -> Option<PushOutcome> {
+    let event = SubscriptionEvent::from_notification(&notif)?;
+    match event {
+        SubscriptionEvent::RunChanged { change, .. } => {
+            let run_id = change.run_id;
+            let rev = change.revision;
+            if let Some(seen) = core.last_revision(run_id.as_str()) {
+                if rev < seen {
+                    return Some(PushOutcome::Deliver(Box::new(News::StaleRevisionIgnored {
+                        run_id,
+                        seen,
+                        incoming: rev,
+                    })));
+                }
+                if rev == seen {
+                    return None;
+                }
+            }
+            if core.record_revision(run_id.as_str(), rev) {
+                Some(PushOutcome::RefreshRun {
+                    run_id,
+                    fallback: Box::new(change.snapshot),
+                })
+            } else {
+                Some(PushOutcome::Deliver(Box::new(News::RunUpdated(
+                    change.snapshot,
+                ))))
+            }
+        }
+        SubscriptionEvent::RunVoice { message, .. } => {
+            Some(PushOutcome::Deliver(Box::new(News::VoiceReceived(message))))
+        }
+        SubscriptionEvent::DecisionsChanged {
+            run_id,
+            revision,
+            decisions,
+            ..
+        } => {
+            let open_id = decisions.into_iter().find(|d| d.open).map(|d| d.id);
+            Some(PushOutcome::Deliver(Box::new(News::DecisionRequested {
+                run_id,
+                revision,
+                decision_id: open_id,
+            })))
+        }
+        SubscriptionEvent::MergeQueueChanged { status, .. } => Some(PushOutcome::Deliver(
+            Box::new(News::MergeQueueLoaded(status)),
+        )),
+        SubscriptionEvent::InitiativesChanged { .. } => {
+            Some(PushOutcome::Deliver(Box::new(News::InitiativesChanged)))
+        }
+    }
+}
+
+/// Grapheme-safe single-line text input buffer with cursor movement and safe paste.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextEditBuffer {
+    text: String,
+    /// Byte offset of the editing cursor (always on a grapheme cluster boundary).
+    cursor: usize,
+}
+
+impl TextEditBuffer {
+    /// Creates an empty text buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a buffer initialized with `initial` and cursor at the end.
+    #[must_use]
+    pub fn from_text(initial: impl Into<String>) -> Self {
+        let text = initial.into();
+        let cursor = text.len();
+        Self { text, cursor }
+    }
+
+    /// Returns the underlying string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns `true` when the buffer holds no characters.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Replaces the entire buffer and places cursor at the end.
+    pub fn set(&mut self, value: impl Into<String>) {
+        self.text = value.into();
+        self.cursor = self.text.len();
+    }
+
+    /// Clears the buffer completely.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+    }
+
+    /// Inserts a printable character at the cursor position.
+    pub fn insert_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        let pos = self.cursor.min(self.text.len());
+        self.text.insert(pos, ch);
+        self.cursor = pos + ch.len_utf8();
+    }
+
+    /// Sanitizes and inserts a pasted string, stripping ANSI escape sequences,
+    /// collapsing CR/LF/tabs into spaces, and dropping control characters so
+    /// paste never triggers commands.
+    pub fn insert_paste(&mut self, raw: &str) {
+        let stripped =
+            crate::geometry::sanitize_terminal_text(&raw.replace(['\r', '\n', '\t'], " "));
+        let mut clean = String::with_capacity(stripped.len());
+        let mut prev_space = false;
+        for ch in stripped.chars() {
+            if ch == ' ' {
+                if !prev_space {
+                    clean.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                clean.push(ch);
+                prev_space = false;
+            }
+        }
+        let pos = self.cursor.min(self.text.len());
+        self.text.insert_str(pos, &clean);
+        self.cursor = pos + clean.len();
+    }
+
+    /// Deletes one extended UAX #29 grapheme cluster before the cursor.
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 || self.text.is_empty() {
+            return;
+        }
+        let pos = self.cursor.min(self.text.len());
+        let before = self.text.get(..pos).unwrap_or("");
+        if let Some((start, _)) = before.grapheme_indices(true).next_back() {
+            self.text.drain(start..pos);
+            self.cursor = start;
+        }
+    }
+
+    /// Moves the cursor one grapheme cluster left.
+    pub fn move_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = self.text.get(..self.cursor).unwrap_or("");
+        if let Some((start, _)) = before.grapheme_indices(true).next_back() {
+            self.cursor = start;
+        }
+    }
+
+    /// Moves the cursor one grapheme cluster right.
+    pub fn move_right(&mut self) {
+        let after = self.text.get(self.cursor..).unwrap_or("");
+        if let Some(first) = after.graphemes(true).next() {
+            self.cursor += first.len();
+        }
+    }
+
+    /// Returns `(before_cursor, after_cursor)` slices for rendering a visual caret.
+    #[must_use]
+    pub fn split_at_cursor(&self) -> (&str, &str) {
+        let pos = self.cursor.min(self.text.len());
+        (
+            self.text.get(..pos).unwrap_or(""),
+            self.text.get(pos..).unwrap_or(""),
+        )
+    }
+}
+
+thread_local! {
+    static FUZZY_MATCHER: RefCell<Matcher> = RefCell::new(Matcher::new(NucleoConfig::DEFAULT));
+}
+
+/// Smart-case fuzzy ranks `candidates` against `query` using `nucleo-matcher`,
+/// preserving original order when `query` is empty and breaking ties by index.
+#[must_use]
+pub fn fuzzy_rank<T>(query: &str, items: &[T], text_of: impl Fn(&T) -> String) -> Vec<usize> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let pattern = Pattern::parse(trimmed, CaseMatching::Smart, Normalization::Smart);
+    let mut scored: Vec<(u32, usize)> = Vec::new();
+    FUZZY_MATCHER.with(|cell| {
+        let mut matcher = cell.borrow_mut();
+        let mut buf = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            buf.clear();
+            let hay = text_of(item);
+            let utf32 = Utf32Str::new(&hay, &mut buf);
+            if let Some(score) = pattern.score(utf32, &mut matcher) {
+                scored.push((score, idx));
+            }
+        }
+    });
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, idx)| idx).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grapheme_backspace_and_paste_sanitization_are_safe() {
+        let mut buf = TextEditBuffer::from_text("ok e\u{0301}");
+        buf.backspace();
+        assert_eq!(buf.as_str(), "ok ");
+        buf.insert_paste("line1\r\nline2\t\x1b[31m!");
+        assert_eq!(buf.as_str(), "ok line1 line2 !");
+    }
+
+    #[test]
+    fn fuzzy_rank_preserves_order_when_empty_and_ranks_best_matches() {
+        let items = ["payments-api", "auth-svc", "ledger-core"];
+        assert_eq!(fuzzy_rank("", &items, |s| (*s).to_string()), vec![0, 1, 2]);
+        let ranked = fuzzy_rank("auth", &items, |s| (*s).to_string());
+        assert_eq!(ranked, vec![1]);
+    }
+}

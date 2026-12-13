@@ -1,40 +1,41 @@
-//! Single human-facing prose glossary and [`Doc`] builders for every protocol view.
+//! Single human-facing prose glossary, canonical workflow topology conversion,
+//! and pure [`surco_core::Document`] builders for core protocol views and errors.
 //!
-//! All CLI commands, MCP Markdown summaries, receipts, and interactive screens
-//! obtain their prose from this module so wording never drifts across interfaces.
+//! CLI commands, MCP Markdown summaries, receipts, and bridges obtain their
+//! wording and workflow topology from this module so output never drifts across
+//! surfaces.
 
-use surco_core::components::{
-    Cell, Column, Fields, Fix, Heading, Holds, Note as SurcoNote, Problem, Prose, Row, Section,
-    Severity, Table,
+use std::collections::{BTreeMap, BTreeSet};
+
+use surco_core::{
+    Block, Document, EdgeKind, EdgeRole, GraphDirection, GraphEdge, GraphGroup, GraphLane,
+    GraphNode, GraphShape, GraphSpec, IconKind, KeyValueRow, TableRow,
 };
-use surco_core::diagram::Diagram;
-use surco_core::{Doc, Line, Mark, Tone};
+use surco_tokens::Tone;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::{DecisionKind, RunOutcome, RunStatus, StopReason};
-use yunta_domain::id::RunId;
 use yunta_protocol::error::{ErrorCode, ProtocolError};
 use yunta_protocol::views::{
     DaemonStatusView, PackSummary, PreflightReport, ProviderStatusView, RunView, StatsView,
     VerifyReport, WorkflowCheckView, WorkflowGraphView, WorkflowSourceView, WorkflowSummaryView,
 };
 
+use crate::blocks::{
+    cell_plain, cell_strong, cell_toned, col_left, col_right, kv, kv_block, kv_code, note,
+    problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
+};
 use crate::method_views::workflow_place_label;
-use crate::pieces::{plowed_step, NodeRow, NodeRows, Ribbon, RunEntry, Runs};
 
 pub use crate::method_views::{render_doctor_report, render_method_result, render_run_node_status};
 
-/// Renders a single [`RunView`] as a status page with ribbon, node map, open
-/// decisions, delivery verdicts, pull request, and usage facts.
-#[must_use]
-pub fn render_run_status(run: &RunView) -> Doc {
-    render_run_status_selected(run, None)
-}
+/// Maximum node columns per horizontal band before wrapping wide workflow graphs.
+const WORKFLOW_GRAPH_MAX_COLUMNS: usize = 5;
 
-/// Renders a single [`RunView`] with an optional highlighted `selected_node`
-/// index in its route table.
+/// Renders a single [`RunView`] as a status page with header badges, facts,
+/// node route table, open decisions, and delivery verdicts.
 #[must_use]
-pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -> Doc {
-    let status_tone = status_tone(run.status);
+pub fn render_run_status(run: &RunView) -> Document {
+    let status_tone = run_status_tone(run.status);
     let done_nodes = run
         .route
         .nodes
@@ -42,57 +43,57 @@ pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -
         .filter(|n| n.status == "done" || n.status == "finished")
         .count();
     let total_nodes = run.route.nodes.len();
-    let mut doc = Doc::new().with(Ribbon {
-        title: format!("run {} ({})", run.id.short_id(), run.workflow),
-        state: run_status_label(run.status).to_string(),
-        tone: status_tone,
-        edge: format!("{done_nodes}/{total_nodes}"),
-    });
+    let mut doc = ribbon_doc(
+        format!("run {} ({})", run.id.short_id(), run.workflow),
+        run_status_label(run.status),
+        status_tone,
+        format!("{done_nodes}/{total_nodes}"),
+    );
 
     if let Some(req) = &run.request {
-        doc = doc.with(Prose::new(req));
+        doc = doc.with(prose(req));
     }
 
-    let mut facts = Fields::new()
-        .push_if("id", run.id.as_str())
-        .push_if("base", &run.base_sha)
-        .push_if("head", &run.head_commit)
-        .push_if("revision", run.revision.to_string())
-        .push_if(
+    let mut facts = vec![
+        kv_code("id", run.id.as_str()),
+        kv_code("base", &run.base_sha),
+        kv_code("head", &run.head_commit),
+        kv("revision", run.revision.to_string()),
+        kv(
             "tokens",
             format!(
                 "{} weighted ({:.0}% cache hit)",
                 run.usage.weighted_tokens,
                 run.usage.cache_hit_rate * 100.0
             ),
-        );
+        ),
+    ];
     if let Some(branch) = &run.branch {
-        facts = facts.push_if("branch", branch);
+        facts.push(kv_code("branch", branch));
     }
     if let Some(reason) = &run.stop_reason {
-        facts = facts.push_if("stopped", stop_reason_label(reason));
+        facts.push(kv("stopped", stop_reason_label(reason)));
     }
     if let Some(outcome) = &run.outcome {
-        facts = facts.push_if("outcome", run_outcome_label(*outcome));
+        facts.push(kv("outcome", run_outcome_label(*outcome)));
     }
     if let Some(pr) = &run.pull_request {
-        facts = facts.push_if(
+        facts.push(kv(
             "pull request",
             format!("#{} ({}) {}", pr.number, pr.state, pr.url),
-        );
+        ));
     }
     if let Some(receipt) = &run.receipt {
-        facts = facts.push_if("receipt", receipt.as_str());
+        facts.push(kv_code("receipt", receipt.as_str()));
     }
-    doc = doc.with(facts);
+    doc = doc.with(kv_block(facts));
 
     if !run.route.nodes.is_empty() {
-        let rows = run
+        let rows: Vec<TableRow> = run
             .route
             .nodes
             .iter()
-            .enumerate()
-            .map(|(idx, n)| {
+            .map(|n| {
                 let state = if !n.in_walk {
                     n.excluded_reason
                         .clone()
@@ -100,51 +101,53 @@ pub fn render_run_status_selected(run: &RunView, selected_node: Option<usize>) -
                 } else {
                     n.status.clone()
                 };
-                let tone = match n.status.as_str() {
-                    "done" | "finished" => Tone::Done,
-                    "running" => Tone::Running,
-                    "failed" => Tone::Failed,
-                    "waiting" => Tone::NeedsYou,
-                    "parked" => Tone::Caution,
-                    _ => Tone::Muted,
-                };
-                NodeRow {
-                    id: n.path.as_str().to_string(),
-                    status: state,
-                    tone,
-                    elapsed: format!("visit {}", n.visits),
-                    pointed: selected_node == Some(idx),
-                }
+                let tone = node_status_tone(n.status.as_str());
+                TableRow::new(vec![
+                    cell_strong(n.path.as_str()),
+                    cell_toned(tone, state),
+                    cell_plain(format!("visit {}", n.visits)),
+                ])
             })
             .collect();
-        doc = doc.with(Heading::new("Route")).with(NodeRows { rows });
+        doc = doc.with(section(
+            "Route",
+            vec![table_block(
+                vec![col_left("Node"), col_left("State"), col_right("Visits")],
+                rows,
+            )],
+        ));
     }
 
     let open_decisions: Vec<_> = run.decisions.iter().filter(|d| d.open).collect();
     if !open_decisions.is_empty() {
-        let mut sec = Section::new(Line::new().push(Tone::Caution, "Waiting decisions"));
-        for d in open_decisions {
-            sec = sec.with(SurcoNote::new(format!(
-                "{} ({} on {}, {} notes)",
-                d.id.as_str(),
-                decision_kind_label(d.kind),
-                d.node.as_str(),
-                d.note_count
-            )));
-        }
-        doc = doc.with(sec);
+        let items = open_decisions
+            .into_iter()
+            .map(|d| {
+                note(format!(
+                    "{} ({} on {}, {} notes)",
+                    d.id.as_str(),
+                    decision_kind_label(d.kind),
+                    d.node.as_str(),
+                    d.note_count
+                ))
+            })
+            .collect();
+        doc = doc.with(section_toned(Tone::Warning, "Waiting decisions", items));
     }
 
     if !run.delivery.is_empty() {
-        let mut sec = Section::new(Line::new().push(Tone::Strong, "Delivery judgment"));
-        for d in &run.delivery {
-            let verdict = if d.passed { "passed" } else { "failed" };
-            sec = sec.with(SurcoNote::new(format!(
-                "{}: {verdict} ({} passed, {} failed; clone {}ms, commands {}ms)",
-                d.commit, d.passed_checks, d.failed_checks, d.clone_ms, d.command_ms
-            )));
-        }
-        doc = doc.with(sec);
+        let items = run
+            .delivery
+            .iter()
+            .map(|d| {
+                let verdict = if d.passed { "passed" } else { "failed" };
+                note(format!(
+                    "{}: {verdict} ({} passed, {} failed; clone {}ms, commands {}ms)",
+                    d.commit, d.passed_checks, d.failed_checks, d.clone_ms, d.command_ms
+                ))
+            })
+            .collect();
+        doc = doc.with(section("Delivery judgment", items));
     }
 
     doc
@@ -164,7 +167,7 @@ pub fn ordered_runs(runs: &[RunView]) -> Vec<&RunView> {
     out
 }
 
-/// Returns non-empty run groups in the exact `(group_idx, entry_idx)` order rendered by [`Runs`].
+/// Returns non-empty run groups in canonical order (`needs you`, `running`, `stopped`, `finished / closed`).
 #[must_use]
 pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
     let mut needs_you = Vec::new();
@@ -195,18 +198,11 @@ pub fn grouped_runs(runs: &[RunView]) -> Vec<Vec<&RunView>> {
     groups
 }
 
-/// Renders a list of runs grouped by attention state using [`Runs`].
+/// Renders a list of runs grouped by attention state (`needs you`, `running`, `stopped`, `finished / closed`).
 #[must_use]
-pub fn render_run_list(runs: &[RunView]) -> Doc {
-    render_run_list_selected(runs, None)
-}
-
-/// Renders a list of runs grouped by attention state using [`Runs`], highlighting
-/// the entry matching `selected_id` when present.
-#[must_use]
-pub fn render_run_list_selected(runs: &[RunView], selected_id: Option<&RunId>) -> Doc {
+pub fn render_run_list(runs: &[RunView]) -> Document {
     if runs.is_empty() {
-        return Doc::new().with(Prose::new("No runs recorded."));
+        return titled_doc("Runs").with(prose("No runs recorded."));
     }
     let mut needs_you = Vec::new();
     let mut active = Vec::new();
@@ -214,139 +210,208 @@ pub fn render_run_list_selected(runs: &[RunView], selected_id: Option<&RunId>) -
     let mut finalized = Vec::new();
 
     for run in ordered_runs(runs) {
-        let entry = RunEntry {
-            handle: run.id.short_id().to_string(),
-            mode: run.workflow.clone(),
-            furrow: run
-                .route
-                .nodes
-                .iter()
-                .map(|n| {
-                    let mark = match n.status.as_str() {
-                        "done" | "finished" => Mark::Done,
-                        "running" => Mark::Running,
-                        "waiting" => Mark::NeedsYou,
-                        "failed" => Mark::Failed,
-                        _ => Mark::Absent,
-                    };
-                    plowed_step(mark)
-                })
-                .collect(),
-            summary: run
-                .request
-                .clone()
-                .unwrap_or_else(|| run_status_label(run.status).to_string()),
-            age: format!("rev {}", run.revision),
-            pointed: selected_id.is_some_and(|id| id == &run.id),
-        };
+        let row = TableRow::new(vec![
+            cell_strong(run.id.short_id()),
+            cell_toned(run_status_tone(run.status), run_status_label(run.status)),
+            cell_plain(&run.workflow),
+            cell_plain(
+                run.request
+                    .as_deref()
+                    .unwrap_or_else(|| run_status_label(run.status)),
+            ),
+            cell_toned(Tone::Muted, format!("rev {}", run.revision)),
+        ]);
         match run.status {
-            RunStatus::Waiting => needs_you.push(entry),
-            RunStatus::Running => active.push(entry),
-            RunStatus::Stopped => stopped.push(entry),
-            RunStatus::Finished | RunStatus::Closed => finalized.push(entry),
+            RunStatus::Waiting => needs_you.push(row),
+            RunStatus::Running => active.push(row),
+            RunStatus::Stopped => stopped.push(row),
+            RunStatus::Finished | RunStatus::Closed => finalized.push(row),
         }
     }
 
-    let mut groups = Vec::new();
-    if !needs_you.is_empty() {
-        groups.push(("needs you".to_string(), needs_you));
+    let mut doc = titled_doc("Runs");
+    for (label, tone, rows) in [
+        ("needs you", Tone::Warning, needs_you),
+        ("running", Tone::Info, active),
+        ("stopped", Tone::Warning, stopped),
+        ("finished / closed", Tone::Muted, finalized),
+    ] {
+        if !rows.is_empty() {
+            doc = doc.with(section_toned(
+                tone,
+                label,
+                vec![table_block(
+                    vec![
+                        col_left("Run"),
+                        col_left("State"),
+                        col_left("Workflow"),
+                        col_left("Summary"),
+                        col_right("Rev"),
+                    ],
+                    rows,
+                )],
+            ));
+        }
     }
-    if !active.is_empty() {
-        groups.push(("running".to_string(), active));
-    }
-    if !stopped.is_empty() {
-        groups.push(("stopped".to_string(), stopped));
-    }
-    if !finalized.is_empty() {
-        groups.push(("finished / closed".to_string(), finalized));
-    }
-    Doc::new().with(Runs { groups })
+    doc
 }
 
 /// Renders the discoverable workflows list in aligned columns.
 #[must_use]
-pub fn render_workflow_list(items: &[WorkflowSummaryView]) -> Doc {
+pub fn render_workflow_list(items: &[WorkflowSummaryView]) -> Document {
     if items.is_empty() {
-        return Doc::new().with(Prose::new("No workflows found."));
+        return titled_doc("Workflows").with(prose("No workflows found."));
     }
-    let mut table = Table::new(vec![
-        Column::new("Workflow", Holds::Id),
-        Column::new("Layer", Holds::Words),
-        Column::new("Nodes", Holds::Figure),
-        Column::new("Description", Holds::Prose),
-    ]);
-    for wf in items {
-        table = table.row(Row::new(vec![
-            Cell::toned(Tone::Strong, &wf.name),
-            Cell::toned(Tone::Muted, workflow_place_label(&wf.place)),
-            Cell::plain(wf.node_count.to_string()),
-            Cell::plain(&wf.description),
-        ]));
-    }
-    Doc::new().with(Heading::new("Workflows")).with(table)
+    let rows = items
+        .iter()
+        .map(|wf| {
+            TableRow::new(vec![
+                cell_strong(&wf.name),
+                cell_toned(Tone::Muted, workflow_place_label(&wf.place)),
+                cell_plain(wf.node_count.to_string()),
+                cell_plain(&wf.description),
+            ])
+        })
+        .collect();
+    titled_doc("Workflows").with(table_block(
+        vec![
+            col_left("Workflow"),
+            col_left("Layer"),
+            col_right("Nodes"),
+            col_left("Description"),
+        ],
+        rows,
+    ))
 }
 
 /// Renders a workflow's inputs, gates, and revision metadata for `yunta show`.
 #[must_use]
-pub fn render_workflow_show(wf: &WorkflowSourceView) -> Doc {
-    let mut fields = Fields::new()
-        .push_if("workflow", &wf.name)
-        .push_if("revision", &wf.revision)
-        .push_if(
+pub fn render_workflow_show(wf: &WorkflowSourceView) -> Document {
+    let mut rows = vec![
+        kv_code("workflow", &wf.name),
+        kv_code("revision", &wf.revision),
+        kv(
             "inputs",
             if wf.inputs.is_empty() {
                 "none".to_string()
             } else {
                 wf.inputs.join(", ")
             },
-        );
+        ),
+    ];
     for (gate, opts) in &wf.gates {
-        fields = fields.push_if(format!("gate {gate}"), opts.join(" | "));
+        rows.push(kv(format!("gate {gate}"), opts.join(" | ")));
     }
-    Doc::new()
-        .with(Heading::new(format!("Workflow {}", wf.name)))
-        .with(fields)
+    titled_doc(format!("Workflow {}", wf.name)).with(kv_block(rows))
 }
 
 /// Renders static workflow check diagnostics for `yunta check`.
 #[must_use]
-pub fn render_workflow_check(report: &WorkflowCheckView) -> Doc {
+pub fn render_workflow_check(report: &WorkflowCheckView) -> Document {
     if report.ok {
-        return Doc::new().with(Prose::new("Workflow check passed with zero diagnostics."));
+        return titled_doc("Workflow check")
+            .with(prose("Workflow check passed with zero diagnostics."));
     }
-    let mut doc = Doc::new().with(Heading::new("Workflow check failed"));
+    let mut doc = titled_doc("Workflow check failed");
     for d in &report.diagnostics {
-        doc = doc.with(
-            Problem::new(Severity::Error, format!("[{}] {}", d.rule, d.message))
-                .fix(Fix::said(&d.fix)),
-        );
+        doc = doc.with(problem_callout(
+            format!("[{}] {}", d.rule, d.message),
+            Some(&d.fix),
+        ));
     }
     doc
 }
 
 /// Renders configuration check diagnostics for `yunta check --config`.
 #[must_use]
-pub fn render_config_check(report: &WorkflowCheckView) -> Doc {
+pub fn render_config_check(report: &WorkflowCheckView) -> Document {
     if report.ok {
-        return Doc::new().with(Prose::new(
-            "Configuration check passed with zero diagnostics.",
+        return titled_doc("Configuration check")
+            .with(prose("Configuration check passed with zero diagnostics."));
+    }
+    let mut doc = titled_doc("Configuration check failed");
+    for d in &report.diagnostics {
+        doc = doc.with(problem_callout(
+            format!("[{}] {}", d.rule, d.message),
+            Some(&d.fix),
         ));
     }
-    let mut doc = Doc::new().with(Heading::new("Configuration check failed"));
-    for d in &report.diagnostics {
-        doc = doc.with(
-            Problem::new(Severity::Error, format!("[{}] {}", d.rule, d.message))
-                .fix(Fix::said(&d.fix)),
-        );
-    }
     doc
+}
+
+/// Converts [`WorkflowGraphView`] into the single canonical Surco [`GraphSpec`]
+/// shared by CLI `yunta graph`, MCP `workflow_graph`, and the native Ratatui TUI.
+#[must_use]
+pub fn workflow_graph_to_spec(graph: &WorkflowGraphView) -> GraphSpec {
+    let mut spec = GraphSpec::new()
+        .title(&graph.workflow)
+        .direction(GraphDirection::Right)
+        .max_columns(WORKFLOW_GRAPH_MAX_COLUMNS);
+
+    let mut standby_nodes = Vec::new();
+    for n in &graph.nodes {
+        let shape = match n.kind.as_str() {
+            "gate" => GraphShape::Decision,
+            "command" => GraphShape::Box,
+            _ => GraphShape::Round,
+        };
+        let tone = n
+            .status
+            .as_deref()
+            .map(node_status_tone)
+            .unwrap_or(Tone::Default);
+        let icon = n.status.as_deref().and_then(|st| match st {
+            "done" | "finished" => Some(IconKind::Check),
+            "running" => Some(IconKind::Play),
+            "waiting" => Some(IconKind::Clock),
+            "failed" => Some(IconKind::Danger),
+            "stopped" | "parked" => Some(IconKind::Pause),
+            _ => None,
+        });
+        let mut node = GraphNode::new(&n.id, &n.id).shape(shape).tone(tone);
+        let note_text = match n.status.as_deref() {
+            Some(status) => format!("{} ({status})", n.kind),
+            None => n.kind.clone(),
+        };
+        node = node.note(note_text);
+        if let Some(ic) = icon {
+            node = node.icon(ic);
+        }
+        if n.standby {
+            standby_nodes.push(n.id.clone());
+        }
+        spec = spec.node(node);
+    }
+
+    for (idx, e) in graph.edges.iter().enumerate() {
+        let (kind, role) = match e.kind.as_str() {
+            "loop_back" | "revisit" => (EdgeKind::Dotted, EdgeRole::LoopBack),
+            "on_failure" | "failure" => (EdgeKind::Dotted, EdgeRole::SideLane),
+            "branch" | "route" => (EdgeKind::Arrow, EdgeRole::Branch),
+            _ => (EdgeKind::Arrow, EdgeRole::Forward),
+        };
+        let mut edge = GraphEdge::new(&e.from, &e.to)
+            .id(format!("e{idx}_{}_{}", e.from, e.to))
+            .kind(kind)
+            .role(role);
+        if !e.label.is_empty() {
+            edge = edge.label(&e.label);
+        }
+        spec = spec.edge(edge);
+    }
+
+    if !standby_nodes.is_empty() {
+        spec = spec
+            .group(GraphGroup::new("standby", "Standby", standby_nodes).lane(GraphLane::Secondary));
+    }
+    spec
 }
 
 /// Formats [`WorkflowGraphView`] as escaped Mermaid flowchart syntax.
 #[must_use]
 pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
-    let mut id_map = std::collections::BTreeMap::<String, String>::new();
-    let mut used = std::collections::BTreeSet::<String>::new();
+    let mut id_map = BTreeMap::<String, String>::new();
+    let mut used = BTreeSet::<String>::new();
     for n in &graph.nodes {
         let safe = mermaid_safe_node_id(&n.id, &mut used);
         id_map.insert(n.id.clone(), safe);
@@ -363,6 +428,7 @@ pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
     }
 
     let mut out = vec!["flowchart TD".to_string()];
+    let mut status_classes: Vec<(String, String)> = Vec::new();
     for n in &graph.nodes {
         let node_id = id_map
             .get(&n.id)
@@ -375,6 +441,12 @@ pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
             .unwrap_or_default();
         let label = escape_mermaid_label(&format!("{} [{}]{}", n.id, n.kind, status));
         out.push(format!("  {node_id}[\"{label}\"]"));
+        if let Some(st) = n.status.as_deref() {
+            let class_name = mermaid_status_class(st);
+            status_classes.push((node_id.to_string(), class_name.to_string()));
+        } else if n.standby {
+            status_classes.push((node_id.to_string(), "standby".to_string()));
+        }
     }
     for e in &graph.edges {
         let from_id = id_map
@@ -385,14 +457,33 @@ pub fn format_graph_mermaid(graph: &WorkflowGraphView) -> String {
             .get(&e.to)
             .map(String::as_str)
             .unwrap_or(e.to.as_str());
+        let arrow = match e.kind.as_str() {
+            "loop_back" | "revisit" | "on_failure" | "failure" => "-.->",
+            _ => "-->",
+        };
         if e.label.is_empty() {
-            out.push(format!("  {from_id} --> {to_id}"));
+            out.push(format!("  {from_id} {arrow} {to_id}"));
         } else {
             let label = escape_mermaid_edge_label(&e.label);
-            out.push(format!("  {from_id} -->|\"{label}\"| {to_id}"));
+            out.push(format!("  {from_id} {arrow}|\"{label}\"| {to_id}"));
         }
     }
+    for (node_id, class_name) in status_classes {
+        out.push(format!("  class {node_id} {class_name}"));
+    }
     out.join("\n")
+}
+
+fn mermaid_status_class(status: &str) -> &'static str {
+    match status {
+        "done" | "finished" => "done",
+        "running" => "running",
+        "waiting" => "waiting",
+        "stopped" | "parked" => "stopped",
+        "failed" => "failed",
+        "standby" => "standby",
+        _ => "pending",
+    }
 }
 
 /// Formats [`WorkflowGraphView`] as escaped Graphviz DOT syntax using `dot-writer`.
@@ -455,7 +546,7 @@ fn is_mermaid_reserved_id(id: &str) -> bool {
     )
 }
 
-fn mermaid_safe_node_id(raw: &str, used: &mut std::collections::BTreeSet<String>) -> String {
+fn mermaid_safe_node_id(raw: &str, used: &mut BTreeSet<String>) -> String {
     let valid_bare = !raw.is_empty()
         && !is_mermaid_reserved_id(raw)
         && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -531,47 +622,42 @@ fn dot_quoted_id(raw: &str) -> String {
     format!("\"{}\"", escape_dot_string(raw))
 }
 
-/// Renders [`WorkflowGraphView`] as a Surco [`Doc`] holding a Mermaid [`Diagram`].
+/// Renders [`WorkflowGraphView`] as a Surco [`Document`] backed by [`workflow_graph_to_spec`].
 #[must_use]
-pub fn render_workflow_graph(graph: &WorkflowGraphView) -> Doc {
-    let mermaid = format_graph_mermaid(graph);
-    Doc::new()
-        .with(Heading::new(format!("Workflow graph: {}", graph.workflow)))
-        .with(Diagram::of(&mermaid))
+pub fn render_workflow_graph(graph: &WorkflowGraphView) -> Document {
+    titled_doc(format!("Workflow graph: {}", graph.workflow))
+        .with(Block::Graph(Box::new(workflow_graph_to_spec(graph))))
 }
 
 /// Renders a preflight report.
 #[must_use]
-pub fn render_preflight(report: &PreflightReport) -> Doc {
-    let mut doc = Doc::new()
-        .with(Heading::new(format!("Preflight: {}", report.workflow)))
-        .with(
-            Fields::new()
-                .push_if("status", if report.ok { "ready" } else { "blocked" })
-                .push_if("base", &report.base_sha),
-        );
+pub fn render_preflight(report: &PreflightReport) -> Document {
+    let mut doc = titled_doc(format!("Preflight: {}", report.workflow)).with(kv_block(vec![
+        kv("status", if report.ok { "ready" } else { "blocked" }),
+        kv_code("base", &report.base_sha),
+    ]));
     for err in &report.errors {
-        doc = doc.with(Problem::new(Severity::Error, err));
+        doc = doc.with(problem_callout(err, None));
     }
     for warn in &report.warnings {
-        doc = doc.with(SurcoNote::new(format!("warning: {warn}")));
+        doc = doc.with(note(format!("warning: {warn}")));
     }
     doc
 }
 
 /// Renders a run receipt for CLI display or PR descriptions.
 #[must_use]
-pub fn render_receipt(receipt: &Receipt) -> Doc {
-    let mut fields = Fields::new()
-        .push_if("run", receipt.run.as_str())
-        .push_if("through seq", receipt.through.get().to_string())
-        .push_if("log digest", receipt.log_digest.as_str())
-        .push_if(
+pub fn render_receipt(receipt: &Receipt) -> Document {
+    let mut rows = vec![
+        kv_code("run", receipt.run.as_str()),
+        kv("through seq", receipt.through.get().to_string()),
+        kv_code("log digest", receipt.log_digest.as_str()),
+        kv_code(
             "delivered",
             receipt.delivered_commit.as_deref().unwrap_or("none"),
-        )
-        .push_if("sessions", receipt.sessions.len().to_string())
-        .push_if(
+        ),
+        kv("sessions", receipt.sessions.len().to_string()),
+        kv(
             "tokens",
             format!(
                 "{} in / {} out ({} cached, {} weighted)",
@@ -580,169 +666,191 @@ pub fn render_receipt(receipt: &Receipt) -> Doc {
                 receipt.tokens.cache_read,
                 receipt.tokens.weighted_tokens
             ),
-        );
+        ),
+    ];
     if !receipt.accepted_without_evidence.is_empty() {
-        fields = fields.push_if(
+        rows.push(kv(
             "accepted without evidence",
             receipt.accepted_without_evidence.len().to_string(),
-        );
+        ));
     }
     for pin in &receipt.knowledge_pins {
         let sha = pin.pinned_sha.as_deref().unwrap_or("local");
-        fields = fields.push_if(
+        rows.push(kv(
             format!("knowledge {}", pin.source_id),
             format!("{} ({}, {} docs)", sha, pin.kind, pin.doc_count),
-        );
+        ));
     }
-    Doc::new().with(Heading::new("Run receipt")).with(fields)
+    titled_doc("Run receipt").with(kv_block(rows))
 }
 
 /// Renders a receipt verification report (`yunta verify`).
 #[must_use]
-pub fn render_verify(report: &VerifyReport) -> Doc {
-    let mut fields = Fields::new()
-        .push_if("run", report.run_id.as_str())
-        .push_if("verdict", if report.ok { "verified" } else { "invalid" });
+pub fn render_verify(report: &VerifyReport) -> Document {
+    let mut rows = vec![
+        kv_code("run", report.run_id.as_str()),
+        kv("verdict", if report.ok { "verified" } else { "invalid" }),
+    ];
     if let Some(digest) = &report.receipt_digest {
-        fields = fields.push_if("digest", digest.as_str());
+        rows.push(kv_code("digest", digest.as_str()));
     }
-    let mut doc = Doc::new()
-        .with(Heading::new("Receipt verification"))
-        .with(fields);
+    let mut doc = titled_doc("Receipt verification").with(kv_block(rows));
     for reason in &report.reasons {
-        doc = doc.with(Problem::new(Severity::Error, reason));
+        doc = doc.with(problem_callout(reason, None));
     }
     doc
 }
 
 /// Renders aggregated token and wall-clock statistics (`yunta stats`).
 #[must_use]
-pub fn render_stats(stats: &StatsView) -> Doc {
-    Doc::new().with(Heading::new("Run statistics")).with(
-        Fields::new()
-            .push_if("runs", stats.runs.to_string())
-            .push_if("sessions", stats.sessions.to_string())
-            .push_if("uncached input", stats.tokens.uncached_input.to_string())
-            .push_if("cache write", stats.tokens.cache_write.to_string())
-            .push_if("cache read", stats.tokens.cache_read.to_string())
-            .push_if("output", stats.tokens.output.to_string())
-            .push_if("weighted tokens", stats.weighted_tokens.to_string())
-            .push_if(
-                "cache hit rate",
-                format!("{:.1}%", stats.cache_hit_rate * 100.0),
-            )
-            .push_if("wall clock", format!("{} ms", stats.wall_ms)),
-    )
+pub fn render_stats(stats: &StatsView) -> Document {
+    titled_doc("Run statistics").with(kv_block(vec![
+        kv("runs", stats.runs.to_string()),
+        kv("sessions", stats.sessions.to_string()),
+        kv("uncached input", stats.tokens.uncached_input.to_string()),
+        kv("cache write", stats.tokens.cache_write.to_string()),
+        kv("cache read", stats.tokens.cache_read.to_string()),
+        kv("output", stats.tokens.output.to_string()),
+        kv("weighted tokens", stats.weighted_tokens.to_string()),
+        kv(
+            "cache hit rate",
+            format!("{:.1}%", stats.cache_hit_rate * 100.0),
+        ),
+        kv("wall clock", format!("{} ms", stats.wall_ms)),
+    ]))
 }
 
 /// Renders local daemon health and confinement probe status (`yunta daemon status`).
 #[must_use]
-pub fn render_daemon_status(status: &DaemonStatusView) -> Doc {
-    Doc::new()
-        .with(Heading::new("Daemon status"))
-        .with(daemon_status_fields(status))
+pub fn render_daemon_status(status: &DaemonStatusView) -> Document {
+    titled_doc("Daemon status").with(kv_block(daemon_status_rows(status)))
 }
 
-pub(crate) fn daemon_status_fields(status: &DaemonStatusView) -> Fields {
-    let mut fields = Fields::new()
-        .push_if("version", &status.version)
-        .push_if("uptime", format!("{}s", status.uptime_secs))
-        .push_if("sandbox", &status.sandbox_backend)
-        .push_if("live runs", status.live_runs.to_string())
-        .push_if("waiting runs", status.waiting_runs.to_string())
-        .push_if("active clients", status.active_clients.to_string())
-        .push_if("socket", &status.socket_path);
+pub(crate) fn daemon_status_rows(status: &DaemonStatusView) -> Vec<KeyValueRow> {
+    let mut rows = vec![
+        kv("version", &status.version),
+        kv("uptime", format!("{}s", status.uptime_secs)),
+        kv("sandbox", &status.sandbox_backend),
+        kv("live runs", status.live_runs.to_string()),
+        kv("waiting runs", status.waiting_runs.to_string()),
+        kv("active clients", status.active_clients.to_string()),
+        kv_code("socket", &status.socket_path),
+    ];
     if let Some(build_id) = &status.build_id {
-        fields = fields.push_if("build", build_id);
+        rows.push(kv_code("build", build_id));
     }
     if status.failed_deliveries > 0 {
-        fields = fields.push_if("failed deliveries", status.failed_deliveries.to_string());
+        rows.push(kv(
+            "failed deliveries",
+            status.failed_deliveries.to_string(),
+        ));
     }
-    fields
+    rows
 }
 
 /// Renders installed packs in aligned columns (`yunta pack list`).
 #[must_use]
-pub fn render_pack_list(packs: &[PackSummary]) -> Doc {
+pub fn render_pack_list(packs: &[PackSummary]) -> Document {
     if packs.is_empty() {
-        return Doc::new().with(Prose::new("No packs installed."));
+        return titled_doc("Installed packs").with(prose("No packs installed."));
     }
-    let mut table = Table::new(vec![
-        Column::new("Pack", Holds::Id),
-        Column::new("Version", Holds::Words),
-        Column::new("Publisher", Holds::Words),
-        Column::new("Source", Holds::Rest),
-    ]);
-    for p in packs {
-        table = table.row(Row::new(vec![
-            Cell::toned(Tone::Strong, &p.name),
-            Cell::plain(format!("v{}", p.version)),
-            Cell::toned(Tone::Muted, &p.publisher),
-            Cell::plain(&p.source),
-        ]));
-    }
-    Doc::new().with(Heading::new("Installed packs")).with(table)
+    let rows = packs
+        .iter()
+        .map(|p| {
+            TableRow::new(vec![
+                cell_strong(&p.name),
+                cell_plain(&p.version),
+                cell_toned(Tone::Muted, &p.publisher),
+                cell_plain(&p.source),
+            ])
+        })
+        .collect();
+    titled_doc("Installed packs").with(table_block(
+        vec![
+            col_left("Pack"),
+            col_left("Version"),
+            col_left("Publisher"),
+            col_left("Source"),
+        ],
+        rows,
+    ))
 }
 
 /// Renders provider CLI availability and host policies in aligned columns (`yunta provider status`).
 #[must_use]
-pub fn render_provider_list(providers: &[ProviderStatusView]) -> Doc {
+pub fn render_provider_list(providers: &[ProviderStatusView]) -> Document {
     if providers.is_empty() {
-        return Doc::new().with(Prose::new("No providers configured."));
+        return titled_doc("Providers").with(prose("No providers configured."));
     }
-    Doc::new()
-        .with(Heading::new("Providers"))
-        .with(provider_status_table(providers))
+    titled_doc("Providers").with(provider_status_table(providers))
 }
 
-pub(crate) fn provider_status_table(providers: &[ProviderStatusView]) -> Table {
-    let mut table = Table::new(vec![
-        Column::new("Provider", Holds::Id),
-        Column::new("State", Holds::State),
-        Column::new("Binary", Holds::Words),
-        Column::new("Hosts", Holds::Prose),
-    ]);
-    for p in providers {
-        let (mark, state, tone) = if p.available {
-            (Mark::Done, "available", Tone::Done)
-        } else {
-            (Mark::Absent, "missing", Tone::Muted)
-        };
-        table = table.row(Row::marked(
-            mark,
-            vec![
-                Cell::toned(Tone::Strong, &p.id),
-                Cell::toned(tone, state),
-                Cell::plain(&p.binary),
-                Cell::plain(p.hosts.join(", ")),
-            ],
-        ));
-    }
-    table
+pub(crate) fn provider_status_table(providers: &[ProviderStatusView]) -> Block {
+    let rows = providers
+        .iter()
+        .map(|p| {
+            let (state, tone) = if p.available {
+                ("available", Tone::Success)
+            } else {
+                ("missing", Tone::Muted)
+            };
+            TableRow::new(vec![
+                cell_strong(&p.id),
+                cell_toned(tone, state),
+                cell_plain(&p.binary),
+                cell_plain(p.hosts.join(", ")),
+            ])
+        })
+        .collect();
+    table_block(
+        vec![
+            col_left("Provider"),
+            col_left("State"),
+            col_left("Binary"),
+            col_left("Hosts"),
+        ],
+        rows,
+    )
 }
 
 /// Renders a structured [`ProtocolError`] with its rule and actionable fix.
 #[must_use]
-pub fn render_error(err: &ProtocolError) -> Doc {
+pub fn render_error(err: &ProtocolError) -> Document {
     let code_text = error_code_label(err.code);
     let title = match &err.rule {
         Some(rule) => format!("{code_text} [{rule}]"),
         None => code_text.to_string(),
     };
-    Doc::new().with(Problem::new(Severity::Error, title).fix(Fix::said(&err.fix)))
+    Document::new().with(problem_callout(title, Some(&err.fix)))
 }
 
-fn status_tone(status: RunStatus) -> Tone {
+/// Maps a [`RunStatus`] to its semantic [`Tone`].
+#[must_use]
+pub fn run_status_tone(status: RunStatus) -> Tone {
     match status {
-        RunStatus::Finished => Tone::Done,
-        RunStatus::Running => Tone::Running,
-        RunStatus::Waiting => Tone::NeedsYou,
-        RunStatus::Stopped => Tone::Caution,
-        RunStatus::Closed => Tone::Failed,
+        RunStatus::Finished => Tone::Success,
+        RunStatus::Running => Tone::Info,
+        RunStatus::Waiting => Tone::Warning,
+        RunStatus::Stopped => Tone::Warning,
+        RunStatus::Closed => Tone::Danger,
     }
 }
 
-pub(crate) fn run_status_label(status: RunStatus) -> &'static str {
+/// Maps a projected node status string to its semantic [`Tone`].
+#[must_use]
+pub fn node_status_tone(status: &str) -> Tone {
+    match status {
+        "done" | "finished" => Tone::Success,
+        "running" => Tone::Info,
+        "failed" => Tone::Danger,
+        "waiting" | "parked" | "stopped" => Tone::Warning,
+        _ => Tone::Muted,
+    }
+}
+
+/// Human-facing label for [`RunStatus`].
+#[must_use]
+pub const fn run_status_label(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Running => "running",
         RunStatus::Waiting => "waiting",
@@ -752,7 +860,9 @@ pub(crate) fn run_status_label(status: RunStatus) -> &'static str {
     }
 }
 
-pub(crate) fn decision_kind_label(kind: DecisionKind) -> &'static str {
+/// Human-facing label for [`DecisionKind`].
+#[must_use]
+pub const fn decision_kind_label(kind: DecisionKind) -> &'static str {
     match kind {
         DecisionKind::Gate => "gate",
         DecisionKind::Questions => "questions",
@@ -765,7 +875,9 @@ pub(crate) fn decision_kind_label(kind: DecisionKind) -> &'static str {
     }
 }
 
-fn stop_reason_label(reason: &StopReason) -> &'static str {
+/// Human-facing label for [`StopReason`].
+#[must_use]
+pub const fn stop_reason_label(reason: &StopReason) -> &'static str {
     match reason {
         StopReason::Person => "person",
         StopReason::Cap { .. } => "cap",
@@ -776,14 +888,18 @@ fn stop_reason_label(reason: &StopReason) -> &'static str {
     }
 }
 
-fn run_outcome_label(outcome: RunOutcome) -> &'static str {
+/// Human-facing label for [`RunOutcome`].
+#[must_use]
+pub const fn run_outcome_label(outcome: RunOutcome) -> &'static str {
     match outcome {
         RunOutcome::Delivered => "delivered",
         RunOutcome::NoChanges => "no changes",
     }
 }
 
-fn error_code_label(code: ErrorCode) -> &'static str {
+/// Human-facing label for [`ErrorCode`].
+#[must_use]
+pub const fn error_code_label(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::Invalid => "invalid",
         ErrorCode::NotFound => "not found",
@@ -875,5 +991,14 @@ mod tests {
             mermaid.contains("<br/>"),
             "Mermaid newlines must be escaped:\n{mermaid}"
         );
+        assert!(
+            mermaid.contains("class n_plan_1 waiting"),
+            "live status class must be emitted:\n{mermaid}"
+        );
+
+        let spec = workflow_graph_to_spec(&graph);
+        assert_eq!(spec.nodes.len(), 3);
+        assert_eq!(spec.edges.len(), 2);
+        assert_eq!(spec.max_columns, Some(WORKFLOW_GRAPH_MAX_COLUMNS));
     }
 }

@@ -1,12 +1,9 @@
-//! `Stories` catalog exercising every Yunta Surco piece and every rendered page.
-//!
-//! Used by unit tests and visual review harnesses to prove that every piece and
-//! page renders cleanly in cells (Unicode/ASCII) and Markdown with identical
-//! 1-based line and item numbering.
+//! `Stories` catalog exercising every rendered Yunta page in terminal cells
+//! and Markdown with identical 1-based line and item numbering.
 
 use std::collections::BTreeMap;
 
-use surco_core::{Doc, Tone};
+use surco_core::Document;
 use yunta_domain::document::{
     FindingSeverity, Part, Passage, PlanChoice, TaskChange, TaskCriterion, TaskItem, TasksDocument,
     TokenTotals,
@@ -21,18 +18,17 @@ use yunta_protocol::views::{
     WorkflowGraphView,
 };
 
-use crate::pieces::{plowed_step, AtAGlance, NodeRow, NodeRows, PlanDesk, Ribbon, RunEntry, Runs};
 use crate::plan::render_decision;
 use crate::views::{
     render_daemon_status, render_error, render_run_list, render_run_status, render_stats,
     render_workflow_check, render_workflow_graph,
 };
 
-/// One named visual story holding a complete Surco [`Doc`].
+/// One named visual story holding a complete Surco [`Document`].
 #[derive(Debug, Clone)]
 pub struct Story {
     pub name: &'static str,
-    pub doc: Doc,
+    pub doc: Document,
 }
 
 /// Builds a rich plan-review [`DecisionView`] fixture covering tasks, choices,
@@ -63,7 +59,9 @@ fn verifies_total() {
     let plan = TasksDocument {
         summary: "Support global pack flag".into(),
         description: Some("Add deterministic plan review rendering across CLI and MCP.".into()),
-        design: Some("Build numbered code and folded proof files directly on Surco pieces.".into()),
+        design: Some(
+            "Build numbered code and folded proof files directly on Surco documents.".into(),
+        ),
         tasks: vec![TaskItem {
             id: TaskId::parse("global-flag").unwrap_or_else(|_| TaskId::example()),
             title: "Support global pack flag".into(),
@@ -234,7 +232,7 @@ fn verifies_total() {
     }
 }
 
-/// Returns the complete catalog of Yunta product piece and page stories.
+/// Returns the catalog of Yunta page stories rendered via `surco-core`.
 #[must_use]
 pub fn all_stories() -> Vec<Story> {
     let run = RunView {
@@ -320,69 +318,6 @@ pub fn all_stories() -> Vec<Story> {
     };
 
     vec![
-        Story {
-            name: "piece/at-a-glance",
-            doc: Doc::new().with(AtAGlance {
-                facts: vec![
-                    ("progress", "1 of 2 nodes done".into()),
-                    ("tokens", "4100 weighted (87% cache hit)".into()),
-                ],
-                acts: None,
-            }),
-        },
-        Story {
-            name: "piece/ribbon",
-            doc: Doc::new().with(Ribbon {
-                title: "run R-001".into(),
-                state: "waiting".into(),
-                tone: Tone::NeedsYou,
-                edge: "1/2".into(),
-            }),
-        },
-        Story {
-            name: "piece/node-rows",
-            doc: Doc::new().with(NodeRows {
-                rows: vec![NodeRow {
-                    id: "plan".into(),
-                    status: "done".into(),
-                    tone: Tone::Done,
-                    elapsed: "visit 1".into(),
-                    pointed: true,
-                }],
-            }),
-        },
-        Story {
-            name: "piece/runs",
-            doc: Doc::new().with(Runs {
-                groups: vec![(
-                    "needs you".into(),
-                    vec![RunEntry {
-                        handle: "R-001".into(),
-                        mode: "fragua".into(),
-                        furrow: vec![plowed_step(surco_core::Mark::Done)],
-                        summary: "Add global flag for packs".into(),
-                        age: "rev 4".into(),
-                        pointed: true,
-                    }],
-                )],
-            }),
-        },
-        Story {
-            name: "piece/plan-desk",
-            doc: Doc::new().with(PlanDesk {
-                title: "Plan review".into(),
-                beside: true,
-                rail: vec![
-                    ("the change".into(), true),
-                    ("1. global-flag".into(), false),
-                ],
-                body: Doc::new().with(surco_core::components::Prose::new(
-                    "Add deterministic plan review rendering.",
-                )),
-                scroll: 0,
-                foot_prompt: "Approve? [approve / adjust]".into(),
-            }),
-        },
         Story {
             name: "page/run-status",
             doc: render_run_status(&run),

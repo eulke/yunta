@@ -4,11 +4,8 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use surco_core::components::{
-    Cell, Column, Fields, Fix, Heading, Headline, Holds, Note as SurcoNote, Problem, Prose, Row,
-    Section, Severity, Table,
-};
-use surco_core::{Doc, Line, Mark, Tone};
+use surco_core::{Document, IconKind, TableRow};
+use surco_tokens::Tone;
 use yunta_domain::config::Config;
 use yunta_domain::event::Event;
 use yunta_protocol::methods::{RunDeleteResult, RunPruneResult, WorkflowSaveResult};
@@ -19,99 +16,102 @@ use yunta_protocol::views::{
 
 use super::labels::{ask_policy_label, loads_policy_label, read_mode_label, workflow_place_label};
 use super::render_generic_value;
-use crate::pieces::Ribbon;
-use crate::views::{daemon_status_fields, decision_kind_label, provider_status_table};
+use crate::blocks::{
+    cell_plain, cell_strong, cell_toned, col_left, col_right, headline_doc, kv, kv_block, kv_code,
+    note, problem_callout, prose, ribbon_doc, section, section_toned, table_block, titled_doc,
+};
+use crate::views::{
+    daemon_status_rows, decision_kind_label, node_status_tone, provider_status_table,
+};
 
 /// Renders registered projects (`yunta project list`).
 #[must_use]
-pub fn render_project_list(items: &[String]) -> Doc {
+pub fn render_project_list(items: &[String]) -> Document {
     if items.is_empty() {
-        return Doc::new().with(Prose::new("No projects registered."));
+        return titled_doc("Projects").with(prose("No projects registered."));
     }
-    let mut table = Table::new(vec![
-        Column::new("Project", Holds::Id),
-        Column::new("Path", Holds::Rest),
-    ]);
-    for item in items {
-        let (name, path) = item.split_once('=').unwrap_or((item.as_str(), ""));
-        table = table.row(Row::new(vec![
-            Cell::toned(Tone::Strong, name),
-            Cell::plain(path),
-        ]));
-    }
-    Doc::new().with(Heading::new("Projects")).with(table)
+    let rows = items
+        .iter()
+        .map(|item| {
+            let (name, path) = item.split_once('=').unwrap_or((item.as_str(), ""));
+            TableRow::new(vec![cell_strong(name), cell_plain(path)])
+        })
+        .collect();
+    titled_doc("Projects").with(table_block(
+        vec![col_left("Project"), col_left("Path")],
+        rows,
+    ))
 }
 
 /// Renders `workflow.save` result (`yunta new`).
 #[must_use]
-pub fn render_workflow_save(res: &WorkflowSaveResult) -> Doc {
-    Doc::new()
-        .with(Headline::new(Mark::Done, "Workflow saved", &res.name))
-        .with(
-            Fields::new()
-                .push_literal("workflow", &res.name)
-                .push_if("layer", workflow_place_label(&res.place))
-                .push_literal("revision", &res.revision),
-        )
+pub fn render_workflow_save(res: &WorkflowSaveResult) -> Document {
+    headline_doc(
+        Tone::Success,
+        Some(IconKind::Check),
+        "Workflow saved",
+        &res.name,
+    )
+    .with(kv_block(vec![
+        kv_code("workflow", &res.name),
+        kv("layer", workflow_place_label(&res.place)),
+        kv_code("revision", &res.revision),
+    ]))
 }
 
 /// Renders `run.delete` result (`yunta delete`).
 #[must_use]
-pub fn render_run_delete(res: &RunDeleteResult) -> Doc {
-    let mut fields = Fields::new()
-        .push_literal("run", res.run_id.as_str())
-        .push_if("worktrees removed", res.removed_trees.len().to_string())
-        .push_if("blobs removed", res.removed_blobs.to_string())
-        .push_if("reclaimed bytes", res.reclaimed_bytes.to_string());
+pub fn render_run_delete(res: &RunDeleteResult) -> Document {
+    let mut rows = vec![
+        kv_code("run", res.run_id.as_str()),
+        kv("worktrees removed", res.removed_trees.len().to_string()),
+        kv("blobs removed", res.removed_blobs.to_string()),
+        kv("reclaimed bytes", res.reclaimed_bytes.to_string()),
+    ];
     if let Some(ref branch) = res.removed_branch {
-        fields = fields.push_literal("branch removed", branch);
+        rows.push(kv_code("branch removed", branch));
     }
-    Doc::new()
-        .with(Headline::new(
-            Mark::Done,
-            "Run deleted",
-            res.run_id.short_id(),
-        ))
-        .with(fields)
+    headline_doc(
+        Tone::Success,
+        Some(IconKind::Check),
+        "Run deleted",
+        res.run_id.short_id(),
+    )
+    .with(kv_block(rows))
 }
 
 /// Renders `run.prune` result (`yunta prune`).
 #[must_use]
-pub fn render_run_prune(res: &RunPruneResult) -> Doc {
+pub fn render_run_prune(res: &RunPruneResult) -> Document {
     let heading = if res.dry_run {
         "Prune preview (dry run)"
     } else {
         "Runs pruned"
     };
     let summary = format!("{} runs", res.deleted_runs.len());
-    let mut doc = Doc::new()
-        .with(Headline::new(Mark::Done, heading, &summary))
-        .with(
-            Fields::new()
-                .push_if("runs", res.deleted_runs.len().to_string())
-                .push_if("worktrees", res.removed_trees.len().to_string())
-                .push_if("branches", res.removed_branches.len().to_string())
-                .push_if("blobs", res.removed_blobs.to_string())
-                .push_if("reclaimed bytes", res.reclaimed_bytes.to_string()),
-        );
+    let mut doc =
+        headline_doc(Tone::Success, Some(IconKind::Check), heading, summary).with(kv_block(vec![
+            kv("runs", res.deleted_runs.len().to_string()),
+            kv("worktrees", res.removed_trees.len().to_string()),
+            kv("branches", res.removed_branches.len().to_string()),
+            kv("blobs", res.removed_blobs.to_string()),
+            kv("reclaimed bytes", res.reclaimed_bytes.to_string()),
+        ]));
     if !res.deleted_runs.is_empty() {
-        let mut sec = Section::new(Line::new().push(Tone::Strong, "Runs"));
-        for rid in &res.deleted_runs {
-            sec = sec.with(SurcoNote::new(format!(
-                "{} ({})",
-                rid.short_id(),
-                rid.as_str()
-            )));
-        }
-        doc = doc.with(sec);
+        let items = res
+            .deleted_runs
+            .iter()
+            .map(|rid| note(format!("{} ({})", rid.short_id(), rid.as_str())))
+            .collect();
+        doc = doc.with(section("Runs", items));
     }
     doc
 }
 
 /// Renders `document.shape` (`yunta schema`).
 #[must_use]
-pub fn render_document_shape(val: &Value) -> Doc {
-    let doc = Doc::new().with(Heading::new("Document schemas"));
+pub fn render_document_shape(val: &Value) -> Document {
+    let doc = titled_doc("Document schemas");
     if let Some(obj) = val.as_object() {
         if obj.contains_key("$schema")
             || obj.contains_key("properties")
@@ -121,107 +121,107 @@ pub fn render_document_shape(val: &Value) -> Doc {
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("Document");
-            let mut fields = Fields::new().push_if("title", title);
+            let mut rows = vec![kv("title", title)];
             if let Some(desc) = obj.get("description").and_then(Value::as_str) {
-                fields = fields.push_if("description", desc);
+                rows.push(kv("description", desc));
             }
             if let Some(props) = obj.get("properties").and_then(Value::as_object) {
                 let keys: Vec<&str> = props.keys().map(String::as_str).collect();
-                fields = fields.push_if("fields", keys.join(", "));
+                rows.push(kv("fields", keys.join(", ")));
             }
             if let Some(req) = obj.get("required").and_then(Value::as_array) {
                 let names: Vec<&str> = req.iter().filter_map(Value::as_str).collect();
                 if !names.is_empty() {
-                    fields = fields.push_if("required", names.join(", "));
+                    rows.push(kv("required", names.join(", ")));
                 }
             }
-            return doc.with(fields);
+            return doc.with(kv_block(rows));
         }
-        let mut table = Table::new(vec![
-            Column::new("Document", Holds::Id),
-            Column::new("Fields", Holds::Figure),
-            Column::new("Title", Holds::Prose),
-        ]);
-        for (name, schema) in obj {
-            let title = schema
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(name.as_str());
-            let prop_count = schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .map_or(0, serde_json::Map::len);
-            table = table.row(Row::new(vec![
-                Cell::toned(Tone::Strong, name),
-                Cell::plain(prop_count.to_string()),
-                Cell::plain(title),
-            ]));
-        }
-        return doc.with(table);
+        let rows = obj
+            .iter()
+            .map(|(name, schema)| {
+                let title = schema
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name.as_str());
+                let prop_count = schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .map_or(0, serde_json::Map::len);
+                TableRow::new(vec![
+                    cell_strong(name),
+                    cell_plain(prop_count.to_string()),
+                    cell_plain(title),
+                ])
+            })
+            .collect();
+        return doc.with(table_block(
+            vec![col_left("Document"), col_right("Fields"), col_left("Title")],
+            rows,
+        ));
     }
-    doc.with(Prose::new("No document schemas available."))
+    doc.with(prose("No document schemas available."))
 }
 
 /// Renders raw run event log rows (`yunta events <run>`).
 #[must_use]
-pub fn render_run_events(events: &[Event]) -> Doc {
+pub fn render_run_events(events: &[Event]) -> Document {
     if events.is_empty() {
-        return Doc::new().with(Prose::new("No events recorded."));
+        return titled_doc("Run events").with(prose("No events recorded."));
     }
-    let mut table = Table::new(vec![
-        Column::new("Seq", Holds::Figure),
-        Column::new("Event", Holds::Words),
-        Column::new("Actor", Holds::Words),
-        Column::new("At", Holds::Rest),
-    ]);
-    for ev in events {
-        table = table.row(Row::new(vec![
-            Cell::plain(ev.seq.get().to_string()),
-            Cell::toned(Tone::Strong, ev.body.kind_name()),
-            Cell::plain(ev.actor.id.as_str()),
-            Cell::toned(Tone::Muted, ev.at.as_millis().to_string()),
-        ]));
-    }
-    Doc::new().with(Heading::new("Run events")).with(table)
+    let rows = events
+        .iter()
+        .map(|ev| {
+            TableRow::new(vec![
+                cell_plain(ev.seq.get().to_string()),
+                cell_strong(ev.body.kind_name()),
+                cell_plain(ev.actor.id.as_str()),
+                cell_toned(Tone::Muted, ev.at.as_millis().to_string()),
+            ])
+        })
+        .collect();
+    titled_doc("Run events").with(table_block(
+        vec![
+            col_right("Seq"),
+            col_left("Event"),
+            col_left("Actor"),
+            col_left("At"),
+        ],
+        rows,
+    ))
 }
 
 /// Renders a focused single-node inspection view (`yunta status <run> --node <node>`).
 #[must_use]
-pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Doc {
-    let tone = match node.status.as_str() {
-        "done" | "finished" => Tone::Done,
-        "running" => Tone::Running,
-        "failed" => Tone::Failed,
-        "waiting" => Tone::NeedsYou,
-        "parked" => Tone::Caution,
-        _ => Tone::Muted,
-    };
-    let mut doc = Doc::new().with(Ribbon {
-        title: format!(
+pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Document {
+    let tone = node_status_tone(node.status.as_str());
+    let mut doc = ribbon_doc(
+        format!(
             "run {} ({}) / {}",
             run.id.short_id(),
             run.workflow,
             node.path.as_str()
         ),
-        state: node.status.clone(),
+        &node.status,
         tone,
-        edge: format!("visit {}", node.visits),
-    });
+        format!("visit {}", node.visits),
+    );
 
-    let mut fields = Fields::new()
-        .push_if("id", run.id.as_str())
-        .push_literal("node", node.path.as_str())
-        .push_if("kind", &node.kind)
-        .push_if("status", &node.status)
-        .push_if("in walk", if node.in_walk { "yes" } else { "no" })
-        .push_if("visits", node.visits.to_string());
+    let mut rows = vec![
+        kv_code("id", run.id.as_str()),
+        kv_code("node", node.path.as_str()),
+        kv("kind", &node.kind),
+        kv("status", &node.status),
+        kv("in walk", if node.in_walk { "yes" } else { "no" }),
+        kv("visits", node.visits.to_string()),
+    ];
     if let Some(reason) = &node.excluded_reason {
-        fields = fields.push_if("excluded", reason);
+        rows.push(kv("excluded", reason));
     }
     if let Some(parked) = &node.parked_by {
-        fields = fields.push_literal("parked by", parked.as_str());
+        rows.push(kv_code("parked by", parked.as_str()));
     }
-    doc = doc.with(fields);
+    doc = doc.with(kv_block(rows));
 
     let sessions: Vec<_> = run
         .sessions
@@ -229,28 +229,36 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Doc {
         .filter(|s| s.node == node.path)
         .collect();
     if !sessions.is_empty() {
-        let mut table = Table::new(vec![
-            Column::new("Session", Holds::Id),
-            Column::new("Runner", Holds::Words),
-            Column::new("Provider", Holds::Words),
-            Column::new("State", Holds::State),
-        ]);
-        for s in sessions {
-            let state = if s.parked {
-                "parked"
-            } else if s.active {
-                "active"
-            } else {
-                "ended"
-            };
-            table = table.row(Row::new(vec![
-                Cell::toned(Tone::Strong, s.id.as_str()),
-                Cell::plain(&s.runner),
-                Cell::plain(&s.provider),
-                Cell::plain(state),
-            ]));
-        }
-        doc = doc.with(Section::new(Line::new().push(Tone::Strong, "Sessions")).with(table));
+        let srows = sessions
+            .into_iter()
+            .map(|s| {
+                let state = if s.parked {
+                    "parked"
+                } else if s.active {
+                    "active"
+                } else {
+                    "ended"
+                };
+                TableRow::new(vec![
+                    cell_strong(s.id.as_str()),
+                    cell_plain(&s.runner),
+                    cell_plain(&s.provider),
+                    cell_plain(state),
+                ])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Sessions",
+            vec![table_block(
+                vec![
+                    col_left("Session"),
+                    col_left("Runner"),
+                    col_left("Provider"),
+                    col_left("State"),
+                ],
+                srows,
+            )],
+        ));
     }
 
     let decisions: Vec<_> = run
@@ -259,25 +267,27 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Doc {
         .filter(|d| d.node == node.path)
         .collect();
     if !decisions.is_empty() {
-        let mut sec = Section::new(Line::new().push(Tone::Caution, "Decisions"));
-        for d in decisions {
-            let state = if d.open {
-                "open".to_string()
-            } else {
-                d.resolved_option
-                    .as_ref()
-                    .map(|o| format!("resolved ({})", o.as_str()))
-                    .unwrap_or_else(|| "resolved".to_string())
-            };
-            sec = sec.with(SurcoNote::new(format!(
-                "{} ({}, {}, {} notes)",
-                d.id.as_str(),
-                decision_kind_label(d.kind),
-                state,
-                d.note_count
-            )));
-        }
-        doc = doc.with(sec);
+        let items = decisions
+            .into_iter()
+            .map(|d| {
+                let state = if d.open {
+                    "open".to_string()
+                } else {
+                    d.resolved_option
+                        .as_ref()
+                        .map(|o| format!("resolved ({})", o.as_str()))
+                        .unwrap_or_else(|| "resolved".to_string())
+                };
+                note(format!(
+                    "{} ({}, {}, {} notes)",
+                    d.id.as_str(),
+                    decision_kind_label(d.kind),
+                    state,
+                    d.note_count
+                ))
+            })
+            .collect();
+        doc = doc.with(section_toned(Tone::Warning, "Decisions", items));
     }
 
     doc
@@ -285,118 +295,132 @@ pub fn render_run_node_status(run: &RunView, node: &NodeRouteView) -> Doc {
 
 /// Renders open or closed decisions for a run (`decision.list`).
 #[must_use]
-pub fn render_decision_list(items: &[DecisionSummaryView]) -> Doc {
+pub fn render_decision_list(items: &[DecisionSummaryView]) -> Document {
     if items.is_empty() {
-        return Doc::new().with(Prose::new("No decisions recorded."));
+        return titled_doc("Decisions").with(prose("No decisions recorded."));
     }
-    let mut table = Table::new(vec![
-        Column::new("Decision", Holds::Id),
-        Column::new("Kind", Holds::Words),
-        Column::new("Node", Holds::Words),
-        Column::new("State", Holds::State),
-        Column::new("Notes", Holds::Figure),
-    ]);
-    for d in items {
-        let (mark, state, tone) = if d.open {
-            (Mark::NeedsYou, "open".to_string(), Tone::Caution)
-        } else {
-            let opt = d
-                .resolved_option
-                .as_ref()
-                .map(|o| format!("resolved ({})", o.as_str()))
-                .unwrap_or_else(|| "resolved".to_string());
-            (Mark::Done, opt, Tone::Done)
-        };
-        table = table.row(Row::marked(
-            mark,
-            vec![
-                Cell::toned(Tone::Strong, d.id.as_str()),
-                Cell::plain(decision_kind_label(d.kind)),
-                Cell::plain(d.node.as_str()),
-                Cell::toned(tone, state),
-                Cell::plain(d.note_count.to_string()),
-            ],
-        ));
-    }
-    Doc::new().with(Heading::new("Decisions")).with(table)
+    let rows = items
+        .iter()
+        .map(|d| {
+            let (state, tone) = if d.open {
+                ("open".to_string(), Tone::Warning)
+            } else {
+                let opt = d
+                    .resolved_option
+                    .as_ref()
+                    .map(|o| format!("resolved ({})", o.as_str()))
+                    .unwrap_or_else(|| "resolved".to_string());
+                (opt, Tone::Success)
+            };
+            TableRow::new(vec![
+                cell_strong(d.id.as_str()),
+                cell_plain(decision_kind_label(d.kind)),
+                cell_plain(d.node.as_str()),
+                cell_toned(tone, state),
+                cell_plain(d.note_count.to_string()),
+            ])
+        })
+        .collect();
+    titled_doc("Decisions").with(table_block(
+        vec![
+            col_left("Decision"),
+            col_left("Kind"),
+            col_left("Node"),
+            col_left("State"),
+            col_right("Notes"),
+        ],
+        rows,
+    ))
 }
 
 /// Renders provider model catalogs (`yunta provider models`).
 #[must_use]
-pub fn render_provider_models(models: &BTreeMap<String, Vec<String>>) -> Doc {
+pub fn render_provider_models(models: &BTreeMap<String, Vec<String>>) -> Document {
     if models.is_empty() {
-        return Doc::new().with(Prose::new("No provider models registered."));
+        return titled_doc("Provider models").with(prose("No provider models registered."));
     }
-    let mut fields = Fields::new();
-    for (provider, list) in models {
-        fields = fields.push_if(provider, list.join(", "));
-    }
-    Doc::new()
-        .with(Heading::new("Provider models"))
-        .with(fields)
+    let rows = models
+        .iter()
+        .map(|(provider, list)| kv(provider, list.join(", ")))
+        .collect();
+    titled_doc("Provider models").with(kv_block(rows))
 }
 
 /// Renders resolved configuration (`yunta config show`).
 #[must_use]
-pub fn render_config_value(val: &Value) -> Doc {
+pub fn render_config_value(val: &Value) -> Document {
     let Ok(cfg) = serde_json::from_value::<Config>(val.clone()) else {
         return render_generic_value("Configuration", val);
     };
-    let mut doc = Doc::new().with(Heading::new("Configuration"));
-    let summary = Fields::new()
-        .push_if("base", &cfg.project_base)
-        .push_if("ask", ask_policy_label(cfg.default_ask))
-        .push_if("loads", loads_policy_label(cfg.default_loads))
-        .push_if("read mode", read_mode_label(cfg.permissions.read_mode))
-        .push_if(
+    let mut doc = titled_doc("Configuration").with(kv_block(vec![
+        kv("base", &cfg.project_base),
+        kv("ask", ask_policy_label(cfg.default_ask)),
+        kv("loads", loads_policy_label(cfg.default_loads)),
+        kv("read mode", read_mode_label(cfg.permissions.read_mode)),
+        kv(
             "run token cap",
             cfg.limits.weighted_tokens_per_run.to_string(),
-        )
-        .push_if(
+        ),
+        kv(
             "session token cap",
             cfg.limits.weighted_tokens_per_session.to_string(),
-        )
-        .push_if("parallel runs", cfg.limits.parallel_runs.to_string())
-        .push_if(
+        ),
+        kv("parallel runs", cfg.limits.parallel_runs.to_string()),
+        kv(
             "parallel sessions",
             cfg.limits.parallel_sessions.to_string(),
-        );
-    doc = doc.with(summary);
+        ),
+    ]));
 
     if !cfg.runners.is_empty() {
-        let mut table = Table::new(vec![
-            Column::new("Runner", Holds::Id),
-            Column::new("Provider", Holds::Words),
-            Column::new("Model", Holds::Words),
-            Column::new("Effort", Holds::Rest),
-        ]);
-        for (name, runner) in &cfg.runners {
-            table = table.row(Row::new(vec![
-                Cell::toned(Tone::Strong, name.as_str()),
-                Cell::plain(runner.provider.as_str()),
-                Cell::plain(&runner.model),
-                Cell::toned(Tone::Muted, runner.effort.as_deref().unwrap_or("default")),
-            ]));
-        }
-        doc = doc.with(Section::new(Line::new().push(Tone::Strong, "Runners")).with(table));
+        let rows = cfg
+            .runners
+            .iter()
+            .map(|(name, runner)| {
+                TableRow::new(vec![
+                    cell_strong(name.as_str()),
+                    cell_plain(runner.provider.as_str()),
+                    cell_plain(&runner.model),
+                    cell_toned(Tone::Muted, runner.effort.as_deref().unwrap_or("default")),
+                ])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Runners",
+            vec![table_block(
+                vec![
+                    col_left("Runner"),
+                    col_left("Provider"),
+                    col_left("Model"),
+                    col_left("Effort"),
+                ],
+                rows,
+            )],
+        ));
     }
 
     if !cfg.commands.is_empty() {
-        let mut table = Table::new(vec![
-            Column::new("Command", Holds::Id),
-            Column::new("Shell", Holds::Prose),
-        ]);
-        for (name, spec) in &cfg.commands {
-            table = table.row(Row::new(vec![
-                Cell::toned(Tone::Strong, name.as_str()),
-                Cell::plain(&spec.cmd),
-            ]));
-        }
-        doc = doc.with(Section::new(Line::new().push(Tone::Strong, "Commands")).with(table));
+        let rows = cfg
+            .commands
+            .iter()
+            .map(|(name, spec)| {
+                TableRow::new(vec![cell_strong(name.as_str()), cell_plain(&spec.cmd)])
+            })
+            .collect();
+        doc = doc.with(section(
+            "Commands",
+            vec![table_block(
+                vec![col_left("Command"), col_left("Shell")],
+                rows,
+            )],
+        ));
     }
 
     if !cfg.network_hosts.is_empty() {
-        doc = doc.with(Fields::new().push_if("network hosts", cfg.network_hosts.join(", ")));
+        doc = doc.with(kv_block(vec![kv(
+            "network hosts",
+            cfg.network_hosts.join(", "),
+        )]));
     }
 
     doc
@@ -409,41 +433,40 @@ pub fn render_doctor_report(
     daemon: &DaemonStatusView,
     providers: &[ProviderStatusView],
     config: &WorkflowCheckView,
-) -> Doc {
+) -> Document {
     let available = providers.iter().filter(|p| p.available).count();
-    let overall_ok = config.ok;
-    let headline = Headline::new(
-        if overall_ok { Mark::Done } else { Mark::Failed },
-        "Doctor check",
-        if overall_ok { "ready" } else { "attention" },
-    );
-
-    let mut doc = Doc::new().with(headline).with(
-        Section::new(Line::new().push(Tone::Strong, "Daemon")).with(daemon_status_fields(daemon)),
-    );
-
-    let provider_sec = Section::new(Line::new().push(
-        Tone::Strong,
-        format!("Providers ({available}/{} available)", providers.len()),
-    ));
-    if providers.is_empty() {
-        doc = doc.with(provider_sec.with(Prose::new("No providers configured.")));
+    let (tone, icon, state) = if config.ok {
+        (Tone::Success, Some(IconKind::Check), "ready")
     } else {
-        doc = doc.with(provider_sec.with(provider_status_table(providers)));
-    }
+        (Tone::Danger, Some(IconKind::Danger), "attention")
+    };
 
-    let mut cfg_sec = Section::new(Line::new().push(Tone::Strong, "Configuration"));
-    if config.ok {
-        cfg_sec = cfg_sec.with(Prose::new(
-            "Configuration check passed with zero diagnostics.",
+    let mut doc = headline_doc(tone, icon, "Doctor check", state).with(section(
+        "Daemon",
+        vec![kv_block(daemon_status_rows(daemon))],
+    ));
+
+    let provider_title = format!("Providers ({available}/{} available)", providers.len());
+    if providers.is_empty() {
+        doc = doc.with(section(
+            provider_title,
+            vec![prose("No providers configured.")],
         ));
     } else {
-        for d in &config.diagnostics {
-            cfg_sec = cfg_sec.with(
-                Problem::new(Severity::Error, format!("[{}] {}", d.rule, d.message))
-                    .fix(Fix::said(&d.fix)),
-            );
-        }
+        doc = doc.with(section(
+            provider_title,
+            vec![provider_status_table(providers)],
+        ));
     }
-    doc.with(cfg_sec)
+
+    let cfg_blocks = if config.ok {
+        vec![prose("Configuration check passed with zero diagnostics.")]
+    } else {
+        config
+            .diagnostics
+            .iter()
+            .map(|d| problem_callout(format!("[{}] {}", d.rule, d.message), Some(&d.fix)))
+            .collect()
+    };
+    doc.with(section("Configuration", cfg_blocks))
 }

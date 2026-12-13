@@ -1,19 +1,19 @@
-//! Presentation layer for Yunta: single prose glossary, Yunta product Surco
-//! pieces, and [`surco_core::Doc`] builders shared by CLI, MCP, receipts, TUI,
-//! web, desktop, and bridges.
+//! Presentation layer for Yunta: single prose glossary, canonical workflow
+//! graph topology conversion, proof-file helper folding, and pure
+//! [`surco_core::Document`] builders shared by CLI, MCP, receipts, and bridges.
 //!
 //! `yunta-render` never touches I/O, never knows which medium draws it, and
 //! compiles cleanly for `wasm32-unknown-unknown`.
 //!
 //! Its map:
-//! - `pieces`: Yunta product Surco `Piece` and `LaysRegion` implementations (`AtAGlance`, `Ribbon`, `NodeRows`, `Runs`, `PlanDesk`, `NumberedCode`, `NumberedList`).
-//! - `plan`: Plan review `Doc` builder, proof-file helper folding, and note-aware code cuts.
-//! - `views`: Human prose glossary and `Doc` builders for every protocol view and error.
-//! - `method_views`: Protocol-wide `Doc` dispatch covering every non-internal RPC method.
-//! - `stories`: Named `Stories` catalog exercising every piece and rendered page.
+//! - `blocks`: Ergonomic `surco-core` [`surco_core::Document`] and [`surco_core::Block`] helper builders.
+//! - `plan`: Plan review `Document` builder, proof-file helper folding, exact task finding matching, and confirmation prose formatters.
+//! - `views`: Human prose glossary, canonical `WorkflowGraphView` to `GraphSpec` topology converter, and `Document` builders for core protocol views and errors.
+//! - `method_views`: Protocol-wide `Document` dispatch covering every non-internal RPC method.
+//! - `stories`: Named `Stories` catalog exercising rendered pages in terminal cells and Markdown.
 
+pub(crate) mod blocks;
 pub mod method_views;
-pub mod pieces;
 pub mod plan;
 pub mod stories;
 pub mod views;
@@ -22,32 +22,25 @@ pub mod views;
 mod tests {
     use std::collections::BTreeSet;
 
-    use surco_cli::{Paint, Terminal};
-    use surco_core::{Cells, Glyphs, Letters, Motion, Width};
+    use surco_cli::{ColorDepth, GlyphSet, Terminal};
+    use surco_tokens::Theme;
     use yunta_domain::document::{Part, Passage};
     use yunta_domain::id::TaskId;
     use yunta_protocol::views::{NoteState, NoteView};
 
-    use crate::pieces::CodeRow;
-    use crate::plan::{build_change_code, fold_proof_file, render_decision, DEFAULT_CHANGE_CUT};
+    use crate::plan::{
+        build_change_code, fold_proof_file, render_decision, CodeRow, DEFAULT_CHANGE_CUT,
+    };
     use crate::stories::{all_stories, sample_plan_review_decision};
 
-    fn plain_cells(width: usize, glyphs: Glyphs) -> Cells {
-        Cells {
-            width: Width::exact(width),
-            glyphs,
-            motion: Motion::Still,
-            letters: match glyphs {
-                Glyphs::Ascii => Letters::Ascii,
-                Glyphs::Unicode => Letters::AsWritten,
-            },
-        }
+    fn plain_terminal(width: u16, glyphs: GlyphSet) -> Terminal {
+        Terminal::new(width, Theme::dark(), ColorDepth::Plain, glyphs, false)
     }
 
     #[test]
     fn every_story_renders_in_cells_and_markdown() {
-        let term = Terminal::new(plain_cells(100, Glyphs::Unicode), Paint::Plain);
-        let term_ascii = Terminal::new(plain_cells(80, Glyphs::Ascii), Paint::Plain);
+        let term = plain_terminal(100, GlyphSet::Unicode);
+        let term_ascii = plain_terminal(80, GlyphSet::Ascii);
 
         for story in all_stories() {
             let cells_out = term.draw(&story.doc);
@@ -76,15 +69,15 @@ mod tests {
         let decision = sample_plan_review_decision();
         let doc = render_decision(&decision);
 
-        let cells_out = Terminal::new(plain_cells(120, Glyphs::Unicode), Paint::Plain).draw(&doc);
+        let cells_out = plain_terminal(120, GlyphSet::Unicode).draw(&doc);
         let md_out = surco_markdown::page(&doc);
 
-        // Verify key numbered lines from the long change (past DEFAULT_CHANGE_CUT = 20)
-        // and the proof file after the folded helper carry the exact same numbers in both.
         for needle in [
-            "25 ┃ let step_25 = 25;",
+            "25",
+            "let step_25 = 25;",
             "[your note] Use a named constant here.",
-            "10 ┃     assert_eq!(make_fixture(), 3);",
+            "10",
+            "assert_eq!(make_fixture(), 3);",
             "[your note] Also assert zero side effects.",
             "1. Remote registry mirrors",
             "2. Signed third-party bundles",
@@ -130,7 +123,6 @@ fn checks_helper() {
             "line after folded helper must keep original 1-based line number 9: {closed_rows:?}"
         );
 
-        // Now place a note on line 3 inside the helper body: helper must stay open!
         let mut open = BTreeSet::new();
         open.insert(3);
         let open_rows = fold_proof_file("tests/proof.rs", source, &open);

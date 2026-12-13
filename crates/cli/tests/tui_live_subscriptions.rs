@@ -1,7 +1,7 @@
 //! Real end-to-end tests over `LocalDaemon` Unix domain sockets verifying:
 //! 1. Automatic initial bootstrap load (including globally installed packs) and
 //!    live push subscriptions (`runs`, `run:<id>`, `run:<id>/voice`) delivering
-//!    updates into `YuntaApp` without polling.
+//!    updates into `TuiApp` without polling.
 //! 2. Scoped `config.get` + CAS `config.save` round-trip and stale-revision
 //!    conflict detection over a real daemon.
 //! 3. `McpServer` over persistent `SocketRpcTransport` returning real typed
@@ -16,9 +16,9 @@ mod unix_live_subscriptions {
     use std::time::Duration;
 
     use serde_json::{json, Value};
-    use surco_core::{App, Input, Mailbox, Performs, Posture, Stroke};
+    use surco_tty::{KeyCode, KeyEvent};
     use tempfile::TempDir;
-    use tokio::sync::Notify;
+    use tokio::sync::mpsc;
     use yunta::SocketRpcTransport;
     use yunta_domain::event::Surface;
     use yunta_domain::id::{SessionId, Timestamp};
@@ -29,10 +29,7 @@ mod unix_live_subscriptions {
     use yunta_protocol::views::VoiceMessage;
     use yunta_server::dispatch::Dispatcher;
     use yunta_server::socket::LocalDaemon;
-    use yunta_tui::{DaemonPerformer, TuiTransport};
-    use yunta_ui::app::{ScreenId, YuntaApp};
-    use yunta_ui::intent::{Effect, News};
-    use yunta_ui::workspace_views::SettingsScope;
+    use yunta_tui::{DaemonPerformer, Effect, News, ScreenId, SettingsScope, TuiApp, TuiTransport};
 
     fn fixed_clock() -> Clock {
         Arc::new(|| Timestamp::from_millis(1_700_000_000_000))
@@ -116,20 +113,18 @@ nodes:
         (daemon, engine, proj)
     }
 
-    async fn drain_mailbox_until(
-        app: &mut YuntaApp,
-        performer: &mut DaemonPerformer<SocketRpcTransport>,
-        mailbox: &Mailbox<News>,
-        wake: &Notify,
-        mut pred: impl FnMut(&YuntaApp) -> bool,
+    async fn drain_news_until(
+        app: &mut TuiApp,
+        performer: &DaemonPerformer<SocketRpcTransport>,
+        news_tx: &mpsc::UnboundedSender<News>,
+        news_rx: &mut mpsc::UnboundedReceiver<News>,
+        mut pred: impl FnMut(&TuiApp) -> bool,
     ) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            for news in mailbox.drain() {
-                let step = app.update(Input::News(news));
-                for eff in step.effects {
-                    performer.perform(eff, mailbox);
-                }
+            while let Ok(news) = news_rx.try_recv() {
+                let effects = app.apply_news(news);
+                performer.dispatch_all(effects, news_tx);
             }
             if pred(app) {
                 return;
@@ -137,19 +132,15 @@ nodes:
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "timed out waiting for expected YuntaApp state (last_error={:?}, notice={:?})",
+                "timed out waiting for expected TuiApp state (last_error={:?}, notice={:?})",
                 app.last_error,
                 app.notice
             );
-            let _ = tokio::time::timeout(remaining, wake.notified()).await;
+            if let Ok(Some(news)) = tokio::time::timeout(remaining, news_rx.recv()).await {
+                let effects = app.apply_news(news);
+                performer.dispatch_all(effects, news_tx);
+            }
         }
-    }
-
-    fn notified_mailbox() -> (Mailbox<News>, Arc<Notify>) {
-        let wake = Arc::new(Notify::new());
-        let w = Arc::clone(&wake);
-        let mailbox = Mailbox::new(Some(Arc::new(move || w.notify_one())));
-        (mailbox, wake)
     }
 
     #[tokio::test]
@@ -162,19 +153,17 @@ nodes:
             Surface::Tui,
             false,
         ));
-        let mut performer =
+        let performer =
             DaemonPerformer::new(Arc::clone(&tui_tx), tokio::runtime::Handle::current());
-        let (mailbox, wake) = notified_mailbox();
-        let mut app = YuntaApp::new();
+        let (news_tx, mut news_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new();
 
-        // 1. Booting via Input::Posture automatically emits initial load effects (no `r` press!).
-        let boot = app.update(Input::Posture(Posture::Terminal));
-        assert!(!boot.effects.is_empty());
-        for eff in boot.effects {
-            performer.perform(eff, &mailbox);
-        }
+        // 1. Booting automatically emits initial load effects (no `r` press!).
+        let boot = app.bootstrap();
+        assert!(!boot.is_empty());
+        performer.dispatch_all(boot, &news_tx);
 
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.workflows.iter().any(|w| w.name == "demo/quick") && a.daemon_status.is_some()
         })
         .await;
@@ -198,23 +187,24 @@ nodes:
         let started_id: yunta_domain::id::RunId =
             serde_json::from_value(start_val["id"].clone()).unwrap();
 
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.runs.iter().any(|r| r.id == started_id)
         })
         .await;
 
-        // 3. Focus that run -> DaemonPerformer automatically subscribes to `run:<id>` and `run:<id>/voice`.
-        let open_step = app.update(Input::Key(Stroke::Enter));
-        for eff in open_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        // 3. `demo/quick` finishes immediately; toggle `a` (All runs) so finished runs are visible,
+        // then press `Enter` -> DaemonPerformer automatically subscribes to `run:<id>` and `run:<id>/voice`.
+        let show_all = app.handle_key(KeyEvent::plain(KeyCode::Char('a')), false);
+        performer.dispatch_all(show_all.effects, &news_tx);
+        let open_step = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        performer.dispatch_all(open_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.active_run.as_ref().is_some_and(|r| r.id == started_id)
         })
         .await;
 
         // Wait until the daemon has handled DaemonPerformer's automatic `subscribe` calls
-        // (`runs`, `decisions`, `run:<id>`, `run:<id>/voice`) before publishing live voice.
+        // (`runs`, `decisions`, `merge_queue`, `initiatives`, `run:<id>`, `run:<id>/voice`).
         let sub_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let sub_count = daemon
@@ -226,7 +216,7 @@ nodes:
                 .iter()
                 .filter(|r| r.method == "subscribe" && r.allowed)
                 .count();
-            if sub_count >= 4 {
+            if sub_count >= 6 {
                 break;
             }
             assert!(
@@ -237,7 +227,7 @@ nodes:
         }
 
         // Emit a live voice message via Dispatcher::publish_voice AFTER subscription is active
-        // (zero manual `subscribe` calls — proves pure live push delivery over Unix socket!).
+        // (zero manual `subscribe` calls -> proves pure live push delivery over Unix socket!).
         let voice_msg = VoiceMessage {
             run_id: started_id.clone(),
             session_id: SessionId::example(),
@@ -247,7 +237,7 @@ nodes:
         };
         daemon.dispatcher().publish_voice(voice_msg);
 
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.voice
                 .iter()
                 .any(|v| v.text == "Checking repository status live")
@@ -256,6 +246,12 @@ nodes:
 
         drop(engine);
         daemon.stop().await;
+
+        // 4. Stopping the local daemon propagates `TransportEvent::Disconnected` -> TUI flips offline!
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
+            !a.connection.connected
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -268,16 +264,14 @@ nodes:
             Surface::Tui,
             false,
         ));
-        let mut performer =
+        let performer =
             DaemonPerformer::new(Arc::clone(&tui_tx), tokio::runtime::Handle::current());
-        let (mailbox, wake) = notified_mailbox();
-        let mut app = YuntaApp::new();
+        let (news_tx, mut news_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new();
 
-        let boot = app.update(Input::Posture(Posture::Terminal));
-        for eff in boot.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        let boot = app.bootstrap();
+        performer.dispatch_all(boot, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.workflows.iter().any(|w| w.name == "demo/quick")
         })
         .await;
@@ -300,17 +294,15 @@ nodes:
         let run_id: yunta_domain::id::RunId =
             serde_json::from_value(start_val["id"].clone()).unwrap();
 
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.runs.iter().any(|r| r.id == run_id)
         })
         .await;
 
         // Open RunMap (`Enter`).
-        let open_step = app.update(Input::Key(Stroke::Enter));
-        for eff in open_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        let open_step = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        performer.dispatch_all(open_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.screen == ScreenId::RunMap && a.active_run.as_ref().is_some_and(|r| r.id == run_id)
         })
         .await;
@@ -318,11 +310,9 @@ nodes:
         let rev_before_grant = app.active_run.as_ref().unwrap().revision;
 
         // 1. Press `g` (GrantRun) -> real daemon persists GrantRecorded(CapKind::Tokens) and raises cap!
-        let grant_step = app.update(Input::Key(Stroke::Char('g')));
-        for eff in grant_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        let grant_step = app.handle_key(KeyEvent::plain(KeyCode::Char('g')), false);
+        performer.dispatch_all(grant_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.last_error.is_some()
                 || a.active_run
                     .as_ref()
@@ -347,10 +337,8 @@ nodes:
         );
 
         // 2. Press `y` (SyncRun) -> succeeds cleanly with zero error.
-        let sync_step = app.update(Input::Key(Stroke::Char('y')));
-        for eff in sync_step.effects {
-            performer.perform(eff, &mailbox);
-        }
+        let sync_step = app.handle_key(KeyEvent::plain(KeyCode::Char('y')), false);
+        performer.dispatch_all(sync_step.effects, &news_tx);
         let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let sync_done = daemon
@@ -367,18 +355,16 @@ nodes:
             assert!(tokio::time::Instant::now() < sync_deadline);
             tokio::task::yield_now().await;
         }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.active_run.as_ref().is_some_and(|r| r.id == run_id)
         })
         .await;
         assert!(app.last_error.is_none());
 
         // 3. Press `x` (StopRun) -> transitions persisted RunStatus to Stopped.
-        let stop_step = app.update(Input::Key(Stroke::Char('x')));
-        for eff in stop_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        let stop_step = app.handle_key(KeyEvent::plain(KeyCode::Char('x')), false);
+        performer.dispatch_all(stop_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.last_error.is_some()
                 || a.active_run
                     .as_ref()
@@ -392,11 +378,9 @@ nodes:
         );
 
         // 4. Press `u` (ResumeRun) -> resumes stopped run cleanly without error.
-        let resume_step = app.update(Input::Key(Stroke::Char('u')));
-        for eff in resume_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        let resume_step = app.handle_key(KeyEvent::plain(KeyCode::Char('u')), false);
+        performer.dispatch_all(resume_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.last_error.is_some()
                 || a.active_run
                     .as_ref()
@@ -409,12 +393,13 @@ nodes:
             app.last_error
         );
 
-        // 5. Press `c` (CloseRun) -> transitions persisted RunStatus to Closed!
-        let close_step = app.update(Input::Key(Stroke::Char('c')));
-        for eff in close_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        // 5. Press `c` (arms 2-step lifecycle confirm) then `Enter` -> transitions persisted RunStatus to Closed!
+        let arm_close = app.handle_key(KeyEvent::plain(KeyCode::Char('c')), false);
+        assert!(app.lifecycle_confirm.is_some());
+        assert!(arm_close.effects.is_empty());
+        let confirm_close = app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        performer.dispatch_all(confirm_close.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.last_error.is_some()
                 || a.active_run
                     .as_ref()
@@ -444,43 +429,39 @@ nodes:
             Surface::Tui,
             false,
         ));
-        let mut performer = DaemonPerformer::new(tx, tokio::runtime::Handle::current());
-        let (mailbox, wake) = notified_mailbox();
-        let mut app = YuntaApp::new();
+        let performer = DaemonPerformer::new(tx, tokio::runtime::Handle::current());
+        let (news_tx, mut news_rx) = mpsc::unbounded_channel();
+        let mut app = TuiApp::new();
         app.bootstrapped = true;
         app.screen = ScreenId::Settings;
         app.settings_scope = SettingsScope::Project;
 
         // Pressing `w` before load fetches real `.yunta/config.yaml` first.
-        let step1 = app.update(Input::Key(Stroke::Char('w')));
+        let step1 = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
         assert_eq!(
             step1.effects,
             vec![Effect::GetConfig {
                 scope: Some("project".into())
             }]
         );
-        for eff in step1.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
-            a.project_config_loaded
+        performer.dispatch_all(step1.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
+            a.project_config.loaded
         })
         .await;
-        assert!(app.project_config_source.contains("base: main"));
-        let rev1 = app.project_config_revision.clone().unwrap();
+        assert!(app.project_config.source.contains("base: main"));
+        let rev1 = app.project_config.revision.clone().unwrap();
 
         // Append a valid comment via interactive edit (`i`) and save (`w`) with exact CAS revision.
-        app.update(Input::Key(Stroke::Char('i')));
+        app.handle_key(KeyEvent::plain(KeyCode::Char('i')), false);
         for ch in "# updated via tui".chars() {
-            app.update(Input::Key(Stroke::Char(ch)));
+            app.handle_key(KeyEvent::plain(KeyCode::Char(ch)), false);
         }
-        app.update(Input::Key(Stroke::Enter));
-        let save_step = app.update(Input::Key(Stroke::Char('w')));
-        for eff in save_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
-            a.project_config_revision.as_deref() != Some(rev1.as_str())
+        app.handle_key(KeyEvent::plain(KeyCode::Enter), false);
+        let save_step = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        performer.dispatch_all(save_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
+            a.project_config.revision.as_deref() != Some(rev1.as_str())
         })
         .await;
 
@@ -493,11 +474,9 @@ nodes:
             "version: 1\nproject:\n  base: develop\n",
         )
         .unwrap();
-        let conflict_step = app.update(Input::Key(Stroke::Char('w')));
-        for eff in conflict_step.effects {
-            performer.perform(eff, &mailbox);
-        }
-        drain_mailbox_until(&mut app, &mut performer, &mailbox, &wake, |a| {
+        let conflict_step = app.handle_key(KeyEvent::plain(KeyCode::Char('w')), false);
+        performer.dispatch_all(conflict_step.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
             a.last_error.is_some()
         })
         .await;
@@ -510,6 +489,22 @@ nodes:
                 .unwrap()
                 .contains("base: develop"),
             "stale CAS save must not overwrite concurrent disk changes"
+        );
+
+        // Switching to Organization scope (`Tab`) loads read-only policy via `policy.status` cleanly
+        // with zero Invalid("config_scope") error and clears the prior error banner!
+        let tab_org = app.handle_key(KeyEvent::plain(KeyCode::Tab), false);
+        assert_eq!(app.settings_scope, SettingsScope::Organization);
+        assert_eq!(tab_org.effects, vec![Effect::GetPolicyStatus]);
+        performer.dispatch_all(tab_org.effects, &news_tx);
+        drain_news_until(&mut app, &performer, &news_tx, &mut news_rx, |a| {
+            a.org_config.loaded
+        })
+        .await;
+        assert!(
+            app.last_error.is_none(),
+            "Organization scope must load policy.status cleanly without error: {:?}",
+            app.last_error
         );
 
         daemon.stop().await;

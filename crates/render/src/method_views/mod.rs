@@ -1,4 +1,4 @@
-//! Surco [`Doc`] builders for protocol method responses across core workflow,
+//! Surco [`Document`] builders for protocol method responses across core workflow,
 //! operational, and platform domains.
 
 mod core;
@@ -9,8 +9,8 @@ mod platform;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use surco_core::components::{Fields, Heading, Headline, Note as SurcoNote, Prose};
-use surco_core::{Doc, Mark};
+use surco_core::{Document, IconKind};
+use surco_tokens::Tone;
 use yunta_domain::document::Receipt;
 use yunta_domain::event::Event;
 use yunta_domain::initiative::InitiativeView;
@@ -34,6 +34,7 @@ use yunta_protocol::views::{
     WorkflowSourceView, WorkflowSummaryView,
 };
 
+use crate::blocks::{headline_doc, kv, kv_block, kv_code, note, prose, titled_doc};
 use crate::plan::render_decision;
 use crate::views::{
     render_config_check, render_daemon_status, render_pack_list, render_preflight,
@@ -64,9 +65,9 @@ pub use self::platform::{
 };
 
 /// Renders the protocol result JSON of any non-internal [`Method`] as a Surco
-/// [`Doc`], guaranteeing aligned human output instead of raw JSON dumps.
+/// [`Document`], guaranteeing aligned human output instead of raw JSON dumps.
 #[must_use]
-pub fn render_method_result(method: Method, val: &Value) -> Option<Doc> {
+pub fn render_method_result(method: Method, val: &Value) -> Option<Document> {
     if method.is_internal() {
         return None;
     }
@@ -76,11 +77,11 @@ pub fn render_method_result(method: Method, val: &Value) -> Option<Doc> {
     )
 }
 
-/// Attempts typed Surco [`Doc`] rendering for `method` without falling back to
+/// Attempts typed Surco [`Document`] rendering for `method` without falling back to
 /// the generic key/value renderer. Returns `None` for internal methods or when
 /// `val` does not match the method's typed protocol result schema.
 #[must_use]
-pub fn render_method_typed(method: Method, val: &Value) -> Option<Doc> {
+pub fn render_method_typed(method: Method, val: &Value) -> Option<Document> {
     if method.is_internal() {
         return None;
     }
@@ -355,41 +356,41 @@ fn ack_heading(method: Method) -> &'static str {
 
 /// Renders a standard [`AckResult`] headline with optional detail text.
 #[must_use]
-pub fn render_ack(label: &str, ack: &AckResult) -> Doc {
-    let mark = if ack.ok { Mark::Done } else { Mark::Failed };
-    let status = if ack.ok { "ok" } else { "failed" };
-    let mut doc = Doc::new().with(Headline::new(mark, label, status));
+pub fn render_ack(label: &str, ack: &AckResult) -> Document {
+    let (tone, icon, status) = if ack.ok {
+        (Tone::Success, Some(IconKind::Check), "ok")
+    } else {
+        (Tone::Danger, Some(IconKind::Danger), "failed")
+    };
+    let mut doc = headline_doc(tone, icon, label, status);
     if let Some(detail) = &ack.detail {
         if !detail.is_empty() {
-            doc = doc.with(Fields::new().push_literal("detail", detail));
+            doc = doc.with(kv_block(vec![kv_code("detail", detail)]));
         }
     }
     doc
 }
 
-pub(super) fn render_generic_value(title: &str, val: &Value) -> Doc {
-    let mut doc = Doc::new().with(Heading::new(title));
+pub(super) fn render_generic_value(title: &str, val: &Value) -> Document {
+    let mut doc = titled_doc(title);
     match val {
         Value::Object(map) => {
             if map.is_empty() {
-                return doc.with(Prose::new("Empty response."));
+                return doc.with(prose("Empty response."));
             }
-            let mut fields = Fields::new();
-            for (k, v) in map {
-                fields = fields.push_if(k, compact_scalar(v));
-            }
-            doc.with(fields)
+            let rows = map.iter().map(|(k, v)| kv(k, compact_scalar(v))).collect();
+            doc.with(kv_block(rows))
         }
         Value::Array(items) => {
             if items.is_empty() {
-                return doc.with(Prose::new("No items."));
+                return doc.with(prose("No items."));
             }
             for item in items {
-                doc = doc.with(SurcoNote::new(compact_scalar(item)));
+                doc = doc.with(note(compact_scalar(item)));
             }
             doc
         }
-        other => doc.with(Prose::new(compact_scalar(other))),
+        other => doc.with(prose(compact_scalar(other))),
     }
 }
 

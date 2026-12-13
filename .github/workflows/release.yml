@@ -207,7 +207,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           cargo test -p yunta-client --features https --locked
-          cargo test -p yunta-ui --locked
+          cargo test -p yunta-tui --locked
           cargo build --release --locked --bin yunta
           said="$(./target/release/yunta.exe --version | tr -d '\r')"
           test "$said" = "yunta $VERSION"

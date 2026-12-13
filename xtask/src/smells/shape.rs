@@ -1,5 +1,5 @@
-//! Reading the AST and string shape of Rust source files via `syn` and
-//! `surco_core::code::masked`.
+//! Reading the AST and string shape of Rust source files via `syn` and a
+//! local Rust lexical masker.
 
 use syn::meta::ParseNestedMeta;
 use syn::spanned::Spanned;
@@ -94,10 +94,206 @@ pub(super) fn production_only(text: &str) -> String {
 
 /// Every line of `source`, read as Rust, with comments and literals turned to spaces.
 pub(super) fn code_lines(source: &str) -> Vec<String> {
-    surco_core::code::masked(source, Some(surco_core::code::Language::Rust))
+    mask_rust_comments_and_literals(source)
         .lines()
         .map(str::to_string)
         .collect()
+}
+
+/// Replaces Rust comments, string literals, raw strings, and character/byte
+/// literals with ASCII spaces while preserving newlines and Rust lifetimes.
+pub(super) fn mask_rust_comments_and_literals(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+
+    while let Some(&b) = bytes.get(i) {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' {
+                    break;
+                }
+                out.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str("  ");
+            i += 2;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let Some(&c) = bytes.get(i) else {
+                    break;
+                };
+                if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    out.push_str("  ");
+                    i += 2;
+                    depth = depth.saturating_add(1);
+                } else if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    out.push_str("  ");
+                    i += 2;
+                    depth -= 1;
+                } else if c == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else {
+                    out.push(' ');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some((hashes, body_start)) = try_raw_string_start(bytes, i) {
+            for _ in i..body_start {
+                out.push(' ');
+            }
+            i = body_start;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'"'
+                    && bytes
+                        .get(i + 1..i + 1 + hashes)
+                        .is_some_and(|slice| slice.iter().all(|&h| h == b'#'))
+                {
+                    for _ in 0..=hashes {
+                        out.push(' ');
+                    }
+                    i += 1 + hashes;
+                    break;
+                }
+                if c == b'\n' {
+                    out.push('\n');
+                } else {
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if (b == b'b' || b == b'c')
+            && bytes.get(i + 1) == Some(&b'"')
+            && !is_ident_continue_before(bytes, i)
+        {
+            out.push(' ');
+            i += 1;
+            i = mask_quoted_string(bytes, i, &mut out);
+            continue;
+        }
+        if b == b'"' {
+            i = mask_quoted_string(bytes, i, &mut out);
+            continue;
+        }
+        if b == b'b' && bytes.get(i + 1) == Some(&b'\'') && !is_ident_continue_before(bytes, i) {
+            if let Some(end_idx) = try_char_literal_end(bytes, i + 1) {
+                for &c in bytes.get(i..end_idx).unwrap_or_default() {
+                    out.push(if c == b'\n' { '\n' } else { ' ' });
+                }
+                i = end_idx;
+                continue;
+            }
+        }
+        if b == b'\'' {
+            if let Some(end_idx) = try_char_literal_end(bytes, i) {
+                for &c in bytes.get(i..end_idx).unwrap_or_default() {
+                    out.push(if c == b'\n' { '\n' } else { ' ' });
+                }
+                i = end_idx;
+                continue;
+            }
+        }
+        if let Some(ch) = source.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_ident_continue_before(bytes: &[u8], idx: usize) -> bool {
+    idx.checked_sub(1)
+        .and_then(|prev| bytes.get(prev))
+        .is_some_and(|&p| p.is_ascii_alphanumeric() || p == b'_')
+}
+
+fn try_raw_string_start(bytes: &[u8], idx: usize) -> Option<(usize, usize)> {
+    if is_ident_continue_before(bytes, idx) {
+        return None;
+    }
+    let first = *bytes.get(idx)?;
+    let r_pos = match first {
+        b'r' => idx,
+        b'b' | b'c' if bytes.get(idx + 1) == Some(&b'r') => idx + 1,
+        _ => return None,
+    };
+    let mut j = r_pos + 1;
+    let mut hashes = 0usize;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some((hashes, j + 1))
+    } else {
+        None
+    }
+}
+
+fn mask_quoted_string(bytes: &[u8], start: usize, out: &mut String) -> usize {
+    out.push(' ');
+    let mut i = start + 1;
+    while let Some(&c) = bytes.get(i) {
+        if c == b'\\' {
+            out.push(' ');
+            i += 1;
+            if let Some(&esc) = bytes.get(i) {
+                out.push(if esc == b'\n' { '\n' } else { ' ' });
+                i += 1;
+            }
+        } else if c == b'"' {
+            out.push(' ');
+            i += 1;
+            break;
+        } else {
+            out.push(if c == b'\n' { '\n' } else { ' ' });
+            i += 1;
+        }
+    }
+    i
+}
+
+fn try_char_literal_end(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    let next = *bytes.get(quote_idx + 1)?;
+    if next == b'\\' {
+        let mut j = quote_idx + 2;
+        while let Some(&ch) = bytes.get(j) {
+            if ch == b'\'' {
+                return Some(j + 1);
+            }
+            if ch == b'\n' {
+                return None;
+            }
+            if ch == b'\\' {
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    } else if next == b'\'' || next == b'\n' {
+        None
+    } else {
+        // Handle single ASCII or UTF-8 scalar char literal.
+        let rest = std::str::from_utf8(bytes.get(quote_idx + 1..)?).ok()?;
+        let ch = rest.chars().next()?;
+        let close = quote_idx + 1 + ch.len_utf8();
+        if bytes.get(close) == Some(&b'\'') {
+            Some(close + 1)
+        } else {
+            None
+        }
+    }
 }
 
 /// One flag per line: whether it sits inside a `#[cfg(test)] mod ... { ... }` block,
@@ -449,5 +645,33 @@ async fn load(handle: &tokio::runtime::Handle) {
         assert!(!has_debug_format(
             r#"    tracing::debug!("status: {status:?}");"#
         ));
+    }
+
+    #[test]
+    fn rust_lexical_masker_masks_comments_and_strings_preserving_lines_and_lifetimes() {
+        let src = "\
+fn demo<'a>(x: &'a str) -> usize {
+    // comment with 42 and \"quote\"
+    /* nested /* comment */ still comment */
+    let a = \"hello \\\"world\\\" 123\";
+    let b = r#\"raw \"456\"
+line2\"#;
+    let c = 'x';
+    let d = b'\\n';
+    7
+}
+";
+        let masked = mask_rust_comments_and_literals(src);
+        let lines: Vec<&str> = masked.lines().collect();
+        assert_eq!(lines.len(), src.lines().count());
+        assert!(lines[0].contains("fn demo<'a>(x: &'a str)"));
+        assert!(lines[1].trim().is_empty());
+        assert!(lines[2].trim().is_empty());
+        assert!(!lines[3].contains("hello") && !lines[3].contains("123"));
+        assert!(!lines[4].contains("raw") && !lines[4].contains("456"));
+        assert!(!lines[5].contains("line2"));
+        assert!(!lines[6].contains("'x'"));
+        assert!(!lines[7].contains("b'"));
+        assert_eq!(lines[8].trim(), "7");
     }
 }

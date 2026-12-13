@@ -8,23 +8,23 @@ When stdout or stdin is redirected, `--json` is supplied, `CI`/`YUNTA_NO_TUI` is
 
 | Screen | Purpose | Key shortcuts |
 |---|---|---|
-| **Runs** | Grouped runs (`needs you`, `running`, `stopped`, `finished / closed`) showing 6-character short IDs, loaded automatically on startup with live push updates and a side glance panel from 102 columns (`View.beside`) | `↑`/`↓` select, `enter` open, `s` start, `t` workspace, `e` editor, `h` daemon, `r` refresh, `q` quit |
-| **Start form** | Lists all discovered workflows (project, person, and installed packs) with selectable gate options and declared inputs | `↑`/`↓` select, `tab` next field, `g` cycle gate, `i` edit text (`enter` done), `enter` start, `esc` back |
-| **Run map** | Derived walk nodes with node cursor and live detail panel, waiting decisions, delivery judgment, and run lifecycle actions | `↑`/`↓` inspect node, `d` decision, `v` live session, `u` resume, `o` runner override, `g` grant, `y` sync, `x` stop, `c` close, `r` refresh, `esc` back |
-| **Plan review** | Per-place review desk (`the change`, numbered tasks, `decided for you`, `out of scope`, `risks`, `findings`, `questions`, `your notes`) with side rail at >= 102 columns and single-row strip below | `tab` next place, `↑`/`↓` scroll/select, `p` proof, `d` choices, `f` findings, `n` leave note, `a` answer question (on `questions`), `1..9` pick option, `esc` back |
-| **Live session** | Ephemeral session voice and tool activity ring (`run:<id>/voice`) updated via push subscription with message steering and interrupt | `m` send message, `!` interrupt, `esc` back |
-| **Daemon status** | Daemon version, uptime, OS confinement backend, live/waiting run counts, and provider status | `r` refresh, `esc` back |
-| **Settings** | Scoped `Person · Project · Organization` configuration (open via `t` → `,`) backed by `config.get` and compare-and-swap `config.save` | `tab` scope, `i` append YAML line, `w` save, `r` refresh, `esc` back |
+| **Today** | Action-first summary of waiting gates, active runs, stopped runs, merge queue items, and initiatives | `d`/`enter` open waiting decision, `1`/`2`/`3` switch Work tab, `s` start, `S` settings, `r` refresh, `q` quit |
+| **Work (Runs / Queue / Initiatives)** | Grouped runs (`needs you`, `running`, `stopped`, `finished / closed`) with 6-character short IDs, live `/` fuzzy filter, side preview from 80 columns (canonical workflow DAG), merge queue controls (`p` pause, `u` resume, `e` evict with 2-step confirmation), and initiative controls | `1`/`2`/`3` sub-tab, `j`/`k` select, `/` filter, `a` toggle finished, `Space` quick actions, `enter` open, `d` decision, `s` start, `x` stop, `u` resume, `y` sync, `c` close (2-step), `D` delete (2-step), `e` evict queue item (2-step), `t` today, `S` settings, `r` refresh, `q` quit |
+| **Start form** | Grouped project and pack workflows with selectable gate options, declared inputs, and live canonical workflow DAG preview from 100 columns | `j`/`k` select, `tab`/`shift+tab` next field, `g` cycle gate, `i` edit text (`enter`/`esc` finish), `enter` start, `esc` back |
+| **Run detail** | Four-tab inspection (`1` DAG, `2` Voice, `3` Receipt, `4` Events) with canonical DAG rendering, node cursor, waiting decisions, delivery judgment, live steering, and run lifecycle actions | `tab` or `1..4` switch tab, `j`/`k` inspect node, `d` decision, `v` full live voice, `m` steer, `!` interrupt, `u` resume, `o` runner override, `g` grant, `y` sync, `x` stop, `c` close (2-step), `r` refresh, `esc` back |
+| **Plan review** | Per-place review desk (`the change`, `questions`, numbered tasks, `decided for you`, `out of scope`, `risks`, `findings`, `your notes`) with scrollable side rail at >= 102 columns and single-row strip below | `[`/`]` or `tab` switch place, `j`/`k` move line/item, `h`/`l` pan long diffs (`0` reset), `p` proof toggle, `v` visual range (`esc` clears), `f` findings, `b` brief, `n` leave note, `y`/`n`/`a`/`1..9` answer structured questions, `1..9` arm decision, `esc` back |
+| **Live session** | Ephemeral session voice and tool activity ring (`run:<id>/voice`) updated via push subscription with unread indicator when scrolled back, message steering, and interrupt | `j`/`k` scroll, `G` jump to tail, `m` send message, `!` interrupt, `esc` back |
+| **Settings** | Scoped `Person · Project` YAML configuration backed by `config.get` and compare-and-swap `config.save`, plus read-only `Organization` effective policy via `policy.status` | `tab` scope, `i` append YAML line (Person/Project), `w` save (Person/Project), `r` refresh, `esc` back |
 
 ## Leaving inline notes and confirming decisions
 
 Press `n` on any place in Plan Review to open the single-line note editor:
 
-- Move the mark with `↑` and `↓` over parts and source/proof lines.
+- Move the mark with `↑` and `↓` over parts, per-criterion proof items, and source/proof lines (or pre-select a range with `v` then `j`/`k`).
 - Press `tab` to stretch the passage over additional lines and `shift+tab` to shrink it, writing the exact same `decision_noted` passage as `yunta decide <run-id> --note <start>-<end>@<part> "<text>"`.
-- Press `enter` to save the note to the daemon immediately or `esc` to discard the draft.
+- Press `enter` to save the note to the daemon immediately or `esc` to close the composer while keeping the unsent draft anchored to its exact passage across live daemon updates.
 
-Pressing an option number (`1..9`) enters a mandatory two-step confirmation showing the selected option summary, which places have not yet been opened during this visit, and answered question counts when present. Press `enter` to confirm or `esc` to return without resolving.
+Pressing an option number (`1..9`) validates that every required structured question without a default assumption has an answer (jumping directly to the first missing question with an inline error when not) and then enters a mandatory two-step confirmation footer showing the selected option summary, which places have not yet been opened during this visit, and answered question counts when present. If wrapped consequence disclosures overflow the footer (or after a terminal resize reflow), scroll with `j`/`k` until all consequences have been read; `enter` requires a focused terminal, a non-repeat keypress, and an active daemon connection. Press `esc` to disarm without resolving.
 
 ## Environment variables
 
